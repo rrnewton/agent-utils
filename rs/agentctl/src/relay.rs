@@ -179,7 +179,7 @@ fn pipe_write_holders(fd: i32) -> Vec<(u32, u64)> {
     holders
 }
 
-fn cgroup_path(pid: u32) -> String {
+pub(crate) fn cgroup_path(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .ok()
         .and_then(|text| {
@@ -189,7 +189,7 @@ fn cgroup_path(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-fn slice_slot(cgroup: &str) -> Option<String> {
+pub(crate) fn slice_slot(cgroup: &str) -> Option<String> {
     for component in cgroup.split('/') {
         let Some(index) = component.find("wrkslots-") else {
             continue;

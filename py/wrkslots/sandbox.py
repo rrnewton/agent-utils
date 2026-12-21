@@ -994,15 +994,23 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
     # RUSTC_WRAPPER/KACHE_* unconditionally -- kache off, storeless,
     # daemon inactive, no cache root and coordinator boxes included --
     # then set exactly the configured values when kache is active.
-    # settings.env below is applied last, so configuration.sandbox.env
-    # (and a per-run --env, merged into it) may still re-add a wrapper
-    # deliberately; inheritance alone may not. WRKSLOTS_BUCK_OUT_ROOT
-    # (#2973) is wrkslots-owned the same way: an inherited one is
-    # another box's root, so drop it too and set only this slot's.
+    # The build-cache roots are wrkslots-owned the same way
+    # (WRKSLOTS_BUCK_OUT_ROOT in #2973, the other two in #3328): an
+    # inherited one is another slot's root, and a box whose slot has
+    # no root of its own would otherwise build straight into it, so
+    # drop all three and set only this slot's. settings.env below is
+    # applied last, so configuration.sandbox.env (and a per-run --env,
+    # merged into it) may still re-add any of them deliberately;
+    # inheritance alone may not.
     for key in [
         name
         for name in environment
-        if name in ("RUSTC_WRAPPER", "WRKSLOTS_BUCK_OUT_ROOT")
+        if name in (
+            "RUSTC_WRAPPER",
+            "WRKSLOTS_BUILD_CACHE_ROOT",
+            "CARGO_TARGET_DIR",
+            "WRKSLOTS_BUCK_OUT_ROOT",
+        )
         or name.startswith("KACHE_")
     ]:
         environment.pop(key, None)
@@ -1481,6 +1489,12 @@ def gate_admission_dir(environ: Mapping[str, str] | None = None) -> Path | None:
     env = os.environ if environ is None else environ
     value = env.get("GATE_ADMISSION_DIR")
     return Path(value) if value else None
+
+
+def _deny_log_enabled(environ: Mapping[str, str]) -> bool:
+    """Whether $WRKSLOTS_DENY_LOG asks for denied-write tracing (#1205)."""
+
+    return environ.get("WRKSLOTS_DENY_LOG", "").lower() in ("1", "true", "yes")
 
 
 def deny_log_command(
@@ -3013,7 +3027,7 @@ def _limit_propagation(roots: Sequence[str], *, strict_fd: bool = False, strict_
 def _traced(spec: Mapping[str, object], command: Sequence[str], environ: Mapping[str, str]) -> list[str]:
     """Apply log-only denied-write tracing when $WRKSLOTS_DENY_LOG is set."""
 
-    enabled = environ.get("WRKSLOTS_DENY_LOG", "").lower() in ("1", "true", "yes")
+    enabled = _deny_log_enabled(environ)
     log_path = Path(str(spec.get("home_layer", "/tmp"))) / "wrkslots-deny.log"
     return deny_log_command(command, log_path, enabled=enabled, strace=shutil.which("strace"))
 
@@ -4190,10 +4204,22 @@ def run(
     cwd: Path | None = None,
     print_only: bool = False,
     unit: str | None = None,
+    require_in_place: bool = False,
 ) -> int:
     """Replace this process with ``command`` boxed to the slot (or coordinator box).
 
-    Returns only for ``print_only``.
+    Returns only for ``print_only``. With ``require_in_place`` the
+    calling process itself must join the scope through the user
+    manager's D-Bus API: a placement that fails or times out refuses
+    by name rather than falling back to ``systemd-run --scope``, whose
+    monitor never execs the command and so changes the process ID a
+    caller such as a headless agent wrapper pinned at spawn (#3328).
+    Denied-write tracing goes the same way, since strace in front of the
+    command would be the process the caller pinned: an enabled
+    ``WRKSLOTS_DENY_LOG`` is dropped from the child's environment,
+    with a note. The promise covers the scope placement and that
+    wrapper; root isolation still execs ``sudo`` in front of the
+    command, as it always has.
     """
 
     isolation = settings.isolation
@@ -4206,7 +4232,9 @@ def run(
     # builds no spec, so build_spec alone would let a cgroup run ignore
     # an alias altogether.
     preflight_checkout_alias(view, settings, home)
-    if shutil.which("systemd-run") is None:
+    # An in-place run never execs systemd-run, so its absence isn't
+    # this launch's problem; the D-Bus placement below is the judge.
+    if not require_in_place and shutil.which("systemd-run") is None:
         raise SandboxError("systemd-run is not available; the sandbox needs a systemd user manager")
     kind = "box" if view.coordinator else "run"
     unit_name = unit or f"wrkslots-{kind}-{systemd_escape(view.slot)}-{os.getpid()}.scope"
@@ -4247,6 +4275,23 @@ def run(
     for line in apply_slice_limits(view, settings.limits):
         print(f"wrkslots run: limits {line}", file=sys.stderr)
     environment = child_environment(view, settings, os.environ)
+    if require_in_place and "WRKSLOTS_DENY_LOG" in environment:
+        # After child_environment, on purpose: settings.env is applied
+        # last in there, so a configured or per-run WRKSLOTS_DENY_LOG
+        # would otherwise put strace back in front of the command and
+        # quietly break the process-ID promise this flag exists for.
+        # The helper is the one _traced reads, so the note fires
+        # exactly when tracing would have happened, and the variable
+        # goes either way: the child shouldn't inherit a switch this
+        # run refused to honour.
+        if _deny_log_enabled(environment):
+            print(
+                "wrkslots run: WRKSLOTS_DENY_LOG is ignored with --require-in-place, "
+                "since strace in front of COMMAND would change the process ID the "
+                "caller pinned; run without --require-in-place to trace denied writes",
+                file=sys.stderr,
+            )
+        environment.pop("WRKSLOTS_DENY_LOG", None)
     root_spec: str | None = None
     if isolation == "userns":
         argv = userns_helper(build_spec(view, settings, home, workdir), command)
@@ -4271,6 +4316,19 @@ def run(
             with contextlib.suppress(OSError):
                 os.unlink(root_spec)
         raise
+    if require_in_place:
+        # The check that matters runs here, at spawn, not when some
+        # earlier proof found D-Bus up: a restart days later is
+        # exactly when the user manager may not answer (#3328).
+        if root_spec is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(root_spec)
+        raise SandboxError(
+            f"--require-in-place: the systemd user manager's D-Bus API couldn't place "
+            f"this process in scope {unit_name} in {slot_slice} in place, so wrkslots "
+            "won't fall back to `systemd-run --scope`, whose monitor would change the "
+            "process ID; restore the user manager's D-Bus (busctl --user) and retry"
+        )
     print(
         "wrkslots run: the user manager's D-Bus API is unavailable, so the command runs under "
         "`systemd-run --scope`; its process ID differs from the caller's",

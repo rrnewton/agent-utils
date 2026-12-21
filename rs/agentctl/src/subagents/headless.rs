@@ -9,6 +9,8 @@ use super::*;
 use crate::headless::adapter::HarnessAdapter as _;
 use crate::headless::{self as hl, claude, control as hcontrol, events, wrapper};
 
+mod slot;
+pub(crate) use slot::slot_manager_for_record;
 mod takeover;
 mod turnover;
 pub use takeover::TakeoverOptions;
@@ -34,12 +36,14 @@ fn systemd_user_dir() -> Result<PathBuf> {
     Ok(PathBuf::from(home).join(".config/systemd/user"))
 }
 
-/// Run one `systemctl --user` command, naming its failure.
+/// Run one `systemctl --user` command, naming its failure. Bounded
+/// (#3328 review), because a launch holds the lane's lifecycle lock
+/// across the reload and the enable, and a user manager that stops
+/// answering must not hold every other operation behind it forever.
 fn run_systemctl(args: &[&str]) -> Result<()> {
-    let output = std::process::Command::new(crate::restore::systemctl_program())
-        .arg("--user")
-        .args(args)
-        .output()
+    let mut command = std::process::Command::new(crate::restore::systemctl_program());
+    command.arg("--user").args(args);
+    let output = crate::client::bounded_output(command, SYSTEMCTL_TIMEOUT)
         .map_err(|error| fail(format!("run systemctl --user {}: {error}", args.join(" "))))?;
     if output.status.success() {
         return Ok(());
@@ -51,8 +55,294 @@ fn run_systemctl(args: &[&str]) -> Result<()> {
     )))
 }
 
-/// Schema of the `headless` block in a headless agent's record.
+/// Restart one headless unit, never merely start it (#3328 review).
+///
+/// A wrapper whose slot-owner bind is still being answered by wrkslots
+/// has already dropped `headless.lock` and closed its socket, so every
+/// proof a relaunch makes reads it as gone while its unit's main
+/// process stays active in the thread join. `systemctl start` (and
+/// `enable --now`) is a no-op in exactly that state, and the clean
+/// exit that follows leaves `Restart=on-failure` nothing to revive.
+/// A restart ends the lingering main process and starts the wrapper
+/// the record now names, which is what turnover, handback, revive and
+/// a fresh start each already proved they want: none of them reaches
+/// here beside a wrapper that answers for the recorded session.
+fn restart_headless_unit(unit: &str) -> std::result::Result<(), String> {
+    restart_unit_with(
+        &crate::restore::systemctl_program(),
+        unit,
+        UNIT_RESTART_TIMEOUT,
+    )
+}
+
+fn restart_unit_with(
+    program: &str,
+    unit: &str,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let mut command = std::process::Command::new(program);
+    command.args(["--user", "restart", unit]);
+    match crate::client::bounded_output(command, timeout) {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(String::from_utf8_lossy(&output.stderr)
+            .trim()
+            .chars()
+            .take(2048)
+            .collect()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Give `signals` their default action back once a wrapper or holder
+/// has finished the work its handler protected (#3328 review). Past
+/// that point the process only joins a slot-owner bind wrkslots may
+/// take minutes to answer, and a handler that merely sets a flag (or
+/// ignores the signal) would make a unit restart spend its whole
+/// `TimeoutStopSec`, and a tab close leave a holder lingering beside
+/// the lane handback already resumed.
+fn restore_default_signals(signals: &[libc::c_int]) {
+    // SAFETY: restoring a default disposition changes no memory.
+    unsafe {
+        for signal in signals {
+            libc::signal(*signal, libc::SIG_DFL);
+        }
+    }
+}
+
+/// The wrkslots identity a box stamps on a process, which a wrapper
+/// launched for another lane must never carry (#3328 review): the
+/// wrapper stands outside its harness's box on purpose, and a stale
+/// `WRKSLOTS_BOX` alone makes wrkslots refuse a userns `run` the
+/// wrapper asks for, even from a caller whose cgroup box built no
+/// mount view at all.
+const WRKSLOTS_IDENTITY_ENV: [&str; 8] = [
+    "WRKSLOTS_SANDBOX",
+    "WRKSLOTS_BOX",
+    "WRKSLOTS_BOX_WRITABLE",
+    "WRKSLOTS_PROJECT_ROOT",
+    "WRKSLOTS_SLOT",
+    "WRKSLOTS_SLOT_TYPE",
+    "WRKSLOTS_SLOT_PATH",
+    "WRKSLOTS_SLOT_REPRESENTATION",
+];
+
+/// What a wrapper unsets at every harness spawn: the profile's own
+/// list, plus the box identity above when the lane holds a slot.
+///
+/// A detached launch scrubs the wrapper it spawns, but a wrapper run
+/// by hand is this process, so nothing scrubbed it (#3328 review).
+/// The mount-view guard rightly lets a cgroup caller proceed, since
+/// its box built no view, and then a cgroup coordinator's
+/// `WRKSLOTS_BOX` made wrkslots refuse every userns spawn the
+/// wrapper asked for. That failed closed, but it turned a supported
+/// launch form into a crash loop. The wrapper's spawn is the right
+/// place rather than this process's own environment, which other
+/// threads are reading: `unset_env` already runs at each spawn, the
+/// box restamps its own identity on the harness, and the proof and
+/// bind calls a cgroup identity reaches judge it as no box at all.
+/// A slotless lane keeps exactly the list its profile declared.
+pub(super) fn boxed_unset_env(mut unset: Vec<String>, slotted: bool) -> Vec<String> {
+    if slotted {
+        for key in WRKSLOTS_IDENTITY_ENV {
+            if !unset.iter().any(|name| name == key) {
+                unset.push(key.to_owned());
+            }
+        }
+    }
+    unset
+}
+
+/// Scrub the box identity from a child this process spawns whole: a
+/// detached wrapper, or a takeover holder's boxed session. The
+/// mount-view guard promises a cgroup caller's launch proceeds with
+/// the identity scrubbed where one is spawned, so every spawn form
+/// has to keep that promise rather than only the detached one.
+fn scrub_box_identity(command: &mut std::process::Command) {
+    for key in WRKSLOTS_IDENTITY_ENV {
+        command.env_remove(key);
+    }
+}
+
+/// Which launch is asking to stand inside a mount view (#3328 review).
+#[derive(Clone, Copy)]
+pub(super) enum SlotLaunchForm {
+    /// A detached wrapper this process would spawn with `setsid`.
+    Detached,
+    /// This process itself, run as the wrapper by hand.
+    Direct,
+    /// This process itself, holding a takeover's interactive session.
+    Takeover,
+}
+
+/// Why a slotted lane's wrapper or holder can't stand inside a mount
+/// view, when it can't (#3328 review).
+///
+/// There's no way out of a user namespace from inside it without
+/// privilege the box was built to withhold, and `setsid` changes a
+/// session rather than a namespace. A wrapper that stands there keeps
+/// the caller's view whole: wrkslots refuses every userns spawn from
+/// inside a coordinator box, because the box hides each slot's private
+/// state, while a cgroup lane would quietly run its wrapper and
+/// harness in the coordinator's view, with every slot writable,
+/// instead of its own. The detached launch met this guard first, but
+/// a hand-run `run-headless` and a takeover holder stand in exactly
+/// the same place, so all three ask here. Proving a slot is a
+/// different act and stays allowed inside a box, which is why this
+/// doesn't live in the proof: revive, turnover and takeover all
+/// legitimately prove a slot from a coordinator box before handing
+/// the launch to the unit. Interactive panes don't meet this, because
+/// Herdr starts them outside the box; the systemd user unit is the
+/// headless equivalent, so the refusal names it. A cgroup caller
+/// built no view (`box_kind` is `None` there), and its launch proceeds
+/// with the box identity scrubbed where one is spawned.
+fn mount_view_slot_refusal(
+    agent_name: &str,
+    slot: Option<&str>,
+    caller_box: Option<crate::relay::BoxKind>,
+    form: SlotLaunchForm,
+) -> Option<String> {
+    let (slot, caller_box) = (slot.filter(|slot| !slot.is_empty())?, caller_box?);
+    let caller = match caller_box {
+        crate::relay::BoxKind::Coordinator => "a coordinator box",
+        crate::relay::BoxKind::Slot => "a slot box",
+    };
+    let (what, why, remedy) = match form {
+        SlotLaunchForm::Detached => (
+            "launch the detached wrapper of",
+            "setsid can't leave a mount view, so the wrapper would keep this view",
+            format!(
+                "Run the wrapper under its systemd user unit instead (drop --detached, or \
+                 `agentctl install-units --headless {agent_name}` and `systemctl --user \
+                 restart agentctl-headless-{agent_name}.service`), which starts outside \
+                 this box"
+            ),
+        ),
+        SlotLaunchForm::Direct => (
+            "run the wrapper of",
+            "this process can't leave a mount view, so the wrapper would keep this view",
+            format!(
+                "Run the wrapper under its systemd user unit instead (`agentctl \
+                 install-units --headless {agent_name}` and `systemctl --user restart \
+                 agentctl-headless-{agent_name}.service`), which starts outside this box"
+            ),
+        ),
+        SlotLaunchForm::Takeover => (
+            "hold the interactive session of",
+            "this process can't leave a mount view, so the session would keep this view",
+            format!(
+                "Run the takeover from a pane outside this box, or `agentctl handback \
+                 {agent_name}` and let its systemd user unit run the wrapper"
+            ),
+        ),
+    };
+    Some(format!(
+        "refusing to {what} {agent_name:?} from inside {caller} (#3328): {why} — wrkslots \
+         refuses a userns spawn from inside one, and a cgroup lane would run in the \
+         caller's view rather than slot {slot:?}. {remedy}"
+    ))
+}
+
+/// Why masked paths can't join a Claude Code slot, when they can't
+/// (#3328 review). Claude's headless slots are cgroup-only precisely
+/// because its binary can't enter a user namespace, and the mask wrap
+/// puts it in one unconditionally: the combination would die on every
+/// spawn and read as a crash loop rather than a refusal.
+fn masked_slot_refusal(harness: &str, slotted: bool, masked: &[String]) -> Option<String> {
+    (harness == "claude" && slotted && !masked.is_empty()).then(|| {
+        "masked paths don't combine with a headless Claude Code slot (#3328): the slot is \
+         cgroup-only because Claude Code can't enter a user namespace, and the mask wrap \
+         puts it in one on every spawn. Drop the masked paths for this lane, or give the \
+         slot to a harness that takes the confined view"
+            .to_owned()
+    })
+}
+
+/// Which headless harness a binary name provably belongs to, when the
+/// name is one of theirs. A renamed copy or a wrapper script proves
+/// nothing either way and stays the operator's to name.
+fn binary_harness(name: &str) -> Option<&'static str> {
+    match name {
+        "claude" => Some("claude"),
+        "muse" | "muse.real" => Some("muse"),
+        "pi" => Some("pi"),
+        _ => None,
+    }
+}
+
+/// Why a `--claude-bin` override isn't the record's harness, when it
+/// provably isn't (#3328 review). The flag keeps its name for every
+/// headless harness, so the check is belonging, not the
+/// flag: a unit that pinned whatever `claude` stood on PATH must
+/// refuse a Muse or Pi lane by name rather than run Claude Code
+/// boxed under a Muse adapter. Both the given spelling and the
+/// launcher it canonicalises to count, so a symlink named for one
+/// harness that lands on another's binary refuses too.
+fn harness_binary_refusal(harness: &str, given: &Path, canonical: &Path) -> Option<String> {
+    [given, canonical].iter().find_map(|path| {
+        let owner = binary_harness(path.file_name()?.to_str()?)?;
+        (owner != harness).then(|| {
+            format!(
+                "--claude-bin {} is the {owner} binary, and this lane records the {harness} \
+                 harness (#3328); refusing to run the wrong program. Reinstall the unit with \
+                 `agentctl install-units --headless NAME --force`, or name the {harness} binary",
+                given.display()
+            )
+        })
+    })
+}
+
+/// Schema of the `headless` block in an unslotted headless agent's record.
 const SPEC_SCHEMA: &str = "agentctl-headless/v1";
+/// The same block on a lane that holds a slot (#3328 review), stamped
+/// the way #2558 stamps a launch spec carrying an override.
+///
+/// The slot reuses the pane fields, so a build from before headless
+/// slots read a slotted record perfectly well and then ran its harness
+/// in the slot directory with the whole host view, silently. A schema
+/// that build doesn't know makes it refuse the lane as having no valid
+/// session instead, which is the honest answer for a binary that can't
+/// box anything. Start is the only writer that chooses between the
+/// two; a save upgrades a slotted lane still carrying v1, and readers
+/// here accept both, because a lane started before the stamp has to
+/// keep running until its first write under a current build.
+const SPEC_SCHEMA_SLOT: &str = "agentctl-headless/v2-slot";
+
+/// Whether `schema` names a wrapper spec this build reads.
+pub(super) fn known_headless_spec(schema: Option<&Value>) -> bool {
+    schema
+        .and_then(Value::as_str)
+        .is_some_and(|schema| schema == SPEC_SCHEMA || schema == SPEC_SCHEMA_SLOT)
+}
+
+/// Whether `record` is a slotted headless lane still carrying the
+/// unslotted schema, so its next save has to stamp it.
+pub(super) fn headless_spec_needs_stamp(record: &AgentRecord) -> bool {
+    record.is_headless()
+        && record.slot.as_deref().is_some_and(|slot| !slot.is_empty())
+        && record
+            .extra
+            .get("headless")
+            .and_then(|spec| spec.get("schema"))
+            .and_then(Value::as_str)
+            == Some(SPEC_SCHEMA)
+}
+
+/// Stamp a slotted lane's wrapper spec (#3328 review). An unslotted
+/// lane carrying the slot schema keeps it: start chooses the schema,
+/// and nothing here should hand a record back to a build that may not
+/// be able to run it.
+pub(super) fn stamp_headless_spec(record: &mut AgentRecord) {
+    if headless_spec_needs_stamp(record) {
+        if let Some(spec) = record
+            .extra
+            .get_mut("headless")
+            .and_then(Value::as_object_mut)
+        {
+            spec.insert("schema".to_owned(), json!(SPEC_SCHEMA_SLOT));
+        }
+    }
+}
+
 /// How long `stop` waits for a running wrapper to finish and release its lock.
 const STOP_WAIT: Duration = Duration::from_secs(150);
 /// How long a control request may take.
@@ -66,6 +356,21 @@ const STOP_ASK_WAIT: Duration = Duration::from_secs(60);
 /// (#2742): minutes, not a startup deadline. [`wait_for_control_socket`] returns
 /// on the socket answering or on the wrapper exiting; this only bounds a hang.
 const CONTROL_SOCKET_BACKSTOP: Duration = Duration::from_secs(300);
+/// How long a unit restart may run (#3328 review): well past the
+/// unit's `TimeoutStopSec=120`, because a restart of a wrapper still
+/// joining a slot-owner bind can spend that whole stop timeout before
+/// systemd kills the main process and starts its replacement. A bound
+/// at the timeout itself would kill the `systemctl` client mid-job and
+/// read a restart that is landing as a failure to fall back from.
+const UNIT_RESTART_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long a `systemctl --user` reload or enable may run (#3328
+/// review): generous for a loaded user manager, and finite because the
+/// launch holds the lifecycle lock across both.
+const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one `systemctl show` or journal read in the socket wait may
+/// run. The wait asks again on its next probe, so a show that hangs
+/// costs one probe rather than the whole launch.
+const SYSTEMCTL_SHOW_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a headless start waits, before any record or unit exists, for
 /// the writers of a resumed session to exit (#3194
 /// headless-session-writers). Brief on purpose: long enough for a Claude
@@ -124,10 +429,9 @@ fn text_tail(text: &str, empty: &str) -> String {
 
 /// The bounded, masked journal tail of `unit`, for naming a dead wrapper.
 fn journal_tail(unit: &str, agent_directory: &Path) -> String {
-    match std::process::Command::new("journalctl")
-        .args(["--user", "-u", unit, "--no-pager", "-n", "50", "-o", "cat"])
-        .output()
-    {
+    let mut command = std::process::Command::new("journalctl");
+    command.args(["--user", "-u", unit, "--no-pager", "-n", "50", "-o", "cat"]);
+    match crate::client::bounded_output(command, SYSTEMCTL_SHOW_TIMEOUT) {
         Ok(out) => journal_tail_text(
             &String::from_utf8_lossy(&out.stdout),
             &String::from_utf8_lossy(&out.stderr),
@@ -198,21 +502,21 @@ fn systemd_exit(unit: &str, state: &str, result: &str, status: &str) -> Option<S
 /// One `systemctl show` of `unit` as key/value pairs (systemd prints in its
 /// own order, and a not-loaded unit prints fewer lines).
 fn systemd_show(unit: &str) -> Vec<(String, String)> {
-    let shown = std::process::Command::new(crate::restore::systemctl_program())
-        .args([
-            "--user",
-            "show",
-            "-p",
-            "ActiveState",
-            "-p",
-            "Result",
-            "-p",
-            "ExecMainStatus",
-            "-p",
-            "MainPID",
-            unit,
-        ])
-        .output()
+    let mut command = std::process::Command::new(crate::restore::systemctl_program());
+    command.args([
+        "--user",
+        "show",
+        "-p",
+        "ActiveState",
+        "-p",
+        "Result",
+        "-p",
+        "ExecMainStatus",
+        "-p",
+        "MainPID",
+        unit,
+    ]);
+    let shown = crate::client::bounded_output(command, SYSTEMCTL_SHOW_TIMEOUT)
         .ok()
         .and_then(|out| String::from_utf8(out.stdout).ok())
         .unwrap_or_default();
@@ -264,18 +568,47 @@ fn systemd_expected_pid(unit: &str) -> Option<u32> {
 /// Returns at once on the first of those events; probes back off so a loaded
 /// host is not spun on. A probe that connects but times out is recorded as
 /// accepted-but-silent, never read as an answer.
+///
+/// `held_until_locked` is the launch barrier (#3328 review). A caller
+/// that judged the lane dead, or made it, hands its lifecycle lock in
+/// here with the lane's `headless.lock` path, and the wait gives the
+/// lifecycle lock back at the top of the first probe that finds
+/// somebody holding that file. Holding it any longer would starve the
+/// wrapper's spawn hook, which takes the lifecycle lock to pin its
+/// harness and only waits five seconds for it before its loop has to
+/// retry; giving it back any earlier is the race this closes, since
+/// two revives that both judged a lane dead would then both write the
+/// unit and restart it, and the slower restart could end a wrapper
+/// that had already drained a queue item into a turn. Once
+/// `headless.lock` stands held, a second launch that takes the
+/// lifecycle lock judges the lane blocked or alive instead, and a
+/// stop that takes it asks the wrapper it finds rather than replacing
+/// the generation underneath this one.
+///
+/// The holder is read from `/proc/locks`, never tried. Probing with a
+/// try-lock would take the file for the instant it needs, and a
+/// wrapper that lost that instant exits 75 by design. The barrier and
+/// the socket share the one backstop, and an exit or a timeout gives
+/// the lock back by returning with it still in hand.
 fn wait_for_control_socket(
     socket: &Path,
     label: &str,
     stop_hint: &str,
     mut expected_pid: impl FnMut() -> Option<u32>,
     backstop: Duration,
+    mut held_until_locked: Option<(LifecycleLock, PathBuf)>,
     mut exited: impl FnMut() -> Option<String>,
 ) -> Result<Value> {
     let deadline = Instant::now() + backstop;
     let mut probe = Duration::from_millis(25);
     let mut last: String;
     loop {
+        if held_until_locked
+            .as_ref()
+            .is_some_and(|(_, lock_file)| crate::lock_wait::holder_of(lock_file).is_some())
+        {
+            drop(held_until_locked.take());
+        }
         // Re-read every probe: a unit that restarted its wrapper answers
         // from its new main pid, which is the pid to accept (#2742).
         let expected = expected_pid();
@@ -460,6 +793,12 @@ pub struct HeadlessStart {
     /// Start with no MCP servers (#2163), from the profile's opt-in;
     /// relaunches re-derive it from the current profile.
     pub no_mcp_servers: bool,
+    /// Box the wrapper's harness child to this wrkslots slot (#3328
+    /// headless-slot-box): an explicit `--slot`, or the slot a profile's
+    /// `write_sandbox` derived from `--cwd`. Recorded in the same fields
+    /// a pane lane records, so every relaunch of `run-headless` re-enters
+    /// it. A coordinator box isn't a headless form and refuses at start.
+    pub slot: Option<SlotLaunch>,
 }
 
 /// Why `harness` cannot run headless, naming the support-matrix row (#1879 E).
@@ -476,6 +815,270 @@ pub fn headless_refusal(harness: &str) -> Option<String> {
     ))
 }
 
+/// Whether a headless lane's wrapper is there (#3328 headless-slot-box),
+/// judged by the wrapper alone, never by its harness.
+///
+/// A control socket that answers `status` is alive, including while the
+/// wrapper is `starting` or holding its harness in restart backoff
+/// (`unreachable` with no harness pid): in both cases the wrapper is
+/// already doing the job a revive would ask for, and launching a second
+/// one beside it is the only thing a revive could add. A socket that won't
+/// answer while `headless.lock` stands held is blocked rather than dead,
+/// because something holds the one lock a wrapper takes before it serves
+/// anything — a wrapper still starting, one stuck in exit handling, or a
+/// takeover holder. A takeover or turnover marker is blocked too:
+/// `run-headless` exits 0 at once on one, so a launch would read as a
+/// revive that did nothing.
+#[derive(Debug)]
+pub(crate) enum WrapperState {
+    /// The socket answered `status` with this answer.
+    Alive(Value),
+    /// Nothing may launch beside whatever stands there, for this reason.
+    Blocked(String),
+    /// No wrapper listens and no process holds its lock.
+    Dead,
+}
+
+/// Whether some process holds `headless.lock` in `directory`.
+///
+/// The lock file is opened where it stands and never created, so a dry
+/// run leaves the directory exactly as it found it. The probe takes the
+/// lock for the instant it needs to learn that nobody holds it, as the
+/// registry layout checks do; a wrapper that loses that instant exits
+/// with its ordinary "another wrapper" refusal, and the revive that
+/// probed is the launch that starts it again.
+fn wrapper_lock_held(directory: &Path) -> std::result::Result<bool, String> {
+    let path = directory.join(wrapper::LOCK_FILE);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("open {}: {error}", path.display())),
+    };
+    match FileExt::try_lock_exclusive(&file) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&file);
+            Ok(false)
+        }
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(true)
+        }
+        Err(error) => Err(format!("lock {}: {error}", path.display())),
+    }
+}
+
+/// Why a standing takeover or turnover marker blocks a wrapper launch,
+/// naming the command that finishes the operation instead.
+pub(super) fn marker_block(record: &AgentRecord) -> Option<String> {
+    let marker = takeover_marker(record)?;
+    Some(if marker["state"] == "turnover" {
+        format!(
+            "agent {:?} is turning over to a fresh session; rerun `agentctl turnover {}` to \
+             finish it first",
+            record.name, record.name
+        )
+    } else {
+        format!(
+            "agent {:?} is taken over by an interactive session (tab {}); run `agentctl \
+             handback {}` to resume it headless",
+            record.name,
+            marker["tab"].as_str().unwrap_or("?"),
+            record.name
+        )
+    })
+}
+
+/// The wrapper state of `record`, whose directory is `directory` — named
+/// rather than derived, so an archived record is probed where it sits,
+/// before anything renames it back.
+pub(super) fn wrapper_state_at(record: &AgentRecord, directory: &Path) -> WrapperState {
+    if let Some(blocked) = marker_block(record) {
+        return WrapperState::Blocked(blocked);
+    }
+    let socket = hcontrol::socket_path(directory);
+    // An archive directory regularly puts the socket past what a Unix
+    // socket path holds, and `serve` refuses to bind there, so no
+    // wrapper can be answering at one. The lock is the whole question
+    // in that case, rather than a client error nobody can act on.
+    let answer = if socket.as_os_str().len() >= 108 {
+        Err(hcontrol::ClientError::NotRunning(
+            "the control socket path is too long for a wrapper to serve".to_owned(),
+        ))
+    } else {
+        hcontrol::request(&socket, &json!({"op": "status"}), Duration::from_secs(5))
+    };
+    let silent = match answer {
+        Ok(answer) if answer["ok"] == true => {
+            // A wrapper serving another session in this directory isn't
+            // this record's wrapper, whatever it calls itself.
+            let recorded = record.headless_session().ok();
+            if let (Some(recorded), Some(serving)) = (&recorded, answer["session"].as_str()) {
+                if serving != recorded {
+                    return WrapperState::Blocked(format!(
+                        "the wrapper in the directory of {:?} serves session {serving}, not the \
+                         recorded session {recorded}; refusing to treat it as this agent or to \
+                         launch beside it",
+                        record.name
+                    ));
+                }
+            }
+            return WrapperState::Alive(answer);
+        }
+        Ok(answer) => {
+            // Something accepted the request and answered for the
+            // socket, so the lane isn't dead however unusable the
+            // answer is (`busy`, `outcome_unknown`, an older wrapper's
+            // refusal).
+            return WrapperState::Blocked(format!(
+                "the headless wrapper of {:?} did not answer status usable ({})",
+                record.name,
+                answer["error"].as_str().unwrap_or("no reason given")
+            ));
+        }
+        Err(hcontrol::ClientError::NotRunning(detail)) => detail,
+        Err(error) => {
+            return WrapperState::Blocked(format!(
+                "the headless wrapper of {:?} could not be judged: {error}",
+                record.name
+            ));
+        }
+    };
+    match wrapper_lock_held(directory) {
+        Ok(true) => WrapperState::Blocked(format!(
+            "no wrapper answers the control socket of {:?} ({silent}), but {} is held, so a \
+             wrapper is starting, stuck, or held by a takeover; refusing to launch a second \
+             one beside it",
+            record.name,
+            wrapper::LOCK_FILE
+        )),
+        Ok(false) => WrapperState::Dead,
+        Err(error) => WrapperState::Blocked(format!(
+            "the wrapper lock of {:?} could not be judged: {error}",
+            record.name
+        )),
+    }
+}
+
+/// A wrapper launch a test pretends happened, in place of the systemd
+/// unit or detached process `launch_wrapper` would really start.
+///
+/// Restore's scripted host scripts `host.run` alone, and a wrapper
+/// launch reaches systemctl, this binary and the filesystem, so without
+/// a seam here revive and restore could only be tested by weakening the
+/// launch itself. The seam sits inside `launch_wrapper`, after the
+/// recorded stop is cleared, so a test still proves the production path
+/// cleared it. Like the wrkslots executable a revive test names, it's
+/// test-only: production always launches the unit or the process.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct FakeWrapperLaunch {
+    /// The pid the launch reports, and the socket answers from.
+    pub wrapper_pid: u32,
+    /// The `status` answer the fake wrapper serves. A missing session
+    /// or wrapper pid is filled in from the record, as a real wrapper
+    /// would answer them.
+    pub status: Value,
+    /// The harness identity the wrapper's spawn hook pins, when the
+    /// test wants a harness to have spawned. `None` leaves the record
+    /// as it stood, which is how a wrapper still starting — or one
+    /// whose record still pins the previous boot — reaches restore.
+    pub harness_identity: Option<CustomProcessIdentity>,
+    /// A launch refusal, instead of a wrapper.
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+impl Default for FakeWrapperLaunch {
+    fn default() -> Self {
+        Self {
+            wrapper_pid: 4242,
+            status: json!({"ok": true, "status": "idle", "busy": false, "harness_pid": null,
+                           "running_turn": null}),
+            harness_identity: None,
+            error: None,
+        }
+    }
+}
+
+#[cfg(test)]
+type FakeLaunchCalls = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+#[cfg(test)]
+thread_local! {
+    static FAKE_WRAPPER_LAUNCH: std::cell::RefCell<Option<(FakeWrapperLaunch, FakeLaunchCalls)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The launches a test pretended, by agent name; dropping it ends the
+/// pretense.
+#[cfg(test)]
+pub(crate) struct FakeWrapperLaunches(FakeLaunchCalls);
+
+#[cfg(test)]
+impl FakeWrapperLaunches {
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.0.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+impl Drop for FakeWrapperLaunches {
+    fn drop(&mut self) {
+        FAKE_WRAPPER_LAUNCH.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+/// Pretend every wrapper launch on this thread starts `fake`.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn pretend_wrapper_launch(fake: FakeWrapperLaunch) -> FakeWrapperLaunches {
+    let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    FAKE_WRAPPER_LAUNCH.with(|cell| *cell.borrow_mut() = Some((fake, calls.clone())));
+    FakeWrapperLaunches(calls)
+}
+
+/// Serve `answer` for every control request in `directory`, bound
+/// before this returns so a probe can never see an absent socket. The
+/// server thread outlives the test, as the other fake wrappers' do.
+#[cfg(test)]
+pub(crate) fn serve_fake_wrapper(directory: &Path, answer: Value) {
+    let (sender, receiver) = hcontrol::channel();
+    hcontrol::serve(&hcontrol::socket_path(directory), sender, |request| request).unwrap();
+    std::thread::spawn(move || {
+        while let Ok(request) = receiver.recv() {
+            let _ = request.reply.send(answer.clone());
+        }
+    });
+}
+
+#[cfg(test)]
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// The pretended launch of `agent_name`, or `None` when this thread
+    /// pretends nothing and the real unit or process should start.
+    fn fake_launch_wrapper(&self, agent_name: &str) -> Option<Result<u32>> {
+        let (fake, calls) = FAKE_WRAPPER_LAUNCH.with(|cell| cell.borrow().clone())?;
+        calls.borrow_mut().push(agent_name.to_owned());
+        Some((|| {
+            if let Some(error) = &fake.error {
+                return Err(fail(error.clone()));
+            }
+            let mut record = self.load(agent_name)?;
+            if let Some(identity) = &fake.harness_identity {
+                record.harness_identity = Some(identity.clone());
+                self.save(&record)?;
+            }
+            let mut answer = fake.status.clone();
+            if answer["session"].is_null() {
+                answer["session"] = json!(record.headless_session().ok());
+            }
+            if answer["wrapper_pid"].is_null() {
+                answer["wrapper_pid"] = json!(fake.wrapper_pid);
+            }
+            serve_fake_wrapper(&self.directory(agent_name)?, answer);
+            Ok(fake.wrapper_pid)
+        })())
+    }
+}
+
 impl AgentRecord {
     /// A headless agent driven by `agentctl run-headless`.
     pub(super) fn is_headless(&self) -> bool {
@@ -486,7 +1089,7 @@ impl AgentRecord {
     fn valid_headless_session(&self) -> Option<&str> {
         self.extra
             .get("headless")
-            .filter(|spec| spec["schema"] == SPEC_SCHEMA)
+            .filter(|spec| known_headless_spec(spec.get("schema")))
             .and_then(|spec| {
                 let session = spec["session"].as_str()?;
                 let harness = spec["harness"].as_str().unwrap_or("claude");
@@ -579,6 +1182,17 @@ struct RecordIdentity<'m, 'a, A: ManagedApi + ?Sized> {
     manager: &'m ManagedAgents<'a, A>,
     name: String,
     token: String,
+    /// Spawned harness pids for the slot-owner bind thread (#3328), when
+    /// the lane holds a slot. The harness is the owner rather than the
+    /// wrapper, even though the wrapper outlives it: `transfer-owner`
+    /// accepts a process in the caller's ancestry or inside the slot's
+    /// own box, and the wrapper runs outside the box on purpose. The
+    /// bind runs on its own thread because a busy registry lock can hold
+    /// it for minutes, and this loop is what drains the queue.
+    slot_binds: Option<std::sync::mpsc::Sender<u32>>,
+    /// The pid last sent for binding, so the pin retry — which re-runs
+    /// this hook while an identity settles — queues one transfer a spawn.
+    slot_bind_sent: Mutex<Option<u32>>,
 }
 
 impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
@@ -597,7 +1211,18 @@ impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
         self.with_record(|record| {
             record.harness_identity = Some(observed.identity.clone());
             Ok(())
-        })
+        })?;
+        if let Some(binds) = &self.slot_binds {
+            let mut sent = self
+                .slot_bind_sent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if *sent != Some(pid) {
+                *sent = Some(pid);
+                let _ = binds.send(pid);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -901,11 +1526,104 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let cwd = fs::canonicalize(cwd)
             .map_err(|error| fail(format!("working directory {}: {error}", cwd.display())))?;
-        // #3015: the cap preflight, unlocked, before any record or queue.
+        // The profile file that governs this lane, settled from where
+        // the caller stands and before a slot moves the lane anywhere
+        // (#3328 review). A named profile takes the refusing search the
+        // CLI already made, so both read one file; a lane that names
+        // none pins a file only when one actually stands there. The
+        // record carries the root from here on, because every later
+        // search would start in a directory the lane itself writes.
+        let configuration_root = if options.profile.is_some() {
+            Some(crate::profiles::configuration_root(
+                &cwd,
+                &self.registry,
+                false,
+            )?)
+        } else {
+            crate::profiles::configuration_root_if_present(&cwd, &self.registry)?
+        };
+        // #3015: the cap preflight, unlocked, before any slot query,
+        // record or queue.
         self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
-        {
+        // #3328 headless-slot-box: the slot is resolved through the slot
+        // manager before any record exists, by the same path a pane start
+        // takes, and the lane works where the slot lands whatever
+        // directory the caller stood in. Only the harness child enters
+        // the box, at wrapper launch; the wrapper needs the registry.
+        let (cwd, slot, wrkslots_bin) = match options.slot.as_ref() {
+            Some(launch) => {
+                if launch.project_box {
+                    return Err(fail(
+                        "--project-box doesn't apply to a headless agent (#3328): a coordinator                          box leaves every slot and the registry writable, which is the opposite                          of what boxing a headless harness is for. Give the lane its own slot                          with --slot, or start the coordinator interactively",
+                    ));
+                }
+                // Both refusals land before the slot manager is asked
+                // and before any record exists (#3328 review), so a
+                // start that can't launch leaves nothing half-written.
+                if options.launch && options.detached {
+                    if let Some(refusal) = mount_view_slot_refusal(
+                        agent_name,
+                        Some(&launch.slot),
+                        crate::relay::box_kind(),
+                        SlotLaunchForm::Detached,
+                    ) {
+                        return Err(fail(refusal));
+                    }
+                }
+                if let Some(refusal) = masked_slot_refusal(
+                    &options.harness,
+                    true,
+                    &crate::masked::effective_masked_paths(
+                        &options.masked_paths,
+                        options.masked_paths_override.as_deref(),
+                    ),
+                ) {
+                    return Err(fail(refusal));
+                }
+                // The source first (#3328 review): once the
+                // configuration fills the executable in, a manager only
+                // this shell knew about reads exactly like a configured
+                // one, and the record is where a timer or a pane later
+                // has to find it.
+                let wrkslots_bin = self.shell_only_wrkslots(launch.executable.as_deref())?;
+                let mut launch = launch.clone();
+                if launch.executable.is_none() {
+                    launch.executable = self.headless_wrkslots(None)?;
+                }
+                let resolved =
+                    resolve_slot_launch(&self.registry, &launch, &cwd, &options.harness, true)?;
+                (resolved.cwd.clone(), Some(resolved), wrkslots_bin)
+            }
+            None => (cwd, None, None),
+        };
+        // A lane must not be governed by a file inside the ground it
+        // writes (#3328 review). The landing directory counts beside
+        // the slot directory, since an Eden mount or its alias sits
+        // outside the slot and the lane writes both. This refuses
+        // before any record exists, and it also catches the honest
+        // case: a checkout carrying its own `.agentctl/profiles.json`,
+        // started from inside its slot, where the CLI read that file
+        // and the wrapper would have gone on reading whatever the lane
+        // made of it.
+        if let (Some(root), Some(slot)) = (&configuration_root, &slot) {
+            let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            if root.starts_with(&slot.slot_path) || root.starts_with(&slot.cwd) {
+                return Err(fail(format!(
+                    "the profile configuration at {} sits inside slot {:?} (slot directory \
+                     {}, working directory {}), which {agent_name:?} itself writes; refusing \
+                     to let a file there govern the lane's masks, environment and timeouts, \
+                     and nothing was recorded. Start the lane from the project that holds its \
+                     profiles, or keep the profile file beside the registry",
+                    root.display(),
+                    slot.launch.slot,
+                    slot.slot_path.display(),
+                    slot.cwd.display()
+                )));
+            }
+        }
+        if let Some(root) = &configuration_root {
             let (registry_required, selected, profiles) =
-                crate::profiles::required_env_for_launch(&cwd, &self.registry, None)?;
+                crate::profiles::required_env_at(root, None)?;
             crate::profiles::check_required_env(
                 &options.harness,
                 &crate::profiles::effective_environment(&[]),
@@ -986,8 +1704,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .duration_since(UNIX_EPOCH)
             .map_err(|error| fail(error.to_string()))?;
         let mut extra = BTreeMap::new();
-        let mut spec =
-            json!({"schema": SPEC_SCHEMA, "harness": options.harness, "session": session});
+        // Start is the only writer that chooses the schema (#3328
+        // review): a slotted lane names the schema a build without
+        // headless slots refuses, rather than one it would run unboxed.
+        let schema = if slot.is_some() {
+            SPEC_SCHEMA_SLOT
+        } else {
+            SPEC_SCHEMA
+        };
+        let mut spec = json!({"schema": schema, "harness": options.harness, "session": session});
         if let Some(transport) = options.transport.as_deref() {
             let parsed = hl::muse::Transport::parse(transport).ok_or_else(|| {
                 fail(format!(
@@ -1000,6 +1725,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
             spec["transport"] = json!(parsed.as_str());
+        }
+        if let Some(wrkslots_bin) = &wrkslots_bin {
+            spec[slot::WRKSLOTS_BIN_KEY] = json!(wrkslots_bin.display().to_string());
         }
         extra.insert("headless".to_owned(), spec);
         let mut record = AgentRecord {
@@ -1020,11 +1748,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             former_names: Vec::new(),
             native_session: None,
             profile: options.profile.clone(),
-            slot: None,
-            slot_project: None,
-            slot_isolation: None,
-            slot_path: None,
-            slot_checkout_alias: None,
+            configuration_root: configuration_root
+                .as_ref()
+                .map(|root| root.display().to_string()),
+            slot: slot.as_ref().map(|slot| slot.launch.slot.clone()),
+            slot_project: slot
+                .as_ref()
+                .map(|slot| slot.recorded_project.display().to_string()),
+            slot_isolation: slot.as_ref().map(|slot| slot.isolation.clone()),
+            slot_path: slot
+                .as_ref()
+                .map(|slot| slot.slot_path.display().to_string()),
+            slot_checkout_alias: slot.as_ref().and_then(|slot| {
+                slot.launch
+                    .checkout_alias
+                    .as_ref()
+                    .map(|alias| alias.display().to_string())
+            }),
             masked_paths: crate::masked::effective_masked_paths(
                 &options.masked_paths,
                 options.masked_paths_override.as_deref(),
@@ -1093,14 +1833,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ),
             None => None,
         };
-        drop(lock);
+        // The lock goes into the launch rather than down here (#3328
+        // review): dropping it first let a stop, a second start under
+        // the same name or a revive judge the record in the window
+        // before the wrapper stood, and the socket wait gives it back
+        // as soon as the wrapper holds `headless.lock`. Either way the
+        // viewer ensure below runs unlocked, which is the order it
+        // needs, since it takes the viewer lock and then the record
+        // lock briefly inside it.
         let launched = if options.launch {
             Some(if options.detached {
-                self.launch_wrapper_detached(agent_name)?
+                self.launch_wrapper_detached(agent_name, lock)?
             } else {
-                self.launch_wrapper_systemd(agent_name)?
+                self.launch_wrapper_systemd(agent_name, crate::units::LaunchOrigin::Fresh, lock)?
             })
         } else {
+            drop(lock);
             None
         };
         // #1973: a headless agent always shows in a Herdr tab running the console.
@@ -1131,7 +1879,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Start `agentctl run-headless NAME` under its own systemd user unit
     /// (#1879 D): the unit parents the wrapper, never Herdr or the caller.
-    fn launch_wrapper_systemd(&self, agent_name: &str) -> Result<u32> {
+    ///
+    /// `lock` is the caller's lifecycle lock, held across the unit
+    /// write, the reload, the enable and the restart, because that
+    /// window is wide and a second launch inside it restarts a wrapper
+    /// the first one started (#3328 review). The socket wait gives it
+    /// back once the wrapper holds its own lock.
+    fn launch_wrapper_systemd(
+        &self,
+        agent_name: &str,
+        origin: crate::units::LaunchOrigin,
+        lock: LifecycleLock,
+    ) -> Result<u32> {
         let executable = std::env::current_exe()
             .map_err(|error| fail(format!("locate this agentctl: {error}")))?;
         let options = crate::units::InstallOptions {
@@ -1143,18 +1902,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             dry_run: false,
             force: true,
         };
-        let environment: Vec<(String, String)> = ["PATH", "CLAUDE_CONFIG_DIR"]
-            .iter()
-            .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_string(), v)))
-            .collect();
-        let (file, contents) = crate::units::rendered_headless(
-            &options,
+        // A slot manager this caller named rides along (#3328): a
+        // project that configures it only through the shell variable
+        // would otherwise box a detached lane and refuse the same lane
+        // under its unit. The slot itself stays in the record, never in
+        // the unit, so refresh and turnover can't leave a stale copy,
+        // and a relaunch that named no manager drops the unit's old
+        // line so the record and the configuration decide. Every path
+        // here is made absolute from where this command stands, since
+        // the unit doesn't run there.
+        let cwd = std::env::current_dir()
+            .map_err(|error| fail(format!("locate the working directory: {error}")))?;
+        let wrkslots = wrkslots_executable();
+        let environment = crate::units::headless_unit_environment(
+            &cwd,
+            std::env::var("PATH").ok().as_deref(),
+            std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            wrkslots.as_deref(),
+        );
+        // Only the base file is read, and only a relaunch may keep
+        // anything from it; a drop-in beside it isn't opened here.
+        let existing = fs::read_to_string(
+            options
+                .dest
+                .join(format!("agentctl-headless-{agent_name}.service")),
+        )
+        .ok();
+        let unit = crate::units::headless_unit_for_launch(
+            origin,
+            existing.as_deref(),
+            &self.registry,
             agent_name,
-            &crate::units::HeadlessUnit {
-                claude: None,
-                environment,
-            },
-        )?;
+            environment,
+        );
+        let (file, contents) = crate::units::rendered_headless(&options, agent_name, &unit)?;
         // The shared installer path, not a bare write (#2622
         // agentctl-unit-names-collide-across-registries): a same-named
         // unit that provably names another registry is refused here,
@@ -1162,7 +1943,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         crate::units::write_files(&options, &[(file.clone(), contents)])?;
         let unit = file.display().to_string();
         run_systemctl(&["daemon-reload"])?;
-        run_systemctl(&["enable", "--now", &unit])?;
+        run_systemctl(&["enable", &unit])?;
+        // Restart, not `enable --now` (#3328 review): a unit whose old
+        // main process is still joining a slot-owner bind reads as
+        // active, so starting it would do nothing and its clean exit
+        // would leave the lane down. Every caller already proved no
+        // wrapper answers for this record, so the restart only ever
+        // ends a lingering process or starts the first one.
+        restart_headless_unit(&unit)
+            .map_err(|error| fail(format!("systemctl --user restart {unit} failed: {error}")))?;
         let directory = self.directory(agent_name)?;
         let socket = hcontrol::socket_path(&directory);
         let pid_unit = unit.clone();
@@ -1172,6 +1961,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &format!("stop it with systemctl --user stop {unit}"),
             move || systemd_expected_pid(&pid_unit),
             CONTROL_SOCKET_BACKSTOP,
+            Some((lock, directory.join(wrapper::LOCK_FILE))),
             || systemd_wrapper_exit(&unit, &directory),
         )?;
         Ok(answer["wrapper_pid"]
@@ -1180,14 +1970,158 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .unwrap_or(0))
     }
 
+    /// Whether a registered headless agent's wrapper answers, or why
+    /// it doesn't count as there; `None` when the record isn't headless
+    /// or won't read. Restore judges survival and its reboot holds
+    /// through this, since neither question has a pane to ask about
+    /// (#3328). A blocked wrapper answers with its reason rather than
+    /// as alive, because a lane whose wrapper won't speak hasn't
+    /// proved it survived anything.
+    pub(crate) fn check_headless_wrapper(
+        &self,
+        agent_name: &str,
+    ) -> Option<std::result::Result<Value, String>> {
+        let record = self
+            .load(agent_name)
+            .ok()
+            .filter(|record| record.is_headless())?;
+        Some(
+            match wrapper_state_at(&record, &self.directory(agent_name).ok()?) {
+                WrapperState::Alive(answer) => Ok(answer),
+                WrapperState::Blocked(reason) => Err(reason),
+                WrapperState::Dead => Err(format!(
+                    "no wrapper answers the control socket of {agent_name:?} and none holds \
+                     its lock"
+                )),
+            },
+        )
+    }
+
+    /// The harness pid of `agent_name` once the record pins one from
+    /// `boot_id` and the wrapper names that same pid as its child.
+    ///
+    /// Both halves matter after a launch. The control socket serves
+    /// before the first harness spawns, so the record can still pin the
+    /// previous boot's harness; and a current-boot pin alone can name a
+    /// harness that already exited into backoff, which no slot transfer
+    /// should be asked for. The wrapper's own answer settles the second,
+    /// and the boot settles the first even when a pid comes back around.
+    pub(crate) fn current_boot_harness_pid(&self, agent_name: &str, boot_id: &str) -> Option<u64> {
+        let record = self
+            .load(agent_name)
+            .ok()
+            .filter(|record| record.is_headless())?;
+        let identity = record
+            .harness_identity
+            .as_ref()
+            .filter(|identity| identity.valid() && identity.boot_id == boot_id)?;
+        let WrapperState::Alive(answer) =
+            wrapper_state_at(&record, &self.directory(agent_name).ok()?)
+        else {
+            return None;
+        };
+        (answer["harness_pid"].as_u64() == Some(identity.pid)).then_some(identity.pid)
+    }
+
+    /// Re-prove a headless record's slot through the slot manager,
+    /// without launching anything: the check `run-headless` runs before
+    /// the wrapper exists, asked early so a revive plan refuses a gone
+    /// or moved slot by name instead of planning a launch that dies.
+    /// A slotless record asks wrkslots nothing.
+    pub(super) fn prove_recorded_headless_slot(&self, record: &AgentRecord) -> Result<()> {
+        let slot = self.recorded_headless_slot(record)?;
+        if let Some(refusal) = masked_slot_refusal(
+            &record.harness,
+            slot.is_some(),
+            &self.effective_masked_paths(record),
+        ) {
+            return Err(fail(refusal));
+        }
+        Ok(())
+    }
+
+    /// The harness a registered headless lane records, when the record
+    /// stands and is headless: what a unit installer scopes its pinned
+    /// binary to, so it never pins Claude Code into a Muse or Pi unit
+    /// (#3328 review). A name with no record yet answers `None`, and
+    /// the installer pins nothing rather than guessing.
+    pub(crate) fn recorded_headless_harness(&self, agent_name: &str) -> Option<String> {
+        self.load(agent_name)
+            .ok()
+            .filter(|record| record.is_headless())
+            .map(|record| record.harness)
+    }
+
+    /// The command the wrapper spawns for `named`, the harness binary
+    /// as the launch named it (#3328 review).
+    ///
+    /// An override names the harness, never the whole command: a Muse
+    /// lane on the exec transport carries the named binary as its
+    /// relay's `--muse-bin`, because replacing the command wholesale
+    /// dropped the relay and ran the binary under an adapter speaking
+    /// the relay's protocol. Inside a namespace the binary takes its
+    /// runtime form in either shape, and the relay disables the
+    /// runtime's own sandbox for each exec it starts.
+    pub(super) fn headless_harness_command(
+        &self,
+        record: &AgentRecord,
+        named: &str,
+        in_namespace: bool,
+    ) -> Result<Vec<String>> {
+        let harness_bin = if in_namespace {
+            // Muse's launcher dies setting its effective UID to root
+            // in a namespace with no inner root (#2163, as in a slot
+            // box): run its runtime directly; the box is the sandbox.
+            self.namespace_harness_binary(&record.harness, named)?
+        } else {
+            named.to_owned()
+        };
+        let recorded_transport = record
+            .extra
+            .get("headless")
+            .and_then(|spec| spec["transport"].as_str())
+            .and_then(hl::muse::Transport::parse);
+        if recorded_transport != Some(hl::muse::Transport::Exec) {
+            return Ok(vec![harness_bin]);
+        }
+        let executable = std::env::current_exe()
+            .map_err(|error| fail(format!("locate this agentctl: {error}")))?;
+        let mut command = vec![
+            executable.display().to_string(),
+            "headless-muse-exec-relay".to_owned(),
+            "--muse-bin".to_owned(),
+            harness_bin,
+        ];
+        if in_namespace {
+            command.push("--disable-sandbox".to_owned());
+        }
+        Ok(command)
+    }
+
     /// Relaunch the wrapper the way it was launched (turnover/takeover): under
     /// its systemd unit when one is installed for the agent, otherwise the
     /// detached launch its start used. Existing unit-run agents therefore
     /// keep their supervisor untouched until a deliberate turnover (#1879).
-    fn launch_wrapper(&self, agent_name: &str) -> Result<u32> {
-        // An explicit (re)launch supersedes a recorded stop (#2695).
+    ///
+    /// The caller hands over the lifecycle lock it judged the lane
+    /// under, and this launch is always a relaunch, so a proved unit
+    /// keeps its environment and harness pin. A test's pretended launch
+    /// needs no barrier of its own: it takes no `headless.lock`, pins a
+    /// harness through `save`, which locks nothing, and serves the
+    /// socket before it returns, so the lock simply goes back with the
+    /// answer.
+    pub(super) fn launch_wrapper(&self, agent_name: &str, lock: LifecycleLock) -> Result<u32> {
+        // An explicit (re)launch supersedes a recorded stop (#2695). A
+        // revive wants exactly that: the operator, or restore acting
+        // for a lane that was running at shutdown, asked for this lane
+        // back, and a stop recorded while no wrapper listened must not
+        // make the relaunched wrapper exit at once.
         hcontrol::clear_stop_marker(&self.directory(agent_name)?)
             .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
+        #[cfg(test)]
+        if let Some(launched) = self.fake_launch_wrapper(agent_name) {
+            return launched;
+        }
         let unit_installed = systemd_user_dir()
             .map(|dir| {
                 dir.join(format!("agentctl-headless-{agent_name}.service"))
@@ -1195,16 +2129,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             })
             .unwrap_or(false);
         if unit_installed && systemd_user_available() {
-            self.launch_wrapper_systemd(agent_name)
+            self.launch_wrapper_systemd(agent_name, crate::units::LaunchOrigin::Relaunch, lock)
         } else {
-            self.launch_wrapper_detached(agent_name)
+            self.launch_wrapper_detached(agent_name, lock)
         }
     }
 
-    /// Wait for the wrapper of a unit started directly (`systemctl start` in
-    /// turnover and handback) to open its control socket (#2742): a start
-    /// that reports success before the wrapper can be spoken to is no start.
-    fn wait_for_unit_wrapper(&self, agent_name: &str, unit: &str) -> Result<()> {
+    /// Wait for the wrapper of a unit restarted directly (turnover and
+    /// handback) to open its control socket (#2742): a restart that
+    /// reports success before the wrapper can be spoken to is no start.
+    /// `lock` is the caller's lifecycle lock, given back once the
+    /// wrapper holds `headless.lock`, as every other launch does it.
+    fn wait_for_unit_wrapper(
+        &self,
+        agent_name: &str,
+        unit: &str,
+        lock: LifecycleLock,
+    ) -> Result<()> {
         let directory = self.directory(agent_name)?;
         let socket = hcontrol::socket_path(&directory);
         let owned = unit.to_owned();
@@ -1214,6 +2155,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &format!("stop it with systemctl --user stop {unit}"),
             move || systemd_expected_pid(&owned),
             CONTROL_SOCKET_BACKSTOP,
+            Some((lock, directory.join(wrapper::LOCK_FILE))),
             || systemd_wrapper_exit(unit, &directory),
         )?;
         Ok(())
@@ -1221,7 +2163,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Start `agentctl run-headless NAME` in its own session, logging to the agent directory.
     /// Only behind the explicit detached flag (#1879 D).
-    fn launch_wrapper_detached(&self, agent_name: &str) -> Result<u32> {
+    fn launch_wrapper_detached(&self, agent_name: &str, lock: LifecycleLock) -> Result<u32> {
+        // Every detached path meets this one guard (#3328 review): an
+        // explicit --detached start, which also refuses earlier so no
+        // record stands, and the unitless relaunch a revive, turnover
+        // or handback falls back to.
+        let record = self.load(agent_name)?;
+        if let Some(refusal) = mount_view_slot_refusal(
+            agent_name,
+            record.slot.as_deref(),
+            crate::relay::box_kind(),
+            SlotLaunchForm::Detached,
+        ) {
+            return Err(fail(refusal));
+        }
         let executable = std::env::current_exe()
             .map_err(|error| fail(format!("locate this agentctl: {error}")))?;
         let log_path = self.directory(agent_name)?.join("headless.log");
@@ -1240,6 +2195,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .stdin(std::process::Stdio::null())
             .stdout(log)
             .stderr(log_err);
+        if record.slot.as_deref().is_some_and(|slot| !slot.is_empty()) {
+            // The caller may sit in a cgroup box or carry a stale
+            // identity; either way it isn't this lane's, and a stale
+            // WRKSLOTS_BOX would make wrkslots refuse the wrapper's
+            // first userns spawn (#3328 review). A slotless wrapper
+            // keeps the environment it was launched in, as before.
+            scrub_box_identity(&mut command);
+        }
         // SAFETY: setsid is async-signal-safe and touches no memory of this process.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut command, || {
@@ -1247,7 +2210,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Ok(())
             });
         }
-        let socket = hcontrol::socket_path(&self.directory(agent_name)?);
+        let directory = self.directory(agent_name)?;
+        let socket = hcontrol::socket_path(&directory);
         let mut child = command
             .spawn()
             .map_err(|error| fail(format!("start the headless wrapper: {error}")))?;
@@ -1261,6 +2225,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &format!("kill {pid}, then agentctl stop {agent_name} and start it again"),
             move || Some(pid),
             CONTROL_SOCKET_BACKSTOP,
+            Some((lock, directory.join(wrapper::LOCK_FILE))),
             || wrapper_exit(&mut child, pid, &log_path),
         );
         // The wrapper runs on its own; reap it in the background if it exits while we live.
@@ -1339,7 +2304,61 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         approvals: Option<HeadlessApprovals>,
         terminate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<i32> {
+        self.run_headless_from_box(
+            agent_name,
+            claude_bin,
+            effort,
+            masked_override,
+            tool_preview_lines,
+            approvals,
+            terminate,
+            crate::relay::box_kind(),
+        )
+    }
+
+    /// [`Self::run_headless_with_effort`] with the caller's box named,
+    /// so a test can stand this process in a mount view without
+    /// entering one (#3328 review).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_headless_from_box(
+        &self,
+        agent_name: &str,
+        claude_bin: Option<&Path>,
+        effort: Option<&str>,
+        masked_override: Option<Vec<String>>,
+        tool_preview_lines: Option<usize>,
+        approvals: Option<HeadlessApprovals>,
+        terminate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        caller_box: Option<crate::relay::BoxKind>,
+    ) -> Result<i32> {
         let mut record = self.load(agent_name)?;
+        // Before anything is written or asked (#3328 review): a wrapper
+        // run by hand inside a mount view keeps that view, so a cgroup
+        // lane would run with every slot writable while a userns one
+        // only fails later, inside wrkslots. The refusal therefore
+        // comes ahead of the effort and mask saves below and ahead of
+        // the slot proof, and it leaves the record exactly as it stood.
+        // Only a running slotted headless lane meets it; the checks
+        // below still name every other record in their own words.
+        if record.is_headless() && record.lifecycle == "running" {
+            if let Some(refusal) = mount_view_slot_refusal(
+                agent_name,
+                record.slot.as_deref(),
+                caller_box,
+                SlotLaunchForm::Direct,
+            ) {
+                return Err(fail(refusal));
+            }
+        }
+        // A slotted lane started before the slot schema takes its stamp
+        // now, before the harness spawns (#3328 review). Waiting for
+        // some later save would leave a window in which an older binary
+        // still reads this lane as one it can run unboxed, and a wrapper
+        // that runs for days may not save the record again for as long.
+        if headless_spec_needs_stamp(&record) {
+            stamp_headless_spec(&mut record);
+            self.save(&record)?;
+        }
         if let Some(effort) = effort {
             crate::profiles::validate_effort(&record.harness, effort)?;
             if record.reasoning_effort.as_deref() != Some(effort) {
@@ -1371,11 +2390,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         {
-            let (registry_required, selected, profiles) = crate::profiles::required_env_for_launch(
-                Path::new(&record.cwd),
-                &self.registry,
-                record.profile.as_deref(),
-            )?;
+            let root = self.configuration_root_for_record(&record, true)?;
+            let (registry_required, selected, profiles) =
+                crate::profiles::required_env_at(&root, record.profile.as_deref())?;
             crate::profiles::check_required_env(
                 &record.harness,
                 &crate::profiles::effective_environment(&[]),
@@ -1392,14 +2409,60 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             );
             return Ok(0);
         }
+        // Profile environment never reaches a headless harness (#3328
+        // review), on any lane and not only a slotted one. The CLI
+        // refuses it at start and the loader refuses it on a profile
+        // that declares itself headless, but `--mode headless`
+        // legitimately starts an interactive profile and a profile can
+        // gain entries after the lane started, so neither guard covers
+        // a relaunch. The wrapper would set those entries on the whole
+        // child it spawns, which for a slotted lane is the slot manager
+        // standing outside the box: `LD_PRELOAD` there isn't the lane's
+        // environment at all. A profile that can't be read isn't judged
+        // here, because the argument rendering below refuses a named
+        // profile it can't read in its own words. The Muse ultra gate
+        // agentctl synthesizes isn't profile environment and stays.
+        let launch_profile = self.profile_for_record(&record);
+        if let Some(profile) = launch_profile
+            .as_ref()
+            .filter(|profile| !profile.environment.is_empty())
+        {
+            let names: Vec<&str> = profile
+                .environment
+                .iter()
+                .filter_map(|entry| entry.split_once('=').map(|(name, _)| name))
+                .collect();
+            return Err(fail(format!(
+                "launch profile {:?} carries environment entries ({}), which don't apply to \
+                 headless agent {agent_name:?}; refusing to run its wrapper with them, since \
+                 the wrapper would set them on the whole child it spawns, slot manager \
+                 included. Drop the entries from the profile, or start the lane from a \
+                 headless profile that passes harness options with --harness-arg",
+                profile.name,
+                names.join(", ")
+            )));
+        }
         let session = record.headless_session()?;
+        // #3328: re-prove the recorded slot through the slot manager
+        // before the wrapper exists, so a gone, moved or unmounted slot
+        // refuses this launch by name instead of starting a harness in a
+        // bare mount point — at boot especially, where the unit has no
+        // ordering against restore.
+        let slot = self.recorded_headless_slot(&record)?;
+        let masked = self.effective_masked_paths(&record);
+        if let Some(refusal) = masked_slot_refusal(&record.harness, slot.is_some(), &masked) {
+            return Err(fail(refusal));
+        }
+        // A userns slot box and a mask namespace withhold the same
+        // launcher step, so either one wants Muse's runtime form.
+        let in_namespace =
+            slot.as_ref().is_some_and(|slot| slot.isolation == "userns") || !masked.is_empty();
         let directory = self.directory(agent_name)?;
         let mut config =
             wrapper::WrapperConfig::new(agent_name, &directory, Path::new(&record.cwd), &session);
+        let mut named = config.command[0].clone();
         if let Some(adapter) = hl::adapter::adapter_for(&record.harness) {
-            if claude_bin.is_none() {
-                config.command = vec![adapter.default_binary().to_owned()];
-            }
+            named = adapter.default_binary().to_owned();
             config.tool_preview_lines = adapter.preview_lines();
             config.config_directory = adapter.config_directory();
             config.adapter = adapter;
@@ -1415,18 +2478,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .and_then(hl::muse::Transport::parse);
         if recorded_transport == Some(hl::muse::Transport::Exec) {
             let relay = hl::muse::MuseHarness::exec();
-            if claude_bin.is_none() {
-                config.command = vec![relay.default_binary().to_owned()];
-            }
-            let harness_bin = config.command[0].clone();
-            let executable = std::env::current_exe()
-                .map_err(|error| fail(format!("locate this agentctl: {error}")))?;
-            config.command = vec![
-                executable.display().to_string(),
-                "headless-muse-exec-relay".to_owned(),
-                "--muse-bin".to_owned(),
-                harness_bin,
-            ];
+            named = relay.default_binary().to_owned();
             config.tool_preview_lines = relay.preview_lines();
             config.config_directory = relay.config_directory();
             config.adapter = std::sync::Arc::new(relay);
@@ -1435,37 +2487,45 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // Spawn the launcher as given (#1221 follow-up): canonicalising
             // a symlink to the launcher script is fine, but never resolve
             // past it, so its environment setup runs. The wrapper pins the
-            // post-exec identity after it execs the real binary.
+            // post-exec identity after it execs the real binary. The
+            // override names this lane's harness or it refuses (#3328
+            // review), and it joins the command the transport needs
+            // rather than replacing it.
             let launcher = claude::canonical_launcher_path(bin).map_err(fail)?;
-            config.command = vec![launcher.display().to_string()];
+            if let Some(refusal) = harness_binary_refusal(&record.harness, bin, &launcher) {
+                return Err(fail(refusal));
+            }
+            named = launcher.display().to_string();
         }
+        config.command = self.headless_harness_command(&record, &named, in_namespace)?;
         config.arguments =
             self.rendered_launch_arguments(&record, declared_arguments(&record), agent_name)?;
         // Masked paths (#2163): wrap the harness command so the wrapper's
         // harness, its MCP children and every restart spawn inside the
         // mask namespace with the real uid/gid. An empty list leaves the
         // command exactly as before.
-        let masked = self.effective_masked_paths(&record);
         record.masked_paths = masked.clone();
         if !masked.is_empty() {
             // #3036: the record keeps the declared spellings; a missing,
             // file or root mask refuses by name before a wrapper spawns.
             let prepared = crate::masked::prepare_masked_paths(&masked).map_err(fail)?;
-            // Muse's launcher dies setting its effective UID to root in a
-            // namespace with no inner root (#2163, as in a slot box): run
-            // its runtime directly; the mask is the sandbox.
-            if record.harness == "muse" {
-                if let Some(runtime) =
-                    crate::harness::muse::boxed_runtime(std::path::Path::new(&config.command[0]))
-                {
-                    config.command[0] = runtime.display().to_string();
-                    config.arguments =
-                        crate::harness::muse::boxed_arguments(config.arguments.clone());
-                }
-            }
             config.command = crate::masked::wrap_command(&prepared, config.command);
         }
-        config.unset_env = self.profile_unset_env(&record);
+        // #3328 headless-slot-box: the slot box goes outside the mask, as
+        // it does in a pane, and it wraps only the harness command. The
+        // wrapper itself stays out here with the queue, the control
+        // socket and the event log, which a slot box binds read-only.
+        // `wrkslots run` execs, so the harness keeps the pid and process
+        // group the wrapper spawns and speaks its protocol over the same
+        // pipes; every restart, relaunch and console override respawns
+        // this command and lands in the same slot.
+        if let Some(slot) = &slot {
+            config.command = self.boxed_headless_command(&record, slot, config.command)?;
+        }
+        // A wrapper run by hand wasn't spawned by anyone who could
+        // scrub it, so its own spawn drops the caller's box identity
+        // beside the profile's list (#3328 review).
+        config.unset_env = boxed_unset_env(self.profile_unset_env(&record), slot.is_some());
         // #1822 (coordb): a wrapper (re)launch — run-headless, restart,
         // revive — refuses when the recorded harness args lack the bypass.
         if record.harness == "claude" {
@@ -1475,19 +2535,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &config.arguments,
             )?;
         }
-        // The recorded launch environment, re-read from the launch profile by name
-        // (#1412 revive-profile-env); a headless record that names no profile and
-        // recorded no names carries none, as its first launch did.
-        if let Some(profile_name) = record.profile.as_deref() {
-            if let Ok(root) =
-                crate::profiles::configuration_root(Path::new(&record.cwd), &self.registry, false)
-            {
-                if let Ok((_, profiles)) = crate::profiles::load_profiles(&root, false) {
-                    if let Some(profile) = profiles.get(profile_name) {
-                        config.environment = Self::relaunch_environment(&record, profile);
-                    }
-                }
-            }
+        // What agentctl itself synthesizes for the profile it already
+        // read at the record's root: the Muse ultra gate (#1216), and
+        // nothing the profile declares, which the refusal above has
+        // already turned away. A record that names no profile carries
+        // none, as its first launch did.
+        if let Some(profile) = &launch_profile {
+            config.environment = Self::relaunch_environment(&record, profile);
         }
         // Transcript lookups must follow the environment the harness is
         // actually launched with (#2668 review): the profile launch_env /
@@ -1505,11 +2559,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // the command line names one. A profile file that cannot be read
         // leaves the built-in default: an agent is never left waiting
         // because its configuration is broken.
-        let policy = crate::profiles::permission_policy(
-            Path::new(&record.cwd),
-            &self.registry,
-            record.profile.as_deref(),
-        )
+        let policy = self
+            .configuration_root_for_record(&record, true)
+            .and_then(|root| {
+                crate::profiles::permission_policy_at(&root, record.profile.as_deref())
+            })
         .unwrap_or_else(|error| {
             eprintln!(
                 "agentctl: agent {agent_name:?}: permission policy unreadable ({error}); prompts are denied at once"
@@ -1533,10 +2587,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             config.approvals = false;
             config.approval_timeout = Duration::ZERO;
         }
+        // #3328: each spawned harness binds as its slot's owner on a
+        // thread of its own, so a slow registry lock never stalls the
+        // queue this wrapper drains.
+        let (slot_bind_tx, slot_bind_rx) = if slot.is_some() {
+            let (tx, rx) = std::sync::mpsc::channel::<u32>();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let hooks = RecordIdentity {
             manager: self,
             name: agent_name.to_owned(),
             token: record.token.clone(),
+            slot_binds: slot_bind_tx,
+            slot_bind_sent: Mutex::new(None),
         };
         // #1973: the wrapper ensures its own console tab, so every path that starts
         // or restarts it (the systemd unit's ExecStart/Restart, restore, revive,
@@ -1547,6 +2612,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let viewer_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let expected_token = record.token.clone();
         let result = std::thread::scope(|scope| {
+            if let (Some(slot), Some(binds)) = (&slot, slot_bind_rx) {
+                let bind_stop = viewer_stop.clone();
+                let bind_token = expected_token.clone();
+                scope.spawn(move || {
+                    // Short slices, so a stopping wrapper is never held
+                    // up by a bind still waiting for its box.
+                    loop {
+                        if bind_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        match binds.recv_timeout(Duration::from_millis(200)) {
+                            Ok(pid) => {
+                                self.bind_headless_slot_owner(
+                                    agent_name,
+                                    &bind_token,
+                                    slot,
+                                    pid,
+                                    &bind_stop,
+                                );
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                });
+            }
             let viewer_stop_thread = viewer_stop.clone();
             let terminate_thread = terminate.clone();
             scope.spawn(move || {
@@ -1608,6 +2699,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             });
             let result = wrapper::run(config, terminate, &hooks);
             viewer_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            // The queue is no longer this process's: the lock dropped
+            // inside `wrapper::run`, and only a bind already asked of
+            // wrkslots can keep the scope's join waiting. A restart's
+            // SIGTERM ends that lingering process at once instead of
+            // spending the unit's stop timeout on a flag nobody reads.
+            restore_default_signals(&[libc::SIGTERM, libc::SIGINT]);
             result
         });
         result
@@ -1771,11 +2868,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 push(record.resolved_model.clone());
                 push(record.model.clone());
                 if let Some(profile_name) = record.profile.as_deref() {
-                    if let Ok(root) = crate::profiles::configuration_root(
-                        Path::new(&record.cwd),
-                        &self.registry,
-                        false,
-                    ) {
+                    if let Ok(root) = self.configuration_root_for_record(&record, false) {
                         if let Ok((_, profiles)) = crate::profiles::load_profiles(&root, false) {
                             for profile in profiles.values() {
                                 if profile.harness == record.harness {
@@ -1826,7 +2919,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ) -> Result<Vec<String>> {
         // The renderer fails closed on a profile that cannot be read
         // (#2994), as every real launch does.
-        self.render_relaunch_arguments(record, arguments, true)
+        let arguments = self.render_relaunch_arguments(record, arguments, true)?;
+        // The namespace half lives here, with the rest of the rendering
+        // (#3328 review): a console /model or /effort sends these fresh
+        // arguments to a running wrapper, and rendering them anywhere
+        // else put Muse's own shell sandbox back on inside the box
+        // that replaced it. The recorded isolation is enough, because
+        // run-headless refuses a slot whose isolation moved.
+        let in_namespace = (record.slot.as_deref().is_some_and(|slot| !slot.is_empty())
+            && record.slot_isolation.as_deref() == Some("userns"))
+            || !self.effective_masked_paths(record).is_empty();
+        Ok(if in_namespace && record.harness == "muse" {
+            crate::harness::muse::boxed_arguments(arguments)
+        } else {
+            arguments
+        })
     }
 
     /// Relaunch a headless agent's wrapper with its rendered arguments.
@@ -2682,35 +3789,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(result)
     }
 
-    /// Stop a headless agent's wrapper cleanly, wait for it to exit, and archive the record
-    /// with its queue and event log. Nothing is signalled here: the wrapper ends its own harness
-    /// and the leftover writers of its own Linux session, and a stop that would end the process
-    /// running it is refused ([`stop_would_end_caller`]).
-    pub(super) fn retire_headless(
+    /// Every refusal a headless stop can make before its first side
+    /// effect, with the slot plan and whether a wrapper answered.
+    ///
+    /// Handover asks this before it designates (#3328 review), so the
+    /// two can't drift: a takeover mark, a blocked or unusable slot
+    /// plan, and a stop that would end the caller all refuse while the
+    /// old coordinator is still designated and running. The stop then
+    /// judges them again under its own lifecycle lock, which is the
+    /// answer that counts.
+    pub(super) fn headless_stop_guards(
         &self,
-        record: AgentRecord,
+        record: &AgentRecord,
         options: &StopOptions,
-    ) -> Result<Value> {
+    ) -> Result<(Option<SlotJudgement>, Option<KeptSlot>, bool)> {
         let name = record.name.clone();
         if options.retire_dead_adoption
+            || options.retire_dead_native
             || options.recover_legacy_adoption
             || options.expected_record_sha256.is_some()
             || options.skip_cloud_halt
         {
             return Err(fail(
-                "adoption recovery and --skip-cloud-halt do not apply to headless agents",
+                "adoption recovery, dead-native retirement and --skip-cloud-halt do not apply to headless agents",
             ));
         }
-        if options
-            .expected_token
-            .as_deref()
-            .is_some_and(|expected| !super::token_matches(expected, &record.token))
-        {
-            return Err(fail(format!(
-                "agent {name:?} was replaced before this operation"
-            )));
-        }
-        if let Some(marker) = takeover_marker(&record) {
+        Self::check_stop_token(&name, record, options)?;
+        if let Some(marker) = takeover_marker(record) {
             if marker["state"] == "turnover" {
                 return Err(fail(format!(
                     "agent {name:?} is turning over to a fresh session; rerun agentctl turnover {name} to finish it first"
@@ -2723,9 +3828,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let directory = self.directory(&name)?;
         let socket = hcontrol::socket_path(&directory);
+        // The slot gate (#3328), placed between the cheap record guards
+        // above and the first side effect below: a replaced token or a
+        // takeover refuses at once rather than behind a judgement that
+        // may take minutes, while a blocked slot — a live lane's own
+        // boxed harness counts as live-processes, exactly as a pane
+        // does, so --keep-slot is the ordinary teardown — or an
+        // unusable stop.json refuses with the wrapper never asked to
+        // stop and no stop marker written. The caller check stays
+        // below, beside the ask it guards, so the judgement's minutes
+        // can't stale the wrapper identity it proved.
+        let (slot_judgement, kept_slot) = self.slot_stop_plan(&name, record, options.keep_slot)?;
         // The wrapper ends leftover writers of its session when it stops; never let that reach
         // the process running this command (#778 agentctl-stop-kills-caller).
+        let mut wrapper_answered = false;
         if let Ok(status) = hcontrol::request(&socket, &json!({"op": "status"}), CONTROL_TIMEOUT) {
+            wrapper_answered = true;
             let session = record.headless_session()?;
             let caller = wrapper::process_chain(std::process::id());
             if let Some(reason) = stop_would_end_caller(&status, &session, &caller) {
@@ -2734,6 +3852,74 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
+        Ok((slot_judgement, kept_slot, wrapper_answered))
+    }
+
+    /// Refuse while a harness a previous wrapper started still runs.
+    ///
+    /// Archiving beside it would leave a live writer of the session
+    /// with no record naming it, and a kept slot makes that worse:
+    /// wrkslots isn't consulted there, so nothing else counts the
+    /// orphan's processes, while the slot's next lane inherits a box
+    /// somebody is still working in. Handover and emergency turnover
+    /// both choose keep-slot on their own, so this can't be a check
+    /// only the plain stop makes. Nothing is signalled here, as
+    /// nowhere else in a stop.
+    fn refuse_live_orphan_harness(name: &str, directory: &Path) -> Result<()> {
+        match wrapper::live_previous_harness(directory) {
+            Some(pid) => Err(fail(format!(
+                "refusing to stop {name:?}: the harness a previous wrapper started                  (pid {pid}) is still running without its wrapper, so archiving the                  record would leave a live writer of the session that nothing names;                  the record is unchanged. Stop process {pid} first, then rerun the stop"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a headless stop can run, for a handover that hasn't
+    /// designated anything yet (#3328 review).
+    ///
+    /// The stop's own guards come first, then the archive it would
+    /// only reach after the wrapper exited, then the wrapper's state.
+    /// A blocked wrapper — a silent socket under a held lock, another
+    /// session serving, an answer nothing can use — refuses here even
+    /// though the stop would retry it, because a designation shouldn't
+    /// move on the hope that a wrapper which won't speak will stop.
+    /// The orphan is asked about only when no wrapper answers, since a
+    /// live wrapper's own harness stands in `harness.json` too.
+    pub(super) fn headless_stop_preflight(
+        &self,
+        record: &AgentRecord,
+        options: &StopOptions,
+    ) -> Result<()> {
+        self.headless_stop_guards(record, options)?;
+        self.archive_destination(record)?;
+        let directory = self.directory(&record.name)?;
+        match wrapper_state_at(record, &directory) {
+            WrapperState::Alive(_) => Ok(()),
+            WrapperState::Blocked(reason) => Err(fail(format!(
+                "refusing to stop {:?}: {reason}; the record is unchanged",
+                record.name
+            ))),
+            WrapperState::Dead => Self::refuse_live_orphan_harness(&record.name, &directory),
+        }
+    }
+
+    /// Stop a headless agent's wrapper cleanly, wait for it to exit, and archive the record
+    /// with its queue and event log. Nothing is signalled here: the wrapper ends its own harness
+    /// and the leftover writers of its own Linux session, and a stop that would end the process
+    /// running it is refused ([`stop_would_end_caller`]). A slotted lane retires under the
+    /// interactive slot contract (#3328 headless-slot-box): wrkslots judges the slot before
+    /// the wrapper is asked anything and removes it after archival, while `--keep-slot`
+    /// consults nothing and records the slot awaiting a coordinator.
+    pub(super) fn retire_headless(
+        &self,
+        record: AgentRecord,
+        options: &StopOptions,
+    ) -> Result<Value> {
+        let name = record.name.clone();
+        let (mut slot_judgement, kept_slot, wrapper_answered) =
+            self.headless_stop_guards(&record, options)?;
+        let directory = self.directory(&name)?;
+        let socket = hcontrol::socket_path(&directory);
         // #2695: an unanswered stop is retried, and with no wrapper listening the stop
         // is recorded so a wrapper started later (e.g. by its unit) cannot relaunch the
         // harness of an agent being retired.
@@ -2759,18 +3945,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             std::thread::sleep(Duration::from_millis(200));
         };
+        // This stop holds the wrapper lock now, so no wrapper can be
+        // the one running what `harness.json` names. Every headless
+        // stop asks, kept slot or not, and it asks before the clean
+        // slot is judged again: an orphan is the refusal a person
+        // needs, not a blockers list it happens to appear in.
+        Self::refuse_live_orphan_harness(&name, &directory)?;
+        if slot_judgement.is_some() && wrapper_answered {
+            // A clean verdict beside a live wrapper means its harness
+            // stood in restart backoff, and the backoff can end while
+            // the stop is being asked (#3328 review): the respawned
+            // harness binds as the slot's owner, moves the generation
+            // the removal must match, and may leave work or processes
+            // the first judgement never saw. Judge again now that this
+            // stop holds the wrapper lock and nothing can respawn, so
+            // the removal consumes a verdict about the slot as it
+            // stands. A refusal here leaves the record unarchived.
+            slot_judgement = self.assert_slot_retireable(&record).map_err(|error| {
+                fail(format!(
+                    "{error}; the wrapper of {name:?} has stopped and its record is                      unchanged, so rerun the stop once the slot is clear, or stop it                      with --keep-slot"
+                ))
+            })?;
+        }
         let pinned = self.pinned_agent_directory(&name)?;
         let initial = self.managed_record_snapshot(&pinned, &record.token)?;
         let (_archive, destination) = self.archive_destination(&initial.record)?;
         let mut stopped = initial.record;
         // #2731: mirror the wrapper session under the identity lock,
         // with the same conflict and duplicate guards as any stop.
-        let _identity_lock = if stopped.native_session.is_none() {
+        let identity_lock = if stopped.native_session.is_none() {
             Some(self.identity_lock()?)
         } else {
             None
         };
-        if _identity_lock.is_some()
+        if identity_lock.is_some()
             && self
                 .managed_record_snapshot(&pinned, &record.token)?
                 .content
@@ -2807,7 +4015,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(warning) = native_session_warning {
             result["native_session_warning"] = json!(warning);
         }
-        Ok(result)
+        // Archival ends the session claim, so the identity lock goes
+        // before the slot does, as the ordinary pane paths drop it: a
+        // removal subprocess may run for an hour, and no other lane's
+        // capture should wait behind it. The result already names the
+        // archive a kept stop records slot_kept in (#3328).
+        drop(identity_lock);
+        self.remove_slot_after_retire(&name, slot_judgement, result, kept_slot)
     }
 }
 
@@ -3040,6 +4254,7 @@ mod tests {
                 "stop it",
                 || None,
                 Duration::from_secs(60),
+                None,
                 || None,
             )
         });
@@ -3076,6 +4291,7 @@ mod tests {
             "stop it",
             move || Some(pid),
             Duration::from_secs(60),
+            None,
             || wrapper_exit(&mut child, pid, &log_path),
         )
         .unwrap_err();
@@ -3132,6 +4348,7 @@ mod tests {
                 }
             },
             Duration::from_secs(60),
+            None,
             || None,
         )
         .unwrap();
@@ -3157,6 +4374,7 @@ mod tests {
             "stop it",
             || Some(0),
             Duration::from_secs(60),
+            None,
             || {
                 (answered.load(std::sync::atomic::Ordering::SeqCst) > 0)
                     .then(|| "the wrapper is gone".to_owned())
@@ -3166,6 +4384,88 @@ mod tests {
         assert!(error.to_string().contains("the wrapper is gone"), "{error}");
         assert!(answered.load(std::sync::atomic::Ordering::SeqCst) > 0);
         drop(server);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_launch_barrier_holds_lifecycle_until_the_wrapper_holds_its_own_lock() {
+        // #3328 review: two launches that both judged a lane dead used
+        // to meet nowhere, because the lifecycle lock went down before
+        // the unit was written and restarted. The wait now holds it
+        // while the socket stays silent, and gives it back as soon as
+        // `headless.lock` stands held — before the socket answers, so
+        // the spawn hook isn't starved either.
+        let dir =
+            std::env::temp_dir().join(format!("agentctl-ctlsocket-barrier-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lifecycle_path = dir.join("lead.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lifecycle_path)
+            .unwrap();
+        file.try_lock_exclusive().unwrap();
+        let mut files = HeldLocks::default();
+        files.push(file);
+        let lock = LifecycleLock { _files: files };
+        let lock_file = dir.join(wrapper::LOCK_FILE);
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&probes);
+        let socket = hcontrol::socket_path(&dir);
+        let waiter = std::thread::spawn(move || {
+            wait_for_control_socket(
+                &socket,
+                "the fake wrapper",
+                "stop it",
+                || None,
+                Duration::from_secs(120),
+                Some((lock, lock_file)),
+                move || {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    None
+                },
+            )
+        });
+        // Every step waits on the condition itself, with a generous
+        // backstop, because a loaded host is exactly when these probes
+        // take longest. Nothing here sleeps a window into being.
+        let until = |what: &str, condition: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !condition() {
+                assert!(Instant::now() < deadline, "{what} never happened");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("a silent probe", &|| {
+            probes.load(std::sync::atomic::Ordering::SeqCst) > 0
+        });
+        assert!(
+            crate::lock_wait::holder_of(&lifecycle_path).is_some(),
+            "the wait gave the lifecycle lock back beside a silent socket"
+        );
+
+        // The wrapper claims its lock, well before it serves anything,
+        // as `wrapper::run` does after the slot proof.
+        let held = wrapper::try_lock(&dir).unwrap().expect("headless lock");
+        until("the barrier to open", &|| {
+            crate::lock_wait::holder_of(&lifecycle_path).is_none()
+        });
+        assert!(
+            !waiter.is_finished(),
+            "the wait ended before the socket answered"
+        );
+
+        let (sender, receiver) = hcontrol::channel();
+        hcontrol::serve(&hcontrol::socket_path(&dir), sender, |request| request).unwrap();
+        std::thread::spawn(move || {
+            while let Ok(request) = receiver.recv() {
+                let _ = request.reply.send(json!({"ok": true}));
+            }
+        });
+        waiter.join().unwrap().unwrap();
+        drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3293,5 +4593,169 @@ mod tests {
         }
         let bare = control_error("lead", "status", &json!({"ok": false, "error": "nope"}));
         assert_eq!(bare, "lead: the wrapper refused status: nope");
+    }
+
+    #[test]
+    fn a_unit_relaunch_restarts_and_names_a_refusal() {
+        // #3328 review: start (and enable --now) no-ops beside a main
+        // process still joining a slot-owner bind, so every relaunch
+        // path goes through this one restart.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "agentctl-unit-restart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls");
+        let fake = dir.join("systemctl");
+        fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\nif [ -e {:?} ]; then echo 'unit is masked' >&2; exit 5; fi\n",
+                log.display().to_string(),
+                dir.join("refuse").display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = fake.display().to_string();
+        restart_unit_with(
+            &program,
+            "agentctl-headless-lead.service",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&log).unwrap(),
+            "--user restart agentctl-headless-lead.service\n"
+        );
+        fs::write(dir.join("refuse"), "").unwrap();
+        let error = restart_unit_with(
+            &program,
+            "agentctl-headless-lead.service",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(error, "unit is masked");
+        // The bound spends the unit's whole stop timeout and more.
+        assert!(UNIT_RESTART_TIMEOUT > Duration::from_secs(120));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_slotted_lane_refuses_a_mount_view_by_name() {
+        // #3328 review: setsid keeps the caller's namespace and so
+        // does standing there yourself, so only the unit launches a
+        // slotted lane from inside a box. Each form names its own
+        // remedy, since dropping --detached means nothing to a
+        // wrapper somebody ran by hand.
+        for caller in [
+            crate::relay::BoxKind::Coordinator,
+            crate::relay::BoxKind::Slot,
+        ] {
+            for (form, remedy) in [
+                (SlotLaunchForm::Detached, "drop --detached"),
+                (SlotLaunchForm::Direct, "systemd user unit"),
+                (SlotLaunchForm::Takeover, "handback lead"),
+            ] {
+                let refusal = mount_view_slot_refusal("lead", Some("lane1"), Some(caller), form)
+                    .expect("refused");
+                assert!(refusal.contains("lane1"), "{refusal}");
+                assert!(refusal.contains(remedy), "{refusal}");
+                assert!(refusal.contains("mount view"), "{refusal}");
+            }
+            let detached = mount_view_slot_refusal(
+                "lead",
+                Some("lane1"),
+                Some(caller),
+                SlotLaunchForm::Detached,
+            )
+            .expect("refused");
+            assert!(
+                detached.contains("install-units --headless lead"),
+                "{detached}"
+            );
+            let direct = mount_view_slot_refusal(
+                "lead",
+                Some("lane1"),
+                Some(caller),
+                SlotLaunchForm::Direct,
+            )
+            .expect("refused");
+            assert!(
+                direct.contains("install-units --headless lead") && !direct.contains("setsid"),
+                "{direct}"
+            );
+        }
+        // The host and a cgroup caller built no view; a slotless lane
+        // keeps the launch it always had.
+        assert!(
+            mount_view_slot_refusal("lead", Some("lane1"), None, SlotLaunchForm::Direct).is_none()
+        );
+        assert!(mount_view_slot_refusal(
+            "lead",
+            None,
+            Some(crate::relay::BoxKind::Coordinator),
+            SlotLaunchForm::Direct
+        )
+        .is_none());
+        assert!(mount_view_slot_refusal(
+            "lead",
+            Some(""),
+            Some(crate::relay::BoxKind::Coordinator),
+            SlotLaunchForm::Direct
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn a_harness_override_belonging_to_another_harness_refuses() {
+        // #3328 review: the flag keeps its name, so belonging is the
+        // check. A renamed copy proves nothing and stays allowed.
+        let muse = Path::new("/opt/bin/muse");
+        assert!(harness_binary_refusal("muse", muse, muse).is_none());
+        assert!(harness_binary_refusal("muse", muse, Path::new("/opt/muse/muse.real")).is_none());
+        let refusal = harness_binary_refusal(
+            "muse",
+            Path::new("/opt/bin/claude"),
+            Path::new("/opt/bin/claude"),
+        )
+        .expect("refused");
+        assert!(refusal.contains("claude binary"), "{refusal}");
+        assert!(refusal.contains("records the muse"), "{refusal}");
+        // A symlink named for one harness that lands on another's
+        // binary refuses on the canonical spelling.
+        assert!(harness_binary_refusal(
+            "pi",
+            Path::new("/opt/bin/pi"),
+            Path::new("/opt/bin/claude")
+        )
+        .is_some());
+        assert!(harness_binary_refusal(
+            "claude",
+            Path::new("/opt/bin/pi"),
+            Path::new("/opt/bin/pi")
+        )
+        .is_some());
+        assert!(harness_binary_refusal(
+            "muse",
+            Path::new("/opt/bin/my-harness"),
+            Path::new("/opt/bin/my-harness")
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn masked_paths_refuse_a_claude_slot_and_nothing_else() {
+        let masked = vec!["/off/limits".to_owned()];
+        let refusal = masked_slot_refusal("claude", true, &masked).expect("refused");
+        assert!(refusal.contains("user namespace"), "{refusal}");
+        assert!(masked_slot_refusal("claude", true, &[]).is_none());
+        assert!(masked_slot_refusal("claude", false, &masked).is_none());
+        assert!(masked_slot_refusal("muse", true, &masked).is_none());
     }
 }

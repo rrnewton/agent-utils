@@ -52,6 +52,8 @@ struct Cli {
     ///
     /// The change is a real one, and it happens before the registry is resolved, so discovery,
     /// a relative --registry, --cwd . and a brief file all agree about where the command runs.
+    /// A profile's write_sandbox derivation and a relative AGENTCTL_WRKSLOTS_BIN are judged
+    /// from there too, so -C into a slot boxes the lane to that slot.
     /// It applies to every command, quickstart included, and the change happens before the
     /// parser runs, so a directory that can't be entered is named instead of --help,
     /// --version or a parse error about some later word, as `git -C /nope --help` has it. A word
@@ -190,7 +192,7 @@ enum Commands {
     Promote(Promote),
     /// Bring the coordinator team back after the host restarts: remount slot images, wait for Herdr, start the early units, revive the coordinator and then every dead agent from its launch spec, managers before the agents they manage, register the coordinator's new pane in other registries, start the late configured units, and queue one recovery notice. Idempotent; writes a JSON report for the boot
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl restore --dry-run\n  agentctl --registry ~/project/.agentctl restore --boot\n\nConfiguration is REGISTRY/restore.json (schema agentctl-restore/v1): coordinator (default: the\nregistry's designated coordinator; when both are set and disagree, restore.json wins and the report\nsays so under designation_problem), also_registered\n([{registry, name}]), early_units (optional user units reset and started right after the Herdr wait and any herdr_unit start, before any revive, recorded under early_units; name only a unit that tolerates dead lanes), units (user units started after the agents), exclude (names to leave alone), agents (an optional pinned desired-state list: when present, only those agents plus the coordinator are restored; when absent, the desired set is registry-derived — every record that was running at shutdown, stopped records skipped, an undecidable record refused with its evidence; the report names the choice under desired_state_source), resume_brief (an optional template queued once per revived or promoted lane under a per-epoch message ID (the boot's first 8 characters, plus a short hash of the full boot and user manager when known; the coordinator notice, bridge summary and catch-ups share the key), recorded in resume_briefs; variables only {{boot_id}}, {{boot_time}}, {{finished_at}}, {{agent}}, {{coordinator}}, {{slot}}, {{slot_outcome}}, {{report}} — an unknown variable refuses the config; absent or blank means no briefs. Suggested text: \"[agentctl restore] {{agent}}: restore ran for this epoch (boot {{boot_id}}, kernel boot at Unix time {{boot_time}}; restore finished at {{finished_at}}). Slot {{slot}}: {{slot_outcome}}. Check wrkslots status and your slot tip against your notes, restart only the step the restart interrupted, and leave earlier admission tickets to their reaper — never delete them by hand. Coordinator: {{coordinator}}. Report: {{report}}.\"), startup_delay_seconds (default 20), herdr_wait_seconds (default 300),\nreport_dir (default REGISTRY/restore/reports; reports at the old REGISTRY/restore-reports and REGISTRY/agents/restore-reports locations are still read until 2027-02-12, and restore --migrate-reports moves them, previewing unless --apply), duties, herdr_unit, timers, bare_shell_grace_seconds, close_bare_shells, daily_turnover_source_max_age_seconds (watch settings whose home is REGISTRY/watch.json, loaded when the watch starts and by restore at boot, which starts herdr_unit and follows the tab duty, the bare-shell switch and the grace; a key in both files is refused, and restore --migrate-watch-settings moves keys still here, previewing unless --apply), certificate_file, certificate_fetch and certificate_wait_seconds (default herdr_wait_seconds; restore waits for a usable certificate, then revives nothing and names the fetch), and scheduled ([{name, on_calendar, command}], rendered as persistent timer units by install-units --scheduled).\nThe slot manager is AGENTCTL_WRKSLOTS_BIN, then profiles.json \"wrkslots\", then the team folder's bin/wrkslots (PATH is never consulted); restore runs\n`wrkslots image status` once per wrkslots project (the restore project and every distinct project recorded by a slotted agent; each result is in slot_images_by_project, with the restore project's row also in slot_images), before any agent starts, so image-backed slots are mounted.\nA completed restore for this epoch (the kernel boot plus the user manager's identity; a user-manager restart begins a new epoch in the same boot) makes a rerun replay the recorded report (action already-restored, replayed true, naming the replayed report and epoch) and exit by that recorded class, unless --force. Exit 0 when\nthe restore completed with no refusal; 74 when it completed except for refused lanes (named in\nthe report's refused_lanes; not a failure a boot unit should retry); 75 otherwise. Every step\nand refusal is in the report."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl restore --dry-run\n  agentctl --registry ~/project/.agentctl restore --boot\n\nConfiguration is REGISTRY/restore.json (schema agentctl-restore/v1): coordinator (default: the\nregistry's designated coordinator; when both are set and disagree, restore.json wins and the report\nsays so under designation_problem), also_registered\n([{registry, name}]), early_units (optional user units reset and started right after the Herdr wait and any herdr_unit start, before any revive, recorded under early_units; name only a unit that tolerates dead lanes), units (user units started after the agents), exclude (names to leave alone), agents (an optional pinned desired-state list: when present, only those agents plus the coordinator are restored; when absent, the desired set is registry-derived — every record that was running at shutdown, stopped records skipped, an undecidable record refused with its evidence; the report names the choice under desired_state_source), resume_brief (an optional template queued once per revived or promoted lane under a per-epoch message ID (the boot's first 8 characters, plus a short hash of the full boot and user manager when known; the coordinator notice, bridge summary and catch-ups share the key), recorded in resume_briefs; variables only {{boot_id}}, {{boot_time}}, {{finished_at}}, {{agent}}, {{coordinator}}, {{slot}}, {{slot_outcome}}, {{report}} — an unknown variable refuses the config; absent or blank means no briefs. Suggested text: \"[agentctl restore] {{agent}}: restore ran for this epoch (boot {{boot_id}}, kernel boot at Unix time {{boot_time}}; restore finished at {{finished_at}}). Slot {{slot}}: {{slot_outcome}}. Check wrkslots status and your slot tip against your notes, restart only the step the restart interrupted, and leave earlier admission tickets to their reaper — never delete them by hand. Coordinator: {{coordinator}}. Report: {{report}}.\"), startup_delay_seconds (default 20), herdr_wait_seconds (default 300),\nreport_dir (default REGISTRY/restore/reports; reports at the old REGISTRY/restore-reports and REGISTRY/agents/restore-reports locations are still read until 2027-02-12, and restore --migrate-reports moves them, previewing unless --apply), duties, herdr_unit, timers, bare_shell_grace_seconds, close_bare_shells, daily_turnover_source_max_age_seconds (watch settings whose home is REGISTRY/watch.json, loaded when the watch starts and by restore at boot, which starts herdr_unit and follows the tab duty, the bare-shell switch and the grace; a key in both files is refused, and restore --migrate-watch-settings moves keys still here, previewing unless --apply), certificate_file, certificate_fetch and certificate_wait_seconds (default herdr_wait_seconds; restore waits for a usable certificate, then revives nothing and names the fetch), and scheduled ([{name, on_calendar, command}], rendered as persistent timer units by install-units --scheduled).\nEach lane's slot manager is AGENTCTL_WRKSLOTS_BIN, then the manager its own record pins, then profiles.json \"wrkslots\", then the team folder's bin/wrkslots (PATH is never consulted), so a lane started from a shell-only variable still remounts, holds and transfers through its pin; restore runs\n`wrkslots image status` once per wrkslots project and manager (the restore project and every distinct project recorded by a slotted agent; each result is in slot_images_by_project, naming its wrkslots, with the restore project's first row also in slot_images), before any agent starts, so image-backed slots are mounted.\nA completed restore for this epoch (the kernel boot plus the user manager's identity; a user-manager restart begins a new epoch in the same boot) makes a rerun replay the recorded report (action already-restored, replayed true, naming the replayed report and epoch) and exit by that recorded class, unless --force. Exit 0 when\nthe restore completed with no refusal; 74 when it completed except for refused lanes (named in\nthe report's refused_lanes; not a failure a boot unit should retry); 75 otherwise. Every step\nand refusal is in the report."
     )]
     Restore(Restore),
     /// Restore every team named by a teams file and/or repeated --registry filters, in order, in one deterministic host command: bounded wait for each registry's configured user certificate, then that registry's own `restore`, then one aggregated JSON report and one per-agent table. With no --config and no --registry it is a usage error: there is no host-wide discovery
@@ -281,7 +283,7 @@ enum Commands {
     RetireStaleRegistration(RetireStaleRegistration),
     /// Stop an owned runtime, or safely unregister an adopted one, and archive state
     #[command(
-        after_help = "Examples:\n  agentctl stop reviewer\n  agentctl stop sub-cloud-worker\n  agentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256\n\nFor an agentcloud agent, stop runs `agentcloudctl halt` (the open run is interrupted and no new\nrun starts), closes the recorded agentterm pane, runs `agentcloudctl archive`, and archives the\nregistry record. A halt failure changes nothing locally. stop does not release the node\nreservation; the orchestrator releases it on its own schedule after the halted session goes\nidle (check `agentcloudctl inspect -s SESSION_ID`).\n\nA headless turn-runner worker is retired only when every process its runtime recorded has\nprovably exited: stop --expected-token then archives the record with its runtime home and leaves\nthe tmux window or Herdr tab in place. A live or unprovable runner exits 69 and changes nothing.\n\nA headless (run-headless) agent's stop signals nothing itself: it asks the wrapper over its control\nsocket to stop, waits for it to exit, and archives the record; the wrapper ends its harness's process\ngroup and leftover writers of the session in its own Linux session only. stop refuses, changing\nnothing, when that would end the process running it (the agent's own harness or its session, or a\ncaller that runs the session while an older wrapper still ends every writer on the host). It does not\nstop or disable a systemd unit; the result notes the unit to disable.\n\nKeep-slot teardown (#3000), per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     agentctl stop NAME --keep-slot\n   Only the recorded pane closes; the slot stays awaiting a coordinator decision.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity.\nA stopping record -- a stop that died before archival -- takes cases 2 and 3 on the\nsame proof (#3050)."
+        after_help = "Examples:\n  agentctl stop reviewer\n  agentctl stop sub-cloud-worker\n  agentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256\n\nFor an agentcloud agent, stop runs `agentcloudctl halt` (the open run is interrupted and no new\nrun starts), closes the recorded agentterm pane, runs `agentcloudctl archive`, and archives the\nregistry record. A halt failure changes nothing locally. stop does not release the node\nreservation; the orchestrator releases it on its own schedule after the halted session goes\nidle (check `agentcloudctl inspect -s SESSION_ID`).\n\nA headless turn-runner worker is retired only when every process its runtime recorded has\nprovably exited: stop --expected-token then archives the record with its runtime home and leaves\nthe tmux window or Herdr tab in place. A live or unprovable runner exits 69 and changes nothing.\n\nA headless (run-headless) agent's stop signals nothing itself: it asks the wrapper over its control\nsocket to stop, waits for it to exit, and archives the record; the wrapper ends its harness's process\ngroup and leftover writers of the session in its own Linux session only. stop refuses, changing\nnothing, when that would end the process running it (the agent's own harness or its session, or a\ncaller that runs the session while an older wrapper still ends every writer on the host). Once it\nholds the wrapper's lock it also refuses, naming the process, while a harness a previous wrapper\nstarted still runs, kept slot or not: stop that process first, then rerun. It does not\nstop or disable a systemd unit; the result notes the unit to disable.\n\nKeep-slot teardown (#3000), per case:\n1. Live, handed-off, released, dirty, or successor-held slot (read any handoff first):\n     agentctl stop NAME --keep-slot\n   Only the recorded pane closes, or for a headless lane only its wrapper is asked to stop (#3328); the slot stays awaiting a coordinator decision. A plain stop of a slotted lane judges the slot's blockers first, headless included, and the lane's own live harness counts among them, which is why this is the ordinary teardown.\n2. Harness exited, its pane at the idle shell: that command refuses asking for a token\n   and prints the exact Recovery command; run it as printed (it pins the registry and\n   Herdr): agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --expected-token=sha256:<12 hex> --keep-slot. That closes the exact recorded pane.\n3. Unknown native: `agentctl status NAME` prints dead_native_recovery -- the token\n   marker, the raw agent.json SHA-256, and the whole command; run that command as\n   printed: agentctl --registry=REGISTRY --herdr-bin=HERDR stop NAME\n   --retire-dead-native --expected-token=sha256:<12 hex>\n   --expected-record-sha256=<64 hex> --keep-slot. It re-proves Herdr reports the agent\n   gone (or the previous-boot proof), archives the pinned record bytes, and closes no\n   pane; an unknown or mismatched agent still in the pane refuses identity.\nA stopping record -- a stop that died before archival -- takes cases 2 and 3 on the\nsame proof (#3050)."
     )]
     Stop(Stop),
     /// Signal one PID only when its command line and start time match what you recorded, and never a thread, the user manager, the Herdr server, another unit's main process, or a process this team cannot prove it owns. Use this instead of a raw kill
@@ -292,7 +294,7 @@ enum Commands {
     KillPid(KillPid),
     /// Relaunch a dead local agent by replaying its recorded launch spec and conversation, carrying its queued prompts into the new generation
     #[command(
-        after_help = "Examples:\n  agentctl revive reviewer\n  agentctl revive --all --dry-run\n  agentctl revive reviewer --expected-token TOKEN\n  agentctl revive reviewer --abandon-candidate\n\nA live or unverifiable harness is never relaunched. Recovery opens a fresh tab, verifies the\nresumed runtime, archives the complete old generation, then closes only its proved stale pane.\nThe launch spec (`launch_spec` in status) is what ran: start writes it, adopt and anchor read it\nfrom the pinned process's command line. A record without one is rebuilt from its launch policy\nand profile. An adopted agent needs a spec, and its old pane is left open; the replacement is\nowned. An interrupted revive reserves the name until the same command finishes publication or\ncleanup. When its candidate is proved dead (its pane gone, or holding only an idle shell), the next\nrevive marks the attempt failed, keeps it under REGISTRY/.revives/.abandoned/ with the evidence, and\nlaunches again; --abandon-candidate does so for a candidate that cannot be proved either way, never\nfor one whose harness runs. Headless workers and remote agentcloud sessions are refused."
+        after_help = "Examples:\n  agentctl revive reviewer\n  agentctl revive --all --dry-run\n  agentctl revive reviewer --expected-token TOKEN\n  agentctl revive reviewer --abandon-candidate\n\nA live or unverifiable harness is never relaunched. Recovery opens a fresh tab, verifies the\nresumed runtime, archives the complete old generation, then closes only its proved stale pane.\nThe launch spec (`launch_spec` in status) is what ran: start writes it, adopt and anchor read it\nfrom the pinned process's command line. A record without one is rebuilt from its launch policy\nand profile. An adopted agent needs a spec, and its old pane is left open; the replacement is\nowned. An interrupted revive reserves the name until the same command finishes publication or\ncleanup. When its candidate is proved dead (its pane gone, or holding only an idle shell), the next\nrevive marks the attempt failed, keeps it under REGISTRY/.revives/.abandoned/ with the evidence, and\nlaunches again; --abandon-candidate does so for a candidate that cannot be proved either way, never\nfor one whose harness runs. A headless (run-headless) lane revives in place (#3328): its wrapper is the liveness, so a lane in harness-restart backoff is alive and a silent socket under a held lock is blocked rather than dead, and the relaunch keeps the token, session, queue and any recorded slot, which the wrapper re-proves before it spawns. Turn-runner workers and remote agentcloud sessions are refused."
     )]
     Revive(Revive),
     /// Restart a live agent in its own pane with its recorded session
@@ -374,7 +376,7 @@ enum Commands {
     Turnover(Turnover),
     /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code stream-json, Muse serve, or Pi RPC) that is the only drainer of the agent's queue; normally run by a systemd user unit
     #[command(
-        after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when Claude Code has a transcript for it,\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit."
+        after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when Claude Code has a transcript for it,\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit. A slotted lane's wrapper refuses to run inside a mount view (a coordinator box or a slot box) before it writes anything or asks the slot manager, since nothing can leave a user namespace from inside it and a cgroup lane would keep the caller's view with every slot writable; run it under its systemd user unit, which the refusal names. Profile environment entries refuse every headless relaunch by name, slotted or not, because the wrapper would set them on the whole child it spawns, slot manager included; the profile file itself is the one start recorded as configuration_root, never a file in the lane's slot, and a slotted lane started before its v2-slot stamp takes that stamp here, before anything spawns."
     )]
     RunHeadless(RunHeadless),
     /// Record a new reasoning effort for a Claude Code, Muse, Codex, agy or Pi agent, headless or in a terminal (#1216 agentctl-effort-option). Another harness, or a level that harness doesn't take, is refused by name; headless agents apply it from the next wrapper launch, terminal agents at a safe point or on restart --resume, and a mid-turn agent is never interrupted without --urgent
@@ -412,10 +414,10 @@ enum Commands {
     Takeover(TakeoverArgs),
     /// End a takeover: ask the interactive Claude Code to exit, close its tab, and start the headless wrapper again on the same session
     #[command(
-        after_help = "Examples:\n  agentctl handback coordinator\n  agentctl handback coordinator --wait 120\n\nEvery process running Claude Code on the session gets SIGTERM, and SIGKILL after half of --wait;\nhandback then waits for the holder to record the end and release the headless lock (it refuses\nwhile a takeover is still stopping the wrapper), closes the takeover tab, clears the record's takeover mark, and starts\nthe wrapper: through `systemctl --user start` when the wrapper ran under its systemd unit at\ntakeover, otherwise (or when that unit will not start) as a detached process. The wrapper resumes the session, so it sees the\ninteractive turns."
+        after_help = "Examples:\n  agentctl handback coordinator\n  agentctl handback coordinator --wait 120\n\nEvery process running Claude Code on the session gets SIGTERM, and SIGKILL after half of --wait;\nhandback then waits for the holder to record the end and release the headless lock (it refuses\nwhile a takeover is still stopping the wrapper), closes the takeover tab, clears the record's takeover mark, and starts\nthe wrapper: by restarting its systemd unit when the wrapper ran under one at\ntakeover (a restart, because the stopped wrapper may still be that unit's active main process), otherwise (or when that unit will not restart) through the ordinary relaunch. A recorded slot is re-proved before anything ends. The wrapper resumes the session, so it sees the\ninteractive turns."
     )]
     Handback(HandbackArgs),
-    /// Atomically hand the coordinator designation from OLD to NEW: verify NEW is alive (reviving it when dead), rewire OLD's reports to NEW and designate NEW, then stop OLD (#747, #3129)
+    /// Atomically hand the coordinator designation from OLD to NEW: judge whether OLD can stop, verify NEW is alive (reviving it when dead), rewire OLD's reports to NEW and designate NEW, then stop OLD, keeping its slot when it holds one (#747, #3129, #3328)
     #[command(after_help = "Example: agentctl handover coord-old coord-new")]
     Handover(HandoverArgs),
     /// Internal: the pane command of a takeover (holds the headless lock and runs the interactive Claude Code)
@@ -476,7 +478,7 @@ enum Commands {
     BindProfile(BindProfile),
     /// Redo a slot launch's wrkslots owner bind from outside its box (#786)
     #[command(
-        after_help = "Example: agentctl rebind-slot reviewer\n\nEach wrkslots command's non-zero refusal is retried twice (a busy lock 2 seconds apart, any other after 2 then 4 seconds). A bind that lands clears the record's owed bind; one that still refuses records its last reason owed, so status and doctor keep naming it (#1604)."
+        after_help = "Example: agentctl rebind-slot reviewer\n\nEach wrkslots command's non-zero refusal is retried twice (a busy lock 2 seconds apart, any other after 2 then 4 seconds). A bind that lands clears the record's owed bind; one that still refuses records its last reason owed, so status and doctor keep naming it (#1604). The slot manager is the one the lane's record pins when it pins one, as its launches resolve it, so a lane started from a shell-only AGENTCTL_WRKSLOTS_BIN can be rebound from a shell that never had it (#3328)."
     )]
     RebindSlot(Named),
     /// Read, set, or clear a native Codex goal through the app-server protocol, without resuming or prompting its thread
@@ -1473,8 +1475,7 @@ struct InstallUnits {
     #[arg(long)]
     force: bool,
     /// Write only agentctl-headless-NAME.service, which runs `agentctl run-headless NAME` for
-    /// the headless agent NAME, instead of the restore units; the unit gets this shell's PATH,
-    /// CLAUDE_CONFIG_DIR when set, and the claude found on PATH
+    /// the headless agent NAME, instead of the restore units; the unit gets this shell's PATH, the recorded harness's own binary as PATH finds it (nothing pinned when no headless record stands yet), and CLAUDE_CONFIG_DIR when set for a Claude Code lane
     #[arg(long, value_name = "NAME", conflicts_with_all = ["bridge_unit", "bridge"])]
     headless: Option<String>,
     /// Write only agentctl-bridge-NAME.service, the persistent user unit that runs the chat
@@ -1760,6 +1761,9 @@ struct MuseExecRelay {
     /// Provider passed to each `muse exec`
     #[arg(long, value_name = "ID")]
     provider: Option<String>,
+    /// The relay runs inside a slot box or mask namespace: each exec runs the runtime with its own sandbox off
+    #[arg(long)]
+    disable_sandbox: bool,
 }
 
 #[derive(Args)]
@@ -1884,7 +1888,7 @@ struct RunHeadless {
     /// Owner-declared off-limits path to mask for this agent; repeatable. Recorded on the agent record and winning over its launch profile's masked_paths on every launch; a wrapper launch whose mask cannot be set up is refused (default: the recorded or profile masks, else no masking)
     #[arg(long = "masked-paths", value_name = "PATH")]
     masked_paths: Vec<String>,
-    /// Claude Code executable (default: claude on PATH)
+    /// The recorded harness's executable, despite this flag's name: a binary belonging to another headless harness refuses by name, and a Muse exec lane carries it as its relay's --muse-bin rather than losing the relay (default: the harness binary on PATH)
     #[arg(long, value_name = "PATH")]
     claude_bin: Option<PathBuf>,
     /// Lines of each tool result kept, credential-shaped words masked, as the `preview` of its tool.completed event, at most 8; 0 keeps no output in the log (default: 8)
@@ -2540,7 +2544,7 @@ struct Stop {
     /// the agentcloud session (use when the session no longer exists or was retired elsewhere)
     #[arg(long)]
     skip_cloud_halt: bool,
-    /// Hand this registry's coordinator designation over to NEW before stopping (it stays on NEW even if the stop then fails): required when stopping the live designated coordinator, so team delivery keeps a live target (#721 agent-teams-coordinator-handover)
+    /// Hand this registry's coordinator designation over to NEW, but only once the whole stop with these options is judged able to run (a wrong --expected-token or record digest, a blocked wrapper, a live orphan harness or a standing archive leaves the designation where it was, on the dead-record paths too); it then stays on NEW even if the stop fails on something that races it, such as a live pane's identity. Required when stopping the live designated coordinator, so team delivery keeps a live target (#721 agent-teams-coordinator-handover)
     #[arg(long, value_name = "NEW")]
     handover_to: Option<String>,
     /// Stop the live designated coordinator without handing over (prints a warning; inter-team delivery to this registry loses its target until a new coordinator is designated). Not needed when its harness is gone or on the dead-record retirement and recovery paths (--retire-dead-adoption, --retire-dead-native and the adoption-recovery flag), which warn the same way
@@ -2549,7 +2553,7 @@ struct Stop {
     /// Discard the harness's queued UI inputs that closing the pane would drop without replay (only when the human or coordinator confirms each is stale; what was discarded is recorded in the stop report) (#2045)
     #[arg(long)]
     discard_queued_input: bool,
-    /// Retire the harness and its recorded pane while keeping its wrkslots slot untouched, awaiting a coordinator decision: wrkslots is not consulted at all (no slot-blockers judgement, no removal), so a handed-off, released, dirty, or successor-held slot does not refuse the stop; every agentctl identity, sibling-pane, and queued-input guard still applies, there is no idle check (a working lane can be closed and its undelivered prompts are stranded-cancelled as in any stop), and later wrkslots removal judges the slot by its own rules (interactive records holding a slot only) (#3000)
+    /// Retire the harness and its recorded pane or wrapper while keeping its wrkslots slot untouched, awaiting a coordinator decision: wrkslots is not consulted at all (no slot-blockers judgement, no removal), so a handed-off, released, dirty, or successor-held slot does not refuse the stop; every agentctl identity, sibling-pane, and queued-input guard still applies, there is no idle check (a working lane can be closed and its undelivered prompts are stranded-cancelled as in any stop), and later wrkslots removal judges the slot by its own rules (records holding a slot only, interactive or headless) (#3000, #3328)
     #[arg(long)]
     keep_slot: bool,
 }
@@ -2692,10 +2696,10 @@ struct Start {
     /// Existing Herdr workspace ID; default: configured project workspace, else HERDR_WORKSPACE_ID, else the workspace of the caller's own agentcloud session registered by attach-self, else shared subagents; an explicit ID must match configured policy
     #[arg(long, value_name = "ID")]
     workspace_id: Option<String>,
-    /// Interactive only: box the agent to this wrkslots agent slot (plain-worktree, image-backed, or Eden); the pane shell is replaced by the line `wrkslots shell-command SLOT` prints (per-slot slice limits and, except with cgroup isolation, a confined file-system view) before the harness starts, and the agent's cwd is the slot directory, or an Eden slot's mount (its alias with --slot-checkout-alias). Wrkslots supplies the slot type from its record, and a validate slot refuses by name with the routes that stand, because a lane bound to one couldn't finish its lifecycle. Root isolation refuses an Eden slot. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted)
+    /// Box the agent to this wrkslots agent slot (plain-worktree, image-backed, or Eden), with per-slot slice limits and, except with cgroup isolation, a confined file-system view; the agent's cwd is the slot directory, or an Eden slot's mount (its alias with --slot-checkout-alias). An interactive pane's shell is replaced by the line `wrkslots shell-command SLOT` prints before the harness starts. A headless lane (#3328) boxes only the wrapper's harness child, through `wrkslots run`, because the wrapper needs the queue, control socket and event log the box binds read-only; the slot lives in the record, so the unit, console, restore, revive and turnover all re-enter it, and each spawned harness binds as the slot's owner. A headless start also records which profile file governs the lane and refuses one inside the slot or its landing directory, and the lane carries a wrapper schema an older agentctl refuses rather than runs unboxed, so refresh the units before starting slotted lanes. A manager only the starting shell supplied is recorded on the lane, a configured one isn't, and a relaunch keeps a proved unit's environment and harness pin rather than a timer's. Wrkslots supplies the slot type from its record, and a validate slot refuses by name with the routes that stand, because a lane bound to one couldn't finish its lifecycle. Root isolation refuses an Eden slot and a headless lane. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted, so the variable needs a path with a slash in it; a relative one is judged from where the command stands, after any -C, rather than in the project directory the manager runs in)
     #[arg(long, value_name = "SLOT")]
     slot: Option<String>,
-    /// With --slot: userns = limits plus the file-system view in a user namespace; root = the same view built through sudo -n, for harness launchers that need a setuid step (claude, codex and muse only: the boxed harness runs behind sudo's terminal relay, so agentctl launches it itself and reads its state from Herdr's screen rules; prompts go through screen verification for claude and codex, while a relayed muse can't receive send yet, and goals are unavailable); cgroup = limits only (default: the project's configuration.sandbox.isolation, else userns)
+    /// With --slot: userns = limits plus the file-system view in a user namespace; root = the same view built through sudo -n, for harness launchers that need a setuid step (interactive claude, codex and muse only: the boxed harness runs behind sudo's terminal relay, so agentctl launches it itself and reads its state from Herdr's screen rules; prompts go through screen verification for claude and codex, while a relayed muse can't receive send yet, and goals are unavailable); cgroup = limits only. A headless lane refuses root, since sudo would stay the wrapper's child with the harness below a monitor, and headless claude refuses userns too, since its binary can't enter one — cgroup is its form, while muse gets the full view through its runtime (default: the project's configuration.sandbox.isolation, else userns)
     #[arg(long, value_name = "MODE", value_parser = ["userns", "cgroup", "root"], requires = "slot")]
     slot_isolation: Option<String>,
     /// With --slot: wrkslots project root (default: the nearest .wrkslots.yml root holding the slot, discovered upward from the slot directory; the slot directory itself is refused)
@@ -2704,7 +2708,7 @@ struct Start {
     /// With --slot on an Eden slot: bind its checkout at this existing empty host directory inside the box, and work there (userns only; cgroup has no file-system view and works at the mount, and a /tmp alias isn't supported for a lane). Recorded, so revive, restart and restore replay it
     #[arg(long, value_name = "DIR", requires = "slot")]
     slot_checkout_alias: Option<PathBuf>,
-    /// Interactive only: run the agent as a (sub)coordinator in a wrkslots coordinator box (`wrkslots shell-command --box`): the same limits and file-system view as --slot, but with no slot, starting in --cwd, with every slot, the wrkslots registry, the slots' Git directories, and the agentctl registry in --cwd writable (or the whole project root with --box-writable project), so it can create slots and launch its own subagents into them. Subagents it launches start outside its box and box themselves into their own slot. Conflicts with --slot. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted)
+    /// Interactive only (a headless start refuses it by name): run the agent as a (sub)coordinator in a wrkslots coordinator box (`wrkslots shell-command --box`): the same limits and file-system view as --slot, but with no slot, starting in --cwd, with every slot, the wrkslots registry, the slots' Git directories, and the agentctl registry in --cwd writable (or the whole project root with --box-writable project), so it can create slots and launch its own subagents into them. Interactive subagents it launches start outside its box, because Herdr starts their panes, and box themselves into their own slot. A headless slotted lane reaches the same place only through its systemd user unit: nothing can leave a mount view from inside it, so a detached wrapper, a wrapper run by hand and a takeover holder all refuse by name inside one and point at the unit. Conflicts with --slot. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted)
     #[arg(long, conflicts_with = "slot")]
     project_box: bool,
     /// With --project-box: worktrees = the managed worktrees directory and the slots' Git directories; project = the whole project root (default: the project's configuration.sandbox.coordinator_writable, else worktrees)
@@ -2739,7 +2743,7 @@ struct Start {
     #[arg(long)]
     no_launch: bool,
     /// With --mode headless: launch the wrapper as a detached setsid process instead of
-    /// under its own systemd user unit (the default; the unit is never parented to Herdr)
+    /// under its own systemd user unit (the default; the unit is never parented to Herdr). A slotted lane refuses this from inside a mount view, as a wrapper run by hand there does, since nothing can leave a user namespace from inside it
     #[arg(long)]
     detached: bool,
     #[command(flatten)]
@@ -4712,25 +4716,13 @@ fn with_schema(mut document: Value, schema: &str, json: bool) -> Value {
 /// doesn't resolve a symlink, so the registry a listing names should be
 /// the spelling the caller can recognise, `..` and all.
 fn absolute_lexical(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|directory| directory.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut out = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else {
-        out
-    }
+    // A caller naming a registry gets it back as spelled, even from a
+    // working directory that was deleted under this process, so that
+    // case keeps the relative spelling rather than inventing a root.
+    crate::units::absolute_from(
+        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        path,
+    )
 }
 
 /// Run the canonical CLI with arguments excluding the executable name.
@@ -5677,17 +5669,29 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
     walk(value, "", None, &tokens, &ids);
 }
 
+/// The first file named `name` in a directory of `path`, as an absolute
+/// path judged from `cwd`.
+///
+/// A relative PATH entry — `bin`, or the empty entry that means the
+/// current directory — names a file only from where this command
+/// stands, so the candidate is made absolute before it's even looked
+/// at. A unit that carried `bin/herdr` would otherwise run whatever
+/// that spelling meant beside the user manager, and `unit_path` would
+/// refuse it first anyway.
+fn executable_on_path(name: &Path, path: &std::ffi::OsStr, cwd: &Path) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .map(|directory| crate::units::absolute_from(cwd, &directory.join(name)))
+        .find(|candidate| candidate.is_file())
+}
+
 /// The Herdr executable a unit runs: a bare name looked up on PATH,
 /// else the path made absolute (the `install-units` rule, shared with
 /// `tabs enable`).
 fn unit_herdr_path(given: &Path) -> Result<PathBuf, Failure> {
     if given.components().count() == 1 {
+        let cwd = std::env::current_dir().map_err(|error| Failure::Usage(error.to_string()))?;
         std::env::var_os("PATH")
-            .and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|directory| directory.join(given))
-                    .find(|candidate| candidate.is_file())
-            })
+            .and_then(|path| executable_on_path(given, &path, &cwd))
             .ok_or_else(|| {
                 Failure::Usage(format!(
                     "{} is not on PATH; pass --herdr-bin with an absolute path",
@@ -5697,6 +5701,18 @@ fn unit_herdr_path(given: &Path) -> Result<PathBuf, Failure> {
     } else {
         std::path::absolute(given).map_err(|error| Failure::Usage(error.to_string()))
     }
+}
+
+/// The harness binary a manual headless unit pins (#3328 review):
+/// the recorded harness's own binary as the installer's PATH finds
+/// it, or nothing when no headless record stands yet. Pinning
+/// whatever `claude` stood there gave Muse and Pi units a
+/// `--claude-bin` naming Claude Code, which `run-headless` then ran
+/// boxed under the wrong adapter; a name with no record keeps the
+/// installer's PATH in the unit and guesses no binary at all.
+fn headless_unit_binary(harness: Option<&str>, path: Option<&str>, cwd: &Path) -> Option<PathBuf> {
+    let binary = crate::headless::adapter::adapter_for(harness?)?.default_binary();
+    executable_on_path(Path::new(binary), std::ffi::OsStr::new(path?), cwd)
 }
 
 /// Where `tabs enable` writes units without `--dest`.
@@ -6179,11 +6195,14 @@ impl crate::services::discover::OptionTables for CliOptionTables {
     }
 }
 
-/// The first file named `name` in a directory of PATH.
+/// The first file named `name` in a directory of PATH, as an absolute
+/// path: the builds that run it don't run where this command stands.
 fn on_path(name: &str) -> Option<PathBuf> {
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
+    executable_on_path(
+        Path::new(name),
+        &std::env::var_os("PATH")?,
+        &std::env::current_dir().ok()?,
+    )
 }
 
 /// A team pin names its team (#3109): the bare `.agentctl` global
@@ -6876,20 +6895,27 @@ pub(crate) enum CoordinatorStopError {
 // refuses. Stopping the designated coordinator without a handover strands
 // every agent-teams declaration delivering through this registry; refuse
 // unless the designation moves first. Retiring a dead record (the
-// --retire-dead-* and --recover-legacy-adoption paths, `dead_path`) or a
-// coordinator whose harness is positively gone loses nothing more, so
-// those go ahead with a warning, as does an explicit force. The name is
-// judged through a rename alias, so an old name cannot slip past the
-// designation that followed the agent. Answers whether the designation
-// was handed over.
+// --retire-dead-* and --recover-legacy-adoption paths `options` selects)
+// or a coordinator whose harness is positively gone loses nothing more,
+// so those go ahead with a warning when no handover is asked for, as does
+// an explicit force. The name is judged through a rename alias, so an old
+// name cannot slip past the designation that followed the agent. Answers
+// whether the designation was handed over.
+//
+// `options` is the stop's whole options, built by each CLI before this
+// runs (#3328 review). The guard used to take `--keep-slot` alone and
+// preflight that, which left `--expected-token` and the rest to a stop
+// that ran after the designation had already moved.
 pub(crate) fn guard_designated_coordinator_stop<A: crate::subagents::ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     name: &str,
     handover_to: Option<&str>,
     force_coordinator: bool,
-    dead_path: bool,
-    keep_slot: bool,
+    options: &mut StopOptions,
 ) -> std::result::Result<bool, CoordinatorStopError> {
+    let dead_path = options.retire_dead_adoption
+        || options.retire_dead_native
+        || options.recover_legacy_adoption;
     let name = manager
         .canonical_name(name)
         .map_err(CoordinatorStopError::Agent)?;
@@ -6911,9 +6937,23 @@ pub(crate) fn guard_designated_coordinator_stop<A: crate::subagents::ManagedApi 
                 "--handover-to must name a different agent than the one being stopped".to_owned(),
             ));
         }
-        // Designation first, so team delivery never resolves to the stopped
-        // agent. It stays on NEW even if the stop fails: a failed stop may have
-        // closed the old pane already, and NEW is live either way.
+        // Whether the old lane can stop is judged before anything
+        // moves (#3328 review), with every option the stop takes and
+        // on a dead-record path too, whose exact-byte guards are the
+        // likeliest of all to refuse. The designation then goes first,
+        // so team delivery never resolves to the stopped agent. It
+        // stays on NEW even if the stop then fails: a failed stop may
+        // have closed the old pane already, and NEW is live either way.
+        let token = manager
+            .stop_preflight(&name, options)
+            .map_err(CoordinatorStopError::Agent)?;
+        // Pinning the generation the preflight judged means a
+        // replacement that wins the gap can't be the lane this
+        // command retires. The explicit dead and turn-runner routes
+        // already refused above without the caller's own token.
+        if options.expected_token.is_none() {
+            options.expected_token = Some(token);
+        }
         let designation = manager
             .coordinator_set(new)
             .map_err(CoordinatorStopError::Agent)?;
@@ -6929,7 +6969,8 @@ pub(crate) fn guard_designated_coordinator_stop<A: crate::subagents::ManagedApi 
         Ok(false)
     } else {
         Err(CoordinatorStopError::Usage(coordinator_stop_refusal(
-            &name, keep_slot,
+            &name,
+            options.keep_slot,
         )))
     }
 }
@@ -8408,27 +8449,41 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 return Ok(0);
             }
             if let Some(name) = value.headless {
-                // The unit runs with the installer's PATH and Claude Code, so the harness and
-                // the agent's tools resolve as they do here.
-                let path = std::env::var("PATH").ok().filter(|path| !path.is_empty());
-                let claude = path.as_deref().and_then(|path| {
-                    std::env::split_paths(path)
-                        .map(|directory| directory.join("claude"))
-                        .find(|candidate| candidate.is_file())
-                });
-                let mut environment = Vec::new();
-                if let Some(path) = path {
-                    environment.push(("PATH".to_owned(), path));
-                }
-                if let Some(config) = std::env::var("CLAUDE_CONFIG_DIR")
+                // The unit runs with the installer's PATH and the
+                // recorded harness's binary (#3328 review), so the
+                // harness and the agent's tools resolve as they do here.
+                let client = HerdrClient::with_executable("direct", &args.herdr_bin)
+                    .map_err(AgentError::from)?;
+                let harness = ManagedAgents::new(&client, &args.registry)
                     .ok()
-                    .filter(|config| !config.is_empty())
-                {
-                    environment.push(("CLAUDE_CONFIG_DIR".to_owned(), config));
-                }
+                    .and_then(|manager| manager.recorded_headless_harness(&name));
+                let path = std::env::var("PATH").ok().filter(|path| !path.is_empty());
+                // Everything the unit takes from this shell is judged
+                // from where this command stands, after any -C: a
+                // relative PATH entry, Claude config or slot manager
+                // means something else beside the user manager. As in
+                // launch_wrapper_systemd (#3328), the slot lives in the
+                // record, but a shell-only slot manager has to reach the
+                // unit or the same lane boxes detached and refuses here.
+                let cwd =
+                    std::env::current_dir().map_err(|error| Failure::Usage(error.to_string()))?;
+                let claude = headless_unit_binary(harness.as_deref(), path.as_deref(), &cwd);
+                let claude_config = harness
+                    .as_deref()
+                    .is_none_or(|harness| harness == "claude")
+                    .then(|| std::env::var("CLAUDE_CONFIG_DIR").ok())
+                    .flatten();
+                let wrkslots = crate::subagents::wrkslots_executable();
+                let environment = crate::units::headless_unit_environment(
+                    &cwd,
+                    path.as_deref(),
+                    claude_config.as_deref(),
+                    wrkslots.as_deref(),
+                );
                 let unit = crate::units::HeadlessUnit {
                     claude,
                     environment,
+                    arguments: Vec::new(),
                 };
                 write_json(&crate::units::install_headless(
                     &crate::units::InstallOptions {
@@ -8913,6 +8968,61 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 });
                 manager.set_start_takes_reports(names, brief_file, sender);
             }
+            // #3328: one slot choice for both modes. A headless lane used
+            // to refuse --slot and silently drop --project-box and a
+            // profile's write_sandbox, which is how headless coordinators
+            // ran in project roots with the whole home writable.
+            let slot = if value.project_box {
+                Some(SlotLaunch {
+                    slot: value
+                        .box_name
+                        .clone()
+                        .unwrap_or_else(|| value.agent.name.clone()),
+                    isolation: value.box_isolation.clone(),
+                    project: value.box_project.clone(),
+                    project_box: true,
+                    box_writable: value.box_writable.clone(),
+                    write_sandbox: profile_write_sandbox,
+                    ..SlotLaunch::default()
+                })
+            } else if let Some(slot) = value.slot.clone() {
+                Some(SlotLaunch {
+                    slot,
+                    isolation: value
+                        .slot_isolation
+                        .clone()
+                        .or_else(|| profile_slot_isolation.clone()),
+                    project: value.slot_project.clone(),
+                    write_sandbox: profile_write_sandbox,
+                    checkout_alias: value.slot_checkout_alias.clone(),
+                    ..SlotLaunch::default()
+                })
+            } else if profile_write_sandbox {
+                // #1205: the profile opted in and no --slot was given:
+                // box to the slot --cwd sits in, and refuse a working
+                // directory outside one rather than launching unboxed.
+                // The directory is canonicalised before it's read, so
+                // the default --cwd . after -C, a directory below the
+                // slot and a link into it all name the same slot; the
+                // resolver then makes the slot manager agree that this
+                // is the slot it keeps there.
+                let (slot, derived_slot_path) =
+                    crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+                        Failure::Usage(format!(
+                            "profile {:?} has write_sandbox: pass --cwd inside a slot (worktrees/slots/<name>, or a directory below one), pass --slot, or drop the flag",
+                            value.profile.as_deref().unwrap_or_default()
+                        ))
+                    })?;
+                Some(SlotLaunch {
+                    slot,
+                    isolation: profile_slot_isolation.clone(),
+                    write_sandbox: true,
+                    derived_slot_path: Some(derived_slot_path),
+                    ..SlotLaunch::default()
+                })
+            } else {
+                None
+            };
             let mut started = if mode == "headless" {
                 // #1879 E: refuse up front, naming the matrix row, before any
                 // record, unit or tab change.
@@ -8926,10 +9036,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     ),
                     None => value.brief,
                 };
-                if !environment.is_empty() || value.slot.is_some() {
-                    return Err(Failure::Usage(
-                        "--env and --slot do not apply to a headless agent; pass harness options with --harness-arg".to_owned(),
-                    ));
+                if !environment.is_empty() {
+                    return Err(Failure::Usage(if value.profile.is_some() {
+                        "the launch profile carries environment entries, which do not apply to a headless agent; pass harness options with --harness-arg in a headless profile".to_owned()
+                    } else {
+                        "--env does not apply to a headless agent; pass harness options with --harness-arg".to_owned()
+                    }));
                 }
                 if let Some(effort) = reasoning_effort.as_deref() {
                     crate::profiles::validate_effort(&harness, effort)?;
@@ -8953,6 +9065,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         masked_paths: profile_masked_paths,
                         masked_paths_override: masked_override,
                         no_mcp_servers: profile_no_mcp_servers,
+                        slot,
                     },
                 )?
             } else if mode != "interactive" {
@@ -8981,49 +9094,6 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             .map_err(|error| Failure::Usage(error.to_string()))?,
                     ),
                     None => value.brief,
-                };
-                let slot = if value.project_box {
-                    Some(SlotLaunch {
-                        slot: value
-                            .box_name
-                            .clone()
-                            .unwrap_or_else(|| value.agent.name.clone()),
-                        isolation: value.box_isolation.clone(),
-                        project: value.box_project.clone(),
-                        project_box: true,
-                        box_writable: value.box_writable.clone(),
-                        write_sandbox: profile_write_sandbox,
-                        ..SlotLaunch::default()
-                    })
-                } else if let Some(slot) = value.slot.clone() {
-                    Some(SlotLaunch {
-                        slot,
-                        isolation: value
-                            .slot_isolation
-                            .clone()
-                            .or_else(|| profile_slot_isolation.clone()),
-                        project: value.slot_project.clone(),
-                        write_sandbox: profile_write_sandbox,
-                        checkout_alias: value.slot_checkout_alias.clone(),
-                        ..SlotLaunch::default()
-                    })
-                } else if profile_write_sandbox {
-                    // #1205: the profile opted in and no --slot was given (a
-                    // profile forbids it): box to the slot --cwd sits in.
-                    let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
-                        Failure::Usage(format!(
-                            "profile {:?} has write_sandbox: pass --cwd inside a slot (worktrees/slots/<name>) or drop the flag",
-                            value.profile.as_deref().unwrap_or_default()
-                        ))
-                    })?;
-                    Some(SlotLaunch {
-                        slot,
-                        isolation: profile_slot_isolation.clone(),
-                        write_sandbox: true,
-                        ..SlotLaunch::default()
-                    })
-                } else {
-                    None
                 };
                 let options = StartOptions {
                     workspace_id: value.workspace_id,
@@ -9454,6 +9524,19 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     "--expected-record-sha256 requires --recover-legacy-adoption, --retire-dead-adoption, or --retire-dead-native".to_owned(),
                 ));
             }
+            // The stop's whole options stand before the guard judges
+            // them (#3328 review), and the guard may pin the generation
+            // it judged into them.
+            let mut options = StopOptions {
+                expected_token: value.expected_token,
+                recover_legacy_adoption: value.recover_legacy_adoption,
+                retire_dead_adoption: value.retire_dead_adoption,
+                retire_dead_native: value.retire_dead_native,
+                expected_record_sha256: value.expected_record_sha256,
+                skip_cloud_halt: value.skip_cloud_halt,
+                discard_queued_input: value.discard_queued_input,
+                keep_slot: value.keep_slot,
+            };
             // The shared #721/#3000 guard: the legacy herdr-agent stop runs
             // it too, so neither Rust surface can strand team delivery.
             let handed_over = guard_designated_coordinator_stop(
@@ -9461,28 +9544,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 &value.agent.name,
                 value.handover_to.as_deref(),
                 value.force_coordinator,
-                value.retire_dead_adoption
-                    || value.retire_dead_native
-                    || value.recover_legacy_adoption,
-                value.keep_slot,
+                &mut options,
             )
             .map_err(|error| match error {
                 CoordinatorStopError::Usage(message) => Failure::Usage(message),
                 CoordinatorStopError::Agent(error) => Failure::Agent(error),
             })?;
-            let stopped = manager.advised_stop_with_options(
-                &value.agent.name,
-                StopOptions {
-                    expected_token: value.expected_token,
-                    recover_legacy_adoption: value.recover_legacy_adoption,
-                    retire_dead_adoption: value.retire_dead_adoption,
-                    retire_dead_native: value.retire_dead_native,
-                    expected_record_sha256: value.expected_record_sha256,
-                    skip_cloud_halt: value.skip_cloud_halt,
-                    discard_queued_input: value.discard_queued_input,
-                    keep_slot: value.keep_slot,
-                },
-            );
+            let stopped = manager.advised_stop_with_options(&value.agent.name, options);
             match stopped {
                 Ok(report) => report,
                 Err(error) => {
@@ -10269,6 +10337,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 &value.muse_bin,
                 value.model.as_deref(),
                 value.provider.as_deref(),
+                value.disable_sandbox,
             ));
         }
         // Dispatched before any setup at the top of `run`.
@@ -12230,6 +12299,67 @@ mod tests {
     use super::*;
     use crate::agent;
     use clap::CommandFactory;
+
+    #[test]
+    fn a_manual_headless_unit_pins_the_recorded_harness_binary() {
+        // #3328 review: whatever `claude` stood on PATH used to land
+        // in Muse and Pi units too.
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-unit-binary-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for name in ["claude", "muse", "pi"] {
+            std::fs::write(bin.join(name), "").unwrap();
+        }
+        let path = bin.display().to_string();
+        for harness in ["claude", "muse", "pi"] {
+            assert_eq!(
+                headless_unit_binary(Some(harness), Some(&path), &root),
+                Some(bin.join(harness)),
+                "{harness}"
+            );
+        }
+        // No record yet, or a harness with no headless adapter: the
+        // installer pins nothing rather than guessing Claude Code.
+        assert_eq!(headless_unit_binary(None, Some(&path), &root), None);
+        assert_eq!(
+            headless_unit_binary(Some("codex"), Some(&path), &root),
+            None
+        );
+        assert_eq!(
+            headless_unit_binary(Some("muse"), Some("/nonexistent"), &root),
+            None
+        );
+        // A relative PATH entry names a file only from where this
+        // command stands, and the unit doesn't run there, so the
+        // candidate comes back absolute — the Herdr lookup a unit makes
+        // shares the helper, empty entry and all.
+        assert_eq!(
+            headless_unit_binary(Some("claude"), Some("bin"), &root),
+            Some(bin.join("claude"))
+        );
+        assert_eq!(
+            headless_unit_binary(Some("claude"), Some("./bin/../bin"), &root),
+            Some(root.join("bin/../bin/claude"))
+        );
+        std::fs::write(root.join("herdr"), "").unwrap();
+        std::fs::write(bin.join("herdr"), "").unwrap();
+        assert_eq!(
+            executable_on_path(Path::new("herdr"), std::ffi::OsStr::new("bin"), &root),
+            Some(bin.join("herdr"))
+        );
+        assert_eq!(
+            executable_on_path(Path::new("herdr"), std::ffi::OsStr::new(":bin"), &root),
+            Some(root.join("herdr"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn idle_parses_with_bounded_defaults() {

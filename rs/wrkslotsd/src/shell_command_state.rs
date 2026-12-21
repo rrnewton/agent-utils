@@ -5,8 +5,13 @@
 //! active record, take the slot type from that record when the caller
 //! didn't name one, require the systemd user D-Bus (the boxed shell must
 //! keep the pane's process ID), then print one quoted line, or the
-//! `{command, slot_path, slot_type, isolation, cwd}` JSON envelope with `--format
-//! json`. The printed line still names the Python `run`/`box` entry
+//! `{command, argv, slot_path, slot_type, isolation, cwd}` JSON envelope with
+//! `--format json` (a coordinator box carries no `slot_type` or `cwd`).
+//! The words are built once and the line is rendered
+//! from them, so `argv` — the same command without the shell's leading
+//! `exec`, ending in the COMMAND a caller can append words after —
+//! can't drift from the line a pane types (#3328). The printed line
+//! still names the Python `run`/`box` entry
 //! (`python3 -I py/wrkslots/__main__.py`), exactly as the Python
 //! edition prints it: `run` and `box` are not ported yet, so the
 //! boxed step stays Python in both editions until they are. The
@@ -358,6 +363,8 @@ pub(crate) fn shell_command_cli(
     isolation: Option<&str>,
     shell: Option<&str>,
     checkout_alias: Option<&str>,
+    require_in_place: bool,
+    read_write: &[String],
     format_json: bool,
     command: &[String],
     after_separator: &[String],
@@ -381,6 +388,11 @@ pub(crate) fn shell_command_cli(
     }
     if box_mode && slot_type.is_some() {
         return Err("shell-command --slot-type applies to a slot's box, not --box".to_owned());
+    }
+    if box_mode && require_in_place {
+        return Err(
+            "shell-command --require-in-place applies to a slot's box, not --box".to_owned(),
+        );
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     let mut effective_command: Vec<String> = command.to_vec();
@@ -507,8 +519,9 @@ pub(crate) fn shell_command_cli(
         })
         .unwrap_or_else(|| "/bin/bash".to_owned());
     let python = python_interpreter()?;
+    // No leading "exec": that's the shell's builtin, not a program,
+    // and spawning argv directly is what the field is for.
     let mut argv: Vec<String> = vec![
-        "exec".to_owned(),
         python,
         "-I".to_owned(),
         python_main()?,
@@ -549,6 +562,17 @@ pub(crate) fn shell_command_cli(
         argv.push("--isolation".to_owned());
         argv.push(value.to_owned());
     }
+    // Passed through only when asked, so a caller that asks for
+    // nothing new gets the line it always got, byte for byte.
+    if require_in_place {
+        argv.push("--require-in-place".to_owned());
+    }
+    for path in read_write {
+        argv.push("--read-write".to_owned());
+        argv.push(path.clone());
+    }
+    // The command stays last, behind the one separator, so a caller
+    // spawning argv can append its own launch arguments after it.
     if effective_command.is_empty() {
         let resolved = which(&shell_name)
             .map(|path| realpath(&path))
@@ -560,7 +584,7 @@ pub(crate) fn shell_command_cli(
         argv.push("--".to_owned());
         argv.append(&mut effective_command);
     }
-    let line = crate::unpushed_state::shell_join(&argv[1..]);
+    let line = crate::unpushed_state::shell_join(&argv);
     let line = format!("exec {line}");
     if !format_json {
         return Ok(format!("{line}\n"));
@@ -568,6 +592,7 @@ pub(crate) fn shell_command_cli(
     let payload = if box_mode {
         json!({
             "command": line,
+            "argv": argv,
             "slot_path": box_cwd.as_deref().unwrap_or(&cfg.root).to_string_lossy(),
             "isolation": isolation_out,
             "box": name,
@@ -576,6 +601,7 @@ pub(crate) fn shell_command_cli(
         let (slot_path, checkout, cwd) = launch.expect("a slot launch");
         let mut payload = json!({
             "command": line,
+            "argv": argv,
             "slot_path": slot_path.to_string_lossy(),
             "slot_type": held_slot_type.expect("a slot record"),
             "isolation": isolation_out,

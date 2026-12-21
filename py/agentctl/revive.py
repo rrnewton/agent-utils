@@ -1173,9 +1173,10 @@ def _plan(
 
 def _live_slot_owner(manager: ManagedAgents, record: AgentRecord) -> object | None:
     """Slot ownership for a live-skip plan (#1130 restore-slot-rebind): read
-    the slot's status row and compare its owner pid with the pinned live
-    harness pid. ``None`` when the record names no slot; otherwise
-    ``"already-owned"`` when they match, or ``{"owed": ...}`` with the rebind
+    the slot's status row and ask whether wrkslots judges the pinned live
+    harness its live owner generation, since a reused pid matches a dead
+    owner exactly. ``None`` when the record names no slot; otherwise
+    ``"already-owned"`` when it does, or ``{"owed": ...}`` with the rebind
     remedy. This never transfers over a live harness — only the publish path,
     behind its death proof, rebinds — and a status read mutates nothing, so
     an already-owned slot needs no new write.
@@ -1213,8 +1214,19 @@ def _live_slot_owner(manager: ManagedAgents, record: AgentRecord) -> object | No
         return owed(f"slot {slot} ownership is unverified: slot {slot} is not active")
     owner = row.get("owner")
     owner_pid = owner.get("pid") if isinstance(owner, dict) else None
-    if owner_pid == identity.pid:
+    # Wrkslots judged the whole recorded generation (boot, start ticks,
+    # machine, a zombie awaiting reaping) to answer owner_state, so a
+    # pid match beside anything but "live" is a reused pid or an
+    # unjudged row, and a row with no state proves nothing (#3328 review).
+    if owner_pid == identity.pid and row.get("owner_state") == "live":
         return "already-owned"
+    if owner_pid == identity.pid:
+        state = row.get("owner_state")
+        shown_state = state if isinstance(state, str) else "missing"
+        return owed(
+            f"slot {slot} still names pid {identity.pid}, but wrkslots doesn't judge that owner "
+            f"generation live (owner_state {shown_state}), so the pid match alone doesn't prove "
+            "the live harness owns it")
     shown = f"pid {owner_pid}" if isinstance(owner_pid, int) else "no process"
     return owed(f"slot {slot} is owned by {shown}, not by the live harness pid {identity.pid}")
 

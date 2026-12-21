@@ -5,6 +5,53 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.1] - 2026-12-21
+
+### Fixed
+
+- The readers soak stops corrupting boxed commands (#3328
+  headless-slot-box). The dispatcher and the Rust Python-argv
+  translator both split at the first literal `--`, command families
+  included: the capability scan reads only the head, the project
+  globals join the end of the head, and the caller's tail rides
+  through verbatim, so `--root` no longer reaches a boxed harness
+  while Rust discovers the project from the cwd. Without a separator
+  the argv is exactly the one always built.
+- `--require-in-place` keeps its pid promise whole by dropping
+  `WRKSLOTS_DENY_LOG` from the command's environment, with a note when
+  it was enabled, since strace in front of the command would be the
+  process the caller pinned. Build-cache roots aren't inherited into a
+  box either: the box exports only its own slot's roots, so an exported
+  `CARGO_TARGET_DIR` no longer sends a cache-off slot's builds into
+  another slot's cache, and `sandbox.env` can still set one
+  deliberately.
+
+## [0.26.0] - 2026-12-20
+
+### Added
+
+- `shell-command --format json` renders the boxed `argv` beside the
+  line in both editions, and `run --require-in-place` refuses rather
+  than changing the process ID (#3328 headless-slot-box). The words
+  are built once and the line is quoted from them, so they can't
+  drift: `argv` drops only the shell's leading `exec`, keeps the real
+  interpreter a forking wrapper would have hidden, and leaves the
+  command last behind the one `--`, which lets a caller that spawns
+  the process itself append its launch arguments at every spawn
+  instead of parsing a shell line or rebuilding `run`'s words.
+  `shell-command` also takes `--require-in-place` and a repeatable
+  `--read-write`, passed through only when asked for, so a caller that
+  asks for nothing new gets the line it always got, byte for byte. The
+  placement check runs at spawn, since a user manager that stops
+  answering days after an earlier proof found D-Bus up is exactly the
+  case a headless wrapper meets when it restarts a harness; the
+  default still falls back to `systemd-run --scope`, `--place-only`
+  and `--in-scope` refuse the flag by name, and root isolation still
+  execs sudo in front of the command. `run` and `box` stay with the
+  Python edition at dispatch, so the Rust edition renders the same
+  Python entry it always did, with its unwired scope plans carrying
+  the same refusal.
+
 ## [0.25.1] - 2026-12-20
 
 ### Fixed

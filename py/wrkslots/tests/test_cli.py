@@ -55,7 +55,7 @@ def test_pre_packaging_repository_command_still_runs() -> None:
     )
 
     assert completed.returncode == 0, completed.stderr
-    assert completed.stdout.startswith("wrkslots 0.25.1\ncommit ")
+    assert completed.stdout.startswith("wrkslots 0.26.1\ncommit ")
 
 
 def test_every_command_help_explains_effect_and_inputs() -> None:
@@ -666,6 +666,9 @@ def test_run_place_only_prints_the_captured_slices(
         (["--place-only", "--cwd", "/"], "--place-only runs nothing and takes no --cwd"),
         (["--format", "json", "--", "true"], "--format applies only with --place-only"),
         (["--deadline-monotonic-ns", "1", "--", "true"], "--deadline-monotonic-ns applies only with --place-only"),
+        (["--place-only", "--require-in-place"], "--place-only runs nothing and takes no --require-in-place"),
+        (["--in-scope", "run-1.scope", "--expect-slices", "{}", "--require-in-place", "--", "true"],
+         "--require-in-place doesn't apply with --in-scope"),
     ],
 )
 def test_run_refuses_place_only_options_it_cannot_honour(

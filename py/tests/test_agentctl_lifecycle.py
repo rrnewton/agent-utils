@@ -3488,13 +3488,20 @@ def test_revive_reports_owed_when_the_slot_transfer_is_refused(
     assert manager.get("worker").slot == "worker-slot"
 
 
-@pytest.mark.parametrize("owner_matches", [True, False])
+@pytest.mark.parametrize(
+    ("owner_matches", "owner_state"),
+    [(True, "live"), (False, "live"), (True, "dead"), (True, "indeterminate"), (True, None)],
+)
 def test_live_slotted_revive_plan_reports_ownership_without_transferring(
-    owner_matches: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    owner_matches: bool, owner_state: str | None,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A second revive while the harness lives changes nothing: the plan
     # reads the slot owner and reports already-owned, or owed with the
     # rebind remedy, and never calls transfer-owner over a live harness.
+    # A pid match beside anything but a live owner generation is a
+    # reused pid or an unjudged row (#3328 review), so it owes the
+    # bind too rather than reading as settled.
     manager, fake, old = prepare_revive(tmp_path, monkeypatch)
     old.slot, old.slot_project, old.slot_isolation = "worker-slot", str(tmp_path), "userns"
     spec = old.launch_spec
@@ -3508,9 +3515,12 @@ def test_live_slotted_revive_plan_reports_ownership_without_transferring(
     owner = identity.pid if owner_matches else 999999
     calls = tmp_path / "wrkslots-calls"
     script = tmp_path / "fake-wrkslots"
-    status = json.dumps({"active": [{
+    row: dict[str, object] = {
         "slot": "worker-slot", "generation": 3, "agent": "slot-agent",
-        "owner": {"pid": owner}}]})
+        "owner": {"pid": owner}}
+    if owner_state is not None:
+        row["owner_state"] = owner_state
+    status = json.dumps({"active": [row]})
     script.write_text(
         "#!/bin/sh\n"
         f"printf '%s\\n' \"$*\" >> {str(calls)!r}\n"
@@ -3522,11 +3532,13 @@ def test_live_slotted_revive_plan_reports_ownership_without_transferring(
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(script))
     plan = manager.revive("worker", dry_run=True)
     assert plan["action"] == "skip"
-    if owner_matches:
+    if owner_matches and owner_state == "live":
         assert plan["slot_owner"] == "already-owned"
     else:
         owed = plan["slot_owner"]
         assert isinstance(owed, dict) and "rebind-slot" in str(owed["owed"])
+        if owner_matches:
+            assert f"owner_state {owner_state or 'missing'}" in str(owed["owed"])
     logged = calls.read_text(encoding="utf-8")
     assert "status" in logged and "transfer-owner" not in logged
 

@@ -1314,9 +1314,12 @@ With `kache: "opt-in"` and a `kache_store` path in the configuration, slot build
 `KACHE_RUNTIME_DIR=<store>/run` while the shared kache daemon unit is active (`kache_daemon_unit`,
 default `kache-engine-449.service`). An inactive daemon, or no `kache_store`, means uncached
 builds — the wrapper is never exported without the store it must use, so a build cannot fall
-silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`
-and `KACHE_*` variables are never forwarded into a box, so a dirty parent environment cannot wrap
-a build or point it at a stale store; `sandbox.env` is applied last and may set one deliberately.
+silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`,
+`KACHE_*` and build-cache roots (`WRKSLOTS_BUILD_CACHE_ROOT`, `CARGO_TARGET_DIR`,
+`WRKSLOTS_BUCK_OUT_ROOT`) are never forwarded into a box, so a dirty parent environment cannot wrap
+a build, point it at a stale store, or send a slot that has no root of its own into another slot's;
+the box exports only its own slot's roots, and `sandbox.env` is applied last and may set any of
+them deliberately.
 `kache_store` expands a leading `~` and `$USER` or `$HOME`, resolves a relative path against the
 project root, and accepts `"none"` for no store. It must not be empty, `/`, the home directory,
 the project root, or an ancestor of the project, control, slot or configured validation roots (an active store is bound
@@ -5293,9 +5296,19 @@ user. What each mode leaves open is listed under "Limits of the box" below.
   one budget. When the caller is already inside a slice (a harness's own sandbox slice, for
   example), the slot's slices are created inside it: wrkslots never moves a process out of an
   enclosing slice.
-- **Process identity.** Every step execs, so COMMAND keeps the caller's PID and stays a child of
+- **Process identity.** The calling process joins its scope through the user manager's D-Bus
+  API and every step after that execs, so COMMAND keeps the caller's PID and stays a child of
   the caller. A terminal multiplexer that only starts agents in a pane whose own shell is at its
-  prompt keeps working (except with `root` isolation; see below).
+  prompt keeps working (except with `root` isolation; see below). That placement can fail or
+  time out, though, and the default then falls back to `systemd-run --scope`, whose monitor
+  never execs COMMAND, so the PID changes. `--require-in-place` refuses by name instead. The
+  check runs at spawn rather than trusting an earlier proof that D-Bus was up, which matters to
+  a caller that pinned the PID it spawned, such as a headless agent wrapper restarting a harness
+  days after it proved the slot. `WRKSLOTS_DENY_LOG` goes the same way, since strace in front
+  of COMMAND would be the process the caller pinned: the variable is dropped from
+  COMMAND's environment however it arrived, with a note when it was enabled, so run without the flag to trace
+  denied writes. The promise covers the scope placement and that wrapper: `root` still execs
+  `sudo` in front of COMMAND.
 - **Isolation** (`--isolation`, `configuration.sandbox.isolation`):
 
   | Mode | Limits | File-system view | Needs |
@@ -5578,13 +5591,22 @@ Per-run options override it: `--isolation`, `--home`, `--tmp-size`, `--env NAME=
 
 ### Starting an agent in a slot
 
-`wrkslots shell-command SLOT [--isolation MODE] [--format json] [-- COMMAND...]` prints one
-exec-only command line that replaces an interactive shell with `wrkslots run SLOT -- $SHELL -i`
-(or, with a COMMAND, with that program boxed; the pane then closes when it exits). It uses
-absolute interpreter paths and adds nothing to the shell's environment. With `--format json` it
-also prints the slot directory, the record's slot type, the effective isolation and the landing
-directory (`cwd`), plus the checkout and alias for an Eden slot. An agent launcher runs it in a
-fresh terminal pane,
+`wrkslots shell-command SLOT [--isolation MODE] [--require-in-place] [--read-write PATH]
+[--format json] [-- COMMAND...]` prints one exec-only command line that replaces an interactive
+shell with `wrkslots run SLOT -- $SHELL -i` (or, with a COMMAND, with that program boxed; the
+pane then closes when it exits). It uses the real interpreter's absolute path, because a wrapper
+that forks would change the PID, and it adds nothing to the shell's environment.
+`--require-in-place` and each `--read-write` path are passed through to `run` only when asked
+for, so a caller that asks for nothing new gets the line it always got.
+
+With `--format json` it also prints the slot directory, the record's slot type, the effective
+isolation, the landing directory (`cwd`), plus the checkout and alias for an Eden slot, and
+`argv`: the
+same command as words, without the shell's leading `exec`, since that's a builtin rather than a
+program. A launcher that spawns a process itself should spawn `argv` rather than parsing the
+line or rebuilding `run`'s words, because rebuilding loses the interpreter the line was careful
+to name. The command stays last, behind the one `--`, so the launcher can append its own launch
+arguments after it at every spawn. An agent launcher runs it in a fresh terminal pane,
 waits until the pane's own shell PID is again the foreground shell inside a wrkslots slice,
 registers that landing directory as the agent's working directory, and then starts the harness.
 Agentctl binds lanes to agent slots only, so a validate slot refuses there by name; run a command

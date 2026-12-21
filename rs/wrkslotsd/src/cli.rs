@@ -543,7 +543,13 @@ pub(crate) enum Readers {
         /// Passed to run: also bind an Eden slot's checkout at this absolute path inside the box
         #[arg(long, value_name = "PATH")]
         checkout_alias: Option<String>,
-        /// Output format: text prints the command line; json for a slot prints {command, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory
+        /// Passed to run: refuse by name when the spawned process can't be placed in its scope in place, instead of falling back to `systemd-run --scope` and changing the process ID (see `wrkslots run --help`). A slot's box only, not --box
+        #[arg(long)]
+        require_in_place: bool,
+        /// Passed to run (or box): extra absolute or ~/ path left writable, skipped if missing; $USER and $HOME are expanded (repeatable; added to configuration.sandbox.read_write)
+        #[arg(long, value_name = "PATH")]
+        read_write: Vec<String>,
+        /// Output format: text prints the command line; json for a slot prints {command, argv, slot_path, slot_type, isolation, cwd}, plus checkout and checkout_alias for an Eden slot (its cwd is the mount, or the alias); with --box it prints {command, argv, slot_path, isolation, box} with no cwd or slot_type, where slot_path is the box's working directory. argv is the command line as words, without the shell's leading exec, so a caller can spawn it directly and append more words after the COMMAND it ends with
         #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "json"])]
         format: String,
         /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
@@ -1871,7 +1877,7 @@ every default into the configuration's sandbox section; inspect it with `sandbox
 
      wrkslots run slot01 -- make test
      wrkslots run slot01 --isolation root -- HARNESS ...   # root-built view, no setuid gain (no_new_privs)
-     wrkslots shell-command slot01 --format json            # for agent launchers
+     wrkslots shell-command slot01 --format json            # for agent launchers: line + argv
      wrkslots sandbox write-defaults                        # older projects: add missing keys
 
 Box a (sub)coordinator that creates slots and launches subagents into them: the same view,
@@ -2016,6 +2022,46 @@ fn py_compat_triggered(rest: &[String], leading_globals: bool, routed: bool) -> 
     }
 }
 
+/// One command's arguments split at the first literal `--`: the
+/// head this command parses, and the tail from the separator on,
+/// which is the caller's own command and rides through verbatim.
+fn split_separator(tail: &[String]) -> (&[String], &[String]) {
+    let split = tail
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(tail.len());
+    tail.split_at(split)
+}
+
+/// A translated argv with the project globals on the end of the head,
+/// never past the separator. Every branch goes through here, the
+/// families included: appending `--root` to the whole list handed it
+/// to a boxed harness and left the reader to discover the project
+/// from the cwd, and a family action with a tail had the same hole.
+/// With no separator the argv is exactly the one the branches built
+/// before, globals last.
+fn translated_argv(
+    program: &str,
+    command: String,
+    tail: &[String],
+    project_root: Option<String>,
+    machine: Option<String>,
+) -> Vec<String> {
+    let (head, separator_tail) = split_separator(tail);
+    let mut out: Vec<String> = vec![program.to_string(), command];
+    out.extend(head.iter().cloned());
+    if let Some(root) = project_root {
+        out.push("--root".to_string());
+        out.push(root);
+    }
+    if let Some(machine) = machine {
+        out.push("--machine".to_string());
+        out.push(machine);
+    }
+    out.extend(separator_tail.iter().cloned());
+    out
+}
+
 /// Translate exact Python-CLI argv to wrkslotsd argv (#562 P10).
 /// `Ok(None)` keeps the native wrkslotsd surface unchanged; a covered
 /// Python spelling returns the translated argv plus any `--wait-lock`
@@ -2102,29 +2148,23 @@ fn translate_python_argv_routed(
     if cmd == "image" {
         return match rest.get(1).map(String::as_str) {
             Some(action @ ("set-default" | "trim" | "grow" | "mount" | "unmount" | "convert")) => {
-                let mut out: Vec<String> = vec![args[0].clone(), format!("image-{action}")];
-                out.extend(rest[2..].iter().cloned());
-                if let Some(root) = project_root {
-                    out.push("--root".to_string());
-                    out.push(root);
-                }
-                if let Some(machine) = machine {
-                    out.push("--machine".to_string());
-                    out.push(machine);
-                }
+                let out = translated_argv(
+                    &args[0],
+                    format!("image-{action}"),
+                    &rest[2..],
+                    project_root,
+                    machine,
+                );
                 Ok(Some((out, wait_lock)))
             }
             Some("status") => {
-                let mut out: Vec<String> = vec![args[0].clone(), "image-status".to_string()];
-                out.extend(rest[2..].iter().cloned());
-                if let Some(root) = project_root {
-                    out.push("--root".to_string());
-                    out.push(root);
-                }
-                if let Some(machine) = machine {
-                    out.push("--machine".to_string());
-                    out.push(machine);
-                }
+                let out = translated_argv(
+                    &args[0],
+                    "image-status".to_string(),
+                    &rest[2..],
+                    project_root,
+                    machine,
+                );
                 Ok(Some((out, wait_lock)))
             }
             _ => Err("'image' stays with the Python edition in this slice".to_string()),
@@ -2135,16 +2175,13 @@ fn translate_python_argv_routed(
     if cmd == "sandbox" {
         return match rest.get(1).map(String::as_str) {
             Some("show-config") => {
-                let mut out: Vec<String> = vec![args[0].clone(), "sandbox-show-config".to_string()];
-                out.extend(rest[2..].iter().cloned());
-                if let Some(root) = project_root {
-                    out.push("--root".to_string());
-                    out.push(root);
-                }
-                if let Some(machine) = machine {
-                    out.push("--machine".to_string());
-                    out.push(machine);
-                }
+                let out = translated_argv(
+                    &args[0],
+                    "sandbox-show-config".to_string(),
+                    &rest[2..],
+                    project_root,
+                    machine,
+                );
                 Ok(Some((out, wait_lock)))
             }
             _ => Err("'sandbox' stays with the Python edition in this slice".to_string()),
@@ -2155,16 +2192,13 @@ fn translate_python_argv_routed(
     if cmd == "limits" {
         return match rest.get(1).map(String::as_str) {
             Some("show") => {
-                let mut out: Vec<String> = vec![args[0].clone(), "limits-show".to_string()];
-                out.extend(rest[2..].iter().cloned());
-                if let Some(root) = project_root {
-                    out.push("--root".to_string());
-                    out.push(root);
-                }
-                if let Some(machine) = machine {
-                    out.push("--machine".to_string());
-                    out.push(machine);
-                }
+                let out = translated_argv(
+                    &args[0],
+                    "limits-show".to_string(),
+                    &rest[2..],
+                    project_root,
+                    machine,
+                );
                 Ok(Some((out, wait_lock)))
             }
             _ => Err("'limits' stays with the Python edition in this slice".to_string()),
@@ -2177,24 +2211,21 @@ fn translate_python_argv_routed(
             Some(
                 action @ ("status" | "create" | "mount" | "unmount" | "grow" | "trim" | "migrate"),
             ) => {
-                let mut out: Vec<String> =
-                    vec![args[0].clone(), format!("worktrees-image-{action}")];
-                out.extend(rest[2..].iter().cloned());
-                if let Some(root) = project_root {
-                    out.push("--root".to_string());
-                    out.push(root);
-                }
-                if let Some(machine) = machine {
-                    out.push("--machine".to_string());
-                    out.push(machine);
-                }
+                let out = translated_argv(
+                    &args[0],
+                    format!("worktrees-image-{action}"),
+                    &rest[2..],
+                    project_root,
+                    machine,
+                );
                 Ok(Some((out, wait_lock)))
             }
             _ => Err("'worktrees-image' stays with the Python edition in this slice".to_string()),
         };
     }
     if cmd == "remove"
-        && rest
+        && split_separator(&rest[1..])
+            .0
             .iter()
             .any(|arg| arg == "--validate-complete" || arg == "--retire-absent-row")
     {
@@ -2219,11 +2250,7 @@ fn translate_python_argv_routed(
         return Ok(None);
     }
     let tail: Vec<String> = rest[1..].to_vec();
-    let split = tail
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(tail.len());
-    let (head, separator_tail) = tail.split_at(split);
+    let (head, _separator_tail) = split_separator(&tail);
     if cmd == "status" && py_flag_present(head, "--verbose") {
         return Err("status --verbose stays with the Python edition in this slice".to_string());
     }
@@ -2243,19 +2270,19 @@ fn translate_python_argv_routed(
             ));
         }
     }
-    let mut out: Vec<String> = vec![args[0].clone(), renamed.unwrap_or(cmd.clone())];
-    out.extend(head.iter().cloned());
-    if cmd != "quickstart" {
-        if let Some(root) = project_root {
-            out.push("--root".to_string());
-            out.push(root);
-        }
-        if let Some(machine) = machine {
-            out.push("--machine".to_string());
-            out.push(machine);
-        }
-    }
-    out.extend(separator_tail.iter().cloned());
+    // quickstart ignores the project globals in Python too.
+    let (project_root, machine) = if cmd == "quickstart" {
+        (None, None)
+    } else {
+        (project_root, machine)
+    };
+    let out = translated_argv(
+        &args[0],
+        renamed.unwrap_or(cmd.clone()),
+        &tail,
+        project_root,
+        machine,
+    );
     Ok(Some((out, wait_lock)))
 }
 
@@ -3185,6 +3212,8 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 isolation,
                 shell,
                 checkout_alias,
+                require_in_place,
+                read_write,
                 format,
                 root,
                 machine,
@@ -3201,6 +3230,8 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 isolation.as_deref(),
                 shell.as_deref(),
                 checkout_alias.as_deref(),
+                require_in_place,
+                &read_write,
                 format == "json",
                 &command,
                 &after_separator(),
@@ -4902,5 +4933,81 @@ mod py_compat_tests {
         );
         let out = translated(&["--project-root", "/p", "quickstart"], false).unwrap();
         assert_eq!(out, argv(&["quickstart"]));
+    }
+
+    #[test]
+    fn family_globals_land_before_the_separator_too() {
+        // #3328: the families appended the globals to the whole list,
+        // the same hole the soak dispatcher had. The tail keeps its
+        // own --root, an unknown flag and an empty word, and a call
+        // with no separator keeps the argv it always had, globals last.
+        for (given, command) in [
+            (&["image", "status"][..], "image-status"),
+            (&["image", "trim"][..], "image-trim"),
+            (&["sandbox", "show-config"][..], "sandbox-show-config"),
+            (&["limits", "show"][..], "limits-show"),
+            (&["worktrees-image", "status"][..], "worktrees-image-status"),
+        ] {
+            let mut call = vec!["--project-root", "/p", "--machine", "node-a"];
+            call.extend_from_slice(given);
+            call.extend_from_slice(&["--format", "json"]);
+            assert_eq!(
+                translated(&call, false).unwrap(),
+                argv(&[
+                    command,
+                    "--format",
+                    "json",
+                    "--root",
+                    "/p",
+                    "--machine",
+                    "node-a"
+                ]),
+                "{command} without a separator"
+            );
+            call.extend_from_slice(&["--", "--root", "/elsewhere", "--weird", ""]);
+            assert_eq!(
+                translated(&call, false).unwrap(),
+                argv(&[
+                    command,
+                    "--format",
+                    "json",
+                    "--root",
+                    "/p",
+                    "--machine",
+                    "node-a",
+                    "--",
+                    "--root",
+                    "/elsewhere",
+                    "--weird",
+                    ""
+                ]),
+                "{command} with a tail"
+            );
+        }
+        // remove's Python-only flags count only in the head, as the
+        // other named refusals already did.
+        let out = translated(
+            &[
+                "--project-root",
+                "/p",
+                "remove",
+                "slot-b",
+                "--",
+                "--validate-complete",
+            ],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            argv(&[
+                "remove",
+                "slot-b",
+                "--root",
+                "/p",
+                "--",
+                "--validate-complete"
+            ])
+        );
     }
 }

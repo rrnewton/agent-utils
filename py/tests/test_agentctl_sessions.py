@@ -1772,7 +1772,7 @@ def test_slot_needs_wrkslots_and_slot_options_need_slot(tmp_path: Path, monkeypa
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     with pytest.raises(AgentDeliveryError, match="needs a wrkslots executable"):
         sessions.start_session("worker", cwd=str(tmp_path), slot="s1")
-    with pytest.raises(AgentDeliveryError, match="interactive Herdr sessions only"):
+    with pytest.raises(AgentDeliveryError, match="needs the Rust edition"):
         sessions.start_session("worker", cwd=str(tmp_path), mode="headless", slot="s1")
     assert cli.main(["--registry", str(sessions.registry), "start", "w", "--cwd", str(tmp_path),
                      "--slot-isolation", "userns"]) != 0
