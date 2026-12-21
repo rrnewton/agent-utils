@@ -248,7 +248,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("vibe-talk/Makefile", frozenset()),
     # The focused workflow builds the image; a unit test reads the file.
     ("vibe-talk/Containerfile", frozenset()),
-    # Prose hygiene judges, plus two files unit tests read (PATH_STEPS).
+    # Prose hygiene judges, plus the files unit tests read (PATH_STEPS).
     *((f"vibe-talk/{name}", frozenset()) for name in (
         "README.md", "SETUP.md", "CHANGELOG.md", "RELATED_WORK.md",
         "QUICKSTART.md", "AGENTS.md", "docs/ui-rules.md",
