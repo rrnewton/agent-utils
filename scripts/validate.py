@@ -333,6 +333,9 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("scripts/run_component_tests.py", frozenset({PYTHON_COMPONENT_TESTS})),
     ("scripts/run_pytest_shard.py", frozenset({PYTEST_SHARDS})),
     ("scripts/pid_namespace_init.py", frozenset({PYTHON_NAMESPACE_TESTS})),
+    # The root file stays global on evidence, not habit: its learned
+    # memory ceiling bounds every step, its after edges order five
+    # fragments, and removing an include removes that work entirely.
     ("validation.dag.yaml", frozenset(GROUPS)),
     # Generated schemas (#2808): exact rules, so the owning component in
     # components.json and always-on hygiene freshness checks run, not
@@ -442,7 +445,9 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # and repository-infrastructure's tests read the rest of the file.
     # Targets no step runs weren't covered by the global rule either.
     ("Makefile", frozenset({PYTHON})),
-    ("setup", frozenset(GROUPS)),
+    # The launcher build runs setup rs, and its dependents ride along
+    # through PATH_STEPS; the Python lane covers setup py's own checks.
+    ("setup", frozenset({PYTHON})),
     ("README.md", frozenset()),
     ("CHANGELOG.md", frozenset()),
     ("QUICKSTART.md", frozenset()),
@@ -530,6 +535,11 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
     "skills/agentctl-chat/SKILL.md": ("rust.agentctl.test",),
 }
 
+#: Paths whose named step's dependents also observe the change.
+PATH_DEPENDENTS: dict[str, tuple[str, ...]] = {
+    "setup": ("repository.build.rust-launchers",),
+}
+
 
 def _close_over_deps(
     steps: dict[str, dict[str, object]], chosen: set[str]
@@ -556,11 +566,13 @@ def path_steps(
 ) -> set[str]:
     """Add the exact steps each step-routed path names (#1253)."""
     tags = {tag for path in paths for tag in PATH_STEPS.get(path, ())}
-    if not tags:
+    downstream = {tag for path in paths for tag in PATH_DEPENDENTS.get(path, ())}
+    if not tags and not downstream:
         return chosen
-    if not tags <= set(steps):
+    if not (tags | downstream) <= set(steps):
         return set(steps)
-    return _close_over_deps(steps, set(chosen) | tags)
+    return _close_over_deps(
+        steps, set(chosen) | tags | _dependents(steps, downstream))
 
 
 def _groups_of_steps(
@@ -705,6 +717,24 @@ def _cargo_test_packages(
         unnamed = unnamed or not invocations or bool(scripts)
     return sorted(packages), unnamed
 
+def _dependents(steps: dict[str, dict[str, object]], own: set[str]) -> set[str]:
+    """Own steps plus everything downstream, artifact edges included."""
+    def edges(step: dict[str, object]) -> set[str]:
+        deps, artifacts = step.get("deps"), step.get("artifact_deps")
+        return ({d for d in deps if isinstance(d, str)} if isinstance(deps, list) else set()) \
+            | ({str(d["step"]) for d in artifacts
+                if isinstance(d, dict) and isinstance(d.get("step"), str)}
+               if isinstance(artifacts, list) else set())
+
+    reached = set(own)
+    while True:
+        added = {tag for tag, step in steps.items()
+                 if tag not in reached and edges(step) & reached}
+        if not added:
+            return reached
+        reached |= added
+
+
 def fragment_steps(
     steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
 ) -> set[str]:
@@ -723,23 +753,7 @@ def fragment_steps(
         if namespace in namespaces:
             own |= {tag for tag, step in steps.items()
                     if _step_resources(step).get(resource)}
-    # Dependents, transitively: a changed command or timeout is observed
-    # by the steps that consume its result, not only by the step itself.
-    def edges(step: dict[str, object]) -> set[str]:
-        deps, artifacts = step.get("deps"), step.get("artifact_deps")
-        return ({d for d in deps if isinstance(d, str)} if isinstance(deps, list) else set()) \
-            | ({str(d["step"]) for d in artifacts
-                if isinstance(d, dict) and isinstance(d.get("step"), str)}
-               if isinstance(artifacts, list) else set())
-
-    reached = set(own)
-    while True:
-        added = {tag for tag, step in steps.items()
-                 if tag not in reached and edges(step) & reached}
-        if not added:
-            break
-        reached |= added
-    return _close_over_deps(steps, set(chosen) | reached)
+    return _close_over_deps(steps, set(chosen) | _dependents(steps, own))
 
 def _rule_matches(path: str, prefix: str) -> bool:
     """Match a directory prefix or an exact file rule without prefix bleed.

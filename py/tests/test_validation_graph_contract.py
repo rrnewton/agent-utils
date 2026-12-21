@@ -1735,7 +1735,7 @@ def test_routed_workflows_buy_their_own_lane_and_unknown_ones_buy_everything() -
     assert _selection([".github/workflows/name-drift.yml"])[0] == {"hygiene"}
     for path in (".github/workflows/cross-dagrun.yml", ".github/workflows/nightly-all.yml",
                  ".github/workflows/brand-new.yml", ".github/dependabot.yml",
-                 "setup", "validation.dag.yaml", "scripts/validate.py",
+                 "validation.dag.yaml", "scripts/validate.py",
                  "common/bin/engine-resolver", "rs/bin/cargo-runner"):
         assert _selection([path])[0] == set(ALL_GROUPS), path
 
@@ -3571,3 +3571,26 @@ def test_fragment_closure_follows_artifacts_and_caps() -> None:
     chosen = validate.fragment_steps(
         steps, ["validation/python-lifecycle.dag.yaml"], set())
     assert chosen == {"python-lifecycle.b", "python.host"}
+
+
+def test_setup_runs_the_launcher_build_and_its_dependents(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    assert steps["repository.build.rust-launchers"]["cmd"] == "./setup rs"
+    reached = validate._dependents(steps, {"repository.build.rust-launchers"})
+    monkeypatch.setattr(validate, "changed_paths", lambda _b: ["setup"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    live = {t for t in reached
+            if "disabled-optin" not in (steps[t].get("labels") or [])}
+    assert live <= chosen
+    assert {"repository.check.python-types", "repository.check.entrypoints",
+            "python.repository-infrastructure.dispatch-wiring"} <= chosen
+    assert not any(tag.startswith(("vibe-talk.", "python-lifecycle.", "timeline."))
+                   for tag in chosen)
+    # The root graph's memory ceiling bounds every step, so it stays global.
+    assert validate.selection_for(["validation.dag.yaml"])[0] == validate.ALL_GROUPS
