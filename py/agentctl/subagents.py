@@ -2310,7 +2310,6 @@ def _latest_confirmed_delivery(queue: Path) -> float | None:
             latest = float(value) if latest is None else max(latest, float(value))
     return latest
 
-@dataclass
 def _agent_scope_unit(registry: Path, agent: str, token: str) -> str:
     """Name one agent scope exactly as the other edition does."""
     value = 0xCBF29CE484222325
@@ -2342,6 +2341,7 @@ def _enter_agent_scope(client: object, pane_id: str, unit: str) -> bool:
     raise RuntimeError(f"pid {pid} didn't land in {unit}")
 
 
+@dataclass
 class AgentRecord:
     """Versioned launch identity for managed interactive agents."""
     name: str

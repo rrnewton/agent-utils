@@ -88,7 +88,6 @@ pub(crate) mod unit_cleanup;
 pub mod units;
 pub mod unknown_harness;
 pub mod work_state;
-#[path = "../../wrkslotsd/src/yamlconfig.rs"]
 #[allow(dead_code)] // agentctl reads documents; wrkslots owns the emitter half
 pub(crate) mod yamlconfig;
 
