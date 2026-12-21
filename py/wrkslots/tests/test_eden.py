@@ -9767,9 +9767,9 @@ def test_eden_alias_cli_json_run_and_refusals(
     without D-Bus.
     """
 
-    from wrkslots import sandbox
+    from wrkslots import imagecmd, sandbox
 
-    root, _config, _record, slot, mount, backing, _home = _eden_launch_project(tmp_path, monkeypatch)
+    root, config, _record, slot, mount, backing, _home = _eden_launch_project(tmp_path, monkeypatch)
     monkeypatch.setattr(sandbox, "scope_in_place_available", lambda: True)
     alias = tmp_path / "checkout"
     alias.mkdir()
@@ -9788,7 +9788,23 @@ def test_eden_alias_cli_json_run_and_refusals(
     )
     assert code == 0
     payload = json.loads(out)
+    # argv exactly (#3328): it's the command as words, without the
+    # shell's leading exec, so a caller can spawn it directly -- the
+    # real interpreter in isolated mode on the package entry point,
+    # the project, the run verb with the record's slot type and the
+    # alias as both cwd and checkout alias, and the command last
+    # behind the one separator. Pinning the whole list means a new
+    # or moved word fails here instead of reaching a spawner.
     assert {key: payload[key] for key in payload if key != "command"} == {
+        "argv": [
+            os.path.realpath(sys.executable),
+            "-I",
+            str(Path(imagecmd.__file__).resolve().with_name("__main__.py")),
+            "--project-root", str(config.root),
+            "run", "lane-a", "--slot-type", "agent", "--cwd", str(alias),
+            "--checkout-alias", str(alias),
+            "--", "/bin/echo", "x",
+        ],
         "slot_path": str(slot),
         "slot_type": "agent",
         "isolation": "userns",
