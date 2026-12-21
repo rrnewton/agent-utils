@@ -2748,7 +2748,7 @@ def test_the_fold_latency_budget_holds_every_browser_slot() -> None:
 
 # ---- `#361 python-minimum-timeout` --------------------------------------------------------------
 
-PY310_SHARDS = 20
+PY310_SHARDS = 28
 
 
 def test_the_minimum_python_tests_run_as_shards_that_each_report() -> None:
