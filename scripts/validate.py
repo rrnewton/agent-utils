@@ -2021,6 +2021,8 @@ class CrossCoverage(NamedTuple):
     #: Lines to print, one per record whose ``delegated-live-scope`` skips a passing live-scope
     #: record of the same run measured (#2388). Those skips are not counted in ``skipped``.
     measured: tuple[str, ...] = ()
+    obligations: tuple[tuple[str,str,str], ...] = ()
+    passed: tuple[tuple[str,str], ...] = ()
 
 
 #: The skip kind a ``cross/differential.py --only-kind`` record can measure: the live
@@ -2162,6 +2164,21 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
             f"check(s) ran; {len(skipped)} skipped [{_kind_counts(kinds)}]: "
             f"{', '.join(labels)}"
         )
+    obligations=[]
+    passed=[]
+    for value in entries:
+        if not isinstance(value,dict): continue
+        tool=str(value.get("tool"))
+        if value.get("verdict") in ("OK","PARTIAL") and isinstance(value.get("passed"),list):
+            passed += [(tool,x) for x in value["passed"] if isinstance(x,str)]
+    # Skips after live-scope subtraction are recomputed from lines' source records.
+    for value in entries:
+        if not isinstance(value,dict): continue
+        tool=str(value.get("tool"))
+        for item in value.get("skipped",[]) if isinstance(value.get("skipped"),list) else []:
+            if isinstance(item,dict) and isinstance(item.get("label"),str) and isinstance(item.get("kind"),str):
+                if item["kind"]==LIVE_SCOPE_KIND and value.get("only_kind")!=LIVE_SCOPE_KIND and (tool,item["label"]) in measured: continue
+                obligations.append((tool,item["label"],item["kind"]))
     missing = [node for node in expected_nodes if node not in recorded_nodes]
     for node in missing:
         lines.append(
@@ -2173,7 +2190,7 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
         unreadable,
         missing,
         tuple(sorted(by_kind.items())),
-        tuple(measured_lines),
+        tuple(measured_lines), tuple(obligations), tuple(passed),
     )
 
 
