@@ -9,7 +9,7 @@ use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Condvar, Mutex};
@@ -1898,7 +1898,71 @@ fn handle_htcondor_gateway(
     }
 }
 
-/// retention, so a tray poll mutates no domain state.
+const LOG_TRUNCATION_PREFIX: &str = "\n[farmd: log truncated at ";
+const LOG_TRUNCATION_SUFFIX: &str = " bytes]\n";
+
+/// A worker can lose the reply after the append commits. When it retries,
+/// the local log may already have grown. Verify the committed overlap
+/// before accepting an acknowledgement or appending the unsent suffix.
+fn replayed_log_suffix<'a>(
+    path: &Path,
+    job: &Job,
+    offset: u64,
+    chunk: &'a [u8],
+) -> Result<&'a [u8], String> {
+    let wrong_offset = || {
+        format!(
+            "wrong-offset: {} log is {} bytes, chunk claims offset {}",
+            job.id, job.log_bytes, offset
+        )
+    };
+    if offset == job.log_bytes {
+        return Ok(chunk);
+    }
+    if offset > job.log_bytes {
+        return Err(wrong_offset());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| format!("read committed log: {e}"))?;
+    let mut payload_end = job.log_bytes;
+    if job.log_truncated {
+        // The marker is server-generated and has no corresponding worker
+        // bytes. Read the recorded tail so a restart with a different cap
+        // still recognizes the marker written with the previous cap.
+        let prefix = LOG_TRUNCATION_PREFIX.as_bytes();
+        let suffix = LOG_TRUNCATION_SUFFIX.as_bytes();
+        let max_marker_len = prefix.len() + 20 + suffix.len();
+        let tail_len = job.log_bytes.min(max_marker_len as u64) as usize;
+        let tail_start = job.log_bytes - tail_len as u64;
+        let mut tail = vec![0; tail_len];
+        file.seek(SeekFrom::Start(tail_start))
+            .and_then(|_| file.read_exact(&mut tail))
+            .map_err(|e| format!("read committed log marker: {e}"))?;
+        let marker = tail
+            .windows(prefix.len())
+            .rposition(|bytes| bytes == prefix)
+            .filter(|&start| {
+                tail[start + prefix.len()..]
+                    .strip_suffix(suffix)
+                    .is_some_and(|cap| !cap.is_empty() && cap.iter().all(u8::is_ascii_digit))
+            })
+            .ok_or("corrupt-log: missing truncation marker")?;
+        payload_end = tail_start + marker as u64;
+    }
+    let overlap = payload_end
+        .checked_sub(offset)
+        .filter(|&len| len <= chunk.len() as u64)
+        .ok_or_else(wrong_offset)? as usize;
+    let mut committed = vec![0; overlap];
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut committed))
+        .map_err(|e| format!("read committed log: {e}"))?;
+    if committed != chunk[..overlap] {
+        return Err(wrong_offset());
+    }
+    Ok(&chunk[overlap..])
+}
+
+/// Read-only verbs skip retention, so a tray poll mutates no domain state.
 fn handle(
     cfg: &ServerConfig,
     req: Request,
@@ -2350,20 +2414,19 @@ fn handle_rest(
             let b: AppendLogBody = parse(req.body, "append-log")?;
             let i = find(all, &b.job_id)?;
             fenced(state, &mut all[i], who, b.generation, "append-log")?;
-            if b.offset != all[i].log_bytes {
-                return Err(format!(
-                    "wrong-offset: {} log is {} bytes, chunk claims offset {}",
-                    all[i].id, all[i].log_bytes, b.offset
-                ));
-            }
-            if !all[i].log_truncated {
+            let path = state.join("logs").join(format!("{}.log", all[i].id));
+            let bytes = replayed_log_suffix(&path, &all[i], b.offset, blob.bytes())?;
+            if !all[i].log_truncated && (!bytes.is_empty() || b.offset == all[i].log_bytes) {
                 let room = cfg.log_cap.saturating_sub(all[i].log_bytes) as usize;
-                let bytes = blob.bytes();
                 let mut add = bytes[..bytes.len().min(room)].to_vec();
                 let truncated = bytes.len() > room;
                 if truncated {
                     add.extend_from_slice(
-                        format!("\n[farmd: log truncated at {} bytes]\n", cfg.log_cap).as_bytes(),
+                        format!(
+                            "{LOG_TRUNCATION_PREFIX}{}{LOG_TRUNCATION_SUFFIX}",
+                            cfg.log_cap
+                        )
+                        .as_bytes(),
                     );
                 }
                 // Logs are state bulk too, marker included.
@@ -2376,9 +2439,8 @@ fn handle_rest(
                     .create(true)
                     .truncate(false)
                     .write(true)
-                    .open(state.join("logs").join(format!("{}.log", j.id)))
+                    .open(path)
                     .map_err(|e| e.to_string())?;
-                use std::io::{Seek, SeekFrom};
                 f.set_len(j.log_bytes)
                     .and_then(|()| f.seek(SeekFrom::End(0)))
                     .and_then(|_| f.write_all(&add))

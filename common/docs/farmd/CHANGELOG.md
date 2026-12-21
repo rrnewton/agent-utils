@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.56.2] - 2026-12-21
+
+### Fixed
+
+- Resume a job log append when a worker lost the acknowledgement for bytes the server already committed. Verify the overlapping bytes, append only new output, and preserve the truncation marker and lease fence.
+
 ## [0.56.1] - 2026-12-20
 
 ### Fixed

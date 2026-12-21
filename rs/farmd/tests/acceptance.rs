@@ -1019,6 +1019,48 @@ fn queue_controls_survive_restart_and_apply_to_the_next_claim() {
 }
 
 #[test]
+fn a_committed_log_append_can_be_replayed_after_a_lost_reply() {
+    let farm = Farm::new("log-replay", &["--log-cap-bytes", "12"]);
+    farm.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let submitted = farm.submit(spec("replay", "check"), &[]);
+    let id = submitted["job"]["id"].as_str().unwrap();
+    let claim = farm.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+    let generation = claim["generation"].as_u64().unwrap();
+    let append = |offset, bytes: &[u8]| {
+        farm.call(
+            "w1",
+            "append-log",
+            json!({"job_id": id, "generation": generation, "offset": offset}),
+            bytes,
+        )
+        .map(|(reply, _)| reply)
+    };
+
+    append(0, b"aaa").unwrap();
+    // The periodic upload committed, but the worker did not receive its reply.
+    // The final upload starts at the same cursor and can contain new output.
+    let committed = append(3, b"bbb").unwrap();
+    assert_eq!(append(3, b"bbb").unwrap(), committed);
+    assert!(append(3, b"bbXccc")
+        .unwrap_err()
+        .starts_with("wrong-offset"));
+    assert!(append(3, b"bb").unwrap_err().starts_with("wrong-offset"));
+    assert!(append(7, b"ccc").unwrap_err().starts_with("wrong-offset"));
+    assert_eq!(append(3, b"bbbccc").unwrap()["log_bytes"], 9);
+
+    let clipped = append(9, b"dddeee").unwrap();
+    assert_eq!(clipped["truncated"], true);
+    assert_eq!(append(9, b"dddeee").unwrap(), clipped);
+    assert!(append(9, b"ddXeee")
+        .unwrap_err()
+        .starts_with("wrong-offset"));
+    let (_, log) = farm
+        .call("me", "get-log", json!({"job_id": id, "offset": 0}), &[])
+        .unwrap();
+    assert_eq!(log, b"aaabbbcccddd\n[farmd: log truncated at 12 bytes]\n");
+}
+
+#[test]
 fn protocol_limits_wrong_offset_truncation_undeclared_and_queued_cancel() {
     let f = Farm::new(
         "limits",
