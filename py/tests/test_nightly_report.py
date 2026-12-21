@@ -441,7 +441,7 @@ def _lane(tmp_path: Path, name: str, verdict: str = "partial",
         "cross_coverage": {"expected_nodes": expected, "missing_nodes": cov.missing,
                            "skipped_checks": cov.skipped, "skipped_by_kind": dict(cov.by_kind),
                            "unreadable_records": cov.unreadable, "lines": cov.lines,
-                           "measured_lines": list(cov.measured)},
+                           "measured_lines": list(cov.measured), "problems": list(cov.problems)},
         "case_timings": {"expected_gates": ["x.b"], "missing_gates": list(verified.missing_gates),
                          "problems": verified.problems,
                          "lines": case_timings.render_report(verified)},
@@ -678,6 +678,111 @@ def test_current_claims_tools_and_timing_cannot_be_deleted(tmp_path: Path) -> No
                  "cross_passed": [["dagrun", "box"]]}
     previous.write_text(json.dumps({"measured": True, "commit": SHA, "red_steps": [],
                                     "lanes": [lane_old, proof_old]}))
+    result = nightly_report.report([_proof(tmp_path, "h"), _proof(tmp_path, "r")],
+                                   str(previous), SHA)
+    assert result["comparable"] is False
+
+
+def test_validate_itself_writes_bound_evidence_and_verdicts(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """The seam: validate.main, not the fixture, does the bound reading."""
+    import validate
+    monkeypatch.setattr(validate.slot_root, "slot_root_problem", lambda *_a, **_k: None)  # type: ignore[attr-defined]
+    monkeypatch.setattr(validate, "_evidence_identity", lambda: (SHA, False))
+    monkeypatch.setattr(validate, "record_local_validate", lambda *_a, **_k: None)
+    monkeypatch.setattr(validate, "record_local_validate_pass", lambda: None)
+    monkeypatch.setattr(validate, "host_env", lambda _e: {})
+    monkeypatch.setattr(validate, "selected_timing_gates", lambda *_a, **_k: [])
+    a, live = "cross.dagrun.differential", "cross.dagrun.live-scope"
+    delegated = {"label": "live", "kind": "delegated-live-scope", "reason": "x", "allowed": True}
+    scenarios = [
+        ("red-live", [a, live], 1, [[{"tag": live}]],
+         [_record(skipped=[delegated], passed=["ran"], node=a),
+          _record("OK", [], ["live"], node=live, only_kind="delegated-live-scope"),
+          _record("FAILED", [], ["c"], node=live, tool="cpuset-alloc",
+                  only_kind="delegated-live-scope")], True),
+        ("missing-tool", [live], 0, [[]],
+         [_record("OK", [], ["live"], node=live, only_kind="delegated-live-scope")], False),
+    ]
+    for name, expected, code, phases, records_, measures in scenarios:
+        monkeypatch.setattr(validate, "selected_cross_nodes",
+                            lambda *_a, _e=expected, **_k: list(_e))
+        def fake(*_args: object, _r: list[dict[str, object]] = records_,
+                 _c: int = code, _f: list[object] = phases, **kw: object) -> int:  # type: ignore[assignment]
+            directory = kw["coverage_dir"]
+            assert isinstance(directory, Path)
+            for index, record in enumerate(_r):
+                (directory / f"x{index}.json").write_text(json.dumps(record))
+            failed_out = kw["failed_out"]
+            assert isinstance(failed_out, list)
+            failed_out.extend(_f)
+            return _c
+        monkeypatch.setattr(validate, "run", fake)
+        evidence = tmp_path / name
+        assert validate.main(["--all", "--evidence-dir", str(evidence)]) == code
+        out = capsys.readouterr().out
+        body = json.loads((evidence / "records.json").read_text())
+        assert nightly_report.report([f"h={evidence}"], None, SHA)["measured"] is measures
+        if measures:
+            assert body["cross_coverage"]["skipped_checks"] == 0
+        else:
+            assert "validate: OK" not in out and body["verdict"] == "partial"
+            assert body["cross_coverage"]["problems"]
+
+
+def test_each_new_check_refuses_on_its_own(tmp_path: Path) -> None:
+    def mutate(name: str, plan: dict[str, object] | None = None,
+               records: dict[str, object] | None = None, lane: str | None = None) -> str:
+        lane = lane or _proof(tmp_path, name)
+        root = Path(lane.split("=", 1)[1])
+        for filename, changes in (("plan.json", plan), ("records.json", records)):
+            if changes is None:
+                continue
+            body = json.loads((root / filename).read_text())
+            for key, value in changes.items():
+                if isinstance(value, dict) and isinstance(body.get(key), dict):
+                    body[key].update(value)
+                else:
+                    body[key] = value
+            (root / filename).write_text(json.dumps(
+                {k: v for k, v in body.items() if v != "DELETE"}))
+        return lane
+    cases = [
+        mutate("null-tools", {"expected_cross_tools": None}),
+        mutate("no-plan-key", {"expected_cross_tools": "DELETE"}),
+        mutate("by-kind", records={"cross_coverage": {"skipped_by_kind": {"boxing": 99}}}),
+        mutate("lines", records={"cross_coverage": {"lines": ["anything"]}}),
+        mutate("dag", records={"dag_exit_code": None}),
+        mutate("no-failed-steps", records={"failed_steps": "DELETE"}),
+        # only_kind alone: right tool, right count, ordinary node.
+        _lane(tmp_path, "only", "pass",
+              [_record("OK", [], ["box"], only_kind="delegated-live-scope")]),
+        _lane(tmp_path, "checks0", "pass", [_record("OK", [], ["box"], checks=0)]),
+        _lane(tmp_path, "agentctl", "pass",
+              [_record("OK", [], ["box"], tool="agentctl")],
+              tools={"cross.a": ["agentctl"]}),
+    ]
+    for lane in cases:
+        assert not nightly_report.report([lane], None, SHA)["measured"], lane
+    # Garbage TAP, junk inventory, legacy beside current, mixed previous.
+    tap = _lane(tmp_path, "tap", "pass", [_record("OK", [], ["box"])], timing=False)
+    root = Path(tap.split("=", 1)[1])
+    (root / "case-timings").mkdir(exist_ok=True)
+    (root / "case-timings/node-x.b.tap").write_text("garbage")
+    assert not nightly_report.report([tap], None, SHA)["measured"]
+    legacy = tmp_path / "old"; legacy.mkdir()
+    (legacy / "plan.json").write_text('{"phases":{"main":["g.x"]}}')
+    (legacy / "records.json").write_text('{"verdict":"pass","exit_code":0}')
+    assert not nightly_report.report(
+        [_proof(tmp_path, "current"), f"old={legacy}"], None)["measured"]
+    base: dict[str, object] = {"name": "h", "planned": ["x.b"], "verdict": "failed",
+        "exit_code": 1, "failed": ["x.b"], "no_result": [], "not_launched": [],
+        "well": True, "failed_steps_known": True, "unrun_known": True, "commit": SHA}
+    previous = tmp_path / "mixed.json"
+    previous.write_text(json.dumps({"measured": True, "red_steps": ["x.b"], "lanes": [
+        base, {**base, "name": "r", "verdict": "pass", "exit_code": 0, "failed": [],
+               "commit": "b" * 40}]}))
     result = nightly_report.report([_proof(tmp_path, "h"), _proof(tmp_path, "r")],
                                    str(previous), SHA)
     assert result["comparable"] is False

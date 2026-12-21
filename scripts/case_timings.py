@@ -527,7 +527,10 @@ def _load_tap_file(path: Path, problems: list[str]) -> _RunFile | None:
                 plan = int(stripped[3:].split()[0])
             except (ValueError, IndexError):
                 plan = None
-    if plan is not None and plan != len(cases):
+    if plan is None:
+        problems.append(f"{source}: TAP record has no plan, so its cases can't be confirmed")
+        return None
+    if plan != len(cases):
         problems.append(
             f"{source}: TAP plan is {plan} case(s) but {len(cases)} result(s) were reported"
         )

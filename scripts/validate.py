@@ -2090,8 +2090,11 @@ def _cross_record_problem(
                                   or (bound and (tool not in ("dagrun", "cpuset-alloc")
                                                  or node not in only_kind_nodes))):
         return "only_kind"
-    if checks is None and bound and (tool in ("dagrun", "cpuset-alloc", "herdr-run")
-                                     or passed or skipped or verdict not in ("OK", "FAILED")):
+    if bound and tool in ("agentctl", "herdr-agent") and (
+            checks is not None or passed or skipped or verdict not in ("OK", "FAILED")):
+        return "checks"
+    if bound and tool not in ("agentctl", "herdr-agent") and (
+            type(checks) is not int or checks < len(set(passed)) or len(set(passed)) != len(passed)):
         return "checks"
     for item in skipped:
         if not isinstance(item, dict):
@@ -2124,7 +2127,8 @@ def _live_scope_coverage(
     """What valid live-scope records measured, and what they skipped themselves.
 
     Only records the caller already judged valid and in context reach this,
-    so a stranded, red or malformed live record subtracts nothing.
+    so a stranded or malformed live record subtracts nothing; a red live
+    record's passes really happened and still measure.
     """
     measured: dict[tuple[str, str], str] = {}
     superseded: set[tuple[str, str]] = set()
@@ -2164,9 +2168,9 @@ def cross_coverage_report(
     records only here. Records are judged whole before delegated subtraction,
     so an erased skip can't escape and a bad record satisfies no node.
 
-    Bound context decides red nights. A red node needs a FAILED or
-    INCOMPLETE record among any it left (multi-tool siblings may pass), it
-    owes nothing and proves nothing. A stranded or no-result node left no
+    Bound context decides red nights. A red node owes nothing, its passes
+    prove (they really happened), and passing-only records are a crash or
+    timeout rather than a contradiction. A stranded or no-result node left no
     honest record, and a FAILED or INCOMPLETE record whose node isn't red
     contradicts the lane, whatever another lane proves.
     """
@@ -2213,8 +2217,7 @@ def cross_coverage_report(
                 elif expected_tools is not None and node not in failed_nodes \
                         and set(tools_here) != set(expected_tools.get(node, ())):
                     problems.append(f"{node}: passing node missing an expected tool")
-                else:
-                    continue
+                continue
             contradictory.add(node)
     trustworthy = [v for v in valid if str(v.get("node")) not in contradictory]
     measured, superseded = _live_scope_coverage(trustworthy if bound else valid)
@@ -3595,6 +3598,7 @@ def _write_evidence_records(
             "unreadable_records": coverage.unreadable,
             "lines": coverage.lines,
             "measured_lines": list(coverage.measured),
+            "problems": list(coverage.problems),
         },
         "case_timings": {
             "expected_gates": expected_timing,
@@ -5176,7 +5180,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         # The bound reading, so evidence summaries are the judgment the
         # nightly reader checks rather than a second, context-free one.
         coverage_state = cross_coverage_report(
-            coverage_dir, expected, bound=evidence is not None,
+            coverage_dir, expected, bound=True,
             planned=frozenset(final_chosen),
             failed_nodes=frozenset(str(x["tag"]) for phase in failed_steps
                                    for x in phase or [] if x.get("tag")),
@@ -5256,18 +5260,21 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         or coverage_state.missing
         or timing_missing
         or stranded
+        or coverage_state.problems
     ):
         # Nothing failed, but a cross node that declared itself partial passes
         # with checks that never ran, and a runtime skip strands its
         # dependents while dagrun still exits 0. Say so here, where "OK"
         # would otherwise be the last word and gate would ledger a pass.
         if (coverage_state.skipped or coverage_state.unreadable
-                or coverage_state.missing or timing_missing):
+                or coverage_state.missing or timing_missing or coverage_state.problems):
             unconfirmed = coverage_state.unreadable or coverage_state.missing or timing_missing
             state = "PARTIAL or could not be confirmed" if unconfirmed else "PARTIAL"
             print(f"\nvalidate: cross-language coverage was {state}:")
             for line in coverage_state.lines:
                 print(line)
+            for problem in coverage_state.problems:
+                print(f"  {problem}")
         stranded_lines = [
             f"  {tag}: never ran"
             + (f" (runtime-skip: {'; '.join(sorted(set(skip_reasons[tag])))})"
@@ -5295,6 +5302,8 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                 f"{len(timing_missing)} selected timing gate(s) left no primary "
                 "timing record"
             )
+        if coverage_state.problems:
+            reasons.append("; ".join(coverage_state.problems))
         if stranded:
             reasons.append(
                 f"{len(stranded)} selected step(s) never ran ({', '.join(stranded)})")
@@ -5304,7 +5313,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
         announce_partial(
             verdict, [*coverage_state.lines, *stranded_lines], os.environ)
         print(f"\n{verdict}")
-        if not args.groups and not args.steps and not stranded:
+        if not args.groups and not args.steps and not stranded and not coverage_state.problems:
             # A tree whose selected steps didn't all run hasn't passed
             # locally, whatever the exit code says.
             record_local_validate_pass()

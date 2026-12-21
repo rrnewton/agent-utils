@@ -221,8 +221,8 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
            failed_known: bool) -> tuple[set[tuple[str, str, str]], set[tuple[str, str]], bool, list[dict[str, object]], dict[str, str]]:
     """Reconcile one lane's claims with its raw records (#3244).
 
-    Claims bind a lane whether or not a commit was named: summaries, an
-    inventory, record directories or planned cross nodes all count, while
+    Claims bind a lane whether or not a commit was named: current schemas,
+    summaries, an inventory or record directories all count, while
     legacy evidence with none of them keeps its own standard. Expected
     nodes come from plan.json, summaries must agree with the raw records
     validate's shared accounting just read, and the inventory covers
@@ -246,15 +246,19 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
                                           "cross_only_kind_nodes", "expected_timing_gates"))
           and all(key in records for key in ("cross_coverage", "case_timings",
                                              "runtime_skips", "files", "failed",
-                                             "dag_exit_code"))
+                                             "failed_steps", "dag_exit_code"))
+          and type(records.get("dag_exit_code")) is int
+          and (records.get("dag_exit_code") == 0) == (not failed_tags)
           and unrun_known
           and failed_known and isinstance(records.get("commit"), str)
           and _SHA.fullmatch(str(records.get("commit"))) is not None
           and records.get("dirty") is False
+          and not (root / "cross-coverage").is_symlink()
+          and not (root / "case-timings").is_symlink()
           and (not (root / "cross-coverage").exists() or (root / "cross-coverage").is_dir())
           and (not (root / "case-timings").exists() or (root / "case-timings").is_dir()))
     gaps = _typed_summary(records.get("cross_coverage"),
-                          ("expected_nodes", "missing_nodes", "lines", "measured_lines"))
+                          ("expected_nodes", "missing_nodes", "lines", "measured_lines", "problems"))
     timings = _typed_summary(records.get("case_timings"),
                              ("expected_gates", "missing_gates", "problems", "lines"))
     runtime_raw = records.get("runtime_skips")
@@ -280,7 +284,7 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         ok = False
     tools_raw = plan.get("expected_cross_tools")
     tools: dict[str, list[str]] | None = None
-    if tools_raw is not None:
+    if True:
         if isinstance(tools_raw, dict) and set(tools_raw) == set(expected) and all(
                 _string_list(v) for v in tools_raw.values()) and all(
                 isinstance(k, str) and _string_list(v) is not None
@@ -298,7 +302,12 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         ok = False
     disk = {p.relative_to(root).as_posix() for sub in ("cross-coverage", "case-timings")
             if (root / sub).is_dir() for p in (root / sub).rglob("*") if p.is_file() or p.is_symlink()}
-    if set(inventory) != disk or any(rel.count("/") != 1 for rel in disk):
+    if set(inventory) != disk or any(
+            rel.count("/") != 1
+            or (rel.startswith("cross-coverage/") and not rel.endswith(".json"))
+            or (rel.startswith("case-timings/")
+                and not (rel.endswith(".json") or re.fullmatch(r"case-timings/node-.+\.tap", rel)))
+            for rel in disk):
         ok = False
     failed_raw = records.get("failed")
     ok = ok and isinstance(failed_raw, list) and all(
@@ -306,8 +315,14 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         and sorted(str(x["tag"]) for x in failed_raw if isinstance(x, dict) and x.get("tag")) == failed_tags
     for rel in sorted(set(inventory) & disk):
         path, item = root / rel, inventory[rel]
-        if path.is_symlink() or item.get("symlink") or item.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest() \
-                or ("bytes" in item and item["bytes"] != path.stat().st_size):
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            size = path.stat().st_size
+        except OSError:
+            ok = False
+            continue
+        if path.is_symlink() or item.get("symlink") or item.get("sha256") != digest \
+                or ("bytes" in item and item["bytes"] != size):
             ok = False
     only_kind = _string_list(plan.get("cross_only_kind_nodes"))
     ok = ok and only_kind is not None and set(only_kind or []) <= set(expected)
@@ -326,6 +341,7 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         and by_kind == dict(cov.by_kind) \
         and gaps.get("lines") == cov.lines \
         and gaps.get("measured_lines") == list(cov.measured) \
+        and gaps.get("problems") == list(cov.problems) \
         and not timings.get("problems")
     verified = case_timings.verify_directory(
         root / "case-timings", expected_gates=_string_list(timings.get("expected_gates")) or [])
@@ -333,7 +349,8 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         and _string_list(timings.get("missing_gates")) == sorted(verified.missing_gates) \
         and timings.get("problems") == verified.problems \
         and timings.get("lines") == case_timings.render_report(verified) \
-        and not set(verified.missing_gates) - set(failed_tags) - stranded
+        and not set(verified.missing_gates) - set(failed_tags) - stranded \
+        and {case.gate for case in verified.primary_cases} <= set(tags)
     if records.get("verdict") in ("pass", "partial"):
         ok = ok and not cov.missing and not timings.get("missing_gates") and not runtime
     reasons = {str(x["tag"]): str(x["reason"]) for x in runtime}
@@ -456,7 +473,9 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
     all_passed = {(x[0], x[1]) for l in lanes if l["well"]
                   for x in (l["cross_passed"] if isinstance(l["cross_passed"], list) else [])}
     commit_named = commit is not None and _SHA.fullmatch(commit) is not None
-    if len({l["commit"] for l in lanes if isinstance(l["commit"], str)}) > 1:
+    shas = {l["commit"] for l in lanes if isinstance(l["commit"], str)
+            and _SHA.fullmatch(str(l["commit"]))}
+    if shas and (len(shas) > 1 or any(l["commit"] not in shas for l in lanes)):
         for lane in lanes:
             lane["well"] = False
     measured = (not all_owed or commit_named) and all_owed <= all_passed and bool(lanes) and all(
@@ -536,6 +555,11 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
                 and all(previous_complete(x) for x in parsed)
                 and old_owed <= old_passed
+                and (not {x.get("commit") for x in parsed if isinstance(x.get("commit"), str)
+                          and _SHA.fullmatch(str(x.get("commit")))}
+                     or len({x.get("commit") for x in parsed}) == 1
+                     and isinstance(parsed[0].get("commit"), str)
+                     and _SHA.fullmatch(str(parsed[0].get("commit"))) is not None)
                 and (not old_owed or (isinstance(old.get("commit"), str)
                      and _SHA.fullmatch(str(old.get("commit"))) is not None
                      and all(x.get("commit") == old.get("commit") for x in parsed))))
