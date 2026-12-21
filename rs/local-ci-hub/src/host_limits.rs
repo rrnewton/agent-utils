@@ -891,12 +891,8 @@ pub struct DeferSettings {
     pub holds_root: String,
     /// Command proving the host is quiet enough to sweep.
     pub quiet_command: String,
-}
-
-fn parse_toml_file(path: &Path) -> Option<toml::Value> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.parse::<toml::Value>().ok())
+    /// Why a present defer file couldn't be used.
+    pub unreadable: String,
 }
 
 /// Holds directories and quiet command from the defer file
@@ -913,15 +909,39 @@ pub fn defer_settings_from(
         shared_holds_dir: "~/.local/state/measurement-holds".to_owned(),
         holds_root: String::new(),
         quiet_command: String::new(),
+        unreadable: String::new(),
     };
     let parsed = match std::fs::read_to_string(defer_path) {
-        Ok(text) => text
-            .parse::<toml::Value>()
-            .unwrap_or(toml::Value::Table(toml::map::Map::new())),
+        Ok(text) => match text.parse::<toml::Value>() {
+            Ok(v) => v,
+            Err(e) => {
+                settings.unreadable = format!("defer file present but unreadable: {e}");
+                toml::Value::Table(Default::default())
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            parse_toml_file(slots_path).unwrap_or(toml::Value::Table(toml::map::Map::new()))
+            match std::fs::read_to_string(slots_path) {
+                Ok(text) => match text.parse::<toml::Value>() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        settings.unreadable =
+                            format!("gate-slots file present but unreadable: {e}");
+                        toml::Value::Table(Default::default())
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    toml::Value::Table(Default::default())
+                }
+                Err(e) => {
+                    settings.unreadable = format!("gate-slots file present but unreadable: {e}");
+                    toml::Value::Table(Default::default())
+                }
+            }
         }
-        Err(_) => toml::Value::Table(toml::map::Map::new()),
+        Err(e) => {
+            settings.unreadable = format!("defer file present but unreadable: {e}");
+            toml::Value::Table(Default::default())
+        }
     };
     for (key, slot) in [
         ("defer_holds_dir", &mut settings.holds_dir),
@@ -1176,7 +1196,12 @@ pub fn sweep_deferral_with(
     now: f64,
     quiet_runner: Option<&dyn Fn(&str) -> i32>,
 ) -> (bool, Vec<String>) {
-    let mut sources = hold_blockers_with(settings, now);
+    let mut sources = if settings.unreadable.is_empty() {
+        Vec::new()
+    } else {
+        vec![settings.unreadable.clone()]
+    };
+    sources.extend(hold_blockers_with(settings, now));
     if let Some(quiet) = quiet_blocker_with(&settings.quiet_command, quiet_runner) {
         sources.push(quiet);
     }
@@ -1428,6 +1453,7 @@ mod tests {
             shared_holds_dir: String::new(),
             holds_root: String::new(),
             quiet_command: String::new(),
+            unreadable: String::new(),
         };
         let (deferred, sources) = sweep_deferral_with(&settings, now, None);
         assert!(deferred && !sources.is_empty(), "{sources:?}");
@@ -1437,6 +1463,7 @@ mod tests {
             shared_holds_dir: String::new(),
             holds_root: String::new(),
             quiet_command: "false".to_owned(),
+            unreadable: String::new(),
         };
         let (deferred2, _) = sweep_deferral_with(&quiet_settings, now, Some(&|_| 3));
         assert!(deferred2);
@@ -1474,5 +1501,37 @@ mod tests {
             Some(epoch)
         );
         assert_eq!(parse_rfc3339_epoch("not a time"), None);
+    }
+
+    #[test]
+    fn malformed_defer_file_defers() {
+        let base = temp_base("malformed-defer");
+        let defer = base.join("defer.toml");
+        std::fs::write(&defer, "defer_quiet_command = [").unwrap();
+        let s = defer_settings_from(&defer, &base.join("slots.toml"), &|_| None);
+        assert!(sweep_deferral_with(&s, 0.0, None).0);
+    }
+
+    #[test]
+    fn malformed_slots_file_defers() {
+        let base = temp_base("malformed-slots");
+        std::fs::write(base.join("slots.toml"), "defer_quiet_command = [").unwrap();
+        let s = defer_settings_from(&base.join("defer.toml"), &base.join("slots.toml"), &|_| {
+            None
+        });
+        assert!(sweep_deferral_with(&s, 0.0, None).0);
+    }
+
+    #[test]
+    fn slots_directory_defers() {
+        let base = temp_base("slots-directory");
+        std::fs::create_dir_all(base.join("slots.toml")).unwrap();
+        let s = defer_settings_from(&base.join("defer.toml"), &base.join("slots.toml"), &|_| {
+            None
+        });
+        assert!(s
+            .unreadable
+            .starts_with("gate-slots file present but unreadable"));
+        assert!(sweep_deferral_with(&s, 0.0, None).0);
     }
 }

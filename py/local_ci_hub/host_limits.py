@@ -27,11 +27,6 @@ from dataclasses import dataclass, field
 from typing import TypeGuard
 from pathlib import Path
 
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the tomli package provides the same API
-    import tomli as tomllib
-
 GIB = 1024 ** 3
 DEFAULT_FLOOR_BYTES = 50 * GIB
 DEFAULT_HOST_LIMITS_PATH = Path("~/.local/etc/agent-utils/host-limits.toml")
@@ -269,6 +264,14 @@ def load_effective(
         eff.errors.append(f"host-limits file {consulted} fails file checks")
         return eff
     try:
+        # Loaded where a file is read, not at module scope: a
+        # Python 3.10 install without its declared tomli still
+        # starts, and a present file it can't parse keeps the
+        # unusable-file behaviour below.
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:  # Python 3.10: the tomli package provides the same API
+            import tomli as tomllib
         data = tomllib.loads(consulted.read_text(encoding="utf-8"))
     except Exception as exc:
         eff.warnings.append(f"host-limits file {consulted} unparseable ({exc}); built-ins apply")
@@ -600,6 +603,10 @@ def count_gate_runs(
     env = os.environ if environ is None else environ
     cap: int | None = None
     try:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:  # Python 3.10: the tomli package provides the same API
+            import tomli as tomllib
         raw = tomllib.loads(gate_slots_path(env).read_text(encoding="utf-8"))
         value = raw.get("slots")
         if _is_int(value) and value >= 1:
@@ -701,17 +708,28 @@ def defer_settings(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """
     env = os.environ if environ is None else environ
     settings = {"holds_dir": "", "shared_holds_dir": "~/.local/state/measurement-holds",
-                "holds_root": "", "quiet_command": ""}
+                "holds_root": "", "quiet_command": "", "unreadable": ""}
     parsed: dict[str, object] = {}
     try:
-        parsed = tomllib.loads(defer_config_path(env).read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:  # Python 3.10: the tomli package provides the same API
+            import tomli as tomllib
+    except ModuleNotFoundError:
+        if defer_config_path(env).exists() or gate_slots_path(env).exists():
+            settings["unreadable"] = "defer file present but tomli is missing; pip install 'tomli>=2'"
+    else:
         try:
-            parsed = tomllib.loads(gate_slots_path(env).read_text(encoding="utf-8"))
-        except Exception:
-            parsed = {}
-    except Exception:
-        parsed = {}
+            parsed = tomllib.loads(defer_config_path(env).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            try:
+                parsed = tomllib.loads(gate_slots_path(env).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                parsed = {}
+            except Exception as exc:
+                settings["unreadable"] = f"gate-slots file present but unreadable: {exc}"
+        except Exception as exc:
+            settings["unreadable"] = f"defer file present but unreadable: {exc}"
     for key, name in (("defer_holds_dir", "holds_dir"),
                       ("defer_shared_holds_dir", "shared_holds_dir"),
                       ("defer_holds_root", "holds_root"),
@@ -850,7 +868,8 @@ def sweep_deferral(now_ts: float, environ: Mapping[str, str] | None = None,
                    quiet_runner: Callable[[str], int] | None = None) -> tuple[bool, list[str]]:
     """Whether sweep deletions must defer, and the sources saying so."""
     cfg = defer_settings(environ)
-    sources = hold_blockers(now_ts, environ, cfg)
+    sources = [cfg["unreadable"]] if cfg.get("unreadable") else []
+    sources += hold_blockers(now_ts, environ, cfg)
     quiet = quiet_blocker(cfg.get("quiet_command", ""), quiet_runner)
     if quiet is not None:
         sources.append(quiet)

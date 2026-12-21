@@ -110,3 +110,79 @@ def test_missing_yaml_is_actionable_not_a_traceback(
     assert "PyYAML" in combined and "pip install" in combined, (
         f"{module} {argv} message is not actionable:\n{combined}"
     )
+
+
+# Python 3.10 has no stdlib tomllib, so the tools that read TOML declare tomli there. A declared
+# dependency still isn't a startup dependency: the wheel contract installs each distribution alone
+# without dependencies and asks for help, version and the guide, and that lane died on local-ci-hub
+# importing tomli at module scope, with wrkslots queued behind it in the same fail-fast check (and
+# not declaring tomli at all). The bootstrap blocks tomli and reports 3.10 before the tool imports,
+# so the guard holds on interpreters whose stdlib would otherwise hide the import.
+_BLOCK_TOMLI_310_BOOT = (
+    "import sys, runpy\n"
+    "sys.modules['tomli'] = None\n"  # any `import tomli` now raises ModuleNotFoundError
+    "sys.version_info = (3, 10, 22, 'final', 0)\n"
+    "mod = sys.argv[1]\n"
+    "sys.argv = [mod] + sys.argv[2:]\n"
+    "runpy.run_module(mod, run_name='__main__', alter_sys=True)\n"
+)
+
+
+def _run_tomli_blocked(module: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-c", _BLOCK_TOMLI_310_BOOT, module, *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("module", ["local_ci_hub", "wrkslots"])
+@pytest.mark.parametrize("flag", ["--help", "--version", "--userguide"])
+def test_toml_tools_start_on_310_without_tomli(module: str, flag: str) -> None:
+    """Help, version and the guide need no TOML reader, even on Python 3.10 without tomli."""
+    result = _run_tomli_blocked(module, [flag])
+    combined = result.stdout + result.stderr
+    assert result.returncode == 0, f"{module} {flag} exited {result.returncode}:\n{combined[-2000:]}"
+    assert "Traceback (most recent call last)" not in combined
+    assert "ModuleNotFoundError" not in combined
+
+
+def test_missing_tomli_is_actionable_not_a_traceback(tmp_path: Path) -> None:
+    """Reading a real config without tomli names the install that repairs it, and exits 2."""
+    config = tmp_path / "local-ci-hub.toml"
+    config.write_text('[project]\nname = "example"\n')
+    result = _run_tomli_blocked("local_ci_hub", ["--config", str(config), "doctor"])
+    combined = result.stdout + result.stderr
+    assert result.returncode == 2, combined
+    assert "Traceback (most recent call last)" not in combined
+    assert "tomli" in combined and "pip install" in combined, combined
+
+
+def test_missing_tomli_branches_fail_closed(tmp_path: Path) -> None:
+    code = f"""
+import sys, os
+sys.modules['tomli']=None; sys.version_info=(3,10,22,'final',0)
+from pathlib import Path
+root=Path({str(tmp_path)!r})
+(root/'floor.toml').write_text('version=1\\n'); os.environ['MEMORY_FLOOR_CONFIG']=str(root/'floor.toml')
+from wrkslots import cli, eden
+assert cli._heavy_memory_floor_bytes(1<<40) is None
+try:
+ eden._buck_resource_control_off('[resource_control]\\nstatus="off"','x'); raise AssertionError('buck accepted')
+except eden.EdenError as e: assert 'tomli' in str(e)
+from local_ci_hub import host_limits
+(root/'defer.toml').write_text('defer_quiet_command="false"\\n')
+env={{'GATE_DEFER_CONFIG':str(root/'defer.toml'),'HOME':str(root)}}
+ok,sources=host_limits.sweep_deferral(0,env)
+assert ok and 'tomli' in sources[0], sources
+print('ok')
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_malformed_slots_file_defers(tmp_path: Path) -> None:
+    code = f"import sys; sys.path.insert(0, '.'); from local_ci_hub import host_limits; from pathlib import Path; r=Path({str(tmp_path)!r}); (r/'slots.toml').write_text('x=['); print(host_limits.sweep_deferral(0, {{'GATE_DEFER_CONFIG':str(r/'defer.toml'),'GATE_SLOTS_CONFIG':str(r/'slots.toml'),'HOME':str(r)}}))"
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert "gate-slots file present but unreadable" in result.stdout, result.stdout + result.stderr
