@@ -22,6 +22,13 @@ SOAK = AU_ROOT / "common" / "bin" / "wrkslots-soak"
 SHADOW = AU_ROOT / "common" / "bin" / "wrkslots-shadow"
 
 STUB_RUST = """#!/bin/sh
+# The exact argv of the most recent call, one word per line, so a test can
+# pin word order and an empty word; echo "$@" could prove neither. The
+# --help probe runs first and the dispatched call overwrites it.
+if [ -n "${STUB_RUST_ARGV:-}" ]; then
+  : >"$STUB_RUST_ARGV"
+  for arg in "$@"; do printf '%s\n' "$arg" >>"$STUB_RUST_ARGV"; done
+fi
 if [ "$AGENT_UTILS_RS_PROBE_ONLY" = "1" ]; then
   if [ -f ./rust-cold ]; then echo "stub cache=cold" >&2; exit 75; fi
   echo "stub-snapshot-path"; exit 0;
@@ -44,7 +51,7 @@ case "$1" in
     if [ "$2" = "--help" ]; then echo "Usage: --root --machine --all-machines --slot --format"; exit 0; fi
     echo "RS status-text $@" ;;
   shell-command)
-    if [ "$2" = "--help" ]; then echo "Usage: --root --machine --slot-type --box --name --writable --cwd --isolation --shell --format"; exit 0; fi
+    if [ "$2" = "--help" ]; then echo "Usage: --root --machine --slot-type --box --name --writable --cwd --isolation --shell --checkout-alias --require-in-place --read-write --format"; exit 0; fi
     echo "RS shell-command $@" ;;
   unpushed-text)
     if [ "$2" = "--help" ]; then echo "Usage: --root --machine --slot --format"; exit 0; fi
@@ -149,6 +156,7 @@ def _run(
             "WRKSLOTS_SHADOW_N",
             "WRKSLOTS_SHADOW_TIMEOUT_S",
             "WRKSLOTS_DIVERGENCE_LOG",
+            "STUB_RUST_ARGV",
         )
     }
     env["WRKSLOTS_ENGINE"] = "rust-soak"
@@ -161,6 +169,10 @@ def _run(
         [str(root / "common" / "bin" / "wrkslots"), *args],
         cwd=root, capture_output=True, text=True, env=env, check=False, timeout=30,
     )
+
+
+def _rust_argv(recorded: Path) -> list[str]:
+    return recorded.read_text().splitlines()
 
 
 def test_covered_reader_runs_in_rust_with_translation(tmp_path: Path) -> None:
@@ -759,3 +771,126 @@ def test_shadow_sampled_n1_and_determinism(tmp_path: Path) -> None:
         WRKSLOTS_SHADOW="sampled", WRKSLOTS_SHADOW_N="2",
     )
     assert ("(shadow;" in one.stderr) == ("(shadow;" in two.stderr)
+
+
+def test_readers_shell_command_globals_land_before_the_separator(tmp_path: Path) -> None:
+    """#3328: the shape a recorded slot always sends must reach Rust intact.
+
+    Agentctl names --project-root before shell-command and the harness
+    after --. The dispatcher used to append --root at the very end, so
+    Rust read it as harness words, discovered the project from the cwd
+    instead and the launch refused on every host that had opted into
+    the readers routing.
+    """
+    root, log = _sandbox(tmp_path)
+    recorded = tmp_path / "rust-argv"
+    result = _run(
+        root, log,
+        "--project-root", "/p", "--machine", "node-a",
+        "shell-command", "lane1", "--checkout-alias", "/alias",
+        "--isolation", "userns", "--require-in-place",
+        "--read-write", "/registry/handoffs", "--format", "json",
+        "--", "/bin/harness", "--model", "m",
+        readers_only=True, extra_env={"STUB_RUST_ARGV": str(recorded)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert _rust_argv(recorded) == [
+        "shell-command", "lane1", "--checkout-alias", "/alias",
+        "--isolation", "userns", "--require-in-place",
+        "--read-write", "/registry/handoffs", "--format", "json",
+        "--root", "/p", "--machine", "node-a",
+        "--", "/bin/harness", "--model", "m",
+    ]
+    assert "cmd=shell-command edition=rust rc=0" in log.read_text()
+
+
+def test_separator_tail_rides_through_verbatim_in_rust(tmp_path: Path) -> None:
+    """The tail is the caller's command, so nothing here may judge it.
+
+    Its own --root and --machine aren't the project's globals, a flag
+    no wrkslots command has mustn't send the call back to Python, and
+    an empty word and a second separator survive as words.
+    """
+    root, log = _sandbox(tmp_path)
+    recorded = tmp_path / "rust-argv"
+    tail = [
+        "--", "/bin/harness", "--root", "/elsewhere", "--machine", "other",
+        "--muse-bin", "/bin/muse", "", "--", "--bogus-flag",
+    ]
+    result = _run(
+        root, log,
+        "--project-root", "/p", "shell-command", "lane1",
+        "--require-in-place", "--format", "json", *tail,
+        readers_only=True, extra_env={"STUB_RUST_ARGV": str(recorded)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert _rust_argv(recorded) == [
+        "shell-command", "lane1", "--require-in-place", "--format", "json",
+        "--root", "/p", *tail,
+    ]
+    assert "cmd=shell-command edition=rust rc=0" in log.read_text()
+
+
+def test_freeze_separator_tail_is_not_a_capability_question(tmp_path: Path) -> None:
+    """Full soak: a tail word no command accepts still isn't this dispatcher's to judge."""
+    root, log = _sandbox(tmp_path)
+    recorded = tmp_path / "rust-argv"
+    result = _run(
+        root, log,
+        "--project-root", "/p", "--machine", "node-a",
+        "freeze", "set", "--", "--weird",
+        extra_env={"STUB_RUST_ARGV": str(recorded)},
+    )
+    assert result.returncode == 0, result.stderr
+    assert _rust_argv(recorded) == [
+        "freeze", "set", "--root", "/p", "--machine", "node-a", "--", "--weird",
+    ]
+    assert "cmd=freeze edition=rust rc=0" in log.read_text()
+
+
+def test_unknown_flag_before_the_separator_still_falls_back_to_python(
+    tmp_path: Path,
+) -> None:
+    """Only the tail is exempt: the head's capability scan still guards dispatch,
+    and Python takes the caller's original argv, globals included."""
+    root, log = _sandbox(tmp_path)
+    result = _run(
+        root, log,
+        "--project-root", "/p", "shell-command", "lane1", "--bogus-flag",
+        "--", "/bin/harness",
+        readers_only=True,
+    )
+    assert result.stdout.startswith(
+        "PY wrkslots --project-root /p shell-command lane1 --bogus-flag -- /bin/harness"
+    )
+
+
+def test_no_separator_argv_is_exactly_the_old_one(tmp_path: Path) -> None:
+    """With no separator the tail is empty, so ordinary calls don't move at all."""
+    root, log = _sandbox(tmp_path)
+    recorded = tmp_path / "rust-argv"
+    env = {"STUB_RUST_ARGV": str(recorded)}
+    cases = [
+        (
+            ["--project-root", "/p", "--machine", "node-a", "status",
+             "--slot", "lane1", "--format", "json"],
+            ["status-text", "--slot", "lane1", "--format", "json",
+             "--root", "/p", "--machine", "node-a"],
+        ),
+        (
+            ["--project-root", "/p", "shell-command", "lane1", "--format", "json"],
+            ["shell-command", "lane1", "--format", "json", "--root", "/p"],
+        ),
+        (
+            ["--project-root", "/p", "--machine", "node-a", "image", "status",
+             "--format", "json"],
+            ["image-status", "--format", "json", "--root", "/p",
+             "--machine", "node-a"],
+        ),
+        (["--project-root", "/p", "--machine", "node-a", "quickstart"], ["quickstart"]),
+        (["status"], ["status-text"]),
+    ]
+    for given, expected in cases:
+        result = _run(root, log, *given, extra_env=env)
+        assert result.returncode == 0, (given, result.stderr)
+        assert _rust_argv(recorded) == expected, given

@@ -5,6 +5,27 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.1] - 2026-12-21
+
+### Fixed
+
+- The readers soak stops corrupting boxed commands (#3328
+  headless-slot-box). The dispatcher and the Rust Python-argv
+  translator both split at the first literal `--`, command families
+  included: the capability scan reads only the head, the project
+  globals join the end of the head, and the caller's tail rides
+  through verbatim, so `--root` no longer reaches a boxed harness
+  while Rust discovers the project from the cwd. Without a separator
+  the argv is exactly the one always built.
+- `--require-in-place` keeps its pid promise whole by dropping
+  `WRKSLOTS_DENY_LOG` from the command's environment, with a note when
+  it was enabled, since strace in front of the command would be the
+  process the caller pinned. Build-cache roots aren't inherited into a
+  box either: the box exports only its own slot's roots, so an exported
+  `CARGO_TARGET_DIR` no longer sends a cache-off slot's builds into
+  another slot's cache, and `sandbox.env` can still set one
+  deliberately.
+
 ## [0.26.0] - 2026-12-20
 
 ### Added

@@ -7,7 +7,9 @@ and ``$$`` in that command from the caller's environment, so the fallback passes
 where it does not (systemd before 254, whose scopes never expanded). A caller that pinned
 the process ID it spawned asks for ``--require-in-place`` instead (#3328): the same failed
 placement refuses by name at spawn, execing nothing, because the fallback's monitor would
-have changed that ID however recently an earlier proof found D-Bus up.
+have changed that ID however recently an earlier proof found D-Bus up. Denied-write tracing
+goes the same way, since strace in front of the command would be the process the caller
+pinned however cleanly the scope placement itself went.
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ def _fallback_argv(
     *,
     placed: bool = False,
     require_in_place: bool = False,
+    settings_env: dict[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """The argv and environment `run` would exec, for a cgroup box."""
 
@@ -62,7 +65,9 @@ def _fallback_argv(
         control_directory=tmp_path / "control",
         representation="worktrees",
     )
-    settings = sandbox.settings_from_obj({"isolation": "cgroup"})
+    settings = sandbox.settings_from_obj(
+        {"isolation": "cgroup", "env": settings_env or {}}
+    )
     with pytest.raises(_Exec) as raised:
         sandbox.run(
             view, settings, ["printf", "%s\\n", *PAYLOAD], require_in_place=require_in_place
@@ -182,3 +187,65 @@ def test_require_in_place_execs_the_command_itself_when_placement_lands(
         monkeypatch, tmp_path, True, placed=True, require_in_place=True
     )
     assert argv == ["printf", "%s\\n", *PAYLOAD]
+
+
+@pytest.mark.parametrize(
+    ("inherited", "configured"),
+    [
+        pytest.param("1", None, id="inherited"),
+        pytest.param(None, {"WRKSLOTS_DENY_LOG": "yes"}, id="configured"),
+        # settings.env is applied last inside child_environment, so a
+        # configured value must not put strace back either.
+        pytest.param("0", {"WRKSLOTS_DENY_LOG": "TRUE"}, id="configured-over-inherited"),
+    ],
+)
+def test_require_in_place_drops_the_deny_log_with_a_note(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    inherited: str | None,
+    configured: dict[str, str] | None,
+) -> None:
+    """#3328: _traced wraps the command in `strace -f` when the variable is
+    enabled, which would leave the wrapper pinning strace. The environment
+    run execs -- the one the userns helper inherits and the root spec carries
+    -- mustn't hold it at all."""
+
+    if inherited is None:
+        monkeypatch.delenv("WRKSLOTS_DENY_LOG", raising=False)
+    else:
+        monkeypatch.setenv("WRKSLOTS_DENY_LOG", inherited)
+    argv, env = _fallback_argv(
+        monkeypatch, tmp_path, True, placed=True, require_in_place=True,
+        settings_env=configured,
+    )
+    assert argv == ["printf", "%s\\n", *PAYLOAD]
+    assert "WRKSLOTS_DENY_LOG" not in env
+    err = capsys.readouterr().err
+    assert "WRKSLOTS_DENY_LOG is ignored with --require-in-place" in err
+    assert "strace in front of COMMAND would change the process ID" in err
+
+
+def test_require_in_place_drops_a_disabled_deny_log_quietly(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The note fires exactly when tracing would have happened: both sides
+    read the one helper, so a disabled value isn't worth a line. It's still
+    dropped, since the child shouldn't inherit a switch this run refused."""
+
+    monkeypatch.setenv("WRKSLOTS_DENY_LOG", "0")
+    _argv, env = _fallback_argv(
+        monkeypatch, tmp_path, True, placed=True, require_in_place=True
+    )
+    assert "WRKSLOTS_DENY_LOG" not in env
+    assert "WRKSLOTS_DENY_LOG" not in capsys.readouterr().err
+
+
+def test_an_ordinary_run_keeps_the_deny_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("WRKSLOTS_DENY_LOG", "1")
+    _argv, env = _fallback_argv(monkeypatch, tmp_path, True, placed=True)
+    assert env["WRKSLOTS_DENY_LOG"] == "1"

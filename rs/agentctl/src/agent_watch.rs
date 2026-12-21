@@ -11191,7 +11191,14 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             .map(PathBuf::from)
             .or_else(|| self.registry.parent().map(Path::to_path_buf))
             .ok_or_else(|| fail("turnover has no cwd"))?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        // The dead lane's own root when a record stands (#3328 review):
+        // its cwd may be a slot it wrote, and a profile file there must
+        // never choose the replacement coordinator's launch. A lane
+        // with no readable record keeps the search from its cwd.
+        let root = match manager.configuration_root_for_agent(agent, false)? {
+            Some(root) => root,
+            None => crate::profiles::configuration_root(&cwd, &self.registry, false)?,
+        };
         let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
         let profile = profiles
             .get(profile_name)
@@ -11252,12 +11259,24 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
                     ..crate::subagents::SlotLaunch::default()
                 })
                 .or_else(|| {
-                    profile.write_sandbox.then(|| crate::subagents::SlotLaunch {
-                        slot: crate::subagents::slot_from_cwd(&cwd)
-                            .unwrap_or_else(|| agent.to_owned()),
-                        isolation: profile.slot_isolation.clone(),
-                        write_sandbox: true,
-                        ..crate::subagents::SlotLaunch::default()
+                    profile.write_sandbox.then(|| {
+                        // The same derivation a start makes, directory
+                        // included, so the resolver can make the slot
+                        // manager agree this is the slot it keeps there.
+                        // A coordinator that wasn't standing in a slot
+                        // keeps the old fallback: its own name, with no
+                        // directory to check, since nothing was derived.
+                        let derived = crate::subagents::slot_from_cwd(&cwd);
+                        crate::subagents::SlotLaunch {
+                            slot: derived
+                                .as_ref()
+                                .map(|(slot, _)| slot.clone())
+                                .unwrap_or_else(|| agent.to_owned()),
+                            isolation: profile.slot_isolation.clone(),
+                            write_sandbox: true,
+                            derived_slot_path: derived.map(|(_, directory)| directory),
+                            ..crate::subagents::SlotLaunch::default()
+                        }
                     })
                 }),
             record_edges: false,

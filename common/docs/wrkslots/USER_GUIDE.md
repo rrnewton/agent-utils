@@ -1314,9 +1314,12 @@ With `kache: "opt-in"` and a `kache_store` path in the configuration, slot build
 `KACHE_RUNTIME_DIR=<store>/run` while the shared kache daemon unit is active (`kache_daemon_unit`,
 default `kache-engine-449.service`). An inactive daemon, or no `kache_store`, means uncached
 builds — the wrapper is never exported without the store it must use, so a build cannot fall
-silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`
-and `KACHE_*` variables are never forwarded into a box, so a dirty parent environment cannot wrap
-a build or point it at a stale store; `sandbox.env` is applied last and may set one deliberately.
+silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`,
+`KACHE_*` and build-cache roots (`WRKSLOTS_BUILD_CACHE_ROOT`, `CARGO_TARGET_DIR`,
+`WRKSLOTS_BUCK_OUT_ROOT`) are never forwarded into a box, so a dirty parent environment cannot wrap
+a build, point it at a stale store, or send a slot that has no root of its own into another slot's;
+the box exports only its own slot's roots, and `sandbox.env` is applied last and may set any of
+them deliberately.
 `kache_store` expands a leading `~` and `$USER` or `$HOME`, resolves a relative path against the
 project root, and accepts `"none"` for no store. It must not be empty, `/`, the home directory,
 the project root, or an ancestor of the project, control, slot or configured validation roots (an active store is bound
@@ -5301,7 +5304,10 @@ user. What each mode leaves open is listed under "Limits of the box" below.
   never execs COMMAND, so the PID changes. `--require-in-place` refuses by name instead. The
   check runs at spawn rather than trusting an earlier proof that D-Bus was up, which matters to
   a caller that pinned the PID it spawned, such as a headless agent wrapper restarting a harness
-  days after it proved the slot. The promise covers the scope placement: `root` still execs
+  days after it proved the slot. `WRKSLOTS_DENY_LOG` goes the same way, since strace in front
+  of COMMAND would be the process the caller pinned: the variable is dropped from
+  COMMAND's environment however it arrived, with a note when it was enabled, so run without the flag to trace
+  denied writes. The promise covers the scope placement and that wrapper: `root` still execs
   `sudo` in front of COMMAND.
 - **Isolation** (`--isolation`, `configuration.sandbox.isolation`):
 

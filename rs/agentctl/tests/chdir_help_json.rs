@@ -771,3 +771,115 @@ fn read_json_masks_a_token_in_plain_terminal_text() {
         text(&shown.stdout)
     );
 }
+
+#[test]
+fn chdir_into_a_slot_boxes_a_write_sandbox_lane_to_it() {
+    // A profile's write_sandbox used to read the slot out of --cwd
+    // lexically, so the default --cwd . after -C into a slot refused a
+    // command that was standing in the slot it asked to be boxed to.
+    // The lane registers without launching, which is as far as a fake
+    // slot manager can honestly take it: the record is where the slot,
+    // its project and the working directory land.
+    let scratch = Scratch::new("write-sandbox");
+    let project = scratch.root.join("project");
+    let slot = project.join("worktrees/slots/lane1");
+    fs::create_dir_all(slot.join("sub")).expect("slot directories");
+    fs::write(project.join(".wrkslots.yml"), "schema: 2\n").expect("slot configuration");
+    // The profile config has to be ignored by Git before agentctl reads it.
+    let git = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .env("HOME", &scratch.root)
+        .status()
+        .expect("git init");
+    assert!(git.success(), "git init {git}");
+    fs::write(project.join(".gitignore"), ".agentctl/\n").expect("gitignore");
+    let profiles = project.join(".agentctl/profiles.json");
+    fs::write(
+        &profiles,
+        r#"{"schema":"agentctl-profiles/v1","profiles":{"boxed":{"harness":"claude","mode":"interactive","reasoning_effort":"high","argv":["--permission-mode=bypassPermissions"],"write_sandbox":true,"slot_isolation":"cgroup"}}}"#,
+    )
+    .expect("profiles");
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o600)).expect("profiles mode");
+    let manager = scratch.root.join("bin/fake-wrkslots");
+    fs::write(
+        &manager,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"command\":\"exec boxed-shell\",\"argv\":[\"boxed-shell\"],\
+             \"slot_path\":\"{0}\",\"slot_type\":\"agent\",\"cwd\":\"{0}\",\"isolation\":\"cgroup\"}}'\n",
+            slot.display()
+        ),
+    )
+    .expect("fake slot manager");
+    fs::set_permissions(&manager, fs::Permissions::from_mode(0o700)).expect("manager mode");
+
+    let registry = scratch.registry();
+    let absolute = manager.display().to_string();
+    // The middle spelling also names the manager relative to where -C
+    // landed. The manager itself runs in the slot directory, where
+    // ../../../bin would be the project's bin, so it only starts if
+    // agentctl settled the path in its own process first.
+    for (name, chdir, cwd, wrkslots) in [
+        (
+            "boxed-dot",
+            "project/worktrees/slots/lane1",
+            None,
+            absolute.as_str(),
+        ),
+        (
+            "boxed-name",
+            "project/worktrees/slots",
+            Some("lane1"),
+            "../../../bin/fake-wrkslots",
+        ),
+        (
+            "boxed-below",
+            "project",
+            Some("worktrees/slots/lane1/sub"),
+            absolute.as_str(),
+        ),
+    ] {
+        let mut arguments = vec![
+            "-C",
+            chdir,
+            "--registry",
+            &registry,
+            "start",
+            name,
+            "--profile",
+            "boxed",
+            "--mode",
+            "headless",
+            "--no-launch",
+        ];
+        if let Some(cwd) = cwd {
+            arguments.extend(["--cwd", cwd]);
+        }
+        let output = scratch.run_with_env(&arguments, &[("AGENTCTL_WRKSLOTS_BIN", wrkslots)]);
+        assert_eq!(
+            code(&output),
+            0,
+            "{arguments:?}:\n{}\n{}",
+            text(&output.stdout),
+            text(&output.stderr)
+        );
+        let started = document(&output, "boxed start");
+        assert_eq!(started["slot"], "lane1", "{arguments:?}: {started}");
+        assert_eq!(
+            started["cwd"],
+            fs::canonicalize(&slot)
+                .expect("canonical slot")
+                .display()
+                .to_string(),
+            "{arguments:?}: {started}"
+        );
+        assert_eq!(
+            started["slot_project"],
+            fs::canonicalize(&project)
+                .expect("canonical project")
+                .display()
+                .to_string(),
+            "{arguments:?}: {started}"
+        );
+    }
+}

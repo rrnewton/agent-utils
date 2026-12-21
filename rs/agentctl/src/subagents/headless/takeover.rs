@@ -214,7 +214,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         marker_token: &str,
         change: impl FnOnce(&mut Map<String, Value>) -> bool,
     ) -> Result<()> {
-        let _lock = self.lock_with_runtime(
+        self.change_marker_locked(agent_name, record_token, marker_token, change)?;
+        Ok(())
+    }
+
+    /// [`Self::change_marker`], handing the lifecycle lock to the caller.
+    ///
+    /// Handback needs this form (#3328 review). It can't take the lock
+    /// before the marker change, since that change takes it and flock
+    /// isn't reentrant, and taking it again afterwards would leave a
+    /// window with the mark gone and `headless.lock` still in hand: a
+    /// stop that won that window would hold the lifecycle lock while it
+    /// waited minutes for the headless one. One acquisition covers the
+    /// clearing and the launch instead.
+    fn change_marker_locked(
+        &self,
+        agent_name: &str,
+        record_token: &str,
+        marker_token: &str,
+        change: impl FnOnce(&mut Map<String, Value>) -> bool,
+    ) -> Result<LifecycleLock> {
+        let lock = self.lock_with_runtime(
             agent_name,
             &agent::GraceRuntime::new(Duration::from_secs(10)),
         )?;
@@ -233,7 +253,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         let keep = change(&mut marker);
         set_marker(&mut record, keep.then_some(Value::Object(marker)));
-        self.save(&record)
+        self.save(&record)?;
+        Ok(lock)
     }
 
     /// Record that the takeover `marker_token` failed, with why; `handback` recovers from it.
@@ -386,6 +407,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut environment = vec![format!("AGENTCTL_AGENT={agent_name}")];
         if let Some(config) = &config_directory {
             environment.push(format!("CLAUDE_CONFIG_DIR={}", config.display()));
+        }
+        if let Some(slot) = &slot {
+            // The manager that just proved the slot, whenever the lane
+            // holds one (#3328 review). The holder re-proves it in a
+            // Herdr pane that shares neither this shell's variable nor
+            // necessarily its working directory, and a holder that had
+            // to resolve the manager again could refuse, or ask a
+            // different copy, after the wrapper was already stopped.
+            // A configured manager travels too: the proof's answer is
+            // the one the holder should check, not a fresh guess.
+            environment.push(format!("{WRKSLOTS_BIN_ENV}={}", slot.wrkslots.display()));
         }
         let label = format!("{agent_name}-tui");
         let (tab, pane) = match self.client.create_tab_with_pane(
@@ -692,6 +724,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         token: &str,
         claude_bin: Option<&Path>,
     ) -> Result<i32> {
+        self.run_takeover_hold_from_box(agent_name, token, claude_bin, crate::relay::box_kind())
+    }
+
+    /// [`Self::run_takeover_hold`] with the caller's box named, as
+    /// `run_headless_from_box` names its own (#3328 review).
+    pub(crate) fn run_takeover_hold_from_box(
+        &self,
+        agent_name: &str,
+        token: &str,
+        claude_bin: Option<&Path>,
+        caller_box: Option<crate::relay::BoxKind>,
+    ) -> Result<i32> {
         let record = self.load(agent_name)?;
         if takeover_marker(&record).is_none_or(|marker| marker["token"] != token) {
             return Err(fail(format!(
@@ -709,13 +753,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "the headless lock is held: a wrapper or another takeover runs".to_owned(),
             ));
         };
+        // This holder stands where a hand-run wrapper stands (#3328
+        // review), so it meets the same mount-view guard, after the
+        // lock and before the slot manager is asked anything. Herdr
+        // starts the tab outside a box in the ordinary case; a holder
+        // run by hand from inside one would keep that view, and a
+        // cgroup lane's human-driven session would then see every slot
+        // writable. Failing through `failed` leaves the mark saying
+        // why, as an unprovable slot does.
+        if let Some(refusal) = mount_view_slot_refusal(
+            agent_name,
+            record.slot.as_deref(),
+            caller_box,
+            SlotLaunchForm::Takeover,
+        ) {
+            return Err(failed(refusal));
+        }
         // #3328 headless-slot-box: the holder stays out here, with the lock, the event log
         // and the record, and only the interactive child enters the slot. Running that
         // child directly would put a human-driven session on the host filesystem in
         // Herdr's cgroup, which is exactly what the slot was taken to prevent, so a slot
         // that can't be re-proved refuses the session outright — there's no unboxed form
-        // of it to fall back to. The slot manager comes from the registry
-        // (`recorded_headless_slot`), never this pane's PATH or login shell, and the proof
+        // of it to fall back to. The slot manager is the one the takeover
+        // proved the slot with and put in this pane's environment
+        // (`recorded_headless_slot` reads it first, then the record's pin
+        // and the configuration), never this pane's PATH or login shell,
+        // and the proof
         // runs before the writer scan below, since it can take a minute and the scan has
         // to be the last thing said before the child stands.
         let unboxed = |error: AgentError| {
@@ -1046,7 +1109,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let tab_closed = marker["tab"]
             .as_str()
             .is_some_and(|tab| self.client.close_tab(tab).is_ok());
-        self.change_marker(agent_name, &record.token, &token, |_| false)?;
+        // The lifecycle lock comes out of the marker change, before
+        // `headless.lock` goes back (#3328 review): from here no
+        // revive, stop or second handback can judge the lane until the
+        // wrapper this handback starts holds its own lock, and the
+        // socket wait is what gives the lifecycle lock up.
+        let lifecycle = self.change_marker_locked(agent_name, &record.token, &token, |_| false)?;
         drop(lock);
         // A handback is an explicit relaunch: clear any recorded stop first, or the
         // unit-started wrapper would honor it and exit at once (#2695).
@@ -1060,7 +1128,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // joining a slot-owner bind long after it dropped the lock.
             match restart_headless_unit(unit) {
                 Ok(()) => {
-                    self.wait_for_unit_wrapper(agent_name, unit)?;
+                    self.wait_for_unit_wrapper(agent_name, unit, lifecycle)?;
                     return Ok(json!({
                         "name": agent_name,
                         "handed_back": true,
@@ -1075,7 +1143,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         // No unit, or it would not restart: run the wrapper the way a
         // relaunch does instead.
-        let pid = self.launch_wrapper(agent_name)?;
+        let pid = self.launch_wrapper(agent_name, lifecycle)?;
         Ok(json!({
             "name": agent_name,
             "handed_back": true,

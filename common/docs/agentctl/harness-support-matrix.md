@@ -1843,14 +1843,26 @@ surfaces also run the designated-coordinator guard
 `rs/agentctl/src/legacy_cli.rs`): a live designated coordinator, judged
 through a rename alias, is refused without `--handover-to NEW` or an
 explicit `--force-coordinator`, kept slot or not, while a gone harness
-and the dead-record paths warn and proceed. The designation and handover
+and the dead-record paths warn and proceed. With `--handover-to` both
+surfaces judge the whole stop with its own options before anything is
+designated — generation, exact dead-record bytes and death proof,
+blocked wrapper or live orphan, dead turn runtime, cloud pane and
+read-only endpoint, slot plan, free archive — so a stop that can't run
+leaves the old coordinator designated; a live pane's census, identity
+and queued input stay with the stop, since they race it either way. The designation and handover
 are Rust-only: the Python edition refuses the `coordinator` command and
 has no handover guard in either of its CLIs. Turn-runner and cloud stops
 never consulted wrkslots, so the flag refuses there by name rather than
 no-opping. A headless lane is no longer in that list in the Rust edition
 (#3328): its stop runs the identical slot gate through one shared helper,
 judging blockers before the wrapper is asked to stop and removing the
-slot after archival, or keeping it awaiting a coordinator decision. The
+slot after archival, or keeping it awaiting a coordinator decision, and
+it judges that gate through the slot manager the record pinned rather
+than one resolved from the project. Every headless stop also refuses,
+naming the process, while a harness a previous wrapper started still
+runs under the wrapper lock this stop now holds; a pane has no
+equivalent file, so a harness that outlived its pane isn't refused that
+way. The
 Python edition refuses the wrapper record class at load, so its stop
 can't archive such a record or leave a judgement half-made.
 
@@ -1991,6 +2003,26 @@ write the handoff there. Masked paths compose inside the slot box.
 `--project-box` refuses by name for headless, where it used to vanish
 silently, and so does a coordinator box recorded on a headless record.
 
+Start settles which profile file governs the lane
+before the slot moves it and records that root, refusing a file inside
+the slot or its landing directory, while a wrapper refuses profile
+environment outright, since the child it would set it on is the slot
+manager standing outside the box. A wrapper or takeover holder run by
+hand inside a mount view refuses before it writes or asks anything, as
+a detached launch already did, because a cgroup lane would otherwise
+keep the caller's view with every slot writable. A slotted lane also
+carries `agentctl-headless/v2-slot` rather than v1, so a build from
+before headless slots refuses it as having no valid session instead of
+running its harness unboxed, and a lane started before the stamp takes
+it at its first write under a current build. A shell-only slot
+manager is recorded on the lane (a configured one isn't), takeover
+carries the proved manager into its pane, and a relaunch keeps a
+proved unit's environment and harness pin instead of taking a timer's
+stripped environment, while a fresh start still rewrites the unit
+whole. Every launch holds the lifecycle lock until the wrapper holds
+`headless.lock`, so two revives can't restart each other's wrapper.
+None of these guards changes a cell below.
+
 - **Muse**: supported, with the full confined view under userns on both
   transports. The wrapper runs the runtime beside the launcher with its
   own shell sandbox off, resolving a bare `muse` to its fixed install
@@ -2018,10 +2050,12 @@ silently, and so does a coordinator box recorded on a headless record.
   interactive child on the same terms, so a human driving the session
   gets the lane's boundary rather than the host's, and an unprovable slot
   refuses the session instead of falling back.
-- **Pi**: partial at best, and unproven. It follows Muse's isolation
-  policy, but nobody has run Pi live in a user namespace and its launcher
-  touches credential paths a confined view may not share, so cgroup is
-  the form that works.
+- **Pi**: partial — cgroup only, and nobody has run it live in a slot
+  yet. Userns refuses by name however it was reached, because the box
+  doesn't share `~/.pi`: Pi's sessions would be read-only or land in a
+  private home layer the wrapper outside the box can't read, and resume
+  and delivery recovery both read those sessions. The write-sandbox
+  coercion from root is Muse's alone for the same reason.
 - **Root isolation**: none, for every headless lane, refusing by name.
   Sudo would stay the wrapper's child with the harness below a monitor,
   and the wrapper's identity pin, process-group stop, previous-harness
@@ -2040,7 +2074,12 @@ silent socket under a held lock is blocked rather than dead, and the
 relaunch keeps the token, session, queue and slot. Restore gives every
 reboot hold an exit (`rs/agentctl/src/restore.rs`) — it used to hold every
 running boxed lane and unhold only rows it revived, which would have
-stranded a hold on a live or refused headless lane forever — and it asks
+stranded a hold on a live or refused headless lane forever. Ownership
+decides both ends now: a slot isn't held only when a live harness owns
+its verified slot, a standing reboot hold goes only when the live
+harness is the owner on a fresh row, and a bind re-reads that row
+before each unhold attempt, so a wrapper in backoff keeps its
+protection and an operator's hold is never the one dropped. Restore asks
 each lane about the runtime it has, sweeps no viewer tabs for headless
 lanes, offers them no fresh start, and no longer lets a down Herdr block
 lanes that don't live in it. Coordinator turnover and handover keep the
@@ -2437,7 +2476,7 @@ say where that matters.
 | Transcript, reply harvesting, watcher | supported | supported (typed events) |
 | Takeover / handback | n/a | none, refused by name |
 | Skill installation | supported | n/a |
-| Boxed launch, masked paths | none | partial (slot: cgroup works, userns unproven, #3328; masks none) |
+| Boxed launch, masked paths | none | partial (slot: cgroup only, userns refused by name, #3328; masks none) |
 | No MCP servers | supported (`--no-mcp`) | supported (`--no-mcp`) |
 | Harness switch in place, replace | none, refused by name | n/a |
 

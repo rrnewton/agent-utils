@@ -2627,7 +2627,7 @@ fn strings(values: &[&str]) -> Vec<String> {
 /// `wrkslots image status`: every wrkslots command remounts unmounted image slots on load.
 fn remount_slot_images(host: &dyn Host, wrkslots: Option<&Path>, project: &Path) -> Value {
     let Some(wrkslots) = wrkslots else {
-        return json!({"action": "skipped", "reason": "no wrkslots configured or on PATH"});
+        return json!({"action": "skipped", "reason": "no wrkslots configured (PATH is never consulted)"});
     };
     let argv = vec![
         wrkslots.display().to_string(),
@@ -2964,7 +2964,7 @@ fn restart_eden_daemons(
                     "agents": agents,
                     "project": row_project,
                     "status": "refused",
-                    "reason": "no wrkslots configured or on PATH; the slot's Eden daemon was not restarted",
+                    "reason": "no wrkslots configured (PATH is never consulted); the slot's Eden daemon was not restarted",
                 }),
             );
             continue;
@@ -4431,7 +4431,7 @@ fn slot_status_json(stdout: &str) -> Result<Value> {
 /// wrkslots accepts it only while the recorded owner is unbound or provably dead, and only for
 /// a process in this command's ancestry or inside the slot's own box, which is where a slot
 /// launch runs its harness. A busy registry lock is waited on for up to 30 seconds. Returns
-/// the slot's status row read before the transfer. Each command's non-zero
+/// the slot's status row read after the transfer. Each command's non-zero
 /// refusal is retried twice with backoff (#1604); what still refuses is
 /// returned as an error carrying wrkslots' own last reason, never overridden.
 ///
@@ -4447,6 +4447,14 @@ fn slot_status_json(stdout: &str) -> Result<Value> {
 /// that still refuses is an error rather than a quiet success, so the
 /// caller records the bind owed instead of nobody looking again. The
 /// returned row says the hold went, so no caller unholds twice.
+///
+/// The hold is judged on a fresh row, never the one read before the
+/// transfer (#3328 review). A bind can spend several 120-second
+/// transfer attempts, and in that time an operator may have replaced
+/// restore's hold with their own, or restore may have placed one that
+/// wasn't there at the first read. `unhold` can't name the reason it
+/// expects, so re-reading before each attempt narrows that window
+/// rather than closing it.
 pub(crate) fn bind_slot_owner(
     host: &dyn Host,
     wrkslots: &Path,
@@ -4455,7 +4463,7 @@ pub(crate) fn bind_slot_owner(
     agent: &str,
     pid: u64,
 ) -> Result<Value> {
-    let mut row = slot_row(host, wrkslots, project, slot)?;
+    let row = slot_row(host, wrkslots, project, slot)?;
     // Defence in depth (#3132): a start already refuses a validate
     // slot, but a record written by hand or by an older pairing can
     // still name one, and the status row this bind reads carries
@@ -4498,31 +4506,38 @@ pub(crate) fn bind_slot_owner(
         if moved.status == Some(0) {
             // The agentctl name decides the hold, not the name wrkslots
             // registered for the slot: restore held it for this lane.
-            if row["hold_reason"] == reboot_hold_reason(agent).as_str() {
-                let mut last_error = String::new();
-                let mut unheld = false;
-                for unhold_attempt in 0..3 {
-                    let outcome = unhold(host, wrkslots, project, slot);
-                    if outcome.status == Some(0) {
-                        unheld = true;
-                        break;
-                    }
-                    last_error = outcome.stderr.trim().to_owned();
-                    if unhold_attempt == 2 || outcome.status.is_none() {
-                        break;
-                    }
-                    host.sleep(bind_retry_delay(unhold_attempt, &last_error));
+            // Each attempt reads the row again, so a hold that changed
+            // hands while the transfer ran stands, and a reboot hold
+            // placed in that window still goes.
+            let mut last_error = String::new();
+            for unhold_attempt in 0..3 {
+                let mut fresh = slot_row(host, wrkslots, project, slot).map_err(|error| {
+                    fail(format!(
+                        "slot {slot} is bound to pid {pid}, but its hold could not be \
+                             checked afterwards: {error}"
+                    ))
+                })?;
+                if fresh["hold_reason"] != reboot_hold_reason(agent).as_str() {
+                    // Absent, or somebody else's. The fresh row is the
+                    // answer either way, and nothing gets unheld.
+                    return Ok(fresh);
                 }
-                if !unheld {
-                    return Err(fail(format!(
-                        "slot {slot} is bound to pid {pid}, but restore's reboot hold \
-                         could not be dropped: {last_error}"
-                    )));
+                let outcome = unhold(host, wrkslots, project, slot);
+                if outcome.status == Some(0) {
+                    fresh["hold_reason"] = Value::Null;
+                    fresh["agentctl_reboot_hold_unheld"] = json!(true);
+                    return Ok(fresh);
                 }
-                row["hold_reason"] = Value::Null;
-                row["agentctl_reboot_hold_unheld"] = json!(true);
+                last_error = outcome.stderr.trim().to_owned();
+                if unhold_attempt == 2 || outcome.status.is_none() {
+                    break;
+                }
+                host.sleep(bind_retry_delay(unhold_attempt, &last_error));
             }
-            return Ok(row);
+            return Err(fail(format!(
+                "slot {slot} is bound to pid {pid}, but restore's reboot hold \
+                 could not be dropped: {last_error}"
+            )));
         }
         let reason = moved.stderr.trim().to_owned();
         if attempt == 2 || moved.status.is_none() {
@@ -4569,7 +4584,7 @@ fn unhold_slot(host: &dyn Host, wrkslots: &Path, agent: &SlotAgent) -> CommandOu
 
 /// Bind a relaunched wrapper's harness as its slot's owner, waiting
 /// bounded for a harness from this boot to exist and to be in the box
-/// (#3328). Returns the pid bound and the slot row read before it.
+/// (#3328). Returns the pid bound and the slot row read after it.
 ///
 /// A wrapper launch returns when the control socket answers, and the
 /// socket serves before the first harness spawns, so the record at
@@ -4754,6 +4769,16 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
 /// refuse such a lane before its row ever says skipped. That row is
 /// asked about directly here, so the short-circuit doesn't strand the
 /// hold the skipped row would have lost.
+///
+/// Being back means owning the slot, though (#3328 review). Asking
+/// only whether something answered let a wrapper in harness backoff
+/// lose its hold, and the report then claimed the lane was alive in a
+/// slot that might not even be mounted. The live harness and the
+/// slot's owner have to be the same process, on a row read here; a
+/// harness that's missing or isn't the owner keeps the hold, because
+/// the bind that would make it the owner is also the thing that drops
+/// it. A missing bind mount doesn't change that answer either way,
+/// since ownership is what cleanup would otherwise retire around.
 fn release_reboot_hold<A: ManagedApi + ?Sized>(
     row: &mut Value,
     manager: &ManagedAgents<'_, A>,
@@ -4764,11 +4789,15 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
     let Some(name) = row["name"].as_str() else {
         return;
     };
-    let alive = row["resumed"] == true
+    // The rows that can be back without a transfer. A refused bind
+    // check is a candidate rather than a verdict: the ownership test
+    // below decides, so a dead lane reads `kept` instead of being
+    // waved through or skipped in silence.
+    let candidate = row["resumed"] == true
         || (row["action"] == "skipped"
             && row["reason"].as_str() == Some("recorded harness process is alive"))
-        || (row["slot_bind"]["action"] == "refused" && manager.lane_provably_alive(name));
-    if !alive {
+        || row["slot_bind"]["action"] == "refused";
+    if !candidate {
         return;
     }
     let Some(agent) = boxed.iter().find(|agent| agent.name == name) else {
@@ -4782,15 +4811,53 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
         });
         return;
     };
+    let harness = manager.live_harness_pid(&agent.name);
     row["slot_hold"] = match slot_row(host, wrkslots, &agent.project, &agent.slot) {
         Ok(slot) if slot["hold_reason"] == reboot_hold_reason(&agent.name).as_str() => {
-            let outcome = unhold_slot(host, wrkslots, agent);
-            if outcome.status == Some(0) {
-                json!({"action": "unheld", "slot": agent.slot,
-                       "reason": "the lane is alive in its slot, so the reboot hold had nothing left to protect"})
+            let owner = slot["owner"]["pid"].as_u64();
+            if harness.is_none() || harness != owner {
+                let shown = |pid: Option<u64>| {
+                    pid.map_or_else(|| "no process".to_owned(), |pid| format!("pid {pid}"))
+                };
+                // A wrapper naming no child binds the harness it
+                // spawns next, and that bind drops this hold. Anything
+                // else needs a person to make the live harness the
+                // owner, because nothing will respawn it.
+                let (reason, remedy) = if harness.is_none() && agent.headless {
+                    (
+                        format!(
+                            "the wrapper names no live harness, so the lane is still \
+                             starting or waiting out a restart backoff, and the slot is \
+                             owned by {}; the reboot hold stands until the wrapper binds \
+                             the harness it spawns next, which drops it",
+                            shown(owner)
+                        ),
+                        Value::Null,
+                    )
+                } else {
+                    (
+                        format!(
+                            "the live harness is {}, but the slot is owned by {}, so the \
+                             lane hasn't proved it's back in its slot and the reboot hold \
+                             stands",
+                            shown(harness),
+                            shown(owner)
+                        ),
+                        json!(format!("agentctl rebind-slot {}", agent.name)),
+                    )
+                };
+                json!({"action": "kept", "slot": agent.slot, "owner_pid": owner,
+                       "harness_pid": harness, "reason": reason, "remedy": remedy})
             } else {
-                json!({"action": "failed", "slot": agent.slot,
-                       "reason": outcome.stderr.trim()})
+                let outcome = unhold_slot(host, wrkslots, agent);
+                if outcome.status == Some(0) {
+                    json!({"action": "unheld", "slot": agent.slot, "owner_pid": owner,
+                           "harness_pid": harness,
+                           "reason": "the live harness already owns its slot, so the reboot hold had nothing left to protect"})
+                } else {
+                    json!({"action": "failed", "slot": agent.slot, "owner_pid": owner,
+                           "harness_pid": harness, "reason": outcome.stderr.trim()})
+                }
             }
         }
         Ok(_) => json!({"action": "none", "slot": agent.slot}),
@@ -5859,7 +5926,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
             .collect();
         (
             rows.first().cloned().unwrap_or_else(
-                || json!({"action": "skipped", "reason": "no wrkslots configured or on PATH"}),
+                || json!({"action": "skipped", "reason": "no wrkslots configured (PATH is never consulted)"}),
             ),
             rows,
         )
@@ -5890,9 +5957,9 @@ pub fn restore<A: ManagedApi + ?Sized>(
         .filter(|row| row["status"] == "refused")
         .count());
     report["eden_daemons"] = json!(eden_rows);
-    // The manager stands before the holds (#3328), because a headless
-    // lane can be asked whether its wrapper is there without Herdr,
-    // and that answer decides whether its slot needs holding at all.
+    // The manager stands before the holds (#3328), because a lane can
+    // be asked whether its harness is there without Herdr, and that
+    // answer decides whether its slot needs holding at all.
     let manager = match ManagedAgents::new(client, registry) {
         Ok(manager) => manager,
         Err(error) => {
@@ -5905,32 +5972,42 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // A restart isn't proof every lane died (#3328). A headless unit
     // has no ordering against restore and may have relaunched its
     // wrapper already, and a user-manager restart leaves panes and
-    // wrappers alike standing. Holding a live lane's slot strands the
-    // hold, since the transfer that used to be its only exit runs for
-    // lanes this run revived — so a wrapper that answers isn't held
-    // here, and a lane the lane loop finds alive has any standing
-    // reboot hold dropped there. A blocked wrapper still gets its
-    // hold: the lane isn't back, and its slot is exactly what cleanup
-    // must not retire meanwhile.
+    // wrappers alike standing. Holding a lane that's back strands the
+    // hold, since the transfer runs for lanes this run revived, while
+    // the release below only drops one it's proved the owner of.
+    //
+    // Back is a strong claim, so it takes all three halves (#3328
+    // review): a live harness, the slot's bind verified where the
+    // lane will start, and a fresh status row naming that harness as
+    // the owner. A wrapper in backoff has none of them, and a live
+    // harness in a slot that didn't mount is exactly what cleanup
+    // must not retire. The harness comes first, since a dead lane
+    // shouldn't pay for a bind check the lane loop repeats anyway.
     report["slot_holds"] = match options.wrkslots.as_deref() {
         Some(wrkslots) if report["restart_detected"] == true && !options.dry_run => json!(boxed
             .iter()
             .filter(|agent| agent.running)
             .map(|agent| {
-                if agent.headless
-                    && manager
-                        .check_headless_wrapper(&agent.name)
-                        .is_some_and(|state| state.is_ok())
-                {
-                    json!({
+                let back = manager.live_harness_pid(&agent.name).filter(|pid| {
+                    verify_slot_bind(
+                        host,
+                        agent,
+                        project_image_row(&images_by_project, &agent.project),
+                    )
+                    .is_ok()
+                        && slot_row(host, wrkslots, &agent.project, &agent.slot)
+                            .is_ok_and(|row| row["owner"]["pid"].as_u64() == Some(*pid))
+                });
+                match back {
+                    Some(pid) => json!({
                         "slot": agent.slot,
                         "agent": agent.name,
                         "action": "not-held",
-                        "detail": "the headless wrapper already answers, so the lane is back \
-                                   in its slot and a reboot hold would only strand there",
-                    })
-                } else {
-                    hold_slot(host, wrkslots, agent)
+                        "owner_pid": pid,
+                        "detail": "the live harness already owns its verified slot, so a \
+                                   reboot hold would only strand there",
+                    }),
+                    None => hold_slot(host, wrkslots, agent),
                 }
             })
             .collect::<Vec<_>>()),
@@ -14289,7 +14366,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(row["generation"], 3);
-        assert_eq!(*host.status_calls.borrow(), 2);
+        assert_eq!(
+            *host.status_calls.borrow(),
+            3,
+            "busy, the row, and the fresh hold read"
+        );
     }
 
     /// A fake slot manager refusing each command as scripted, then
@@ -14301,6 +14382,12 @@ mod tests {
         sleeps: RefCell<Vec<Duration>>,
         slot_type: &'static str,
         hold_reason: Option<String>,
+        /// The hold each successful status answers, in order, when a
+        /// test wants it to move under the bind; the last one repeats.
+        status_holds: RefCell<Vec<Option<String>>>,
+        /// Refuse every status from this call on, so a read after the
+        /// transfer can fail while the one before it stood.
+        status_fails_from: Option<u32>,
         unhold_failure: Option<String>,
         commands: RefCell<Vec<String>>,
     }
@@ -14318,12 +14405,19 @@ mod tests {
                 sleeps: RefCell::new(Vec::new()),
                 slot_type: "agent",
                 hold_reason: None,
+                status_holds: RefCell::new(Vec::new()),
+                status_fails_from: None,
                 unhold_failure: None,
                 commands: RefCell::new(Vec::new()),
             }
         }
         fn held(mut self, reason: &str) -> Self {
             self.hold_reason = Some(reason.to_owned());
+            self
+        }
+        fn holds(mut self, holds: &[Option<&str>]) -> Self {
+            self.status_holds =
+                RefCell::new(holds.iter().map(|hold| hold.map(str::to_owned)).collect());
             self
         }
         fn unhold_refuses(mut self, reason: &str) -> Self {
@@ -14379,6 +14473,17 @@ mod tests {
                 self.calls.borrow_mut().1 += 1;
                 &self.transfer_failures
             };
+            if status
+                && self
+                    .status_fails_from
+                    .is_some_and(|from| self.calls.borrow().0 >= from)
+            {
+                return CommandOutcome {
+                    status: Some(3),
+                    stdout: String::new(),
+                    stderr: "REFUSED: registry is being rebuilt".to_owned(),
+                };
+            }
             if !failures.borrow().is_empty() {
                 let (code, stderr) = failures.borrow_mut().remove(0);
                 return CommandOutcome {
@@ -14390,9 +14495,17 @@ mod tests {
             CommandOutcome {
                 status: Some(0),
                 stdout: if status {
+                    let mut holds = self.status_holds.borrow_mut();
+                    let hold = if holds.len() > 1 {
+                        holds.remove(0)
+                    } else if let Some(hold) = holds.first() {
+                        hold.clone()
+                    } else {
+                        self.hold_reason.clone()
+                    };
                     json!({"active": [{"slot": "s1", "generation": 3, "agent": "slot-agent",
                                        "slot_type": self.slot_type,
-                                       "hold_reason": self.hold_reason}]})
+                                       "hold_reason": hold}]})
                     .to_string()
                 } else {
                     "transferred".to_owned()
@@ -14410,7 +14523,11 @@ mod tests {
             &[(Some(3), "REFUSED: owner generation not yet visible")],
         );
         assert_eq!(host.bind().unwrap()["generation"], 3);
-        assert_eq!(*host.calls.borrow(), (2, 2));
+        assert_eq!(
+            *host.calls.borrow(),
+            (3, 2),
+            "the fresh hold read is a status too"
+        );
         assert_eq!(
             *host.sleeps.borrow(),
             [Duration::from_secs(2), Duration::from_secs(2)]
@@ -14490,7 +14607,10 @@ mod tests {
         };
         let host = BindHost::new(&[], &[]).held(&reboot_hold_reason("worker"));
         let row = host.bind().unwrap();
-        assert_eq!(verbs(&host), ["status", "transfer-owner", "unhold"]);
+        assert_eq!(
+            verbs(&host),
+            ["status", "transfer-owner", "status", "unhold"]
+        );
         assert_eq!(row["agentctl_reboot_hold_unheld"], true, "{row}");
         assert!(
             row["hold_reason"].is_null(),
@@ -14505,7 +14625,11 @@ mod tests {
         ] {
             let host = BindHost::new(&[], &[]).held(&reason);
             assert_eq!(host.bind().unwrap()["hold_reason"], reason);
-            assert_eq!(verbs(&host), ["status", "transfer-owner"], "{reason}");
+            assert_eq!(
+                verbs(&host),
+                ["status", "transfer-owner", "status"],
+                "{reason}"
+            );
         }
 
         // A transfer that refused drops nothing: the lane isn't back.
@@ -14525,6 +14649,56 @@ mod tests {
             error.contains("reboot hold") && error.contains("state lock is busy"),
             "{error}"
         );
+        // Every attempt read the row again first, so a hold that
+        // changed hands between attempts would have stood.
+        assert_eq!(
+            verbs(&host),
+            [
+                "status",
+                "transfer-owner",
+                "status",
+                "unhold",
+                "status",
+                "unhold",
+                "status",
+                "unhold"
+            ]
+        );
+
+        // The hold moves under the transfer (#3328 review). A bind can
+        // spend several 120-second attempts, so the row read before it
+        // can't decide what the unhold drops: an operator's hold that
+        // replaced restore's stands, a hold somebody already dropped
+        // needs nothing, and a reboot hold restore placed in that
+        // window still goes.
+        let reboot = reboot_hold_reason("worker");
+        let operator = "operator: keep this slot for the investigation";
+        let host = BindHost::new(&[], &[]).holds(&[Some(&reboot), Some(operator)]);
+        assert_eq!(host.bind().unwrap()["hold_reason"], operator);
+        assert_eq!(verbs(&host), ["status", "transfer-owner", "status"]);
+        let host = BindHost::new(&[], &[]).holds(&[Some(&reboot), None]);
+        let row = host.bind().unwrap();
+        assert!(row["hold_reason"].is_null(), "{row}");
+        assert!(row.get("agentctl_reboot_hold_unheld").is_none(), "{row}");
+        assert_eq!(verbs(&host), ["status", "transfer-owner", "status"]);
+        let host = BindHost::new(&[], &[]).holds(&[None, Some(&reboot)]);
+        assert_eq!(host.bind().unwrap()["agentctl_reboot_hold_unheld"], true);
+        assert_eq!(
+            verbs(&host),
+            ["status", "transfer-owner", "status", "unhold"]
+        );
+
+        // A fresh read that won't answer owes the bind, exactly as a
+        // refused unhold does: the slot is bound, and nobody would
+        // look at its hold again.
+        let mut host = BindHost::new(&[], &[]).held(&reboot);
+        host.status_fails_from = Some(2);
+        let error = host.bind().unwrap_err().to_string();
+        assert!(
+            error.contains("bound to pid 4242") && error.contains("its hold could not be checked"),
+            "{error}"
+        );
+        assert!(!verbs(&host).contains(&"unhold"), "{:?}", host.commands);
     }
 
     #[cfg(unix)]

@@ -1014,7 +1014,7 @@ fn prove_record(record: &AgentRecord, journal: &Map<String, Value>) -> Result<(S
             .extra
             .get("headless")
             .and_then(Value::as_object)
-            .is_none_or(|spec| spec.get("schema") != Some(&json!(SPEC_SCHEMA)))
+            .is_none_or(|spec| !known_headless_spec(spec.get("schema")))
     {
         return Err(fail(format!(
             "headless agent {name:?} has no wrapper spec object in its record"
@@ -1379,11 +1379,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         {
-            let (registry_required, selected, profiles) = crate::profiles::required_env_for_launch(
-                Path::new(&record.cwd),
-                &self.registry,
-                record.profile.as_deref(),
-            )?;
+            let root = self.configuration_root_for_record(&record, true)?;
+            let (registry_required, selected, profiles) =
+                crate::profiles::required_env_at(&root, record.profile.as_deref())?;
             crate::profiles::check_required_env(
                 &record.harness,
                 &crate::profiles::effective_environment(&[]),
@@ -1454,22 +1452,46 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if field(&journal, "phase") == "switching" {
             self.switch_session(&name, &mut journal, options, &journal_path)?;
         }
-        if matches!(field(&journal, "phase"), "feeding" | "starting") {
-            self.ensure_prompt(&name, &mut journal, &journal_path, &names)?;
-        }
+        // The lifecycle lock comes out of the feeding, which already
+        // held it, and stays through the judgement and the launch
+        // (#3328 review). Clearing the mark and then letting the lock
+        // go left a window in which a revive could launch the wrapper
+        // this turnover was about to start, and this turnover would
+        // then restart it. Every phase that reaches here has fed, so
+        // the lock taken in the other arm is a backstop for a journal
+        // shape that somehow didn't, not a second path. The turnover
+        // lock stands outside it the whole time, which is the order
+        // that lock documents, and nothing in a launch takes the
+        // turnover, viewer or identity lock.
+        let lock = if matches!(field(&journal, "phase"), "feeding" | "starting") {
+            self.ensure_prompt(&name, &mut journal, &journal_path, &names)?
+        } else {
+            self.lock(&name)?
+        };
         // `starting`: bring the wrapper back on the new session, accepting
-        // a running one only where its status names that session.
-        let socket = hcontrol::socket_path(&self.directory(&name)?);
+        // a running one only where its status names that session. The
+        // wrapper itself is judged, not the socket alone: a silent
+        // socket under a held `headless.lock` is a wrapper starting or
+        // stuck, or a holder, and restarting beside one isn't a start.
+        let directory = self.directory(&name)?;
+        let socket = hcontrol::socket_path(&directory);
         let new_session = field(&journal, "new_session").to_owned();
-        let wrapper = match wrapper_status(&socket, &name)? {
-            Some(answer) => {
+        let wrapper = match wrapper_state_at(&self.load(&name)?, &directory) {
+            WrapperState::Alive(answer) => {
+                drop(lock);
                 prove_wrapper_session(&answer, &name, &new_session)?;
                 json!({"already_running": true})
             }
-            None => {
+            WrapperState::Blocked(reason) => {
+                return Err(fail(format!(
+                    "{reason}; the turnover journal is left intact"
+                )))
+            }
+            WrapperState::Dead => {
                 let started = self.start_wrapper_again(
                     &name,
                     journal.get("systemd_unit").and_then(Value::as_str),
+                    lock,
                 )?;
                 let Some(answer) = wrapper_status(&socket, &name)? else {
                     return Err(fail(format!(
@@ -1544,7 +1566,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .extra
             .get("headless")
             .and_then(Value::as_object)
-            .is_none_or(|spec| spec.get("schema") != Some(&json!(SPEC_SCHEMA)))
+            .is_none_or(|spec| !known_headless_spec(spec.get("schema")))
         {
             return Err(fail(format!(
                 "headless agent {:?} has no wrapper spec object in its record",
@@ -1976,19 +1998,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// normal `starting`, whose mark is legitimately gone, gains no new
     /// mark from a refusal. Only once `starting` is durable is the mark
     /// cleared, so a supervisor can never drain waiting messages into the
-    /// fresh session before the prompt stands.
+    /// fresh session before the prompt stands. The lifecycle lock goes
+    /// back to the caller, which judges and launches the wrapper under
+    /// it (#3328 review).
     fn ensure_prompt(
         &self,
         name: &str,
         journal: &mut Map<String, Value>,
         journal_path: &Path,
         names: &[String],
-    ) -> Result<()> {
+    ) -> Result<LifecycleLock> {
         let text = read_handoff(journal)?;
         let nonce = field(journal, "nonce").to_owned();
         let identifier = prompt_id(&nonce);
         let root = self.queue(name)?;
-        let _lock = self.lock(name)?;
+        let lock = self.lock(name)?;
         let mut record = self.load(name)?;
         let (_, mark) = prove_record(&record, journal)?;
         let socket = hcontrol::socket_path(&self.directory(name)?);
@@ -2050,7 +2074,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut record = self.load(name)?;
         prove_record(&record, journal)?;
         set_turnover_marker(&mut record, None)?;
-        self.save(&record)
+        self.save(&record)?;
+        Ok(lock)
     }
 
     /// Start the wrapper again: its systemd unit restarted when it ran in one, otherwise
@@ -2059,7 +2084,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// session while the unit's main process still joins a slot-owner bind wrkslots hasn't
     /// answered. A start would no-op beside that active unit, and its clean exit would
     /// leave nothing for `Restart=on-failure` to revive.
-    fn start_wrapper_again(&self, agent_name: &str, unit: Option<&str>) -> Result<Value> {
+    fn start_wrapper_again(
+        &self,
+        agent_name: &str,
+        unit: Option<&str>,
+        lock: LifecycleLock,
+    ) -> Result<Value> {
         // A turnover is an explicit relaunch: clear any recorded stop first, or the
         // unit-started wrapper would honor it and exit at once (#2695). (A wrapper
         // that completed the turnover's own stop already cleared it; this covers a
@@ -2070,13 +2100,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(unit) = unit {
             match restart_headless_unit(unit) {
                 Ok(()) => {
-                    self.wait_for_unit_wrapper(agent_name, unit)?;
+                    self.wait_for_unit_wrapper(agent_name, unit, lock)?;
                     return Ok(json!({"systemd_unit": unit}));
                 }
                 Err(error) => unit_error = Some(error),
             }
         }
-        let pid = self.launch_wrapper(agent_name)?;
+        let pid = self.launch_wrapper(agent_name, lock)?;
         Ok(
             json!({"pid": pid, "systemd_unit_failed": unit.map(|unit| json!({"unit": unit, "error": unit_error}))}),
         )

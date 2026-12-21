@@ -5115,7 +5115,7 @@ def _restore_team(harness: Harness, report: Report) -> None:
         and value.get("slot_images") == {
             "action": "skipped",
             "project": "<ROOT>",
-            "reason": "no wrkslots configured or on PATH",
+            "reason": "no wrkslots configured (PATH is never consulted)",
         }
         and value.get("slot_images_by_project") == [value.get("slot_images")]
         and isinstance(persisted, dict) and persisted.get("complete") is True

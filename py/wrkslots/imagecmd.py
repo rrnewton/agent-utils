@@ -533,8 +533,13 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
             "`systemd-run --scope`, whose monitor never execs COMMAND and so changes the "
             "process ID. The check runs at spawn, so it holds however long ago a caller proved "
             "D-Bus was up; it's for a caller that pinned the PID it spawned, such as a headless "
-            "agent wrapper. The promise covers the scope placement: root isolation still execs "
-            "sudo in front of COMMAND. Takes no --place-only or --in-scope"
+            "agent wrapper. WRKSLOTS_DENY_LOG goes the same way, since strace in front of "
+            "COMMAND would be the process the caller pinned: the variable is dropped from "
+            "COMMAND's environment however it arrived (inherited, "
+            "configuration.sandbox.env or --env), with a note when it was enabled. The "
+            "promise covers the scope placement "
+            "and that wrapper: root isolation still execs sudo in front of COMMAND. Takes "
+            "no --place-only or --in-scope"
         ),
     )
     run.add_argument(

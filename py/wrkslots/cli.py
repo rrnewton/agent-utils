@@ -936,10 +936,11 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "KACHE_RUNTIME_DIR derived from kache_store, while the kache daemon unit "
         "(kache_daemon_unit) is active (an inactive daemon, or no kache_store, means "
         "uncached builds: the default store is never used silently); absent or 'off' "
-        "never wraps rustc. Inherited RUSTC_WRAPPER and KACHE_* variables are never "
-        "forwarded into a box; configuration.sandbox.env is applied last and may set "
-        "one deliberately. Toggling kache on a slot requires clean-caches first (cargo "
-        "does not rebuild "
+        "never wraps rustc. Inherited RUSTC_WRAPPER, KACHE_* and build-cache roots "
+        "(WRKSLOTS_BUILD_CACHE_ROOT, CARGO_TARGET_DIR, WRKSLOTS_BUCK_OUT_ROOT) are "
+        "never forwarded into a box, which exports only its own slot's roots; "
+        "configuration.sandbox.env is applied last and may set any of them deliberately. "
+        "Toggling kache on a slot requires clean-caches first (cargo does not rebuild "
         "on wrapper changes). List the key in ignorable_keys."
     ),
     "kache_store": (
@@ -7280,9 +7281,11 @@ def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
     nothing from an inherited environment. No production caller merges
     this dict into ``os.environ``; the one child-environment site,
     ``sandbox.child_environment``, pops every inherited
-    ``RUSTC_WRAPPER``/``KACHE_*``/``WRKSLOTS_BUCK_OUT_ROOT`` before
-    setting the configured values (or none), and any future merge of
-    this overlay must do the same.
+    ``RUSTC_WRAPPER``/``KACHE_*`` and every build-cache root
+    (``WRKSLOTS_BUILD_CACHE_ROOT``, ``CARGO_TARGET_DIR``,
+    ``WRKSLOTS_BUCK_OUT_ROOT``) before setting the configured values
+    (or none), and any future merge of this overlay must do the same:
+    a slot with no root of its own must not build into another's.
     """
 
     root = _slot_build_cache_root(config, slot)
