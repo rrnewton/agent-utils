@@ -6447,6 +6447,8 @@ for index, line in enumerate(sys.stdin):
     message = json.loads(line)
     assert message["event"] == "user" and message["message"]["role"] == "user"
     prompt = message["message"]["content"]
+    if prompt == "late acknowledgement":
+        time.sleep(10)
     emit({"event": "step_update", "step_update": {"conversation_id": conversation,
           "step_type": "user_input", "step_index": index * 2, "state": "DONE"}})
     if prompt == "busy":
@@ -6461,11 +6463,10 @@ for index, line in enumerate(sys.stdin):
     emit({"event": "result", "result": result})
 "#;
 
-#[test]
-fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
+fn agy_fixture(label: &str) -> Fixture {
     use crate::headless::agy::AgyHarness;
 
-    let mut fixture = Fixture::new("agy-stream", "normal");
+    let mut fixture = Fixture::new(label, "normal");
     let native = claude::random_uuid().unwrap();
     let script = fixture.root.join("fake_agy.py");
     let argv = fixture.root.join("agy-argv.jsonl");
@@ -6478,6 +6479,43 @@ fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
     fixture.config.adapter = Arc::new(AgyHarness::default());
     fixture.config.startup_grace = Duration::from_secs(5);
     fixture.config.config_directory = None;
+    fixture
+}
+
+#[test]
+fn agy_ack_timeout_retires_the_input_and_fences_the_stream() {
+    let mut fixture = agy_fixture("agy-ack-timeout");
+    fixture.config.startup_grace = Duration::from_secs(2);
+    fixture.config.ack_deadline = Duration::from_millis(400);
+    let handle = fixture.start();
+    fixture.enqueue("agy-late", "late acknowledgement", json!({}));
+    fixture.wait("first input in flight", || {
+        fixture.queue().join("inflight/agy-late.json").exists()
+    });
+    fixture.enqueue("agy-next", "next", json!({}));
+    fixture.wait("timed-out stream closed", || handle.is_finished());
+    let error = handle.join().unwrap().unwrap_err().to_string();
+    assert!(error.contains("restarting the positional harness stream"), "{error}");
+    let sidecar = fs::read_to_string(fixture.queue().join("failed/agy-late.json.error")).unwrap();
+    assert!(sidecar.contains("possibly_submitted"), "{sidecar}");
+    assert!(!fixture.has_event("input.started", |data| data["queue_id"] == "agy-next"));
+
+    let handle = fixture.start();
+    fixture.wait("next input on restarted stream", || {
+        fixture.has_event("assistant.text", |data| data["text"] == "echo: next")
+    });
+    assert!(!fixture.has_event("input.started", |data| data["queue_id"] == "agy-late"));
+    assert_eq!(fixture.state("agy-next"), Some(queue::MessageState::Processed));
+    fixture.stop(handle);
+}
+
+#[test]
+fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
+    let fixture = agy_fixture("agy-stream");
+    let argv = fixture.root.join("agy-argv.jsonl");
+    let native = fixture.config.environment[0]
+        .strip_prefix("FAKE_AGY_CONVERSATION=")
+        .unwrap();
     let handle = fixture.start();
 
     fixture.enqueue("agy-busy", "busy", json!({}));

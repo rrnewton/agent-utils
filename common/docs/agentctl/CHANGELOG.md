@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.48.3] - 2026-12-21
+
+### Fixed
+
+- Restart a positional headless stream after an unacknowledged input or Antigravity partial timeout. Antigravity deduplicates successful results without requiring consecutive counts, and turnover checks the bound native conversation for lingering writers.
+
 ## [0.48.2] - 2026-12-21
 
 ### Fixed

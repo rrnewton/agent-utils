@@ -3542,7 +3542,13 @@ impl Wrapper {
         let Some(error) = error else {
             return Ok(());
         };
-        self.fail_current(&error).map(|_| ())
+        self.fail_current(&error)?;
+        if self.config.adapter.serial_turns() {
+            // A late positional acknowledgement cannot be matched after we
+            // retire the input. Drop the stream before admitting another one.
+            return Err(fail(format!("{error}; restarting the positional harness stream")));
+        }
+        Ok(())
     }
 
     /// File the written input and its batch in `failed/` with `error`

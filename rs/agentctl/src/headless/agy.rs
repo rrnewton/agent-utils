@@ -27,7 +27,7 @@ struct Stream {
     conversation: Option<String>,
     input: Option<Input>,
     last_user_step: Option<u64>,
-    last_result_turn: Option<u64>,
+    last_success_turn: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -279,25 +279,38 @@ impl HarnessAdapter for AgyHarness {
                 if result["conversation_id"].as_str() != Some(conversation) {
                     return protocol_error("Antigravity result belongs to another conversation");
                 }
-                let completed_turn = result["num_turns"].as_u64();
-                if let (Some(last), Some(completed)) = (stream.last_result_turn, completed_turn) {
-                    if completed <= last {
+                // Antigravity 1.6.1 can report a partial timeout as SUCCESS
+                // and continue emitting steps from the interrupted turn.
+                let timed_out = result["finished_reason"] == "print_timeout";
+                let success_turn = if result["status"] == "SUCCESS" && !timed_out {
+                    let Some(completed) = result["num_turns"].as_u64() else {
+                        return protocol_error("Antigravity success lacks a stream turn count");
+                    };
+                    if stream
+                        .last_success_turn
+                        .is_some_and(|last| completed <= last)
+                    {
                         return Vec::new();
                     }
-                    if completed != last.saturating_add(1) {
-                        return protocol_error("Antigravity result skipped a stream turn");
-                    }
-                }
-                if result["status"] == "SUCCESS" && completed_turn.is_none() {
-                    return protocol_error("Antigravity success lacks a stream turn count");
-                }
+                    Some(completed)
+                } else {
+                    // An error's count may be absent or count attempts
+                    // differently. It cannot fence a later success.
+                    None
+                };
                 let Some(input) = stream.input.take() else {
                     return protocol_error("Antigravity returned a result with no queued turn");
                 };
-                if completed_turn.is_some() {
-                    stream.last_result_turn = completed_turn;
+                if let Some(completed) = success_turn {
+                    stream.last_success_turn = Some(completed);
                 }
-                result_signals(result, input)
+                let mut signals = result_signals(result, input, timed_out);
+                if timed_out {
+                    signals.push(Signal::ProtocolFailure(
+                        "Antigravity returned a partial timeout; restarting the positional harness stream".to_owned(),
+                    ));
+                }
+                signals
             }
             _ => Vec::new(),
         }
@@ -393,12 +406,12 @@ impl HarnessAdapter for AgyHarness {
     }
 }
 
-fn result_signals(result: &Value, input: Input) -> Vec<Signal> {
+fn result_signals(result: &Value, input: Input, timed_out: bool) -> Vec<Signal> {
     let status = text(&result["status"]);
     if status.is_empty() {
         return protocol_error("Antigravity result lacks a terminal status");
     }
-    let success = status == "SUCCESS";
+    let success = status == "SUCCESS" && !timed_out;
     let response = result["response"].as_str();
     if success && (!input.started || response.is_none()) {
         return protocol_error("Antigravity reported success without a started turn and response");
@@ -408,6 +421,17 @@ fn result_signals(result: &Value, input: Input) -> Vec<Signal> {
         signals.push(Signal::Text(response.to_owned()));
     }
     let failure = (!success).then(|| {
+        if timed_out {
+            return TurnFailure {
+                class: "timeout".to_owned(),
+                kind: Some("print_timeout".to_owned()),
+                message: "Antigravity timed out before completing the turn".to_owned(),
+                retryable: None,
+                http_status: None,
+                quota: None,
+                request_denied: None,
+            };
+        }
         let error = &result["error"];
         let message = error
             .as_str()
@@ -485,7 +509,7 @@ mod tests {
         let conversation = "21111111-2222-4333-8444-555555555555";
         let mut stream = adapter.stream.lock().unwrap();
         stream.conversation = Some(conversation.to_owned());
-        stream.last_result_turn = Some(1);
+        stream.last_success_turn = Some(1);
         drop(stream);
         adapter.input_line("input-2", "probe", "", None);
 
@@ -510,6 +534,66 @@ mod tests {
             adapter.parse(&next).as_slice(),
             [Signal::Text(text), Signal::Result { turn_id: Some(id), .. }] if text == "new" && id == "input-2"
         ));
+    }
+
+    #[test]
+    fn failed_counts_do_not_fence_success_or_require_consecutive_counts() {
+        let conversation = "21111111-2222-4333-8444-555555555555";
+        for failed_count in [None, Some(7), Some(8)] {
+            let adapter = AgyHarness::default();
+            let mut stream = adapter.stream.lock().unwrap();
+            stream.conversation = Some(conversation.to_owned());
+            stream.last_success_turn = Some(3);
+            drop(stream);
+
+            adapter.input_line("failed", "probe", "", None);
+            let mut failure = json!({"event": "result", "result": {
+                "conversation_id": conversation, "status": "FAILED",
+                "error": {"code": "RESOURCE_EXHAUSTED"},
+            }});
+            if let Some(count) = failed_count {
+                failure["result"]["num_turns"] = json!(count);
+            }
+            assert!(matches!(
+                adapter.parse(&failure).as_slice(),
+                [Signal::Result { turn_id: Some(id), failure: Some(_), .. }] if id == "failed"
+            ));
+
+            adapter.input_line("next", "probe", "", None);
+            let begin = json!({"event": "step_update", "step_update": {
+                "conversation_id": conversation, "step_type": "user_input", "state": "DONE",
+                "step_index": 15,
+            }});
+            assert!(matches!(
+                adapter.parse(&begin).as_slice(),
+                [Signal::Input { .. }]
+            ));
+            let success = json!({"event": "result", "result": {
+                "conversation_id": conversation, "status": "SUCCESS", "num_turns": 7, "response": "ok",
+            }});
+            assert!(matches!(
+                adapter.parse(&success).as_slice(),
+                [Signal::Text(_), Signal::Result { turn_id: Some(id), .. }] if id == "next"
+            ));
+        }
+    }
+
+    #[test]
+    fn a_partial_timeout_reports_failure_and_requires_a_fresh_stream() {
+        let adapter = AgyHarness::default();
+        let conversation = "21111111-2222-4333-8444-555555555555";
+        adapter.stream.lock().unwrap().conversation = Some(conversation.to_owned());
+        adapter.input_line("timed-out", "probe", "", None);
+        let partial = json!({"event": "result", "result": {
+            "conversation_id": conversation, "status": "SUCCESS", "num_turns": 1,
+            "response": "partial", "finished_reason": "print_timeout",
+        }});
+        assert!(matches!(
+            adapter.parse(&partial).as_slice(),
+            [Signal::Result { failure: Some(failure), .. }, Signal::ProtocolFailure(_)]
+                if failure.class == "timeout"
+        ));
+        assert_eq!(adapter.stream.lock().unwrap().last_success_turn, None);
     }
 
     #[test]
