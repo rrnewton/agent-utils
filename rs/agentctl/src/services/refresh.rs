@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use super::discover::{normalize, BinarySite, Kind, Service};
+use super::discover::{normalize, resolve_against, BinarySite, Kind, Service};
 use super::host::Host;
 use super::snapshot::Snapshot;
 use super::unit::{quote_word, shell_line, shell_quote, split_words, ExecCommand, UnitText};
@@ -1010,6 +1010,17 @@ fn probe(
                 service.registry.to_string_lossy().into_owned(),
             ];
             if let Some(herdr) = option_value(&service.args, "herdr-bin") {
+                // This check runs from discovery's own directory, not
+                // the unit's, so a Herdr path with a directory in it
+                // names the one the bridge probed through. A bare name
+                // stays a PATH lookup.
+                let herdr = if herdr.contains('/') {
+                    resolve_against(&service.directory, &herdr)
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    herdr
+                };
                 args.extend(["--herdr-bin".to_owned(), herdr]);
             }
             args.extend([

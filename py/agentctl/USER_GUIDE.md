@@ -308,11 +308,56 @@ A headless transcript view is not a native interactive harness interface.
 ## Names, state, and shared workspaces
 
 Commands use a human-readable session `NAME`, made of lowercase letters, digits,
-and hyphens. State defaults to `.agentctl` in the current directory. Use
-`--registry /absolute/path` to give multiple callers the same registry. The
-`--state` spelling is an alias for the session registry. Chat has a separate
-state directory: the polling edition names it with `--state`, while the
-subscription-plugin edition uses the unambiguous `--bridge-state`.
+and hyphens. You rarely name the registry at all: without `--registry` or
+`$AGENTCTL_REGISTRY`, agentctl walks up from the working directory to the
+nearest `.agentctl`, stopping before your home directory, so a command
+anywhere inside a project means that project's agents. `-C DIR` (also
+`--chdir`, before the command only, repeatable and cumulative, as `git -C`
+works) changes directory for real before the parser runs, so discovery, a
+relative `--registry`, `--cwd .` and a brief file all start there; a
+directory that can't be entered is named with exit 2 instead of
+`quickstart`, `--help`, `--version` or a parse error about some later
+word, as `git -C /nope --help` has it. That ordering holds for the words
+the prefix scan can place: an unknown option, a value that's missing, a
+`--` or a combined short like `-hC` ahead of the `-C` leaves the whole
+line to the parser, so `--bogus -C missing` answers with usage and
+`-hC missing` with help, in both editions. Use `--registry
+/absolute/path` when several callers must share one registry
+regardless of where they stand. The `--state` spelling is an alias for the
+session registry. Chat has a separate state directory: the polling edition
+names it with `--state`, while the subscription-plugin edition uses the
+unambiguous `--bridge-state`.
+
+`agentctl --help` groups the commands by job — work with an agent, look at
+what's happening, coordinate, delivery evidence, names and harnesses,
+operations, recovery, learn more — with a one-sentence summary read from the
+parser itself, and it lists only `-C`, `--help` and `--version`, because
+`--registry` and the other shared options live in each command's own help.
+Nothing moved: every verb keeps its name and place, and a command's help
+still carries its whole contract.
+
+The core reads also answer `--json` with a versioned document, while their
+default output hasn't changed at all, since scripts parse it. `list --json`
+prints `agentctl-list/v1` (`registry` naming the registry that answered,
+`agents` holding today's array, an incomplete listing still exiting 1);
+`status`, `doctor`, `profiles` and `capabilities` keep their object and
+carry `agentctl-status/v1`, `agentctl-doctor/v1`,
+`agentctl-profiles-listing/v1` and `agentctl-capabilities/v1` (for status
+that schema replaces the record's storage schema, which the stored record
+keeps); `status --message --json` and `receipt --json` share
+`agentctl-receipt/v1`; `read --json` wraps the text as `agentctl-read/v1`,
+with token-shaped strings in the terminal text masked unless
+`--show-tokens` is given. That scan has a cost worth knowing: a message
+id sitting in pane text has a token's shape, and the read document
+carries no id of its own to protect it, so the id masks too; the plain
+`read` still prints the raw text, and an id in a document that names it
+under its own key stays exact. Doctor's archived report, `tree`,
+`history` and `requests` carry their own schemas the same
+way. A runtime failure under `--json` prints one `agentctl-error/v1`
+document (`command`, `error`, `exit_code`) on stdout beside the same
+message on stderr and the same exit; a document that exits nonzero on its
+own terms, like an unclean doctor or an undelivered receipt, prints itself,
+and parse errors stay prose.
 
 A name identifies one generation of a session. The registry also records its
 runtime identity, selected adapter, native conversation when known, and delivery

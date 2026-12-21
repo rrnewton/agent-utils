@@ -1864,14 +1864,18 @@ def test_the_guard_knows_every_option_either_agentctl_edition_accepts_before_the
     ):
         attributes = match["attributes"]
         assert re.search(r"\blong\b", attributes), match.group(0)
-        assert not re.search(r"\bshort\b|\baliases\b|long\s*=", attributes), match.group(0)
-        names = {"--" + match["field"].replace("_", "-")} | {
+        assert not re.search(r"\baliases\b", attributes), match.group(0)
+        # `-C`/`--chdir` is the one short root option, spelled out in full; the guard's scan
+        # knows its attached form too, so the reader parses it rather than forbidding it.
+        long_name = re.search(r'\blong\s*=\s*"([^"]+)"', attributes)
+        names = {"--" + (long_name.group(1) if long_name else match["field"].replace("_", "-"))} | {
             f"--{alias}"
             for alias in re.findall(r'\b(?:visible_)?alias\s*=\s*"([^"]+)"', attributes)
-        }
+        } | {f"-{short}" for short in re.findall(r"\bshort\s*=\s*'(.)'", attributes)}
         (flags if match["type"].strip() == "bool" else values)["rust"].update(names)
 
-    assert {"--registry", "--state", "--herdr-bin"} <= values["python"]
+    assert {"--registry", "--state", "--herdr-bin", "-C", "--chdir"} <= values["python"]
+    assert {"-C", "--chdir"} <= values["rust"]
     assert {"--state", "--agentcloud-url", "--from-session", "--agentterm-bin"} <= values["rust"]
     assert "--userguide" in flags["python"] & flags["rust"]
     known = set(herdr_agent._GLOBAL_VALUE_OPTIONS)
@@ -1893,6 +1897,65 @@ def test_show_tokens_is_skipped_while_finding_the_command(tmp_path: Path) -> Non
         tmp_path, ["--show-tokens", "--herdr-bin", "/case/herdr", "send", "worker", "hi"]
     ) is None
     assert herdr_agent.herdr_refusal(tmp_path, ["--show-tokens"]) is None
+
+
+def test_the_chdir_chain_moves_the_guard_with_the_editions(tmp_path: Path) -> None:
+    """`-C` changes where relative fixtures and registries land, so the guard folds it in first.
+
+    A chain that leaves the case is refused outright. Inside the case, a relative fixture
+    resolves against where the chain landed, the attached spelling doesn't hide the command,
+    and discovery's ancestor registries are checked beside the defaults.
+    """
+    import json
+
+    herdr_agent = _cross_module("herdr_agent_differential")
+    root = tmp_path / "case"
+    (root / "proj" / "inner").mkdir(parents=True)
+    (root / "fake-herdr").write_text("#!/bin/sh\n", encoding="utf-8")
+    (root / "proj" / "fake-herdr").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # Leaving the case, by any spelling or a cumulative second step, refuses everything.
+    for arguments in (
+        ["-C", "..", "list", "--herdr-bin", "./fake-herdr"],
+        ["-C..", "list"],
+        ["-C=..", "list"],
+        ["--chdir", "..", "list"],
+        ["-C", "proj", "-C", "../..", "list", "--herdr-bin", "./fake-herdr"],
+        ["-C", "/etc", "quickstart"],
+        # Both editions change directory before help or version, so a
+        # terminal flag ahead of the chain doesn't keep it in the case.
+        ["--help", "-C", ".."],
+        ["--version", "-C.."],
+        ["--userguide", "-C", "..", "list", "--herdr-bin", "./fake-herdr"],
+    ):
+        refusal = herdr_agent.host_cli_refusal(root, arguments)
+        assert refusal is not None and "-C chain leaves" in refusal[1], arguments
+
+    # The attached form doesn't hide the command from the Herdr check.
+    refused = herdr_agent.herdr_refusal(root, ["-Cproj", "send", "worker", "hi"])
+    assert refused is not None and "has no --herdr-bin" in refused
+    # A relative fixture means the one beside the landing directory.
+    assert herdr_agent.host_cli_refusal(
+        root, ["-C", "proj", "list", "--herdr-bin", "./fake-herdr", "--registry", "./reg"]
+    ) is None
+    assert herdr_agent.host_cli_refusal(
+        root, ["-C", "proj", "-C", "inner", "list", "--herdr-bin", "../fake-herdr"]
+    ) is None
+    # The same relative registry that stays in from the root leaves from a nested start.
+    refusal = herdr_agent.host_cli_refusal(root, ["-C", "proj", "list", "--registry", "../../reg", "--herdr-bin", "./fake-herdr"])
+    assert refusal is not None and "outside the case" in refusal[1]
+    # A missing directory inside the case isn't the guard's to refuse: the editions name it.
+    assert herdr_agent.host_cli_refusal(root, ["-C", "missing", "quickstart"]) is None
+    # An ancestor registry discovery could reach is checked for stored goal commands.
+    registry = root / "proj" / ".agentctl" / "agents" / "worker"
+    registry.mkdir(parents=True)
+    (registry / "agent.json").write_text(
+        json.dumps({"goal_command": ["/bin/echo", "goal-rpc"]}), encoding="utf-8"
+    )
+    refusal = herdr_agent.host_cli_refusal(
+        root, ["-C", "proj/inner", "list", "--herdr-bin", "../fake-herdr"]
+    )
+    assert refusal is not None and "goal command" in refusal[1]
 
 
 def test_a_stored_goal_command_reaches_the_transport_as_given_and_the_guard_refuses_it(

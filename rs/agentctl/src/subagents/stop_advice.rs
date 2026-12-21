@@ -1,6 +1,6 @@
 //! Stop recovery advice carries the generation proved at the refusal site.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{AgentError, StopOptions};
 
@@ -260,25 +260,60 @@ pub(crate) struct StopContext {
 
 impl StopContext {
     pub(crate) fn new(registry: &Path, herdr_bin: &Path) -> Self {
-        let absolute = if registry.is_absolute() {
-            Some(registry.to_path_buf())
-        } else {
-            std::env::current_dir()
-                .ok()
-                .map(|directory| directory.join(registry))
-        };
-        Self::from_absolute(absolute.as_deref(), herdr_bin)
+        Self::from_directory(std::env::current_dir().ok().as_deref(), registry, herdr_bin)
     }
 
-    fn from_absolute(registry: Option<&Path>, herdr_bin: &Path) -> Self {
+    /// The prefix as a command running in `directory` prints it.
+    ///
+    /// A caller who typed `-C` is still standing where they typed it,
+    /// so the registry and a Herdr path with a directory in it both go
+    /// absolute against the directory the command runs in. A relative
+    /// Herdr left as given names a different program at the caller's
+    /// prompt, or none, and an `agent_not_found` from the wrong Herdr
+    /// is how a possibly live lane gets archived. A bare name stays a
+    /// `PATH` lookup, because turning it into a path here would name a
+    /// different program altogether, and a `..` stays too: the kernel
+    /// follows a link before it, so folding it away could name a
+    /// directory this command never opened. Making the binary absolute
+    /// where the prefix is built is what covers every renderer, from
+    /// stop recovery to `dead_native_recovery` and the retry and revive
+    /// commands a refused `--retire-dead-native` prints.
+    fn from_directory(directory: Option<&Path>, registry: &Path, herdr_bin: &Path) -> Self {
+        fn unfolded(path: &Path) -> PathBuf {
+            let mut out = PathBuf::new();
+            for component in path.components() {
+                if component != std::path::Component::CurDir {
+                    out.push(component.as_os_str());
+                }
+            }
+            if out.as_os_str().is_empty() {
+                PathBuf::from("/")
+            } else {
+                out
+            }
+        }
+        let absolute = |path: &Path| {
+            if path.is_absolute() {
+                Some(unfolded(path))
+            } else {
+                directory.map(|directory| unfolded(&directory.join(path)))
+            }
+        };
+        let registry = absolute(registry);
+        let herdr_bin = if herdr_bin.components().count() > 1 {
+            absolute(herdr_bin)
+        } else {
+            Some(herdr_bin.to_path_buf())
+        };
         let text = |path: &Path| {
             path.to_str()
                 .filter(|value| !value.is_empty() && !value.contains('\0'))
                 .map(str::to_owned)
         };
         let prefix = registry
+            .as_deref()
             .and_then(text)
-            .zip(text(herdr_bin))
+            .zip(herdr_bin.as_deref().and_then(text))
             .map(|(registry, herdr_bin)| {
                 vec![
                     "agentctl".to_owned(),
@@ -550,5 +585,54 @@ mod tests {
             }),
             "agentctl doctor"
         );
+    }
+    #[test]
+    fn a_relative_herdr_goes_absolute_where_the_prefix_is_built() {
+        // Every printed command goes through this prefix, so pinning it
+        // here is what covers stop recovery, `dead_native_recovery`, and
+        // the retry and revive commands together.
+        let nested = Path::new("/work/project/nested");
+        let context = StopContext::from_directory(
+            Some(nested),
+            Path::new("../.agentctl"),
+            Path::new("./bin/herdr"),
+        );
+        assert_eq!(
+            context.command(&RecoveryAction::Doctor),
+            "agentctl --registry=/work/project/nested/../.agentctl \
+             --herdr-bin=/work/project/nested/bin/herdr doctor"
+        );
+        // A `..` through a link stays, because the kernel follows the
+        // link first, and a bare name stays a PATH lookup.
+        let context = StopContext::from_directory(
+            Some(nested),
+            Path::new("/work/project/.agentctl"),
+            Path::new("link/../herdr"),
+        );
+        assert!(
+            context
+                .command(&RecoveryAction::Doctor)
+                .contains("--herdr-bin=/work/project/nested/link/../herdr "),
+            "{}",
+            context.command(&RecoveryAction::Doctor)
+        );
+        let context = StopContext::from_directory(
+            Some(nested),
+            Path::new("/work/project/.agentctl"),
+            Path::new("custom-herdr"),
+        );
+        assert_eq!(
+            context.command(&RecoveryAction::Doctor),
+            "agentctl --registry=/work/project/.agentctl --herdr-bin=custom-herdr doctor"
+        );
+        // With no working directory to name it against, a relative
+        // Herdr prints nothing exact rather than an approximation.
+        let context = StopContext::from_directory(
+            None,
+            Path::new("/work/project/.agentctl"),
+            Path::new("./bin/herdr"),
+        );
+        assert_eq!(context.exact_command(&RecoveryAction::Doctor), None);
+        assert_eq!(context.command(&RecoveryAction::Doctor), "agentctl doctor");
     }
 }

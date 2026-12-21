@@ -1140,8 +1140,12 @@ _GLOBAL_FLAG_OPTIONS = ("--show-tokens",)
 _GLOBAL_VALUE_OPTIONS = (
     "--registry", "--state", "--herdr-bin", "--term-backend", "--tmux-bin", "--tmux-socket",
     "--agentcloudctl-bin", "--agentterm-bin",
-    "--agentcloud-url", "--from-session",
+    "--agentcloud-url", "--from-session", "-C", "--chdir",
 )
+# The one short option either edition accepts before the command. It changes the process's
+# directory, so the guard folds the whole chain in before judging any relative path, and the
+# command-finding scan knows the attached spelling (`-Cproj`) beside the spaced and `=` forms.
+_CHDIR_OPTIONS = ("-C", "--chdir")
 # Options whose value an edition executes, with the program each one names. The Rust edition
 # alone has `--agentcloudctl-bin`, `--agentterm-bin` and `--claude-bin`, which both `inbox watch`
 # and `chat run` take and run as `claude agents --json`: the Python edition rejects them as
@@ -1175,7 +1179,59 @@ STORED_GOAL_COMMAND_KEYS = frozenset(("goal_command", "native_command"))
 HERDR_BIN_IGNORED_COMMANDS = frozenset(("chat",))
 
 
-def _names_case_file(root: Path, value: str) -> bool:
+def _prefix_chdirs(arguments: Sequence[str]) -> list[str]:
+    """Every `-C`/`--chdir` value before the command, in order.
+
+    Only the prefix counts, because `-C` after the command is an unknown option or text to
+    both editions, never a directory change. The scan mirrors command-finding: known value
+    options in spaced, `=` and attached `-Cproj` forms and known flags, stopping at `--` or
+    the first token it cannot place. Terminal flags don't stop it, because both editions
+    change directory before help, version or a parse error, so `--help -C ..` leaves the
+    case just as `-C .. --help` does.
+    """
+    options_end = arguments.index("--") if "--" in arguments else len(arguments)
+    values: list[str] = []
+    index = 0
+    while index < options_end:
+        token = arguments[index]
+        if token in _GLOBAL_VALUE_OPTIONS:
+            if token in _CHDIR_OPTIONS and index + 1 < len(arguments):
+                values.append(arguments[index + 1])
+            index += 2
+        elif token.startswith(tuple(f"{option}=" for option in _GLOBAL_VALUE_OPTIONS)):
+            if token.startswith(("-C=", "--chdir=")):
+                values.append(token.split("=", 1)[1])
+            index += 1
+        elif token.startswith("-C") and len(token) > 2:
+            values.append(token[2:])
+            index += 1
+        elif token in _GLOBAL_FLAG_OPTIONS or token in ("-h", "--help", "-V", "--version", "--userguide"):
+            index += 1
+        else:
+            break
+    return values
+
+
+def _effective_directory(root: Path, arguments: Sequence[str]) -> str | None:
+    """The directory the editions run in after the `-C` chain, or None if it leaves the case.
+
+    A change of directory is the kernel's, so each step follows links before a later `..`
+    (os.path.realpath), exactly as chdir does. A missing directory inside the case stays
+    inside: the editions refuse it by name before running anything, which is a case worth
+    pairing. A chain that leaves the case is refused outright, because every relative
+    fixture, registry and default after it would name something outside.
+    """
+    real_root = os.path.realpath(root)
+    directory = real_root
+    for value in _prefix_chdirs(arguments):
+        joined = value if os.path.isabs(value) else os.path.join(directory, value)
+        directory = os.path.realpath(joined)
+        if os.path.commonpath((directory, real_root)) != real_root:
+            return None
+    return directory
+
+
+def _names_case_file(root: Path, value: str, base: str | None = None) -> bool:
     """Whether an executable value is a file inside the case directory, not an installed name.
 
     The editions resolve a relative value against their working directory, the case root, whose
@@ -1186,13 +1242,17 @@ def _names_case_file(root: Path, value: str) -> bool:
     to the first and `./herdr` to the second. A value counts only if both readings stay inside
     the case directory.
     """
-    return os.sep in value and _inside_case(root, value)
+    return os.sep in value and _inside_case(root, value, base)
 
 
-def _inside_case(root: Path, value: str) -> bool:
-    """Whether a path, relative to the case root, stays inside it under both readings of `..`."""
+def _inside_case(root: Path, value: str, base: str | None = None) -> bool:
+    """Whether a path, relative to the running directory, stays inside the case either way.
+
+    The running directory is the case root, or where the `-C` chain landed; containment is
+    always the case root, under both readings of `..`.
+    """
     real_root = os.path.realpath(root)
-    joined = value if os.path.isabs(value) else os.path.join(real_root, value)
+    joined = value if os.path.isabs(value) else os.path.join(base or real_root, value)
     readings = (os.path.realpath(joined), os.path.realpath(os.path.normpath(joined)))
     return all(os.path.commonpath((reading, real_root)) == real_root for reading in readings)
 
@@ -1209,18 +1269,18 @@ def _option_values(tokens: Sequence[str], option: str) -> list[str]:
     ] + [value.split("=", 1)[1] for value in tokens if value.startswith(f"{option}=")]
 
 
-def _goal_command_refusal(root: Path, value: str) -> str | None:
+def _goal_command_refusal(root: Path, value: str, base: str | None = None) -> str | None:
     """Say why a `--goal-command-json` value could run a program outside the case directory."""
     try:
         command: object = json.loads(value)
     except ValueError:
         return f"{GOAL_COMMAND_OPTION} {value!r} is not JSON, so its program cannot be checked"
-    if _runs_goal_fixture(root, command):
+    if _runs_goal_fixture(root, command, base):
         return None
     return f"{GOAL_COMMAND_OPTION} {value!r} is not {GOAL_TRANSPORT_DESCRIPTION}"
 
 
-def _runs_goal_fixture(root: Path, command: object) -> bool:
+def _runs_goal_fixture(root: Path, command: object, base: str | None = None) -> bool:
     """Whether a decoded goal command is empty or is exactly the case's fixture goal transport.
 
     Naming some file inside the case directory is not enough: every case also holds
@@ -1236,13 +1296,13 @@ def _runs_goal_fixture(root: Path, command: object) -> bool:
         isinstance(command, list)
         and all(isinstance(word, str) for word in command)
         and tuple(command[1:]) == GOAL_TRANSPORT_ARGUMENTS
-        and _names_case_file(root, command[0])
+        and _names_case_file(root, command[0], base)
     ):
         return False
     real_root = os.path.realpath(root)
     fixture = os.path.join(real_root, GOAL_TRANSPORT_FIXTURE)
     program: str = command[0]
-    joined = program if os.path.isabs(program) else os.path.join(real_root, program)
+    joined = program if os.path.isabs(program) else os.path.join(base or real_root, program)
     readings = (os.path.realpath(joined), os.path.realpath(os.path.normpath(joined)))
     return all(reading == fixture for reading in readings)
 
@@ -1265,7 +1325,7 @@ def _stored_goal_commands(document: bytes) -> list[object]:
     return found
 
 
-def stored_goal_command_refusal(root: Path, arguments: Sequence[str]) -> str | None:
+def stored_goal_command_refusal(root: Path, arguments: Sequence[str], base: str | None = None) -> str | None:
     """Say why a goal command stored in the registry an invocation reads could run a host program.
 
     Without `--goal-command-json` an edition runs the command stored in the agent record, so a
@@ -1283,8 +1343,19 @@ def stored_goal_command_refusal(root: Path, arguments: Sequence[str]) -> str | N
         *(value for option in REGISTRY_OPTIONS for value in _option_values(arguments, option)),
         *DEFAULT_REGISTRIES,
     ]
+    # Discovery walks up from the running directory, so a `-C` into a nested directory can
+    # reach an ancestor's `.agentctl` that neither default names. Every ancestor registry
+    # at or below the case root joins the checked set, as an absolute path.
+    if base is not None:
+        real_root = os.path.realpath(root)
+        ancestor = base
+        while True:
+            registries.append(os.path.join(ancestor, ".agentctl"))
+            if ancestor == real_root:
+                break
+            ancestor = os.path.dirname(ancestor)
     for registry in registries:
-        if not _inside_case(root, registry):
+        if not _inside_case(root, registry, base):
             return (
                 f"registry {registry!r} is outside the case directory, so the goal commands "
                 "stored there cannot be checked"
@@ -1292,7 +1363,7 @@ def stored_goal_command_refusal(root: Path, arguments: Sequence[str]) -> str | N
     real_root = os.path.realpath(root)
     visited: set[str] = set()
     for registry in registries:
-        joined = registry if os.path.isabs(registry) else os.path.join(real_root, registry)
+        joined = registry if os.path.isabs(registry) else os.path.join(base or real_root, registry)
         for start in dict.fromkeys((joined, os.path.normpath(joined))):
             errors: list[OSError] = []
             for directory, subdirectories, files in os.walk(
@@ -1321,7 +1392,7 @@ def stored_goal_command_refusal(root: Path, arguments: Sequence[str]) -> str | N
                     except OSError:
                         continue  # unreadable to the editions too: they run as the same user
                     for command in _stored_goal_commands(document):
-                        if command is not None and not _runs_goal_fixture(root, command):
+                        if command is not None and not _runs_goal_fixture(root, command, base):
                             return (
                                 f"{record!r} stores the goal command {command!r}, which is not "
                                 f"{GOAL_TRANSPORT_DESCRIPTION}"
@@ -1349,15 +1420,18 @@ def host_cli_refusal(root: Path, arguments: Sequence[str]) -> tuple[str, str] | 
     check is deliberately conservative: it may refuse an invocation that would not have run the
     program, never the reverse.
     """
+    base = _effective_directory(root, arguments)
+    if base is None:
+        return "herdr", "the -C chain leaves the case directory, so relative fixtures and registries cannot be checked"
     for option, program in EXECUTABLE_OPTIONS.items():
         for value in _option_values(arguments, option):
-            if not _names_case_file(root, value):
+            if not _names_case_file(root, value, base):
                 return program, f"{option} {value!r} is not a fixture inside the case directory"
     for value in _option_values(arguments, GOAL_COMMAND_OPTION):
-        reason = _goal_command_refusal(root, value)
+        reason = _goal_command_refusal(root, value, base)
         if reason is not None:
             return "goal-command", reason
-    reason = stored_goal_command_refusal(root, arguments)
+    reason = stored_goal_command_refusal(root, arguments, base)
     if reason is not None:
         return "goal-command", reason
     reason = herdr_refusal(root, arguments)
@@ -1388,6 +1462,8 @@ def herdr_refusal(root: Path, arguments: Sequence[str]) -> str | None:
             index += 1
         elif index < options_end and arguments[index] in _GLOBAL_FLAG_OPTIONS:
             index += 1
+        elif index < options_end and arguments[index].startswith("-C") and len(arguments[index]) > 2 and not arguments[index].startswith("-C="):
+            index += 1  # attached -Cproj; -C=DIR already matched the `=` branch above
         else:
             break
     if index >= len(arguments):

@@ -111,6 +111,26 @@ _MARKER = re.compile(r"sha256:[0-9a-f]{12}\Z")
 _TOKEN_SHAPE = re.compile(r"[a-z0-9-]{1,80}\Z")
 
 
+def printed_herdr_bin(herdr_bin: str) -> str:
+    """The Herdr an exact printed command pins (#3000).
+
+    A caller who typed `-C` is still standing where they typed it, so a
+    relative path with a directory in it names a different program
+    there, or none, and an `agent_not_found` from the wrong Herdr is
+    how a possibly live lane gets archived. The path goes absolute
+    against the directory the command runs in, which is the same
+    lexical reading this edition opened it with. A bare name stays a
+    PATH lookup, because turning it into a path here would name a
+    different program altogether.
+    """
+    if os.sep not in herdr_bin:
+        return herdr_bin
+    try:
+        return os.path.abspath(herdr_bin)
+    except OSError:
+        return herdr_bin  # a deleted working directory decides nothing
+
+
 def token_marker(token: str) -> str:
     """Non-reversible marker for a record token in printed output (#2743)."""
     return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
@@ -272,6 +292,19 @@ def redact_token_values(value: object) -> object:
     unique = sorted(set(tokens), key=lambda t: (-len(t), t))
     unique_ids = sorted(set(ids), key=lambda t: (-len(t), t))
 
+    def shape_scanned(scrubbed: str) -> str:
+        # Prose can embed a token value, so the shared scan masks
+        # token-shaped runs there. Identifier values from the same
+        # document stay exact: a message id is not a token, whatever
+        # its shape.
+        protected = scrubbed
+        for index, identifier in enumerate(unique_ids):
+            protected = protected.replace(identifier, f"\ue000{index}\ue001")
+        scanned = display_token_shapes(protected)
+        for index, identifier in enumerate(unique_ids):
+            scanned = scanned.replace(f"\ue000{index}\ue001", identifier)
+        return scanned
+
     def walk(item: object, parent: str, name: object) -> object:
         if isinstance(item, dict):
             own = item.get("name") if isinstance(item.get("name"), str) else (
@@ -294,6 +327,15 @@ def redact_token_values(value: object) -> object:
                     out[key] = token_display(sub)
                 elif key == "archive" and isinstance(sub, str):
                     out[key] = _redact_archive(_scrub_string(sub, unique, own), own, unique)
+                elif (key == "text" and isinstance(sub, str)
+                      and item.get("schema") == "agentctl-read/v1"):
+                    # A read document carries no token key for the
+                    # collector to learn from, and plain terminal text
+                    # is exactly where a token sits in prose. Only this
+                    # document's text is shape-scanned: an MCP result
+                    # carries a whole rendered document under `text`,
+                    # and a message id inside it isn't a token.
+                    out[key] = shape_scanned(_scrub_string(sub, unique, own))
                 else:
                     out[key] = walk(sub, key, own)
             return out
@@ -301,19 +343,7 @@ def redact_token_values(value: object) -> object:
             return [walk(sub, parent, name) for sub in item]
         if isinstance(item, str) and parent not in _ID_KEYS:
             scrubbed = _scrub_string(item, unique, name)
-            if parent not in _STORED_ERROR_KEYS:
-                return scrubbed
-            # Stored error text can embed a token value in prose; the
-            # shared scan masks token-shaped runs there. Identifier
-            # values from the same document stay exact: a message id
-            # is not a token, whatever its shape.
-            protected = scrubbed
-            for index, identifier in enumerate(unique_ids):
-                protected = protected.replace(identifier, f"\ue000{index}\ue001")
-            scanned = display_token_shapes(protected)
-            for index, identifier in enumerate(unique_ids):
-                scanned = scanned.replace(f"\ue000{index}\ue001", identifier)
-            return scanned
+            return shape_scanned(scrubbed) if parent in _STORED_ERROR_KEYS else scrubbed
         return item
 
     return walk(value, "", None)
@@ -7732,6 +7762,7 @@ class ManagedAgents:
         if not isinstance(herdr_bin, str):
             return None
         registry = os.path.abspath(self.registry)
+        herdr_bin = printed_herdr_bin(herdr_bin)
         for value in (registry, herdr_bin):
             if not value or "\0" in value:
                 return None

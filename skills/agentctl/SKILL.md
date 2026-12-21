@@ -50,6 +50,15 @@ and pass the marker itself to `--expected-token` where a generation must
 be pinned — it refuses after the record is replaced. `--show-tokens`
 prints exact values for debugging only; never save or share that output.
 
+agentctl finds the project's `.agentctl` by walking up from the working
+directory, and `-C DIR` before the command changes directory first, as
+`git -C` does, so you rarely spell `--registry` (keep spelling it where a
+wrong registry would be dangerous, and in units). `agentctl --help` groups
+the verbs by job. The core reads keep their default JSON, which scripts
+parse, and `--json` on `list`, `status`, `doctor`, `profiles`,
+`capabilities` or `read` asks for the versioned document instead; spell
+commands in full either way.
+
 Use the installed command as the authority:
 
 - `agentctl quickstart`

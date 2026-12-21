@@ -7,6 +7,49 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-21
+
+### Added
+
+- agentctl finds its project from anywhere you point it, its help fits how
+  people look for a verb, and the core reads carry a versioned JSON
+  contract, in both editions and with no command renamed or moved
+  (#3350 agentctl-cli-slice1).
+  `-C DIR` (also `--chdir`) changes directory for real before the parser
+  runs, repeatable and cumulative as `git -C` works, so the existing upward
+  `.agentctl` discovery and every relative path start there; it stands only
+  before the command, which keeps the lean hook refusing it, and a directory
+  that can't be entered is named with exit 2, before `--help`, `--version`
+  or a parse error about some later word — a word the prefix scan can't
+  place ahead of it (an unknown option, a missing value, `--`, a combined
+  `-hC`) leaves the line to the parser, in both editions. Service
+  discovery folds a unit's own `-C` chain in the same way and then
+  resolves its registry as the command does, from that directory, the
+  unit's own `Environment=` and script assignments and its home, with
+  `restore-teams` keeping no discovery, so a hand-written nested unit
+  isn't attributed to a `.agentctl` that doesn't exist. Printed exact
+  commands pin the discovered registry and the Herdr absolute where the
+  command ran. The top-level help groups the commands by job with one-sentence summaries read from the parser, lists
+  only `-C`, `--help` and `--version`, and leaves every command's own help
+  whole; a test holds the group table against the parser exactly, so the
+  next command can't land in no group. `list`, `status`, `doctor`,
+  `profiles`, `capabilities` and `read` answer `--json` with a schema
+  (`agentctl-list/v1` also names the registry that answered, and status's
+  schema replaces the record's storage schema in that document only),
+  `receipt`, `tree`, `history` and `requests` carry theirs the same way, and
+  a runtime failure under `--json` prints one `agentctl-error/v1` document
+  beside the same stderr and exit. `read --json` masks token-shaped
+  strings in plain terminal text unless `--show-tokens` is given, which
+  means a message id in pane text masks too, since the document carries
+  no id of its own to protect it. A broken pipe under
+  `--json` keeps the plain behaviour rather than printing a second
+  document to the pipe that went away. Defaults didn't change at all, because
+  live scripts parse `list` and `status` without a flag; a human-readable
+  default, `adv` tiering and the no-project error stay later decisions.
+  Recount at the base: Rust 91 top-level commands (87 visible) and 15
+  families holding 98 verbs, Python 57 registered of which 38 work, and
+  nothing is Python-only any more.
+
 ## [0.43.0] - 2026-12-20
 
 ### Changed

@@ -2803,3 +2803,702 @@ def test_shared_profiles_merge_local_fields_and_dead_models_refuse(tmp_path: Pat
     probe_muse_model("live-model", binary=str(fake))
     with pytest.raises(AgentDeliveryError, match="not in the live catalogue"):
         probe_muse_model("dead-model", binary=str(fake))
+
+
+# -C, the grouped top level, and --json on the core reads. The defaults
+# don't move in any of it: scripts parse the bare array list prints and
+# the object status prints, so --json is the new versioned contract beside
+# them rather than a new default.
+
+
+def _cli_capture(
+    capsys: pytest.CaptureFixture[str], arguments: list[str],
+) -> tuple[int, str, str]:
+    code = cli.main(arguments)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _chdir_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    """A project with a nested directory, and an unrelated place to stand in."""
+    project = tmp_path / "project"
+    (project / ".agentctl").mkdir(parents=True, mode=0o700)
+    (project / "nested" / "deep").mkdir(parents=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.delenv("AGENTCTL_REGISTRY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(elsewhere)
+    return project, elsewhere
+
+
+@pytest.mark.parametrize("spelling", ("-C {dir}", "-C{dir}", "-C={dir}",
+                                      "--chdir {dir}", "--chdir={dir}"))
+def test_chdir_in_every_spelling_starts_discovery_there(
+    spelling: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    nested = project / "nested" / "deep"
+    arguments = spelling.format(dir=nested).split(" ")
+    code, out, _err = _cli_capture(capsys, [*arguments, "capabilities"])
+    assert code == 0
+    # A real change of directory, so the upward walk starts in the nested
+    # directory and finds the project's registry above it.
+    assert json.loads(out)["registry"] == str(project / ".agentctl")
+    assert Path.cwd() == nested
+
+
+def test_repeated_chdir_accumulates_and_relative_paths_follow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, elsewhere = _chdir_project(tmp_path, monkeypatch)
+    code, out, _err = _cli_capture(capsys, [
+        "--show-tokens", "-C", str(project), "-C", "nested", "--chdir=deep", "capabilities"])
+    assert code == 0
+    assert json.loads(out)["registry"] == str(project / ".agentctl")
+    assert Path.cwd() == project / "nested" / "deep"
+
+    # The registry a relative --registry names is relative to the new
+    # directory too, which is the part a discovery-only -C would get wrong.
+    monkeypatch.chdir(elsewhere)
+    code, out, _err = _cli_capture(capsys, [
+        "-C", str(project), "--registry", "./named", "list", "--json"])
+    assert code == 0
+    assert json.loads(out) == {
+        "schema": "agentctl-list/v1", "registry": str(project / "named"), "agents": []}
+
+    # A value that looks like a command is still the directory.
+    monkeypatch.chdir(elsewhere)
+    (elsewhere / "chat" / ".agentctl").mkdir(parents=True, mode=0o700)
+    code, out, _err = _cli_capture(capsys, ["-C", "chat", "capabilities"])
+    assert code == 0
+    assert json.loads(out)["registry"] == str(elsewhere / "chat" / ".agentctl")
+
+    # Nothing reads the working directory before the change, so an
+    # absolute -C rescues a process whose directory was deleted under it.
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    monkeypatch.chdir(gone)
+    gone.rmdir()
+    code, out, _err = _cli_capture(capsys, ["-C", str(project), "capabilities"])
+    assert code == 0
+    assert json.loads(out)["registry"] == str(project / ".agentctl")
+
+
+@pytest.mark.parametrize("arguments,typed", (
+    (["-C", "missing", "quickstart"], "missing"),
+    (["-C", "missing", "capabilities"], "missing"),
+    (["-C=", "capabilities"], ""),
+    (["-C", "project", "-C", "missing", "capabilities"], "missing"),
+))
+def test_a_chdir_that_cannot_be_entered_is_named_with_exit_2(
+    arguments: list[str], typed: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import errno
+
+    _chdir_project(tmp_path, monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    code, out, err = _cli_capture(capsys, arguments)
+    assert (code, out) == (2, "")
+    # The directory as it was typed, not as the earlier -C left it, and the
+    # guide doesn't print from somewhere else either.
+    assert err == (f"agentctl: cannot change directory to '{typed}': "
+                   f"{os.strerror(errno.ENOENT)}\n")
+
+
+def test_chdir_runs_before_chat_and_before_a_rust_only_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agentctl import chat as chat_module
+
+    project, elsewhere = _chdir_project(tmp_path, monkeypatch)
+    seen: list[tuple[list[str], Path, Path]] = []
+
+    def chat_main(argv: object = None, *, prog: str = "agentctl chat",
+                  default_state: Path = Path(".agentctl/.chat")) -> int:
+        seen.append((list(cast("list[str]", argv)), default_state, Path.cwd()))
+        return 7
+
+    monkeypatch.setattr(chat_module, "run_cli", chat_main)
+    # --show-tokens used to hide the command from the hand-rolled scan, so
+    # this is the shape that would have missed the chat parser entirely.
+    code, out, _err = _cli_capture(capsys, [
+        "--show-tokens", "-C", str(project / "nested"), "chat", "status"])
+    assert (code, out) == (7, "")
+    assert seen == [(["status"], project / ".agentctl" / ".chat", project / "nested")]
+
+    monkeypatch.chdir(elsewhere)
+    code, out, err = _cli_capture(capsys, ["-C", str(project), "watch", "--once"])
+    assert (code, out) == (2, "")
+    assert "watch is implemented only by the Rust edition" in err
+    # A directory that doesn't exist is named instead, because the change
+    # happens before the refusal rather than after it.
+    monkeypatch.chdir(elsewhere)
+    code, out, err = _cli_capture(capsys, ["-C", "missing", "watch"])
+    assert (code, out) == (2, "")
+    assert err.startswith("agentctl: cannot change directory to 'missing': ")
+
+    # The stub's help still stands in for the refusal.
+    monkeypatch.chdir(elsewhere)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["-C", str(project), "watch", "--help"])
+    assert stopped.value.code == 0
+    assert "Rust edition only" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("arguments", (
+    ["list", "-C", "elsewhere"],
+    ["list", "--chdir", "elsewhere"],
+    ["-C"],
+    ["--chdir"],
+    ["-C", "--help"],
+))
+def test_chdir_is_top_level_only_and_a_missing_directory_is_a_usage_error(
+    arguments: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(arguments)
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert (captured.out, bool(captured.err)) == ("", True)
+
+
+def _visible_commands(root: object) -> tuple[object, list[str]]:
+    import argparse
+
+    commands = next(
+        action for action in cast("argparse.ArgumentParser", root)._actions
+        if isinstance(action, argparse._SubParsersAction))
+    return commands, [
+        choice.dest for choice in commands._choices_actions
+        if choice.help != argparse.SUPPRESS]
+
+
+def test_the_grouped_top_level_is_the_parser_exactly() -> None:
+    # The table holds names and headings and the parser holds everything
+    # else, so the two have to agree exactly: every visible command once,
+    # nothing hidden, and no name the parser doesn't register. This is
+    # what keeps the next command from landing in no group.
+    _commands, visible = _visible_commands(cli.parser())
+    grouped = [name for _heading, names in cli._HELP_GROUPS for name in names]
+    assert sorted(grouped) == sorted(visible)
+    assert len(grouped) == len(set(grouped)) == 57
+
+
+def test_top_level_help_groups_commands_and_names_only_its_own_options() -> None:
+    help_text = cli.parser().format_help()
+    headings = [heading for heading, _names in cli._HELP_GROUPS]
+    assert headings == [
+        "Work with an agent", "Look at what's happening", "Coordinate",
+        "Delivery evidence", "Names and harnesses", "Operations", "Recovery",
+        "Learn more"]
+    # Read the listing back the way a person does, so the headings, their
+    # order and who's under each one are all pinned by the same assertion.
+    rendered: list[tuple[str, list[str]]] = []
+    for line in help_text.splitlines():
+        if line == "Options:":
+            break
+        if line.rstrip(":") in headings and line.endswith(":"):
+            rendered.append((line.rstrip(":"), []))
+        elif rendered and re.match(r"  \S", line):
+            rendered[-1][1].append(line.split()[0])
+    assert [(heading, tuple(names)) for heading, names in rendered] == list(cli._HELP_GROUPS)
+
+    collapsed = " ".join(help_text.split())
+    # Summaries come from the parser, capped at the first sentence, and the
+    # rest of a long purpose stays in that command's own help.
+    assert "Start a named interactive agent or a resumable headless worker." in collapsed
+    assert "Read-only unless --repair-labels" not in collapsed
+    assert cli._help_summary("One thing... and another. A second sentence.") == (
+        "One thing... and another.")
+    assert len(cli._help_summary("word " * 200)) <= cli._HELP_SUMMARY_LIMIT
+    assert max(len(line) for line in help_text.splitlines()) <= 100
+
+    options = help_text.split("\nOptions:\n", 1)[1].split("\n\n", 1)[0]
+    assert [line.split()[0] for line in options.splitlines() if re.match(r"  \S", line)] == [
+        "-C,", "-h,", "--version"]
+    # The globals aren't repeated here, but the prose still has to say
+    # where they live and how .agentctl is found.
+    assert "--show-tokens" not in help_text and "--herdr-bin" not in help_text
+    assert ("--registry and the other options every command shares are documented in "
+            "each command's help") in collapsed
+    assert ("looks for .agentctl in the working directory and each directory above it, "
+            "stopping before your home directory") in collapsed
+    assert help_text.startswith("usage: agentctl [-h] [-C DIR]... [--version] [COMMAND ...]\n")
+
+
+def test_bare_agentctl_is_the_help_and_child_help_is_argparses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    _chdir_project(tmp_path, monkeypatch)
+    code, bare, err = _cli_capture(capsys, [])
+    assert (code, err) == (0, "")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["--help"])
+    assert stopped.value.code == 0
+    assert capsys.readouterr().out == bare
+
+    # The root class is every child's class too, so the marker is the only
+    # thing standing between a child and the grouped rendering.
+    root = cli.parser()
+    commands, _visible = _visible_commands(root)
+    choices = cast("argparse._SubParsersAction[argparse.ArgumentParser]", commands).choices
+    children = [choices[name] for name in ("start", "list", "stop", "watch", "chat")]
+    for parent in ("alias", "skill"):
+        nested, _names = _visible_commands(choices[parent])
+        children += list(
+            cast("argparse._SubParsersAction[argparse.ArgumentParser]", nested).choices.values())
+    for child in children:
+        assert child.format_help() == argparse.ArgumentParser.format_help(child)
+        assert "--registry" in child.format_help()
+    # --json is the one thing that did change in a child's help, and only
+    # on the commands that take it.
+    for name in sorted(cli._JSON_COMMANDS):
+        assert "--json" in choices[name].format_help()
+    assert "--json" not in choices["wait"].format_help()
+
+
+def _json_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Sessions, FakeManagedClient]:
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENTCTL_REGISTRY", str(sessions.registry))
+    sessions.start_session("worker", cwd=str(tmp_path))
+    monkeypatch.setattr(cli, "HerdrClient", lambda **_kwargs: cast(HerdrClient, fake))
+    return sessions, fake
+
+
+def _pretty(text: str) -> object:
+    """One JSON document, in the pretty form these commands have always used."""
+    document = json.loads(text)
+    assert text == json.dumps(document, indent=2, sort_keys=True) + "\n"
+    return document
+
+
+def test_capabilities_and_profiles_gain_a_schema_only_under_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_profiles(tmp_path, {
+        "local": {"harness": "codex", "mode": "interactive", "argv": ["--yolo"], "env": {}}})
+    registry = str(tmp_path / ".agentctl")
+    monkeypatch.setenv("AGENTCTL_REGISTRY", registry)
+
+    code, plain, err = _cli_capture(capsys, ["capabilities"])
+    assert (code, err) == (0, "")
+    assert _pretty(plain) == {
+        "interactive": {"backends": ["herdr"], "harnesses": ["codex", "claude", "muse"]},
+        "headless": {"backends": ["herdr", "tmux"], "harnesses": ["codex", "agy", "muse"]},
+        "services": ["chat", "mcp"], "registry": registry}
+    code, out, err = _cli_capture(capsys, ["capabilities", "--json"])
+    assert (code, err) == (0, "")
+    assert _pretty(out) == {**json.loads(plain), "schema": "agentctl-capabilities/v1"}
+
+    code, plain, err = _cli_capture(capsys, ["profiles", "--cwd", str(tmp_path)])
+    assert (code, err) == (0, "")
+    plain_listing = _pretty(plain)
+    assert isinstance(plain_listing, dict) and "schema" not in plain_listing
+    code, out, err = _cli_capture(capsys, ["profiles", "--cwd", str(tmp_path), "--json"])
+    assert (code, err) == (0, "")
+    # The listing, not the file it came from, which is agentctl-profiles/v1.
+    assert _pretty(out) == {**plain_listing, "schema": "agentctl-profiles-listing/v1"}
+
+    # The versioned documents go through _shown, which the defaults never
+    # did: a token-bearing path is masked under --json and left exactly as
+    # it was passed without it, because that's the byte stream scripts read.
+    token_bearing = str(tmp_path / "archive" / "worker-abc123xy" / ".agentctl")
+    code, plain, _err = _cli_capture(
+        capsys, ["--registry", token_bearing, "capabilities"])
+    assert json.loads(plain)["registry"] == token_bearing
+    code, out, _err = _cli_capture(
+        capsys, ["--registry", token_bearing, "capabilities", "--json"])
+    assert code == 0 and "abc123xy" not in out and "sha256:" in out
+    code, out, _err = _cli_capture(
+        capsys, ["--show-tokens", "--registry", token_bearing, "capabilities", "--json"])
+    assert json.loads(out)["registry"] == token_bearing
+
+
+def test_list_json_envelopes_todays_rows_and_keeps_the_incomplete_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    sessions, _fake = _json_agent(tmp_path, monkeypatch)
+    broken = sessions.registry / "agents" / "broken"
+    broken.mkdir(mode=0o700)
+    (broken / "agent.json").write_text("{}", encoding="utf-8")
+    (broken / "agent.json").chmod(0o600)
+
+    code, plain, _err = _cli_capture(capsys, ["list"])
+    assert code == 1
+    rows = _pretty(plain)
+    assert isinstance(rows, list)  # still the bare array scripts parse
+    code, out, _err = _cli_capture(capsys, ["list", "--json"])
+    # An unreadable row exits 1 with its document, never an error envelope.
+    assert code == 1
+    assert _pretty(out) == {
+        "schema": "agentctl-list/v1", "registry": str(sessions.registry), "agents": rows}
+    worker = next(row for row in rows if row["name"] == "worker")
+    assert worker["capabilities"] and worker["tab_hygiene"]
+    assert sessions.get("worker").token not in out
+
+    # A clean listing is the same envelope at exit 0, and --no-probe rows
+    # are enveloped the same way.
+    (broken / "agent.json").unlink()
+    for arguments in (["list", "--json"], ["list", "--no-probe", "--json"]):
+        code, out, _err = _cli_capture(capsys, arguments)
+        assert code == 0
+        document = json.loads(out)
+        assert document["schema"] == "agentctl-list/v1"
+        assert [row["name"] for row in document["agents"]] == ["worker"]
+
+
+def test_status_and_its_receipt_carry_their_own_schemas_under_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    sessions, _fake = _json_agent(tmp_path, monkeypatch)
+    code, plain, _err = _cli_capture(capsys, ["status", "worker"])
+    assert code == 0
+    plain_status = _pretty(plain)
+    assert isinstance(plain_status, dict)
+    code, out, _err = _cli_capture(capsys, ["status", "worker", "--json"])
+    assert code == 0
+    # The row's schema names the record's storage, so the versioned
+    # document replaces it rather than sitting beside it. Nothing else
+    # moves, and the stored record still has its own.
+    assert plain_status["schema"] in (1, "agentctl-session/v3")
+    assert _pretty(out) == {**plain_status, "schema": "agentctl-status/v1"}
+    assert sessions.get("worker").token not in out
+
+    # An unknown message is a receipt answered by outcome: exit 1, its own
+    # document, and the same bytes apart from the schema.
+    code, plain, err = _cli_capture(capsys, ["status", "worker", "--message", "missing"])
+    assert (code, err) == (1, "")
+    plain_receipt = _pretty(plain)
+    assert isinstance(plain_receipt, dict) and plain_receipt["state"] == "unknown"
+    code, out, err = _cli_capture(
+        capsys, ["status", "worker", "--message", "missing", "--json"])
+    assert (code, err) == (1, "")
+    assert _pretty(out) == {**plain_receipt, "schema": "agentctl-receipt/v1"}
+
+    # Status is the one core read that falls through to the shared write,
+    # so the alias a name came through has to survive the schema.
+    sessions.rename("worker", "renamed", keep_alias="14d")
+    code, out, err = _cli_capture(capsys, ["status", "worker", "--json"])
+    assert code == 0 and "worker" in err
+    document = _pretty(out)
+    assert isinstance(document, dict)
+    assert document["schema"] == "agentctl-status/v1"
+    assert document["name"] == "renamed"
+    assert isinstance(document["alias"], dict)
+    assert document["alias"]["old"] == "worker"
+
+
+def test_doctor_documents_print_themselves_at_their_own_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    sessions, _fake = _json_agent(tmp_path, monkeypatch)
+    broken = sessions.registry / "agents" / "broken"
+    broken.mkdir(mode=0o700)
+    (broken / "agent.json").write_text("{}", encoding="utf-8")
+    (broken / "agent.json").chmod(0o600)
+
+    code, plain, _err = _cli_capture(capsys, ["doctor"])
+    assert code == 1
+    plain_report = _pretty(plain)
+    assert isinstance(plain_report, dict)
+    assert plain_report["clean"] is False and "schema" not in plain_report
+    code, out, err = _cli_capture(capsys, ["doctor", "--json"])
+    assert (code, err) == (1, "")  # findings, not a failure to report them
+    assert _pretty(out) == {**plain_report, "schema": "agentctl-doctor/v1"}
+
+    # The archived-session report is a different document, with a schema
+    # of its own, and it exits 0 either way. The unreadable record goes
+    # first, because the claims scan refuses rather than guess it owns
+    # no session.
+    (broken / "agent.json").unlink()
+    code, plain, _err = _cli_capture(capsys, ["doctor", "--archived-native-sessions"])
+    assert (code, _err) == (0, "")
+    plain_archived = _pretty(plain)
+    assert isinstance(plain_archived, dict) and "schema" not in plain_archived
+    code, out, err = _cli_capture(
+        capsys, ["doctor", "--archived-native-sessions", "--json"])
+    assert (code, err) == (0, "")
+    assert _pretty(out) == {
+        **plain_archived, "schema": "agentctl-doctor-archived-native-sessions/v1"}
+
+
+def test_read_json_carries_the_exact_text_and_the_output_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _sessions, fake = _json_agent(tmp_path, monkeypatch)
+    text = "first line\nsecond line without a trailing newline"
+
+    def read(pane_id: str, *, source: str, lines: int) -> str:
+        return text
+
+    monkeypatch.setattr(fake, "read", read)
+    code, plain, err = _cli_capture(capsys, ["read", "worker"])
+    assert (code, plain, err) == (0, text, "")
+    code, out, err = _cli_capture(capsys, ["read", "worker", "--json"])
+    assert (code, err) == (0, "")
+    assert _pretty(out) == {
+        "schema": "agentctl-read/v1", "name": "worker", "output": "tail", "text": text}
+    code, out, _err = _cli_capture(capsys, ["read", "worker", "--output", "all", "--json"])
+    assert code == 0 and json.loads(out)["output"] == "all"
+
+
+def test_a_runtime_failure_under_json_is_one_document_and_the_usual_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    sessions, _fake = _json_agent(tmp_path, monkeypatch)
+    # A token-shaped name, so the message a failure carries proves the
+    # redaction runs on the document and on the line beside it.
+    token_shaped = "a" * 32
+    for command, arguments, expected in (
+        ("status", ["status", token_shaped], 75),
+        ("read", ["read", token_shaped], 75),
+        ("doctor", ["doctor", "--repair-labels", "--archived-native-sessions"], 2),
+    ):
+        code, plain, plain_err = _cli_capture(capsys, arguments)
+        assert (code, plain) == (expected, "")
+        code, out, err = _cli_capture(capsys, [*arguments, "--json"])
+        # The exit code keeps its meaning and the message keeps its words;
+        # --json only adds the document a script can read.
+        assert (code, err) == (expected, plain_err)
+        document = _pretty(out)
+        assert isinstance(document, dict)
+        assert document == {
+            "schema": "agentctl-error/v1", "command": command,
+            "error": err.removeprefix("agentctl: ").rstrip("\n"),
+            "exit_code": expected}
+        assert token_shaped not in out + err
+
+    # A registry that isn't a directory is list's own runtime failure,
+    # which isn't the same thing as a row it couldn't read.
+    not_a_directory = tmp_path / "registry-file"
+    not_a_directory.write_text("x", encoding="utf-8")
+    code, out, err = _cli_capture(
+        capsys, ["--registry", str(not_a_directory), "list", "--json"])
+    assert code == 75 and err.startswith("agentctl: unsafe agent registry: ")
+    assert json.loads(out) == {
+        "schema": "agentctl-error/v1", "command": "list",
+        "error": err.removeprefix("agentctl: ").rstrip("\n"), "exit_code": 75}
+    assert sessions.registry.is_dir()
+
+
+def test_a_malformed_profiles_file_and_a_parse_error_stay_distinct_under_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _write_profiles(tmp_path, {
+        "local": {"harness": "codex", "mode": "interactive", "argv": ["--yolo"], "env": {}}})
+    monkeypatch.setenv("AGENTCTL_REGISTRY", str(tmp_path / ".agentctl"))
+    (tmp_path / ".agentctl" / "profiles.json").write_text("{", encoding="utf-8")
+    code, out, err = _cli_capture(capsys, ["profiles", "--cwd", str(tmp_path), "--json"])
+    document = json.loads(out)
+    assert document["schema"] == "agentctl-error/v1"
+    assert document["command"] == "profiles" and document["exit_code"] == code != 0
+    assert err == f"agentctl: {document['error']}\n"
+
+    # Parse errors stay prose, because --json can just as easily be a
+    # prompt or a brief filename somewhere else in the command line.
+    for arguments in (["status", "--json"], ["list", "--json", "--bogus"],
+                      ["read", "worker", "--json=true"]):
+        with pytest.raises(SystemExit) as stopped:
+            cli.main(arguments)
+        assert stopped.value.code == 2
+        captured = capsys.readouterr()
+        assert captured.out == "" and "usage: agentctl" in captured.err
+        assert "agentctl-error" not in captured.err
+
+
+@pytest.mark.parametrize("arguments", (
+    ["-C", "missing", "--help"],
+    ["--help", "-C", "missing"],
+    ["-C", "missing", "--version"],
+    ["--userguide", "-C", "missing"],
+    ["-C", "missing", "list", "--help"],
+    ["-C", "missing", "--bogus"],
+    ["-C", "missing", "--registry"],
+))
+def test_chdir_runs_before_help_version_and_parse_errors(
+    arguments: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The documented contract in both editions, as `git -C /nope --help`
+    # has it: the directory changes before anything else, so a bad one is
+    # named instead of a help page, a version, or a parse error about
+    # some later word. The cross differential pairs these shapes.
+    _chdir_project(tmp_path, monkeypatch)
+    code, out, err = _cli_capture(capsys, arguments)
+    assert (code, out) == (2, "")
+    assert err.startswith("agentctl: cannot change directory to 'missing': ")
+
+
+def test_a_word_the_prefix_scan_cannot_place_leaves_the_line_to_the_parser(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The other half of that contract, which the guide now names: an
+    # unknown option or a combined short ahead of the -C ends the scan,
+    # so the parser answers instead of the directory. Both editions
+    # behave this way; "before any parse error" was broader than either.
+    _chdir_project(tmp_path, monkeypatch)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["--bogus", "-C", "missing"])
+    assert stopped.value.code == 2
+    captured = capsys.readouterr()
+    assert "unrecognized arguments: --bogus" in captured.err
+    assert "cannot change directory" not in captured.err
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["-hC", "missing"])
+    assert stopped.value.code == 0
+    captured = capsys.readouterr()
+    assert "Work with an agent:" in captured.out
+
+
+def test_printed_commands_pin_the_herdr_the_command_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    nested = project / "nested"
+    # The caller is still standing where they typed `-C`, so a Herdr path
+    # with a directory in it names a different program there, or none.
+    # The exact commands turn it absolute where the prefix is built; a
+    # bare name stays a PATH lookup.
+    monkeypatch.chdir(tmp_path)
+    code, _out, err = _cli_capture(capsys, [
+        "-C", "project/nested", "--herdr-bin", "./bin/herdr", "stop", "ghost"])
+    assert code == 75
+    assert (f"Recovery command: agentctl --registry={project / '.agentctl'} "
+            f"--herdr-bin={nested / 'bin/herdr'} doctor\n") in err
+    monkeypatch.chdir(tmp_path)
+    _code, _out, err = _cli_capture(capsys, [
+        "-C", "project/nested", "--herdr-bin", "custom-herdr", "stop", "ghost"])
+    assert "--herdr-bin=custom-herdr doctor\n" in err
+
+    # The other renderer, behind `dead_native_recovery` and the retry and
+    # revive commands a refused `--retire-dead-native` prints.
+    fake = FakeManagedClient()
+    fake.herdr_bin = "./bin/herdr"
+    sessions = Sessions(cast(HerdrClient, fake), project / ".agentctl")
+    monkeypatch.chdir(nested)
+    assert sessions._printed_prefix() == [
+        "agentctl", f"--registry={project / '.agentctl'}",
+        f"--herdr-bin={nested / 'bin/herdr'}"]
+    fake.herdr_bin = "custom-herdr"
+    assert sessions._printed_prefix() == [
+        "agentctl", f"--registry={project / '.agentctl'}", "--herdr-bin=custom-herdr"]
+
+
+def test_a_parse_error_recovery_names_the_registry_discovery_chooses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    nested = project / "nested"
+    # The same command without `--bogus` discovers the project's
+    # registry, so the recovery a parse error prints has to name that
+    # one rather than a `.agentctl` under the nested directory that
+    # doesn't exist. The environment and an explicit spelling follow the
+    # real entry point's precedence too.
+    for arguments, registry in (
+        (["-C", "project/nested", "--herdr-bin", "./bin/herdr",
+          "stop", "lane", "--bogus"], project / ".agentctl"),
+        (["-C", "project/nested", "--registry", "./named",
+          "stop", "lane", "--bogus"], nested / "named"),
+    ):
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(SystemExit) as stopped:
+            cli.main(arguments)
+        assert stopped.value.code == 2
+        err = capsys.readouterr().err
+        assert f"Recovery command: agentctl --registry={registry} " in err, err
+        if "./bin/herdr" in arguments:
+            assert f"--herdr-bin={nested / 'bin/herdr'} doctor\n" in err
+    monkeypatch.setenv("AGENTCTL_REGISTRY", str(tmp_path / "env-reg"))
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(SystemExit):
+        cli.main(["-C", "project/nested", "stop", "lane", "--bogus"])
+    assert f"--registry={tmp_path / 'env-reg'} " in capsys.readouterr().err
+
+    # The legacy command keeps its own default: it never discovered
+    # upward, so its parser must not borrow agentctl's resolution.
+    monkeypatch.delenv("AGENTCTL_REGISTRY")
+    monkeypatch.chdir(nested)
+    with pytest.raises(SystemExit):
+        legacy_cli.main(["stop", "--bogus"])
+    assert f"--registry={nested / '.herdr-agents'} " in capsys.readouterr().err
+
+
+def test_read_json_masks_a_token_in_plain_terminal_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agentctl.subagents import redact_token_values, token_marker
+
+    _sessions, fake = _json_agent(tmp_path, monkeypatch)
+    token = "17938060650000000000000000000002"
+    # No archive or revive path here: one of those needles makes the
+    # string scrubber scan the whole text anyway, which is how a casual
+    # check of this looked fine.
+    message_id = "17938060650000000000-123"
+    text = (f"token is {token} ok\n--expected-token={token}\n"
+            f"message {message_id}\ncommit {'a' * 40}\n")
+
+    def read(pane_id: str, *, source: str, lines: int) -> str:
+        return text
+
+    monkeypatch.setattr(fake, "read", read)
+    # The default is raw terminal text by design. The versioned document
+    # is the form a script saves and shares, and it promises masking, so
+    # `--show-tokens` has to mean something here. A commit isn't a token.
+    code, plain, _err = _cli_capture(capsys, ["read", "worker"])
+    assert (code, plain) == (0, text)
+    code, out, _err = _cli_capture(capsys, ["read", "worker", "--json"])
+    assert code == 0 and token not in out and token_marker(token) in out
+    # The scan's cost, which the help and the guide now say out loud: a
+    # message id in pane text has a token's shape and the read document
+    # carries no id of its own to protect it, so it masks too. The
+    # --json help must not promise the exact text for that reason.
+    assert message_id not in out and token_marker(message_id) in out
+    assert "a" * 40 in out
+    with pytest.raises(SystemExit):
+        cli.main(["read", "--help"])
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "a message id sitting in pane text" in help_text
+    assert "exact text" not in help_text
+    code, out, _err = _cli_capture(
+        capsys, ["--show-tokens", "read", "worker", "--json"])
+    assert code == 0 and token in out
+    # Only the read document's text is shape-scanned. An MCP result
+    # carries a whole rendered document under `text`, and a message id
+    # inside it is not a token, whatever its shape.
+    rendered = {"content": [{"type": "text",
+                             "text": '{"message_id": "17938060650000000000-123"}'}]}
+    assert redact_token_values(rendered) == rendered
+
+
+def test_a_broken_pipe_under_json_is_not_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import errno
+
+    _chdir_project(tmp_path, monkeypatch)
+
+    class BrokenStdout:
+        def write(self, _text: str) -> int:
+            raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+        def flush(self) -> None:
+            raise BrokenPipeError(errno.EPIPE, os.strerror(errno.EPIPE))
+
+    # Standard output is what broke, so there's no second document to
+    # print to it: the plain behaviour stands, in both spellings.
+    for arguments in (["capabilities"], ["capabilities", "--json"],
+                      ["list", "--json"]):
+        monkeypatch.setattr(sys, "stdout", BrokenStdout())
+        code = cli.main(arguments)
+        captured = capsys.readouterr()
+        assert code == 2, arguments
+        assert captured.err.endswith(f"agentctl: {os.strerror(errno.EPIPE)}\n"), arguments

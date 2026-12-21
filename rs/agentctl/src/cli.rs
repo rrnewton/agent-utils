@@ -6,7 +6,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, FromArgMatches as _, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -47,6 +47,20 @@ fn parse_exclusion_window(
     after_help = "Examples:\n  agentctl quickstart\n  agentctl start reviewer --cwd .\n  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl send reviewer 'Review the current changes'\n  agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n  agentctl pause reviewer\n  agentctl attach reviewer\n  agentctl resume reviewer\n  agentctl stop reviewer"
 )]
 struct Cli {
+    /// Change to DIR before doing anything else, as `git -C` does (repeatable; a later DIR is
+    /// relative to the one before it)
+    ///
+    /// The change is a real one, and it happens before the registry is resolved, so discovery,
+    /// a relative --registry, --cwd . and a brief file all agree about where the command runs.
+    /// It applies to every command, quickstart included, and the change happens before the
+    /// parser runs, so a directory that can't be entered is named instead of --help,
+    /// --version or a parse error about some later word, as `git -C /nope --help` has it. A word
+    /// the prefix scan can't place ahead of it — an unknown option, a value that's missing, a
+    /// `--`, or a combined short like `-hC` — leaves the whole line to the parser instead, so
+    /// the parser may answer first there. It stands only before the command: it isn't a global
+    /// option, so no subcommand takes it.
+    #[arg(short = 'C', long = "chdir", value_name = "DIR", num_args = 1)]
+    chdir: Vec<PathBuf>,
     /// Registry directory containing agent records and durable queues. Default: $AGENTCTL_REGISTRY
     /// when set and nonempty, else the nearest .agentctl in the working directory's ancestors,
     /// else .agentctl — so a command run inside a wrkslots slot finds the harness registry above
@@ -106,7 +120,7 @@ struct Cli {
 enum Commands {
     /// Show installed runtime adapters and optional services as JSON
     #[command(after_help = "Example: agentctl capabilities")]
-    Capabilities,
+    Capabilities(CapabilitiesArgs),
     /// Launch an interactive agent, or an agentcloud session viewed through agentterm, in its own Herdr tab
     #[command(
         after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl.\n\nDirect reports (#3015): direct_report_cap in REGISTRY/settings.json caps effective direct reports (absent 8, 0 off, an unusable value warns and uses 8; a warning prints at 6 or more). Counted are running or starting records with a resolved in-registry managed_by edge, cycle cuts included; unowned, stale-token and other-registry lanes count for nobody (#3103), though the agent a start creates counts once for its own check; stopped and launch-failed records count nowhere and a corrupt record is named, never guessed. The effective manager is --managed-by, else the ancestry-proved caller when edges are recorded, else the designated coordinator, so --no-edges still counts at the root. A start that would exceed the cap refuses before any pane, record, slot claim, or brief, in interactive, headless, and cloud modes, exit 1, naming the manager and reports and printing the split that fits (#3129): one start that creates a sub-coordinator taking a fitted counted subset (--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing PROFILE and the brief to choose), the same subset delegated to an existing live sub-coordinator with room, then a stop command; where no single start can fit both managers it says so, the warning at 6 carries the same split, and both name widening an existing matching lane instead (set-effort LANE ultra for Muse or Codex, no Claude Code ultracode switch yet, then one bundled brief for its internal subagents or dynamic workflows). A success also warns when live tree children materially exceed the counted span -- at least three lanes hanging under the manager in the tree without counting, named whole, with the stranded set's audit and repair commands where some name this coordinator and registry with a stale token (#3129) -- because the cap will not refuse for that load. There is no per-start bypass. --takes-reports A,B,C is the exit while full: at least two counted reports of the effective manager, both managers inside the cap after the move, --file required (see --takes-reports). Adopt warns only; restore, revive, rename, stop, and attach-self are exempt."
@@ -515,6 +529,15 @@ enum Commands {
 }
 
 #[derive(Args)]
+struct CapabilitiesArgs {
+    /// Print one JSON document carrying "schema": "agentctl-capabilities/v1" (the default is
+    /// the same document without that field; a failure then prints an agentctl-error/v1
+    /// document on standard output beside the message on standard error)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct Requests {
     /// Print the requests as one JSON document instead of text
     #[arg(long)]
@@ -538,6 +561,13 @@ struct StatusArgs {
     /// prints, with its exit status), for a sender script following one send (#2874)
     #[arg(long, value_name = "MESSAGE_ID")]
     message: Option<String>,
+    /// Print one JSON document carrying "schema": "agentctl-status/v1", or
+    /// "agentctl-receipt/v1" with --message (the status row's own record schema gives way to
+    /// it and nothing else differs, and the exit status doesn't change; a failure then prints
+    /// an agentctl-error/v1 document on standard output beside the message on standard
+    /// error)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -548,6 +578,12 @@ struct ListArgs {
     /// Skip the live probe of every agent: print each agent's registry record only, with no Herdr call (record-only rows carry no live status fields)
     #[arg(long)]
     no_probe: bool,
+    /// Print one JSON document, {"schema": "agentctl-list/v1", "registry": DIR, "agents":
+    /// [...]}, naming the registry that answered (the default is the bare array of rows, and
+    /// an incomplete listing still exits 1; a failure then prints an agentctl-error/v1
+    /// document on standard output beside the message on standard error)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -2438,6 +2474,13 @@ struct Doctor {
     /// Report as --archived-native-sessions, showing full session ids instead of truncated fingerprints
     #[arg(long, conflicts_with_all = ["repair_labels", "repair_native_sessions"])]
     show_full_session_ids: bool,
+    /// Print one JSON document carrying "schema": "agentctl-doctor/v1", or
+    /// "agentctl-doctor-archived-native-sessions/v1" for the archived-session report (the
+    /// default is the same document without that field, and a registry that isn't clean still
+    /// exits 1; a failure then prints an agentctl-error/v1 document on standard output beside
+    /// the message on standard error)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -2709,6 +2752,11 @@ struct Profiles {
     /// beside a registry named .agentctl is listed
     #[arg(long, default_value = ".", value_name = "DIR")]
     cwd: PathBuf,
+    /// Print one JSON document carrying "schema": "agentctl-profiles-listing/v1" (the default
+    /// is the same document without that field; a failure then prints an agentctl-error/v1
+    /// document on standard output beside the message on standard error)
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -2960,6 +3008,12 @@ struct Receipt {
     /// Queue message ID the send printed (its message_id), or the --message-id it was given
     #[arg(value_name = "MESSAGE_ID")]
     message_id: String,
+    /// Print one JSON document carrying "schema": "agentctl-receipt/v1" (the default is the
+    /// same document without that field, and the exit status still says how the prompt ended;
+    /// a failure then prints an agentctl-error/v1 document on standard output beside the
+    /// message on standard error)
+    #[arg(long)]
+    json: bool,
 }
 #[derive(Args)]
 struct Read {
@@ -2974,6 +3028,14 @@ struct Read {
     /// First included headless turn; requires the worker extension and --output since_turn
     #[arg(long, value_name = "NUMBER")]
     since_turn: Option<u64>,
+    /// Print one JSON document, {"schema": "agentctl-read/v1", "name": NAME, "output": OUTPUT,
+    /// "text": ...}, where the text is what the default prints except that token-shaped strings
+    /// in it are masked, as record tokens are in every JSON document — a message id sitting in
+    /// pane text has that shape and the document carries no id of its own to protect it, so it
+    /// masks too, unless --show-tokens is given (a failure then prints an agentctl-error/v1
+    /// document on standard output beside the message on standard error)
+    #[arg(long)]
+    json: bool,
 }
 #[derive(Args)]
 struct Wait {
@@ -4444,6 +4506,218 @@ fn command_json(value: &str) -> Result<GoalCommand, String> {
     Ok(GoalCommand(command))
 }
 
+/// The parser the real command line uses: clap's own tree, with the grouped
+/// root listing [`crate::cli_help`] renders from it. Every subcommand keeps
+/// clap's generated help, so this differs from `Cli::command()` at the top
+/// level only.
+fn cli_command() -> clap::Command {
+    let mut command = Cli::command();
+    command.build();
+    let template = crate::cli_help::root_help_template(&command);
+    command.help_template(template)
+}
+
+fn parse_cli(arguments: &[OsString]) -> Result<Cli, clap::Error> {
+    let matches = cli_command().try_get_matches_from(arguments.iter().cloned())?;
+    Cli::from_arg_matches(&matches)
+}
+
+/// Apply every `-C` in order, each relative to the one before it, as git
+/// does. The message names the directory as it was typed, because that's the
+/// spelling the caller has to fix.
+fn apply_chdirs(directories: &[PathBuf]) -> Result<(), String> {
+    for directory in directories {
+        std::env::set_current_dir(directory).map_err(|error| {
+            format!(
+                "cannot change directory to '{}': {}",
+                directory.display(),
+                strerror_text(&error)
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Take every `-C` out of the prefix, in order, and return the rest.
+///
+/// The scan knows only what the root parser accepts before the command,
+/// the way the other edition's does. Help, version and `--userguide`
+/// don't stop it, because the directory changes before any of them
+/// answers; an unknown option, a value that's missing, a `--` or the
+/// command word ends it, so clap reports those itself. A `-C` after one
+/// of those endings therefore never reaches a command: clap refuses it,
+/// or it was never an option. Words are bytes, not text, since a
+/// directory needn't be UTF-8.
+fn chdir_prefix(arguments: &[OsString]) -> (Vec<OsString>, Vec<PathBuf>) {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    // Whether the parser would read this token as an option rather than
+    // a value. There's no negative-number option here, so `-1` is a
+    // value the other edition accepts, and it's a directory this scan
+    // has to accept too.
+    fn option_like(value: &[u8]) -> bool {
+        let negative = value.first() == Some(&b'-')
+            && (value.get(1).is_some_and(u8::is_ascii_digit)
+                || (value.get(1) == Some(&b'.') && value.get(2).is_some_and(u8::is_ascii_digit)));
+        value.len() > 1 && value[0] == b'-' && !negative
+    }
+    let value_options: Vec<&str> = GLOBAL_VALUE_OPTIONS
+        .iter()
+        .copied()
+        .filter(|option| *option != "--chdir")
+        .collect();
+    let mut cleaned = Vec::new();
+    let mut directories = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        let token = arguments[index].as_os_str().as_bytes();
+        let chdir = token == b"-C" || token == b"--chdir";
+        if chdir
+            || value_options
+                .iter()
+                .any(|option| option.as_bytes() == token)
+        {
+            match arguments.get(index + 1) {
+                Some(value) if !option_like(value.as_os_str().as_bytes()) => {
+                    if chdir {
+                        directories.push(PathBuf::from(value));
+                    } else {
+                        cleaned.extend_from_slice(&arguments[index..index + 2]);
+                    }
+                    index += 2;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+        let attached = token
+            .strip_prefix(b"--chdir=".as_slice())
+            .or_else(|| token.strip_prefix(b"-C=".as_slice()))
+            .or_else(|| {
+                token
+                    .strip_prefix(b"-C".as_slice())
+                    .filter(|rest| !rest.is_empty())
+            });
+        if let Some(directory) = attached {
+            directories.push(PathBuf::from(OsString::from_vec(directory.to_vec())));
+        } else if value_options.iter().any(|option| {
+            token
+                .strip_prefix(option.as_bytes())
+                .is_some_and(|rest| rest.first() == Some(&b'='))
+        }) || matches!(
+            token,
+            b"--show-tokens" | b"-h" | b"--help" | b"-V" | b"--version" | b"--userguide"
+        ) {
+            cleaned.push(arguments[index].clone());
+        } else {
+            break;
+        }
+        index += 1;
+    }
+    cleaned.extend_from_slice(&arguments[index..]);
+    (cleaned, directories)
+}
+
+/// The operating system's own words for a failure, without Rust's
+/// ` (os error N)` tail: the other edition prints the system's own
+/// error text, and the two should refuse a bad `-C` in the same sentence.
+fn strerror_text(error: &io::Error) -> String {
+    let text = error.to_string();
+    match error.raw_os_error() {
+        Some(code) => text
+            .strip_suffix(&format!(" (os error {code})"))
+            .unwrap_or(&text)
+            .to_owned(),
+        None => text,
+    }
+}
+
+/// The top-level name to put in an `agentctl-error/v1` document, when the
+/// command is one of the core reads and the caller asked for `--json`.
+///
+/// The set is these commands and no others. `--json` is per command rather
+/// than global, because a global would collide with the subcommand fields
+/// that already own the name, and `tail --json` is a verbatim event stream
+/// rather than a document. A parse error never reaches here, so it stays
+/// clap's prose with its suggestions.
+fn json_read_command(command: &Commands) -> Option<&'static str> {
+    let (name, json) = match command {
+        Commands::Capabilities(value) => ("capabilities", value.json),
+        Commands::Profiles(value) => ("profiles", value.json),
+        Commands::List(value) => ("list", value.json),
+        Commands::Status(value) => ("status", value.json),
+        Commands::Doctor(value) => ("doctor", value.json),
+        Commands::Read(value) => ("read", value.json),
+        Commands::Receipt(value) => ("receipt", value.json),
+        Commands::Tree(value) => ("tree", value.json),
+        Commands::History(value) => ("history", value.json),
+        Commands::Requests(value) => ("requests", value.json),
+        _ => return None,
+    };
+    json.then_some(name)
+}
+
+/// The message and exit status a JSON error document carries, or `None` where
+/// the failure already has a document of its own. An undelivered send prints
+/// its outcome, and an output failure means standard output is what broke, so
+/// neither gains a second document.
+fn json_failure(failure: &Failure) -> Option<(String, i32)> {
+    Some(match failure {
+        Failure::Agent(error) if error.undelivered().is_some() => return None,
+        Failure::Agent(error) => (error.to_string(), error.exit_code()),
+        Failure::Stop(failure) => (failure.error.to_string(), failure.error.exit_code()),
+        Failure::Usage(message) => (message.clone(), 2),
+        Failure::Output(_) => return None,
+        Failure::Chat(error) => (error.to_string(), error.exit_code()),
+        Failure::Inbox(error) => (error.to_string(), error.exit_code()),
+    })
+}
+
+/// `document` with its `schema` field, when the caller asked for `--json`.
+/// The field replaces any schema the document already carried — a status row
+/// brings its record's, and the versioned contract names the document rather
+/// than the record inside it — and nothing else differs. Without the flag
+/// nothing changes at all: the default documents are what scripts already
+/// parse, so `--json` is the versioned contract beside them rather than a
+/// change to them.
+fn with_schema(mut document: Value, schema: &str, json: bool) -> Value {
+    if json {
+        if let Some(object) = document.as_object_mut() {
+            object.insert("schema".to_owned(), json!(schema));
+        }
+    }
+    document
+}
+
+/// An absolute spelling of `path`, with `.` dropped and nothing else
+/// folded. A `..` stays, because the kernel doesn't fold it lexically
+/// either: through `link -> /elsewhere/sub`, `link/../reg` is
+/// `/elsewhere/reg`, and popping the link would name a registry beside
+/// the caller that the manager never opened. Discovery deliberately
+/// doesn't resolve a symlink, so the registry a listing names should be
+/// the spelling the caller can recognise, `..` and all.
+fn absolute_lexical(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
 /// Run the canonical CLI with arguments excluding the executable name.
 pub fn main<I: IntoIterator<Item = OsString>>(arguments: I) -> i32 {
     main_with_environment(arguments, &|name| std::env::var(name).ok())
@@ -4484,6 +4758,24 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             .collect();
         return crate::foreign::cli::main(&runner_arguments);
     }
+    // `-C` first, before the parser, the registry or anything else
+    // reads the working directory. Clap answers `--help` and `--version`
+    // as errors and reports a bad later word itself, so leaving the
+    // change until after a successful parse made those answers come
+    // from a directory the caller didn't ask for, and the editions
+    // disagreed about what "before anything else" means. It's a real
+    // change, for every command: `agentctl -C /nope quickstart` says
+    // the directory doesn't exist rather than printing the guide, an
+    // absolute `-C` rescues a deleted working directory only if nothing
+    // has read it yet, and a relayed `send` captures the working
+    // directory into its frame below, so the frame names the directory
+    // the caller asked for. The scan strips what it applied, so no
+    // later code folds the chain in a second time.
+    let (raw_arguments, directories) = chdir_prefix(&raw_arguments);
+    if let Err(message) = apply_chdirs(&directories) {
+        eprintln!("agentctl: {message}");
+        return 2;
+    }
     let arguments: Vec<OsString> = std::iter::once(OsString::from("agentctl"))
         .chain(raw_arguments)
         .collect();
@@ -4494,19 +4786,26 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
         );
         return 2;
     }
-    let mut args = match Cli::try_parse_from(arguments.iter().cloned()) {
+    let mut args = match parse_cli(&arguments) {
         Ok(args) => args,
         Err(error) => {
             let code = error.exit_code();
             let _ = error.print();
             if code != 0 {
-                if let Some(context) = partial_stop_context(&arguments) {
+                if let Some(context) = partial_stop_context(&arguments, environment) {
                     print_stop_recovery(&context, &RecoveryAction::Doctor);
                 }
             }
             return code;
         }
     };
+    // The prefix scan stripped every `-C` it applied, so this is empty
+    // on any command line clap accepts. It stays so a shape the scan
+    // couldn't place can never run from the wrong directory quietly.
+    if let Err(message) = apply_chdirs(&args.chdir) {
+        eprintln!("agentctl: {message}");
+        return 2;
+    }
     set_tokens_shown(args.show_tokens);
     // One registry resolution for every command (#1169 slot-registry-discovery): explicit
     // --registry, then AGENTCTL_REGISTRY, then the nearest ancestor .agentctl. A few commands
@@ -4605,6 +4904,10 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
             return crate::relay::shim(&frame);
         }
     }
+    // `StopContext` makes the registry and a Herdr path with a directory
+    // in it absolute against the directory the command runs in, so the
+    // recovery stays exact for a caller still standing where they typed
+    // `-C`. Every printed command goes through there.
     let stop_context = matches!(&args.command, Some(Commands::Stop(_)))
         .then(|| StopContext::new(&args.registry, &args.herdr_bin));
     let service_log = args.writes_service_log();
@@ -4614,10 +4917,34 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
         .as_ref()
         .and_then(lineage_action)
         .map(|action| crate::lineage::Observation::before(&args.registry, action));
+    let json_command = args.command.as_ref().and_then(json_read_command);
     let outcome = run(args, environment);
     if let Some(observation) = lineage {
         for warning in observation.after(matches!(outcome, Ok(0))) {
             eprintln!("{warning}");
+        }
+    }
+    // A core read asked for JSON answers a runtime failure with one
+    // document on standard output, so a script never has to scrape prose to
+    // learn what went wrong. The message still goes to standard error and
+    // the exit status doesn't move, because a human in a terminal shouldn't
+    // have to read JSON either. This keys off `Err`, never off the exit
+    // status: a doctor that isn't clean, an incomplete listing, a receipt
+    // and the rest already print their own document and return `Ok(code)`,
+    // and an error envelope would destroy that answer.
+    if let (Err(failure), Some(command)) = (&outcome, json_command) {
+        if let Some((message, code)) = json_failure(failure) {
+            print_failure(service_log, format_args!("{message}"));
+            if let Err(output) = write_json(&json!({
+                "schema": "agentctl-error/v1",
+                "command": command,
+                "error": message,
+                "exit_code": code,
+            })) {
+                print_failure(service_log, format_args!("cannot write output: {output}"));
+                return 1;
+            }
+            return code;
         }
     }
     match outcome {
@@ -4676,11 +5003,17 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
 // check parses them against validation/editions.json.
 const PYTHON_ONLY_COMMANDS: [&str; 0] = [];
 const PYTHON_ONLY_CHAT_COMMANDS: [&str; 0] = [];
-// Global options whose value is the following argument.
-const GLOBAL_VALUE_OPTIONS: [&str; 7] = [
+// Options before a command whose value is the following argument. `-C` is
+// the odd one: it isn't global, so the scan takes `--chdir` and every short
+// spelling only at the top level, where clap takes them.
+const GLOBAL_VALUE_OPTIONS: [&str; 11] = [
+    "--chdir",
     "--registry",
     "--state",
     "--herdr-bin",
+    "--term-backend",
+    "--tmux-bin",
+    "--tmux-socket",
     "--agentcloudctl-bin",
     "--agentterm-bin",
     "--agentcloud-url",
@@ -4690,7 +5023,21 @@ const GLOBAL_VALUE_OPTIONS: [&str; 7] = [
 // The display name of the Python-only command in `arguments` (program name first), if any.
 // Anything the scan does not recognise is left for Clap to judge.
 fn python_only_command(arguments: &[OsString]) -> Option<String> {
-    fn next_command(arguments: &[OsString], mut index: usize) -> Option<(&str, usize)> {
+    python_only_command_in(arguments, &PYTHON_ONLY_COMMANDS, &PYTHON_ONLY_CHAT_COMMANDS)
+}
+
+// [`python_only_command`] over lists a test can fill, since the real ones are
+// empty and an empty list can't show that an option doesn't hide a command.
+fn python_only_command_in(
+    arguments: &[OsString],
+    commands: &[&str],
+    chat_commands: &[&str],
+) -> Option<String> {
+    fn next_command(
+        arguments: &[OsString],
+        mut index: usize,
+        top_level: bool,
+    ) -> Option<(&str, usize)> {
         while index < arguments.len() {
             let token = arguments[index].to_str()?;
             if token == "--" {
@@ -4701,12 +5048,26 @@ fn python_only_command(arguments: &[OsString]) -> Option<String> {
                     .and_then(|word| word.to_str())
                     .map(|word| (word, index));
             }
+            if top_level && token == "-C" {
+                index += 2;
+                continue;
+            }
+            if top_level && token.starts_with("-C") && token.len() > 2 {
+                // `-CDIR` and `-C=DIR` carry the directory in the token.
+                index += 1;
+                continue;
+            }
             if let Some(option) = token.strip_prefix("--") {
                 if matches!(option, "help" | "version") {
                     // Clap answers these itself and never reaches a subcommand.
                     return None;
                 }
-                if option.contains('=') || option == "userguide" {
+                if !top_level && (option == "chdir" || option.starts_with("chdir=")) {
+                    // Clap refuses `-C` after the command, so the scan leaves
+                    // that shape to clap rather than looking past it.
+                    return None;
+                }
+                if option.contains('=') || matches!(option, "userguide" | "show-tokens") {
                     index += 1;
                 } else if GLOBAL_VALUE_OPTIONS.contains(&token) {
                     index += 2;
@@ -4722,32 +5083,32 @@ fn python_only_command(arguments: &[OsString]) -> Option<String> {
         None
     }
 
-    let (command, index) = next_command(arguments, 1)?;
+    let (command, index) = next_command(arguments, 1, true)?;
     if command == "help" {
         // `agentctl help <command>`: the word after `help` names the command.
-        let (target, target_index) = next_command(arguments, index + 1)?;
-        if PYTHON_ONLY_COMMANDS.contains(&target) {
+        let (target, target_index) = next_command(arguments, index + 1, false)?;
+        if commands.contains(&target) {
             return Some(target.to_owned());
         }
         if target == "chat" {
-            let (subcommand, _) = next_command(arguments, target_index + 1)?;
-            if PYTHON_ONLY_CHAT_COMMANDS.contains(&subcommand) {
+            let (subcommand, _) = next_command(arguments, target_index + 1, false)?;
+            if chat_commands.contains(&subcommand) {
                 return Some(format!("chat {subcommand}"));
             }
         }
         return None;
     }
-    if PYTHON_ONLY_COMMANDS.contains(&command) {
+    if commands.contains(&command) {
         return Some(command.to_owned());
     }
     if command == "chat" {
-        let (subcommand, subcommand_index) = next_command(arguments, index + 1)?;
-        if PYTHON_ONLY_CHAT_COMMANDS.contains(&subcommand) {
+        let (subcommand, subcommand_index) = next_command(arguments, index + 1, false)?;
+        if chat_commands.contains(&subcommand) {
             return Some(format!("chat {subcommand}"));
         }
         if subcommand == "help" {
-            let (target, _) = next_command(arguments, subcommand_index + 1)?;
-            if PYTHON_ONLY_CHAT_COMMANDS.contains(&target) {
+            let (target, _) = next_command(arguments, subcommand_index + 1, false)?;
+            if chat_commands.contains(&target) {
                 return Some(format!("chat {target}"));
             }
         }
@@ -4755,7 +5116,10 @@ fn python_only_command(arguments: &[OsString]) -> Option<String> {
     None
 }
 
-fn partial_stop_context(arguments: &[OsString]) -> Option<StopContext> {
+fn partial_stop_context(
+    arguments: &[OsString],
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> Option<StopContext> {
     let matches = Cli::command()
         .ignore_errors(true)
         .try_get_matches_from(arguments.iter().cloned())
@@ -4763,14 +5127,30 @@ fn partial_stop_context(arguments: &[OsString]) -> Option<StopContext> {
     if matches.subcommand_name() != Some("stop") {
         return None;
     }
-    Some(StopContext::new(
-        matches
-            .get_one::<PathBuf>("registry")
-            .map_or(Path::new(".agentctl"), PathBuf::as_path),
-        matches
-            .get_one::<PathBuf>("herdr_bin")
-            .map_or(Path::new("herdr"), PathBuf::as_path),
-    ))
+    // The prefix scan applied and stripped every `-C` it could place,
+    // so the working directory already is where the command runs. One
+    // still standing here sat behind a word the scan couldn't place,
+    // and folding it in by hand would guess at a directory the kernel
+    // never entered: the recovery promises an exact command or none.
+    if matches
+        .get_many::<PathBuf>("chdir")
+        .is_some_and(|mut values| values.next().is_some())
+    {
+        return None;
+    }
+    let registry = matches
+        .get_one::<PathBuf>("registry")
+        .map_or(Path::new(".agentctl"), PathBuf::as_path);
+    let herdr_bin = matches
+        .get_one::<PathBuf>("herdr_bin")
+        .map_or(Path::new("herdr"), PathBuf::as_path);
+    // The real entry point's resolution, not the bare default joined
+    // onto the working directory. Without the environment and the
+    // upward walk, a nested start would name a `.agentctl` discovery
+    // never chose, and the same command without the bad word opens the
+    // project's registry instead.
+    let registry = crate::chat_lookup::resolve_registry(registry, environment);
+    Some(StopContext::new(&registry, herdr_bin))
 }
 
 fn print_stop_recovery(context: &StopContext, recovery: &RecoveryAction) {
@@ -5093,6 +5473,20 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
         }
         out
     }
+    // Prose can embed a token value, so the shared scan masks
+    // token-shaped runs there. Identifier values from the same document
+    // stay exact: a message id is not a token, whatever its shape.
+    fn shape_scanned(scrubbed: String, ids: &[String]) -> String {
+        let mut protected = scrubbed;
+        for (index, id) in ids.iter().enumerate() {
+            protected = protected.replace(id.as_str(), &format!("\u{e000}{index}\u{e001}"));
+        }
+        let mut scanned = crate::subagents::display_token_shapes(&protected);
+        for (index, id) in ids.iter().enumerate() {
+            scanned = scanned.replace(&format!("\u{e000}{index}\u{e001}"), id.as_str());
+        }
+        scanned
+    }
     fn walk(
         value: &mut Value,
         parent: &str,
@@ -5102,6 +5496,8 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
     ) {
         match value {
             Value::Object(map) => {
+                let read_document =
+                    map.get("schema").and_then(Value::as_str) == Some("agentctl-read/v1");
                 let own = map
                     .get("name")
                     .and_then(Value::as_str)
@@ -5138,6 +5534,22 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                             continue;
                         }
                     }
+                    if read_document && key == "text" {
+                        // A read document carries no token key for the
+                        // collector to learn from, and plain terminal
+                        // text is exactly where a token sits in prose.
+                        // Only this document's text is shape-scanned: an
+                        // MCP result carries a whole rendered document
+                        // under `text`, and a message id inside it isn't
+                        // a token.
+                        if let Some(text) = item.as_str() {
+                            *item = Value::String(shape_scanned(
+                                scrub_string(text, tokens, own.as_deref()),
+                                ids,
+                            ));
+                            continue;
+                        }
+                    }
                     walk(item, key, own.clone(), tokens, ids);
                 }
             }
@@ -5156,21 +5568,8 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 ) =>
             {
                 let scrubbed = scrub_string(text, tokens, name.as_deref());
-                // Stored error text can embed a token value in prose;
-                // the shared scan masks token-shaped runs there.
-                // Identifier values from the same document stay exact:
-                // a message id is not a token, whatever its shape.
                 *text = if is_stored_error_key(parent) {
-                    let mut protected = scrubbed;
-                    for (index, id) in ids.iter().enumerate() {
-                        protected =
-                            protected.replace(id.as_str(), &format!("\u{e000}{index}\u{e001}"));
-                    }
-                    let mut scanned = crate::subagents::display_token_shapes(&protected);
-                    for (index, id) in ids.iter().enumerate() {
-                        scanned = scanned.replace(&format!("\u{e000}{index}\u{e001}"), id.as_str());
-                    }
-                    scanned
+                    shape_scanned(scrubbed, ids)
                 } else {
                     scrubbed
                 };
@@ -5585,7 +5984,12 @@ fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
             .as_array()
             .is_some_and(|list| !list.is_empty());
         if value.json {
-            write_json(&owners).map_err(Failure::Output)?;
+            write_json(&with_schema(
+                owners.clone(),
+                "agentctl-history-session/v1",
+                true,
+            ))
+            .map_err(Failure::Output)?;
         } else if found {
             for owner in owners["owners"].as_array().into_iter().flatten() {
                 println!(
@@ -5616,7 +6020,7 @@ fn run_history(registry: &Path, value: &History) -> Result<i32, Failure> {
         .as_array()
         .is_some_and(|list| !list.is_empty());
     if value.json {
-        write_json(&history).map_err(Failure::Output)?;
+        write_json(&with_schema(history, "agentctl-history/v1", true)).map_err(Failure::Output)?;
     } else {
         print!(
             "{}",
@@ -6305,7 +6709,7 @@ fn writes_registry(command: &Commands) -> bool {
 }
 
 fn plugin_discovery_required(command: &Commands) -> bool {
-    matches!(command, Commands::Capabilities)
+    matches!(command, Commands::Capabilities(_))
 }
 
 /// The production [`crate::blank_working::CoordinatorAlert`]: queue the
@@ -6455,8 +6859,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         return Ok(0);
     }
     let Some(command) = args.command else {
-        Cli::command().print_help().map_err(Failure::Output)?;
-        println!();
+        // Bare `agentctl` is `agentctl --help`, byte for byte: the grouped
+        // long help clap prints for `--help`, with nothing added.
+        cli_command().print_long_help().map_err(Failure::Output)?;
         return Ok(0);
     };
     // The coordinator-lean hook runs before every tool call of a lean agent: it reads
@@ -6589,7 +6994,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 .is_some_and(|failed| !failed.is_empty());
             return Ok(i32::from(failed));
         }
-        Commands::Capabilities => {
+        Commands::Capabilities(value) => {
             let (selected, _explicit) = crate::term::select_backend(
                 args.term_backend.as_deref(),
                 environment,
@@ -6598,10 +7003,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 &args.tmux_bin,
             )
             .map_err(AgentError::from)?;
-            write_json(&capabilities_document(
-                args.registry,
-                plugin_inventory.expect("capabilities requires plugin discovery"),
-                selected.as_str(),
+            write_json(&with_schema(
+                capabilities_document(
+                    args.registry,
+                    plugin_inventory.expect("capabilities requires plugin discovery"),
+                    selected.as_str(),
+                ),
+                "agentctl-capabilities/v1",
+                value.json,
             ))
             .map_err(Failure::Output)?;
             return Ok(0);
@@ -8048,11 +8457,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Profiles(value) => {
             let root = crate::profiles::configuration_root(&value.cwd, &args.registry, true)?;
             let (path, profiles, workspace) = crate::profiles::load_configuration(&root, true)?;
-            write_json(&json!({
-                "path": path,
-                "workspace": workspace,
-                "profiles": profiles.values().map(crate::profiles::LaunchProfile::public).collect::<Vec<_>>()
-            }))
+            write_json(&with_schema(
+                json!({
+                    "path": path,
+                    "workspace": workspace,
+                    "profiles": profiles.values().map(crate::profiles::LaunchProfile::public).collect::<Vec<_>>()
+                }),
+                "agentctl-profiles-listing/v1",
+                value.json,
+            ))
             .map_err(Failure::Output)?;
             return Ok(0);
         }
@@ -8158,6 +8571,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
     // #3091: a headless send exits by its outcome, computed in the
     // send branch and applied after the shared printing below.
     let mut send_exit = 0;
+    // The two `--json` documents the shared tail below finishes, remembered
+    // before the match takes the command apart. `status --message` returns
+    // from its own arm, so it isn't one of them.
+    let list_json = matches!(&command, Commands::List(value) if value.json);
+    let status_json =
+        matches!(&command, Commands::Status(value) if value.json && value.message.is_none());
     let mut result = match command {
         Commands::KillPid(value) => {
             match crate::kill_pid::run_kill_pid(
@@ -8775,7 +9194,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Tree(value) => {
             let tree = manager.tree()?;
             if value.json {
-                write_json(&tree).map_err(Failure::Output)?;
+                write_json(&with_schema(tree, "agentctl-tree/v1", true))
+                    .map_err(Failure::Output)?;
             } else {
                 print!("{}", crate::subagents::render_tree(&tree));
             }
@@ -8893,13 +9313,24 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     value.archived_native_sessions_apply,
                     value.show_full_session_ids,
                 )?;
-                write_json(&report).map_err(Failure::Output)?;
+                // The archived report is a different document from the
+                // doctor report, so it carries a schema of its own. The flag
+                // still works across the whole command, repair flags
+                // included, rather than refusing somebody mid-incident.
+                write_json(&with_schema(
+                    report,
+                    "agentctl-doctor-archived-native-sessions/v1",
+                    value.json,
+                ))
+                .map_err(Failure::Output)?;
                 return Ok(0);
             }
             let report =
                 manager.doctor_repairing(value.repair_labels, value.repair_native_sessions)?;
-            write_json(&report).map_err(Failure::Output)?;
-            return Ok(if report["clean"] == true { 0 } else { 1 });
+            let clean = report["clean"] == true;
+            write_json(&with_schema(report, "agentctl-doctor/v1", value.json))
+                .map_err(Failure::Output)?;
+            return Ok(if clean { 0 } else { 1 });
         }
         Commands::RetireStaleRegistration(value) => manager.retire_stale_registration(
             &value.agent.name,
@@ -9220,7 +9651,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Status(value) => {
             if let Some(message_id) = &value.message {
                 let (document, code) = manager.receipt(&value.name, message_id)?;
-                write_json(&document).map_err(Failure::Output)?;
+                write_json(&with_schema(document, "agentctl-receipt/v1", value.json))
+                    .map_err(Failure::Output)?;
                 return Ok(code);
             }
             let mut status = manager.status_showing(&value.name, value.show_argv)?;
@@ -9789,7 +10221,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         }
         Commands::Receipt(value) => {
             let (document, code) = manager.receipt(&value.agent.name, &value.message_id)?;
-            write_json(&document).map_err(Failure::Output)?;
+            write_json(&with_schema(document, "agentctl-receipt/v1", value.json))
+                .map_err(Failure::Output)?;
             return Ok(code);
         }
         Commands::Drain(value) => {
@@ -9878,20 +10311,31 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             }
         },
         Commands::Read(value) => {
-            if manager.is_cloud(&value.agent.name)? {
+            let text = if manager.is_cloud(&value.agent.name)? {
                 if value.since_turn.is_some() || value.output == "since_turn" {
                     return Err(Failure::Usage("agentcloud agents support --output last, tail, or all; since_turn requires a headless transcript".to_owned()));
                 }
-                print!(
-                    "{}",
-                    manager.read_cloud(&value.agent.name, value.lines as usize, &value.output)?
-                );
-                return Ok(0);
+                manager.read_cloud(&value.agent.name, value.lines as usize, &value.output)?
+            } else {
+                if !matches!(value.output.as_str(), "tail" | "all") || value.since_turn.is_some() {
+                    return Err(Failure::Usage("interactive agents expose terminal snapshots; last/since_turn require headless transcripts (read a headless worker with the Python edition; for example DAGRUN_ENGINE=python)".to_owned()));
+                }
+                manager.read(&value.agent.name, value.lines as usize)?
+            };
+            if value.json {
+                // Through `write_json`, like every other document, so a token
+                // in the terminal text is masked the same way it is
+                // everywhere else unless --show-tokens was given.
+                write_json(&json!({
+                    "schema": "agentctl-read/v1",
+                    "name": value.agent.name,
+                    "output": value.output,
+                    "text": text,
+                }))
+                .map_err(Failure::Output)?;
+            } else {
+                print!("{text}");
             }
-            if !matches!(value.output.as_str(), "tail" | "all") || value.since_turn.is_some() {
-                return Err(Failure::Usage("interactive agents expose terminal snapshots; last/since_turn require headless transcripts (read a headless worker with the Python edition; for example DAGRUN_ENGINE=python)".to_owned()));
-            }
-            print!("{}", manager.read(&value.agent.name, value.lines as usize)?);
             return Ok(0);
         }
         Commands::Wait(value) => {
@@ -9969,7 +10413,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         }
         Commands::Pause(value) => manager.pause(&value.name, true)?,
         Commands::Resume(value) => manager.pause(&value.name, false)?,
-        Commands::Capabilities
+        Commands::Capabilities(_)
         | Commands::MigrateLayout(_)
         | Commands::Quickstart
         | Commands::Userguide
@@ -10011,15 +10455,32 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
     if let Some((waiting, _)) = &send_waiting {
         result["waiting_requests"] = waiting.clone();
     }
-    write_json(&result).map_err(Failure::Output)?;
-    if let Some((_, line)) = &send_waiting {
-        eprintln!("agentctl send: {line}");
-    }
     // `list` prints every row it could read; an unreadable row makes the listing incomplete.
     let incomplete = result.as_array().is_some_and(|rows| {
         rows.iter()
             .any(|row| row.get("record_error").and_then(Value::as_bool) == Some(true))
     });
+    // The `list --json` envelope goes on here and not in the `List` arm,
+    // after `add_capabilities` and after the check above. Capabilities reach
+    // a row through an array and not through an envelope's `agents`, and the
+    // incomplete check reads that same array, so wrapping any earlier would
+    // drop every row's capabilities and turn an incomplete listing's exit 1
+    // into 0 without anything failing loudly. The envelope names the
+    // registry that answered, which is worth having precisely because
+    // discovery can find one above the caller.
+    let result = if list_json {
+        json!({
+            "schema": "agentctl-list/v1",
+            "registry": absolute_lexical(manager.registry()).display().to_string(),
+            "agents": result,
+        })
+    } else {
+        with_schema(result, "agentctl-status/v1", status_json)
+    };
+    write_json(&result).map_err(Failure::Output)?;
+    if let Some((_, line)) = &send_waiting {
+        eprintln!("agentctl send: {line}");
+    }
     if send_exit != 0 {
         return Ok(send_exit);
     }
@@ -10143,7 +10604,14 @@ fn failed_queue_text(failed: &[Value]) -> String {
 fn requests_failure(error: &str, failed: &[Value], as_json: bool) -> Result<i32, Failure> {
     eprintln!("agentctl requests: {error}");
     if as_json {
-        write_json(&json!({"error": error, "failed_queue": failed})).map_err(Failure::Output)?;
+        // The requests document, still: it names the error and carries the
+        // failed-queue rows that were read beside it, so it keeps its shape
+        // and its exit status instead of becoming an error envelope that
+        // would drop those rows.
+        write_json(
+            &json!({"schema": "agentctl-requests/v1", "error": error, "failed_queue": failed}),
+        )
+        .map_err(Failure::Output)?;
     } else {
         print!("{}", failed_queue_text(failed));
     }
@@ -10185,7 +10653,7 @@ fn run_requests(registry: &Path, coordinator: Option<&str>, as_json: bool) -> Re
     let line = crate::status_requests::scan_waiting_line(&scan.open, &scan.problems, false);
     let incomplete = !scan.problems.is_empty();
     if as_json {
-        let mut document = json!({"waiting": line, "requests": scan.open, "failed_queue": failed});
+        let mut document = json!({"schema": "agentctl-requests/v1", "waiting": line, "requests": scan.open, "failed_queue": failed});
         if incomplete {
             document["errors"] = json!(scan.problems);
         }
@@ -13159,20 +13627,57 @@ mod tests {
                     2
                 );
                 assert_eq!(
-                    partial_stop_context(&arguments)
+                    partial_stop_context(&arguments, &|_| None)
                         .expect("grammar identified stop before the error")
                         .command(&RecoveryAction::Doctor),
                     expected
                 );
             }
         }
+        // The prefix scan applied and stripped every `-C` it could
+        // place before the parser ran, so one still standing here sat
+        // behind a word the scan couldn't place. Folding it in by hand
+        // would name a `.agentctl` under it whether or not a registry
+        // sits there, and the recovery promises an exact command or
+        // none at all. The binary test covers the placed shape, where
+        // discovery from a nested start names the project's registry.
+        let arguments: Vec<OsString> = [
+            "agentctl",
+            "-C",
+            "/work/project",
+            "-C",
+            "a/..",
+            "--herdr-bin",
+            "./bin/herdr",
+            "stop",
+            "worker",
+            "--unknown-option",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        assert!(partial_stop_context(&arguments, &|_| None).is_none());
+        // The environment decides before the upward walk, exactly as it
+        // does for the command that would have run.
+        let arguments: Vec<OsString> = ["agentctl", "stop", "worker", "--unknown-option"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(
+            partial_stop_context(&arguments, &|name| {
+                (name == "AGENTCTL_REGISTRY").then(|| "/work/env-reg".to_owned())
+            })
+            .expect("stop with an environment registry")
+            .command(&RecoveryAction::Doctor),
+            "agentctl --registry=/work/env-reg --herdr-bin=herdr doctor"
+        );
         for arguments in [
             vec!["agentctl", "--registry", "stop"],
             vec!["agentctl", "--herdr-bin=stop", "status"],
             vec!["agentctl", "send", "worker", "stop", "--unknown-option"],
         ] {
             let arguments: Vec<OsString> = arguments.iter().map(OsString::from).collect();
-            assert!(partial_stop_context(&arguments).is_none());
+            assert!(partial_stop_context(&arguments, &|_| None).is_none());
         }
     }
 
@@ -13564,9 +14069,12 @@ mod tests {
             if matches!(long, "help" | "version") {
                 continue;
             }
+            // `-C` is the one short top-level option, and `lock_wait` knows
+            // its three spellings beside the long list below. Another one
+            // would change the derivation again, so it fails here first.
             assert_eq!(
                 argument.get_short(),
-                None,
+                (long == "chdir").then_some('C'),
                 "--{long}: a short top-level option changes the lock report derivation"
             );
             let names = std::iter::once(long)
@@ -13582,6 +14090,481 @@ mod tests {
         flags.sort_unstable();
         assert_eq!(values, crate::lock_wait::TOP_LEVEL_VALUE_OPTIONS);
         assert_eq!(flags, crate::lock_wait::TOP_LEVEL_FLAG_OPTIONS);
+    }
+
+    #[test]
+    fn the_grouped_top_level_matches_the_real_parser() {
+        // The table holds names and headings only, and this is what keeps
+        // the next command from silently landing under no heading: every
+        // visible command appears once, no hidden command appears, and no
+        // name in the table is missing from the parser.
+        let mut command = cli_command();
+        command.build();
+        let visible: Vec<String> = command
+            .get_subcommands()
+            .filter(|subcommand| !subcommand.is_hide_set())
+            .map(|subcommand| subcommand.get_name().to_owned())
+            .collect();
+        let grouped: Vec<&str> = crate::cli_help::GROUPS
+            .iter()
+            .flat_map(|(_, names)| names.iter().copied())
+            .collect();
+        assert_eq!(
+            grouped.len(),
+            grouped
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            "a command stands under two headings"
+        );
+        assert_eq!(
+            grouped
+                .iter()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            visible
+                .iter()
+                .map(String::as_str)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+        let hidden: Vec<String> = command
+            .get_subcommands()
+            .filter(|subcommand| subcommand.is_hide_set())
+            .map(|subcommand| subcommand.get_name().to_owned())
+            .collect();
+        assert_eq!(hidden.len(), 4, "{hidden:?}");
+        for name in &hidden {
+            assert!(
+                !grouped.contains(&name.as_str()),
+                "{name} is a hidden protocol command"
+            );
+        }
+
+        let help = command.render_long_help().to_string();
+        for name in &hidden {
+            assert!(
+                !help.contains(name.as_str()),
+                "root help names {name}:\n{help}"
+            );
+        }
+        // Headings in order, with the commands a reader expects under them.
+        let mut at = 0;
+        for (heading, _) in crate::cli_help::GROUPS {
+            let found = help[at..]
+                .find(&format!("\n{heading}:\n"))
+                .unwrap_or_else(|| panic!("root help lacks {heading:?} in order:\n{help}"));
+            at += found + 1;
+        }
+        let learn = help.find("\nLearn more:\n").expect("learn more");
+        for name in ["quickstart", "userguide", "help"] {
+            assert!(
+                help[learn..].contains(&format!("\n  {name} ")),
+                "{name} isn't under Learn more:\n{help}"
+            );
+        }
+        // Summaries come from the parser, so the listing says what the
+        // command's own help opens with, shortened rather than rewritten.
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("start Launch an interactive agent"), "{flat}");
+        assert!(flat.contains("list List"), "{flat}");
+        // The rendered part wraps at the page width. Clap's own about and
+        // examples aren't wrapped here at all, as they weren't before.
+        let rendered = &help[help.find("\nOptions:\n").expect("options")..];
+        let rendered = &rendered[..rendered.find("\nExamples:").unwrap_or(rendered.len())];
+        for line in rendered.lines() {
+            assert!(
+                line.chars().count() <= 100,
+                "a line runs past the page: {line:?}"
+            );
+        }
+
+        // The top level shows three options and says where the rest live.
+        // `--registry` stays in that prose, and the walk up to the nearest
+        // `.agentctl` is said out loud, home stop included.
+        let top = &help[..help.find("\nWork with an agent:\n").expect("first heading")];
+        for needle in [
+            "-C, --chdir <DIR>",
+            "-h, --help",
+            "-V, --version",
+            "--registry",
+            "each command's own help",
+            "walking up",
+            "home directory",
+        ] {
+            let top_flat = top.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                top_flat.contains(needle),
+                "the top level lacks {needle:?}:\n{top}"
+            );
+        }
+        for absent in [
+            "--herdr-bin",
+            "--show-tokens",
+            "--userguide",
+            "--tmux-socket",
+            "--agentcloud-url",
+        ] {
+            assert!(
+                !top.contains(absent),
+                "the top level lists {absent}:\n{top}"
+            );
+        }
+    }
+
+    #[test]
+    fn grouped_root_help_leaves_every_other_help_to_clap() {
+        // A subcommand's help is clap's, byte for byte what the plain parser
+        // prints, globals included. Only the top level changed.
+        for arguments in [
+            vec!["agentctl", "status", "--help"],
+            vec!["agentctl", "send", "--help"],
+            vec!["agentctl", "chat", "--help"],
+            vec!["agentctl", "help", "chat", "run"],
+            vec!["agentctl", "list", "--help"],
+        ] {
+            let words: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            let grouped = parse_cli(&words).err().expect("help").to_string();
+            let plain = Cli::try_parse_from(arguments.iter().copied())
+                .err()
+                .expect("help")
+                .to_string();
+            assert_eq!(grouped, plain, "{arguments:?}");
+        }
+        let status = Cli::try_parse_from(["agentctl", "status", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        for needle in ["--registry", "--show-tokens", "--json", "--message"] {
+            assert!(
+                status.contains(needle),
+                "status help lacks {needle}:\n{status}"
+            );
+        }
+        // `chat help ID` is a real command, and the root template doesn't
+        // get in its way.
+        let words: Vec<OsString> = ["agentctl", "chat", "help", "007"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        match parse_cli(&words).expect("chat help").command {
+            Some(Commands::Chat(Chat {
+                command: ChatCommand::Help(value),
+            })) => assert_eq!(value.topic.as_deref(), Some("007")),
+            _ => panic!("expected chat help"),
+        }
+        // `-h` and `--help` group the same way; the about is the difference
+        // clap itself makes between them.
+        for flag in ["-h", "--help", "help"] {
+            let words: Vec<OsString> = ["agentctl", flag].iter().map(OsString::from).collect();
+            let error = parse_cli(&words).err().expect("help");
+            assert_eq!(error.exit_code(), 0, "{flag}");
+            let text = error.to_string();
+            assert!(text.contains("Work with an agent:"), "{flag}:\n{text}");
+            assert!(text.contains("Recovery:"), "{flag}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn chdir_is_top_level_only_and_repeatable() {
+        for (arguments, expected) in [
+            (vec!["agentctl", "-C", "a", "list"], vec!["a"]),
+            (vec!["agentctl", "-Ca", "list"], vec!["a"]),
+            (vec!["agentctl", "-C=a", "list"], vec!["a"]),
+            (vec!["agentctl", "--chdir", "a", "list"], vec!["a"]),
+            (vec!["agentctl", "--chdir=a", "list"], vec!["a"]),
+            (
+                vec!["agentctl", "-C", "a", "-C", "b", "--chdir=c", "list"],
+                vec!["a", "b", "c"],
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(arguments.clone()).expect("parse");
+            assert_eq!(
+                parsed.chdir,
+                expected.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                "{arguments:?}"
+            );
+            // One value per `-C`: the command after it is never a directory.
+            assert!(
+                matches!(parsed.command, Some(Commands::List(_))),
+                "{arguments:?}"
+            );
+        }
+        // Never global. The lean hook depends on this, since it refuses an
+        // unknown option before the subcommand and checks only the registry
+        // and --show-tokens after one.
+        for arguments in [
+            vec!["agentctl", "status", "lane", "-C", "/other"],
+            vec!["agentctl", "interrupt", "lane", "-C", "/other"],
+            vec!["agentctl", "list", "--chdir", "/other"],
+            vec!["agentctl", "chat", "-C", "/other", "status"],
+            vec!["agentctl", "send", "lane", "-C", "/other", "hi"],
+        ] {
+            assert!(
+                Cli::try_parse_from(arguments.clone()).is_err(),
+                "{arguments:?}"
+            );
+        }
+        assert!(Cli::try_parse_from(["agentctl", "-C"]).is_err());
+        let message =
+            apply_chdirs(&[PathBuf::from("no-such-directory-here")]).expect_err("a bad -C");
+        assert_eq!(
+            message,
+            "cannot change directory to 'no-such-directory-here': No such file or directory"
+        );
+    }
+
+    #[test]
+    fn chdir_does_not_hide_a_python_only_command() {
+        // The real lists are empty, so the scan is driven over lists a test
+        // can fill. Every `-C` spelling has to carry its directory past the
+        // command, and only at the top level.
+        let cases: &[(&[&str], Option<&str>)] = &[
+            (&["agentctl", "-C", "dir", "pyonly"], Some("pyonly")),
+            (&["agentctl", "-Cdir", "pyonly"], Some("pyonly")),
+            (&["agentctl", "-C=dir", "pyonly"], Some("pyonly")),
+            (&["agentctl", "--chdir", "dir", "pyonly"], Some("pyonly")),
+            (&["agentctl", "--chdir=dir", "pyonly"], Some("pyonly")),
+            (
+                &["agentctl", "-C", "a", "-C", "b", "pyonly"],
+                Some("pyonly"),
+            ),
+            (&["agentctl", "-C", "pyonly", "list"], None),
+            (
+                &["agentctl", "-C", "dir", "chat", "chatonly"],
+                Some("chat chatonly"),
+            ),
+            (&["agentctl", "-C", "dir", "help", "pyonly"], Some("pyonly")),
+            (
+                &["agentctl", "--tmux-socket", "s", "pyonly"],
+                Some("pyonly"),
+            ),
+            (&["agentctl", "--show-tokens", "pyonly"], Some("pyonly")),
+            // Clap refuses `-C` after the command, so the scan leaves it.
+            (&["agentctl", "chat", "-C", "dir", "chatonly"], None),
+            (&["agentctl", "chat", "--chdir", "dir", "chatonly"], None),
+            (&["agentctl", "chat", "--chdir=dir", "chatonly"], None),
+            (&["agentctl", "help", "-C", "dir", "pyonly"], None),
+        ];
+        for (argv, expected) in cases {
+            let arguments: Vec<OsString> = argv.iter().map(OsString::from).collect();
+            assert_eq!(
+                python_only_command_in(&arguments, &["pyonly"], &["chatonly"]).as_deref(),
+                *expected,
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_chdir_prefix_runs_before_the_parser() {
+        let scan = |arguments: &[&str]| {
+            let words: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            let (cleaned, directories) = chdir_prefix(&words);
+            (
+                cleaned
+                    .iter()
+                    .map(|word| word.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>(),
+                directories,
+            )
+        };
+        let paths = |values: &[&str]| values.iter().map(PathBuf::from).collect::<Vec<_>>();
+        // Help, version and the guide don't stop the scan, and a bad word
+        // or a missing value after the chain doesn't keep the chain from
+        // running first. The binary test shows the sentences.
+        for arguments in [
+            vec!["-C", "missing", "--help"],
+            vec!["--help", "-C", "missing"],
+            vec!["-C", "missing", "--version"],
+            vec!["--userguide", "-C", "missing"],
+            vec!["-C", "missing", "list", "--help"],
+            vec!["-C", "missing", "--bogus"],
+            vec!["-C", "missing", "--registry"],
+        ] {
+            assert_eq!(scan(&arguments).1, paths(&["missing"]), "{arguments:?}");
+        }
+        // Every spelling, cumulative and stripped, with the other globals
+        // kept exactly as they stood.
+        assert_eq!(
+            scan(&[
+                "--show-tokens",
+                "-C",
+                "a",
+                "-Cb",
+                "-C=c",
+                "--chdir",
+                "d",
+                "--chdir=e",
+                "--registry",
+                "./reg",
+                "--tmux-socket=s",
+                "list",
+                "-C",
+                "later"
+            ]),
+            (
+                [
+                    "--show-tokens",
+                    "--registry",
+                    "./reg",
+                    "--tmux-socket=s",
+                    "list",
+                    "-C",
+                    "later"
+                ]
+                .iter()
+                .map(|word| (*word).to_owned())
+                .collect::<Vec<_>>(),
+                paths(&["a", "b", "c", "d", "e"])
+            )
+        );
+        // A value is never a directory, a negative number is one, and the
+        // scan stops where clap has to judge for itself.
+        assert_eq!(scan(&["--registry", "-C", "list"]).1, paths(&[]));
+        assert_eq!(scan(&["-C", "-1", "list"]).1, paths(&["-1"]));
+        assert_eq!(scan(&["-C", "chat", "list"]).1, paths(&["chat"]));
+        for arguments in [
+            vec!["--bogus", "-C", "a", "list"],
+            vec!["-hC", "a"],
+            vec!["--registry", "--bogus", "-C", "a"],
+            vec!["--", "-C", "a"],
+            vec!["list", "-C", "a"],
+            vec!["-C"],
+            vec!["-C", "--help"],
+            vec!["--registry"],
+        ] {
+            assert_eq!(scan(&arguments).1, paths(&[]), "{arguments:?}");
+        }
+    }
+
+    #[test]
+    fn json_is_a_per_command_contract_on_the_core_reads() {
+        for (arguments, name) in [
+            (vec!["agentctl", "capabilities", "--json"], "capabilities"),
+            (vec!["agentctl", "profiles", "--json"], "profiles"),
+            (vec!["agentctl", "list", "--json"], "list"),
+            (vec!["agentctl", "status", "lane", "--json"], "status"),
+            (
+                vec!["agentctl", "status", "lane", "--message", "m1", "--json"],
+                "status",
+            ),
+            (vec!["agentctl", "doctor", "--json"], "doctor"),
+            (
+                vec!["agentctl", "doctor", "--archived-native-sessions", "--json"],
+                "doctor",
+            ),
+            (vec!["agentctl", "read", "lane", "--json"], "read"),
+            (
+                vec!["agentctl", "receipt", "lane", "m1", "--json"],
+                "receipt",
+            ),
+            (vec!["agentctl", "tree", "--json"], "tree"),
+            (vec!["agentctl", "history", "lane", "--json"], "history"),
+            (vec!["agentctl", "requests", "--json"], "requests"),
+        ] {
+            let command = Cli::try_parse_from(arguments.clone())
+                .expect("parse")
+                .command
+                .expect("command");
+            assert_eq!(json_read_command(&command), Some(name), "{arguments:?}");
+        }
+        // Without the flag there's no JSON error document either, and a
+        // command outside the set never gets one: `tail --json` is a
+        // verbatim event stream, not a document.
+        for arguments in [
+            vec!["agentctl", "list"],
+            vec!["agentctl", "status", "lane"],
+            vec!["agentctl", "tail", "lane", "--json"],
+            vec!["agentctl", "chat", "status", "--bridge", "b"],
+        ] {
+            let command = Cli::try_parse_from(arguments.clone())
+                .expect("parse")
+                .command
+                .expect("command");
+            assert_eq!(json_read_command(&command), None, "{arguments:?}");
+        }
+        // A global `--json` would collide with the fields that own the name.
+        assert!(Cli::try_parse_from(["agentctl", "--json", "list"]).is_err());
+
+        let document = json!({"name": "lane", "clean": true, "schema": "record/v3"});
+        assert_eq!(with_schema(document.clone(), "x/v1", false), document);
+        assert_eq!(
+            with_schema(document, "x/v1", true),
+            json!({"name": "lane", "clean": true, "schema": "x/v1"})
+        );
+        // A `..` stays: through a link the kernel follows the link
+        // first, so popping it would name a directory the manager never
+        // opened. The binary test puts a real link in the path.
+        assert_eq!(
+            absolute_lexical(Path::new("/a/b/./c/../.agentctl")),
+            PathBuf::from("/a/b/c/../.agentctl")
+        );
+        assert_eq!(absolute_lexical(Path::new("/")), PathBuf::from("/"));
+        assert_eq!(
+            json_failure(&Failure::Usage("nope".to_owned())),
+            Some(("nope".to_owned(), 2))
+        );
+        assert_eq!(
+            json_failure(&Failure::Output(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "x"
+            ))),
+            None
+        );
+        // The error document goes through the same writer as every other
+        // document, so a token quoted in a message is masked there too.
+        let rendered = render_json(
+            &json!({
+                "schema": "agentctl-error/v1",
+                "command": "status",
+                "error": "cannot read archive/lane-17938060650000000000000000000002/agent.json",
+                "exit_code": 75,
+            }),
+            false,
+        )
+        .expect("render");
+        assert!(
+            !rendered.contains("17938060650000000000000000000002"),
+            "{rendered}"
+        );
+        // A read document has no token key to learn from, so its plain
+        // terminal text is shape-scanned. No archive path here, because
+        // one of those needles scans the whole string anyway, and a
+        // commit isn't a token.
+        let token = "17938060650000000000000000000002";
+        let message_id = "17938060650000000000-123";
+        let rendered = render_json(
+            &json!({
+                "schema": "agentctl-read/v1",
+                "name": "lane",
+                "output": "tail",
+                "text": format!(
+                    "token is {token} ok\n--expected-token={token}\nmessage {message_id}\ncommit {}\n",
+                    "a".repeat(40)
+                ),
+            }),
+            false,
+        )
+        .expect("render");
+        assert!(!rendered.contains(token), "{rendered}");
+        // The scan's cost, which the help and the guide now say out
+        // loud: a message id in pane text has a token's shape and the
+        // read document carries no id of its own to protect it, so it
+        // masks too.
+        assert!(!rendered.contains(message_id), "{rendered}");
+        assert!(
+            rendered.contains(&crate::subagents::token_marker(token)),
+            "{rendered}"
+        );
+        assert!(rendered.contains(&"a".repeat(40)), "{rendered}");
+        // Only that document's text: an MCP result carries a whole
+        // rendered document under `text`, and a message id inside it
+        // isn't a token, whatever its shape.
+        let mut mcp = json!({"content": [{"type": "text",
+            "text": "{\"message_id\": \"17938060650000000000-123\"}"}]});
+        let before = mcp.clone();
+        redact_token_value_tree(&mut mcp);
+        assert_eq!(mcp, before);
     }
 
     #[test]
@@ -15897,15 +16880,19 @@ mod tests {
 }
 #[test]
 fn ordinary_session_control_does_not_discover_plugins() {
-    assert!(plugin_discovery_required(&Commands::Capabilities));
+    assert!(plugin_discovery_required(&Commands::Capabilities(
+        CapabilitiesArgs { json: false }
+    )));
     assert!(!plugin_discovery_required(&Commands::List(ListArgs {
         show_argv: false,
         no_probe: false,
+        json: false,
     })));
     assert!(!plugin_discovery_required(&Commands::Status(StatusArgs {
         name: "worker".to_owned(),
         show_argv: false,
         message: None,
+        json: false,
     })));
 }
 

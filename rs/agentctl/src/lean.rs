@@ -1737,7 +1737,11 @@ fn check_agentctl(
     // positional (#3052): `interrupt lane --registry /other` would
     // interrupt, in another team, a lane proved in this one. The registry
     // may stand only before the subcommand, on the terms above; words
-    // after `--` are text, as clap reads them.
+    // after `--` are text, as clap reads them. `-C` needs no check here,
+    // and that depends on it staying top level only: the loop above refuses
+    // it before the subcommand as an option it doesn't know, and clap
+    // refuses it after one, so a lean coordinator can't change into another
+    // team's directory and interrupt a lane it was never proved in.
     for word in arguments {
         if word == "--" {
             break;
@@ -2194,6 +2198,31 @@ mod tests {
         ] {
             allowed(command);
         }
+    }
+
+    #[test]
+    fn changing_directory_is_refused_in_every_spelling() {
+        // `-C` would move the whole command, registry discovery included,
+        // into a directory this policy never proved. It isn't a global
+        // option, so clap itself refuses it after the subcommand (a CLI
+        // test pins that) and this hook has to refuse it before one, in
+        // every spelling clap accepts and beside a registry that is this
+        // agent's own.
+        for command in [
+            "agentctl -C /other interrupt lane-a",
+            "agentctl -C/other interrupt lane-a",
+            "agentctl -C=/other interrupt lane-a",
+            "agentctl --chdir /other interrupt lane-a",
+            "agentctl --chdir=/other interrupt lane-a",
+            "agentctl -C /other status lane-a",
+            "agentctl -C .. send lane-a --queue-only hi",
+            "agentctl --registry /team/.agentctl -C /other status lane-a",
+            "agentctl -C /other --registry /team/.agentctl status lane-a",
+        ] {
+            refused(command);
+        }
+        // The word itself isn't the problem: text after `--` is a prompt.
+        allowed("agentctl send lane-a --queue-only -- -C /other");
     }
 
     #[test]

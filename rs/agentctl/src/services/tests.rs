@@ -61,7 +61,7 @@ struct Tables;
 
 impl OptionTables for Tables {
     fn value_options(&self, path: &[&str]) -> HashSet<String> {
-        let mut names: HashSet<String> = ["registry", "herdr-bin"]
+        let mut names: HashSet<String> = ["registry", "herdr-bin", "chdir"]
             .into_iter()
             .map(str::to_owned)
             .collect();
@@ -900,7 +900,10 @@ fn temporary(label: &str) -> Temporary {
             .as_nanos()
     ));
     fs::create_dir_all(&path).unwrap();
-    Temporary(path)
+    // Discovery names a unit's directory the way a running process
+    // reports it, physically, so a fixture under a linked temporary
+    // directory has to name itself the same way.
+    Temporary(fs::canonicalize(&path).unwrap())
 }
 
 /// Fake release outputs and a snapshot built from them.
@@ -1292,6 +1295,319 @@ fn discovers_only_this_registrys_agentctl_services() {
     let watcher = &services[1];
     assert_eq!(watcher.kind, Kind::Watcher);
     assert_eq!(watcher.state_dir, Some(PathBuf::from("/state/watch")));
+}
+
+#[test]
+fn discovery_resolves_a_units_paths_where_its_chdir_lands() {
+    // A hand-written unit with `-C` and relative paths after it. The
+    // bridge runs against the team's registry and state, so a filtered
+    // listing has to find it there rather than dropping it, and
+    // host-wide turnover mustn't group it under a registry it never
+    // touches or health-check a state directory that isn't its own.
+    // The binary word alone stays against WorkingDirectory, because
+    // systemd resolves the executable before the process changes
+    // directory.
+    let temporary = temporary("chdir");
+    let base = temporary.0.clone();
+    let team = base.join("team");
+    let registry = team.join(".agentctl");
+    fs::create_dir_all(team.join("inner")).unwrap();
+    fs::create_dir_all(&registry).unwrap();
+    let fake = Fake::new(base.join("drop-ins"));
+    fake.add_unit_file(
+        "bridge.service",
+        &format!(
+            "[Service]\nEnvironment=\"AGENTCTL_HOME=plugin-home\" \"HOME={}\"\n\
+             ExecStart=bin/agentctl-old -C team --registry ./.agentctl \
+             --herdr-bin ./bin/herdr chat run --bridge-state state\nWorkingDirectory={}\n",
+            base.join("home").display(),
+            base.display()
+        ),
+    );
+    fake.add_unit_file(
+        "watch.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old -C team/inner -C .. \
+             watch-agents --state-dir watch-state\nWorkingDirectory={}\n",
+            base.display()
+        ),
+    );
+    fake.add_unit_file(
+        "headless.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old --chdir=team run-headless \
+             coordinator\nWorkingDirectory={}\n",
+            base.display()
+        ),
+    );
+    fake.add_unit_file(
+        "restore.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old -C team restore-teams \
+             --config teams.json --registry ./.agentctl --registry other/.agentctl\n\
+             WorkingDirectory={}\n",
+            base.display()
+        ),
+    );
+
+    let (services, unreadable) = discover(&fake, &Tables, &registry).unwrap();
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    let units: Vec<&str> = services
+        .iter()
+        .map(|service| service.unit.as_str())
+        .collect();
+    assert_eq!(
+        units,
+        ["bridge.service", "headless.service", "watch.service"],
+        "the filtered listing lost a service that runs here"
+    );
+    let bridge = &services[0];
+    assert_eq!(bridge.registry, registry);
+    assert_eq!(bridge.bridge_state, Some(team.join("state")));
+    assert_eq!(bridge.directory, team);
+    assert_eq!(bridge.working_directory, base);
+    assert_eq!(bridge.binary, base.join("bin/agentctl-old"));
+    assert_eq!(bridge.plugin_home(), Some(team.join("plugin-home")));
+    assert_eq!(
+        services[1].registry, registry,
+        "the bare default follows -C"
+    );
+    assert_eq!(services[2].state_dir, Some(team.join("watch-state")));
+
+    let (all, _) = discover_all(&fake, &Tables).unwrap();
+    let restore = all
+        .iter()
+        .find(|service| service.unit == "restore.service")
+        .expect("restore-teams discovered");
+    let teams = restore.restore_teams.as_ref().expect("its teams");
+    assert_eq!(teams.configs, [team.join("teams.json")]);
+    assert_eq!(teams.filters, [registry, team.join("other/.agentctl")]);
+}
+
+#[test]
+fn discovery_resolves_the_registry_the_way_the_command_does() {
+    // Folding the `-C` chain into a base only answers where a unit
+    // runs. Which registry it runs against is the real command's
+    // resolution from there: an explicit spelling other than the bare
+    // one, then the unit's own `AGENTCTL_REGISTRY`, then the upward
+    // walk stopping before its home. Joining the bare default onto
+    // the base instead attributed a nested unit to a directory that
+    // doesn't exist and ignored its environment entirely, and the
+    // filtered listing dropped it either way.
+    let temporary = temporary("registry-resolution");
+    let base = temporary.0.clone();
+    let home = base.join("home");
+    let team = home.join("team");
+    let inner = team.join("inner");
+    let registry = team.join(".agentctl");
+    let env_registry = home.join("env-registry");
+    let elsewhere = base.join("elsewhere");
+    for directory in [
+        &registry,
+        &inner,
+        &env_registry,
+        &home.join(".agentctl"),
+        &home.join("lonely/inner"),
+        &base.join(".agentctl"),
+        &elsewhere.join(".agentctl"),
+        &elsewhere.join("sub"),
+    ] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    std::os::unix::fs::symlink(elsewhere.join("sub"), base.join("link")).unwrap();
+    std::os::unix::fs::symlink(&inner, base.join("into")).unwrap();
+    let fake = Fake::new(base.join("drop-ins"));
+    let unit = |name: &str, environment: &str, exec: &str, working: &Path| {
+        fake.add_unit_file(
+            name,
+            &format!(
+                "[Service]\nEnvironment={environment}\nExecStart={exec}\nWorkingDirectory={}\n",
+                working.display()
+            ),
+        );
+    };
+    let own_home = format!("\"HOME={}\"", home.display());
+    let carrying = format!(
+        "\"HOME={}\" \"AGENTCTL_REGISTRY={}\"",
+        home.display(),
+        env_registry.display()
+    );
+    let binary = "/state/bin/agentctl-old";
+    // Nested under the project, in the shapes the old guess missed:
+    // no registry at all, the explicit bare spelling (the unset one),
+    // an empty environment value, and the single-team restore, which
+    // discovers like everything else.
+    unit(
+        "nested.service",
+        &own_home,
+        &format!("{binary} -C team/inner run-headless coordinator"),
+        &home,
+    );
+    unit(
+        "bare.service",
+        &own_home,
+        &format!("{binary} -C team/inner --registry .agentctl watch"),
+        &home,
+    );
+    unit(
+        "env-empty.service",
+        &format!("\"HOME={}\" \"AGENTCTL_REGISTRY=\"", home.display()),
+        &format!("{binary} -C team/inner watch-agents"),
+        &home,
+    );
+    unit(
+        "restore.service",
+        &own_home,
+        &format!("{binary} -C team/inner restore"),
+        &home,
+    );
+    // The unit's own environment wins over the walk, absolute or
+    // relative to where the command runs, and a script's assignment
+    // is that environment too, over `Environment=` and empty included.
+    unit(
+        "env.service",
+        &carrying,
+        &format!("{binary} -C team/inner watch-agents"),
+        &home,
+    );
+    unit(
+        "env-relative.service",
+        &format!(
+            "\"HOME={}\" \"AGENTCTL_REGISTRY=../../env-registry\"",
+            home.display()
+        ),
+        &format!("{binary} -C team/inner run-headless coordinator"),
+        &home,
+    );
+    unit("script-set.service", &own_home, &format!("/bin/sh -c \"AGENTCTL_REGISTRY={} exec {binary} -C team/inner run-headless coordinator\"", env_registry.display()), &home);
+    unit("script.service", &carrying, &format!("/bin/sh -c \"AGENTCTL_REGISTRY= exec {binary} -C team/inner run-headless coordinator\""), &home);
+    // An explicit spelling beats the environment, the walk stops
+    // before the unit's home (whose `.agentctl` is the plugin home,
+    // with a decoy above it), and a unit whose home is empty checks
+    // only where it stands.
+    unit(
+        "explicit.service",
+        &carrying,
+        &format!("{binary} -C team/inner --registry ./.agentctl watch-agents"),
+        &home,
+    );
+    unit(
+        "lonely.service",
+        "\"HOME=../..\"",
+        &format!("{binary} -C lonely/inner run-headless coordinator"),
+        &home,
+    );
+    unit(
+        "no-home.service",
+        "\"HOME=\"",
+        &format!("{binary} -C team/inner run-headless coordinator"),
+        &home,
+    );
+    // The kernel's reading, not a lexical one. `-C link -C ..` lands
+    // beside the link's target, a link into the project walks up the
+    // project rather than the tree holding the link, and a `..` in an
+    // argument path stays as written.
+    unit(
+        "link.service",
+        &own_home,
+        &format!("{binary} -C link -C .. watch-agents --state-dir state"),
+        &base,
+    );
+    unit(
+        "into.service",
+        &own_home,
+        &format!("{binary} -C into run-headless coordinator"),
+        &base,
+    );
+    unit(
+        "dots.service",
+        &own_home,
+        &format!("{binary} --registry link/../named chat run --bridge-state link/../state"),
+        &base,
+    );
+    // `restore-teams` has no discovery in the real command, so neither
+    // the walk nor the environment may choose a team for it here.
+    unit(
+        "restore-teams.service",
+        &carrying,
+        &format!("{binary} -C team/inner restore-teams --config teams.json --registry .agentctl"),
+        &home,
+    );
+
+    let (services, unreadable) = discover_all(&fake, &Tables).unwrap();
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    let found = |name: &str| {
+        services
+            .iter()
+            .find(|service| service.unit == name)
+            .unwrap_or_else(|| panic!("{name} discovered"))
+    };
+    for (name, expected) in [
+        ("nested.service", &registry),
+        ("bare.service", &registry),
+        ("env-empty.service", &registry),
+        ("restore.service", &registry),
+        ("script.service", &registry),
+        ("into.service", &registry),
+        ("env.service", &env_registry),
+        ("script-set.service", &env_registry),
+    ] {
+        assert_eq!(&found(name).registry, expected, "{name}");
+    }
+    assert_eq!(
+        found("env-relative.service").registry,
+        inner.join("../../env-registry")
+    );
+    assert_eq!(found("explicit.service").registry, inner.join(".agentctl"));
+    assert_eq!(
+        found("lonely.service").registry,
+        home.join("lonely/inner/.agentctl")
+    );
+    assert_eq!(found("no-home.service").registry, inner.join(".agentctl"));
+    assert_eq!(found("link.service").directory, elsewhere);
+    assert_eq!(found("link.service").registry, elsewhere.join(".agentctl"));
+    assert_eq!(
+        found("link.service").state_dir,
+        Some(elsewhere.join("state"))
+    );
+    assert_eq!(found("dots.service").registry, base.join("link/../named"));
+    assert_eq!(
+        found("dots.service").bridge_state,
+        Some(base.join("link/../state"))
+    );
+    let teams = found("restore-teams.service");
+    assert_eq!(teams.registry, inner.join(".agentctl"));
+    let teams = teams.restore_teams.as_ref().expect("its teams");
+    assert_eq!(teams.configs, [inner.join("teams.json")]);
+    assert!(teams.filters.is_empty(), "a bare .agentctl filters nothing");
+
+    // The point of the resolution: a listing for the team's registry
+    // finds every unit that runs against it, and only those.
+    let (filtered, _) = discover(&fake, &Tables, &registry).unwrap();
+    let units: Vec<&str> = filtered
+        .iter()
+        .map(|service| service.unit.as_str())
+        .collect();
+    assert_eq!(
+        units,
+        [
+            "bare.service",
+            "env-empty.service",
+            "into.service",
+            "nested.service",
+            "restore.service",
+            "script.service"
+        ]
+    );
+    // And the `..` a unit spells still matches the directory the kernel
+    // would open, even while that registry doesn't stand.
+    let (dots, _) = discover(&fake, &Tables, &elsewhere.join("named")).unwrap();
+    assert_eq!(
+        dots.iter()
+            .map(|service| service.unit.as_str())
+            .collect::<Vec<_>>(),
+        ["dots.service"]
+    );
 }
 
 #[test]

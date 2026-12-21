@@ -30,6 +30,11 @@ while keeping their terminals available for direct inspection.
    `agentctl userguide` covers the tmux differences (screen-inferred
    status, harness executable lookup, and what stays Herdr-only).
 
+   You don't configure agentctl per command, because it finds the project's
+   `.agentctl` by walking up from where you stand, the way git finds a
+   repository, and `-C DIR` starts that walk somewhere else. `agentctl
+   --help` groups the commands by job if you'd rather browse than read.
+
 2. Start a worker in your project. Choose an accessible model with `--model` if
    the harness default is unsuitable:
 
@@ -39,6 +44,12 @@ while keeping their terminals available for direct inspection.
    agentctl list
    agentctl status reviewer
    ```
+
+   Those defaults are the JSON scripts have always parsed. When you want a
+   versioned document instead, `agentctl list --json`, `status --json`,
+   `doctor --json`, `profiles --json`, `capabilities --json` and
+   `read --json` each carry a schema, and a failure under `--json` answers
+   with one error document beside the message on stderr.
 
    If a running record's harness was killed, preview recovery and resume its
    recorded conversation in a fresh tab. The old queue and quarantine are
