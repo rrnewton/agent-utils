@@ -567,6 +567,9 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
 #: Paths whose named step's dependents also observe the change.
 PATH_DEPENDENTS: dict[str, tuple[str, ...]] = {
     "setup": ("repository.build.rust-launchers",),
+    # Generated guides feed the launcher build, so Rust and cross steps
+    # downstream observe the embed script too.
+    "scripts/embed_userguides.py": ("repository.docs.embedded-userguides",),
     # Both Node scripts were timeline-only, though vibe-talk's builds and
     # farmd's dashboard run them too. The setup steps' dependents cover
     # every with-node22 command in the graph.
