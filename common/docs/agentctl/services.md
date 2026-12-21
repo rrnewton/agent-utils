@@ -65,9 +65,24 @@ A unit is a service of the registry when its single `ExecStart=` command runs
 an agentctl binary, either as the program or as the command of a `sh -c`
 script (after an optional `exec` and variable assignments), and:
 
-- its `--registry` (default `.agentctl`, relative to the unit's
-  `WorkingDirectory=`, which defaults to the user's home) is the same directory
-  as this command's `--registry`;
+- the registry its command resolves is the same directory as this
+  command's `--registry`. Discovery starts at the unit's
+  `WorkingDirectory=` (default the user's home), folds in every top-level
+  `-C` and makes the result physical, the directory a running process
+  reports; from there it runs the command's own resolution, so an
+  explicit `--registry` wins, then the unit's own `AGENTCTL_REGISTRY`,
+  then the upward `.agentctl` walk stopping before its home, and a bare
+  `.agentctl` counts as unset throughout. The environment read is the
+  unit's `Environment=` with its script's assignments over it, and
+  `HOME` falls back to this process's only when the unit names none;
+  environment behind `Environment=` (`EnvironmentFile=`,
+  `UnsetEnvironment=`, `PassEnvironment=`, the manager's own) isn't read,
+  here or elsewhere in discovery. Relative argument paths resolve against
+  that directory with a `..` left as written, because the kernel doesn't
+  fold one lexically, while the binary word stays against
+  `WorkingDirectory=`. `restore-teams` is the exception in the real
+  command and here alike: it has no registry discovery, and its teams come
+  from its teams file and filters;
 - its subcommand is `chat run` with `--bridge-state`, `watch-agents`, or
   `run-headless NAME`.
 

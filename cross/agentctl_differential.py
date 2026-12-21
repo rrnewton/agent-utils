@@ -419,6 +419,96 @@ def _orientation(harness: Harness, report: Report) -> None:
                    all(not (root / "registry").exists() for root in (case.python_root, case.rust_root)),
                    "listing an absent registry created persistent state")
 
+    # CLI slice 1: grouped help, -C, and versioned --json on the core reads, with no renames
+    # and no default-output change. Help text isn't compared across editions (the surfaces
+    # differ), but each edition groups under the same headings, its bare output is its own
+    # --help, and hidden protocol commands stay unlisted.
+    headings = ("Work with an agent:", "Look at what's happening:", "Coordinate:",
+                "Delivery evidence:", "Names and harnesses:", "Operations:", "Recovery:",
+                "Learn more:")
+    bare = harness.invoke(case, ())
+    helped = harness.invoke(case, ("--help",))
+    for edition, plain, explicit in zip(("python", "rust"), bare, helped, strict=True):
+        positions = [explicit.stdout.find(heading) for heading in headings]
+        report.require(f"primary/grouped-help/{edition}",
+                       plain == explicit and explicit.returncode == 0 and not explicit.stderr
+                       and all(position >= 0 for position in positions)
+                       and positions == sorted(positions)
+                       and "-C" in explicit.stdout and "--registry" in explicit.stdout
+                       and "lean-hook" not in explicit.stdout
+                       and "command-guard-hook" not in explicit.stdout,
+                       f"top level isn't grouped as promised: {plain!r} {explicit!r}")
+    _pair(harness, report, case, "primary/empty-list-json", ("list", "--json", *_COMMON))
+    _pair(harness, report, case, "primary/profiles-json", ("profiles", "--cwd", "<ROOT>", "--json"))
+    for edition, outcome in zip(("python", "rust"),
+                                harness.invoke(case, ("capabilities", "--json")), strict=True):
+        value = _json(outcome)
+        report.require(f"primary/capabilities-json/{edition}",
+                       outcome.returncode == 0 and isinstance(value, dict)
+                       and value.get("schema") == "agentctl-capabilities/v1",
+                       f"capabilities --json carries no schema: {outcome!r}")
+    for root in (case.python_root, case.rust_root):
+        (root / "proj" / "inner").mkdir(parents=True)
+        (root / "proj" / ".agentctl").mkdir(mode=0o700)
+    # -C is a real change of directory before discovery, so a nested start finds the project's
+    # registry with no --registry at all; the envelope names the registry that answered.
+    _pair(harness, report, case, "primary/chdir-discovers-registry",
+          ("-C", "proj/inner", "list", "--json", "--herdr-bin", "<HERDR>"))
+    _pair(harness, report, case, "primary/chdir-cumulative",
+          ("-C", "proj", "-C", "inner", "list", "--json", "--herdr-bin", "<HERDR>"))
+    for edition, outcome in zip(("python", "rust"),
+                                harness.invoke(case, ("-C", "missing", "quickstart")), strict=True):
+        report.require(f"primary/chdir-missing/{edition}",
+                       outcome.returncode == 2 and not outcome.stdout
+                       and outcome.stderr == "agentctl: cannot change directory to 'missing': "
+                       "No such file or directory\n",
+                       f"a bad -C wasn't named with exit 2: {outcome!r}")
+    # The change happens before anything else in both editions, as `git -C /nope --help`
+    # has it, so a bad directory is named instead of a help page, a version, or a parse
+    # error about some later word. Exact bytes, because the editions refuse it in the
+    # same sentence.
+    for bad_chdir in (("-C", "missing", "--help"), ("--help", "-C", "missing"),
+                      ("-C", "missing", "--version"), ("-C", "missing", "list", "--help"),
+                      ("-C", "missing", "--bogus", "--herdr-bin", "<HERDR>"),
+                      ("-C", "missing", "--registry")):
+        for edition, outcome in zip(("python", "rust"), harness.invoke(case, bad_chdir), strict=True):
+            report.require(f"primary/chdir-before-parser/{bad_chdir}/{edition}",
+                           outcome.returncode == 2 and not outcome.stdout
+                           and outcome.stderr == "agentctl: cannot change directory to 'missing': "
+                           "No such file or directory\n",
+                           f"a bad -C wasn't named before the parser: {outcome!r}")
+    # A parse-error stop recovery names the registry discovery chooses from where -C
+    # landed, and the Herdr absolute there. The usage prose around it is each parser's
+    # own, so the recovery line itself is what's paired.
+    for edition, outcome in zip(("python", "rust"), harness.invoke(
+            case, ("-C", "proj/inner", "--herdr-bin", "./bin/herdr", "stop", "lane", "--bogus")),
+            strict=True):
+        report.require(f"primary/chdir-stop-recovery/{edition}",
+                       outcome.returncode == 2 and not outcome.stdout
+                       and ("Recovery command: agentctl --registry=<ROOT>/proj/.agentctl "
+                            "--herdr-bin=<ROOT>/proj/inner/bin/herdr doctor\n") in outcome.stderr,
+                       f"the recovery didn't name the discovered registry and Herdr: {outcome!r}")
+    for edition, outcome in zip(("python", "rust"), harness.invoke(
+            case, ("doctor", "--json", *_COMMON)), strict=True):
+        value = _json(outcome)
+        report.require(f"primary/doctor-json/{edition}",
+                       isinstance(value, dict) and value.get("schema") == "agentctl-doctor/v1",
+                       f"doctor --json carries no schema: {outcome!r}")
+    # A runtime failure under --json is one error document on stdout beside the same message
+    # on stderr. The wording is each edition's own (it already differed), so the shape, the
+    # schema and the exit are what's paired here.
+    for edition, outcome in zip(("python", "rust"), harness.invoke(
+            case, ("status", "ghost", "--json", *_COMMON)), strict=True):
+        value = _json(outcome)
+        report.require(f"primary/json-error/{edition}",
+                       outcome.returncode == 75 and isinstance(value, dict)
+                       and value.get("schema") == "agentctl-error/v1"
+                       and value.get("command") == "status"
+                       and value.get("exit_code") == 75
+                       and isinstance(value.get("error"), str) and bool(value["error"])
+                       and outcome.stderr.startswith("agentctl: "),
+                       f"the failure wasn't one error document: {outcome!r}")
+
 
 def _ordering(harness: Harness, report: Report) -> None:
     """#2950 agentctl-tab-ordering-policy: both editions list agents in

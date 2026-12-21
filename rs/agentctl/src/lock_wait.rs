@@ -57,8 +57,9 @@ const AGENT_SUBCOMMANDS: &[&str] = &[
 ];
 
 /// Top-level options that take a value, aliases included (`--state` for
-/// `--registry`). Only these may stand, with their value, before a
-/// subcommand [`agentctl_action`] reports (#2290
+/// `--registry`), with `-C` beside them in [`agentctl_action`]. Only these
+/// may stand, with their value, before a subcommand [`agentctl_action`]
+/// reports (#2290
 /// agentctl-remaining-cmdline-in-output): an option this list does not
 /// name might take a value, and that value must never be mistaken for
 /// the subcommand. A CLI test holds the list to the real parser.
@@ -66,6 +67,7 @@ pub(crate) const TOP_LEVEL_VALUE_OPTIONS: &[&str] = &[
     "--agentcloud-url",
     "--agentcloudctl-bin",
     "--agentterm-bin",
+    "--chdir",
     "--from-session",
     "--herdr-bin",
     "--registry",
@@ -261,7 +263,8 @@ fn parse_arguments(raw: &[u8]) -> Option<Vec<String>> {
 /// prove.
 ///
 /// Fail closed (#2290). Before the subcommand, only the listed top-level
-/// options may stand, a value option with its value in either spelling;
+/// options may stand, a value option with its value in either spelling and
+/// `-C` in any of the three clap accepts (`-C DIR`, `-CDIR`, `-C=DIR`);
 /// any other dashed token ends the derivation, because its value could
 /// be the next token. The subcommand itself must be in [`SUBCOMMANDS`],
 /// so no argument text is ever echoed as one. An agent is derived only
@@ -281,6 +284,15 @@ fn agentctl_action(arguments: &[String]) -> Option<(String, Option<String>)> {
     let mut rest = arguments[1..].iter().map(String::as_str);
     let token = loop {
         let token = rest.next()?;
+        if token == "-C" {
+            rest.next()?;
+            continue;
+        }
+        if token.starts_with("-C") && token.len() > 2 {
+            // `-CDIR` and `-C=DIR` carry the directory in the token, so
+            // there's no following value to mistake for the subcommand.
+            continue;
+        }
         if TOP_LEVEL_VALUE_OPTIONS.contains(&token) {
             rest.next()?;
             continue;
@@ -727,6 +739,41 @@ mod tests {
                 Some(("send".to_owned(), Some("lane".to_owned()))),
                 "{option}"
             );
+        }
+        // `-C` in every spelling clap accepts, repeated as well, so a
+        // holder who changed directory first is still named by its action
+        // and never by the directory.
+        for words in [
+            vec!["agentctl", "-C", sentinel, "send", "lane", "hello"],
+            vec!["agentctl", "-CSENTINEL-private-value", "send", "lane"],
+            vec!["agentctl", "-C=SENTINEL-private-value", "send", "lane"],
+            vec!["agentctl", "--chdir", sentinel, "send", "lane"],
+            vec!["agentctl", "--chdir=SENTINEL-private-value", "send", "lane"],
+            vec!["agentctl", "-C", sentinel, "-C", "sub", "send", "lane"],
+            vec![
+                "agentctl",
+                "-C",
+                sentinel,
+                "--registry",
+                "/r",
+                "send",
+                "lane",
+            ],
+        ] {
+            assert_eq!(
+                agentctl_action(&arguments(&words)),
+                Some(("send".to_owned(), Some("lane".to_owned()))),
+                "{words:?}"
+            );
+        }
+        // A `-C` with nothing after it, or another short option, proves
+        // nothing: clap refuses both shapes, so no holder runs them.
+        for words in [
+            vec!["agentctl", "-C"],
+            vec!["agentctl", "-V", "send", "lane"],
+            vec!["agentctl", "-x", sentinel, "send", "lane"],
+        ] {
+            assert_eq!(agentctl_action(&arguments(&words)), None, "{words:?}");
         }
         assert_eq!(
             agentctl_action(&arguments(&[

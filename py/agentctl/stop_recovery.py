@@ -33,7 +33,7 @@ def stop_refusal_message(
     action = error.recovery_action if isinstance(error, AgentCtlError) else None
     if action is None:
         action = RecoveryAction("doctor")
-    from agentctl.subagents import token_marker, token_matches
+    from agentctl.subagents import printed_herdr_bin, token_marker, token_matches
 
     if ((expected_token is not None
             and not (action.token is not None
@@ -41,7 +41,8 @@ def stop_refusal_message(
             or (expected_record_sha256 is not None
                 and expected_record_sha256 != action.record_sha256)):
         action = RecoveryAction("doctor")
-    argv = ["agentctl", "--registry=" + os.path.abspath(registry), "--herdr-bin=" + herdr_bin]
+    argv = ["agentctl", "--registry=" + os.path.abspath(registry),
+            "--herdr-bin=" + printed_herdr_bin(herdr_bin)]
     if (action.command in ("retire-dead-adoption", "retire-dead-native")
             and action.name and action.token
             and "\0" not in action.name and "\0" not in action.token
@@ -321,6 +322,16 @@ class StopRecoveryParser(argparse.ArgumentParser):
         finally:
             context.active.pop()
 
+    def _stop_registry(self, registry: str) -> str:
+        """The registry a parse-error recovery names; the legacy default stands.
+
+        agentctl's parser overrides this with its real resolution, because
+        its commands discover upward. The legacy command never did, so
+        borrowing that resolution here would name a registry it wouldn't
+        have opened.
+        """
+        return registry
+
     def error(self, message: str) -> NoReturn:
         """Retain argparse's usage and status, adding advice for a parsed stop."""
         namespace = self._context.namespace()
@@ -331,5 +342,5 @@ class StopRecoveryParser(argparse.ArgumentParser):
         self.print_usage(sys.stderr)
         self.exit(2, stop_refusal_message(
             ValueError(message), prefix=f"{self.prog}: error",
-            registry=str(registry), herdr_bin=str(herdr_bin),
+            registry=self._stop_registry(str(registry)), herdr_bin=str(herdr_bin),
         ) + "\n")

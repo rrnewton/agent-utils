@@ -1,8 +1,8 @@
 //! Finding a registry's long-running agentctl services among the user's systemd units.
 //!
 //! A unit is one of them when its single `ExecStart=` command runs an agentctl binary (directly,
-//! or as the command of a `sh -c` script, after an optional `exec`) whose `--registry` resolves to
-//! this registry, with the subcommand `chat run`, `watch-agents`, or `run-headless NAME`.
+//! or as the command of a `sh -c` script, after an optional `exec`) whose registry, resolved the
+//! way the command itself resolves it, is this registry, with a long-running subcommand.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -97,6 +97,14 @@ pub struct Service {
     pub environment: Vec<(String, String)>,
     /// The unit's working directory.
     pub working_directory: PathBuf,
+    /// Where the command itself runs: the working directory with every
+    /// top-level `-C` in its arguments folded in, in order, and made
+    /// physical where it stands, because that's the directory a
+    /// running process reports. Argument paths and anything a health
+    /// check replays name this directory, while the binary word stays
+    /// against the working directory, because systemd resolves the
+    /// executable before the process changes directory.
+    pub directory: PathBuf,
     /// The registry, resolved.
     pub registry: PathBuf,
     /// `chat run --bridge-state`, through a link this user owns,
@@ -123,10 +131,10 @@ pub struct Service {
 
 /// A `restore-teams` unit's own naming of the teams it restores:
 /// its `--config` teams file and its repeated `--registry` filters,
-/// both resolved against the unit's working directory. The standard
+/// both resolved against the directory the command runs in. The standard
 /// installed unit (`install-units --teams-config`) names no registry
 /// at all, so [`Service::registry`] for it is only the `.agentctl`
-/// default under its working directory and proves nothing about
+/// default under that directory and proves nothing about
 /// whose boot it owns; [`RestoreTeamsUnit::registries`] is the proof.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RestoreTeamsUnit {
@@ -232,7 +240,7 @@ impl Service {
         }
         self.env(crate::plugins::AGENTCTL_HOME_ENV)
             .filter(|home| !home.is_empty())
-            .map(PathBuf::from)
+            .map(|home| resolve_against(&self.directory, home))
             .or_else(|| self.home().map(|home| home.join(".agentctl")))
     }
 
@@ -312,9 +320,34 @@ pub fn normalize(path: &Path) -> PathBuf {
 }
 
 /// The path a registry argument names, the same file whichever way it was spelled.
+/// A registry that doesn't stand still gets the kernel's reading of the
+/// links that do, so `link/../named` doesn't collapse to a directory
+/// beside the link just because `named` is missing.
 #[must_use]
 pub fn registry_identity(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| normalize(path))
+    std::fs::canonicalize(path).unwrap_or_else(|_| crate::chat_lookup::resolved_lexical(path))
+}
+
+/// `value` as an absolute path against `base`, unless it's already one.
+pub(super) fn resolve_against(base: &Path, value: &str) -> PathBuf {
+    resolve_path_against(base, Path::new(value))
+}
+
+/// [`resolve_against`] for a path the registry resolver already chose.
+/// A `..` stays as written: the kernel doesn't fold one lexically, so
+/// `link/../reg` names a directory beside the link's target, and the
+/// command opens it by that spelling. Only a `.` goes, since it names
+/// the same directory either way.
+fn resolve_path_against(base: &Path, path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    joined
+        .components()
+        .filter(|component| *component != Component::CurDir)
+        .collect()
 }
 
 /// Read one unit; `Ok(None)` when it is not an agentctl service of `registry`.
@@ -386,7 +419,7 @@ pub fn read_service_any(
         }
         Some(context)
     };
-    let Some((site, binary_word, args, log)) = locate(&exec)? else {
+    let Some((site, binary_word, args, log, assignments)) = locate(&exec)? else {
         return Ok(None);
     };
     let home = environment
@@ -414,23 +447,105 @@ pub fn read_service_any(
     let Some(kind) = reading.kind else {
         return Ok(None);
     };
-    let base = working_directory.clone();
-    let resolve = |value: &str| {
+    // The cross guard's own move: the `-C` chain folds into the base
+    // for argument paths, each directory relative to the one before
+    // it. A unit somebody wrote as `agentctl -C /team --registry
+    // ./.agentctl chat run --bridge-state state`, with
+    // `WorkingDirectory=/`, runs against `/team/.agentctl` and
+    // `/team/state`, and discovery has to attribute it there rather
+    // than dropping it from a filtered listing or grouping it under a
+    // registry it never touches.
+    let mut directory = working_directory.clone();
+    for value in &reading.chdir {
         let path = PathBuf::from(value);
-        normalize(&if path.is_absolute() {
+        directory = if path.is_absolute() {
             path
         } else {
-            base.join(path)
-        })
+            directory.join(path)
+        };
+    }
+    // A running process reports a physical working directory, so the
+    // command's own registry walk starts there too: `-C link -C ..`
+    // lands beside the link's target, and a link into another project
+    // walks up that project's tree, not the tree holding the link. A
+    // directory that doesn't stand can't be entered at all, so its
+    // lexical spelling is all discovery can name it by.
+    let directory = if directory.is_absolute() {
+        std::fs::canonicalize(&directory).unwrap_or_else(|_| normalize(&directory))
+    } else {
+        // systemd wants an absolute WorkingDirectory, and a relative
+        // one can't be made physical without borrowing this process's
+        // own directory, which isn't the unit's.
+        normalize(&directory)
     };
-    let service_registry = resolve(reading.registry.as_deref().unwrap_or(".agentctl"));
+    let resolve = |value: &str| resolve_against(&directory, value);
+    let service_registry = if reading.path == ["restore-teams"] {
+        // `restore-teams` deliberately has no registry discovery in the
+        // real command either: a bare `.agentctl` there stays "no
+        // filter", and the teams it restores come from its teams file
+        // and filters below, never from this default.
+        resolve(reading.registry.as_deref().unwrap_or(".agentctl"))
+    } else {
+        // The real entry point's resolution, not the bare default
+        // joined onto the directory. A unit nested under its project
+        // runs against the registry above it, one carrying
+        // `AGENTCTL_REGISTRY` runs against that, and an explicit bare
+        // `.agentctl` is the unset spelling in both places. The
+        // environment is the unit's own — an assignment in its script
+        // over its `Environment=`, with `HOME` falling back to this
+        // process's only when the unit names none — because this
+        // process's `AGENTCTL_REGISTRY` mustn't steer somebody else's
+        // unit. Environment that arrives behind `Environment=`
+        // (`EnvironmentFile=`, `UnsetEnvironment=`, `PassEnvironment=`,
+        // the manager's own) isn't read here, as it isn't elsewhere in
+        // discovery.
+        let own = |name: &str| {
+            assignments
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .or_else(|| environment.iter().find(|(key, _)| key == name))
+                .map(|(_, value)| value.as_str())
+        };
+        let registry_home = match own("HOME") {
+            Some(home) if !home.is_empty() => Some(resolve(home)),
+            Some(_) => None,
+            None => std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| resolve_path_against(&directory, Path::new(&home))),
+        };
+        let given = Path::new(reading.registry.as_deref().unwrap_or(".agentctl"));
+        let carried = own(crate::chat_lookup::REGISTRY_VARIABLE);
+        let chosen = crate::chat_lookup::resolve_registry_from(
+            &directory,
+            given,
+            carried,
+            registry_home.as_deref(),
+        );
+        // A registry the walk found is already built from the
+        // directory. The resolver leaves an explicit or environment
+        // registry as written, and the bare default standing when no
+        // ancestor has one; those are relative to where the command
+        // runs.
+        if given == Path::new(".agentctl")
+            && carried.is_none_or(str::is_empty)
+            && chosen != Path::new(".agentctl")
+        {
+            chosen
+        } else {
+            resolve_path_against(&directory, &chosen)
+        }
+    };
     if let Some(registry) = registry {
         if registry_identity(&service_registry) != registry_identity(registry) {
             return Ok(None);
         }
     }
     let binary = if binary_word.contains('/') {
-        resolve(&binary_word)
+        // Systemd resolves the executable before the process changes
+        // directory, so the binary word alone stays against the
+        // working directory.
+        resolve_against(&working_directory, &binary_word)
     } else {
         let path = environment
             .iter()
@@ -477,6 +592,12 @@ pub fn read_service_any(
             filters,
         }
     });
+    // Resolved before the literal, since `resolve` borrows the directory
+    // the literal moves.
+    let bridge_state = reading
+        .bridge_state
+        .as_deref()
+        .map(|value| crate::chat_lookup::follow_own_link(&resolve(value)));
     Ok(Some(Service {
         unit: state.id.clone(),
         kind,
@@ -490,11 +611,9 @@ pub fn read_service_any(
         args,
         environment,
         working_directory,
+        directory,
         registry: service_registry,
-        bridge_state: reading
-            .bridge_state
-            .as_deref()
-            .map(|value| crate::chat_lookup::follow_own_link(&resolve(value))),
+        bridge_state,
         state_dir,
         agent: reading.agent,
         log,
@@ -503,7 +622,18 @@ pub fn read_service_any(
     }))
 }
 
-type Located = (BinarySite, String, Vec<String>, Option<String>);
+/// The binary's site, word and arguments, the script's redirection, and
+/// the variable assignments a `sh -c` script sets before the command.
+/// Those assignments are part of the unit's own environment, so a
+/// script that sets `AGENTCTL_REGISTRY` itself steers the command the
+/// same way `Environment=` does.
+type Located = (
+    BinarySite,
+    String,
+    Vec<String>,
+    Option<String>,
+    Vec<(String, String)>,
+);
 
 /// Find the agentctl binary in a command, its arguments, and a script's redirection.
 fn locate(exec: &ExecCommand) -> Result<Option<Located>, ReportedError> {
@@ -514,6 +644,7 @@ fn locate(exec: &ExecCommand) -> Result<Option<Located>, ReportedError> {
             argv[0].clone(),
             argv[1..].to_vec(),
             None,
+            Vec::new(),
         )));
     }
     if !is_shell(&argv[0]) || argv.len() < 3 {
@@ -535,10 +666,15 @@ fn locate(exec: &ExecCommand) -> Result<Option<Located>, ReportedError> {
         Err(_) => return Ok(None),
     };
     let mut index = 0;
+    let mut assignments = Vec::new();
     while index < words.len()
         && !words[index].operator
         && (words[index].text == "exec" || is_assignment(&words[index].text))
     {
+        if is_assignment(&words[index].text) {
+            let (name, value) = words[index].text.split_once('=').expect("an assignment");
+            assignments.push((name.to_owned(), value.to_owned()));
+        }
         index += 1;
     }
     let Some(command) = words.get(index).filter(|word| !word.operator) else {
@@ -579,11 +715,13 @@ fn locate(exec: &ExecCommand) -> Result<Option<Located>, ReportedError> {
         command.text.clone(),
         args,
         log,
+        assignments,
     )))
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Reading {
+    chdir: Vec<String>,
     kind: Option<Kind>,
     path: Vec<String>,
     registry: Option<String>,
@@ -623,6 +761,28 @@ fn read_arguments(args: &[String], tables: &dyn OptionTables) -> Reading {
                 }
                 None => Some((long.to_owned(), None)),
             }
+        } else if path.is_empty() && positionals.is_empty() && word.starts_with("-C") {
+            // The one short top-level option, so the real option tables
+            // can't name it. Its directory is the next word, or it rides
+            // in the token as `-CDIR`/`-C=DIR`, and a unit somebody
+            // wrote with `-C` shouldn't lose its subcommand to it. The
+            // chain survives into the reading rather than being skipped,
+            // because the caller resolves every argument path against
+            // where it lands. `--chdir` arrives through the tables like
+            // any other long option.
+            if word == "-C" {
+                if let Some(directory) = args.get(index) {
+                    reading.chdir.push(directory.clone());
+                }
+                index += 1;
+            } else {
+                reading.chdir.push(
+                    word.strip_prefix("-C=")
+                        .unwrap_or_else(|| &word[2..])
+                        .to_owned(),
+                );
+            }
+            None
         } else if word.starts_with('-') && word.len() > 1 {
             None
         } else {
@@ -654,7 +814,9 @@ fn read_arguments(args: &[String], tables: &dyn OptionTables) -> Reading {
             // `--bridge-state`), not the registry. Only inside `chat run`
             // does it mean that; before the subcommand it is the
             // `--registry` alias.
-            if name == "state" && path.as_slice() == ["chat", "run"] {
+            if name == "chdir" && path.is_empty() && positionals.is_empty() {
+                reading.chdir.push(value);
+            } else if name == "state" && path.as_slice() == ["chat", "run"] {
                 reading.bridge_state = Some(value);
             } else {
                 match tables.canonical(&name).as_str() {
@@ -739,10 +901,11 @@ mod tests {
 
     impl OptionTables for Tables {
         fn value_options(&self, path: &[&str]) -> HashSet<String> {
-            let mut names: HashSet<String> = ["registry", "state", "herdr-bin", "term-backend"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let mut names: HashSet<String> =
+                ["registry", "state", "herdr-bin", "term-backend", "chdir"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
             let extra: &[&str] = match path {
                 ["chat", "run"] | ["chat"] => &["bridge-state", "config"],
                 ["watch-agents"] => &["state-dir", "interval", "stall-minutes", "coordinator"],
@@ -784,6 +947,43 @@ mod tests {
         );
         assert_eq!(headless.kind, Some(Kind::Headless));
         assert_eq!(headless.agent.as_deref(), Some("coordinator"));
+    }
+
+    #[test]
+    fn a_chdir_before_the_subcommand_does_not_hide_the_service() {
+        // The chain survives in order, in every spelling, because an
+        // absolute registry is the one shape that can't show what
+        // skipping it does to the relative paths after it.
+        for (prefix, chdir) in [
+            ("-C /team", vec!["/team"]),
+            ("-C/team", vec!["/team"]),
+            ("-C=/team", vec!["/team"]),
+            ("--chdir /team", vec!["/team"]),
+            ("--chdir=/team", vec!["/team"]),
+            ("-C /team -C sub", vec!["/team", "sub"]),
+            ("--registry ./.agentctl -C /team", vec!["/team"]),
+        ] {
+            let reading = read_arguments(
+                &words(&format!(
+                    "{prefix} --registry ./.agentctl chat run --bridge-state state"
+                )),
+                &Tables,
+            );
+            assert_eq!(reading.kind, Some(Kind::Bridge), "{prefix}");
+            assert_eq!(reading.chdir, chdir, "{prefix}");
+            assert_eq!(reading.registry.as_deref(), Some("./.agentctl"), "{prefix}");
+            assert_eq!(reading.bridge_state.as_deref(), Some("state"), "{prefix}");
+        }
+        // The directory itself is never the subcommand, and one after
+        // the subcommand isn't a directory change at all, since the real
+        // command refuses it there.
+        let spelled = read_arguments(&words("-C watch-agents chat run"), &Tables);
+        assert_eq!(spelled.kind, None);
+        let late = read_arguments(
+            &words("chat run -C /other --chdir=/other --bridge-state /s"),
+            &Tables,
+        );
+        assert!(late.chdir.is_empty(), "{late:?}");
     }
 
     #[test]
@@ -853,10 +1053,11 @@ mod tests {
                     .into(),
             ],
         };
-        let (site, word, args, log) = locate(&exec).unwrap().unwrap();
+        let (site, word, args, log, assignments) = locate(&exec).unwrap().unwrap();
         assert_eq!(word, "/s/bin/agentctl-92f81d81");
         assert_eq!(args, words("--registry /r watch-agents"));
         assert_eq!(log.as_deref(), Some("2>>/s/logs/watch.log"));
+        assert!(assignments.is_empty());
         let BinarySite::Script { start, end, .. } = site else {
             panic!("expected a script site");
         };

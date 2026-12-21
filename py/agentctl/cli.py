@@ -6,7 +6,9 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
+import textwrap
 from collections.abc import Mapping, Sequence
 from importlib.resources import files
 from pathlib import Path
@@ -118,6 +120,173 @@ def _shown(result: object, args: argparse.Namespace) -> object:
     return result if getattr(args, "show_tokens", False) else redact_token_values(result)
 
 
+#: The core reads that take --json, each of them declaring the flag itself.
+#: It isn't a global, because a global would also have to mean something on
+#: every command that prints text or serves a protocol. The other edition
+#: has a few more of these; the ones here are the reads both editions share.
+_JSON_COMMANDS = frozenset(("capabilities", "profiles", "list", "status", "doctor", "read"))
+
+
+def _json_argument(parser: argparse.ArgumentParser, document: str) -> None:
+    parser.add_argument("--json", action="store_true",
+        help=f"print {document} as one versioned JSON document, and print a runtime failure as an "
+             "agentctl-error/v1 document on stdout beside the usual message on stderr "
+             "(default: the output this command has always printed)")
+
+
+def _json_requested(args: argparse.Namespace) -> bool:
+    return getattr(args, "command", None) in _JSON_COMMANDS and bool(getattr(args, "json", False))
+
+
+def _print_json_error(args: argparse.Namespace, message: str, exit_code: int) -> None:
+    """Print one runtime failure as the JSON a --json caller asked for.
+
+    The caller still gets the same message on stderr and the same exit
+    code, so asking for JSON adds the document without hiding the words a
+    person at a terminal needs. A document that exits nonzero on its own
+    terms -- an unclean doctor report, a list with an unreadable row, a
+    receipt answered by outcome -- never reaches here, because those
+    commands return their code rather than raise.
+    """
+    try:
+        print(json.dumps(_shown({
+            "schema": "agentctl-error/v1", "command": args.command,
+            "error": message, "exit_code": exit_code,
+        }, args), indent=2, sort_keys=True))
+    except BrokenPipeError:
+        pass  # the pipe went away under the document; stderr still answers
+    print(f"agentctl: {message}", file=sys.stderr)
+
+
+#: How the top level groups its commands. Names and headings only: every
+#: summary comes from the parser, so the listing can't drift from the help
+#: a command prints for itself. The headings and their order match the
+#: other edition's, over the commands this one registers; its Rust-only
+#: stubs stay where they'd belong. A test holds this table against the
+#: parser exactly, which is what keeps the next command from landing in
+#: no group.
+_HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Work with an agent", (
+        "start", "send", "replace", "stop", "attach", "adopt", "revive", "restart",
+        "drain", "pause", "resume",
+    )),
+    ("Look at what's happening", (
+        "list", "status", "read", "wait", "doctor", "tree", "capabilities",
+    )),
+    ("Coordinate", (
+        "chat", "hold", "profiles", "coordinator", "manage", "delegate", "org",
+        "purpose", "set", "progress",
+    )),
+    ("Delivery evidence", ("receipt", "prompts", "answer")),
+    ("Names and harnesses", (
+        "rename", "alias", "anchor", "promote", "move", "goal", "set-effort",
+        "set-model", "bind-session", "bind-profile", "attach-self", "skill", "mcp",
+    )),
+    ("Operations", (
+        "watch", "watch-agents", "install-units", "redact", "kill-pid", "migrate",
+        "migrate-layout",
+    )),
+    ("Recovery", ("restore", "restore-teams", "reset", "repair")),
+    ("Learn more", ("quickstart", "userguide")),
+)
+
+_HELP_WIDTH = 100
+_HELP_SUMMARY_LIMIT = 160
+
+
+def _help_summary(text: str) -> str:
+    """A command's one-line summary: its help's first sentence, capped.
+
+    Several first sentences run to a paragraph, and a listing that printed
+    them whole wouldn't be one anybody scans. The command's own help keeps
+    every word.
+    """
+    collapsed = " ".join(text.split())
+    sentence = collapsed
+    for match in re.finditer(r"[.!?](?:\))?(?=\s|$)", collapsed):
+        if match.start() and collapsed[match.start() - 1] == ".":
+            continue  # an ellipsis, as in NAME..., doesn't end the sentence
+        sentence = collapsed[:match.end()]
+        break
+    if len(sentence) <= _HELP_SUMMARY_LIMIT:
+        return sentence
+    return sentence[:_HELP_SUMMARY_LIMIT - 3].rsplit(" ", 1)[0].rstrip(" ,;:(--") + "..."
+
+
+def _help_entry(label: str, text: str) -> str:
+    prefix = f"  {label:<20}"
+    return "\n".join(textwrap.wrap(
+        text, width=_HELP_WIDTH, initial_indent=prefix,
+        subsequent_indent=" " * len(prefix),
+        break_long_words=False, break_on_hyphens=False,
+    ))
+
+
+class _AgentctlParser(StopRecoveryParser):
+    """The root parser, whose help groups the commands it actually parses.
+
+    argparse can't group subparsers, so the root renders its own top level
+    from its subparser action and from _HELP_GROUPS. This class is also the
+    class of every child, because argparse defaults parser_class to type
+    (self), so the grouping keys off an explicit root marker that only the
+    parser parser() builds carries. A child's help is argparse's, unchanged.
+    """
+
+    _agentctl_root = False
+
+    def _stop_registry(self, registry: str) -> str:
+        # `-C` already ran, so this is the real entry point's resolution
+        # from the directory the command runs in: an explicit spelling,
+        # then the environment, then the upward walk. Joining the bare
+        # default onto the working directory would name a `.agentctl`
+        # discovery never chose, and the recovery promises an exact
+        # command or none at all.
+        return resolve_registry(registry)
+
+    def format_help(self) -> str:
+        if not self._agentctl_root:
+            return super().format_help()
+        commands = next(
+            action for action in self._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        summaries = {
+            choice.dest: _help_summary(choice.help or "")
+            for choice in commands._choices_actions
+            if choice.help != argparse.SUPPRESS
+        }
+        options = {
+            action.dest: action for action in self._actions if action.option_strings
+        }
+        lines = [
+            f"usage: {self.prog} [-h] [-C DIR]... [--version] [COMMAND ...]",
+            "",
+            *textwrap.wrap(self.description or "", width=_HELP_WIDTH),
+        ]
+        for heading, names in _HELP_GROUPS:
+            lines += ["", f"{heading}:"]
+            lines += [_help_entry(name, summaries[name]) for name in names]
+        lines += ["", "Options:"]
+        for dest in ("chdir", "help", "version"):
+            action = options[dest]
+            label = ", ".join(action.option_strings)
+            if isinstance(action.metavar, str):
+                label += f" {action.metavar}"
+            lines.append(_help_entry(label, " ".join((action.help or "").split())))
+        lines += ["", *textwrap.wrap(
+            "--registry and the other options every command shares are documented in each "
+            "command's help (agentctl list --help, for example), and they work before or "
+            "after the command. Without --registry or $AGENTCTL_REGISTRY, agentctl looks "
+            "for .agentctl in the working directory and each directory above it, stopping "
+            "before your home directory, so a command inside a project finds that "
+            "project's registry.",
+            width=_HELP_WIDTH,
+        )]
+        if self.epilog:
+            lines += ["", self.epilog]
+        return "\n".join(lines) + "\n"
+
+
 def _message(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group()
     group.add_argument("text", nargs="?", metavar="TEXT", help="literal instruction text; quote spaces and shell characters")
@@ -159,13 +328,29 @@ def _environment_entry(value: str) -> str:
 
 def parser() -> argparse.ArgumentParser:
     """Build real subcommands with operation-specific options and examples."""
-    root = StopRecoveryParser(prog="agentctl", allow_abbrev=False,
+    root = _AgentctlParser(prog="agentctl", allow_abbrev=False,
         description="Start persistent coding agents, delegate follow-up work, and keep their terminals accessible.",
         epilog=("Start here: agentctl quickstart\n"
             "Examples:\n"
             "  agentctl start reviewer --cwd . --brief 'Review the current changes'\n"
             "  agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex"),
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    root._agentctl_root = True
+    # Top level only, never in _common: -C changes which registry every
+    # later relative path reaches, so it stays in the one position a
+    # reader of the command line can see before the command, the way the
+    # other edition keeps it out of its globals. main() takes it out of
+    # the prefix and changes directory before anything resolves a path;
+    # it's declared here so the help names it and a misplaced one is an
+    # ordinary usage error.
+    root.add_argument("-C", "--chdir", action="append", default=[], metavar="DIR",
+        help="change to DIR before running the command, as git -C does; repeatable, with each "
+             "DIR taken from the one before it, so registry discovery and every relative path "
+             "start there. Only before the command, and a DIR that can't be entered is named "
+             "with exit 2, before --help, --version or a parse error about some later word; a word "
+             "the prefix scan can't place ahead of it (an unknown option, a value that's missing, "
+             "a --, or a combined short like -hC) leaves the whole line to the parser, which may "
+             "answer first there (default: the working directory)")
     _common(root)
     root.add_argument("--version", action="version", version=f"agentctl {__version__}")
     root.add_argument("--userguide", action="store_true", help="print the complete installed guide and exit")
@@ -429,17 +614,25 @@ def parser() -> argparse.ArgumentParser:
         help="report as --archived-native-sessions and fill only appliable exactly-one matches into the existing native_session field (explicit registry write; stale-registration, turn-runner, and pending-revive rows stay report-only)")
     doctor.add_argument("--show-full-session-ids", action="store_true",
         help="report as --archived-native-sessions, showing full session ids instead of truncated fingerprints")
+    _json_argument(doctor, "the report with schema agentctl-doctor/v1, or "
+                   "agentctl-doctor-archived-native-sessions/v1 for an archived-session report")
     list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. Every row also carries unchecked_bridges (#3085), the journal-bearing bridges the ordering could not judge; where no row stands, stderr names each one. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
     list_command.add_argument("--no-probe", action="store_true",
         help="skip the live probe of every agent: print each agent's registry record only, with no Herdr call (record-only rows carry no live status fields)")
-    command("capabilities", "Show the adapters and services available in this installation.", "agentctl capabilities")
+    _json_argument(list_command, "schema agentctl-list/v1, the resolved registry that answered, "
+                   "and the same rows under agents")
+    capabilities = command("capabilities",
+        "Show the adapters and services available in this installation.", "agentctl capabilities")
+    _json_argument(capabilities, "the same object with schema agentctl-capabilities/v1")
     status_command = command("status", "Inspect saved identity, runtime state, and supported operations. The report carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl status reviewer", named=True)
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
         help="print only the definite state of this queued prompt (what the Rust edition's `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
+    _json_argument(status_command, "the status with schema agentctl-status/v1 in place of the "
+                   "record's storage schema, or a --message receipt with agentctl-receipt/v1")
     send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host. Every prompt opens with its sender header: a message starting with / is delivered as attributed text unless sent with --raw-slash by a positively proven sender (the Rust edition only; this edition refuses --raw-slash) (#2838).",
         "agentctl send reviewer 'Please check the cancellation path too'", named=True)
     _message(send)
@@ -474,6 +667,10 @@ def parser() -> argparse.ArgumentParser:
     read.add_argument("--output", choices=("tail", "all", "last", "since_turn"), default="tail",
         help="output boundary; last and since_turn require headless transcripts (default: tail)")
     read.add_argument("--since-turn", type=_bounded_uint, metavar="NUMBER", help="first included turn; requires --output since_turn")
+    _json_argument(read, "schema agentctl-read/v1, the name, the --output value, and the text "
+                   "under text, with token-shaped strings in it masked unless --show-tokens is "
+                   "given; a message id sitting in pane text has that shape and the document "
+                   "carries no id of its own to protect it, so it masks too")
     wait = command("wait", "Wait for readiness; readiness does not mean the goal is complete.",
         "agentctl wait reviewer --timeout 60", named=True)
     wait.add_argument("--timeout", type=_ascii_float, default=900.0, metavar="SECONDS", help="readiness deadline (default: 900 seconds)")
@@ -757,6 +954,7 @@ def parser() -> argparse.ArgumentParser:
     profiles.add_argument("--cwd", default=".", metavar="DIR",
         help="project directory containing .agentctl/profiles.json (default: current directory); "
              "when it has none, the profiles.json beside a registry named .agentctl is listed")
+    _json_argument(profiles, "the same listing with schema agentctl-profiles-listing/v1")
     skill = commands.add_parser("skill", help="Install the bundled agentctl harness skill.",
         description="Install the bundled agentctl harness skill.", allow_abbrev=False)
     root.share_stop_context(skill)
@@ -811,6 +1009,86 @@ def _auto_migrate(registry: Path) -> None:
         print(notice, file=sys.stderr)
 
 
+class _ChdirFailure(Exception):
+    """A -C directory the process couldn't enter, named as it was typed."""
+
+
+def _option_like(value: str) -> bool:
+    """Whether argparse would read this token as an option rather than a value.
+
+    There's no negative-number option here, so -1 is a value argparse
+    accepts, and it's a directory this scan has to accept too.
+    """
+    return len(value) > 1 and value.startswith("-") and re.match(r"-\.?\d", value) is None
+
+
+def _apply_chdir_prefix(arguments: list[str]) -> tuple[list[str], int]:
+    """Change directory for every -C before the command, and find the command.
+
+    Chat has its own parser and the Rust-only names are refused before
+    argparse runs, so something has to find the command word by hand, and
+    that scan is where -C belongs: taking it out here means the directory
+    is already changed when chat resolves its default state, when a
+    refusal fires, and when everything else resolves a registry. It's a
+    real change of directory rather than a discovery start, so every
+    relative path agrees, from --registry ./x to a brief file. Repeated
+    -C options accumulate as git's do, each taken from the one before it,
+    and the change happens even for quickstart, because a directory that
+    doesn't exist is worth naming instead of printing a guide from
+    somewhere else.
+
+    The scan knows only what the root parser accepts before the command.
+    --show-tokens is skipped, which it wasn't before, so it no longer hides
+    chat or a Rust-only name from the branches below. Help, --version and
+    --userguide leave the parser in charge of what follows them, and an
+    unknown option, a value that's missing, or a -- ends the scan, so
+    argparse reports those itself. A -C after one of those endings
+    therefore never reaches a command: the parser refuses it, or it was
+    never an option.
+    """
+    value_options = ("--registry", "--state", "--herdr-bin")
+    cleaned: list[str] = []
+    directories: list[str] = []
+    routable = True
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument in value_options or argument in ("-C", "--chdir"):
+            if index + 1 >= len(arguments) or _option_like(arguments[index + 1]):
+                break
+            if argument in ("-C", "--chdir"):
+                directories.append(arguments[index + 1])
+            else:
+                cleaned += arguments[index:index + 2]
+            index += 2
+            continue
+        if argument.startswith("--chdir="):
+            directories.append(argument[len("--chdir="):])
+        elif argument.startswith("-C="):
+            directories.append(argument[len("-C="):])
+        elif argument.startswith("-C") and len(argument) > 2:
+            directories.append(argument[2:])
+        elif any(argument.startswith(option + "=") for option in value_options):
+            cleaned.append(argument)
+        elif argument == "--show-tokens":
+            cleaned.append(argument)
+        elif argument in ("-h", "--help", "--version", "--userguide"):
+            routable = False
+            cleaned.append(argument)
+        else:
+            break
+        index += 1
+    rest = arguments[index:]
+    for directory in directories:
+        try:
+            os.chdir(directory)
+        except (OSError, ValueError) as exc:
+            reason = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+            raise _ChdirFailure(
+                f"cannot change directory to '{directory}': {reason}") from exc
+    return cleaned + rest, len(cleaned) if routable else len(cleaned) + len(rest)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the unified interface with explicit outcome exit statuses."""
     if os.environ.pop("AGENTCTL_RELAY_HOST", None):
@@ -818,15 +1096,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return relay.host_entry()
     arguments = list(sys.argv[1:] if argv is None else argv)
-    command_index = 0
-    while command_index < len(arguments):
-        argument = arguments[command_index]
-        if argument in ("--registry", "--state", "--herdr-bin"):
-            command_index += 2
-        elif any(argument.startswith(option + "=") for option in ("--registry", "--state", "--herdr-bin")):
-            command_index += 1
-        else:
-            break
+    try:
+        arguments, command_index = _apply_chdir_prefix(arguments)
+    except _ChdirFailure as exc:
+        print(f"agentctl: {exc}", file=sys.stderr)
+        return 2
     if command_index < len(arguments) and arguments[command_index] == "chat":
         settings = argparse.ArgumentParser(prog="agentctl", add_help=False, allow_abbrev=False)
         _common(settings)
@@ -884,21 +1158,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command is None:
         root.print_help()
         return 0
-    if args.command == "capabilities":
-        print(json.dumps({"interactive": {"backends": ["herdr"], "harnesses": ["codex", "claude", "muse"]},
-            "headless": {"backends": ["herdr", "tmux"], "harnesses": ["codex", "agy", "muse"]},
-            "services": ["chat", "mcp"], "registry": args.registry}, indent=2, sort_keys=True))
-        return 0
     if args.command == "mcp":
         from agentctl.mcp import _serve
         return _serve(args.registry, args.herdr_bin)
     try:
+        if args.command == "capabilities":
+            # Inside the try, with the other core reads: --json promises a
+            # failure document, and a command outside it couldn't keep that.
+            document: dict[str, object] = {
+                "interactive": {"backends": ["herdr"], "harnesses": ["codex", "claude", "muse"]},
+                "headless": {"backends": ["herdr", "tmux"], "harnesses": ["codex", "agy", "muse"]},
+                "services": ["chat", "mcp"], "registry": args.registry}
+            # Only the versioned document goes through _shown. That's where
+            # the redaction belongs, and it leaves the default byte for
+            # byte what scripts already parse, registry path included.
+            shown = (_shown({**document, "schema": "agentctl-capabilities/v1"}, args)
+                     if args.json else document)
+            print(json.dumps(shown, indent=2, sort_keys=True))
+            return 0
         if args.command == "profiles":
             config_root = configuration_root(args.cwd, args.registry, absent_ok=True)
             path, profiles, workspace = load_configuration(config_root, absent_ok=True)
-            print(json.dumps({"path": str(path), "workspace": workspace,
-                "profiles": [item.public() for item in profiles.values()]},
-                indent=2, sort_keys=True))
+            listing: dict[str, object] = {"path": str(path), "workspace": workspace,
+                "profiles": [item.public() for item in profiles.values()]}
+            # The file on disk is agentctl-profiles/v1; the listing isn't it.
+            shown_listing = (_shown({**listing, "schema": "agentctl-profiles-listing/v1"}, args)
+                             if args.json else listing)
+            print(json.dumps(shown_listing, indent=2, sort_keys=True))
             return 0
         if args.command == "skill":
             if args.herdr_bin != "herdr" or args.registry != ".agentctl":
@@ -1119,14 +1405,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # No row stands to carry the ordering facts (#3085).
                 for bridge in sessions.unchecked_bridges:
                     print(f"agentctl: unchecked bridge: {bridge}", file=sys.stderr)
+            # The versioned form is the one shape that needs an envelope,
+            # because a bare array has nowhere to put a version. It names
+            # the registry that answered, which is worth having precisely
+            # because discovery can now find one above you. The rows are
+            # finished first, capabilities and hygiene included, and the
+            # incomplete-listing exit reads them rather than the envelope.
+            listing_document: object = (
+                {"schema": "agentctl-list/v1", "registry": str(sessions.registry),
+                 "agents": result}
+                if args.json else result
+            )
             # Flush at once: the listing is complete (every probe was
             # joined inside list()), and a reader of a pipe should see
             # it without waiting for interpreter shutdown.
-            print(json.dumps(_shown(result, args), indent=2, sort_keys=True), flush=True)
+            print(json.dumps(_shown(listing_document, args), indent=2, sort_keys=True), flush=True)
             return 1 if any(row.get("record_error") is True for row in result) else 0
         elif args.command == "status":
             if getattr(args, "message", None):
                 document, code = sessions.receipt(name, args.message)
+                if args.json:
+                    # The same receipt the other edition's receipt command
+                    # prints, so it carries the same schema. The exit stays
+                    # the outcome's, and the document prints itself.
+                    document = {**document, "schema": "agentctl-receipt/v1"}
                 print(json.dumps(_shown(document, args), indent=2, sort_keys=True))
                 return code
             result = sessions.status(name, show_argv=args.show_argv)
@@ -1135,6 +1437,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             if hygiene["state"] == "off":
                 print(OFF_WARNING, file=sys.stderr)
             result["tab_hygiene"] = hygiene
+            if args.json:
+                # The row's own schema names the record's storage, and the
+                # versioned document's schema has to name the document:
+                # this replaces one with the other, and only here. The
+                # shared write below still adds any alias the name came
+                # through, and _shown still redacts the whole thing.
+                result["schema"] = "agentctl-status/v1"
         elif args.command == "send":
             # Every path delivers the prompt opened with its sender header (#609
             # sender-header-mandatory); nothing suppresses it.
@@ -1155,7 +1464,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "answer":
             result = sessions.prompts(name, option=args.option, text=args.text, answering=True, replace_draft=args.replace_draft, confirm_dangerous=args.confirm_dangerous)
         elif args.command == "read":
-            sys.stdout.write(sessions.read_session(name, lines=args.lines, output=args.output, since_turn=args.since_turn))
+            text = sessions.read_session(name, lines=args.lines, output=args.output, since_turn=args.since_turn)
+            if args.json:
+                print(json.dumps(_shown({
+                    "schema": "agentctl-read/v1", "name": name,
+                    "output": args.output, "text": text,
+                }, args), indent=2, sort_keys=True))
+            else:
+                sys.stdout.write(text)
             return 0
         elif args.command == "wait":
             result = sessions.wait(name, timeout=args.timeout)
@@ -1249,9 +1565,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     apply=args.archived_native_sessions_apply,
                     show_full=args.show_full_session_ids,
                 )
+                if args.json:
+                    # A different document from the doctor report, so it
+                    # doesn't borrow that report's schema.
+                    report = {**report,
+                              "schema": "agentctl-doctor-archived-native-sessions/v1"}
                 print(json.dumps(_shown(report, args), indent=2, sort_keys=True))
                 return 0
             report = sessions.doctor(repair_labels=args.repair_labels)
+            if args.json:
+                report = {**report, "schema": "agentctl-doctor/v1"}
             print(json.dumps(_shown(report, args), indent=2, sort_keys=True))
             return 0 if report["clean"] else 1
         elif args.command == "bind-session":
@@ -1302,6 +1625,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(_shown(result, args), indent=2, sort_keys=True))
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
+        if _json_requested(args):
+            # The core reads don't type anything, so one of these reaching
+            # here is an ordinary runtime failure to their caller, not the
+            # undelivered-prompt document below.
+            _print_json_error(args, _shown_error(exc), exc.exit_code)
+            return exc.exit_code
         failure = {"outcome": exc.outcome, "message_id": exc.message_id,
             "artifact": exc.artifact, "error": str(exc), "safe_to_retry": safe_to_retry(exc),
             "still_queued": still_queued(exc), "resend": resend_decision(exc)}
@@ -1335,15 +1664,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             ), file=sys.stderr)
         return exc.exit_code
     except (ValueError, TypeError, OSError, HerdrRunError) as exc:
+        code = exc.exit_code if isinstance(exc, HerdrRunError) else 2
         if args.command == "stop":
             print(stop_refusal_message(
                 exc, prefix="agentctl", registry=args.registry, herdr_bin=args.herdr_bin,
                 expected_token=args.expected_token,
                 expected_record_sha256=args.expected_record_sha256,
             ), file=sys.stderr)
+        elif _json_requested(args) and not isinstance(exc, BrokenPipeError):
+            # A broken pipe means standard output is what broke, so the
+            # failure doesn't get a second document printed to it, as in
+            # the other edition. Piping a listing into `head` is an
+            # ordinary thing to do.
+            _print_json_error(args, _shown_error(exc), code)
         else:
             print(f"agentctl: {_shown_error(exc)}", file=sys.stderr)
-        return exc.exit_code if isinstance(exc, HerdrRunError) else 2
+        return code
 
 
 if __name__ == "__main__":

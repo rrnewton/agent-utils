@@ -20,6 +20,7 @@ pub(crate) mod chat_stranded;
 pub mod chat_trace;
 mod chat_transcript;
 pub mod cli;
+pub(crate) mod cli_help;
 pub mod client;
 pub mod codex_goal;
 pub(crate) mod command_guard;

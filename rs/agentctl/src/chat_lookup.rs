@@ -97,7 +97,7 @@ fn path_key(path: &Path) -> PathKey {
 
 /// `path` absolute, with the links that stand resolved component by component and `.` and `..`
 /// folded, whether or not the end exists. Only identity reads this; nothing is opened by it.
-fn resolved_lexical(path: &Path) -> PathBuf {
+pub(crate) fn resolved_lexical(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut pending: VecDeque<OsString> = VecDeque::new();
     let push = |pending: &mut VecDeque<OsString>, path: &Path, front: bool| {
