@@ -197,7 +197,27 @@ def _lane_complete(
     return verdict == "failed" and exit_code != 0 and bool(red)
 
 
-def report(evidence: list[str], previous: str | None) -> dict[str, object]:
+CROSS_KINDS={"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu"}
+
+def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,str]], set[tuple[str,str]], bool]:
+    owed=set(); passed=set(); ok=True
+    files=records.get("files")
+    inventory={str(x.get("path")):x for x in files if isinstance(x,dict)} if isinstance(files,list) else {}
+    for path in sorted((root/"cross-coverage").glob("*.json")) if (root/"cross-coverage").is_dir() else []:
+        rel=path.relative_to(root).as_posix(); item=inventory.get(rel)
+        if not isinstance(item,dict) or item.get("sha256")!=hashlib.sha256(path.read_bytes()).hexdigest(): ok=False; continue
+        x=_read_json(path); tool=str(x.get("tool"))
+        skipped=x.get("skipped",[])
+        for s in skipped if isinstance(skipped,list) else []:
+            if not isinstance(s,dict) or s.get("kind") not in CROSS_KINDS: ok=False
+            else: owed.add((tool,str(s.get("label")),str(s.get("kind"))))
+        if x.get("verdict") in ("OK","PARTIAL"):
+            labels=x.get("passed",[])
+            for label in labels if isinstance(labels,list) else []: passed.add((tool,str(label)))
+    return owed,passed,ok
+
+
+def report(evidence: list[str], previous: str | None, commit: str | None = None) -> dict[str, object]:
     """Route one night's evidence, beside last night's reds.
 
     A lane is `NAME=DIR`, because validate refuses a non-empty evidence
@@ -246,6 +266,8 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
         unrun_known = "no_result_steps" in records and "not_launched" in records
         no_result = _string_list(records.get("no_result_steps", []))
         not_launched = _string_list(records.get("not_launched", []))
+        owed, cross_passed, cross_ok = _cross(root, records)
+        well = well and cross_ok and (commit is None or records.get("commit")==commit) and records.get("dirty") is not True
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -262,14 +284,16 @@ def report(evidence: list[str], previous: str | None) -> dict[str, object]:
             # says which, so that lane can't prove a fix (#3244).
             "no_result": no_result or [],
             "not_launched": not_launched or [],
-            "unrun_known": unrun_known,
+            "unrun_known": unrun_known, "cross_owed": sorted(map(list,owed)), "cross_passed": sorted(map(list,cross_passed)), "commit": records.get("commit"),
             "complete": (well and isinstance(failed, list) and _lane_complete(
                 tags, records.get("verdict"), records.get("exit_code"),
                 failed_tags, no_result, not_launched)),
         })
     before: set[str] = set()
-    measured = bool(lanes) and all(
-        bool(lane["complete"]) and bool(lane["failed_steps_known"]) for lane in lanes)
+    all_owed={(x[0],x[1]) for l in lanes for x in l["cross_owed"]}  # type: ignore[attr-defined]
+    all_passed={(x[0],x[1]) for l in lanes for x in l["cross_passed"]}  # type: ignore[attr-defined]
+    measured = all_owed <= all_passed and bool(lanes) and all(
+        (bool(lane["complete"]) or lane["verdict"]=="partial") and bool(lane["failed_steps_known"]) for lane in lanes)
     comparable = False
     reason = "no previous report"
     qualified_before: set[str] = set()
@@ -376,14 +400,14 @@ def main(argv: list[str] | None = None) -> int:
                                help="a cache or target directory that must be empty; repeatable")
         if name == "report":
             child.add_argument("evidence", nargs="+", help="lanes as NAME=DIR, since evidence directories can't repeat")
-            child.add_argument("--previous", help="last night's report JSON")
+            child.add_argument("--commit"); child.add_argument("--previous", help="last night's report JSON")
     args = parser.parse_args(argv)
     if args.command == "inventory":
         result = inventory()
     elif args.command == "cold-receipt":
         result = cold_receipt(args.cache)
     else:
-        result = report(args.evidence, args.previous)
+        result = report(args.evidence, args.previous, args.commit)
     if args.json:
         print(json.dumps(result, indent=2, sort_keys=True))
     elif result["kind"] == "inventory":

@@ -545,6 +545,8 @@ def record_coverage(
         # checks that passed, so validate can count those skips as measured (#2388).
         record["only_kind"] = _ONLY_KIND
         record["passed"] = _passed_labels(rep)
+    else:
+        record["passed"] = _passed_labels(rep)
     try:
         fd, temporary = tempfile.mkstemp(prefix=f".{tool}-", suffix=".tmp", dir=directory)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:

@@ -3409,6 +3409,8 @@ def _write_evidence_records(
     to scrape the transcript to learn what was missing."""
     _write_json_atomic(root / "records.json", {
         "schema": EVIDENCE_RECORDS_SCHEMA,
+        "commit": subprocess.run(("git","rev-parse","HEAD"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip() or None,
+        "dirty": bool(subprocess.run(("git","status","--porcelain"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip()),
         "verdict": verdict,
         "exit_code": exit_code,
         "dag_exit_code": dag_exit_code,
