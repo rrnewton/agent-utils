@@ -380,7 +380,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
         "red_by_namespace": by_namespace,
         "measured": measured,
         "unmeasured_lanes": [lane["name"] for lane in lanes
-                             if not measured and not (lane["well"] and lane["complete"])],
+                             if not lane["well"] or (lane["verdict"]!="partial" and not lane["complete"]) or {(x[0],x[1]) for x in (lane["cross_owed"] if isinstance(lane["cross_owed"],list) else [])} - all_passed],
         "comparable": comparable,
         "comparison_reason": reason,
         # Intersected per step: a step that wasn't planned tonight didn't
