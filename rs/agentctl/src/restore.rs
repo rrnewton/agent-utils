@@ -4390,6 +4390,14 @@ pub(crate) fn bind_slot_owner(
     pid: u64,
 ) -> Result<Value> {
     let row = slot_row(host, wrkslots, project, slot)?;
+    // Defence in depth (#3132): a start already refuses a validate
+    // slot, but a record written by hand or by an older pairing can
+    // still name one, and the status row this bind reads carries
+    // the type. No owner moves for such a row, on the start bind,
+    // `rebind-slot` or restore's transfer alike.
+    if row["slot_type"].as_str() == Some("validate") {
+        return Err(fail(crate::subagents::validate_slot_refusal(slot, None)));
+    }
     let generation = row["generation"]
         .as_u64()
         .ok_or_else(|| fail("wrkslots status gave no generation"))?
@@ -13911,6 +13919,7 @@ mod tests {
         transfer_failures: RefCell<Vec<(Option<i32>, String)>>,
         calls: RefCell<(u32, u32)>,
         sleeps: RefCell<Vec<Duration>>,
+        slot_type: &'static str,
     }
     impl BindHost {
         fn new(status: &[(Option<i32>, &str)], transfer: &[(Option<i32>, &str)]) -> Self {
@@ -13924,6 +13933,7 @@ mod tests {
                 transfer_failures: RefCell::new(owned(transfer)),
                 calls: RefCell::new((0, 0)),
                 sleeps: RefCell::new(Vec::new()),
+                slot_type: "agent",
             }
         }
         fn bind(&self) -> Result<Value> {
@@ -13970,8 +13980,11 @@ mod tests {
             CommandOutcome {
                 status: Some(0),
                 stdout: if status {
-                    "{\"active\":[{\"slot\":\"s1\",\"generation\":3,\"agent\":\"slot-agent\"}]}"
-                        .to_owned()
+                    format!(
+                        "{{\"active\":[{{\"slot\":\"s1\",\"generation\":3,\"agent\":\"slot-agent\",\
+                         \"slot_type\":\"{}\"}}]}}",
+                        self.slot_type
+                    )
                 } else {
                     "transferred".to_owned()
                 },
@@ -14027,6 +14040,23 @@ mod tests {
         assert!(host.bind().is_err());
         assert_eq!(*host.calls.borrow(), (1, 0));
         assert!(host.sleeps.borrow().is_empty());
+    }
+
+    #[test]
+    fn bind_moves_nothing_for_a_validate_status_row() {
+        // #3132 slot-type-launch, defence in depth: a start already
+        // refuses a validate slot, but a record written by hand or by
+        // an older pairing can still name one, and this bind is what
+        // the start bind, `rebind-slot` and restore all share.
+        let mut host = BindHost::new(&[], &[]);
+        host.slot_type = "validate";
+        let error = host.bind().unwrap_err().to_string();
+        assert!(
+            error.contains("is a validate slot, and agentctl binds lanes to agent slots only")
+                && error.contains("wrkslots run s1 --slot-type validate -- COMMAND"),
+            "{error}"
+        );
+        assert_eq!(*host.calls.borrow(), (1, 0), "no transfer was attempted");
     }
 
     #[cfg(unix)]
