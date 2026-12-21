@@ -117,6 +117,8 @@ impl TurnFailure {
 /// What one stream-json line means to the wrapper.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Signal {
+    /// The stream lost its conversation or turn binding. Stop before sending more.
+    ProtocolFailure(String),
     /// An input changed state.
     Input {
         /// The caller's input UUID.

@@ -265,6 +265,7 @@ fn binary_harness(name: &str) -> Option<&'static str> {
         "claude" => Some("claude"),
         "muse" | "muse.real" => Some("muse"),
         "pi" => Some("pi"),
+        "agy" => Some("agy"),
         _ => None,
     }
 }
@@ -1498,6 +1499,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let Some(adapter) = hl::adapter::adapter_for(&options.harness) else {
             return Err(fail(headless_refusal(&options.harness).unwrap_or_default()));
         };
+        if options.harness == "agy" && options.session.is_some() {
+            return Err(fail(
+                "Antigravity headless starts a fresh conversation; wrapper restarts resume its bound conversation",
+            ));
+        }
+        if options.harness == "agy" && options.detached {
+            return Err(fail("Antigravity headless requires systemd supervision"));
+        }
         // #1879 D: the default launch needs the systemd user manager; refuse
         // before any record, unit or tab change when it cannot parent the
         // wrapper. --detached (setsid) is the explicit alternative.
@@ -1682,6 +1691,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             arguments.extend(["--effort".to_owned(), effort.to_owned()]);
         }
         arguments.extend(options.arguments.iter().cloned());
+        if options.harness == "agy" {
+            adapter.validate_arguments(&arguments).map_err(fail)?;
+        }
+
         let lock = self.lock(agent_name)?;
         // The lock resolved a kept alias to the renamed agent; the
         // old name itself must not be registered while the alias
@@ -2500,6 +2513,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         config.command = self.headless_harness_command(&record, &named, in_namespace)?;
         config.arguments =
             self.rendered_launch_arguments(&record, declared_arguments(&record), agent_name)?;
+
         // Masked paths (#2163): wrap the harness command so the wrapper's
         // harness, its MCP children and every restart spawn inside the
         // mask namespace with the real uid/gid. An empty list leaves the
@@ -2920,6 +2934,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // The renderer fails closed on a profile that cannot be read
         // (#2994), as every real launch does.
         let arguments = self.render_relaunch_arguments(record, arguments, true)?;
+        if record.harness == "agy" {
+            hl::adapter::adapter_for("agy")
+                .expect("Antigravity is a headless adapter")
+                .validate_arguments(&arguments)
+                .map_err(fail)?;
+        }
+
         // The namespace half lives here, with the rest of the rendering
         // (#3328 review): a console /model or /effort sends these fresh
         // arguments to a running wrapper, and rendering them anywhere
@@ -3461,8 +3482,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // the agent in between (#593 registry-agents-subdir).
         let lock = self.lock(agent_name)?;
         let queue_root = self.queue(agent_name)?;
-        if !self.load(agent_name)?.is_headless() {
+        let record = self.load(agent_name)?;
+        if !record.is_headless() {
             return Err(fail(format!("agent {agent_name:?} is not headless")));
+        }
+        if record.harness == "agy" {
+            return Err(fail(
+                "Antigravity headless does not support agentctl compact",
+            ));
         }
         let id = self
             .enqueue_headless(

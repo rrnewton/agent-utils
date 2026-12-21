@@ -28,6 +28,7 @@
 //! ```
 
 pub mod adapter;
+pub mod agy;
 pub mod approval;
 pub mod claude;
 pub mod control;

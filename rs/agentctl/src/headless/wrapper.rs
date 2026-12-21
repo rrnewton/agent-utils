@@ -1038,11 +1038,16 @@ impl Wrapper {
     }
 
     fn spawn_harness(&mut self, hooks: &dyn Hooks) -> Result<()> {
-        let resume = self.config.transcript().is_some_and(|path| path.is_file());
+        let transcript_exists = self.config.transcript().is_some_and(|path| path.is_file());
+        let (session, resume) = self
+            .config
+            .adapter
+            .launch_session(&self.config.session, transcript_exists)
+            .map_err(|error| io_fail("read harness conversation binding", error))?;
         let mut argv: Vec<String> = self.config.command[1..].to_vec();
         argv.extend(self.config.adapter.launch_arguments(
             resume,
-            &self.config.session,
+            &session,
             &self.config.arguments,
             self.config.approvals,
         ));
@@ -1611,6 +1616,7 @@ impl Wrapper {
             self.interrupt_hold_until = None;
         }
         if self.current.is_some()
+            || (self.busy && self.config.adapter.serial_turns())
             || self.stopping.is_some()
             || self.held
             // An unanswered interrupt decides what may run next
@@ -1660,6 +1666,13 @@ impl Wrapper {
             };
             let delivered = match selection {
                 Selection::Single((path, document)) => self.deliver(&path, document)?,
+                Selection::Combined { items, .. } if self.config.adapter.serial_turns() => {
+                    let (path, document) = items
+                        .into_iter()
+                        .next()
+                        .expect("selected group is nonempty");
+                    self.deliver(&path, document)?
+                }
                 Selection::Combined {
                     items,
                     mandatory_head,
@@ -2224,6 +2237,14 @@ impl Wrapper {
             let causation = self.turn_causation.clone();
             let causation = causation.as_deref();
             match signal {
+                Signal::ProtocolFailure(message) => {
+                    self.emit(
+                        "error",
+                        causation,
+                        json!({"class": "harness_protocol", "message": message}),
+                    )?;
+                    return Err(fail(message));
+                }
                 Signal::Input { uuid, state } => self.input_signal(&uuid, state)?,
                 Signal::Init {
                     version,
@@ -2232,6 +2253,10 @@ impl Wrapper {
                     session,
                     tools,
                 } => {
+                    self.config
+                        .adapter
+                        .record_init_session(&session)
+                        .map_err(|error| io_fail("bind harness conversation", error))?;
                     let first = self
                         .harness
                         .as_mut()
@@ -2748,7 +2773,10 @@ impl Wrapper {
                 // Muse serve still needs a turn there isn't yet, so
                 // takeover asks again once that input starts.
                 let turn = self.running_turn.clone();
-                let refusal = if !self.busy && self.current.is_none() {
+                let refusal = if !self.config.adapter.supports_interrupt() {
+                    Some(json!({"ok": false, "class": "unsupported",
+                        "error": "this headless harness does not support interrupt"}))
+                } else if !self.busy && self.current.is_none() {
                     Some(json!({"ok": false, "class": "no_running_turn",
                         "error": "no turn is running; nothing was interrupted and the queue was not held"}))
                 } else if self.config.adapter.interrupt_needs_turn() && turn.is_none() {
@@ -3586,8 +3614,13 @@ impl Wrapper {
         self.pin_pending = false;
         self.pin_hook_failed = false;
         end_process_group(group, Duration::from_secs(5));
+        let (native_session, _) = self
+            .config
+            .adapter
+            .launch_session(&self.config.session, false)
+            .map_err(|error| io_fail("read harness conversation binding", error))?;
         let leftovers = own_session_writers(
-            &self.config.session,
+            &native_session,
             &self.config.agent_directory,
             &self.config.agent,
         );
@@ -3910,15 +3943,23 @@ pub fn end_processes(pids: &[u32], grace: Duration) {
 }
 
 /// Whether `argv` runs a harness on `session`: the session ID right after `--resume`, `-r`,
-/// `--session-id` or Pi's `--session`, or joined to them with `=`.
+/// `--session-id`, Pi's `--session`, or Antigravity's `--conversation`, including `=` forms.
 #[must_use]
 pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
     argv.windows(2).any(|pair| {
-        matches!(pair[0], "--resume" | "-r" | "--session-id" | "--session") && pair[1] == session
+        matches!(
+            pair[0],
+            "--resume" | "-r" | "--session-id" | "--session" | "--conversation"
+        ) && pair[1] == session
     }) || argv.iter().any(|argument| {
-        ["--resume=", "--session-id=", "--session="]
-            .iter()
-            .any(|flag| argument.strip_prefix(flag) == Some(session))
+        [
+            "--resume=",
+            "--session-id=",
+            "--session=",
+            "--conversation=",
+        ]
+        .iter()
+        .any(|flag| argument.strip_prefix(flag) == Some(session))
     })
 }
 
@@ -4352,7 +4393,11 @@ fn names_held_file(path: &Path, held: &std::fs::File) -> bool {
 /// Run the wrapper until it is stopped (exit 0), gives up (1), or finds another wrapper
 /// running (75). `terminate` is set by SIGTERM or SIGINT; `hooks` hears of every harness
 /// process started.
-pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks) -> Result<i32> {
+pub fn run(
+    mut config: WrapperConfig,
+    terminate: Arc<AtomicBool>,
+    hooks: &dyn Hooks,
+) -> Result<i32> {
     if config.command.is_empty() {
         return Err(fail("the harness command is empty"));
     }
@@ -4384,7 +4429,18 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
             &writers,
         ));
     }
-    let writers = session_writers(&config.session);
+    if let Some(adapter) = config
+        .adapter
+        .for_run(&config.agent_directory, &config.session)
+        .map_err(|error| io_fail("configure harness conversation binding", error))?
+    {
+        config.adapter = adapter;
+    }
+    let (native_session, _) = config
+        .adapter
+        .launch_session(&config.session, false)
+        .map_err(|error| io_fail("read harness conversation binding", error))?;
+    let writers = session_writers(&native_session);
     if !writers.is_empty() {
         return Ok(refuse_locked(
             &config,

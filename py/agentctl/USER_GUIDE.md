@@ -6722,6 +6722,24 @@ can refuse (an explicit `-` says stdin plainly). `status` shows the
 configured roots; the Python edition parses and reports them and still
 refuses the launch.
 
+## Headless Antigravity (Rust edition)
+
+Antigravity 1.6.1 supports a supervised JSON stream. Use an approved profile
+with Antigravity's noninteractive permission settings and start a fresh lane:
+
+```sh
+agentctl start reviewer --profile agy-reviewer --mode headless
+agentctl send reviewer 'Report the remaining review findings'
+agentctl tail reviewer
+```
+
+Systemd runs the persistent wrapper. It delivers one queued prompt at a time,
+binds the conversation ID Antigravity reports, and resumes that conversation
+after a restart. A turn that might have reached the model stays quarantined
+when the stream cannot prove its delivery. Inspect the receipt and event log
+before resending. `turnover` passes a handoff to a fresh conversation. An
+existing Antigravity conversation cannot be supplied to a new headless start.
+
 ## Headless worker extension
 
 When listed by `agentctl capabilities`, headless workers use the same names and

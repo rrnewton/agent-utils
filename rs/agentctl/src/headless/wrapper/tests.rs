@@ -6427,3 +6427,118 @@ fn a_damaged_stop_marker_refuses_the_start_by_name() {
         "damage stands for a person"
     );
 }
+
+const FAKE_AGY_STREAM: &str = r#"
+import json, os, sys, time
+
+args = sys.argv[1:]
+conversation = os.environ["FAKE_AGY_CONVERSATION"]
+if "--conversation" in args:
+    assert args[args.index("--conversation") + 1] == conversation
+with open(os.environ["FAKE_AGY_ARGS"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+
+def emit(value):
+    print(json.dumps(value), flush=True)
+
+emit({"event": "init", "conversation_id": conversation,
+      "init": {"permission_mode": "always-proceed", "model": "fixture", "tools": []}})
+for index, line in enumerate(sys.stdin):
+    message = json.loads(line)
+    assert message["event"] == "user" and message["message"]["role"] == "user"
+    prompt = message["message"]["content"]
+    emit({"event": "step_update", "step_update": {"conversation_id": conversation,
+          "step_type": "user_input", "step_index": index * 2, "state": "DONE"}})
+    if prompt == "busy":
+        time.sleep(0.5)
+    if prompt == "harness crash":
+        sys.exit(17)
+    result = {"conversation_id": conversation, "status": "SUCCESS",
+              "response": "echo: " + prompt, "duration_seconds": 0.1}
+    if prompt == "quota":
+        result = {"conversation_id": conversation, "status": "FAILED",
+                  "error": {"code": "RESOURCE_EXHAUSTED", "http_status": 429, "message": "quota exceeded"}}
+    emit({"event": "result", "result": result})
+"#;
+
+#[test]
+fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
+    use crate::headless::agy::AgyHarness;
+
+    let mut fixture = Fixture::new("agy-stream", "normal");
+    let native = claude::random_uuid().unwrap();
+    let script = fixture.root.join("fake_agy.py");
+    let argv = fixture.root.join("agy-argv.jsonl");
+    fs::write(&script, FAKE_AGY_STREAM).unwrap();
+    fixture.config.command = vec!["python3".to_owned(), script.display().to_string()];
+    fixture.config.environment = vec![
+        format!("FAKE_AGY_CONVERSATION={native}"),
+        format!("FAKE_AGY_ARGS={}", argv.display()),
+    ];
+    fixture.config.adapter = Arc::new(AgyHarness::default());
+    fixture.config.config_directory = None;
+    let handle = fixture.start();
+
+    fixture.enqueue("agy-busy", "busy", json!({}));
+    fixture.wait("busy user step", || {
+        fixture.has_event("input.started", |data| data["queue_id"] == "agy-busy")
+    });
+    for (id, text) in [("agy-1", "first"), ("agy-2", "second"), ("agy-3", "third")] {
+        fixture.enqueue(id, text, json!({}));
+    }
+    fixture.wait("three pending turns settled independently", || {
+        fixture.has_event("assistant.text", |data| data["text"] == "echo: third")
+    });
+    let starts: Vec<Value> = fixture
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == "input.started")
+        .map(|event| event.data["queue_id"].clone())
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            json!("agy-busy"),
+            json!("agy-1"),
+            json!("agy-2"),
+            json!("agy-3")
+        ]
+    );
+
+    fixture.enqueue("agy-quota", "quota", json!({}));
+    fixture.wait("typed quota", || {
+        fixture.has_event("turn.completed", |data| data["error"]["class"] == "quota")
+    });
+    fixture.enqueue("agy-crash", "harness crash", json!({}));
+    fixture.wait("harness exit", || {
+        fixture.has_event("lifecycle.harness_exited", |data| data["code"] == 17)
+    });
+    fixture.enqueue("agy-recovered", "after crash", json!({}));
+    fixture.wait("first turn after crash", || {
+        fixture.has_event("assistant.text", |data| data["text"] == "echo: after crash")
+    });
+    fixture.stop(handle);
+
+    let handle = fixture.start();
+    fixture.enqueue("agy-restarted", "after wrapper restart", json!({}));
+    fixture.wait("turn after wrapper restart", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"] == "echo: after wrapper restart"
+        })
+    });
+    fixture.stop(handle);
+    let launches: Vec<Vec<String>> = fs::read_to_string(argv)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(launches.len(), 3);
+    assert!(!launches[0]
+        .iter()
+        .any(|argument| argument == "--conversation"));
+    for launch in &launches[1..] {
+        assert!(launch
+            .windows(2)
+            .any(|pair| pair[0] == "--conversation" && pair[1] == native));
+    }
+}

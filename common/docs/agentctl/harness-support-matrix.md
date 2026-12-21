@@ -844,11 +844,12 @@ managed send checks for it before typing into an idle pane.
 
 ### Headless mode itself
 
-`agentctl start --mode headless` in the Rust edition runs three harnesses:
+`agentctl start --mode headless` in the Rust edition runs four harnesses:
 the adapters registered in `rs/agentctl/src/headless/adapter.rs` — Claude
 Code over stream-json (#565 headless-coordinator), Muse over `muse
 serve` (MSP over stdio; `muse exec --json` per turn is the explicit
-fallback transport), and Pi over its RPC mode, all under the same wrapper,
+fallback transport), Pi over its RPC mode, and Antigravity over print-mode
+stream-json, all under the same wrapper,
 so queue, event log, `tail`, `console`, and approvals behave the same way.
 A headless lane takes a wrkslots slot as well (#3328), and it revives in
 place when its wrapper is dead; see the headless slot box row below. Console-viewer
@@ -861,6 +862,16 @@ none in this edition, and `start`, `restore` and `turnover` refuse it up
 front naming this row (#1879). The Python edition's headless workers are
 a different mechanism; see
 [The Python edition](#the-python-edition).
+
+Antigravity headless uses one persistent stream with one queued input per turn.
+The wrapper records the server-assigned conversation ID before releasing
+inputs and passes that ID to the next process on restart. `turnover` creates
+a new conversation and sends the handoff first. A start with a pre-existing
+conversation, a detached wrapper, interruption, managed permission prompts
+and compaction are unsupported. The launch requires Antigravity's existing
+noninteractive permission policy. When a restart cannot prove whether an
+in-flight input reached the model, the wrapper quarantines it for review.
+
 
 ### Transcript reading
 
