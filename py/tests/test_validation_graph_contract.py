@@ -2774,7 +2774,8 @@ def test_the_minimum_python_tests_run_as_shards_that_each_report() -> None:
     # A slow shard is stopped by its step's own limit, so the steps after it still report.
     step_limit, job_limit = pytest_step["timeout-minutes"], tests["timeout-minutes"]
     assert isinstance(step_limit, int) and isinstance(job_limit, int)
-    assert step_limit < job_limit
+    assert (step_limit, job_limit) == (22, 30)
+    assert "if" not in pytest_step and "continue-on-error" not in pytest_step
     later = steps[steps.index(pytest_step) + 1:]
     assert later and all(step.get("if") == "${{ !cancelled() }}" for step in later)
 
