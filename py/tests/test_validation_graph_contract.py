@@ -1735,7 +1735,7 @@ def test_routed_workflows_buy_their_own_lane_and_unknown_ones_buy_everything() -
     assert _selection([".github/workflows/name-drift.yml"])[0] == {"hygiene"}
     for path in (".github/workflows/cross-dagrun.yml", ".github/workflows/nightly-all.yml",
                  ".github/workflows/brand-new.yml", ".github/dependabot.yml",
-                 "Makefile", "setup", "validation.dag.yaml", "scripts/validate.py",
+                 "setup", "validation.dag.yaml", "scripts/validate.py",
                  "common/bin/engine-resolver", "rs/bin/cargo-runner"):
         assert _selection([path])[0] == set(ALL_GROUPS), path
 
@@ -2055,7 +2055,16 @@ def test_a_routed_fragment_runs_its_steps_and_their_dependents(
     alone couldn't say, since some steps carry only component labels."""
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    groups_for = {"rust": {"hygiene", "rust"}, "cross": {"hygiene", "cross"},
+                  "examples": {"hygiene", "cross"},
+                  "packages": {"hygiene", "python-packages"},
+                  "rust-packages": {"hygiene", "rust-packages"},
+                  "python": {"hygiene", "python"},
+                  "python-lifecycle": {"hygiene", "python"},
+                  "timeline": {"hygiene", "timeline-browser"},
+                  "repository": {"hygiene", "python", "rust"}}
     for path, namespace in sorted(validate.FRAGMENTS.items()):
+        assert set(validate.selection_for([path])[0]) == groups_for[namespace], path
         own = {tag for tag in steps if tag.startswith(f"{namespace}.")}
         assert own, path
         # Dependents transitively, derived here rather than trusted: the
@@ -3512,3 +3521,53 @@ def test_rust_only_runs_its_check_not_everything(
               if "  STEP  " in line}
     assert "rust.rust-only.check" in chosen
     assert not any(tag.startswith("vibe-talk.") for tag in chosen)
+
+
+def test_makefile_runs_its_observers_not_everything(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    root_make = {t for t, s in steps.items()
+                 if str(s.get("cmd", "")).startswith("make ")}
+    assert root_make == {"repository.check.entrypoints",
+                         "repository.check.python-types",
+                         "repository.check.test-suite-selector"}
+    monkeypatch.setattr(validate, "changed_paths", lambda _b: ["Makefile"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert root_make <= chosen
+    # The tests that read the file's other targets as text.
+    assert {"python.repository-infrastructure.cross-skip-accounting",
+            "python.repository-infrastructure.package-contract",
+            "python.repository-infrastructure.validation-graph"} <= chosen
+    assert not any(tag.startswith(("vibe-talk.", "rust.", "cross."))
+                   for tag in chosen)
+
+
+def test_fragment_closure_follows_artifacts_and_caps() -> None:
+    """Synthetic, because today's graph can't fail either branch: every
+    cargo holder is already a dependent and no artifact edge is alone."""
+    validate = _validate_module()
+
+    def step(deps: list[str] | None = None, artifacts: list[str] | None = None,
+             resources: dict[str, int] | None = None) -> dict[str, object]:
+        return {"deps": deps or [], "labels": [],
+                "artifact_deps": [{"step": a, "artifact": "x"} for a in artifacts or []],
+                "hint": {"resources": resources or {}}}
+
+    steps = {"repository.a": step(),
+             "other.artifact": step(artifacts=["repository.a"]),
+             "other.downstream": step(deps=["other.artifact"]),
+             "other.cargo": step(resources={"cargo-target": 1}),
+             "other.unrelated": step(),
+             "python-lifecycle.b": step(),
+             "python.host": step(resources={"host-lifecycle": 1})}
+    chosen = validate.fragment_steps(steps, ["validation/repository.dag.yaml"], set())
+    assert chosen == {"repository.a", "other.artifact", "other.downstream",
+                      "other.cargo"}
+    chosen = validate.fragment_steps(
+        steps, ["validation/python-lifecycle.dag.yaml"], set())
+    assert chosen == {"python-lifecycle.b", "python.host"}

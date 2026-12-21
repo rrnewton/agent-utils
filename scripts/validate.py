@@ -359,8 +359,8 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("validation/python-components.dag.yaml", frozenset({PYTHON})),
     ("validation/python-lifecycle.dag.yaml", frozenset({PYTHON})),
     ("validation/timeline.dag.yaml", frozenset({TIMELINE_BROWSER})),
-    # Its dependents ride along (see fragment_steps), and the language
-    # groups are what CI's compatibility lanes read.
+    # Its dependents ride along (see fragment_steps). Python is the group
+    # CI reads; Rust it derives from the chosen crates.
     ("validation/repository.dag.yaml", frozenset({PYTHON, RUST})),
     # Two registries have a checker that judges them whole (#3247): the
     # signal allowlist runs in always-on hygiene, and a gate test loads
@@ -438,7 +438,10 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("common/bin/wrkslots-shadow", frozenset({PYTHON})),
     ("common/bin/wrkslots-soak", frozenset({PYTHON})),
     ("common/bin/", frozenset(GROUPS)),
-    ("Makefile", frozenset(GROUPS)),
+    # Three graph steps invoke root make targets, all in the Python lane,
+    # and repository-infrastructure's tests read the rest of the file.
+    # Targets no step runs weren't covered by the global rule either.
+    ("Makefile", frozenset({PYTHON})),
     ("setup", frozenset(GROUPS)),
     ("README.md", frozenset()),
     ("CHANGELOG.md", frozenset()),
@@ -712,11 +715,14 @@ def fragment_steps(
         return chosen
     own = {tag for tag in steps
            if any(tag.startswith(f"{namespace}.") for namespace in namespaces)}
-    if "repository" in namespaces:
-        # That fragment also declares the cargo-target cap, so every step
-        # holding the resource can observe a change to it.
-        own |= {tag for tag, step in steps.items()
-                if _step_resources(step).get("cargo-target")}
+    # Caps a fragment declares whose holders can live elsewhere. A blanket
+    # rule would pull vibe-talk's browser steps into a timeline edit, and
+    # that cap can't change without editing its matching declaration too.
+    for namespace, resource in (("repository", "cargo-target"),
+                                ("python-lifecycle", "host-lifecycle")):
+        if namespace in namespaces:
+            own |= {tag for tag, step in steps.items()
+                    if _step_resources(step).get(resource)}
     # Dependents, transitively: a changed command or timeout is observed
     # by the steps that consume its result, not only by the step itself.
     def edges(step: dict[str, object]) -> set[str]:
