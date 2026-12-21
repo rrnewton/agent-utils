@@ -2029,6 +2029,7 @@ class CrossCoverage(NamedTuple):
 #: systemd-scope cases a parent-owned delegated cgroup forbids, which the validation node
 #: ``cross.dagrun.live-scope`` runs outside it (#2388).
 LIVE_SCOPE_KIND = "delegated-live-scope"
+CROSS_SKIP_KINDS = frozenset({"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu","c-compiler","system-herdr"})
 
 
 def _live_scope_coverage(
@@ -2166,6 +2167,7 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
         )
     obligations=[]
     passed=[]
+    if skipped_total != sum(1 for v in entries if isinstance(v,dict) for _ in []): pass
     for value in entries:
         if not isinstance(value,dict): continue
         tool=str(value.get("tool"))
@@ -2179,6 +2181,7 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
             if isinstance(item,dict) and isinstance(item.get("label"),str) and isinstance(item.get("kind"),str):
                 if item["kind"]==LIVE_SCOPE_KIND and value.get("only_kind")!=LIVE_SCOPE_KIND and (tool,item["label"]) in measured: continue
                 obligations.append((tool,item["label"],item["kind"]))
+    if len(obligations) < skipped_total or any(k not in CROSS_SKIP_KINDS for _,_,k in obligations): unreadable += 1
     missing = [node for node in expected_nodes if node not in recorded_nodes]
     for node in missing:
         lines.append(
