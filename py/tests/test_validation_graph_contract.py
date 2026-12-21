@@ -3842,3 +3842,20 @@ def test_embed_runs_its_dependents(
     assert live <= chosen
     assert not any(tag.startswith(("vibe-talk.", "python-lifecycle."))
                    for tag in chosen)
+
+
+def test_runner_scripts_run_every_command_consumer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    for path in ("scripts/run_pytest_shard.py", "scripts/run_component_tests.py",
+                 "scripts/check_standalone.py"):
+        name = path.rsplit("/", 1)[-1][:-3]
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        consumers = {t for t, s in steps.items() if name in str(s.get("cmd"))}
+        assert consumers <= chosen, (path, sorted(consumers - chosen))
