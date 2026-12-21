@@ -151,9 +151,7 @@ jobs:
       - name: install validation dependencies
         # PyYAML is a workspace runtime dep; Playwright and websockets are optional vibe-talk
         # runtime deps. All three must be installed for the repository-wide strict mypy gate.
-        # Mypy is pinned to the version gates run today (#3241): a floating install took a
-        # release that reports errors in untouched files. Nothing pins the local side
-        # yet, so the two can still drift; one pin file for both is the follow-up. Bump it deliberately, with its new diagnostics fixed.
+        # One pin file names every tool (#3251), so hosted and local runs cannot drift.
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
       # No contract-tools install here: the graph brings and stamps them.
       - name: install Chromium only when the selected graph needs it

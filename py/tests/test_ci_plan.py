@@ -50,7 +50,7 @@ def test_rust_only_and_docs_only_do_not_buy_python_shards(
 
 
 def test_one_crate_and_a_global_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _crates(_decide(["rs/farmd/src/lib.rs"], monkeypatch)) == "-p farmd"  # the RUST group carries the wrkslots debug test
+    assert _crates(_decide(["rs/farmd/src/lib.rs"], monkeypatch)) == "-p farmd"  # wrkslots debug tests belong to wrkslots
     broad = _decide(["rs/Cargo.toml"], monkeypatch)
     # Every package the graph tests, not 21 of 27.
     assert len(_crates(broad).split("-p ")) - 1 >= 27, broad
@@ -218,3 +218,40 @@ def test_only_a_cd_command_suppresses_rs_tests() -> None:
             "repository.check.new", cmd, "cargo-test") == want, cmd
     assert validate._cargo_test_packages(
         "repository.check.new", "cd vibe-talk && cargo miri test") == ([], False)
+
+
+def test_workflow_wiring_cannot_skip_lanes() -> None:
+    import yaml
+    root = Path(__file__).resolve().parents[2]
+    jobs = yaml.safe_load((root/".github/workflows/cross-dagrun.yml").read_text())["jobs"]
+    for n in ("validate_args", "browser", "python", "rust", "msrv_shards"):
+        assert jobs["plan"]["outputs"][n] == f"${{{{ steps.select.outputs.{n} }}}}"
+    select = next(s for s in jobs["plan"]["steps"] if s.get("id") == "select")
+    assert select["env"] == {"PULL_BASE": "${{ github.event.pull_request.base.sha }}", "PULL_HEAD": "${{ github.event.pull_request.head.sha }}", "PUSH_BASE": "${{ github.event.before }}"}
+    for line in ('if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then', 'elif [[ "$GITHUB_EVENT_NAME" == push', 'args="range $PULL_BASE...$PULL_HEAD"', 'args="range $PUSH_BASE..$GITHUB_SHA"', 'args="--all"', 'echo "validate_args=$args" >> "$GITHUB_OUTPUT"', "python3 scripts/validate.py $args --json > /tmp/validation-plan.json", "scripts/ci_plan.py /tmp/validation-plan.json", 'cat /tmp/ci-plan.txt >> "$GITHUB_OUTPUT"'):
+        assert line in select["run"], line
+    assert jobs["rust-msrv"]["needs"] == "plan"
+    assert jobs["rust-msrv"]["if"] == "needs.plan.outputs.rust == 'true'"
+    assert jobs["rust-msrv-tests"]["needs"] == "plan"
+    assert jobs["rust-msrv-tests"]["if"] == "needs.plan.outputs.rust == 'true' && needs.plan.outputs.msrv_shards != '[]'"
+    for n in ("python-minimum", "python-minimum-tests"):
+        assert jobs[n]["needs"] == "plan" and jobs[n]["if"] == "needs.plan.outputs.python == 'true'"
+    assert jobs["validate"]["needs"] == "plan" and "if" not in jobs["validate"]
+    steps = jobs["validate"]["steps"]
+    cond = {s.get("name"): s.get("if") for s in steps}
+    assert cond["install Chromium only when the selected graph needs it"] == "needs.plan.outputs.browser == 'true'"
+    assert not any("npm ci --prefix vibe-talk/contract" in str(s.get("run", "")) for s in steps)
+    run = next(s for s in steps if s.get("name") == "run the selected flattened validation graph")
+    assert run["env"]["VALIDATE_ARGS"] == "${{ needs.plan.outputs.validate_args }}"
+    assert run["run"] == "python3 scripts/validate.py $VALIDATE_ARGS --keep-going"
+    for job, cmd in (("rust-msrv", "cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml"), ("rust-msrv-tests", "cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml")):
+        [s] = [x for x in jobs[job]["steps"] if x.get("run") == cmd]
+        assert "if" not in s and "continue-on-error" not in s
+    # Decisions: whole contract, unnamed beside named, named outside allowlist.
+    def plan(graph: dict[str, object], full: bool = False) -> dict[str, object]:
+        return {"needs": {"rs_workspace": False, "browser": False}, "all_contract": full, "phases": {"main": list(graph), "gate_exclusive": []}, "groups": [], "graph": graph}
+    assert len(json.loads(ci_plan.decide(plan({}, True))["msrv_shards"])) == 6
+    both = plan({"a": {"packages": ["farmd"], "unnamed_crates": False}, "b": {"packages": [], "unnamed_crates": True}})
+    assert len(json.loads(ci_plan.decide(both)["msrv_shards"])) == 6
+    named = ci_plan.decide(plan({"x": {"packages": ["farmd"], "unnamed_crates": False}}))
+    assert named["rust"] == "true" and json.loads(named["msrv_shards"]) == [{"name": "small", "crates": "-p farmd"}]

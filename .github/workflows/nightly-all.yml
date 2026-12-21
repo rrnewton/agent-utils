@@ -112,7 +112,7 @@ jobs:
       # setuptools in a fresh venv, and the offline package check needs its PEP 517 backend.
       #
       # So both jobs install the same packages under the same constraints
-      # (#3248), and that is the point: two jobs running the same strict
+      # (#3251), and that is the point: two jobs running the same strict
       # gate should not be installing two different sets of things for it,
       # and "the same, roughly" is how this job stayed red for three weeks.
       # Versions live in validation/python-tools.txt alone, because a
