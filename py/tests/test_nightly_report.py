@@ -51,7 +51,7 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
                                                "complete": True, "verdict": "failed",
                                                "exit_code": 1, "no_result": [],
                                                "not_launched": [],
-                                               "failed_steps_known": True, "unrun_known": True}]}))
+                                               "failed_steps_known": True, "unrun_known": True, "well": True}]}))
     result = nightly_report.report([f"lane={evidence}"], str(previous))
     assert result["red_steps"] == ["rust.a"]
     assert result["still_red"] == ["lane/rust.a"]
@@ -312,7 +312,7 @@ def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
     base: dict[str, object] = {
         "name": "lane", "planned": ["g.x"], "failed": [], "verdict": "pass",
         "exit_code": 0, "no_result": [], "not_launched": [],
-        "complete": True, "failed_steps_known": True, "unrun_known": True}
+        "complete": True, "failed_steps_known": True, "unrun_known": True, "well": True}
     variants: list[dict[str, object]] = [
         {**base, "not_launched": ["g.x"]},
         {**base, "no_result": ["g.x"]},
@@ -382,7 +382,7 @@ def test_cross_obligations_compose_across_lanes(tmp_path: Path) -> None:
         root=tmp_path/name; (root/"cross-coverage").mkdir(parents=True)
         raw=json.dumps(cross).encode(); (root/"cross-coverage/x.json").write_bytes(raw)
         (root/"plan.json").write_text(json.dumps({"phases":{"main":["cross.a"],"gate_exclusive":[]}}))
-        (root/"records.json").write_text(json.dumps({"verdict":verdict,"exit_code":0,"failed_steps":[],"no_result_steps":[],"not_launched":[],"commit":"a"*40,"dirty":False,"schema":1,"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
+        (root/"records.json").write_text(json.dumps({"verdict":verdict,"exit_code":0,"failed_steps":[],"no_result_steps":[],"not_launched":[],"commit":"a"*40,"dirty":False,"schema":1,"cross_coverage":{},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
         return f"{name}={root}"
     hosted=lane("h","partial",{"tool":"dagrun","verdict":"PARTIAL","skipped":[{"label":"box","kind":"boxing","reason":"no cgroup"}],"passed":[]})
     assert not nightly_report.report([hosted],None,"a"*40)["measured"]
