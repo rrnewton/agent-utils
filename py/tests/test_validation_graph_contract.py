@@ -3806,24 +3806,42 @@ def test_shared_pyproject_runs_every_mypy_not_packages(
 
 
 def test_vibe_readers_are_derived_from_the_tests() -> None:
-    """Every exempted file vibe-talk's tests read names its step."""
+    """Exact mentions and exact steps, so a new reader or a dropped
+    shard breaks this rather than narrowing silently."""
     validate = _validate_module()
-    exempt = {p for p in validate.PATH_STEPS if p.startswith("vibe-talk/")}
+    unit = ("vibe-talk.test.unit",)
+    assert {p: validate.PATH_STEPS[p] for p in validate.PATH_STEPS
+            if p.startswith("vibe-talk/")} == {
+        "vibe-talk/Makefile": ("vibe-talk.check.contract", "vibe-talk.check.scripts",
+                               "python.repository-infrastructure.validation-graph"),
+        "vibe-talk/README.md": unit + tuple(f"vibe-talk.test.page-{i}" for i in range(6)),
+        "vibe-talk/vibe-talk.example.toml": unit,
+        "vibe-talk/Containerfile": unit, "vibe-talk/QUICKSTART.md": unit,
+        "vibe-talk/vibe-talk.env.example": unit, "vibe-talk/CHANGELOG.md": unit}
+    exempt = [name for name, _g in validate.PREFIX_RULES
+              if name.startswith("vibe-talk/") and not name.endswith("/")]
     tracked = subprocess.run(
-        ["git", "ls-files", "vibe-talk/tests", "vibe-talk/src"],
-        cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
-    text = "\n".join((REPO_ROOT / n).read_text(errors="ignore")
-                     for n in tracked if (REPO_ROOT / n).is_file())
-    candidates = ["Containerfile", "README.md", "QUICKSTART.md", "CHANGELOG.md",
-                  "vibe-talk.example.toml", "vibe-talk.env.example",
-                  "SETUP.md", "RELATED_WORK.md", "AGENTS.md", "ui-rules.md"]
-    read = {f"vibe-talk/{c}" for c in candidates
-            if re.search(r"(?:include_str!|readFileSync|read_to_string|CARGO_MANIFEST_DIR)"
-                         r"[^\n]{0,120}" + re.escape(c), text)
-            or (c in text and c in {"Containerfile", "CHANGELOG.md"})}
-    assert read <= exempt, sorted(read - exempt)
-    assert read >= {"vibe-talk/Containerfile", "vibe-talk/CHANGELOG.md"}
-
+        ["git", "ls-files", "vibe-talk"], cwd=REPO_ROOT, capture_output=True,
+        text=True, check=True).stdout.splitlines()
+    code = [n for n in tracked if (REPO_ROOT / n).is_file()
+            and n.rsplit(".", 1)[-1] in {"py", "rs", "sh", "mjs", "js"}]
+    mentions = {path: {n for n in code
+                       if path.rsplit("/", 1)[-1] in (REPO_ROOT / n).read_text(errors="ignore")}
+                for path in exempt if path != "vibe-talk/Makefile"}
+    assert mentions["vibe-talk/Containerfile"] == {
+        "vibe-talk/scripts/run.sh", "vibe-talk/scripts/test-run-sh.sh",
+        "vibe-talk/src/clock.rs", "vibe-talk/tests/containerfile.rs",
+        "vibe-talk/tests/page_prebuilt.rs"}
+    assert mentions["vibe-talk/SETUP.md"] == {"vibe-talk/src/doctor.rs"}
+    assert mentions["vibe-talk/docs/ui-rules.md"] == {
+        "vibe-talk/tests/boot_guard_browser.py"}
+    assert not mentions["vibe-talk/RELATED_WORK.md"]
+    assert not mentions["vibe-talk/AGENTS.md"]
+    assert not mentions["vibe-talk/systemd/vibe-talk-local-tts.service.example"]
+    assert "vibe-talk/tests/root_page.rs" in mentions["vibe-talk/QUICKSTART.md"]
+    assert "vibe-talk/tests/js/view/settings.test.mjs" in mentions["vibe-talk/CHANGELOG.md"]
+    assert {"vibe-talk/tests/js/page/call.mjs",
+            "vibe-talk/tests/js/page/settings.mjs"} <= mentions["vibe-talk/README.md"]
 
 def test_embed_runs_its_dependents(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
