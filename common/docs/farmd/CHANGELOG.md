@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.60.9] - 2026-12-21
+
+### Fixed
+
+- The signal fixture TERMs the wrapper child the test spawned and recorded, with the runtime shim only blocking the probe, so no test signals its parent and no allowlist exemption papers over it.
+
+
 ## [0.60.8] - 2026-12-21
 
 ### Fixed
