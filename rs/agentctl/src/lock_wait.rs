@@ -81,13 +81,18 @@ pub(crate) const TOP_LEVEL_VALUE_OPTIONS: &[&str] = &[
 /// absent on purpose: each ends the parse, so no subcommand follows one.
 pub(crate) const TOP_LEVEL_FLAG_OPTIONS: &[&str] = &["--show-tokens", "--userguide"];
 
-/// Every subcommand a report may name. A token outside this list is
-/// reported as nothing, never echoed (#2290); clap's own `help` is
-/// absent because it only prints help and exits. A CLI test holds the
-/// list to the real parser, so a new subcommand fails that test until
-/// it is listed here, and is omitted from reports until then.
+/// Every subcommand a report may name, `adv` included. A token
+/// outside this list is reported as nothing, never echoed (#2290);
+/// clap's own `help` is absent because it only prints help and exits.
+/// A CLI test holds the list to the real parser plus `adv`, which the
+/// prescan owns rather than the parser, so a new subcommand fails
+/// that test until it is listed here, and is omitted from reports
+/// until then. A report never actually says `adv`: the tier table
+/// canonicalises the line first, and an `adv` the scan couldn't
+/// place names nothing.
 pub(crate) const SUBCOMMANDS: &[&str] = &[
     "adopt",
+    "adv",
     "alias",
     "anchor",
     "answer",
@@ -275,13 +280,18 @@ fn parse_arguments(raw: &[u8]) -> Option<Vec<String>> {
 /// guessing which later token a subcommand option leaves. A `send`
 /// carrying `--to-manager` or `--to-children` anywhere names no agent
 /// either, because its first positional is then the prompt text, even
-/// when the flag follows it.
+/// when the flag follows it. An `adv` line is canonicalised through
+/// the tier table before any of that, so a holder is named by the
+/// command it runs (`adv recovery takeover lane` is `takeover`, with
+/// its agent) and a prefixed spelling either comes back whole or
+/// names nothing at all.
 fn agentctl_action(arguments: &[String]) -> Option<(String, Option<String>)> {
     let program = arguments.first()?;
     if Path::new(program).file_name()?.to_str()? != "agentctl" {
         return None;
     }
-    let mut rest = arguments[1..].iter().map(String::as_str);
+    let line = crate::cli_tier::canonical_arguments(&arguments[1..])?;
+    let mut rest = line.iter().map(String::as_str);
     let token = loop {
         let token = rest.next()?;
         if token == "-C" {
@@ -309,6 +319,12 @@ fn agentctl_action(arguments: &[String]) -> Option<(String, Option<String>)> {
         }
         break token;
     };
+    if token == "adv" {
+        // Still standing here, it sat behind a word the tier scan
+        // couldn't place — `--userguide adv ...` and its kin run no
+        // command at all — so there's no action to name.
+        return None;
+    }
     let subcommand = *SUBCOMMANDS.iter().find(|known| **known == token)?;
     let rest: Vec<&str> = rest.collect();
     let prompt_positional = subcommand == "send"
@@ -857,6 +873,70 @@ mod tests {
         );
         assert_eq!(report["subcommand"], json!("send"));
         assert!(report.get("agent").is_none(), "{report}");
+        assert!(!report.to_string().contains(sentinel), "{report}");
+    }
+
+    #[test]
+    fn an_adv_holder_is_named_by_the_command_it_runs() {
+        // `adv` alone would tell a reader nothing, so the tier table
+        // canonicalises the line and the ordinary rules judge it:
+        // the canonical verb, with its agent where the verb takes one
+        // directly, and `chat` for a bridge however it was spelled.
+        let sentinel = "SENTINEL-private-value";
+        for (words, expected) in [
+            (
+                vec!["agentctl", "adv", "recovery", "takeover", "lane"],
+                Some(("takeover".to_owned(), Some("lane".to_owned()))),
+            ),
+            (
+                vec!["agentctl", "--registry", "/r", "adv", "ops", "watch-agents"],
+                Some(("watch-agents".to_owned(), None)),
+            ),
+            (
+                vec![
+                    "agentctl", "-C", sentinel, "adv", "chat", "run", "--state", sentinel,
+                ],
+                Some(("chat".to_owned(), None)),
+            ),
+            // A prefix a person typed comes back whole.
+            (
+                vec!["agentctl", "adv", "r", "take", "lane"],
+                Some(("takeover".to_owned(), Some("lane".to_owned()))),
+            ),
+            (vec!["agentctl", "adv", "o", "w"], None),
+            (vec!["agentctl", "adv"], None),
+            (vec!["agentctl", "adv", "ops"], None),
+            (
+                vec!["agentctl", "adv", "--registry", "/r", "ops", "watch"],
+                None,
+            ),
+            (vec!["agentctl", "--userguide", "adv", "ops", "watch"], None),
+            (vec!["agentctl", "help", "adv", "ops", "watch"], None),
+            (vec!["agentctl", "adv", "ops", sentinel], None),
+            // The old spelling reads exactly as it did.
+            (
+                vec!["agentctl", "takeover", "lane"],
+                Some(("takeover".to_owned(), Some("lane".to_owned()))),
+            ),
+        ] {
+            assert_eq!(agentctl_action(&arguments(&words)), expected, "{words:?}");
+        }
+        let report = report_for(
+            4242,
+            Some("agentctl".to_owned()),
+            Some(&arguments(&[
+                "agentctl",
+                "--registry",
+                sentinel,
+                "adv",
+                "recovery",
+                "takeover",
+                "lane",
+                sentinel,
+            ])),
+        );
+        assert_eq!(report["subcommand"], json!("takeover"));
+        assert_eq!(report["agent"], json!("lane"));
         assert!(!report.to_string().contains(sentinel), "{report}");
     }
 

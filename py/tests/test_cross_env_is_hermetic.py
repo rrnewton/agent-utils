@@ -502,6 +502,37 @@ def _recording_edition(tmp_path: Path) -> tuple[list[str], Path]:
     # An option the guard does not know hides where the command starts.
     ("--not-a-global", "chat", "status", "--herdr-bin", "<HERDR>"),
     ("--not-a-global=x", "--herdr-bin", "<HERDR>", "chat", "status"),
+    # `adv` doesn't hide Chat either (#3351 agentctl-cli-slice2): the guard unwraps it, and a
+    # verb under the chat group is Chat however it's spelled. Exact, prefixed at either level,
+    # ambiguous, and a verb that doesn't exist all refuse alike, because the guard keeps no
+    # verb table for a new chat command to slip past. Naming the fixture changes nothing, for
+    # the same reason it doesn't for `chat status` above.
+    ("adv", "chat", "run"),
+    ("adv", "chat", "run", "--herdr-bin", "<HERDR>"),
+    ("--herdr-bin", "<HERDR>", "adv", "c", "r"),
+    ("adv", "cha", "ru", "--herdr-bin", "<HERDR>"),
+    ("adv", "chat", "bogus", "--herdr-bin", "<HERDR>"),
+    ("adv", "c", "--registry", "<ROOT>/registry", "run", "--herdr-bin", "<HERDR>"),
+    # Globals, a -C chain, and Rust-only globals before `adv` don't hide it, and neither do
+    # shapes the editions refuse: a middle global, an unknown group, a `--` on either side.
+    ("--from-session", "fixture", "adv", "c", "r", "--herdr-bin", "<HERDR>"),
+    ("-C", "proj", "adv", "c", "r", "--herdr-bin", "<HERDR>"),
+    ("-Cproj", "adv", "chat", "run", "--herdr-bin", "<HERDR>"),
+    ("adv", "--registry", "<ROOT>/registry", "c", "r", "--herdr-bin", "<HERDR>"),
+    ("adv", "bogus", "chat", "run", "--herdr-bin", "<HERDR>"),
+    ("adv", "--", "c", "r"),
+    ("--herdr-bin", "<HERDR>", "--", "adv", "c", "r", "--help"),
+    # An unrecognized option may be hiding the command, including a herdr-agent one, since
+    # the two differentials share this guard and its globals are agentctl's.
+    ("--not-a-global", "adv", "c", "r", "--herdr-bin", "<HERDR>"),
+    ("--pane", "w1:p1", "adv", "c", "r", "--herdr-bin", "<HERDR>"),
+    # A moved verb in another group is an ordinary command, so it still needs the fixture,
+    # and so do an unknown group and a listing after `--`.
+    ("adv", "ops", "watch", "--once"),
+    ("adv", "o", "w"),
+    ("adv", "bogus"),
+    ("--", "adv"),
+    ("--", "adv", "ops"),
 ))
 def test_an_invocation_that_could_reach_the_installed_herdr_is_never_started(
     tmp_path: Path, arguments: tuple[str, ...]
@@ -562,6 +593,35 @@ def test_an_invocation_that_could_reach_the_installed_herdr_is_never_started(
     # A registry inside the case directory that does not exist yet stores no command.
     ("goal", "worker", "--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry"),
     ("goal", "worker", "--herdr-bin", "<HERDR>", "--state=./registry"),
+    # `adv` listings and help pages construct no client, at every level and by prefix, chat
+    # included: bare `adv`, a bare group, and a verb with help immediately after it. The old
+    # `chat run --help` spelling is the same help page.
+    ("adv",),
+    ("adv", "--help"),
+    ("adv", "-h"),
+    ("adv", "r"),
+    ("adv", "recovery"),
+    ("adv", "ops", "--help"),
+    ("adv", "chat"),
+    ("adv", "c"),
+    ("adv", "chat", "--help"),
+    ("adv", "chat", "run", "--help"),
+    ("adv", "c", "r", "--help"),
+    ("chat", "run", "--help"),
+    ("adv", "ops", "watch", "--help"),
+    # A moved verb naming the fixture runs, with the globals before `adv` or after the full
+    # verb, and so do the shapes the editions refuse by name once the fixture is named.
+    ("adv", "ops", "watch", "--once", "--herdr-bin", "<HERDR>"),
+    ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry", "adv", "ops", "watch"),
+    ("-C", "proj", "adv", "ops", "watch", "--herdr-bin", "<HERDR>"),
+    ("--herdr-bin", "<HERDR>", "adv", "bogus"),
+    ("--herdr-bin", "<HERDR>", "adv", "recovery", "res"),
+    ("--herdr-bin", "<HERDR>", "adv", "--registry", "<ROOT>/registry", "ops", "watch"),
+    # The word `adv` as a value or as message text is not the command.
+    ("--registry", "adv", "quickstart"),
+    ("--from-session", "adv", "--herdr-bin", "<HERDR>", "status", "worker"),
+    ("-C", "adv", "quickstart"),
+    ("send", "worker", "--herdr-bin", "<HERDR>", "--", "adv", "chat", "run"),
 ))
 def test_herdr_free_commands_and_fixture_herdr_invocations_still_run(
     tmp_path: Path, arguments: tuple[str, ...]
@@ -1956,6 +2016,75 @@ def test_the_chdir_chain_moves_the_guard_with_the_editions(tmp_path: Path) -> No
         root, ["-C", "proj/inner", "list", "--herdr-bin", "../fake-herdr"]
     )
     assert refusal is not None and "goal command" in refusal[1]
+
+
+def test_adv_moves_no_fixture_or_registry_the_guard_checks(tmp_path: Path) -> None:
+    """`-C` still stands only before the command, and the path checks still see every option.
+
+    A `-C` chain before `adv` moves the guard exactly as it moves the editions, so a relative
+    fixture or registry after the full verb means the one beside the landing directory. A `-C`
+    inside `adv` is a usage error rather than a directory change, so it doesn't move them.
+    Executable and registry options are checked wherever they stand, before `adv` or after the
+    verb, which is also what keeps a stored goal command in a registry an `adv` verb reads
+    from going unseen. herdr-agent shares this guard through its own `--registry` and has no
+    `adv` of its own: its parser refuses the word outright, and the guard still refuses a chat
+    shape for it rather than trusting that to stay true.
+    """
+    import contextlib
+    import io
+    import json
+
+    herdr_agent = _cross_module("herdr_agent_differential")
+    from agentctl import legacy_cli
+
+    root = tmp_path / "case"
+    (root / "proj" / "inner").mkdir(parents=True)
+    (root / "fake-herdr").write_text("#!/bin/sh\n", encoding="utf-8")
+    (root / "proj" / "fake-herdr").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    assert herdr_agent.host_cli_refusal(
+        root, ["-C", "proj", "adv", "ops", "watch", "--herdr-bin", "./fake-herdr",
+               "--registry", "./reg"]
+    ) is None
+    refusal = herdr_agent.host_cli_refusal(
+        root, ["-C", "proj", "adv", "ops", "watch", "--registry", "../../reg",
+               "--herdr-bin", "./fake-herdr"]
+    )
+    assert refusal is not None and "outside the case" in refusal[1]
+    # Leaving the case refuses a listing too, and a -C inside `adv` doesn't move the guard:
+    # the relative fixture still means the root's, and the chat shape still refuses.
+    refusal = herdr_agent.host_cli_refusal(root, ["-C", "..", "adv"])
+    assert refusal is not None and "-C chain leaves" in refusal[1]
+    assert herdr_agent.host_cli_refusal(
+        root, ["adv", "ops", "-C", "proj", "watch", "--herdr-bin", "./fake-herdr"]
+    ) is None
+    refusal = herdr_agent.host_cli_refusal(
+        root, ["adv", "chat", "-C", "proj", "run", "--herdr-bin", "./fake-herdr"]
+    )
+    assert refusal is not None and "ignores --herdr-bin" in refusal[1]
+    # An outside executable after the full verb, and a stored goal command in the registry
+    # the verb names, refuse just as they do under the old spelling.
+    refusal = herdr_agent.host_cli_refusal(
+        root, ["adv", "ops", "watch", "--herdr-bin", "/usr/local/bin/herdr"]
+    )
+    assert refusal is not None and refusal[0] == "herdr"
+    registry = root / "reg" / "agents" / "worker"
+    registry.mkdir(parents=True)
+    (registry / "agent.json").write_text(
+        json.dumps({"goal_command": ["/bin/echo", "goal-rpc"]}), encoding="utf-8"
+    )
+    refusal = herdr_agent.host_cli_refusal(
+        root, ["adv", "ops", "watch", "--herdr-bin", "./fake-herdr", "--registry", "./reg"]
+    )
+    assert refusal is not None and "goal command" in refusal[1]
+
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        with pytest.raises(SystemExit) as stopped:
+            legacy_cli._parser().parse_intermixed_args(["adv", "ops", "watch"])
+    assert stopped.value.code == 2
+    assert herdr_agent.host_cli_refusal(
+        root, ["--registry", "./.herdr-agents", "adv", "c", "r", "--herdr-bin", "./fake-herdr"]
+    ) is not None
 
 
 def test_a_stored_goal_command_reaches_the_transport_as_given_and_the_guard_refuses_it(

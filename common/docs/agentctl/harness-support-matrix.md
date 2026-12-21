@@ -29,6 +29,11 @@ matrix update is incomplete.
 
 ## How to read this
 
+Command names below use the 0.45.0 tiers (`agentctl adv ...` for delivery
+evidence, naming internals, operations, recovery and chat administration).
+That's a spelling change, not a capability one: no cell moved when the
+commands did, and the old spellings remain hidden aliases.
+
 | Mark | Meaning |
 | --- | --- |
 | supported | the capability works for this harness today |
@@ -209,7 +214,7 @@ and `lifecycle` when an unconfirmed submission only made the pane
 report working, which names no prompt at all (`SubmissionReceipt` in
 `rs/agentctl/src/submission.rs`; the sender header every receipt rides
 on is #609 sender-header-mandatory). Only the first kind proves the
-harness recorded the prompt, so `agentctl receipt` prints
+harness recorded the prompt, so `agentctl adv delivery receipt` prints
 `transcript: proved|unproven` beside the evidence words, and a screen
 or lifecycle delivery gets a "no blind retype" resend line rather than
 a plain "no". A transcript miss never downgrades the delivery, since
@@ -724,7 +729,7 @@ and, for a hook confirmation, the owner alarm.
 
 ### Forms / questions (`prompts`, `answer`)
 
-`agentctl prompts` inspects a blocking question and `agentctl answer`
+`agentctl adv delivery prompts` inspects a blocking question and `agentctl adv delivery answer`
 answers a recognised form, per harness in
 `rs/agentctl/src/harness_tui/`.
 
@@ -780,8 +785,8 @@ managed send checks for it before typing into an idle pane.
   its own row, exactly `1. Yes, I trust this folder` and
   `2. No, exit` on neighbouring rows with one cursor, plain
   explanation rows only between them, and a selection footer last
-  — is a blocking question, so `agentctl prompts` names it and
-  `agentctl answer --option N` submits the caller's option once
+  — is a blocking question, so `agentctl adv delivery prompts` names it and
+  `agentctl adv delivery answer --option N` submits the caller's option once
   through the guarded answer flow, whose recipient checks pin the
   recorded pane and working directory. Anything less exact keeps
   the classification it had, including a dialog quoted above a
@@ -927,7 +932,7 @@ carry the four fields as unknown.
 ### `--trace-thread` harvesting
 
 The chat bridge harvesting one agent's transcript into a daily trace
-thread (`agentctl chat run --trace-thread`, #714/#832; collector in
+thread (`agentctl adv chat run --trace-thread`, #714/#832; collector in
 `rs/agentctl/src/chat_trace.rs`, driver in
 `rs/agentctl/src/chat_service.rs`). This is a different capability from
 transcript *reading* above: it posts the agent's non-reply text to chat,
@@ -1081,7 +1086,7 @@ Moving one conversation between headless and interactive presentation
 (`rs/agentctl/src/subagents.rs`, headless takeover tests).
 
 - **Headless Claude Code → interactive Claude Code**: supported —
-  `agentctl takeover` stops the wrapper and opens `claude --resume
+  `agentctl adv recovery takeover` stops the wrapper and opens `claude --resume
   SESSION` in a new tab; `handback` ends it and restarts the wrapper on
   the same session. Inputs sent meanwhile stay queued.
 - **Codex, Muse**: none — there is no headless session to take over,
@@ -1176,7 +1181,7 @@ lane while a restart is pending.
 
 Attaching a profile later is an explicit operator action (#1993):
 `agentctl adopt --profile P` names it at adoption, and
-`agentctl bind-profile NAME --profile P --expected-token T` attaches
+`agentctl adv session bind-profile NAME --profile P --expected-token T` attaches
 it to an existing record, pinned to that record's exact token. The
 profile must exist and name the record's harness kind and mode, or
 the attach is refused; a second, different profile is refused while
@@ -1397,7 +1402,7 @@ and `py/agentctl/cli.py`, `py/agentctl/revive.py`).
 
 ### Chat-bridge delivery
 
-A chat request typed into the bridged agent by `agentctl chat run`
+A chat request typed into the bridged agent by `agentctl adv chat run`
 (`rs/agentctl/src/chat_service.rs`, `rs/agentctl/src/chat_runtime.rs`).
 The bridge delivers through the same queue and submission paths as
 `agentctl send`, so its per-harness truth is the send rows above, plus:
@@ -1457,9 +1462,9 @@ a binary that vanishes mid-run retries in process on every pane harness.
 Thread bindings are bridge state, not a harness surface, so the bind
 and rename guards (#2839 agentctl-bind-guard, #2818
 agentctl-rename-binding-guard) apply to every bound agent alike: a
-restricted `chat open-thread` refuses while an active binding exists,
+restricted `adv chat open-thread` refuses while an active binding exists,
 owner paths replace it (one live thread per agent), admission routes a
-bound thread by generation token, and `chat bindings` / `chat unbind`
+bound thread by generation token, and `adv chat bindings` / `adv chat unbind`
 list and end bindings. The one per-harness fact is the caller proof:
 the console's owner-terminal proof recognises Claude Code, Codex, Muse,
 and agy ancestors by program name (`sender_header::harness_ancestor`),
@@ -1470,7 +1475,7 @@ restricts, matched to a record or not; an unregistered unknown harness
 at a foreground terminal with neither variable set is the console
 proof's existing limit. `rename`'s binding guard is mirrored in the Python
 edition; the chat commands themselves stay Rust-only (below). Binding
-health (#3056 chat-binding-health) changes no cell: `chat binding-health`
+health (#3056 chat-binding-health) changes no cell: `adv chat binding-health`
 and the running bridge's `binding-health.json` report durable record
 state for every bound agent alike, with no pane probe, so no harness
 gains or loses support. A bridge target reached through a live rename
@@ -1582,7 +1587,7 @@ per-harness authorship fixtures yet.
 
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
-`agentctl watch-agents` classifies every watched agent each pass and
+`agentctl adv ops watch-agents` classifies every watched agent each pass and
 queues notices to its coordinator: a `DONE:`/`BLOCKED:` verdict
 (child-done), idle without a verdict, stalled, approval prompt, dead,
 turn-queued, tool-blocked, stream-silent, and more (`EpisodeKind` in
@@ -2275,7 +2280,7 @@ env file, and the rest relaunch.
    sets `permission_prompts: "report"` or `approval_timeout_s` keeps a
    person in the loop. A Muse peer dialog, a Codex or an unknown-harness
    prompt is still only reported.
-3. **`agentctl answer` does not answer Muse.** Muse forms are detected
+3. **`agentctl adv delivery answer` does not answer Muse.** Muse forms are detected
    so status can say blocked; answering them is refused by design.
 4. **Headless means Claude or Muse.** In the Rust edition that the
    launchers run, `start --mode headless` starts Claude Code or Muse.
@@ -2422,16 +2427,16 @@ differential lockstep for the interactive core, but it is not identical:
   (#3197) — a bound thread's agent, else the channel's own — with
   its footnotes as their own paragraph. Chart placement reads
   registry records rather than a harness screen, so no harness cell moves. The
-  bind guard's chat commands (`chat open-thread` restriction, `chat
-  bindings`, `chat unbind`, token routing at admission; #2839
+  bind guard's chat commands (`adv chat open-thread` restriction, `adv chat
+  bindings`, `adv chat unbind`, token routing at admission; #2839
   agentctl-bind-guard) are Rust-only with them, but `rename`'s
   chat-binding guard (#2818 agentctl-rename-binding-guard: scan,
   refusal, `--move-bindings` / `--end-bindings` in the shared rename
   journal, bridge notices) is mirrored here, because rename is
   interactive core and a Python rename must not strand a Rust bridge's
-  bindings. `chat binding-health` and its published file (#3056
+  bindings. `adv chat binding-health` and its published file (#3056
   chat-binding-health) are Rust-only with the bridge, and
-  `chat rebind-thread` with its `rebind.json` journal (#3058
+  `adv chat rebind-thread` with its `rebind.json` journal (#3058
   chat-rebind-thread) is Rust-only the same way; a Python rename
   ending a binding stamps the same advisory `ended_at_millis`. Chat
   authorship and the binding wake (#3060 chat-authorship-events) are
@@ -2439,7 +2444,7 @@ differential lockstep for the interactive core, but it is not identical:
   standing notice file a Python rename queued is unknown. A lost or
   corrupt file, or a crash before queueing, regenerates in Rust from the
   pending source as a binding notice with that row's id.
-  `chat deregister` (#3085 chat-bridge-deregister) is Rust-only;
+  `adv chat deregister` (#3085 chat-bridge-deregister) is Rust-only;
   Python refuses it with exit 2. Its chat mutations still take
   `.mutation.lock` shared for the whole operation, and discovery and
   the rename guard report a claimed journal as unchecked, a valid
@@ -2483,7 +2488,7 @@ differential lockstep for the interactive core, but it is not identical:
   updates and blockers for every interactive harness alike, the
   Muse and Claude Code retry chooses a prompt pacing allows with
   the owner's first, and owner provenance never waits. `agentctl
-  pacing` reads the telemetry back for every harness alike, since it
+  adv delivery pacing` reads the telemetry back for every harness alike, since it
   only reads rows and queue receipts. This edition refuses `--tier`
   and `pacing` by name and paces nothing.
 - Relationship addressing (#1904: `send --to-manager`, `send
@@ -2556,7 +2561,7 @@ Docs and skills checked against the code above on 2026-11-15. Each claim
 below is stated, or plainly implied, somewhere a reader trusts, and the
 code does less:
 
-1. The agentctl skill lists `agentctl answer NAME --option N` among the
+1. The agentctl skill lists `agentctl adv delivery answer NAME --option N` among the
    ordinary commands with no harness qualification
    (`py/agentctl/AGENTCTL_SKILL.md`). For Muse it always refuses; for
    an unknown TUI there is nothing to answer. The skill now points here

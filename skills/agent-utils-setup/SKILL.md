@@ -48,7 +48,11 @@ the harness ignores it.
 
 **Core tools**, always set up: `agentctl` (named agents in Herdr tabs), `wrkslots` (one isolated
 worktree slot per agent), and the **chat bridge** (`agentctl chat`, so the owner can reach the
-coordinator from chat; it may be deferred). **Optional tools** are offered, not pushed:
+coordinator from chat; it may be deferred). agentctl keeps its daily verbs at the top level and
+puts delivery evidence, naming internals, operations, recovery and chat administration under
+`agentctl adv`, so the setup commands below spell `adv chat init`, `adv chat run` and
+`adv recovery recovery install` in full; the old spellings remain hidden aliases, which is why
+a unit setup renders, or one the owner already has, keeps working as written. **Optional tools** are offered, not pushed:
 `herdr-run`, `tick-hub`, `dagrun`, `wrkviz`, `gh-paced`, `minibeads`, `vibe-talk`, `farmd`,
 `pr-landing-planner`.
 
@@ -141,16 +145,16 @@ Ask as one or two batches:
    `node_modules`, `.venv`, `build`), so wrkslots can reclaim them. Propose a list from the
    project's `.gitignore` and build files; ask the owner to confirm.
 10. **Chat bridge.** Connect chat now, or later? Two providers work today:
-    - **Slack**, through the event-driven bridge (`agentctl chat init` / `chat run`) and the Slack
+    - **Slack**, through the event-driven bridge (`agentctl adv chat init` / `adv chat run`) and the Slack
       provider in `agent-utils/rs/chat-subscription-slack` (a subscription plugin plus an outbound
       helper, built with `cargo`). It needs a Slack command-line client installed on the host (its
       Web API transport is not implemented), a registered Slack app the replies post as, the
       channel ID, and the owner's Slack user ID for the allow-list. `agentctl chat quickstart` and
       the userguide's "Slack provider" section list the details.
-    - **Google Chat**, through the Python edition's polling bridge (`agentctl chat launch`), which
+    - **Google Chat**, through the Python edition's polling bridge (`agentctl adv chat launch`), which
       needs a space ID, the owner's user ID, and an OAuth access token or a command that prints
       one. Run its commands, including `chat quickstart`, with `DAGRUN_ENGINE=python`; the Rust
-      `chat launch` takes only the plugin configuration above.
+      `adv chat launch` takes only the plugin configuration above.
     Without chat, the owner talks to the coordinator in its Herdr tab.
 
 Then present the optional tools in one short list and ask which, if any, to set up now (default:
@@ -179,11 +183,11 @@ none; each can be added later by asking):
   an ordered list of harness/model profiles for it (for example one local Claude profile, then a
   Codex fallback; only the harnesses actually installed), write them as the team-level ordered list
   in `REGISTRY/recovery-profiles.toml` (schema `agentctl-recovery-profiles/v1`; never store
-  secrets there), then run `agentctl --registry R recovery install` — it validates the file,
+  secrets there), then run `agentctl --registry R adv recovery recovery install` — it validates the file,
   optionally renders the `start-recovery` boot unit without enabling it, and smoke-tests every
   profile with a real tiny structured round trip. Report the recorded smoke result
   (`install-smoke.json`); recovery is not installed until every enabled profile passed. The one
-  entry point afterwards is `agentctl --registry R start-recovery`, callable by hand, from a
+  entry point afterwards is `agentctl --registry R adv recovery start-recovery`, callable by hand, from a
   script, in a container foreground (`--foreground`), or from the optional boot unit; the operator
   enables that unit deliberately, never setup.
 
@@ -414,10 +418,10 @@ ignores it, and tokens stay in an environment variable or a token command, never
   from `agentctl chat quickstart`: `subscription_plugin` `slack`, the channel ID, the owner's user
   ID, `backend_configuration` (schema `agentctl.slack.v1`, the client's absolute path), and
   `outbound_command` (the helper, with `--app-id` of the app replies post as). Then run `agentctl
-  chat init --config chat.json --bridge-state <state dir>`, outside every synced directory (for
+  adv chat init --config chat.json --bridge-state <state dir>`, outside every synced directory (for
   example under `~/.local/state`). The bridge itself starts in phase 7.
 - **Google Chat:** write the configuration `DAGRUN_ENGINE=python agentctl chat quickstart`
-  describes. The coordinator is launched with `DAGRUN_ENGINE=python agentctl chat launch --config
+  describes. The coordinator is launched with `DAGRUN_ENGINE=python agentctl adv chat launch --config
   chat.json --harness <claude|codex>` from a Herdr shell tab in `$H` (phase 7). Note the default
   poll interval in its `--help` and ask the owner whether to shorten it.
 
@@ -439,7 +443,7 @@ intended runner in the harness `AGENTS.md` suite configuration section beside th
 runs no watch daemon. Phase 7 replaces the intention with the runner and unit the enable report
 actually names. The one gardening action that does belong here is the deliberate opt-out: a team
 that keeps a manual tab layout records it now with
-`"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs disable --reason TEXT` (the pin
+`"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" adv ops tabs disable --reason TEXT` (the pin
 needs no agent), and phase 7 then verifies the pinned-off state instead of enabling.
 
 **5.11 Commit the harness**, if tracked. Stage the files you wrote by name
@@ -526,7 +530,7 @@ starts by hand in some terminal is not registered, so nothing can deliver to it.
 gate was waiting for (5.10), so run the enable immediately after the coordinator starts:
 
 ```bash
-"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs enable
+"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" adv ops tabs enable
 ```
 
 One command: it prints the listing dry run first (the resolved own workspace, census
@@ -539,7 +543,7 @@ names (usually the workspace label in `profiles.json`) and run it again; re-runn
 registry changes nothing. Then verify and record:
 
 ```bash
-"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs check   # exits 0
+"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" adv ops tabs check   # exits 0
 "$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" list         # tab_hygiene.state is on
 ```
 
@@ -550,21 +554,21 @@ report names (`agent-watch.service`, or the timer pair), replacing the intention
 instead that `list` shows `pinned-off` with the owner's recorded reason.
 
 With chat configured, keep the coordinator registered: start it as above, then point the bridge at
-it. For Slack, run `agentctl chat run --bridge-state <state dir>` (the config's `agent_name`
+it. For Slack, run `agentctl adv chat run --bridge-state <state dir>` (the config's `agent_name`
 names the coordinator). No reply flag is needed: marker lines are the default for every
 coordinator the bridge reads, and a Claude Code reply written in the middle of a turn is in
 its transcript even where the pane collapses it, though capture can wait for a settled read.
 Add `--offer-reply-command` only where a reply reminder should print the exact `agentctl chat
 reply` fallback for a block the bridge did not capture; a prompt never names it, and `chat
-help` always gives it. `agentctl chat health --bridge-state DIR`
-gives a one-line verdict, and `agentctl chat repoint` moves a running bridge to another agent. For
-Google Chat, run `DAGRUN_ENGINE=python agentctl chat run` with the pane and workspace identity
-`agentctl status coordinator` reports (the agentctl chat guide's Setup section). `DAGRUN_ENGINE=python agentctl chat launch --config chat.json --harness
+help` always gives it. `agentctl adv chat health --bridge-state DIR`
+gives a one-line verdict, and `agentctl adv chat repoint` moves a running bridge to another agent. For
+Google Chat, run `DAGRUN_ENGINE=python agentctl adv chat run` with the pane and workspace identity
+`agentctl status coordinator` reports (the agentctl chat guide's Setup section). `DAGRUN_ENGINE=python agentctl adv chat launch --config chat.json --harness
 <harness>`, run from a Herdr shell tab in `$H`, is shorter, but the coordinator it starts in that
 pane is not an agentctl session, so `agentctl send coordinator` (and so tick-hub delivery) cannot
 reach it; if the owner prefers it anyway, say so and record it in the harness `AGENTS.md`.
 
-Run a long-lived bridge (`agentctl chat run`) as a user service that restarts on failure, and
+Run a long-lived bridge (`agentctl adv chat run`) as a user service that restarts on failure, and
 record its unit name in the harness `AGENTS.md`: an installed unit with `Restart=on-failure`
 and `RestartPreventExitStatus=78` (`install-units --bridge` writes one and pins the absolute
 `--herdr-bin`; the agentctl chat userguide's "Service management" has the manual form), or a

@@ -48,12 +48,17 @@ The documentation is installed with the command and works offline:
   Claude, and Muse without overwriting divergent content. Muse uses its native
   managed skill installer; an identical managed copy is not reinstalled.
 - `agentctl COMMAND --help` describes that command's arguments and examples.
+- `agentctl adv` lists the less frequent commands in five groups (delivery
+  evidence, naming internals, operations, recovery, chat administration),
+  and a bare group lists only the verbs this installation registers. The
+  old spellings remain hidden aliases, so existing scripts and units keep
+  working unchanged.
 - `agentctl chat quickstart` and `agentctl chat userguide` explain the Chat
   service shipped by the installed edition.
-- When listed in `agentctl chat --help`, `chat launch --config chat.json` starts
+- When listed by `agentctl adv chat`, `adv chat launch --config chat.json` starts
   a coordinator in the current Herdr shell pane with its bridge supervised for
   that session. Subscription-plugin installations instead use an already
-  registered agent and the separate `chat init`, `chat run`, and `chat tick`
+  registered agent and the separate `adv chat init`, `adv chat run`, and `adv chat tick`
   lifecycle.
 
 Paused or uncertain work remains visible. A delivered instruction or an idle

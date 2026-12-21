@@ -1780,6 +1780,38 @@ fn check_agentctl(
             )),
             None => Err("agentctl chat needs a subcommand".to_owned()),
         },
+        // Exactly the two `adv` equivalents of reads already allowed
+        // above, in full. Prefixes don't belong in a security hook:
+        // `adv d r` is a shape this policy never proved, however
+        // unambiguous the tier finds it, and a bare group or a
+        // destructive verb is refused the same way. `-C` is refused
+        // here too rather than left to clap, because the words after
+        // the verb aren't a prompt this hook has to preserve.
+        "adv" => {
+            let allowed = matches!(
+                (
+                    arguments.first().map(String::as_str),
+                    arguments.get(1).map(String::as_str),
+                ),
+                (Some("delivery"), Some("requests")) | (Some("chat"), Some("health"))
+            );
+            if !allowed {
+                return Err(
+                    "agentctl adv is not available to a lean coordinator beyond \
+                     adv delivery requests and adv chat health, spelled in full"
+                        .to_owned(),
+                );
+            }
+            for word in arguments {
+                if word == "--" {
+                    break;
+                }
+                if word.starts_with("-C") || word.split('=').next() == Some("--chdir") {
+                    return Err("agentctl -C is not allowed".to_owned());
+                }
+            }
+            Ok(())
+        }
         "send" => check_send(arguments, policy, own_lane),
         "interrupt" => {
             let target = arguments
@@ -2197,6 +2229,52 @@ mod tests {
             "/opt/tool/report prompts --hours 2",
         ] {
             allowed(command);
+        }
+    }
+
+    #[test]
+    fn adv_allows_two_exact_reads_and_nothing_else() {
+        // The new help spells these reads under `adv`, so a lean
+        // coordinator copying it shouldn't hit a wall. Everything
+        // else about the tier stays outside the policy: prefixes in
+        // particular, since a shape the hook never proved isn't made
+        // safe by the tier finding it unambiguous.
+        for command in [
+            "agentctl adv delivery requests",
+            "agentctl adv delivery requests --json",
+            "agentctl adv chat health",
+            "agentctl adv chat health --bridge-state /team/state --json",
+            "agentctl --registry /team/.agentctl adv chat health",
+            // The old spellings the equivalents match.
+            "agentctl requests --json",
+            "agentctl chat health",
+        ] {
+            allowed(command);
+        }
+        for command in [
+            "agentctl adv",
+            "agentctl adv delivery",
+            "agentctl adv d requests",
+            "agentctl adv delivery req",
+            "agentctl adv c health",
+            "agentctl adv chat hea",
+            "agentctl adv ops watch-agents",
+            "agentctl adv recovery restore",
+            "agentctl adv chat run --bridge-state /team/state",
+            "agentctl adv chat retire R7 --reason stale",
+            "agentctl adv delivery cancel lane-a m1",
+            "agentctl adv delivery requests --registry /other/.agentctl",
+            "agentctl adv chat health --show-tokens",
+            // `-C` anywhere: before the tier, inside it, and after
+            // the verb, where clap would refuse it anyway.
+            "agentctl -C /other adv chat health",
+            "agentctl adv -C /other chat health",
+            "agentctl adv chat -C /other health",
+            "agentctl adv chat health -C /other",
+            "agentctl adv chat health -C/other",
+            "agentctl adv delivery requests --chdir=/other",
+        ] {
+            refused(command);
         }
     }
 

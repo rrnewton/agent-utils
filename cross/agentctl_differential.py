@@ -25,11 +25,11 @@ from pathlib import Path
 
 from herdr_agent_differential import (
     FIXTURE_HERDR, REPO_ROOT, Harness, Outcome, PairCase, Report, _normalize as _normalize_outcome,
-    _fixture_identity, _signal_cleaned_tempdir,
+    _command_index, _fixture_identity, _signal_cleaned_tempdir,
     _option_values, _printed_token, _queue_snapshot, _revive_interop, _state, _submitted,
     SENDER_HEADER,
     _normalize_recovery_text, _record_sha256_shaped, _stop_recovery_arguments,
-    guarded_path, init_case_repository, with_case_git, with_case_systemctl,
+    guarded_path, host_cli_refusal, init_case_repository, with_case_git, with_case_systemctl,
     without_ambient_executables,
     TIMEOUT_SECONDS, _tree_cpu_seconds, run_tolerant,
 )
@@ -234,7 +234,10 @@ def _with_effort(arguments: Sequence[str]) -> tuple[str, ...]:
     an ad-hoc start without one refuses in both editions.
     """
     args = tuple(arguments)
-    if "start" not in args or "--profile" in args:
+    # Only a `start` in command position, by the guard's own scan: the word as an agent's
+    # name under `adv`, as a value, or as message text isn't a launch to declare an effort on.
+    at = _command_index(args)
+    if at >= len(args) or args[at] != "start" or "--profile" in args:
         return args
     harness = "codex"
     if "--harness" in args:
@@ -243,7 +246,6 @@ def _with_effort(arguments: Sequence[str]) -> tuple[str, ...]:
         harness = args[args.index("--harness") + 1]
         if harness not in ("codex", "claude", "muse"):
             return args
-    at = args.index("start")
     # Effort and the bypass flag are injected independently: a start that
     # already declares an effort still needs its bypass flag, or both
     # editions refuse it for #1822 before the behaviour under test runs.
@@ -380,6 +382,21 @@ def _start(harness: Harness, report: Report, case: PairCase, label: str,
     return all(outcome.returncode == 0 for outcome in outcomes)
 
 
+def _listing_entries(stdout: str) -> set[str]:
+    """The command names a help listing carries as entries, one `  name  summary` line each.
+
+    Entry lines only, because a summary may well mention a command the listing doesn't offer
+    (the watch summary names the services turnover), and a wrapped summary indents under
+    itself rather than starting a new name.
+    """
+    entries = set()
+    for line in stdout.splitlines():
+        match = re.match(r"  ([a-z][a-z0-9-]*)(?:\s{2,}|$)", line)
+        if match is not None:
+            entries.add(match.group(1))
+    return entries
+
+
 def _orientation(harness: Harness, report: Report) -> None:
     case = harness.case("primary-orientation")
     _pair(harness, report, case, "primary/version", ("--version",))
@@ -419,22 +436,26 @@ def _orientation(harness: Harness, report: Report) -> None:
                    all(not (root / "registry").exists() for root in (case.python_root, case.rust_root)),
                    "listing an absent registry created persistent state")
 
-    # CLI slice 1: grouped help, -C, and versioned --json on the core reads, with no renames
-    # and no default-output change. Help text isn't compared across editions (the surfaces
-    # differ), but each edition groups under the same headings, its bare output is its own
-    # --help, and hidden protocol commands stay unlisted.
+    # CLI slice 1 grouped the help, added -C, and versioned --json on the core reads; slice 2
+    # (#3351 agentctl-cli-slice2) then moved three of those groups whole under `adv`, with the
+    # naming internals and chat administration beside them. Help text isn't compared across
+    # editions (the surfaces differ), but each edition groups what's left under the same
+    # headings, its bare output is its own --help, `adv` is listed where the moved verbs aren't,
+    # and hidden protocol commands stay unlisted.
     headings = ("Work with an agent:", "Look at what's happening:", "Coordinate:",
-                "Delivery evidence:", "Names and harnesses:", "Operations:", "Recovery:",
-                "Learn more:")
+                "Names and harnesses:", "Learn more:")
     bare = harness.invoke(case, ())
     helped = harness.invoke(case, ("--help",))
     for edition, plain, explicit in zip(("python", "rust"), bare, helped, strict=True):
         positions = [explicit.stdout.find(heading) for heading in headings]
+        entries = _listing_entries(explicit.stdout)
         report.require(f"primary/grouped-help/{edition}",
                        plain == explicit and explicit.returncode == 0 and not explicit.stderr
                        and all(position >= 0 for position in positions)
                        and positions == sorted(positions)
                        and "-C" in explicit.stdout and "--registry" in explicit.stdout
+                       and "adv" in entries and "chat" in entries
+                       and entries.isdisjoint({"prompts", "anchor", "watch", "restore"})
                        and "lean-hook" not in explicit.stdout
                        and "command-guard-hook" not in explicit.stdout,
                        f"top level isn't grouped as promised: {plain!r} {explicit!r}")
@@ -508,6 +529,207 @@ def _orientation(harness: Harness, report: Report) -> None:
                        and isinstance(value.get("error"), str) and bool(value["error"])
                        and outcome.stderr.startswith("agentctl: "),
                        f"the failure wasn't one error document: {outcome!r}")
+    _adv_orientation(harness, report)
+
+
+def _adv_orientation(harness: Harness, report: Report) -> None:
+    """#3351 agentctl-cli-slice2: the `adv` groups, their prefixes, and the old spellings.
+
+    The listings aren't compared byte for byte across editions, because the editions don't
+    register the same verbs and a listing that pretended otherwise would be the overstatement
+    this slice removes. What's shared is the shape — the first lines, the five groups, the
+    verbs both editions have — beside what each edition alone lists or leaves out. Moved verbs
+    get the stronger check: one per group, reached by its old spelling and by `adv`, with the
+    editions agreeing with each other and each edition agreeing with itself exactly. The
+    harness captures both streams, so that exactness is also the alias promise: an old
+    spelling in a pipe says nothing extra anywhere. Chat carries help, listings and refusals
+    only, because the editions run different transports and the guard refuses a chat verb
+    outright; Rust-only chat administration is covered by Rust tests, not by this file.
+    """
+    case = harness.case("primary-adv")
+    listings = [harness.invoke(case, arguments)
+                for arguments in (("adv",), ("adv", "--help"), ("adv", "-h"))]
+    for seat, edition in enumerate(("python", "rust")):
+        outcome = listings[0][seat]
+        lines = outcome.stdout.splitlines()
+        report.require(
+            f"primary/adv/listing/{edition}",
+            all(listing[seat] == outcome for listing in listings)
+            and outcome.returncode == 0 and not outcome.stderr
+            and lines[:3] == ["Advanced commands", "",
+                               "Usage: agentctl adv <GROUP> <COMMAND> [OPTIONS]"]
+            and all(any(line.strip().startswith(group) for line in lines)
+                    for group in ("delivery", "session", "ops", "recovery", "chat"))
+            and all(word in outcome.stdout.lower()
+                    for word in ("prefix", "alias", "script")),
+            f"the adv listing isn't the shared one: {outcome!r}")
+    # Each group with the verbs both editions register, then the names only Rust lists. The
+    # Python listing must leave those out, refusals included: `pacing`, `tabs`, `services`
+    # and `team` answer under `adv` without being offered there.
+    groups = (
+        ("delivery", "Delivery evidence", {"receipt", "prompts", "answer"},
+         {"failed", "queue", "pacing", "requests"}),
+        ("session", "Naming internals",
+         {"anchor", "promote", "bind-session", "bind-profile"}, {"rebind-slot"}),
+        ("ops", "Operations",
+         {"watch", "watch-agents", "install-units", "redact", "kill-pid", "migrate",
+          "migrate-layout"},
+         {"tabs", "services", "health", "shutdown"}),
+        ("recovery", "Recovery", {"restore", "restore-teams", "reset", "repair"},
+         {"team", "recovery", "takeover"}),
+        ("chat", "Chat administration", {"launch", "init", "tick", "run", "deregister"},
+         {"health", "jam", "grant", "alarm"}),
+    )
+    for group, title, shared, rust_only in groups:
+        forms = [harness.invoke(case, arguments) for arguments in
+                 (("adv", group), ("adv", group, "--help"), ("adv", group[0]))]
+        for seat, name in enumerate(("python", "rust")):
+            outcome = forms[0][seat]
+            entries = _listing_entries(outcome.stdout)
+            report.require(
+                f"primary/adv/group/{group}/{name}",
+                all(form[seat] == outcome for form in forms)
+                and outcome.returncode == 0 and not outcome.stderr
+                and outcome.stdout.splitlines()[:3] == [
+                    f"agentctl adv {group}: {title}", "",
+                    f"Usage: agentctl adv {group} <COMMAND> [OPTIONS]"]
+                and shared <= entries
+                and (entries.isdisjoint(rust_only) if name == "python"
+                     else rust_only <= entries),
+                f"the {group} listing doesn't match what {name} registers: {outcome!r}")
+
+    # One moved verb per group, both ways. The dry run goes first, on a registry that doesn't
+    # exist yet, so its report is the empty one both editions print; the others name an agent
+    # that isn't there, which every edition refuses before it touches Herdr.
+    moved: dict[str, tuple[Outcome, Outcome]] = {}
+    for group, verb, expected in (
+            ("ops", ("migrate-layout",), 0),
+            ("delivery", ("prompts", "ghost"), 75),
+            ("session", ("anchor", "ghost"), 75),
+            ("recovery", ("reset", "ghost"), 75)):
+        alias = _pair(harness, report, case, f"primary/adv/moved/{group}/alias",
+                      (*verb, *_COMMON), expected)
+        under = _pair(harness, report, case, f"primary/adv/moved/{group}/adv",
+                      ("adv", group, *verb, *_COMMON), expected)
+        moved[group] = under
+        report.require(
+            f"primary/adv/moved/{group}/same-command",
+            alias == under
+            and all("agentctl: note:" not in outcome.stderr for outcome in alias)
+            and (all(not outcome.stderr
+                     and isinstance(_json(outcome), dict) for outcome in alias)
+                 if expected == 0 else True),
+            f"the old spelling and adv aren't the same command in a pipe: {alias!r} {under!r}")
+        if group == "ops":
+            # A prefix at each level reaches the same verb, while the registry is still the
+            # absent one the dry run just reported on.
+            report.require(
+                "primary/adv/prefix-verb",
+                harness.invoke(case, ("adv", "o", "migrate-l", *_COMMON)) == under,
+                "a group and verb prefix didn't reach migrate-layout")
+    # Globals stand before `adv` as well as after the full verb, and an exact name beats the
+    # longer name it prefixes: `watch` is its own help, not an ambiguous prefix of
+    # `watch-agents`, and the globals are still in that help.
+    report.require(
+        "primary/adv/globals-before",
+        harness.invoke(case, (*_COMMON, "adv", "delivery", "prompts", "ghost"))
+        == moved["delivery"],
+        "globals before adv changed the command")
+    exact = harness.invoke(case, ("adv", "ops", "watch", "--help"))
+    report.require(
+        "primary/adv/exact-wins",
+        exact == harness.invoke(case, ("watch", "--help"))
+        and all(outcome.returncode == 0 and not outcome.stderr
+                and "--registry" in outcome.stdout for outcome in exact),
+        f"an exact watch wasn't its own help, globals included: {exact!r}")
+
+    # The prefix and position errors are one contract, so they're paired as exact bytes. A
+    # top-level prefix stays each parser's own usage error, because prefixes live inside `adv`
+    # and nowhere else.
+    for label, arguments, error in (
+            ("ambiguous", ("adv", "recovery", "res"),
+             "agentctl: ambiguous adv prefix 'res' in 'adv recovery': "
+             "restore, restore-teams, reset\n"),
+            ("unknown-group", ("adv", "bogus"),
+             "agentctl: unknown adv group 'bogus' "
+             "(groups: delivery, session, ops, recovery, chat)\n"),
+            ("unknown-verb", ("adv", "recovery", "bogus"),
+             "agentctl: unknown adv command 'bogus' in 'adv recovery' "
+             "(run 'agentctl adv recovery' to list its commands)\n"),
+            ("middle-global", ("adv", "--registry", "<ROOT>/registry", "ops", "watch"),
+             "agentctl: unexpected '--registry' inside 'adv'; global options go before "
+             "'adv' or after the full command\n"),
+            ("middle-global-group", ("adv", "ops", "--registry", "<ROOT>/registry", "watch"),
+             "agentctl: unexpected '--registry' inside 'adv ops'; global options go before "
+             "'adv' or after the full command\n")):
+        outcomes = harness.invoke(case, (*_COMMON, *arguments))
+        report.require(
+            f"primary/adv/{label}",
+            all(outcome.returncode == 2 and not outcome.stdout
+                and outcome.stderr == error for outcome in outcomes),
+            f"the editions don't refuse {arguments} in the same sentence: {outcomes!r}")
+    outcomes = harness.invoke(case, ("wat", *_COMMON))
+    report.require(
+        "primary/adv/top-level-prefix",
+        all(outcome.returncode == 2 and not outcome.stdout for outcome in outcomes),
+        f"a top-level prefix ran something: {outcomes!r}")
+
+    # The four names Python refuses without registering them. This follows the watch and
+    # restore groups, where `_rust_only` pins a Python refusal by name beside the Rust
+    # behaviour, except that the Python outcome itself is what's compared here, so the pair
+    # is read directly. `--bogus` keeps the Rust side a usage error — no tab pass, service
+    # refresh or team driver starts — while still proving the routing: clap names the bogus
+    # option rather than an unknown `adv` command, and it says exactly what it says at the
+    # top level, because the prescan hands it the same argv.
+    for group, name in (("delivery", "pacing"), ("ops", "tabs"), ("ops", "services"),
+                        ("recovery", "team")):
+        top = harness.invoke(case, (name, "--bogus", *_COMMON))
+        under = harness.invoke(case, ("adv", group, name, "--bogus", *_COMMON))
+        report.require(
+            f"primary/adv/refused-by-name/{name}",
+            under == top
+            and top[0].returncode == 2 and not top[0].stdout
+            and _RUST_ONLY_REFUSAL in top[0].stderr
+            and top[1].returncode == 2 and "--bogus" in top[1].stderr
+            and "unknown adv" not in top[1].stderr
+            and "traceback" not in top[0].stderr.lower()
+            and "panicked" not in top[1].stderr.lower(),
+            f"{name} doesn't refuse under adv as it does at the top: {top!r} {under!r}")
+
+    # Chat, as far as a differential can honestly take it. The help page a verb prints is the
+    # same either way round, and `chat --help` points at where administration went.
+    report.require(
+        "primary/adv/chat-verb-help",
+        harness.invoke(case, ("adv", "chat", "run", "--help"))
+        == harness.invoke(case, ("chat", "run", "--help")),
+        "adv chat run --help isn't the chat run help page")
+    for edition, outcome in zip(("python", "rust"),
+                                harness.invoke(case, ("chat", "--help")), strict=True):
+        report.require(
+            f"primary/adv/chat-help/{edition}",
+            outcome.returncode == 0 and not outcome.stderr
+            and "agentctl adv chat" in " ".join(outcome.stdout.split()),
+            f"chat help doesn't say where administration went: {outcome!r}")
+    # The hole this slice could have opened, proved closed. Python's chat ignores --herdr-bin,
+    # so a guard that only looked at the first word would have let `adv chat run` reach the
+    # Herdr installed on the host. The guard is asked directly rather than through an invoke,
+    # because an invoke that refused would log a host CLI call and fail the harness for doing
+    # its job; the hermetic tests drive a recording edition through the same shapes to prove
+    # nothing starts.
+    for root in (case.python_root, case.rust_root):
+        fixture = str(root / "fake-herdr")
+        refused = [host_cli_refusal(root, arguments) for arguments in (
+            ["adv", "chat", "run"],
+            ["adv", "chat", "run", "--herdr-bin", fixture],
+            ["--herdr-bin", fixture, "adv", "c", "r"],
+            ["-C", "proj", "--from-session", "fixture", "adv", "cha", "ru",
+             "--herdr-bin", fixture],
+        )]
+        report.require(
+            f"primary/adv/guard-chat/{root.parent.name}",
+            all(refusal is not None and refusal[0] == "herdr"
+                and "ignores --herdr-bin" in refusal[1] for refusal in refused),
+            f"the guard let a chat shape through: {refused!r}")
 
 
 def _ordering(harness: Harness, report: Report) -> None:
@@ -4954,6 +5176,22 @@ def _watch_services(harness: Harness, report: Report) -> None:
         and not (case.python_root / "registry").exists(),
         "watch --once did not persist its health report, or the refusal wrote state",
     )
+    # The same pass under `adv` (#3351 agentctl-cli-slice2), in its own state directory: one
+    # adv spelling of a case this group already pins, not a second copy of the group. The
+    # findings are the alias run's, since only the name changed.
+    rust = _rust_only(harness, report, case, "watch/adv-once",
+                      ("adv", "ops", "watch", "--once", "--check-only",
+                       "--state-dir", "<ROOT>/watch-adv-state", *_COMMON))
+    health = _json(rust)
+    report.require(
+        "watch/adv-once/report",
+        rust.returncode == 0 and not rust.stderr and isinstance(health, dict)
+        and health.get("schema") == "agentctl-watch-health/v1" and health.get("ok") is True
+        and health.get("findings") == health_findings
+        and (case.rust_root / "watch-adv-state" / "health.json").is_file()
+        and not (case.python_root / "watch-adv-state").exists(),
+        f"the Rust adv watch pass diverged: {rust!r}",
+    )
     rust = _rust_only(harness, report, case, "watch/agents-once",
                       ("watch-agents", "--once", "--check-only", "--coordinator", "coord",
                        "--state-dir", "<ROOT>/agent-watch-state", *_COMMON))
@@ -5055,6 +5293,24 @@ def _restore_team(harness: Harness, report: Report) -> None:
         and (case.rust_root / "registry" / ".restore.lock").is_file()
         and not (case.python_root / "registry").exists(),
         f"the Rust restore dry run on an empty registry diverged: {rust!r}",
+    )
+    # The empty dry run under `adv` (#3351 agentctl-cli-slice2), on a registry of its own so
+    # the report is the empty one again: one adv spelling of a case this group already pins,
+    # with the same Python refusal by name.
+    under = harness.case("restore-adv")
+    rust = _rust_only(harness, report, under, "restore/adv-dry-run-empty",
+                      ("adv", "recovery", "restore", "--dry-run", *_COMMON))
+    value = _json(rust)
+    report.require(
+        "restore/adv-dry-run-empty/report",
+        rust.returncode == 0 and isinstance(value, dict)
+        and value.get("schema") == "agentctl-restore-report/v1"
+        and value.get("dry_run") is True and value.get("would_complete") is True
+        and value.get("refused") == 0 and value.get("agents") == []
+        and value.get("units") == [] and value.get("trigger") == "manual"
+        and (under.rust_root / "registry" / ".restore.lock").is_file()
+        and not (under.python_root / "registry").exists(),
+        f"the Rust adv restore dry run diverged: {rust!r}",
     )
     configured = harness.case("restore-configured")
     written = _seed_restore_config(configured, {

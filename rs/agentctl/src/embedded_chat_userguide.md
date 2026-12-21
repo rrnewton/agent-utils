@@ -20,6 +20,39 @@ Replies use the exact `CHAT_REPLY` fence supplied in the prompt and are retained
 with one stable outbound UUID before any send attempt. A restart retries the same
 operation identity; an unknown transport result is never converted into success.
 
+## Where the chat commands live
+
+`agentctl chat` keeps what an agent types while it's answering someone:
+`reply`, then `sent` to confirm, `thread` beside them, and `status`,
+`history`, `context`, `close`, `help`, `quickstart` and `userguide`.
+Everything that runs, inspects or repairs the bridge moved under
+`agentctl adv chat` in 0.45.0 — `init`, `run` and `tick`, the grants,
+`publish` and `open-thread`, the binding commands, the gap repairs, and
+the incident verbs `health`, `latency`, `inspect`, `jam`, `stranded`,
+`settle`, `held`, `alarm` and `retire`, whose help says what each one does
+to a live bridge, since that's when you type them. Bare `agentctl adv chat`
+lists them all with a line each, and `--help` says the same thing.
+
+Each moved verb keeps its `chat <verb>` spelling as a hidden alias. The
+alias prints nothing extra on stdout, and the note naming the new spelling
+appears on stderr only when stderr is a terminal, so a script parsing
+`--json` sees the document it saw before. Inside `adv` a person may use an
+unambiguous prefix for the group or the verb, with an exact name always
+winning; scripts and this guide spell commands in full, and an ambiguous
+prefix lists its candidates and exits 2 instead of guessing.
+
+Units and printed commands deliberately keep the old spelling for this
+cycle. The `ExecStart` and transient-unit examples below spell `chat run`,
+because a unit outlives a binary upgrade and services discovery reads its
+command line back, and the reply and `sent` commands a bridge prints into
+a prompt, its alarm notices and its exact remedies stay as they were,
+because a prompt sitting in a queue may be read by an older binary than
+the one that wrote it. The hidden `chat graceful-stop-main` helper didn't
+move at all: an `ExecStop` line spells it, and argv there is a wire format.
+Discovery and the other command-line readers accept the canonical `adv`
+form too, so a unit you write by hand either way is still recognised as a
+bridge, with a bridge's `--state` still meaning bridge state.
+
 ## Configuration
 
 Create a private owner-only JSON file (normally mode `0600`):
@@ -50,7 +83,7 @@ Create a private owner-only JSON file (normally mode `0600`):
 
 A top-level key this agentctl does not know (one a newer agentctl reads) is
 named in a warning and otherwise ignored, so a configuration written for a newer
-build still starts an older one; `chat init` does not store it, because its
+build still starts an older one; `adv chat init` does not store it, because its
 value was never checked. The required keys (`subscription_plugin`,
 `channel_ids`, `allowed_senders`, `agent_name`, `agent_label`) stay required.
 A key beside `backend_configuration`'s `schema` and `data`, or inside
@@ -163,13 +196,13 @@ membership for each team's bot, and read-history permission.
 invite someone else, give the bridge state and a required lifetime:
 
 ```sh
-agentctl chat grant --bridge-state DIR U0GUEST001 --for 12h --note 'project discussion'
-agentctl chat grant --bridge-state DIR member@example.org --for 7d
-agentctl chat grant --bridge-state DIR --all-members --for 30m
-agentctl chat grants --bridge-state DIR
-agentctl chat grants --bridge-state DIR --json
-agentctl chat revoke --bridge-state DIR U0GUEST001 U0GUEST002
-agentctl chat grant-limit --bridge-state DIR --for 30d
+agentctl adv chat grant --bridge-state DIR U0GUEST001 --for 12h --note 'project discussion'
+agentctl adv chat grant --bridge-state DIR member@example.org --for 7d
+agentctl adv chat grant --bridge-state DIR --all-members --for 30m
+agentctl adv chat grants --bridge-state DIR
+agentctl adv chat grants --bridge-state DIR --json
+agentctl adv chat revoke --bridge-state DIR U0GUEST001 U0GUEST002
+agentctl adv chat grant-limit --bridge-state DIR --for 30d
 ```
 
 `--for` accepts a positive whole number followed by seconds (`s`), minutes (`m`),
@@ -305,7 +338,7 @@ item below explains it.)
   commands for catching up. Bindings live in `thread-bindings.json` in
   the bridge state directory. An agent has at most one live direct
   thread: opening a new thread for NAME on an owner's path (by `!@NAME`
-  or by an owner-terminal `chat open-thread` below) ends NAME's other
+  or by an owner-terminal `adv chat open-thread` below) ends NAME's other
   direct threads. Each
   ended thread gets one post naming the thread that replaced it (its
   permalink when a workspace is configured, else its thread id), always
@@ -348,7 +381,7 @@ those suppresses the message too; write `!nobotsx`, or a space after the
 bang, when a message has to name it. Editing the token into a message
 afterwards does nothing, because the bridge only ever judges a message
 when the provider offers it, and it doesn't withdraw work that was
-admitted before the token existed. A coordinator's `chat open-thread`
+admitted before the token existed. A coordinator's `adv chat open-thread`
 refuses tagged text before it posts anything and says why, since that's
 the one local path that turns a person's words into a request. Provider
 diagnostics may still name the drop by message id, which is how an
@@ -356,13 +389,13 @@ operator finds out where a message went; the channel hears nothing.
 
 The owner need not remember the command: asked in plain words ("open a
 thread with liteinst", "let me talk to museli-lt"), the coordinator runs
-`agentctl chat open-thread --agent NAME --text "<the owner's words>"`
+`agentctl adv chat open-thread --agent NAME --text "<the owner's words>"`
 itself. That posts the owner's words as the root message, binds the new
 thread to NAME exactly as `!@NAME` does, and prints the thread id. When
 the coordinator cannot open the thread, it answers with the exact
 `!@NAME <text>` line for the owner to paste.
 
-An agent-run `chat open-thread` never displaces an existing thread:
+An agent-run `adv chat open-thread` never displaces an existing thread:
 it refuses while the agent already has an active binding, listing each
 binding (thread, when it opened, who opened it) and the exact
 `agentctl chat unbind` command that ends it, and posts nothing. Any
@@ -371,15 +404,15 @@ the same way. The agent ends a binding only when the user asked for the
 rebind, then opens the new thread. The owner's own paths are
 unrestricted and replace as above: `!@NAME` in chat (its acknowledgement
 names the threads this open replaced) and `open-thread` run by the owner
-at a terminal. `agentctl chat bindings NAME` lists an agent's bindings
+at a terminal. `agentctl adv chat bindings NAME` lists an agent's bindings
 read-only (`--all` adds ended ones, `--json` prints a document), across
 every bridge registered for discovery or one named with `--bridge-state`.
-`agentctl chat unbind --bridge-state DIR --thread THREAD` ends one
+`agentctl adv chat unbind --bridge-state DIR --thread THREAD` ends one
 binding, records who ended it, and posts an `[agentctl chat bridge]`
-notice in the thread. `agentctl chat binding-health --bridge-state DIR`
+notice in the thread. `agentctl adv chat binding-health --bridge-state DIR`
 shows every current thread of one bridge and whether its agent still
 answers, without tokens; see "Binding health" below. When one existing
-thread is broken, `agentctl chat rebind-thread` moves that thread alone
+thread is broken, `agentctl adv chat rebind-thread` moves that thread alone
 to a live agent; see "Repairing one broken thread" below.
 
 Renaming a bound agent is guarded the same way, in both editions:
@@ -428,7 +461,7 @@ An emoji is one line of at most 64 bytes. A key left absent stays absent in the
 saved bridge state, so a later agentctl with a different default changes the
 bridge's reaction too; a key that is set keeps its value. Only an acknowledged
 request earns a receipt, so a bridge without an acknowledgement adds neither.
-`chat init` refuses a configuration whose acknowledgement and receipt are the
+`adv chat init` refuses a configuration whose acknowledgement and receipt are the
 same emoji. An outbound-disabled configuration must disable `ack_reaction` and
 may not choose a `receipt_reaction` or `reject_reaction`; their inherited defaults are inactive
 when outbound is disabled. The outbound helper receives acknowledgements and
@@ -488,17 +521,17 @@ If all records are pending, new feedback is dropped and logged while intake
 continues. Persistence and helper failures are logged without stopping `run`.
 Retryable failed or uncertain operations wait at least 60 seconds before retry,
 including across restart. A disabled `reject_reaction` leaves pending work dormant;
-reenabling it resumes each saved operation with its original emoji. `chat tick`
+reenabling it resumes each saved operation with its original emoji. `adv chat tick`
 tries at most four due rejection operations in its bounded recovery pass.
 
 Before `receipt_reaction` existed, an absent `ack_reaction` meant 🤖 and the
-receipt was always ✅. `chat init` saved `ack_reaction` explicitly then, so a
+receipt was always ✅. `adv chat init` saved `ack_reaction` explicitly then, so a
 bridge state directory initialized earlier keeps the emoji it was given until
 the key is removed from its `bridge.json` while no service runs on it.
 
 If outbound messages use an allowed sender identity, prevent their labelled text
 from becoming new requests with a runtime-only exclusion, for example
-`chat run --bridge-state PATH --ignore-text-prefix '[assistant'`. Repeat the
+`adv chat run --bridge-state PATH --ignore-text-prefix '[assistant'`. Repeat the
 option for up to 32 prefixes. Matching is literal and case-sensitive after
 leading Unicode whitespace; each prefix must be nonempty, at most 256 UTF-8
 bytes, and contain no control characters. The default excludes nothing.
@@ -507,18 +540,18 @@ replay boundary, and cursor commit, but create no request, reaction ACK or pane
 delivery. Eligible human messages receive the configured rejection reaction;
 bots and apps receive none. This does not suppress already admitted work.
 Supply the options on every run; they do not change the persisted configuration
-or apply to `chat tick`. This exclusion is the operator's, for text a machine
+or apply to `adv chat tick`. This exclusion is the operator's, for text a machine
 keeps writing. A person who wants one message left alone writes `!nobots`
 anywhere in it instead (above), and that message gets no rejection reaction
 even when a prefix would have matched it.
 
-In `chat run`, a generation-owned worker queues reaction ACKs as soon as the
+In `adv chat run`, a generation-owned worker queues reaction ACKs as soon as the
 inbound batch is durably admitted and its provider commit is confirmed. Pane
 delivery, later intake, output capture and replies do not wait for that worker.
 It runs one ACK at a time through a bounded queue; overflow stays in durable
 state for recovery. Failed or uncertain ACKs retain their operation ID and wait
 at least 60 seconds before an in-process retry. A restart reconciles pending
-ACKs using those same IDs. `chat tick` still completes its bounded ACK work
+ACKs using those same IDs. `adv chat tick` still completes its bounded ACK work
 before returning. During service shutdown, queued work remains pending and an
 already admitted ACK is owned until bounded completion or uncertain cleanup.
 
@@ -552,7 +585,7 @@ pipe, a duplicated key or a file that changes while it is read is refused
 rather than read in part. A key this agentctl does not know, at the top, in a
 sink or in its `curl` settings, is named once in a warning and ignored. If the
 file is absent, no sinks run. When a bridge is re-initialised after its state
-was moved aside, pass `chat init --from OLD-DIR`: the old state's
+was moved aside, pass `adv chat init --from OLD-DIR`: the old state's
 `event-sinks.json` and each sink's token file are copied into the new state
 (never replacing a configuration or token it already has), and the init report
 lists what was copied and any missing token. A nested token gets private
@@ -560,9 +593,9 @@ parents and sinks sharing one token copy it once. A token that is present but
 readable by others, damaged or a pipe refuses the carry before anything is
 written, and the configuration is written last, so fixing the token and
 running the same init again can succeed.
-Without it the new bridge silently pushes nothing, and `chat health` warns
+Without it the new bridge silently pushes nothing, and `adv chat health` warns
 (degraded) while an older sibling state (`NAME.old-*`) configures sinks the
-live state lacks. `chat run` loads the file once at
+live state lacks. `adv chat run` loads the file once at
 start for its transport, delivery worker, and binding-health and
 short-reference publishers, so
 kinds, names, URL, token path, and caps change only at restart and an edit
@@ -666,7 +699,7 @@ generation marker alone drops only the marker.
   A transcript block stored after a miss is `capture_miss_reply`, because
   its body starts with a bridge warning.
 - **A command** names only a caller proved as the bind guard proves one.
-  `chat reply`, `chat publish`, and `chat open-thread` use that proof.
+  `chat reply`, `adv chat publish`, and `adv chat open-thread` use that proof.
   Proof is checked over every record of the resolved registry: ancestry
   first, else exactly one matching cloud session record. The host relay
   proof is installed only around a relayed `send`, so it names no chat
@@ -742,7 +775,7 @@ is the whole closed list. A new path adds a row first, or it posts unknown.
 | `stale_composer` | bridge | Stale draft notice, draft included |
 | `watcher_alarm` | bridge | Bridge-down watcher alarm, through publish |
 | `open_thread_root` | agent, operator, unknown | Root, by caller proof, never the target |
-| `cli_publish` | agent, operator, unknown | `chat publish`, by caller proof |
+| `cli_publish` | agent, operator, unknown | `adv chat publish`, by caller proof |
 | `trace_root` | trace | Daily and replacement roots |
 | `trace_entry` | trace | Entry, sent refs or an omission line included |
 | `trace_omission` | trace | A stand-alone omission post only |
@@ -761,7 +794,7 @@ provider form.
 
 Facts ride only where proved. A stored reply carries its record ordinal and
 the request message id. A relay receipt carries the message it answers. No
-other path carries either. `chat publish --reply-to` is a caller word the
+other path carries either. `adv chat publish --reply-to` is a caller word the
 bridge cannot verify locally, so it stays provider metadata. A binding
 notice carries the binding-health `binding_id` of its exact row, where that
 row is in hand when the notice is built. That is the new row for an ack or a
@@ -979,7 +1012,7 @@ Recording never fails a post or a reaction, but local queueing is
 synchronous and can delay it; HTTP delivery runs in the worker. The record
 goes to
 `event-sinks/<name>/queue/` under the state directory, one file each. The
-running `chat run` delivers each sink's records oldest first, one at a time, and
+running `adv chat run` delivers each sink's records oldest first, one at a time, and
 also picks up records that `chat reply` and other `chat` commands queued. The
 outcome depends on the answer:
 
@@ -1024,15 +1057,15 @@ sinks are on and when one starts failing.
 A bridge's state belongs to the project it serves, as `.git` does: one
 directory per bridge under the registry, `REGISTRY/bridges/NAME/` (#707
 chat-prompt-anatomy). Every chat command that takes `--bridge-state DIR` also
-takes `--bridge NAME` for that directory, so `agentctl chat init --bridge coord
+takes `--bridge NAME` for that directory, so `agentctl adv chat init --bridge coord
 --config chat.json` creates `REGISTRY/bridges/coord/` (and `REGISTRY/bridges/`,
 mode 0700). `bridges` is one of the registry's reserved names, like `agents`
 and `locks`. A state directory anywhere else keeps working with
 `--bridge-state DIR`; a `--bridge-state` that is a link the current user owns
 is followed.
 
-`agentctl chat migrate-state --bridge-state OLD [--name NAME] [--apply]`
-moves an existing state there: with the bridge's `chat run` stopped, one
+`agentctl adv chat migrate-state --bridge-state OLD [--name NAME] [--apply]`
+moves an existing state there: with the bridge's `adv chat run` stopped, one
 no-replace rename to `REGISTRY/bridges/NAME` (NAME defaults to the agent the
 bridge targets) and an absolute canonical link left at OLD, so a relative
 registry, a systemd unit, a `services` snapshot, an older prompt's command
@@ -1048,7 +1081,7 @@ the team `bin`, a shared build on `PATH`): a build from before #707 lists
 `REGISTRY/bridges` as an agent with no record (`record_error`), and a watcher
 on such a build reports it.
 
-`agentctl chat deregister --bridge NAME` is a dry run: it writes
+`agentctl adv chat deregister --bridge NAME` is a dry run: it writes
 nothing, lock files included, and archives nothing. It prints the whole
 plan and digest for a bridge that is done: claims, open work, queue
 rows, discovery evidence, restore units, and alert opt-out words. Stop
@@ -1077,7 +1110,7 @@ filesystem, no unit proof, and no proof about a same-key owner out of
 scope, with the index off, or unregistered. A window stands between the
 ownership scan and a queue write. A tombstone holds only where every
 drainer is agentctl 53bcc1a5e or newer. No link is left at the old
-place, so a later `chat run` there fails on absent state, but `init` or
+place, so a later `adv chat run` there fails on absent state, but `init` or
 `launch` there would make a new bridge; the command cannot stop that.
 It edits no unit, restore, or alert settings, so a stale opt-out word
 may be reported unknown afterwards, and a stale opt-out never greens an
@@ -1103,11 +1136,11 @@ outbound executable, and complete configuration before it creates state:
 
 ```sh
 chmod 600 chat.json
-agentctl --registry /work/project/.agentctl chat init \
+agentctl --registry /work/project/.agentctl adv chat init \
   --config chat.json \
   --bridge-state /home/me/.local/state/agentctl/project-chat
 
-agentctl --registry /work/project/.agentctl chat run \
+agentctl --registry /work/project/.agentctl adv chat run \
   --bridge-state /home/me/.local/state/agentctl/project-chat
 ```
 
@@ -1146,7 +1179,7 @@ owner-alarm notice, each naming the window in ET and, when part of it is older
 than the rescan's 24 hours, saying those messages cannot be backfilled.
 `chat status` shows the record as `gap_reconcile` for 24 hours, with `finished`
 once the agent was told and the provider has stayed alive 5 minutes past the
-gap (several rescan passes); `chat health` reports an unfinished one as
+gap (several rescan passes); `adv chat health` reports an unfinished one as
 DEGRADED. An older host never reads `gap-reconcile.json`, so a rollback leaves
 an unfinished reconcile unfinished.
 
@@ -1168,7 +1201,7 @@ runner and review its backend's explicit retention-boundary recovery policy
 first. The host does not interpret a provider's free-text reason as proof.
 
 ```sh
-agentctl chat retry-checkpoint-gap \
+agentctl adv chat retry-checkpoint-gap \
   --bridge-state /home/me/.local/state/agentctl/project-chat \
   --expected-gap-sha256 "$GAP_SHA256" \
   --expected-checkpoint-sha256 "$CHECKPOINT_SHA256" \
@@ -1198,11 +1231,11 @@ to the provider head, accept loss, replay quarantined work, or claim recovery
 before provider confirmation.
 
 For a committed boundary containing messages, use the separate explicit
-`chat retry-boundary-gap` operation only after reviewing evidence that the
+`adv chat retry-boundary-gap` operation only after reviewing evidence that the
 provider can replay the **exact original batch** at the saved cursor:
 
 ```sh
-agentctl chat retry-boundary-gap \
+agentctl adv chat retry-boundary-gap \
   --bridge-state /home/me/.local/state/agentctl/project-chat \
   --expected-gap-sha256 "$GAP_SHA256" \
   --expected-checkpoint-sha256 "$CHECKPOINT_SHA256" \
@@ -1234,7 +1267,7 @@ matching host available through retry and confirmation.
 A different problem has no gap at all: on reconnect the provider offers, at the
 saved inclusive cursor, a batch whose content differs from the saved boundary.
 A provider that can resume at that cursor only as a synthetic checkpoint does
-this whenever the saved boundary also carried a message. `chat run` refuses the
+this whenever the saved boundary also carried a message. `adv chat run` refuses the
 batch without acknowledging it, journals the refusal in
 `boundary-mismatch.json`, and stops the provider instead of reconnecting:
 every reconnect would be offered the same batch. While the file names the
@@ -1247,7 +1280,7 @@ is already a stored request, replacing the boundary with that checkpoint loses
 nothing. Accept it with the service stopped:
 
 ```sh
-agentctl chat accept-checkpoint-boundary \
+agentctl adv chat accept-checkpoint-boundary \
   --bridge-state /home/me/.local/state/agentctl/project-chat \
   --keep-cursor "$CURRENT_CURSOR" \
   --expected-checkpoint-sha256 "$CHECKPOINT_SHA256" \
@@ -1277,7 +1310,7 @@ For a bounded local work recovery pass while the daemon is stopped (`tick` does
 not repair provider gaps):
 
 ```sh
-agentctl --registry /work/project/.agentctl chat tick \
+agentctl --registry /work/project/.agentctl adv chat tick \
   --bridge-state /home/me/.local/state/agentctl/project-chat
 ```
 
@@ -1293,7 +1326,7 @@ Inspect one exact active retained request for latency/audit evidence without a
 provider, outbound helper, Herdr call, or state write:
 
 ```sh
-agentctl chat inspect \
+agentctl adv chat inspect \
   --bridge-state /home/me/.local/state/agentctl/project-chat \
   --request 64_LOWERCASE_HEX_CHARACTERS
 ```
@@ -1397,7 +1430,7 @@ request key included) for when lookup cannot find the bridge. A command is
 left out when a word of it cannot be printed on one line or holds such a
 token.
 
-**Finding the bridge.** When `chat run` starts it records its state directory
+**Finding the bridge.** When `adv chat run` starts it records its state directory
 and `--registry` in the per-user bridge index,
 `$XDG_STATE_HOME/agentctl/chat-bridges/` (default `~/.local/state`; one JSON
 file per state directory, schema `agentctl-chat-bridge-index/v1`;
@@ -1412,7 +1445,7 @@ index. Discovery proves its pool (#3049 chat-lookup-state-failures): absence
 is empty, but a sealed, linked, file or crowded `bridges/` or index, a
 corrupt, public, linked, pipe or oversize entry, an unreadable state, or one
 physical state claimed for two registries is named unchecked, in rename and
-`chat bindings` too. Names sort before either 256-entry cap, every `bridges/`
+`adv chat bindings` too. Names sort before either 256-entry cap, every `bridges/`
 entry is evidence, index temporary names are noise, and identity is physical,
 so bind-mount and link spellings are one bridge. A lookup refuses on
 unchecked evidence that could target the caller rather than prove uniqueness
@@ -1492,7 +1525,7 @@ contacts Herdr, a helper, or a provider.
 
 A terminal draws a reply rendered: wrapped at its width, with Markdown markers
 drawn as styles and tables as box drawing, and Claude Code shows text written
-before a tool call in the same turn as one summary line. `chat run` therefore
+before a tool call in the same turn as one summary line. `adv chat run` therefore
 also follows the transcript the coordinator's harness writes (Claude Code's
 session file, Codex's rollout, or Muse's session journal), found from the
 coordinator's registry record (its harness, process, working directory and
@@ -1586,20 +1619,20 @@ an unavailable number in this bridge's own range to the coordinator, as
 below.
 
 The transcript followed is always the current target's (#852
-unknown-tui-bridge). A `chat repoint` drops everything read of the previous
+unknown-tui-bridge). An `adv chat repoint` drops everything read of the previous
 agent and looks for the new agent's transcript at once; for a headless agent
 that transcript is its wrapper's event log, whose `assistant.text` events are
 read exactly as a harness transcript's text (#1974), and only while no such
 log is followed does a headless target reply solely through `chat reply`. A
 target whose harness writes no transcript agentctl reads, such as one adopted
-with `--harness unknown`, replies through its screen: `chat health` says
+with `--harness unknown`, replies through its screen: `adv chat health` says
 `reply text: the screen only: the target's harness (unknown) writes no
 transcript agentctl reads ...`, and never names another agent's transcript (a
 `reply-source.json` written for the previous agent reads `not looked for yet`
 until the service records the new one). An agentcloud target has no local
 transcript or screen to read: its replies come from the session's own history
 (`agentcloudctl history`), which the bridge reads where it reads a screen for
-other targets, and `chat health` says `reply text: the agentcloud session's
+other targets, and `adv chat health` says `reply text: the agentcloud session's
 history: ...`. Its receipt needs the same kind of evidence: an
 `agentcloudctl send` that exited 0, or the session's history showing the
 prompt under its idempotency key. A request with neither is sent again under
@@ -1651,7 +1684,7 @@ a terminal agent can redraw or clear its screen before a capture reads it, and
 a headless log can stay unreadable. The fallback is to write the reply to a
 file and run `agentctl chat reply ID --file FILE`. A marker prompt never names
 that command (#3055 chat-reply-harvesting-default), so harvesting never reads
-as one of two equal ways to reply. `chat run --offer-reply-command` prints the
+as one of two equal ways to reply. `adv chat run --offer-reply-command` prints the
 exact command in a reply reminder and a mid-turn notice, only as that
 fallback, and `chat help ID` always gives it in full, with the explicit form
 last:
@@ -1713,8 +1746,8 @@ FILE` (#1240); a refused or failed run keeps it. `--keep-file` keeps it, and
 `--file -` reads standard input and removes nothing. Only a regular file the
 caller owns is removed: a symlink or another uid's file refuses the command
 (exit 2) before anything is stored.
-`chat run` runs, because it opens the state without the recovery that
-`chat run`, `chat tick` and `chat close` perform when they open it, and it holds
+`adv chat run` runs, because it opens the state without the recovery that
+`adv chat run`, `adv chat tick` and `chat close` perform when they open it, and it holds
 off SIGHUP, SIGINT, SIGQUIT and SIGTERM while it stores the reply.
 
 A running service with outbound replies enabled listens on a datagram socket,
@@ -1750,7 +1783,7 @@ An owner or operator can explicitly publish a new root message through the
 configured outbound helper without pretending it is a reply:
 
 ```sh
-agentctl chat publish \
+agentctl adv chat publish \
   --bridge-state /home/me/.local/state/agentctl/project-chat \
   --channel-id spaces/example \
   --request-id 123e4567-e89b-42d3-a456-426614174000 \
@@ -1783,7 +1816,7 @@ of the same channel, such as a thread the operator started with an earlier
 `publish`, so a series of status messages can hang under one root message:
 
 ```sh
-agentctl chat publish \
+agentctl adv chat publish \
   --bridge-state /home/me/.local/state/agentctl/project-chat \
   --channel-id spaces/example \
   --thread-id spaces/example/threads/one \
@@ -1808,7 +1841,7 @@ agentctl chat close \
 
 Closure is the provider-neutral terminal route lifecycle; idle/done status and
 the first reply do not close a route because a request may send later progress
-updates. `chat run` also closes reply windows by itself (#2338
+updates. `adv chat run` also closes reply windows by itself (#2338
 chat-bridge-reply-window-retire), so requests retire without a hand close and a
 busy bridge never fills up:
 
@@ -1829,7 +1862,7 @@ busy bridge never fills up:
   messages fit: an owner message is never held while an unanswered request can
   make room (#2440). An owner's request closed that way while it still awaited
   a reply opens the agent's closure notice with an `[agentctl chat bridge] ERROR:` line
-  naming its key, so the agent answers it at once with `agentctl chat publish`.
+  naming its key, so the agent answers it at once with `agentctl adv chat publish`.
 
 The service sweeps every 10 minutes. The windows are set in the bridge
 configuration (`bridge.json`), each in seconds and absent for its default:
@@ -1864,13 +1897,13 @@ uncommitted, the cursor does not move, and the provider delivers it again after
 each reconnect until space frees. `request-capacity.json` records the hold
 (`held_since_millis`, `last_refused_at_millis`, `refusals`, `request_count`,
 `request_bytes`, `waiting_messages`, `max_requests`, `max_request_bytes`) and is
-removed at the next admission. While it exists `chat health` is DOWN, the
+removed at the next admission. While it exists `adv chat health` is DOWN, the
 bridge log has an error line, and the owner alarm posts a
 `[agentctl chat bridge] WARNING:` notice in italics once an hour (saved as `capacity` in
 `owner-alarm.json`) and one resolved line when it clears; the bridge's agent gets
 one `[agentctl chat bridge] ERROR:` line in its pane at once, once per hold (queue ID
 `chat-capacity-hold-<held_since_millis>`, #2440); `chat status` shows
-it under `request_capacity`, and `chat health` is DEGRADED from 90% full.
+it under `request_capacity`, and `adv chat health` is DEGRADED from 90% full.
 
 A closed request remains active until its prompt delivery is confirmed,
 its reaction is disabled or confirmed, and every captured reply is sent. It is
@@ -2160,7 +2193,7 @@ A request prompted before short reply IDs, and every request prompted while
 `reply-aliases.json` cannot be read, gets a long reply ID instead: the request's
 nonce, an underscore, and a number from 1 to 999999 with no leading zero, which
 the agent increments for each reply. Long IDs stay accepted for every request.
-While the file cannot be read, the service logs that it is unusable, `chat tick`
+While the file cannot be read, the service logs that it is unusable, `adv chat tick`
 reports that among its notes, and `chat status` shows it in
 `reply_alias_problem`, which is otherwise null; blocks under short IDs are
 reported as naming no open chat request, and the file is left as it is for an
@@ -2353,9 +2386,9 @@ A block over 28,000 UTF-8 bytes is stored in parts, as `chat reply` stores a
 long text (#2439), never refused. A block that cannot be posted is skipped, and
 the other blocks are still captured. That covers a block that is empty or holds
 terminal control characters, a block beyond the request's reply limits, and a
-block that matches a stored reply only column by column. `chat run` logs such a block as
+block that matches a stored reply only column by column. `adv chat run` logs such a block as
 `TIME agentctl: chat reply capture: reply block ID (text HASH) was not sent: REASON`,
-where TIME is the UTC time that begins every `chat run` log line and HASH is the
+where TIME is the UTC time that begins every `adv chat run` log line and HASH is the
 first 12 hex digits of the SHA-256 of the block's text without whitespace or
 box-drawing characters. A process writes each distinct line once while it
 remembers it; it remembers the latest 4,096 distinct lines, and writes a
@@ -2613,7 +2646,7 @@ after its report is left out of later prompts, and a later block that reuses a
 reported unavailable ID is not reported again. A block under an ID that belongs
 to no open request is never posted. Once its ID is reported, its only trace is a
 log line, and only recovery scans write that line. Recovery scans run when
-`chat run` starts, at each `chat tick`, at each reconciliation while the agent
+`adv chat run` starts, at each `adv chat tick`, at each reconciliation while the agent
 pane is idle or done, when the pane settles idle or done, and after output names
 a reply ID that belongs to no request the bridge knows. Each recovery scan that
 sees markers or partial blocks already reported logs one
@@ -2645,8 +2678,8 @@ the thread's window leaves it, then goes, in order, under its original operation
 ID, and so does the rest, as slots free. Replies to other threads are
 unaffected. While a reply waits, every attempt fails with a `chat reply paced`
 error that names the thread and when the next slot frees, in milliseconds
-after the Unix epoch; `chat run` logs it and retries at that time, and
-`chat tick` reports it and exits with status 75. A loop therefore keeps posting
+after the Unix epoch; `adv chat run` logs it and retries at that time, and
+`adv chat tick` reports it and exits with status 75. A loop therefore keeps posting
 at most 8 replies a minute to one thread. One that sends more than 60 replies
 to a thread within 10 minutes is a runaway: the service logs `REPLY RUNAWAY`,
 tells the owner once, and keeps pacing it; nothing is stopped. `chat status`
@@ -2657,7 +2690,7 @@ its limit now in `held_threads` with `held_until_millis` (its next free slot),
 for a slot in `paced_waiting` with `waiting_seconds`, `last_paced_seconds` and
 `max_paced_seconds` (how long paced replies waited), each live runaway mark in
 `runaways`, and an `error` that is null unless the record is unusable.
-`chat health` is DEGRADED while a reply has been paced for more than 30
+`adv chat health` is DEGRADED while a reply has been paced for more than 30
 seconds, or while a runaway mark is live.
 
 Duplicate suppression is the one hold, distinct from pacing: the third send
@@ -2707,7 +2740,7 @@ Nothing is typed either when the pane's composer holds text that nobody
 submitted, since the prompt would join that text, or when the queue cannot be
 read or the read before typing fails. Such a request stays `pending`, or
 `submitting` when the pass could not read what the queue did with its prompt,
-and its record keeps the reason, which `chat inspect` shows in
+and its record keeps the reason, which `adv chat inspect` shows in
 `delivery.error`. A request whose prompt the queue may have begun to type is
 `delivery_uncertain` instead, and its prompt is never typed again, because a
 second copy could reach the agent.
@@ -2717,7 +2750,7 @@ second copy could reach the agent.
 Marker lines are the default for every target the bridge itself reads, on
 every provider (#3055 chat-reply-harvesting-default). Slack and Discord share
 one prompt; only the header's provider word differs. The source is read when
-each prompt is composed, for the target served then, so a `chat repoint` and
+each prompt is composed, for the target served then, so an `adv chat repoint` and
 a transcript or log that appears or goes away take effect at the next prompt
 (#896 chat-receipt-needs-evidence), but no source switches the prompt to a
 file:
@@ -2781,12 +2814,12 @@ locks cannot stall the bridge. It is not a wall clock on the whole pass: a
 prompt already typing finishes under the delivery timeouts, a cloud send and
 headless control calls keep their own, publishing keeps the provider's, and the
 local registry, request and transcript scans are bounded by their
-populations. `chat late-blocks` is the one explicit all-reader read, and it
+populations. `adv chat late-blocks` is the one explicit all-reader read, and it
 reads local transcripts only.
 
 `chat status` names every reader and problem under `bound_reply_sources`,
 without bodies or tokens, and a restart or an unreadable request store
-replaces an older document rather than leaving it standing. `chat health`
+replaces an older document rather than leaving it standing. `adv chat health`
 degrades on a problem, an unreadable source, either conflict, and capture
 misses counted apart from late continuations. A rename moves a reader by
 generation token and a revive starts a fresh one. A request stored before
@@ -2820,7 +2853,7 @@ recovery read. Those are per-reply recovery cases for the reminder, the
 notice and `chat help`, not reasons to switch every prompt to a file.
 
 An operator can force the command-only mode whatever the target is, to restart
-a bridge safely while transcript capture is distrusted: `chat run
+a bridge safely while transcript capture is distrusted: `adv chat run
 --command-only-replies` for one run, or `"command_only_replies": true` in the
 bridge configuration (`bridge.json`) for every run (the flag overrides the
 key). While forced, prompts give only the `chat reply` command and no reply
@@ -2830,7 +2863,7 @@ mid-turn notice give the command as the way to reply instead of asking for
 marker lines. The capture-miss watch warns about such a block for a request
 this bridge retains, and directs the coordinator to the `chat reply` command
 instead of posting the block from the transcript. A block for another bridge's
-request earns no warning here either. A `chat repoint` keeps
+request earns no warning here either. An `adv chat repoint` keeps
 the forced mode, whichever switch forced it. Replies sent with `chat
 reply` still store and post, once each. `chat status` records the mode with
 the reason `commanded only by run flag` or `commanded only by bridge
@@ -2840,7 +2873,7 @@ over a bound thread's in the recorded reply path.
 Forced mode stops new captures only: it does not stop replies already
 stored and waiting to send, which still go out on the restart. Before
 restarting a bridge whose stored replies are distrusted, quarantine them
-first — inspect what is waiting (`chat status`, `chat inspect`, `chat
+first — inspect what is waiting (`chat status`, `adv chat inspect`, `adv chat
 held`) and drop or set aside stored duplicates — and only then start with
 the forced switch.
 
@@ -2853,7 +2886,7 @@ steered prompt at once as a new user turn above its editor, which is the
 proof; a Muse with an active goal is no exception, since the goal notice Muse
 draws on its footer line does not hide the editor.
 
-`chat run --deliver-while-working` extends this. The queue also types into a
+`adv chat run --deliver-while-working` extends this. The queue also types into a
 Claude Code pane that herdr reports `working`, so a request reaches the agent
 while its current turn runs instead of after it: Claude Code holds the prompt
 and runs it when the turn ends. And the retries every 10 seconds of a request
@@ -2976,8 +3009,8 @@ terminal harness to run as one.
 ### A headless coordinator
 
 When the bridge's agent is headless (`agentctl start --mode headless`, run by
-`agentctl run-headless`), there is no pane and no composer. `chat init` and
-`chat run` accept it without asking herdr anything. Each request's prompt goes
+`agentctl adv ops run-headless`), there is no pane and no composer. `adv chat init` and
+`adv chat run` accept it without asking herdr anything. Each request's prompt goes
 into the agent's queue, and the wrapper, the queue's only drainer, gives it
 to the model. With `--deliver-while-working` the prompt is urgent and arrives
 between tool calls in the current turn. Without it, the prompt waits for the
@@ -2995,7 +3028,7 @@ between tool calls of the running turn, and one that waits starts with the next
 turn; either way the receipt follows the start, not the queuing. The pass looks
 at the queue for started prompts every 250 milliseconds while any request waits
 for its model, and records the request `delivered` once the receipt is saved,
-so a `chat run` that stops in between saves it again when it restarts, and the
+so an `adv chat run` that stops in between saves it again when it restarts, and the
 first pass after a restart settles every request whose prompt the model started
 meanwhile. A prompt the wrapper hands back before the model starts it, as when
 the turn is interrupted, waits in the queue again and earns its receipt only
@@ -3006,7 +3039,7 @@ wrapper's event log as the agent's transcript (#1974), so the prompt gives
 the marker lines as a TUI target's prompt does, with the log followed or not
 followed yet (#3055 chat-reply-harvesting-default). The pending directory is
 rechecked on every poll, so a wrapper that starts after the bridge is followed
-with no `chat run` restart, and its recent tail can still hold a request
+with no `adv chat run` restart, and its recent tail can still hold a request
 prompted before the log appeared. The `chat reply` command remains the
 fallback a reminder, a notice or `chat help` gives; a marker prompt never
 names it.
@@ -3042,7 +3075,7 @@ the event log, so nothing is captured and the agent believes it answered
 (#2386). The turn-end reminder catches that only once the turn ends, which can
 be many minutes later. So while the turn still runs, the bridge queues one
 mid-turn notice of each request that holds no reply after 3 tool calls
-(`chat run --reply-notice-tools N`; `0` turns notices off, at most 100). The
+(`adv chat run --reply-notice-tools N`; `0` turns notices off, at most 100). The
 latest of those tool calls must come at least 2 minutes after the request's
 input started (`--reply-notice-after DURATION`, 30s to 1h). Both are read from
 the event log's own timestamps, never the bridge's clock, so a slow host cannot
@@ -3059,14 +3092,14 @@ cannot catch a lost part of a multi-part reply: one captured part makes the
 request answered.
 
 Give the agent permission to run the printed `chat reply` command and to
-write its reply files, if it is to use them. Restart `chat run` when
+write its reply files, if it is to use them. Restart `adv chat run` when
 the agent is restarted in the other mode under the same name, since the
-other per-target settings are chosen at startup and at each `chat repoint`.
+other per-target settings are chosen at startup and at each `adv chat repoint`.
 
 ### Clearing a draft left in the composer
 
 A draft left in the coordinator's composer holds every request behind it for
-as long as it stays there. `chat run --stale-composer-clear-after DURATION`,
+as long as it stays there. `adv chat run --stale-composer-clear-after DURATION`,
 for example `--stale-composer-clear-after 30m`, clears such a draft once it
 has stayed unchanged for DURATION while a request waits on it. Off by default.
 DURATION is a whole number of seconds (`s`, or no unit), minutes (`m`) or
@@ -3158,12 +3191,12 @@ A request is stalled once 60 seconds have passed since its admission while its
 prompt is not recorded as typed, that is, while its phase is not `delivered`.
 A `delivery_uncertain` request therefore stays stalled until an operator
 settles it, even after the agent has stored or sent a reply to it. Settling is
-`agentctl chat settle KEY --as delivered|abandoned [--reason TEXT] [--by NAME]`
+`agentctl adv chat settle KEY --as delivered|abandoned [--reason TEXT] [--by NAME]`
 with the bridge stopped, where KEY is the request key or its reply alias:
 `delivered` counts the request delivered because the operator verified the
 prompt reached the agent, `abandoned` writes it off. The settlement (who,
-when, why) is recorded on the request itself, shows in `chat inspect`, and is
-final; `chat health` lists the requests still unsettled as its uncertain
+when, why) is recorded on the request itself, shows in `adv chat inspect`, and is
+final; `adv chat health` lists the requests still unsettled as its uncertain
 blocker, and a settled one stops counting there and in `chat status`.
 
 The service logs a line when a scan first finds a request stalled. The line
@@ -3183,7 +3216,7 @@ another process retires it, gets one line with `is no longer retained` and the
 time since its admission. Ages are rounded to a tenth of a minute, of an hour,
 or of a day. A refusal to type over a composer draft quotes the start of the
 draft, which is someone's own words, so these lines, `chat status`, and
-`delivery-alarm.json` show `(text not shown)` in its place; `chat inspect`
+`delivery-alarm.json` show `(text not shown)` in its place; `adv chat inspect`
 shows the recorded reason as it is.
 
 Each scan also keeps `delivery-alarm.json` in the state directory current. Its
@@ -3293,7 +3326,7 @@ and has not arrived), `started` (the agent admitted it: a headless model started
 the prompt, or the pane showed it typed; the receipt), `replied` (a reply was
 sent), or, for a prompt that never arrived for certain, `cancelled` (the queue
 set it aside untyped) or `uncertain`. The `stages` object counts the requests
-in each stage, and `chat inspect` gives the same `stage`. `first_reply_sent_at_millis` is
+in each stage, and `adv chat inspect` gives the same `stage`. `first_reply_sent_at_millis` is
 null while no reply is sent or when the first reply's record cannot be read,
 `replies_closed` says whether the request is closed, and `age_seconds` and
 `reason` are null once the prompt is recorded as typed. Like the rest of
@@ -3342,7 +3375,7 @@ that some panes' adapters make. That confirmation does not check the composer,
 so such a prompt earns no ✅. The delivery
 alarm above covers a prompt that is not recorded as typed at all.
 
-`chat init` refuses an `ack_reaction` equal to the receipt reaction, since the
+`adv chat init` refuses an `ack_reaction` equal to the receipt reaction, since the
 receipt marks a verified prompt. A state made before with its receipt emoji as
 its acknowledgement still opens; its acknowledgement already shows that emoji
 once the request is acknowledged, and no separate receipt is added.
@@ -3369,16 +3402,16 @@ wait for room: a ✅ earned while 2,048 wait is lost, and the loss is counted in
 `receipt-reactions-lost.json` in the state directory. `chat status` reports the
 count as `lost` in `receipt_reactions`, with `oldest_lost_key`, the key of the
 first request that lost one, and as `receipt_reactions_lost` in
-`delivery_alarm`, with `count` and `oldest_key`. In `chat run`,
+`delivery_alarm`, with `count` and `oldest_key`. In `adv chat run`,
 `delivery-alarm.json` holds the same `receipt_reactions_lost` once any ✅ is
 lost; as for stalled requests, only `run` writes that file. The count is kept
 for the life of the state directory. When losses start, the pass that loses
 the first ✅ puts one line in `receipt_loss_alerts`, naming the request, and no
-other until a ✅ has been saved since; `chat run` logs that line, and `chat
+other until a ✅ has been saved since; `adv chat run` logs that line, and `adv chat
 tick` prints it in its report. A pass also lists the keys whose ✅ it lost in
 `receipts_lost`.
 
-In `chat run`, a second worker, beside the one that adds reaction ACKs
+In `adv chat run`, a second worker, beside the one that adds reaction ACKs
 described under Configuration, adds the ✅ reactions, one at a time through its
 own bounded queue and its own outbound helper runs, so a ✅ never waits behind
 an ACK: each reaction is one helper run, which can take more than a second, and
@@ -3394,7 +3427,7 @@ the service logs the refusal once, and it is counted in
 `receipt-reactions-refused.json` in the state directory. `chat status` reports
 the count as `refused` in `receipt_reactions`, with `oldest_refused_key` and
 `last_refusal`, the helper's newest reason, and as `receipt_reactions_refused`
-in `delivery_alarm`; in `chat run`, `delivery-alarm.json` holds the same once
+in `delivery_alarm`; in `adv chat run`, `delivery-alarm.json` holds the same once
 any ✅ is refused. When `run` starts, it
 hands the worker every ✅ already saved. `chat tick` adds at most four saved ✅
 reactions each time it runs, least recently tried first, so one that always
@@ -3414,7 +3447,7 @@ those failed at their last attempt or cannot be read; and the `lost`,
 
 A request whose prompt cannot be typed waits, and every scan tries it again;
 the scan logs it and lists it in `delivery-alarm.json`, which nobody reads while
-it waits. So `chat run` also tells the owner in the chat. Once a request has
+it waits. So `adv chat run` also tells the owner in the chat. Once a request has
 waited undelivered (`pending` or `submitting`) for `--owner-alarm-after
 DURATION` (default `5m`; `off` turns it off; units as for
 `--stale-composer-clear-after`, at least `1m`), the next scan posts one root
@@ -3453,27 +3486,27 @@ warning's message, is saved in `owner-alarm.json` in the state directory, so a
 restarted bridge keeps replacing the same message instead of warning at the
 top level again.
 
-`agentctl chat alarm` shows the episode (`--json`: schema
+`agentctl adv chat alarm` shows the episode (`--json`: schema
 `agentctl-chat-alarm/v1`, with `episode` and `episode_state` as
 `present`, `absent`, or `unreadable`). Those are three different
 answers: an episode is saved, no in-bridge warning episode is saved,
 or the record cannot be read. None of them says that no requests or
 messages are held, because the alarm record does not prove that. An
 unreadable status or ack exits 1, and an ack with no saved episode
-refuses at 1 saying so. `chat alarm ack` silences it until the held
-requests or the reason change, `chat alarm snooze DURATION` silences it
-for that long, and `chat alarm clear` takes both off; they are saved in
+refuses at 1 saying so. `adv chat alarm ack` silences it until the held
+requests or the reason change, `adv chat alarm snooze DURATION` silences it
+for that long, and `adv chat alarm clear` takes both off; they are saved in
 `owner-alarm-silence.json` and read at the next scan. None of them
 touches a request: the held messages stay queued and are delivered when
 they can be. Keep the three escapes apart: an acknowledgement is for
 speech, a `bridge_alerts_opt_out` word switches off the watcher check,
-and `chat deregister` is lifecycle. Only deregister archives the state,
+and `adv chat deregister` is lifecycle. Only deregister archives the state,
 and neither of the other two writes off any work.
 Outside the bridge, `watch-agents` checks every discovered bridge each
 full pass (#3059 chat-bridge-down-alert): a missing target even with no
 admitted work, old bridge work, or unreadable state, by record state
 with no liveness probe, one episode to a proved-live agent else the
-owner alarm else a failing report. `chat alarm ack --bridge-down
+owner alarm else a failing report. `adv chat alarm ack --bridge-down
 --bridge-state DIR` acknowledges that watcher episode, with no
 in-bridge episode needed; plain `ack` and `snooze` silence no watcher
 notice, `clear` removes the stamp too, and the row still says down.
@@ -3498,7 +3531,7 @@ already acted on.
 Requests already quarantined when the service starts are not reported again.
 Without an outbound helper or a channel, the warnings are only written to the
 service log. A warning that fails to post is logged and not tried again,
-though the alarm itself repeats. `agentctl watch-agents` reports the same
+though the alarm itself repeats. `agentctl adv ops watch-agents` reports the same
 held requests, and each quarantine, to the coordinator.
 
 A draft in a Muse coordinator's editor that agentctl typed itself (a prompt
@@ -3515,7 +3548,7 @@ the bridge posts nothing, the agent believes it answered, and the owner sees
 silence. A headless agent's thinking is likewise never in its event log
 (#2386). So every prompt that asks for the marker lines ends its reply line by
 saying that a reply written only in thinking is not delivered, and `chat help`
-says the same. `chat run` also reminds a Claude Code agent, once, of each
+says the same. `adv chat run` also reminds a Claude Code agent, once, of each
 request it has not answered, once the agent has been idle for
 `--reply-reminder-idle DURATION`: 60 seconds by default. DURATION is a whole
 number of seconds (`s`, or no unit), minutes (`m`) or hours (`h`), at least
@@ -3673,7 +3706,7 @@ stay reminded. If the queue cannot give a reminder back, it stays recorded and
 nothing else is composed; each later check, and the next start of `run`, takes
 it out first. Until then any drain of the queue can type it, one for a
 request's prompt included, even into a working pane with
-`--deliver-while-working`, and so can `chat tick` or another agentctl sender; a
+`--deliver-while-working`, and so can `adv chat tick` or another agentctl sender; a
 check then finds it typed and settles it. When `run` starts, before any pass
 can type a prompt, it settles a reminder recorded as waiting: one still in the
 queue is taken out, and one the queue no longer holds, or holds as typed or
@@ -3771,7 +3804,7 @@ prefix as a paragraph of its own, so the block stays one. The helper writes the 
 temporary directory for the client's `--blocks=file://…`, and deletes it once
 the client exits; the warm worker leaves posts with blocks to a new client
 run. Select it, in the order that wins: an
-`agentctl chat publish --slack-format markdown|converted` flag for one
+`agentctl adv chat publish --slack-format markdown|converted` flag for one
 message, which nothing overrides; a `slack_format_by_channel` entry for the
 channel; then the bridge's `slack_format` key in its configuration (for
 example `"slack_format": "converted"`). `AGENTCTL_SLACK_FORMAT` in the
@@ -4281,24 +4314,24 @@ plugin home:
 ```sh
 chmod 600 "$ROOT/chat.json"
 AGENTCTL_HOME="$ROOT/home" "$AGENTCTL" --registry "$ROOT/registry" \
-  chat init --config "$ROOT/chat.json" --bridge-state "$ROOT/bridge"
+  adv chat init --config "$ROOT/chat.json" --bridge-state "$ROOT/bridge"
 AGENTCTL_HOME="$ROOT/home" "$AGENTCTL" --registry "$ROOT/registry" \
-  chat run --bridge-state "$ROOT/bridge" 2>>"$ROOT/logs/bridge.log"
+  adv chat run --bridge-state "$ROOT/bridge" 2>>"$ROOT/logs/bridge.log"
 ```
 
-Run `chat run` in its own terminal or as its own user unit; a unit that should
+Run `adv chat run` in its own terminal or as its own user unit; a unit that should
 keep the bridge up needs `Restart=on-failure`, an absolute `--herdr-bin`, and
 `RestartPreventExitStatus=78` (see "Service management"). Post a message in the
 channel as an allowed sender: the bridge reacts with 👀 once the request is
 admitted, types the prompt into the `slack-test` pane and adds ✅ once that
 delivery is verified, and posts the agent's reply into the message's thread as
 the app. `chat status --bridge-state "$ROOT/bridge"` and the two diagnostics
-logs show each step. To stop the test, stop `chat run`, then the agent; delete
+logs show each step. To stop the test, stop `adv chat run`, then the agent; delete
 `$ROOT` only after both have exited.
 
 ## Repointing a running bridge
 
-`chat repoint` points a running bridge at another agent without restarting it:
+`adv chat repoint` points a running bridge at another agent without restarting it:
 the chat subscription stays connected and nothing admitted is lost. Use it when
 the agent the bridge types into has moved to another Herdr tab or been replaced,
 or to hand a channel to another coordinator. Any local agent of the same user
@@ -4307,7 +4340,7 @@ other agent to repoint the bridge; the state directory's file permissions are
 the only authority.
 
 ```sh
-agentctl --registry ~/project/.agentctl chat repoint \
+agentctl --registry ~/project/.agentctl adv chat repoint \
   --bridge-state ~/.local/state/agentctl/project-chat --agent coord2
 ```
 
@@ -4319,19 +4352,19 @@ pane, `agentctl adopt` it first. A refused target changes nothing and exits 1.
 
 The request is recorded in `target.json` in the state directory, with who asked
 (the calling agent's name, or the harness process or user) and when, and the
-running `chat run` is woken through its `.wake.sock`. The service applies it
+running `adv chat run` is woken through its `.wake.sock`. The service applies it
 after the pass it is in, when no prompt is being typed, and starts its next pass
 on the new agent; the provider worker and the reaction workers keep running.
-With no `chat run` holding the state, the command applies the request itself. A
+With no `adv chat run` holding the state, the command applies the request itself. A
 service whose wake socket cannot be reached (outbound replies off) applies it at
 its next reconciliation, and a service that starts with a request waiting
 applies it before it types anything. A newer request supersedes one not yet
 applied. The request is applied even when the previous agent's pane is gone:
 the service applies it before each pass starts, after any failure, and, if it
 had to exit, as soon as it starts again, before it checks its agent. The reply
-reminder and stale-composer settings stay as `chat run` chose them at startup.
-A `chat run` built before `chat repoint` existed ignores the request:
-the command exits 75 after `--wait`, `chat health` reports the repoint as not
+reminder and stale-composer settings stay as `adv chat run` chose them at startup.
+A bridge built before `repoint` existed ignores the request:
+the command exits 75 after `--wait`, `adv chat health` reports the repoint as not
 applied, and the service applies it once it is restarted on a newer build.
 
 Applying a request settles each request whose prompt has not reached the
@@ -4362,17 +4395,17 @@ running and woken, `applied`, and once applied the `outcome` (`moved`,
 reason, `pane_id`, `applied_by`) and its `summary`. It waits up to `--wait`
 seconds (default 30) for a running service, and applies the request itself if
 the service exits meanwhile; when the wait passes it exits 75 and the request
-stays recorded for the service, which `chat health` reports until it is
+stays recorded for the service, which `adv chat health` reports until it is
 applied. `chat status` reports the request not
 yet applied and the latest outcome under `repoint`, and `target.json` keeps the
 last 16 outcomes.
 
 ## Checking a bridge: health and latency
 
-`chat health` says in one line whether a bridge works, then why:
+`adv chat health` says in one line whether a bridge works, then why:
 
 ```sh
-agentctl --registry ~/project/.agentctl chat health \
+agentctl --registry ~/project/.agentctl adv chat health \
   --bridge-state ~/.local/state/agentctl/project-chat
 ```
 
@@ -4390,10 +4423,10 @@ last repoint: coord-old -> coordinator by ops-agent, 2026-10-28T19:02:11Z (17.4 
 ```
 
 The verdict is `OK`, `DEGRADED` or `DOWN`, followed by every problem found.
-It is `DOWN` when no `chat run` holds the state (its runner lock, as
+It is `DOWN` when no `adv chat run` holds the state (its runner lock, as
 `/proc/locks` lists it; `/proc/locks` leaves out a lock whose holder is in a
 PID namespace the reader cannot see, as from a sandboxed shell with its own
-`/proc`, so when it lists no holder `chat health` also tries a shared lock on
+`/proc`, so when it lists no holder `adv chat health` also tries a shared lock on
 the lease without waiting and releases it at once, and a refused try reports
 the service as running with its process not visible), the request store is
 full and new messages are held (#2338), another bridge holds one of its channels, the event
@@ -4421,7 +4454,7 @@ before this record shows the last item as unknown and is never called stale.
 It is `STALLED` when the service runs but its owner loop has not turned for
 its `--stall-restart-after` bound (default 5 minutes): the loop rewrites
 `owner-loop-alive` in the state directory as it turns, and a service built
-before this record is never called stalled. A stalled `chat run` stops itself
+before this record is never called stalled. A stalled `adv chat run` stops itself
 with exit status 70 so that its unit starts it again; every blocking step of
 a round is bounded well below the bound (a delivery waits at most 5 seconds
 for the coordinator's locks and ends `--ready-timeout` plus 30 seconds after
@@ -4429,16 +4462,16 @@ it starts, leaving the request pending for the next pass). Its log line says
 where the loop was: in which named step and for how long, or, between steps,
 which step finished last and how long before, so a stall names its cause.
 The target is looked up in the registry the bridge itself runs with: the
-running service's `--registry`, else the registry `chat run` recorded for the
+running service's `--registry`, else the registry `adv chat run` recorded for the
 state in the bridge index, else the command's own `--registry`. A registry that
-differs from the command's is named on a line of its own, so running `chat
+differs from the command's is named on a line of its own, so running `adv chat
 health` from another project no longer reports a working bridge as down; when
 the bridge's registry cannot be read there, a target the command's registry
 does not know is reported as a DEGRADED registry mismatch, not DOWN.
 `--json` prints the whole report (schema `agentctl-chat-health/v1`). The
 command writes nothing and never contacts the chat provider. Exit status: 0 OK,
 3 DEGRADED, 1 DOWN or STALLED, so a timer or another agent can act on it; when
-a bridge is up but typing into a dead pane, `chat repoint` fixes it without a
+a bridge is up but typing into a dead pane, `adv chat repoint` fixes it without a
 restart.
 
 A reply is never held back for its age (#2420, owner decision: warning at
@@ -4446,24 +4479,24 @@ most, never delay). A reply sent `--hold-replies-older-than` or longer after it
 was captured (default 15m; `0` or `off` never tags) goes out with a paragraph
 of its own above it, `[late reply: written 4h ago, sent only now]`, as after a
 restart; the stored reply keeps the agent's own text. Replies that an older
-build held in `held-replies.json` are released when `chat run` starts, so
-they go out tagged too. `chat held` still lists any held reply, oldest
+build held in `held-replies.json` are released when `adv chat run` starts, so
+they go out tagged too. `adv chat held` still lists any held reply, oldest
 first, as `KEY/ORDINAL` with when each was captured, why it is held and its
 first 300 characters (`--json`: schema `agentctl-chat-held/v1`, whole texts);
-`chat held --send KEY/ORDINAL` takes the hold off so the service sends the
-reply, and `chat held --drop KEY/ORDINAL` marks it never to be sent,
+`adv chat held --send KEY/ORDINAL` takes the hold off so the service sends the
+reply, and `adv chat held --drop KEY/ORDINAL` marks it never to be sent,
 so the request's later replies go out. To change a held reply, drop it and send
 the new text with `chat reply`. Either wakes a running service. A reply that
 comes after a held one in the same request waits behind it, in order; replies
-captured after the start are never held. `chat status` and `chat health` list
+captured after the start are never held. `chat status` and `adv chat health` list
 the held replies.
 
-`chat latency` reports how long each request took to reach each stage, from
+`adv chat latency` reports how long each request took to reach each stage, from
 the bridge's own records, since chat providers such as Slack record no time on
 a reaction:
 
 ```sh
-agentctl chat latency --bridge-state ~/.local/state/agentctl/project-chat --since 2h
+agentctl adv chat latency --bridge-state ~/.local/state/agentctl/project-chat --since 2h
 ```
 
 ```text
@@ -4491,12 +4524,12 @@ takes a duration back from now (`30m`, `2h`, `7d`) or an RFC 3339 time, and
 
 ### Binding health
 
-`chat health` is the service verdict and `chat bindings NAME` is one
-agent's bind guard. `chat binding-health` is the bridge-centred read
+`adv chat health` is the service verdict and `adv chat bindings NAME` is one
+agent's bind guard. `adv chat binding-health` is the bridge-centred read
 model a display or repair tool uses (#3056 chat-binding-health):
 
 ```sh
-agentctl --registry ~/project/.agentctl chat binding-health \
+agentctl --registry ~/project/.agentctl adv chat binding-health \
   --bridge-state ~/.local/state/agentctl/project-chat --json
 ```
 
@@ -4511,7 +4544,7 @@ round. The publisher only tries the state lock, so a bind or admission
 batch holding it defers a check and never delays the loop. Rounds,
 failure backoff, and the point before each pass all check, so a target
 that fails before its first round still publishes. A bridge refused before
-the loop, and a bounded `chat tick`, publish nothing. A round can block
+the loop, and a bounded `adv chat tick`, publish nothing. A round can block
 in delivery, so the bounds are loop progress, not wall time: a stalled
 loop lets `as_of_millis` go stale, and that staleness is itself the
 signal. No separate thread freshens the file. The file route serves a
@@ -4529,7 +4562,7 @@ record health and lifecycle, pending and last actual repoint agents
 and time, and request counts. The revision excludes `as_of_millis`
 itself, so a heartbeat with the same facts keeps it; it does not
 exclude the facts read at that time. Undelivered is not delivered and
-not settled. Stalled follows `chat health`: undelivered, not
+not settled. Stalled follows `adv chat health`: undelivered, not
 uncertain, and admitted 60 seconds ago or more, so a request crossing
 the stalled bound changes the revision with no durable write in
 between, and the next check publishes that fact. Uncertain is
@@ -4572,7 +4605,7 @@ The bridge target is a configured name, not a token. A registered name
 reads its own record and is never followed, readable or not, so a
 corrupt target record is `unknown`. A name that is not registered
 follows its live rename alias read-only. This is the kept old name
-`chat run` and `chat health` resolve, so a bridge they serve is not
+`adv chat run` and `adv chat health` resolve, so a bridge they serve is not
 called missing here. The chain is judged at `as_of_millis`, under the
 same bound. It must be unexpired, keep one generation token, and end
 at a readable record whose current token that is. A former token is a
@@ -4609,32 +4642,32 @@ bindings file, repoint, or request record fails the command and never
 replaces a good published snapshot with a false empty one. Registry
 trouble and broken bindings are data. Exit status: 0 whenever a
 document is produced, 1 when the bridge state cannot be read, 2 for a
-usage error. The registry is `--registry`, as for `chat bindings`; pass
+usage error. The registry is `--registry`, as for `adv chat bindings`; pass
 it when reading another project's bridge. The chat commands are the
 Rust edition's. The Python edition guards its rename against these
 bindings and stamps the same advisory ended time.
 
 ### Repairing one broken thread
 
-`chat rebind-thread` (#3058 chat-rebind-thread) moves one existing
+`adv chat rebind-thread` (#3058 chat-rebind-thread) moves one existing
 thread to a live agent without moving the bridge. Use it when that
 thread's bound agent is missing, stopped, renamed, name-only, or
-ended, or when the thread was never bound. `chat open-thread` still
-makes a new thread, and `chat repoint` is still the right tool when
+ended, or when the thread was never bound. `adv chat open-thread` still
+makes a new thread, and `adv chat repoint` is still the right tool when
 the bridge target itself, or every unbound request, must move. The
 repair sequence is binding health, a dry run, the apply, then fresh
 binding health:
 
 ```sh
-agentctl --registry ~/project/.agentctl chat binding-health \
+agentctl --registry ~/project/.agentctl adv chat binding-health \
   --bridge-state ~/.local/state/agentctl/project-chat
-agentctl --registry ~/project/.agentctl chat rebind-thread \
+agentctl --registry ~/project/.agentctl adv chat rebind-thread \
   --bridge-state ~/.local/state/agentctl/project-chat \
   --thread spaces/example/threads/abc --agent lane --dry-run
-agentctl --registry ~/project/.agentctl chat rebind-thread \
+agentctl --registry ~/project/.agentctl adv chat rebind-thread \
   --bridge-state ~/.local/state/agentctl/project-chat \
   --thread spaces/example/threads/abc --agent lane
-agentctl --registry ~/project/.agentctl chat binding-health \
+agentctl --registry ~/project/.agentctl adv chat binding-health \
   --bridge-state ~/.local/state/agentctl/project-chat
 ```
 
@@ -4716,11 +4749,11 @@ edition's.
 
 ### Stranded requests
 
-`chat stranded` lists the requests a bridge holds untyped past a bound, each
+`adv chat stranded` lists the requests a bridge holds untyped past a bound, each
 with what the agent registry says about the agent it is for:
 
 ```sh
-agentctl --registry ~/project/.agentctl chat stranded \
+agentctl --registry ~/project/.agentctl adv chat stranded \
   --bridge-state ~/.local/state/agentctl/project-chat
 ```
 
@@ -4786,20 +4819,20 @@ registry's `bridges/` directory, a note says which registry to pass.
 
 ### Retiring a waiting request
 
-`chat retire` writes off one request whose prompt still waits (`pending` or
+`adv chat retire` writes off one request whose prompt still waits (`pending` or
 `submitting`), with a durable note, and tells the owner, never typing it. It is
-the way out for a request `chat stranded` lists that will not be delivered, for
+the way out for a request `adv chat stranded` lists that will not be delivered, for
 example one admitted for an agent that has since been renamed or revived:
 
 ```sh
-agentctl --registry ~/project/.agentctl chat retire KEY \
+agentctl --registry ~/project/.agentctl adv chat retire KEY \
   --bridge-state ~/.local/state/agentctl/project-chat \
   --reason "the owner asked again in a new message"
 ```
 
 The bridge must be stopped. The command takes the bridge's runner lease and
 holds it throughout, so no delivery pass runs between its checks and its write,
-and it refuses while a `chat run` holds the lease. The bridge's owner stops it,
+and it refuses while an `adv chat run` holds the lease. The bridge's owner stops it,
 retires, and starts it again; messages that arrive meanwhile are admitted when
 it starts. KEY is the request key or its reply ID.
 
@@ -4840,7 +4873,7 @@ request changes meanwhile, the command refuses after that point and says so,
 listing what it changed: what it wrote to the queues stays, and the request is
 marked `delivery_uncertain` at once with the bridge's report to the owner
 stored, so the owner is told when the bridge starts instead of after the
-uncertain bound. Decide it later with `chat settle`.
+uncertain bound. Decide it later with `adv chat settle`.
 
 The request becomes `delivery_uncertain` with an `abandoned` settlement (who,
 when, why), the evidence in its delivery error, and its uncertain report time
@@ -4880,14 +4913,14 @@ tool call before its first reply is all thinking. Elsewhere (headless, an
 unknown harness, no transcript found) the request records the split as
 `unavailable` and those rows leave it out.
 
-`chat latency --by DIMENSIONS` groups the folded day summaries (kept beside the
+`adv chat latency --by DIMENSIONS` groups the folded day summaries (kept beside the
 requests in `latency/`, so they outlive retired requests) by any of `profile`
 (model, effort and adapter together), `model`, `effort`, `adapter`, `harness`,
 `launch-profile`, `role`, `protocol` and `coordinator`, comma-separated, with
 `--since-day` and `--until` as ET days:
 
 ```sh
-agentctl chat latency --bridge-state DIR --by role,protocol --exclude-jams
+agentctl adv chat latency --bridge-state DIR --by role,protocol --exclude-jams
 ```
 
 A **jam** is a period in which delivery was blocked, not merely queued while the
@@ -4895,7 +4928,7 @@ agent worked: waiting for a busy agent is the latency being measured. The
 bridge records one in `latency-jams.jsonl` when a delivery's errors said it was
 blocked (a stranded paste or a draft in the composer, the pane's lock, a held or
 paused queue, a refusal that is retried, a target that is down) for 5 minutes or
-more, from the first such error to the last, or to delivery. `chat jam --start
+more, from the first such error to the last, or to delivery. `adv chat jam --start
 T [--end T] --cause CAUSE [--note TEXT]` records one by hand, for example a
 bridge outage (`bridge-restart`) or a provider gap. `--exclude-jams` leaves out
 the requests admitted inside a jam: from the listing at once, and from `--by`
@@ -4907,11 +4940,11 @@ export of the last full ISO week to `latency-exports/<week>.json` (schema
 `agentctl-chat-latency-export/v1`: per stamp combination and jam state, each
 stage's count, median and p90 buckets), and prunes day summaries, stamped rows,
 exports and jams older than 90 days. Request records are never pruned by it.
-`chat latency --export` writes last week's export at once.
+`adv chat latency --export` writes last week's export at once.
 
 ## Service management
 
-`chat run` is a foreground process and exits cleanly after SIGINT or SIGTERM,
+`adv chat run` is a foreground process and exits cleanly after SIGINT or SIGTERM,
 within seconds (#870 agentctl-service-slow-stop). A stop still joining or
 waiting on something 4 s after the signal, such as a provider plugin that never
 answers Close or a delivery stuck in a Herdr call, is abandoned: the service log
@@ -4961,12 +4994,12 @@ do (#3094 bridge-herdr-path). A unit gets the user manager's environment
 exactly as that manager holds it, and its `PATH` need not contain a home or
 team directory, however well the same command works in a terminal. A bare
 name can also find a different `herdr` earlier on that path than the pinned
-server unit runs. `agentctl install-units --bridge NAME` now pins the path
+server unit runs. `agentctl adv ops install-units --bridge NAME` now pins the path
 the installer resolved, so the installed unit needs no hand edit.
 
 Exit 78 is a permanent startup configuration failure, and
 `RestartPreventExitStatus=78` is what keeps it from becoming a restart
-loop. `chat run` exits 78 when the Herdr binary an interactive target needs
+loop. `adv chat run` exits 78 when the Herdr binary an interactive target needs
 is proved absent or not executable by this user, and when its configured
 target's record directory is absent under a registry that lists — a target
 renamed with an alias and later removed included — after a waiting rebind
@@ -5000,7 +5033,7 @@ reload and a restart. A refreshed bridge runs its
 it the restart policy while the old command still runs; the install report
 warns about that drop-in, on a dry run too. Insert `--herdr-bin
 /absolute/path` after the registry in that drop-in, then reload, restart,
-and check `systemctl --user cat` plus `chat health`. Do not remove the
+and check `systemctl --user cat` plus `adv chat health`. Do not remove the
 drop-in, because the base would lose the services link, the snapshot plugin
 home and any extra chat flags. A hand-made unit gets exit 78 once its
 `zz-agentctl-after-herdr.conf` drop-in updates, but its own command still
@@ -5009,12 +5042,12 @@ needs the flag, and a transient unit changes only when it is recreated.
 A transient unit does not survive a reboot or a restart of the user manager;
 the installed unit below does.
 
-Only one bridge may serve a channel. `chat run` takes a lock for each configured
+Only one bridge may serve a channel. `adv chat run` takes a lock for each configured
 channel before its provider subscribes and holds it until it exits, so a second
-`chat run` naming a channel that already has a live bridge exits at startup with
+`adv chat run` naming a channel that already has a live bridge exits at startup with
 an error such as `channel C0123456789 already has a live bridge (process 4242,
 serving bridge state /home/USER/.local/state/agentctl/project-chat; ...)`,
-whichever state directory or registry it uses (a `chat run` built before this
+whichever state directory or registry it uses (a bridge built before this
 check takes no lock, so it is neither refused nor detected). Two bridges on one channel
 would each admit every message, and the second could type them into another
 agent's pane. To move a channel's bridge to another agent, repoint the running
@@ -5028,12 +5061,12 @@ another host is not detected. The user's runtime directory is removed when the
 user logs out unless lingering is enabled, which a service that outlives the
 login needs anyway.
 
-Slow or briefly failing local tools do not stop `chat run`. A Herdr call that
+Slow or briefly failing local tools do not stop `adv chat run`. A Herdr call that
 fails or times out, finds Herdr unavailable, or finds its binary gone after
 startup ends only the loop that types
-prompts and reads replies: `chat run` logs a line starting `agentctl: warning:
+prompts and reads replies: `adv chat run` logs a line starting `agentctl: warning:
 the chat owner loop failed:`, waits, and starts that loop again from the
-durable state, as a new `chat run` would, while the provider worker keeps
+durable state, as a new `adv chat run` would, while the provider worker keeps
 admitting messages. The wait follows the provider reconnect rule below (1
 second, doubling up to 60, back to 1 after a loop that ran for 60 seconds).
 Each operation on the agent registry also checks with `git check-ignore` that
@@ -5044,9 +5077,9 @@ Git has said the file is ignored, that answer stands, Git is asked again after
 30 seconds (doubling to 10 minutes while it keeps failing), and the service
 logs one warning and one line when Git answers again. Git saying the file is
 not ignored still refuses at once. The earlier answer lives in the running
-process only: a new `chat run` checks afresh, three times, before it gives up.
+process only: a new `adv chat run` checks afresh, three times, before it gives up.
 While the loop waits to start again, the provider's notices are still taken,
-so a provider that stops on a protocol-breaking gap still ends `chat run`. A clean
+so a provider that stops on a protocol-breaking gap still ends `adv chat run`. A clean
 stop clears both records. `chat status` reports both
 under `service_health`: `owner_loop` while the loop has failed and not yet run
 for 60 seconds since it started again, and `profile_policy` while Git is not
@@ -5054,7 +5087,7 @@ answering. Each holds `down_since_millis`, `failures`, `last_failure_at_millis`,
 `last_error_class` and `last_error`, and is `null` while that part works. The
 running service keeps them in `service-health.json` in the state directory.
 A failure the service cannot recover from, such as a damaged state directory,
-still ends `chat run` with an error, which is what the restart policy is for.
+still ends `adv chat run` with an error, which is what the restart policy is for.
 The startup exit 78 above is the exception a restart cannot help: a binary
 swap during an upgrade heals itself in process, while the next startup with
 the binary still gone stays stopped and named.
@@ -5063,12 +5096,12 @@ costs are outside the provider-neutral host and can differ substantially between
 plugins. Disable swap for a latency-sensitive bridge only after giving the
 provider enough physical-memory headroom.
 
-`chat run` logs to standard error, and every line it writes begins with the UTC
+`adv chat run` logs to standard error, and every line it writes begins with the UTC
 time, to the second, at which it was written, so a service manager that appends
 standard error to a plain file still records when each event happened. That
 includes its final error line and every line of `graceful-stop-main`. Two kinds
 of output have no time: an error in the command-line arguments, which is printed
-before the command is known, and a panic message. Other commands, `chat tick`
+before the command is known, and a panic message. Other commands, `adv chat tick`
 among them, print their lines without a time. Each log line is written in one
 piece, and a line that cannot be written, for example because the disk is full,
 is dropped; the service keeps running. The provider worker logs one line each
@@ -5083,7 +5116,7 @@ that lasted less than 60 seconds, up to 60 seconds. An attempt that lasted at
 least 60 seconds counts as healthy, so the wait after it starts again at 1
 second. A failed Herdr output subscription is logged the same way, with
 `retrying in` and its wait. If the provider worker itself ends or panics while
-the service is not stopping, `chat run` exits with an error, such as `chat
+the service is not stopping, `adv chat run` exits with an error, such as `chat
 provider worker stopped unexpectedly`, so the service manager restarts it
 instead of the bridge running on without chat events.
 

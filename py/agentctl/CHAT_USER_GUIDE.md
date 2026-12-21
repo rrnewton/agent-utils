@@ -10,6 +10,16 @@ One agent is enough: no worker team is required. The agent can also act as a
 coordinator and manage workers with `agentctl`; only that coordinator needs chat
 access.
 
+`agentctl chat` keeps the reads and the reply — `status`, `history`,
+`context`, `reply`, `close`, and the guides — while running the bridge
+itself sits under `agentctl adv chat`: `launch`, `init`, `tick`, `run`,
+and `deregister`, which this edition refuses by name, as its summary in
+the listing says. Bare `agentctl adv chat` lists exactly that set, never
+a verb this edition doesn't register. The old `chat <verb>` spellings
+remain hidden aliases with nothing extra on stdout, so an installed unit
+or a script keeps working as written; this guide spells the full `adv`
+form, since prefixes inside `adv` are for a person at a terminal.
+
 ## How the connection works
 
 The bridge accepts messages from configured senders and stores them in a durable
@@ -27,7 +37,7 @@ message in the original thread. The same request can receive progress updates
 followed by a final answer. The agent needs no file write or reply-command
 invocation for this normal path.
 
-`agentctl chat run` is a separate, long-running process. The Herdr server owns the
+`agentctl adv chat run` is a separate, long-running process. The Herdr server owns the
 agent's terminal and harness process. The bridge does not launch or restart the
 agent: stopping either process leaves the other running. The bridge owns its
 local reply state. History and manual recovery commands need access to that
@@ -66,7 +76,7 @@ The shortest normal path is to create a shell tab in the desired Herdr workspace
 change to the coordinator's working directory, and run one command there:
 
 ```sh
-agentctl chat launch --config chat.json --state .agentctl/chat-coordinator \
+agentctl adv chat launch --config chat.json --state .agentctl/chat-coordinator \
   --model gpt-6-astra
 ```
 
@@ -189,8 +199,8 @@ credential-sized limit plus its optional line ending rather than the general
 adapter-output limit.
 
 ```sh
-agentctl chat init --config chat.json --state /work/project/.agentctl/.chat
-agentctl chat run --state /work/project/.agentctl/.chat
+agentctl adv chat init --config chat.json --state /work/project/.agentctl/.chat
+agentctl adv chat run --state /work/project/.agentctl/.chat
 ```
 
 Initialization sets the message history cutoff to the current time. Messages
@@ -338,7 +348,7 @@ visible still records `capture_error` immediately.
 Protocol v3 is a deliberate state migration. `run` refuses before provider or
 Herdr access when a still-addressable unsequenced v2 (or older pre-versioned)
 request exists. Stop the runner, recover retained unsequenced work with one-shot
-`agentctl chat tick` or a v2-capable bridge, then close each v2
+`agentctl adv chat tick` or a v2-capable bridge, then close each v2
 subscription without deleting history:
 
 ```sh
@@ -534,7 +544,7 @@ stable stopped group census,
 and requires all recorded processes to disappear. Caller death also wakes a
 stopped supervisor so it can clean up. Descendants deliberately escaping into
 another session or process group are outside this containment contract.
-`chat launch` likewise blocks on pidfds for the bridge and coordinator instead
+`adv chat launch` likewise blocks on pidfds for the bridge and coordinator instead
 of polling either process. A bridge-only exit gets one event-driven 200 ms
 coalescing wait for coordinator completion, matching the former observation
 window without waking while both processes remain alive. Each launch child first
@@ -734,7 +744,7 @@ the pane and `agentctl chat status`. An idle/done event triggers one fresh read
 to recover an early closing tag inside a quoted example; readiness itself is
 never treated as an answer. Output observation stays active after capture errors
 without periodic reconnects; later output is recovered on another match or the
-next idle/done transition. After stopping `run`, an explicit `agentctl chat tick`
+next idle/done transition. After stopping `run`, an explicit `agentctl adv chat tick`
 also retries capture once after inspection. Captures request
 up to 4,000 retained logical lines
 and are bounded to 2 MiB. If the answer cannot be recovered from retained
@@ -751,7 +761,7 @@ directory when changing this authority. Run one bridge per coordinator and space
 
 ### Deregistered bridges
 
-`chat deregister` belongs to the compiled edition. This edition refuses it by name with
+`adv chat deregister` belongs to the compiled edition. This edition refuses it by name with
 exit 2, so use the compiled `agentctl` to archive a stopped duplicate: its
 dry run writes nothing, and only apply archives. This edition still
 honours the journal that command leaves. Every chat mutation here —

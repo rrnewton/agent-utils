@@ -5,6 +5,14 @@ subscription plugin. The bridge keeps provider replay state, prompt-delivery
 state, reply fences, and stable outbound operation IDs under one private state
 directory.
 
+The reply loop stays where it was: `agentctl chat reply`, `chat sent` and
+`chat thread`, with `status`, `history`, `context`, `close`, `help` and the
+guides beside them. Running and repairing the bridge itself is chat
+administration, under `agentctl adv chat`, and the commands below spell that
+form in full. The old `chat <verb>` spellings remain hidden aliases, quiet on
+stdout and noted only on a terminal's stderr, which is why an installed unit
+or a prompt a bridge printed earlier still works as written.
+
 1. Confirm that the provider plugin is safely discovered and that the target
    agent is live:
 
@@ -65,10 +73,10 @@ directory.
 
    ```sh
    chmod 600 chat.json
-   agentctl --registry /work/project/.agentctl chat init \
+   agentctl --registry /work/project/.agentctl adv chat init \
      --config chat.json \
      --bridge-state /home/me/.local/state/agentctl/project-chat
-   agentctl --registry /work/project/.agentctl chat run \
+   agentctl --registry /work/project/.agentctl adv chat run \
      --bridge-state /home/me/.local/state/agentctl/project-chat
    ```
 
@@ -80,18 +88,18 @@ directory.
    -p RestartPreventExitStatus=78 ... --herdr-bin /absolute/path/herdr ...`.
    Exit 78 is a missing Herdr binary or an unknown configured target, which
    no restart can heal. Without a restart policy, the first failure
-   `chat run` cannot recover from stops chat until someone notices. The
+   `adv chat run` cannot recover from stops chat until someone notices. The
    userguide's "Service management" has a full unit.
 
 4. Invite temporary senders without re-initializing or restarting the bridge:
 
    ```sh
-   agentctl chat grant --bridge-state DIR U0GUEST001 --for 12h --note 'project discussion'
-   agentctl chat grant --bridge-state DIR member@example.org --for 7d
-   agentctl chat grant --bridge-state DIR --all-members --for 30m
-   agentctl chat grants --bridge-state DIR
-   agentctl chat revoke --bridge-state DIR U0GUEST001
-   agentctl chat grant-limit --bridge-state DIR --for 30d
+   agentctl adv chat grant --bridge-state DIR U0GUEST001 --for 12h --note 'project discussion'
+   agentctl adv chat grant --bridge-state DIR member@example.org --for 7d
+   agentctl adv chat grant --bridge-state DIR --all-members --for 30m
+   agentctl adv chat grants --bridge-state DIR
+   agentctl adv chat revoke --bridge-state DIR U0GUEST001
+   agentctl adv chat grant-limit --bridge-state DIR --for 30d
    ```
 
    `allowed_senders` are permanent owners. Every temporary grant needs `--for`:
@@ -109,8 +117,8 @@ directory.
    subscription; its cursor still advances. The service logs each expiry once.
 
 Use `agentctl chat status --bridge-state DIR` for a read-only durable status
-snapshot. Stop `run` before `agentctl chat tick --bridge-state DIR`, which runs
-one bounded recovery pass. `agentctl chat publish --bridge-state DIR
+snapshot. Stop `run` before `agentctl adv chat tick --bridge-state DIR`, which runs
+one bounded recovery pass. `agentctl adv chat publish --bridge-state DIR
 --channel-id CHANNEL --request-id UUID TEXT` is the explicit way
 to send a root message, and with `--thread-id THREAD` a reply in an existing
 thread; it prints the posted message's ID and does not mutate bridge state or
@@ -164,28 +172,28 @@ success; that one still refuses automatic reconnect.
 Only one bridge may serve a channel: a second `run` on a channel that already
 has a live bridge on this host exits at startup and names it. To point a running
 bridge at another registered agent without restarting it, run
-`agentctl --registry REG chat repoint --bridge-state DIR --agent NAME`; waiting
+`agentctl --registry REG adv chat repoint --bridge-state DIR --agent NAME`; waiting
 requests move to the new agent, and any that may already have reached the old
 one are listed as uncertain rather than typed twice.
-`agentctl --registry REG chat health --bridge-state DIR` prints a one-line
-verdict (OK, DEGRADED or DOWN) and why, and `agentctl chat latency
+`agentctl --registry REG adv chat health --bridge-state DIR` prints a one-line
+verdict (OK, DEGRADED or DOWN) and why, and `agentctl adv chat latency
 --bridge-state DIR` prints each request's time from posted to first reply, with
-percentiles, from the bridge's own records. `agentctl chat binding-health
+percentiles, from the bridge's own records. `agentctl adv chat binding-health
 --bridge-state DIR` shows every bound thread's durable record state without
 tokens, and the bridge target's, through a live rename alias when its
 configured name is one; a running bridge publishes the same document as
 `binding-health.json` for a local reader. To repair one existing thread
 whose agent is missing, stopped, renamed, name-only, ended, or never
 bound, without moving the bridge, run binding health, then
-`agentctl --registry REG chat rebind-thread --bridge-state DIR --thread
+`agentctl --registry REG adv chat rebind-thread --bridge-state DIR --thread
 THREAD --agent NAME --dry-run`, then the same command without
 `--dry-run`, then fresh binding health. Only that thread's retained
 permanent-owner work settles by queue evidence, so nothing typed or
-uncertain is typed again or dropped, and `chat repoint` stays the tool
+uncertain is typed again or dropped, and `adv chat repoint` stays the tool
 when the bridge target or every unbound request must move.
 `watch-agents` also alerts
 on a down bridge (#3059): missing target, old bridge work, or
-unreadable state, notify only; `chat alarm ack --bridge-down`
+unreadable state, notify only; `adv chat alarm ack --bridge-down`
 acknowledges it.
 
 An event sink's `message.posted` record names who was proved to have

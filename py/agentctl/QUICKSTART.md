@@ -33,7 +33,16 @@ while keeping their terminals available for direct inspection.
    You don't configure agentctl per command, because it finds the project's
    `.agentctl` by walking up from where you stand, the way git finds a
    repository, and `-C DIR` starts that walk somewhere else. `agentctl
-   --help` groups the commands by job if you'd rather browse than read.
+   --help` groups the daily commands by job if you'd rather browse than
+   read, and the commands you reach for less often sit under `agentctl
+   adv`, in five groups: delivery evidence, naming internals, operations,
+   recovery, and chat administration. Bare `agentctl adv` lists the
+   groups and a bare group lists its verbs, only the ones this
+   installation registers. Every moved command keeps its old spelling as
+   a hidden alias, with nothing extra on stdout, so a script or a unit
+   that spells it the old way still works; new commands spell the full
+   `adv` form, since prefixes inside `adv` are for a person at a terminal
+   and never for a script.
 
 2. Start a worker in your project. Choose an accessible model with `--model` if
    the harness default is unsuitable:
@@ -238,24 +247,24 @@ agent:
 
 ```sh
 agentctl chat quickstart
-agentctl --registry /work/project/.agentctl chat init \
+agentctl --registry /work/project/.agentctl adv chat init \
   --config chat.json --bridge-state /home/me/.local/state/agentctl/project-chat
-agentctl --registry /work/project/.agentctl chat run \
+agentctl --registry /work/project/.agentctl adv chat run \
   --bridge-state /home/me/.local/state/agentctl/project-chat
 ```
 
-When `agentctl chat --help` lists `launch`, the installed polling transport can
+When `agentctl adv chat` lists `launch`, the installed polling transport can
 instead launch a coordinator directly in the current Herdr shell pane for the
 lifetime of that session:
 
 ```sh
-agentctl chat launch --config chat.json --model gpt-6-astra
+agentctl adv chat launch --config chat.json --model gpt-6-astra
 ```
 
 Run `agentctl chat quickstart` for the installed edition's compact
 configuration and `agentctl chat userguide` for its authentication, recovery,
 and service model. A subscription-plugin bridge is a separate foreground
-process controlled by `chat run`; it does not use `chat launch`.
+process controlled by `adv chat run`; it does not use `adv chat launch`.
 
 The Chat bridge accepts messages from configured senders, acknowledges intake
 with 🤖, and sends the agent's tagged replies back to their originating chat

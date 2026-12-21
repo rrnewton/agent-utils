@@ -1,26 +1,32 @@
-//! The grouped top level of `agentctl --help`.
+//! The grouped top level of `agentctl --help`, `chat --help`, and the
+//! `adv` listings.
 //!
-//! Clap can't group subcommands: `help_heading` groups arguments, and its
-//! template language has one `{subcommands}` tag with no way to filter it.
-//! So this module reads the built parser — every visible subcommand and the
-//! about text clap itself would print — and renders the listing under the
-//! headings below, as literal text inside a help template that still leaves
-//! the about, the usage line and the examples to clap. Clap therefore keeps
-//! owning `--help`, `-h`, `help`, `help chat run`, every subcommand's help,
-//! error suggestions and exit codes, which is exactly the surface a hand-rolled
-//! prescan would have to reimplement (and `chat help ID` is a real
-//! command, so that prescan would have real traps in it).
+//! Clap can't group or filter subcommands: `help_heading` groups
+//! arguments, and its template language has one `{subcommands}` tag
+//! with no way to filter it. So this module reads the built parser —
+//! every visible subcommand and the about text clap itself would
+//! print — and renders the listings [`crate::cli_tier`]'s table
+//! decides, as literal text inside help templates that still leave
+//! the about, the usage line, the options and the examples to clap.
+//! Commands that moved under `adv` therefore leave the top level and
+//! `chat --help` without leaving the parser, which is what keeps
+//! their old spellings working, hidden, beside clap's own `--help`,
+//! `-h`, subcommand help, error suggestions and exit codes. The tier
+//! prescan answers only `adv` itself and a `help adv …` target, and
+//! `chat help ID` stays the real command it always was.
 //!
-//! The table holds names and headings only. Summaries come from the parser,
-//! so they can't drift into a second hand-written copy, and a CLI test holds
-//! the table to the parser exactly: a new command fails that test until
-//! somebody decides which heading it belongs under.
+//! The tables hold names and headings only. Summaries come from the
+//! parser, so they can't drift into a second hand-written copy, and
+//! a CLI test holds the tables to the parser exactly: a new command
+//! fails that test until somebody decides which tier it belongs to.
 
 /// One heading and the commands under it, in display order.
 pub(crate) type Group = (&'static str, &'static [&'static str]);
 
-/// The top level, grouped by what a reader came to do. `help` is clap's own
-/// and stands under "Learn more" where the built parser has it.
+/// The commands that stay at the top, grouped by what a reader came
+/// to do. `adv` isn't a parser subcommand and `help` is clap's own,
+/// so both stand under "Learn more" without a summary to take from
+/// the parser in `adv`'s case.
 pub(crate) const GROUPS: &[Group] = &[
     (
         "Work with an agent",
@@ -72,18 +78,10 @@ pub(crate) const GROUPS: &[Group] = &[
         ],
     ),
     (
-        "Delivery evidence",
-        &[
-            "failed", "queue", "receipt", "prompts", "answer", "cancel", "requests", "pacing",
-        ],
-    ),
-    (
         "Names and harnesses",
         &[
             "rename",
             "alias",
-            "anchor",
-            "promote",
             "move",
             "goal",
             "codex-goal",
@@ -93,49 +91,12 @@ pub(crate) const GROUPS: &[Group] = &[
             "approvals",
             "approve",
             "deny",
-            "bind-session",
-            "bind-profile",
-            "rebind-slot",
             "attach-self",
             "skill",
             "mcp",
         ],
     ),
-    (
-        "Operations",
-        &[
-            "watch",
-            "watch-agents",
-            "tabs",
-            "health",
-            "services",
-            "install-units",
-            "turnover",
-            "run-headless",
-            "shutdown",
-            "redact",
-            "kill-pid",
-            "migrate",
-            "migrate-layout",
-            "retire-stale-registration",
-        ],
-    ),
-    (
-        "Recovery",
-        &[
-            "restore",
-            "restore-teams",
-            "team",
-            "recovery",
-            "start-recovery",
-            "takeover",
-            "handback",
-            "handover",
-            "reset",
-            "repair",
-        ],
-    ),
-    ("Learn more", &["quickstart", "userguide", "help"]),
+    ("Learn more", &["quickstart", "userguide", "adv", "help"]),
 ];
 
 /// The width the listing wraps at. Clap isn't wrapping to the terminal here
@@ -155,7 +116,8 @@ const SUMMARY_CHARS: usize = 180;
 const OPTIONS_NOTE: &str = "Every other option lives in the command that takes it: --registry and \
     the other global options are documented in each \
     command's own help (agentctl status --help), and they work before the command as well \
-    as after it. You rarely need --registry at all, because agentctl finds the nearest \
+    as after it -- before 'adv' or after the full command, for an advanced one. You \
+    rarely need --registry at all, because agentctl finds the nearest \
     .agentctl directory by walking up from the working directory, stopping before your \
     home directory.";
 
@@ -194,46 +156,127 @@ fn options(command: &clap::Command) -> String {
     out
 }
 
-/// Every group the parser can fill, in order. A name the parser doesn't have
-/// is skipped rather than printed — clap's `help` is the expected case, and a
-/// CLI test is what keeps the rest honest.
-fn listing(command: &clap::Command) -> String {
-    let visible: Vec<(&str, String)> = command
-        .get_subcommands()
-        .filter(|subcommand| !subcommand.is_hide_set())
-        .map(|subcommand| {
-            (
-                subcommand.get_name(),
-                subcommand
-                    .get_about()
-                    .map_or_else(String::new, |about| summary(&about.to_string())),
-            )
+/// The chat help template for the built chat command: the verbs that
+/// stayed, a pointer at the administration, then clap's own options.
+/// The globals stay documented here in full — `--registry` included —
+/// because hiding one in the parser would hide it in every chat
+/// verb's help too, which is why this filters the listing rather
+/// than the parser.
+pub(crate) fn chat_help_template(chat: &clap::Command) -> String {
+    const POINTER: &str = "Bridge administration — the service itself, grants, health, \
+        bindings and recovery — lives in `agentctl adv chat`. The old \
+        `agentctl chat <verb>` spellings still work.";
+    let listing = entries(&rows(chat, crate::cli_tier::CHAT_TOP));
+    format!(
+        "{{before-help}}{{about-with-newline}}\n{{usage-heading}} {{usage}}\n\nCommands:\n{}\n\n{}\n\nOptions:\n{{options}}{{after-help}}\n",
+        escape_template_literal(listing.trim_end_matches('\n')),
+        escape_template_literal(&wrapped(POINTER, 0, WIDTH)),
+    )
+}
+
+/// An `adv` listing: every group, or one group's verbs with the
+/// parser's own summaries. This isn't a template, since no clap
+/// command stands behind `adv`; the prescan prints it whole.
+pub(crate) fn adv_listing(command: &clap::Command, group: Option<&str>) -> String {
+    let Some(tier) = group.and_then(crate::cli_tier::group) else {
+        const NOTE: &str = "Prefixes work only inside adv — `agentctl adv r` lists recovery — \
+            and an exact name always wins over a longer one it prefixes. Every command here \
+            keeps its old spelling as a hidden alias, so nothing that already calls it \
+            breaks. Scripts and skills should spell commands in full; a prefix is for a \
+            person at a terminal.";
+        let rows: Vec<(&str, String)> = crate::cli_tier::TIERS
+            .iter()
+            .map(|tier| (tier.name, tier.summary.to_owned()))
+            .collect();
+        return format!(
+            "Advanced commands\n\nUsage: agentctl adv <GROUP> <COMMAND> [OPTIONS]\n\nGroups:\n{}\n{}\n",
+            entries(&rows),
+            wrapped(NOTE, 0, WIDTH),
+        );
+    };
+    let source = if tier.name == "chat" {
+        command.find_subcommand("chat").unwrap_or(command)
+    } else {
+        command
+    };
+    format!(
+        "agentctl adv {}: {}\n\nUsage: agentctl adv {} <COMMAND> [OPTIONS]\n\nCommands:\n{}",
+        tier.name,
+        tier.heading,
+        tier.name,
+        entries(&rows(source, tier.verbs)),
+    )
+}
+
+/// One entry per name the parser can fill, in the table's order, with
+/// the summary clap itself would print. A name the parser doesn't
+/// have is skipped rather than printed — clap's `help` before a
+/// build is the expected case, and a CLI test is what keeps the rest
+/// honest. `adv` is the one name with no subcommand behind it.
+fn rows(command: &clap::Command, names: &[&'static str]) -> Vec<(&'static str, String)> {
+    names
+        .iter()
+        .filter_map(|name| {
+            if *name == "adv" {
+                return Some((*name, crate::cli_tier::ADV_SUMMARY.to_owned()));
+            }
+            command
+                .get_subcommands()
+                .find(|subcommand| !subcommand.is_hide_set() && subcommand.get_name() == *name)
+                .map(|subcommand| {
+                    (
+                        *name,
+                        subcommand
+                            .get_about()
+                            .map_or_else(String::new, |about| summary(&about.to_string())),
+                    )
+                })
         })
-        .collect();
-    // One column for every name, so the summaries line up down the whole
-    // page instead of restarting at each heading.
-    let column = visible
+        .collect()
+}
+
+/// The rows as one listing, its column as wide as the names it shows
+/// and no wider: a command that moved under `adv` shouldn't go on
+/// holding the top level's summaries out to its length.
+fn entries(rows: &[(&str, String)]) -> String {
+    let column = rows
         .iter()
         .map(|(name, _)| name.chars().count())
         .max()
         .unwrap_or(0);
+    entries_in(rows, column)
+}
+
+fn entries_in(rows: &[(&str, String)], column: usize) -> String {
+    rows.iter()
+        .map(|(name, text)| entry(name, text, column))
+        .collect()
+}
+
+/// Every heading the parser can fill, in order, over the commands
+/// that stayed at the top.
+fn listing(command: &clap::Command) -> String {
+    let groups: Vec<(&str, Vec<(&str, String)>)> = GROUPS
+        .iter()
+        .map(|(heading, names)| (*heading, rows(command, names)))
+        .filter(|(_, rows)| !rows.is_empty())
+        .collect();
+    // One column for every displayed name, so the summaries line up
+    // down the whole page instead of restarting at each heading.
+    let column = groups
+        .iter()
+        .flat_map(|(_, rows)| rows.iter())
+        .map(|(name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
     let mut out = String::new();
-    for (heading, names) in GROUPS {
-        let rows: Vec<&(&str, String)> = names
-            .iter()
-            .filter_map(|name| visible.iter().find(|(known, _)| known == name))
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
+    for (heading, rows) in &groups {
         if !out.is_empty() {
             out.push('\n');
         }
         out.push_str(heading);
         out.push_str(":\n");
-        for (name, text) in rows {
-            out.push_str(&entry(name, text, column));
-        }
+        out.push_str(&entries_in(rows, column));
     }
     out
 }

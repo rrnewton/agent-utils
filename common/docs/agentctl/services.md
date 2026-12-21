@@ -1,7 +1,11 @@
 # Long-running agentctl services: snapshots and refresh
 
-`agentctl services` keeps a team's long-running agentctl processes on a known,
-compiled build, and moves them to a newer one safely.
+`agentctl adv ops services` keeps a team's long-running agentctl processes on a known,
+compiled build, and moves them to a newer one safely. It's one of the
+operations commands under `agentctl adv` since 0.45.0, and its family moved
+intact, `services`' own `--root`, `--systemctl` and `--systemd-run` globals
+included; the old `agentctl services` spelling remains a hidden alias, quiet
+on stdout, so timers and scripts that spell it that way didn't break.
 
 ## The problem
 
@@ -21,7 +25,7 @@ helper (named in its `bridge.json`), which must come from the same build.
 Moving such a service to a new build by hand takes a clean build from a
 commit, a versioned copy of the binaries, a plugin home with its manifest, a
 backup of the unit, a `systemd-run` that repeats every argument and environment
-variable, a health check, and rollback notes. `agentctl services` does those
+variable, a health check, and rollback notes. `agentctl adv ops services` does those
 steps, and nothing else:
 
 - no launcher and no rebuild on call: services run an ordinary release binary;
@@ -39,11 +43,11 @@ must be systemd user units of the user running the command.
 ## The flow
 
 ```sh
-agentctl --registry ~/team/.agentctl services list
-agentctl services build --from ~/team/agent-utils
-agentctl --registry ~/team/.agentctl services refresh --dry-run
-agentctl --registry ~/team/.agentctl services refresh
-agentctl --registry ~/team/.agentctl services list
+agentctl --registry ~/team/.agentctl adv ops services list
+agentctl adv ops services build --from ~/team/agent-utils
+agentctl --registry ~/team/.agentctl adv ops services refresh --dry-run
+agentctl --registry ~/team/.agentctl adv ops services refresh
+agentctl --registry ~/team/.agentctl adv ops services list
 ```
 
 Every command takes `--root DIR` (default `$XDG_STATE_HOME/agentctl/services`,
@@ -84,7 +88,11 @@ script (after an optional `exec` and variable assignments), and:
   command and here alike: it has no registry discovery, and its teams come
   from its teams file and filters;
 - its subcommand is `chat run` with `--bridge-state`, `watch-agents`, or
-  `run-headless NAME`.
+  `run-headless NAME`, in either spelling: rendered units keep the old
+  form, because a unit outlives a binary upgrade, and discovery also
+  accepts the canonical `adv chat run`, `adv ops watch-agents` and
+  `adv ops run-headless` a person might write by hand, with a bridge's
+  legacy `--state` still meaning bridge state under both.
 
 An agentctl binary is a file named `agentctl` or `agentctl-SUFFIX` (a pinned
 copy such as `agentctl-92f81d81`); the Slack helpers, which share the prefix,
@@ -119,8 +127,8 @@ runs each service binary's `--version`; it changes nothing.
 ## services build
 
 ```sh
-agentctl services build --from ~/team/agent-utils
-agentctl services build --from ~/team/agent-utils --revision origin/main
+agentctl adv ops services build --from ~/team/agent-utils
+agentctl adv ops services build --from ~/team/agent-utils --revision origin/main
 ```
 
 1. Resolves `--revision` (default `HEAD`) in the checkout given by `--from`
@@ -152,9 +160,9 @@ snapshots by hand once no service runs them (`services list` shows which do).
 ## services refresh
 
 ```sh
-agentctl --registry ~/team/.agentctl services refresh --dry-run
-agentctl --registry ~/team/.agentctl services refresh
-agentctl --registry ~/team/.agentctl services refresh --only chat-bridge --snapshot 1a2b3c4d
+agentctl --registry ~/team/.agentctl adv ops services refresh --dry-run
+agentctl --registry ~/team/.agentctl adv ops services refresh
+agentctl --registry ~/team/.agentctl adv ops services refresh --only chat-bridge --snapshot 1a2b3c4d
 ```
 
 It moves each selected service (`--only UNIT`, repeatable; default all) onto
@@ -255,11 +263,11 @@ around it (below):
 
 1. Every agentctl that runs `services prune` on the host must read links
    (a build with this change); an older prune does not see a link as in use.
-2. `agentctl services transients --save FILE` just before.
-3. `agentctl --registry REG services refresh --allow-reload --only UNIT` (or
+2. `agentctl adv ops services transients --save FILE` just before.
+3. `agentctl --registry REG adv ops services refresh --allow-reload --only UNIT` (or
    `services turnover --allow-reload` for every unit at once): writes the
    link-form drop-in, reloads once, restarts.
-4. `agentctl services transients --check FILE` just after: exit 0 means no
+4. `agentctl adv ops services transients --check FILE` just after: exit 0 means no
    live transient unit was lost by the reload.
 
 After that, every move of the unit is reload-free, without `--allow-reload`.
@@ -345,9 +353,9 @@ before any service is touched (no snapshot, another refresh running) exit 75.
 ## services prune
 
 ```sh
-agentctl services prune
-agentctl services prune --keep 5
-agentctl services prune --apply
+agentctl adv ops services prune
+agentctl adv ops services prune --keep 5
+agentctl adv ops services prune --apply
 ```
 
 Snapshots accumulate one per build. `prune` deletes the ones nothing
@@ -390,9 +398,9 @@ emergency without building anything or restarting a service.
 ## services transients
 
 ```sh
-agentctl services transients
-agentctl services transients --save ~/reload-window/before.json
-agentctl services transients --check ~/reload-window/before.json
+agentctl adv ops services transients
+agentctl adv ops services transients --save ~/reload-window/before.json
+agentctl adv ops services transients --check ~/reload-window/before.json
 ```
 
 Read-only. A user-manager daemon-reload has been seen to make systemd report
@@ -424,11 +432,11 @@ saved, or no recorded unit lost; 1 a recorded unit was lost.
 ## services turnover
 
 ```sh
-agentctl services turnover --report
-agentctl services turnover --from ~/team/agent-utils --dry-run
-agentctl services turnover --from ~/team/agent-utils
-agentctl services turnover --global-only --from ~/team/agent-utils
-agentctl services turnover --global-only --adopt-unknown-global --from ~/team/agent-utils
+agentctl adv ops services turnover --report
+agentctl adv ops services turnover --from ~/team/agent-utils --dry-run
+agentctl adv ops services turnover --from ~/team/agent-utils
+agentctl adv ops services turnover --global-only --from ~/team/agent-utils
+agentctl adv ops services turnover --global-only --adopt-unknown-global --from ~/team/agent-utils
 ```
 
 `--global-only` (#2997 services-global-only-adopt) moves only the global
@@ -443,7 +451,8 @@ and automatic rollback. Report and dry-run write nothing.
 Turnover is the host-wide form of refresh (schema
 `agentctl-services-turnover/v1`): it discovers every user unit running an
 agentctl binary, whatever registry it names (`chat run`, `watch-agents`,
-`watch`, `restore`, `restore-teams`, `run-headless`), plus other
+`watch`, `restore`, `restore-teams`, `run-headless`, each in the old
+unit spelling or the canonical `adv` one), plus other
 agent-utils daemons by binary name, which it only reports (no snapshot
 carries them). A service is refreshed only when paths affecting it
 changed between the commit its process runs (an inactive oneshot's definition) and the candidate
@@ -550,7 +559,7 @@ hand edit and a successor host that inherited the old host's units got
 an inert pair and silence:
 
 ```sh
-agentctl --registry ~/project/.agentctl install-units \
+agentctl --registry ~/project/.agentctl adv ops install-units \
   --dest ~/.config/systemd/user --daily-turnover \
   --from ~/project/agent-utils-mirror.git \
   --after agent-utils-mirror-feed.service
@@ -704,7 +713,7 @@ mirror supplies objects, and the shared snapshot cache may already hold the
 bytes; neither one chooses what runs.
 
 ```sh
-agentctl --registry ~/team/.agentctl services team-pin \
+agentctl --registry ~/team/.agentctl adv ops services team-pin \
   --superproject ~/team --submodule tools/agent-utils \
   --from ~/team/mirror/agent-utils.git            # census, writes nothing
 # the same command with --declare, then --build, then --apply
@@ -885,7 +894,7 @@ couldn't start from; `ROLLBACK.sh` copies a prepared
 isn't overwritten in either direction, and a final census that still
 finds drift holds `current` where it was.
 
-A unit may name its bridge state through the link `chat migrate-state`
+A unit may name its bridge state through the link `adv chat migrate-state`
 left at the old path, and the deploy reads that spelling the way the
 bridge's own command line does: a link this user owns gives the real
 directory, while the unit's definition stays as written (#3158). The
@@ -1096,7 +1105,7 @@ mkdir -m 700 -p /tmp/try/registry /tmp/try/watch
 systemd-run --user --unit=try-watch --description="trial watcher" \
   -p WorkingDirectory=/tmp/try \
   /bin/sh -c "exec /path/to/old/agentctl --registry /tmp/try/registry watch-agents --state-dir /tmp/try/watch 2>>/tmp/try/watch.log"
-agentctl --registry /tmp/try/registry services --root /tmp/try/root build --from ~/team/agent-utils
-agentctl --registry /tmp/try/registry services --root /tmp/try/root refresh
+agentctl --registry /tmp/try/registry adv ops services --root /tmp/try/root build --from ~/team/agent-utils
+agentctl --registry /tmp/try/registry adv ops services --root /tmp/try/root refresh
 systemctl --user stop try-watch
 ```

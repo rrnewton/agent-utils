@@ -114,6 +114,23 @@ fn the_hook_passes_reads_denies_writes_and_fails_on_bad_input() {
     assert_eq!(code, Some(0));
     assert!(stdout.contains("only before the subcommand"), "{stdout}");
 
+    // The tier, through the real hook: the exact reads the new help
+    // spells pass, and a prefix of one doesn't.
+    for (command, passes) in [
+        ("agentctl adv delivery requests --json", true),
+        ("agentctl adv chat health", true),
+        ("agentctl adv delivery req", false),
+        ("agentctl adv recovery restore", false),
+        ("agentctl adv chat health -C /other", false),
+    ] {
+        let (code, stdout, _) = hook(
+            &registry,
+            &json!({"tool_name": "Bash", "tool_input": {"command": command}}).to_string(),
+        );
+        assert_eq!(code, Some(0), "{command}");
+        assert_eq!(stdout.trim().is_empty(), passes, "{command}: {stdout}");
+    }
+
     let (code, _, stderr) = hook(&registry, "not json");
     assert_ne!(code, Some(0), "bad input must not pass");
     assert!(stderr.contains("not JSON"), "{stderr}");

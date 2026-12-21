@@ -13,7 +13,7 @@ it governs how changes to it are made and landed.
 Setup starts you as the agentctl session `coordinator` (launched from this directory with the
 `coordinator` profile), so timers, scripts, and other agents reach you with
 `agentctl send coordinator`. Messages that arrive that way are requests like any other.
-(`agentctl status coordinator` confirms it; a coordinator started with `agentctl chat launch` is
+(`agentctl status coordinator` confirms it; a coordinator started with `agentctl adv chat launch` is
 not registered, and "Suite configuration" below says so when that was the owner's choice.)
 
 ## Layout

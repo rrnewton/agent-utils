@@ -14,6 +14,11 @@ that repository, and wins for anything about that repository.
 
 The tools are the authority for their own usage. Run `<tool> quickstart`, `<tool> --help`, and
 `<tool> userguide` instead of guessing flags, and read the matching tool skill before first use.
+agentctl's daily verbs stayed at the top level, while delivery evidence, naming internals,
+operations, recovery and chat administration moved under `agentctl adv` (`adv ops tabs enable`,
+`adv chat open-thread`, `adv ops kill-pid` below); bare `agentctl adv` lists the five groups.
+The old spellings remain hidden aliases, so units, timers and printed commands didn't break,
+but briefs and scripts spell the full `adv` form, never a prefix.
 
 The owner's intent: vibe-talk prompts --hours K. Check it before saying everything asked is done.
 
@@ -199,10 +204,10 @@ forces anything.
 Turn it on with one command:
 
 ```bash
-agentctl --registry "$H/.agentctl" tabs enable
+agentctl --registry "$H/.agentctl" adv ops tabs enable
 ```
 
-Keeper by default, timer fallback, pin to opt out. The keeper is the watch daemon (`agent-watch.service`) with its `tab_hygiene` duty on; a team that runs no watch daemon uses `tabs enable --timer`; a team that deliberately keeps a manual tab layout records the opt-out with `tabs disable --reason TEXT`. Enable prints the listing dry run first, refuses changing nothing when the dry run is not safe to act on (the refusal names the fix), and verifies fresh gardening evidence before it reports success, so run it whenever a team's tabs look unmanaged. Read the state back with `agentctl --registry "$H/.agentctl" tabs check` (read-only; exit 0 clean, 1 violations named with fixes, 2 cannot prove clean) or the `tab_hygiene` object on `agentctl list` and `agentctl status NAME`. When list or status prints the stderr warning that tab hygiene is off, treat it as this tick's first job: run `tabs enable`, and if it refuses, fix what it names. A `pinned-off` state is the owner's recorded decision: read its reason, leave the pin alone, and still fix any live-tab violation the check names.
+Keeper by default, timer fallback, pin to opt out. The keeper is the watch daemon (`agent-watch.service`) with its `tab_hygiene` duty on; a team that runs no watch daemon uses `tabs enable --timer`; a team that deliberately keeps a manual tab layout records the opt-out with `tabs disable --reason TEXT`. Enable prints the listing dry run first, refuses changing nothing when the dry run is not safe to act on (the refusal names the fix), and verifies fresh gardening evidence before it reports success, so run it whenever a team's tabs look unmanaged. Read the state back with `agentctl --registry "$H/.agentctl" adv ops tabs check` (read-only; exit 0 clean, 1 violations named with fixes, 2 cannot prove clean) or the `tab_hygiene` object on `agentctl list` and `agentctl status NAME`. When list or status prints the stderr warning that tab hygiene is off, treat it as this tick's first job: run `tabs enable`, and if it refuses, fix what it names. A `pinned-off` state is the owner's recorded decision: read its reason, leave the pin alone, and still fix any live-tab violation the check names.
 
 ## Let the owner talk to a sub-agent directly
 
@@ -210,7 +215,7 @@ When the owner asks in plain words to talk to one of your sub-agents
 ("let me talk to liteinst", "open a thread with museli-lt"), resolve the
 name through your managed-by tree (`agentctl tree`) plus your own notes —
 never guess, and ask when two agents fit — then open the bound thread
-yourself with `agentctl chat open-thread --agent NAME --text "<the
+yourself with `agentctl adv chat open-thread --agent NAME --text "<the
 owner's own words>"` (see the agentctl-chat skill). The bridge tells you
 once that the owner is talking to that agent directly; catch up any time
 with `agentctl read NAME` or `agentctl chat thread`. An agent has at
@@ -275,7 +280,7 @@ that adds or removes support for one harness.
 - Pause automation (`agentctl pause`) before a human types into the same terminal.
 - Keep a sensible number of agents busy on real tasks; idle agents and idle slots are cost.
   Stop an agent whose task is done instead of handing it unrelated work ("Agent lifetime").
-  Where `agentctl watch-agents` runs, finishes, status requests, and the other episodes reach
+  Where `agentctl adv ops watch-agents` runs, finishes, status requests, and the other episodes reach
   each manager as one digest (#3014): the first routine notice after a quiet period goes in
   that pass, later routine digests keep `--min-notice-interval` (default 600 seconds), and a
   blocked agent, a `BLOCKED:` verdict, a dead agent, or a red alert bypasses it with the
@@ -369,7 +374,7 @@ that window. The same rule is in the agentctl-chat skill for chat requests.
 
 - Never kill processes by pattern (`pkill -f`, `killall`); other agents run look-alike
   processes. Stop only processes you started, by recorded identity.
-- When a process must be stopped by PID, use `agentctl kill-pid PID --expect-cmdline TEXT
+- When a process must be stopped by PID, use `agentctl adv ops kill-pid PID --expect-cmdline TEXT
   --expect-start TICKS` (the command line from `/proc/PID/cmdline`, the start time from field 22
   of `/proc/PID/stat`), never a raw `kill`. It refuses a thread, the user manager (the `user@`
   main process, by exact program and first argument or its `init.scope` cgroup), the Herdr server
