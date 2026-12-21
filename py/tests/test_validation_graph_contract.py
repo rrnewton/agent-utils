@@ -3823,3 +3823,22 @@ def test_vibe_readers_are_derived_from_the_tests() -> None:
             or (c in text and c in {"Containerfile", "CHANGELOG.md"})}
     assert read <= exempt, sorted(read - exempt)
     assert read >= {"vibe-talk/Containerfile", "vibe-talk/CHANGELOG.md"}
+
+
+def test_embed_runs_its_dependents(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    monkeypatch.setattr(validate, "changed_paths",
+                        lambda _b: ["scripts/embed_userguides.py"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    live = {t for t in validate._dependents(
+        steps, {"repository.docs.embedded-userguides"})
+        if "disabled-optin" not in (steps[t].get("labels") or [])}
+    assert live <= chosen
+    assert not any(tag.startswith(("vibe-talk.", "python-lifecycle."))
+                   for tag in chosen)
