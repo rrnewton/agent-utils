@@ -47,3 +47,12 @@ One pass reaps every adoptee it can see, identically in all three copies:
 Filed 2026-12-11 from the gate waiver family above. The number was checked free against main at 3472b42dc, which carries #3000 and #3001 and no #3002 issue.
 
 #2759 test-orphan-signal-guard assessment, same lane: its code landed in `5c867bb75` (custody in the shard supervisor, the component runner, gate.py and both dagrun editions; `scripts/check_signal_targets.py` with its two hygiene steps and allowlist), and that commit records the dynamic cases passing, boxed dagrun in both editions included. Left open rather than closed here: its acceptance also asks for a cold review before the gate, and no review record for it exists in the tree, so that item is unproven from the repository; and "each runner reaps adopted orphans while it runs" is only fully true of the scripts runners once this issue's snapshot fallback lands. Whoever holds the review evidence can close it with that named.
+
+Landed, but not closed here (2026-12-18). Both commits are ancestors
+of origin/main: 92e49e2efb (one pass reaps every adoptee behind a
+leader, in all three copies) and 74fec115ed (teardown drains share the
+paced scan, and a registering leader is never an adoptee). Each commit
+names its focused real-process tests and says explicitly "no gate", so
+there's still no named gate evidence in the tree. Whoever runs or holds
+that gate should name the ticket here and close the issue; the #2759
+cold-review record above is still missing on its own terms.
