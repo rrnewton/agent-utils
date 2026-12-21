@@ -166,6 +166,8 @@ pub fn load_config(path: &Path) -> Result<CondorConfig, String> {
 #[serde(deny_unknown_fields)]
 struct Record {
     job: Job,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priority: Option<i32>,
     cluster: Option<u64>,
     proc_id: u64,
     submit_error: Option<String>,
@@ -1655,6 +1657,7 @@ impl HtCondorScheduler {
         input_bytes: u64,
         epoch: u64,
         allowance: u64,
+        priority: Option<i32>,
     ) -> String {
         let (s, r) = (&job.spec, &job.spec.resources);
         // A pre-placement node carries only the three-part token, and
@@ -1742,12 +1745,12 @@ impl HtCondorScheduler {
             (self.cfg.upload_quota_bytes + self.cfg.log_cap_bytes + input_bytes + (64 << 20))
                 .div_ceil(1024)
         };
-        let priority = match s.class.as_str() {
+        let priority = priority.unwrap_or(match s.class.as_str() {
             "ci" => 20,
             "benchmark" => 10,
             "batch" => 0,
             _ => -10,
-        };
+        });
         format!(
             "universe = vanilla\n\
              executable = farmd-placeholder\n\
@@ -2364,7 +2367,7 @@ impl HtCondorScheduler {
             constraint,
             "-json".into(),
             "-attributes".into(),
-            "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId,FarmdEpoch".into(),
+            "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,HoldReasonCode,HoldReasonSubCode,JobPrio,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId,FarmdEpoch".into(),
         ]);
         Ok(ScheddAds::new(
             records
@@ -2962,6 +2965,10 @@ impl HtCondorScheduler {
         // state rolls that phantom back (rollback_past_ended).
         let starts = ad_u64(&ad, &["NumJobStarts"]);
         let status = ad_u64(&ad, &["JobStatus"]);
+        if let Some(priority) = ad["JobPrio"].as_i64().and_then(|p| i32::try_from(p).ok()) {
+            rec.priority = Some(priority);
+        }
+        let user_held = queue_held(&ad);
         // A tombstone records a wanted cancel, not a landed removal.
         // Ended and running ads may promote it; a live idle or held
         // job with no open attempt stays queued and retryable.
@@ -3037,7 +3044,7 @@ impl HtCondorScheduler {
             }
             // Held: queued if it never started, running (and named)
             // if an attempt is in flight. Release is the operator's.
-            5 => {
+            5 if !user_held => {
                 let why = truncate_str(&clean_text(ad["HoldReason"].as_str().unwrap_or("")), 500);
                 if starts > 0 {
                     // Explanations name the global generation, since
@@ -3119,6 +3126,9 @@ impl HtCondorScheduler {
                     rec.job.state = "cancelled".into();
                     rec.job.result_reason = Some("cancelled before claim".into());
                     "cancelled: cancelled before claim".into()
+                } else if user_held {
+                    rec.job.state = "waiting".into();
+                    "held by request; release to resume scheduling".into()
                 } else {
                     rec.job.state = "queued".into();
                     if rec.cancel_tombstone {
@@ -3219,8 +3229,14 @@ impl HtCondorScheduler {
         }
         atomic_write(
             &spool.join("job.sub"),
-            self.submit_text(&rec.job, input_blob.len() as u64, rec.epoch, allowance)
-                .as_bytes(),
+            self.submit_text(
+                &rec.job,
+                input_blob.len() as u64,
+                rec.epoch,
+                allowance,
+                rec.priority,
+            )
+            .as_bytes(),
         )?;
         Ok(spool)
     }
@@ -3415,6 +3431,38 @@ fn unconfirmed_reason(rec: &Record) -> &str {
     })
 }
 
+pub(crate) fn queue_controller(
+    cfg: &CondorConfig,
+    who: &TokenRecord,
+    id: &str,
+) -> Result<HtCondorScheduler, String> {
+    let mut scheduler = HtCondorScheduler::new(cfg.clone());
+    scheduler.cfg.submitter = if who.role == "admin" {
+        scheduler
+            .records()?
+            .into_iter()
+            .find(|rec| rec.job.id == id)
+            .ok_or_else(|| format!("no-such-job: {id}"))?
+            .job
+            .submitter
+    } else {
+        who.id.clone()
+    };
+    Ok(scheduler)
+}
+
+const QUEUE_HOLD_REASON: &str = "Held by farmd queue control";
+const QUEUE_HOLD_SUBCODE: i32 = 4201;
+
+fn queue_held(ad: &Value) -> bool {
+    ad["JobStatus"] == 5
+        && ad["HoldReasonCode"] == 1
+        && ad["HoldReasonSubCode"] == QUEUE_HOLD_SUBCODE
+        && ad["HoldReason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with(QUEUE_HOLD_REASON))
+}
+
 impl Scheduler for HtCondorScheduler {
     fn submit(&self, spec: &SubmitBody, input_blob: &[u8]) -> Result<Value, String> {
         let mut spec = spec.clone();
@@ -3595,6 +3643,7 @@ impl Scheduler for HtCondorScheduler {
         // two leaves a named unconfirmed submission, never an
         // untracked schedd job a repeat key would duplicate.
         let mut rec = Record {
+            priority: None,
             job: Job {
                 schema: JOB_SCHEMA.into(),
                 id: format!("job-{sequence:06}"),
@@ -3678,7 +3727,7 @@ impl Scheduler for HtCondorScheduler {
             }
             rec = self.find(self.records()?, job_id)?;
         }
-        Ok(json!({"job": rec.job, "explain": explain}))
+        Ok(json!({"job": rec.job, "explain": explain, "priority": rec.priority}))
     }
     fn queue(&self) -> Result<Value, String> {
         let view = self.workers()?;
@@ -3730,13 +3779,94 @@ impl Scheduler for HtCondorScheduler {
                         .join("; ")
                 );
             }
-            jobs.push(json!({"job": rec.job, "explain": explain}));
+            jobs.push(json!({"job": rec.job, "explain": explain, "priority": rec.priority}));
         }
         // Always present, empty list included: absent and none are
         // different answers. Names only, never roots or capacities.
         Ok(json!({"jobs": jobs, "workers": view.workers,
                   "ambiguous_nodes": view.ambiguous_nodes,
                   "not_ready_nodes": view.not_ready.iter().map(|(n, _)| n).collect::<Vec<_>>()}))
+    }
+    fn control_queue(
+        &self,
+        job_id: &str,
+        control: crate::scheduler::QueueControl,
+    ) -> Result<Value, String> {
+        use crate::scheduler::QueueControl;
+        let fetched = self.fetch_job(job_id)?;
+        let lock = self.lock()?;
+        let rec = self.find(self.records()?, job_id)?;
+        let ScheddJob::Ad { ad, .. } = fetched.classify(&rec)? else {
+            return Err(format!(
+                "job-not-queued: {job_id} has no current idle or held schedd job"
+            ));
+        };
+        if rec.cancel_tombstone || rec.job.cancel_requested {
+            return Err(format!(
+                "job-not-queued: {job_id} has a pending cancellation"
+            ));
+        }
+        let idle = ad["JobStatus"] == 1;
+        let held = queue_held(&ad);
+        if !idle && !held {
+            return Err(format!(
+                "job-not-queued: {job_id} is neither idle nor manually held"
+            ));
+        }
+        let cluster = ad["ClusterId"]
+            .as_u64()
+            .ok_or("scheduler-protocol: missing ClusterId")?;
+        let proc_id = ad["ProcId"]
+            .as_u64()
+            .ok_or("scheduler-protocol: missing ProcId")?;
+        let mut args = self.schedd_args();
+        let target = format!(
+            "ClusterId == {cluster} && ProcId == {proc_id} && FarmdJobId == \"{job_id}\" && (FarmdEpoch ?: 0) == {}",
+            rec.epoch,
+        );
+        let tool = match control {
+            QueueControl::Hold if idle => {
+                args.extend([
+                    "-reason".into(),
+                    QUEUE_HOLD_REASON.into(),
+                    "-subcode".into(),
+                    QUEUE_HOLD_SUBCODE.to_string(),
+                    "-constraint".into(),
+                    format!("{target} && JobStatus == 1"),
+                ]);
+                Some("condor_hold")
+            }
+            QueueControl::Release if held => {
+                args.extend(["-constraint".into(), format!(
+                    "{target} && JobStatus == 5 && HoldReasonCode == 1 && HoldReasonSubCode == {QUEUE_HOLD_SUBCODE} && substr(HoldReason, 0, {}) == \"{QUEUE_HOLD_REASON}\"", QUEUE_HOLD_REASON.len()
+                )]);
+                Some("condor_release")
+            }
+            QueueControl::Reorder(priority) => {
+                // condor_prio uses -n, not the -name used by hold/release.
+                if let Some(schedd) = &self.cfg.schedd {
+                    args = vec!["-n".into(), schedd.clone()];
+                }
+                args.extend([
+                    "-p".into(),
+                    priority.to_string(),
+                    format!("{cluster}.{proc_id}"),
+                ]);
+                Some("condor_prio")
+            }
+            QueueControl::Hold | QueueControl::Release => None,
+        };
+        if let Some(tool) = tool {
+            let (ok, out, err) = self.tool(tool, &args, None)?;
+            if !ok {
+                return Err(format!(
+                    "queue-control-refused: {tool} {job_id}: {}",
+                    truncate_str(&clean_text(format!("{out} {err}").trim()), 500)
+                ));
+            }
+        }
+        drop(lock);
+        self.status(job_id)
     }
     fn cancel(&self, job_id: &str) -> Result<Value, String> {
         let fetched = self.fetch_job(job_id)?;
@@ -3787,7 +3917,8 @@ impl Scheduler for HtCondorScheduler {
                 unconfirmed_reason(&rec)
             ));
         }
-        let idle = (rec.job.state == "queued").then(|| rec.job.attempts.clone());
+        let idle = matches!(rec.job.state.as_str(), "queued" | "waiting")
+            .then(|| rec.job.attempts.clone());
         rec.cancel_tombstone = true;
         self.save(&rec)?;
         // The one reconcile-adjacent tool call still under the lock,
@@ -3957,6 +4088,7 @@ impl Scheduler for HtCondorScheduler {
                 .checked_add(1)
                 .ok_or("corrupt-record: sequence overflow")?;
             let rec = Record {
+                priority: None,
                 job: Job {
                     schema: JOB_SCHEMA.into(),
                     id: job_id.clone(),

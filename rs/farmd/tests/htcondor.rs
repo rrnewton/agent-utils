@@ -92,6 +92,29 @@ elif name == "condor_submit":
     # lose-id: the job landed, the reply never names it (a timeout or
     # an unparsable answer after the schedd accepted).
     print("submitted, probably" if mode == "lose-id" else f"{c}.0 - {c}.0")
+elif name in ("condor_hold", "condor_release"):
+    constraint = args[args.index("-constraint") + 1]
+    c, p, jid, epoch, status = re.search(
+        r'ClusterId == (\d+) && ProcId == (\d+) && FarmdJobId == "([^"]+)" && \(FarmdEpoch \?: 0\) == (\d+) && JobStatus == (\d+)', constraint).groups()
+    j = d["jobs"][c]
+    if d.pop("start_on_control", False): j["status"] = 2
+    match = j["id"] == jid and j["epoch"] == int(epoch) and j["proc"] == int(p) and j["status"] == int(status)
+    if name == "condor_release":
+        assert "HoldReasonCode == 1" in constraint
+        match = match and j.get("hold_code") == 1 and j.get("hold_subcode") == 4201 and j.get("hold", "").startswith("Held by farmd queue control")
+    if not match: save(); sys.exit(1)
+    if name == "condor_hold":
+        j.update(status=5, hold=args[args.index("-reason") + 1] + " (by user farmtest)",
+                 hold_code=1, hold_subcode=int(args[args.index("-subcode") + 1]))
+    else:
+        j["status"] = 1
+    save()
+elif name == "condor_prio":
+    p = args.index("-p")
+    c, proc = args[p + 2].split(".")
+    j = d["jobs"][c]; assert j["proc"] == int(proc)
+    j["priority"] = int(args[p + 1])
+    save()
 elif name == "condor_rm":
     jid = next(a for a in args if re.fullmatch(r"\d+\.\d+", a))
     c, p = jid.split("."); j = d["jobs"].get(c)
@@ -131,6 +154,9 @@ elif name == "condor_q":
         if j["starts"] or j["status"] in (2, 6, 7):
             ad["MachineAttrFarmNode0"] = j.get("node", "ep1")
         if "hold" in j: ad["HoldReason"] = j["hold"]
+        if "hold_code" in j: ad["HoldReasonCode"] = j["hold_code"]
+        if "hold_subcode" in j: ad["HoldReasonSubCode"] = j["hold_subcode"]
+        if "priority" in j: ad["JobPrio"] = j["priority"]
         ads.append(ad)
     save(); print(json.dumps(only_attrs(ads)))
 "#;
@@ -157,7 +183,15 @@ impl Farm {
         let _ = std::fs::remove_dir_all(&dir);
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for tool in ["condor_submit", "condor_q", "condor_rm", "condor_status"] {
+        for tool in [
+            "condor_submit",
+            "condor_q",
+            "condor_rm",
+            "condor_status",
+            "condor_hold",
+            "condor_release",
+            "condor_prio",
+        ] {
             let f = bin.join(tool);
             std::fs::write(&f, FAKE).unwrap();
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3121,6 +3155,27 @@ with Case("vacate","long-proven-slowrm") as c:
  c.freed()
 print("custody cases ok")
 "#;
+
+#[test]
+fn htcondor_queue_controls_target_one_idle_job() {
+    let f = Farm::new("queue-control");
+    f.submit("queue-control");
+    let id = "job-000001";
+    assert_eq!(f.ok(&["hold", "--job", id])["job"]["state"], "waiting");
+    assert_eq!(f.ok(&["hold", "--job", id])["job"]["state"], "waiting");
+    assert_eq!(
+        f.ok(&["reorder", "--job", id, "--priority", "-12"])["priority"],
+        -12
+    );
+    assert_eq!(f.ok(&["release", "--job", id])["job"]["state"], "queued");
+    assert_eq!(f.ok(&["release", "--job", id])["job"]["state"], "queued");
+    let mut state = f.fake();
+    state["start_on_control"] = json!(true);
+    f.set_fake(&state);
+    let (ok, _, error) = f.cli(&["hold", "--job", id]);
+    assert!(!ok && error.contains("queue-control-refused"), "{error}");
+    assert_eq!(f.ok(&["status", "--job", id])["job"]["state"], "running");
+}
 
 /// The cancel and hold shapes live runs reached: a hold before the
 /// schedd counted the start, cancelling that hold, removal, a hold

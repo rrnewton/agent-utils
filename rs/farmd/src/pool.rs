@@ -5311,7 +5311,7 @@ mod tests {
                 "artifacts": [], "missing_outputs": [], "stale_rejections": [],
                 "result_reason": null, "exit_code": null, "progress": null}))
             .unwrap();
-            let text = scheduler.submit_text(&job, 0, 0, 2);
+            let text = scheduler.submit_text(&job, 0, 0, 2, None);
             text.lines()
                 .find_map(|l| l.strip_prefix("requirements = "))
                 .unwrap_or_else(|| panic!("no requirements in the submit text:\n{text}"))

@@ -4,6 +4,7 @@
 //! [`serve`]) stays separate from [`handle`], so the same verbs can later be
 //! served over stdio behind an SSH forced command.
 
+use crate::scheduler::QueueControl;
 use crate::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,7 +18,14 @@ use std::time::{Duration, Instant};
 fn dirs(state: &Path) -> Result<(), String> {
     secure_state_root(state)?;
     for d in [
-        "jobs", "blobs", "logs", "workers", "tokens", "pairings", "staging",
+        "jobs",
+        "blobs",
+        "logs",
+        "workers",
+        "tokens",
+        "pairings",
+        "staging",
+        "priorities",
     ] {
         std::fs::create_dir_all(state.join(d)).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
@@ -375,6 +383,21 @@ fn scan_releases(cfg: &ServerConfig) -> (self_update::ReleaseManifest, BTreeMap<
 /// Public identity key (64 hex) clients pin with `--server-key`.
 pub fn identity(state: &Path) -> Result<String, String> {
     Ok(hex(signing_key(state)?.verifying_key().as_bytes()))
+}
+
+// Keep queue priority outside the strict Job wire record understood by old workers.
+fn priority_path(state: &Path, job: &Job) -> PathBuf {
+    state.join("priorities").join(format!("{}.json", job.id))
+}
+
+fn job_priority(state: &Path, job: &Job) -> Result<i32, String> {
+    match std::fs::read(priority_path(state, job)) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|e| format!("corrupt-priority: {}: {e}", job.id))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("read-priority: {}: {e}", job.id)),
+    }
 }
 
 fn save_job(state: &Path, j: &Job) -> Result<(), String> {
@@ -858,6 +881,7 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
             excess -= 1;
             let _ = std::fs::remove_file(cfg.state.join("jobs").join(format!("{}.json", j.id)));
             let _ = std::fs::remove_file(cfg.state.join("logs").join(format!("{}.log", j.id)));
+            let _ = std::fs::remove_file(priority_path(&cfg.state, &j));
         } else {
             kept.push(j);
         }
@@ -1109,6 +1133,9 @@ fn explain(cfg: &ServerConfig, j: &Job, all: &[Job], workers: &[WorkerRecord], n
     if j.terminal() {
         return format!("{}: {}", j.state, j.result_reason.as_deref().unwrap_or(""));
     }
+    if j.state == "waiting" {
+        return "held by request; release to resume scheduling".into();
+    }
     let workers: Vec<&WorkerRecord> = workers.iter().filter(|w| fresh(cfg, w, now)).collect();
     if workers.is_empty() {
         return "no worker registered".into();
@@ -1214,6 +1241,26 @@ fn queue_limit() -> u64 {
 #[serde(deny_unknown_fields)]
 struct IdBody {
     job_id: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReorderBody {
+    job_id: String,
+    priority: i32,
+}
+
+fn parse_queue_control(verb: &str, body: Value) -> Result<(String, QueueControl), String> {
+    if verb == "reorder" {
+        let b: ReorderBody = parse(body, verb)?;
+        return Ok((b.job_id, QueueControl::Reorder(b.priority)));
+    }
+    let b: IdBody = parse(body, verb)?;
+    let action = if verb == "hold" {
+        QueueControl::Hold
+    } else {
+        QueueControl::Release
+    };
+    Ok((b.job_id, action))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1663,6 +1710,12 @@ fn handle_htcondor_gateway(
             let id = req.body["job_id"].as_str().ok_or("bad-job-id")?;
             Ok((sched.status(id)?, no_blob()))
         }
+        "hold" | "release" | "reorder" => {
+            role(&who, &req.verb, &["submitter", "admin"])?;
+            let (id, control) = parse_queue_control(&req.verb, req.body)?;
+            let controller = crate::htcondor::queue_controller(hc_cfg, &who, &id)?;
+            Ok((controller.control_queue(&id, control)?, no_blob()))
+        }
         "cancel" => {
             role(&who, "cancel", &["submitter", "admin"])?;
             let id = req.body["job_id"].as_str().ok_or("bad-job-id")?;
@@ -1901,7 +1954,10 @@ fn handle(
                     spec.idempotency_key, j.id
                 ));
             }
-            let queued = all.iter().filter(|j| j.state == "queued").count() as u64;
+            let queued = all
+                .iter()
+                .filter(|j| matches!(j.state.as_str(), "queued" | "waiting"))
+                .count() as u64;
             let active = all
                 .iter()
                 .filter(|j| j.submitter == who.id && !j.terminal())
@@ -2067,9 +2123,12 @@ fn handle(
             if !ad.can_claim {
                 return Ok((json!({"job": null, "why": why}), no_blob()));
             }
-            let mut eligible: Vec<usize> = (0..all.len())
-                .filter(|&i| all[i].state == "queued" && current_fit(&ad, &all[i]))
-                .collect();
+            let mut eligible = Vec::new();
+            for (i, j) in all.iter().enumerate() {
+                if j.state == "queued" && current_fit(&ad, j) {
+                    eligible.push((i, std::cmp::Reverse(job_priority(state, j)?)));
+                }
+            }
             // Aged protection before class credits. A protected job that
             // statically fits this worker but not its free capacity reserves
             // it: the worker drains instead of taking small work forever.
@@ -2085,26 +2144,24 @@ fn handle(
                     no_blob(),
                 ));
             }
-            let aged: Vec<usize> = eligible
-                .iter()
-                .copied()
-                .filter(|&i| protected(cfg, &all[i], now))
-                .collect();
-            let pick = if !aged.is_empty() {
-                aged.into_iter()
-                    .min_by_key(|&i| (all[i].submitted_ms, all[i].sequence))
-            } else {
-                eligible.sort_by_key(|&i| {
+            let pick = eligible
+                .into_iter()
+                .min_by_key(|&(i, priority)| {
                     let j = &all[i];
                     (
+                        !protected(cfg, j, now),
                         j.spec.background(),
-                        j.submitted_ms as i128
-                            - cfg.credits_ms.get(&j.spec.class).copied().unwrap_or(0) as i128,
+                        priority,
+                        if protected(cfg, j, now) {
+                            j.submitted_ms as i128
+                        } else {
+                            j.submitted_ms as i128
+                                - cfg.credits_ms.get(&j.spec.class).copied().unwrap_or(0) as i128
+                        },
                         j.sequence,
                     )
-                });
-                eligible.first().copied()
-            };
+                })
+                .map(|(i, _)| i);
             let Some(i) = pick else {
                 return Ok((json!({"job": null, "why": "nothing eligible"}), no_blob()));
             };
@@ -2403,6 +2460,37 @@ fn handle_read(
 ) -> Result<(Value, Outgoing), String> {
     let state = &cfg.state;
     match req.verb.as_str() {
+        "hold" | "release" | "reorder" => {
+            let verb = req.verb.as_str();
+            role(who, verb, &["submitter", "admin"])?;
+            let (id, control) = parse_queue_control(verb, req.body)?;
+            let j = &mut all[find(all, &id)?];
+            own(who, j)?;
+            if !matches!(j.state.as_str(), "queued" | "waiting") {
+                return Err(format!("job-not-queued: {} is {}", j.id, j.state));
+            }
+            let priority = match control {
+                QueueControl::Reorder(priority) => {
+                    atomic_write(&priority_path(state, j), priority.to_string().as_bytes())?;
+                    priority
+                }
+                QueueControl::Hold | QueueControl::Release => {
+                    let priority = job_priority(state, j)?;
+                    let next = if matches!(control, QueueControl::Hold) {
+                        "waiting"
+                    } else {
+                        "queued"
+                    };
+                    if j.state != next {
+                        j.state = next.into();
+                        j.updated_ms = now;
+                        save_job(state, j)?;
+                    }
+                    priority
+                }
+            };
+            Ok((json!({"job": j, "priority": priority}), no_blob()))
+        }
         "cancel" => {
             role(who, "cancel", &["submitter", "admin"])?;
             let b: IdBody = parse(req.body, "cancel")?;
@@ -2413,7 +2501,7 @@ fn handle_read(
                 return Err(format!("already-terminal: {} is {}", j.id, j.state));
             }
             j.cancel_requested = true;
-            if j.state == "queued" {
+            if matches!(j.state.as_str(), "queued" | "waiting") {
                 j.state = "cancelled".into();
                 j.result_reason = Some(format!("cancelled by {} before claim", who.id));
             }
@@ -2426,7 +2514,7 @@ fn handle_read(
             let j = &all[find(all, &b.job_id)?];
             own(who, j)?;
             Ok((
-                json!({"job": j, "explain": explain(cfg, j, all, workers, now)}),
+                json!({"job": j, "explain": explain(cfg, j, all, workers, now), "priority": job_priority(state, j)?}),
                 no_blob(),
             ))
         }
@@ -2463,7 +2551,7 @@ fn handle_read(
             let mut rows: Vec<Value> = Vec::new();
             let mut last_sequence = None;
             for j in job_rest.iter().take(lim) {
-                let row = json!({"job": j, "explain": explain(cfg, j, all, workers, now)});
+                let row = json!({"job": j, "explain": explain(cfg, j, all, workers, now), "priority": job_priority(state, j)?});
                 let n = serde_json::to_vec(&row).unwrap().len() as u64 + 1;
                 if !rows.is_empty() && used + n > QUEUE_PAGE_BYTES {
                     break;
@@ -2575,7 +2663,9 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
-        "cancel" | "queue" | "have-blob" | "submit-graph" => (&["submitter", "admin"], 0),
+        "cancel" | "hold" | "release" | "reorder" | "queue" | "have-blob" | "submit-graph" => {
+            (&["submitter", "admin"], 0)
+        }
         "health" | "queue-health" | "graph-status" => {
             (&["client", "worker", "submitter", "admin"], 0)
         }

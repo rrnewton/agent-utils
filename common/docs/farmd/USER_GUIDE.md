@@ -32,7 +32,7 @@ so neither adapter brought a dependency with it.
 
 Platforms, plainly. The farm is Linux, and Windows gets the client
 only (#3105 farmd-tray-dashboard): `ping`, `submit`, `status`,
-`queue`, `cancel`, `wait`, `collect`, `health`, `dashboard`, `tray`,
+`queue`, `cancel`, `hold`, `release`, `reorder`, `wait`, `collect`, `health`, `dashboard`, `tray`,
 `install`, and the embedded guides and help. There's no Windows
 worker and no Windows server, and those modules aren't built into
 that binary at all; `serve`, `worker`, `doctor`, `token`, `identity`,
@@ -1105,6 +1105,21 @@ failure is a could-not-run attempt, never a test failure; a nonzero exit is
 queued job ends it `cancelled`; a running worker learns on renewal, stops
 its group or recorded container, and reports `aborted` with proof of what was signalled.
 
+Use `farmd hold --job ID` to keep a queued job out of admission. Queue
+and status show a manual hold as `waiting`. Use `farmd release --job ID`
+to make the job eligible again and `farmd reorder --job ID --priority 50`
+to raise its scheduling priority while queued or held. Append the same
+connection options you use for `queue`. Submitters control their own jobs
+and administrators can control any job. A hold keeps the job's ID, age,
+attempts, and queue quota reservation. A held job can also be cancelled.
+
+Priority is a signed 32-bit integer and higher values come first. The
+reference scheduler defaults to zero and compares priority within the
+existing aged-job protection and foreground/background tiers. Equal
+priorities retain the normal class credits and submission ordering.
+HTCondor applies priority within a schedd owner and starts each job at
+its class priority (CI 20, benchmark 10, batch 0, background -10).
+
 The child's log is drained into a local file capped at the server cap plus
 one byte (the rest discarded as it arrives), with bounded drain shutdown
 after the attempt ends, and appends in chunks by expected offset, with an
@@ -2045,7 +2060,7 @@ ai_docs/plans/2026-12-16-farm-mesh-consolidation.md.
 ## HTCondor backend
 
 Linux only; a Windows client refuses `--backend-config` by name.
-`submit/status/queue/cancel/wait/collect` take either the reference
+`submit/status/queue/cancel/hold/release/reorder/wait/collect` take either the reference
 options or `--backend-config FILE` (strict JSON: `backend` `"htcondor"`,
 `state_dir`, `submitter`, `condor_config`, `condor_bin_dir` null,
 `schedd` null, `inventory` ["ep1"] (non-empty, required: an empty or
@@ -2138,10 +2153,13 @@ most 100 rows and 8 MiB of serialized rows per page; the CLI follows
 sequence/worker cursors (a raw `offset` page remains), so a maximal record
 cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
-`cancel`, `status`, `queue`, `ping`, `health` (the read-only snapshot
+`cancel`, `hold`, `release`, `reorder`, `status`, `queue`, `ping`, `health` (the read-only snapshot
 above), and `have-blob` (reference-wire
 submit have/want: own stored inputs only, hash re-proved server-side). Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
+Send `hold` or `release` with a body of `{"job_id":"job-000042"}`, or
+`reorder` with `{"job_id":"job-000042","priority":50}`. These requests
+carry no blob and use the existing authenticated wire protocol.
 Malformed, oversize, or hash-mismatched input is refused before its
 transaction (an expired-lease sweep may still run). v4 breaks v3 on
 purpose, as v3 broke v2 over strict-schema `peaks` and v2 broke v1

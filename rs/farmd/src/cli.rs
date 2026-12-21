@@ -25,7 +25,6 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   userguide    detailed rules, defaults, limits, and non-claims
   token        mint|mint-pairing|list|revoke tokens (hash stored, shown once)
   identity     print the server public key clients pin (--server-key)
-  release      keygen|sign offline Ed25519 release-signing keys and manifests
   serve        queue server on numeric loopback or unix:/abs/path (+ --http-listen)
   worker       pull worker from a strict JSON config
   doctor       runtime discovery: version, rootless, storage, pinned image, gaps
@@ -33,6 +32,9 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   status       one job plus why it waits
   queue        all visible jobs and workers (reasons always included)
   cancel       cancel a queued job or tombstone a running one
+  hold         hold a queued job
+  release      return a held job to the queue (keygen|sign for offline updates)
+  reorder      set a queued or held job's priority
   wait         poll until terminal (exit 0 only on succeeded)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
@@ -51,7 +53,7 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   unit-templates  print-only systemd user units (server, tunnel, worker)
   --version    version, and the source commit when the build named one
 
-Client options on submit/status/queue/cancel/wait/collect/health/dashboard/tray: either
+Client options on submit/status/queue/cancel/hold/release/reorder/wait/collect/health/dashboard/tray: either
   --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
 or the reference server's (ping and worker take these only):
   --server ADDR       https://host/farm-api/v1, numeric loopback (default
@@ -86,6 +88,9 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   status       one job plus why it waits
   queue        all visible jobs and workers (reasons always included)
   cancel       cancel a queued job or tombstone a running one
+  hold         hold a queued job
+  release      return a held job to the queue
+  reorder      set a queued or held job's priority
   wait         poll until terminal (exit 0 only on succeeded)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
@@ -104,7 +109,7 @@ governor, storage, accept-cache, htcondor, unit-templates -- refuse by
 name as windows-client-only. Their help still works, with that refusal
 first, because it documents the farm this client watches.
 
-Client options on ping/submit/status/queue/cancel/wait/collect/health/dashboard/tray:
+Client options on ping/submit/status/queue/cancel/hold/release/reorder/wait/collect/health/dashboard/tray:
   --server ADDR       https://host/farm-api/v1 (direct HTTPS) or numeric
                       loopback TCP (default 127.0.0.1:7411, e.g. SSH forward)
   --token-file FILE   token file whose DACL lets nobody beyond its
@@ -135,13 +140,12 @@ fn on_path(name: &str) -> bool {
 /// `test` as well, which is what lets the Linux suite pin the
 /// refusal's wording.
 #[cfg(any(windows, test))]
-const CLIENT_ONLY: [&str; 13] = [
+const CLIENT_ONLY: [&str; 12] = [
     "serve",
     "worker",
     "doctor",
     "token",
     "identity",
-    "release",
     "governor",
     "storage",
     "accept-cache",
@@ -187,7 +191,7 @@ fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n",
-        "release" => "farmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n",
+        "release" => "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n",
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n",
         "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices [], identity null, capabilities [],
   build_mount false, empty_mounts [], writable_rootfs false, seccomp runtime-default, unmask_proc false, systempaths_unconfined false, delegated_cgroup false, limits cgroup}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged or group field\n  exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. identity {size 65536, uid, gid} maps subordinate IDs only\n  (--uidmap=0:1:size; the worker isn't mapped) and starts at uid:gid,\n  governed rootless podman at network none for named trusted\n  submitters only, with the ranges and the worker's TMPDIR ancestry\n  probed before admission and again per attempt (a mode-700\n  ancestor refuses as identity-tmpdir-ancestry, could-not-run\n  rather than a crun exit; plain profiles aren't probed);\n  capabilities names CHOWN, DAC_OVERRIDE, FOWNER, FSETID, KILL,\n  SETGID, or SETUID beside cap-drop ALL for root setup,\n  writable_rootfs names --read-only=false (the overlay is outside the disk\n  declaration), and build_mount gives /build a fresh kernel tmpfs\n  capped below the payload memory by a heap-and-init reserve (a\n  third of the payload, at least 134217728 bytes;\n  rw,nosuid,nodev,mode=1777, no noexec), so a full tree is a\n  clean ENOSPC rather than an OOM that takes init, and a payload\n  leaving under 33554432 bytes of build refuses as\n  build-mount-memory-under-reserve in admission and plan. The bytes\n  spend declared memory rather than disk, since the FUSE /work\n  records permissions without enforcing them, and no size or reserve\n  field exists in config. A builder\n  dropped from root keeps granted capabilities in its bounding set\n  (no SETPCAP), with empty effective and permitted sets.\n  Host/docker/oci-runner, egress/host, ungoverned, devices, HTCondor,\n  and CONTAINER_HOST refuse an identity by name. empty_mounts is\n  default-empty, today only [\"/test\"] from a closed in-code\n  allowlist: a fresh writable tmpfs per attempt on podman at any\n  network, governed or not\n  (--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=<payload memory/2>,\n  no noexec), with no source, options, or size in config; the bytes\n  spend declared memory, not declared disk, and host/docker/oci-runner\n  and HTCondor refuse one by name. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts by default (/work rw, /checkout ro), a read-only root by default, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota.\n  Settled containers.conf can't undo a podman profile's namespaces,\n  limits, mounts, or environment: farmd names private namespaces,\n  cgroups, privileged and the host environment off, and the\n  read-only root in both shapes on argv, while its pin clears the\n  settled mounts, devices, volumes, and environment lists. Seccomp stays the operator's settled default unless a trusted network-none podman profile names seccomp unconfined (#3113; devices, service, HTCondor and egress refuse). unmask_proc adds only --security-opt unmask=/proc/* on those same terms, so a nested namespace can mount fresh proc. systempaths_unconfined adds only --security-opt systempaths=unconfined on those terms, identity refusing beside it, so fresh sysfs mounts; masked proc paths become readable to trusted code. delegated_cgroup is governed-only and requires unconfined seccomp and systempaths (the probed shape, not yet re-probed without them), since a prestart hook delegates the Podman payload cgroup for nested cases and fresh-mounts cgroup2 over /sys/fs/cgroup in the container's namespaces before job code, so the job nests as its own uid where an ordinary container's in-box cgroup stays read-only; any mount failure refuses the attempt, the hook refuses a payload outside the attempt leaf, the job root is mode 700, trusted code can raise payload caps to the root declaration, and a live governed validate job still owes proof.\n  farmd never pulls or prunes an image. A configured storage_root\n  refuses at load (storage-tier-overlap) where it overlaps\n  state_dir/attempts/ or bundles/ in either direction, or nests\n  inside a distinct store, symlinks resolved as far as they exist;\n  a sibling such as state_dir/podman, shared exactly, stays ordinary.\n  attempts/ and bundles/ may not resolve to overlapping trees either\n  (a pre-existing symlink, cache off included); attempts/ on a\n  separate scratch tree is ordinary.\n  limits is cgroup by default: declared CPU, memory and pids a delegated\n  controller enforces, and a box whose administrator hasn't delegated\n  them refuses every job as runtime-controllers-missing, with doctor\n  naming the user@.service.d Delegate= drop-in and the fresh session\n  it needs. limits wall-timeout-only is the operator's named choice for\n  such a box, never a fallback: ungoverned rootless podman at network\n  none, named trusted submitters, one slot, and no cpuset, device,\n  widening grant, service or HTCondor, because job code then runs with\n  no cgroup CPU, memory or pids bound at all (--cgroups=disabled, no\n  private cgroup namespace) and a runaway meets the host rather than\n  its declaration. The wall timeout still binds, declarations still\n  decide admission, thread caps and tmpfs sizes, the advertisement and\n  every attempt reason name the policy, and a box that can enforce\n  limits refuses the stale opt-in as limits-wall-timeout-unneeded.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
@@ -201,6 +205,8 @@ fn help(cmd: &str) -> Option<&'static str> {
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n",
         "status" => "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --graph GRAPH_ID --backend-config FILE\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --graph GRAPH_ID: live reconciled state of every node in a dependency graph.\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n",
         "queue" => "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n",
+        "hold" => "farmd hold --job ID [farm connection options]\n  Hold the queued job with ID from farmd queue.\n  Example: farmd hold --job job-000042 --backend-config farm.json\n",
+        "reorder" => "farmd reorder --job ID --priority INTEGER [farm connection options]\n  Set the signed 32-bit queue priority of a queued or held job. Higher\n  priority comes first among otherwise comparable jobs.\n  Example: farmd reorder --job job-000042 --priority 50 --backend-config farm.json\n",
         "cancel" => "farmd cancel --job ID --server ADDR --server-key HEX --token-file FILE\n  Queued ends cancelled; running gets a tombstone the worker learns on\n  lease renewal, stops its own process group, and reports aborted.\n",
         "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
         #[cfg(not(windows))]
@@ -397,6 +403,27 @@ fn backend_choice(o: &Opts) -> Result<BackendChoice, String> {
 /// The scheduler backend the client verbs run against: the reference
 /// queue server, or HTCondor behind the same trait where that backend
 /// exists. Client commands see only `dyn Scheduler`, never a wire verb.
+fn queue_control(cmd: &str, args: &[String]) -> Result<(), String> {
+    use crate::scheduler::QueueControl;
+    let mut options = CLIENT.to_vec();
+    options.push("job");
+    if cmd == "reorder" {
+        options.push("priority");
+    }
+    let o = parse_opts(args, &options, &[])?;
+    let control = match cmd {
+        "hold" => QueueControl::Hold,
+        "release" => QueueControl::Release,
+        _ => QueueControl::Reorder(
+            o.req("priority")?
+                .parse::<i32>()
+                .map_err(|_| "--priority requires a signed 32-bit integer")?,
+        ),
+    };
+    print(&backend(&o)?.control_queue(o.req("job")?, control)?);
+    Ok(())
+}
+
 fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
     Ok(match backend_choice(o)? {
         #[cfg(not(windows))]
@@ -588,7 +615,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         #[cfg(not(windows))]
-        "release" => {
+        "release" if matches!(rest.first().map(String::as_str), Some("keygen" | "sign")) => {
             match rest.first().map(|s| s.as_str()) {
                 Some("keygen") => {
                     let o = parse_opts(&rest[1..], &["out"], &[])?;
@@ -957,6 +984,11 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             );
             Ok(())
         }
+        #[cfg(windows)]
+        "release" if matches!(rest.first().map(String::as_str), Some("keygen" | "sign")) => {
+            Err(windows_client_only("release keygen/sign"))
+        }
+        "hold" | "release" | "reorder" => queue_control(cmd, rest),
         "cancel" => {
             let o = parse_opts(
                 rest,
@@ -5764,6 +5796,9 @@ mod tests {
             "status",
             "queue",
             "cancel",
+            "hold",
+            "release",
+            "reorder",
             "wait",
             "collect",
             "health",
@@ -5796,6 +5831,9 @@ mod tests {
             "status",
             "queue",
             "cancel",
+            "hold",
+            "release",
+            "reorder",
             "wait",
             "collect",
             "ping",
@@ -5822,6 +5860,9 @@ mod tests {
                     "status",
                     "queue",
                     "cancel",
+                    "hold",
+                    "release",
+                    "reorder",
                     "wait",
                     "collect",
                     "ping",

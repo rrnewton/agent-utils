@@ -814,6 +814,106 @@ fn cli_help_quickstart_userguide() {
 }
 
 #[test]
+fn queue_controls_survive_restart_and_apply_to_the_next_claim() {
+    let mut f = Farm::new("queue-control", &["--max-queued-jobs", "3"]);
+    let submit = |key| {
+        f.submit(spec(key, "check"), &[])["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = submit("first");
+    let second = submit("second");
+    let held = submit("held");
+    assert!(f
+        .call("other", "hold", json!({"job_id": &first}), &[])
+        .unwrap_err()
+        .starts_with("not-your-job"));
+    assert!(f
+        .call(
+            "w1",
+            "reorder",
+            json!({"job_id": &first, "priority": 42}),
+            &[]
+        )
+        .is_err());
+    let ctl = |verb, id: &str, extra: &[&str]| {
+        let token = f.dir.join("me.token");
+        let mut args = vec![
+            verb,
+            "--job",
+            id,
+            "--server",
+            &f.addr,
+            "--server-key",
+            &f.key,
+            "--token-file",
+            token.to_str().unwrap(),
+        ];
+        args.extend(extra.iter().copied());
+        let out = f.cli(&args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(ctl("hold", &held, &[])["job"]["state"], "waiting");
+    assert_eq!(ctl("release", &held, &[])["job"]["state"], "queued");
+    assert_eq!(ctl("hold", &held, &[])["job"]["state"], "waiting");
+    assert_eq!(
+        ctl("reorder", &second, &["--priority", "42"])["priority"],
+        42
+    );
+    assert_eq!(ctl("reorder", &held, &["--priority", "80"])["priority"], 80);
+    assert!(f
+        .call("me", "submit", spec("over-quota", "check"), &[])
+        .unwrap_err()
+        .starts_with("quota:"));
+    assert!(f
+        .call(
+            "me",
+            "reorder",
+            json!({"job_id": &first, "priority": "42"}),
+            &[]
+        )
+        .is_err());
+    let mut server = f.server.take().unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    f.start_server("127.0.0.1:0");
+    assert_eq!(f.status(&held)["job"]["state"], "waiting");
+    assert_eq!(f.status(&held)["priority"], 80);
+    let claim = || f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+    assert_eq!(claim()["job"]["id"], second);
+    assert!(f
+        .call("me", "hold", json!({"job_id": &second}), &[])
+        .unwrap_err()
+        .starts_with("job-not-queued"));
+    for _ in 0..2 {
+        assert_eq!(
+            f.call("root", "release", json!({"job_id": &held}), &[])
+                .unwrap()
+                .0["job"]["state"],
+            "queued"
+        );
+    }
+    assert_eq!(
+        f.call("w2", "claim", raw_ad(), &[]).unwrap().0["job"]["id"],
+        held
+    );
+    f.call("me", "hold", json!({"job_id": &first}), &[])
+        .unwrap();
+    assert_eq!(
+        f.call("me", "cancel", json!({"job_id": &first}), &[])
+            .unwrap()
+            .0["job"]["state"],
+        "cancelled"
+    );
+}
+
+#[test]
 fn protocol_limits_wrong_offset_truncation_undeclared_and_queued_cancel() {
     let f = Farm::new(
         "limits",

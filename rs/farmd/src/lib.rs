@@ -2375,7 +2375,8 @@ fn response_caps(verb: &str) -> (u64, u64) {
         "get-blob" => (HEADER_CAP, BLOB_CAP),
         "get-release" => (HEADER_CAP, self_update::RELEASE_MAX_BYTES),
         "get-log" => (HEADER_CAP, 65 << 20),
-        "status" | "submit" | "claim" | "cancel" | "report" | "upload" => (4 << 20, 0),
+        "status" | "submit" | "claim" | "cancel" | "hold" | "release" | "reorder" | "report"
+        | "upload" => (4 << 20, 0),
         // 64 capped worker items fit easily; the cap is a refusal,
         // not a truncation.
         "health" | "worker-jobs" | "releases" => (256 * 1024, 0),

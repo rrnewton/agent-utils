@@ -7,7 +7,7 @@
 
 use farmd::manifest::OutputDecl;
 use farmd::quarantine::*;
-use farmd::scheduler::{Scheduler, CLIENT_VERBS};
+use farmd::scheduler::{QueueControl, Scheduler, CLIENT_VERBS};
 use farmd::SubmitBody;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -40,6 +40,9 @@ impl Scheduler for Fake {
     }
     fn cancel(&self, job_id: &str) -> Result<Value, String> {
         Ok(json!({"job": {"id": job_id, "state": "cancelled"}}))
+    }
+    fn control_queue(&self, _job_id: &str, _control: QueueControl) -> Result<Value, String> {
+        unreachable!("wait only calls status")
     }
     fn collect(&self, job_id: &str, out: &Path) -> Result<Value, String> {
         std::fs::create_dir_all(out).unwrap();
@@ -93,7 +96,7 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
     // snapshot. The dashboard serves a read-only loopback page and
     // `tray --once` prints the state it would draw, so neither sends a
     // job verb and neither provisions anything.
-    let local_read_surfaces = ["dashboard", "tray"];
+    let local_read_surfaces = ["dashboard", "tray", "machine-service", "mode", "config"];
     for verb in CLIENT_VERBS {
         assert!(commands.contains(&verb), "{verb} not in CLI {commands:?}");
     }

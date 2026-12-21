@@ -3,12 +3,12 @@
 //! `ai_docs/plans/2026-12-13-farmd-scheduler-trait-quarantine.md`).
 //!
 //! [`Scheduler`] is exactly the farmd client CLI — `submit`, `status`,
-//! `queue`, `cancel`, `wait`, `collect` — and nothing else. The
+//! `queue`, `cancel`, `hold`, `release`, `reorder`, `wait`, `collect` — and nothing else. The
 //! hand-rolled pull-worker farm is allowed to exist only behind it, as the
 //! dumb reference backend ([`ReferenceScheduler`], a client of the
 //! loopback queue server, Unix sockets where those exist), and an
 //! HTCondor backend must answer the same
-//! six verbs with the same records, states, and named refusals. A caller
+//! client verbs with the same records, states, and named refusals. A caller
 //! (the CLI included) may not learn which backend it has from the verbs,
 //! flags, or JSON it gets back; a capability only one backend has is
 //! either expressed in these records or it does not ship.
@@ -18,7 +18,7 @@
 //! provision, or diagnose the reference backend (`ping` answers any role
 //! and reads no job; the governor is worker-local admission, advertised
 //! in the worker record, not a client verb), and `health` is diagnosis
-//! beside them, not a seventh verb — uptime, storage, and freshness
+//! beside them — uptime, storage, and freshness
 //! legitimately differ by backend — where HTCondor has its own
 //! daemons, IDTOKENS, and enrollment. Pretending
 //! those are one interface would hide the real operational difference.
@@ -41,9 +41,32 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 /// The client verbs, in CLI order. The trait below has these methods and
-/// no others; a test pins the list against the CLI usage so a seventh
+/// no others; a test pins the list against the CLI usage so a
 /// client verb cannot appear on one side only.
-pub const CLIENT_VERBS: [&str; 6] = ["submit", "status", "queue", "cancel", "wait", "collect"];
+pub const CLIENT_VERBS: [&str; 9] = [
+    "submit", "status", "queue", "cancel", "hold", "release", "reorder", "wait", "collect",
+];
+
+/// A mutation of a queued or manually held job.
+#[derive(Clone, Copy, Debug)]
+pub enum QueueControl {
+    /// Keep an idle job out of admission.
+    Hold,
+    /// Make a manually held job eligible again.
+    Release,
+    /// Set the job's signed queue priority.
+    Reorder(i32),
+}
+
+impl QueueControl {
+    pub(crate) fn verb(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Release => "release",
+            Self::Reorder(_) => "reorder",
+        }
+    }
+}
 
 /// Thresholds for queue-starvation grading (`#423 farmd-queue-starvation-health`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -314,6 +337,8 @@ pub trait Scheduler {
     /// `farmd cancel`: queued ends cancelled, running is tombstoned and
     /// stops; already terminal refuses by name.
     fn cancel(&self, job_id: &str) -> Result<Value, String>;
+    /// Hold, release, or reprioritize a queued job without a new submission.
+    fn control_queue(&self, job_id: &str, control: QueueControl) -> Result<Value, String>;
     /// `farmd wait`: poll [`Self::status`] until terminal or
     /// `timeout_ms`, returning the terminal status whatever the state —
     /// the CLI owns the exit code. Provided, not per-backend, so polling,
@@ -323,7 +348,7 @@ pub trait Scheduler {
         loop {
             let body = self.status(job_id)?;
             let state = body["job"]["state"].as_str().unwrap_or("").to_string();
-            if !matches!(state.as_str(), "queued" | "running") {
+            if !matches!(state.as_str(), "queued" | "running" | "waiting") {
                 return Ok(body);
             }
             if Instant::now() >= deadline {
@@ -421,6 +446,13 @@ impl Scheduler for ReferenceScheduler {
     }
     fn cancel(&self, job_id: &str) -> Result<Value, String> {
         Ok(self.call("cancel", json!({"job_id": job_id}), &[])?.0)
+    }
+    fn control_queue(&self, job_id: &str, control: QueueControl) -> Result<Value, String> {
+        let mut body = json!({"job_id": job_id});
+        if let QueueControl::Reorder(priority) = control {
+            body["priority"] = json!(priority);
+        }
+        Ok(self.call(control.verb(), body, &[])?.0)
     }
     fn queue(&self) -> Result<Value, String> {
         // The wire paginates by byte-bounded cursors; the CLI shows
