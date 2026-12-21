@@ -7,6 +7,23 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.5] - 2026-12-21
+
+### Fixed
+
+- The farm's three delta reds on the headless Codex union clear,
+  and behaviour doesn't move (#1233 headless-codex). The
+  hidden-command census names all five hidden commands instead of
+  counting the four that stood before the Codex relay joined them,
+  so a swapped name can't keep it green. Python's repair case pins
+  the turn-runner boundary sentence the branch deliberately added
+  rather than banning the word, while still refusing a demand for a
+  turn-runner session. Clippy gets the blank line out from under
+  the headless box isolation doc comment and the console's
+  no-interrupt refusal as one condition. The known base mypy pair
+  stays untouched, and a live Codex turn and slot drill are still
+  owed.
+
 ## [0.49.4] - 2026-12-21
 
 ### Fixed

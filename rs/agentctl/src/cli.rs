@@ -14478,12 +14478,24 @@ mod tests {
             set(&chat_names),
             set(&parser.iter().map(String::as_str).collect::<Vec<_>>())
         );
-        let hidden: Vec<String> = command
+        let mut hidden: Vec<String> = command
             .get_subcommands()
             .filter(|subcommand| subcommand.is_hide_set())
             .map(|subcommand| subcommand.get_name().to_owned())
             .collect();
-        assert_eq!(hidden.len(), 4, "{hidden:?}");
+        hidden.sort_unstable();
+        // Names, not a count: a swapped hidden command keeps a count
+        // green while the census it guards has already moved.
+        assert_eq!(
+            hidden,
+            [
+                "command-guard-hook",
+                "headless-codex-exec-relay",
+                "headless-muse-exec-relay",
+                "lean-hook",
+                "takeover-hold",
+            ]
+        );
         for name in hidden
             .iter()
             .map(String::as_str)

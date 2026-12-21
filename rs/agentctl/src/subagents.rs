@@ -9655,7 +9655,6 @@ pub(crate) fn slot_shell_command_request(
 /// launcher failure (#1233 headless-codex), and its relay would hide it
 /// better than either: the relay runs fine in a namespace, so the
 /// wrapper would bind the owner and look alive while every turn died.
-
 pub(crate) fn resolve_headless_box_isolation(
     harness: &str,
     effective: &str,
