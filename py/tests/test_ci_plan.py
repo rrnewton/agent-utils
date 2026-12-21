@@ -25,12 +25,16 @@ def _decide(paths: list[str], monkeypatch: pytest.MonkeyPatch) -> dict[str, str]
     return ci_plan.decide(json.loads(out.getvalue()))
 
 
+def _crates(plan: dict[str, str]) -> str:
+    return " ".join(x["crates"] for x in json.loads(plan["msrv_shards"]))
+
+
 def test_a_step_group_is_not_a_package(monkeypatch: pytest.MonkeyPatch) -> None:
     slack = _decide(["rs/chat-subscription-slack/src/lib.rs"], monkeypatch)
-    assert "chat-subscription-slack" in slack["crates"]
+    assert "chat-subscription-slack" in _crates(slack)
     dagrun = _decide(["rs/dagrun-model/src/lib.rs"], monkeypatch)
     for package in ("dagrun", "dagrun-model", "testrun-core"):
-        assert f"-p {package}" in dagrun["crates"], dagrun
+        assert f"-p {package}" in _crates(dagrun), dagrun
 
 
 def test_shared_pytest_infrastructure_keeps_python_310(
@@ -46,10 +50,10 @@ def test_rust_only_and_docs_only_do_not_buy_python_shards(
 
 
 def test_one_crate_and_a_global_plan(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _decide(["rs/farmd/src/lib.rs"], monkeypatch)["crates"] == "-p farmd -p wrkslotsd"  # the RUST group carries the wrkslots debug test
+    assert _crates(_decide(["rs/farmd/src/lib.rs"], monkeypatch)) == "-p wrkslotsd -p farmd"  # the RUST group carries the wrkslots debug test
     broad = _decide(["rs/Cargo.toml"], monkeypatch)
     # Every package the graph tests, not 21 of 27.
-    assert len(broad["crates"].split("-p ")) - 1 >= 27, broad
+    assert len(_crates(broad).split("-p ")) - 1 >= 27, broad
 
 
 def test_a_plan_it_does_not_recognise_refuses() -> None:
@@ -74,3 +78,37 @@ def test_a_pull_request_names_its_own_range() -> None:
     assert "npm install --no-package-lock" in workflow
     assert "validate.py $VALIDATE_ARGS --keep-going" in workflow
     assert "--base $PULL_BASE" not in workflow
+
+
+def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
+                                              tmp_path: Path) -> None:
+    ci_plan.check_partition()
+    root = Path(__file__).resolve().parents[2]
+    members = [c for _, g in ci_plan.MSRV_SHARDS for c in g] + ["new-crate"]
+    bad = tmp_path / "Cargo.toml"; bad.write_text(f"[workspace]\nmembers={members!r}\n".replace("'", '"'))
+    with pytest.raises(SystemExit): ci_plan.check_partition(bad)
+    farm = json.loads(_decide(["rs/farmd/src/lib.rs"], monkeypatch)["msrv_shards"])
+    assert farm == [{"name": "wrkslotsd", "crates": "-p wrkslotsd"},
+                    {"name": "small", "crates": "-p farmd"}]
+    broad = json.loads(_decide(["rs/Cargo.toml"], monkeypatch)["msrv_shards"])
+    assert len(broad) == 6
+    assert sum(x["crates"].count("-p ") for x in broad) == 27
+    plan = {"needs": {"rs_workspace": True}, "phases": {"main": ["x"]},
+            "groups": [], "graph": {"x": {"packages": ["new-crate"]}}}
+    with pytest.raises(SystemExit): ci_plan.decide(plan)
+    import yaml
+    jobs = yaml.safe_load((root/".github/workflows/cross-dagrun.yml").read_text())["jobs"]
+    assert jobs["plan"]["outputs"]["msrv_shards"] == "${{ steps.select.outputs.msrv_shards }}" and "crates" not in jobs["plan"]["outputs"]
+    check, tests = jobs["rust-msrv"], jobs["rust-msrv-tests"]
+    assert check["timeout-minutes"] == tests["timeout-minutes"] == 45
+    assert tests["strategy"]["fail-fast"] is False
+    assert tests["strategy"]["matrix"]["include"] == "${{ fromJSON(needs.plan.outputs.msrv_shards) }}"
+    for job in (check, tests):
+        assert any(x.get("uses") == "dtolnay/rust-toolchain@1.85.0" for x in job["steps"])
+    assert any("cargo test --locked --no-fail-fast $CRATES --all-targets" in str(x.get("run","")) for x in tests["steps"])
+    [reg] = [x for x in check["steps"] if "check_rust_packages" in str(x.get("run",""))]
+    assert reg["if"] == "${{ !cancelled() }}"
+    assert not any("check_rust_packages" in str(x.get("run","")) for x in tests["steps"])
+    [step] = [x for x in tests["steps"] if "cargo test" in str(x.get("run",""))]
+    assert step["env"]["CRATES"] == "${{ matrix.crates }}"
+    assert any("cargo check --locked --workspace --all-targets" in str(x.get("run","")) for x in check["steps"])
