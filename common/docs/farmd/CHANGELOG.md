@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.2] - 2026-12-20
+
+### Fixed
+
+- Use the dashboard's local job roster for the tray count and icon, open the dashboard with the installed connection by default, and explain connection reuse during upgrades.
+
 ## [0.54.1] - 2026-12-20
 
 ### Fixed

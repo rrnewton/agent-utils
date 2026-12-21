@@ -131,9 +131,13 @@ function summaryFor(state) {
     case "setup":
       return state.code_from_file
         ? "Connection code loaded from file. Click Install to continue. No files have been changed yet."
-        : "Paste your connection code below and click Install. No files have been changed yet.";
+        : state.existing_version
+          ? "Your existing connection will be kept; paste a new code only to re-pair."
+          : "Paste your connection code below and click Install. No files have been changed yet.";
     case "planned":
-      return "Review the files below, then click Install. No files have been changed yet.";
+      return state.existing_version && !state.code_from_file
+        ? "Your existing connection will be kept; paste a new code only to re-pair."
+        : "Review the files below, then click Install. No files have been changed yet.";
     case "running":
       return "Copying files and checking the connection to the farm…";
     case "done":

@@ -1140,6 +1140,20 @@ pub(crate) fn state_with_control_and_presence(
     )
 }
 
+/// Apply a machine-scoped roster to the tray's private health snapshot.
+pub(crate) fn apply_local_running_count(health: &mut Health, running: u64) {
+    if let Some(jobs) = &mut health.jobs {
+        jobs.total = jobs
+            .total
+            .saturating_sub(jobs.by_state.running)
+            .saturating_add(running);
+        jobs.by_state.running = running;
+    }
+    if matches!(health.tray.icon.as_str(), "idle" | "busy") {
+        health.tray.icon = if running == 0 { "idle" } else { "busy" }.into();
+    }
+}
+
 pub(crate) fn state_with_control_policy_and_presence(
     health: &Health,
     control: &ControlState,
@@ -1580,6 +1594,21 @@ mod tests {
         };
         run_loop(&mut a, || Ok((tray("idle"), false)), None).unwrap();
         assert_eq!(a.applied.len(), 1);
+    }
+
+    #[test]
+    fn local_running_jobs_make_a_full_tray_green() {
+        let mut health =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap()
+                .health;
+        health.tray.icon = "idle".into();
+        health.jobs.as_mut().unwrap().by_state.running = 0;
+        apply_local_running_count(&mut health, 4);
+        let state =
+            state_with_control_and_presence(&health, &ControlState::default_full(), None, None, 0);
+        assert_eq!(state.color, "green");
+        assert!(state.tooltip.contains("4 jobs"));
     }
 
     #[test]

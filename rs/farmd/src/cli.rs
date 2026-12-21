@@ -1464,6 +1464,27 @@ fn fetch_live_jobs(
     (rows, worker)
 }
 
+fn fetch_tray_health(
+    choice: &BackendChoice,
+    cfg: Option<&shared::WorkerConfig>,
+    timeout: u64,
+) -> Result<health::Health, String> {
+    let (mut health, _) = fetch_health(choice, cfg, timeout)?;
+    if health.backend.reachable {
+        let (rows, worker) = fetch_live_jobs(choice, timeout);
+        if let Some(worker) = worker {
+            let local_running = rows
+                .iter()
+                .filter(|row| {
+                    row.state == "running" && row.worker.as_deref() == Some(worker.as_str())
+                })
+                .count() as u64;
+            tray::apply_local_running_count(&mut health, local_running);
+        }
+    }
+    Ok(health)
+}
+
 fn fetch_live_log(choice: &BackendChoice, job_id: &str, timeout: u64) -> Result<String, String> {
     #[allow(irrefutable_let_patterns)]
     let BackendChoice::Reference {
@@ -1595,9 +1616,27 @@ fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opt
     parse_opts(rest, &allowed, bools)
 }
 
+fn use_installed_client(o: &mut Opts) {
+    if o.get("fixture").is_some()
+        || o.get("client-config").is_some()
+        || CLIENT.iter().any(|k| o.get(k).is_some())
+    {
+        return;
+    }
+    let defaults = Opts::default();
+    let installed = resolve_default_control_path(&defaults).with_file_name("client.json");
+    if installed.is_file() {
+        o.0.insert(
+            "client-config".into(),
+            vec![installed.to_string_lossy().into_owned()],
+        );
+    }
+}
+
 /// `farmd dashboard`: the loopback page, served until it's stopped.
 fn dashboard_cli(rest: &[String]) -> Result<(), String> {
-    let o = dashboard_opts(rest, &["listen"], &["handoff", "no-open"])?;
+    let mut o = dashboard_opts(rest, &["listen"], &["handoff", "no-open"])?;
+    use_installed_client(&mut o);
     let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
     let control_path = control_file_path(&o);
     let machine_endpoint = o
@@ -1827,18 +1866,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         &["polls", "invoke"],
         &["once", "dump-menu", "stream", "detach-console"],
     )?;
-    if o.flag("dump-menu")
-        && CLIENT.iter().all(|k| o.get(k).is_none())
-        && o.get("client-config").is_none()
-    {
-        let installed = resolve_default_control_path(&o).with_file_name("client.json");
-        if installed.is_file() {
-            o.0.insert(
-                "client-config".into(),
-                vec![installed.to_string_lossy().into_owned()],
-            );
-        }
-    }
+    use_installed_client(&mut o);
     if o.flag("stream") && !o.flag("once") && !o.flag("dump-menu") && o.get("invoke").is_none() {
         return tray_stream(&o);
     }
@@ -2172,7 +2200,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 )),
                 TraySource::Live(live) => {
                     let (timeout, cfg, choice) = &**live;
-                    fetch_health(choice, cfg.as_ref(), *timeout).map(|(h, _)| {
+                    fetch_tray_health(choice, cfg.as_ref(), *timeout).map(|h| {
                         (
                             tray::state_with_control_and_policy(&h, &cur, &pol, auto, now),
                             dashboard::health_busy(&h),
@@ -2244,7 +2272,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         TraySource::Fixture(health) => Ok(*health),
         TraySource::Live(live) => {
             let (timeout, cfg, choice) = *live;
-            fetch_health(&choice, cfg.as_ref(), timeout).map(|(health, _)| health)
+            fetch_tray_health(&choice, cfg.as_ref(), timeout)
         }
     };
     let now = now_ms();
@@ -3346,8 +3374,8 @@ fn tray_stream(o: &Opts) -> Result<(), String> {
             TraySource::Fixture(h) => ((**h).clone(), true),
             TraySource::Live(live) => {
                 let (timeout, cfg, choice) = &**live;
-                match fetch_health(choice, cfg.as_ref(), *timeout) {
-                    Ok((h, _)) => (h, false),
+                match fetch_tray_health(choice, cfg.as_ref(), *timeout) {
+                    Ok(h) => (h, false),
                     Err(_) => {
                         // A poll that couldn't be had is a red line,
                         // not a dead stream.
