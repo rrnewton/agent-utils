@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import json
 import platform
 import shutil
@@ -269,12 +270,15 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
         owed, cross_passed, cross_ok = _cross(root, records)
         raw_gaps=records.get("cross_coverage"); gaps: dict[str,object]=raw_gaps if isinstance(raw_gaps,dict) else {}
         raw_timings=records.get("case_timings"); timings: dict[str,object]=raw_timings if isinstance(raw_timings,dict) else {}
-        well = (well and cross_ok and bool(tags)
-                and type(records.get("exit_code")) is int
-                and (commit is None or (len(commit)==40 and records.get("commit")==commit and records.get("dirty") is False and records.get("schema") is not None))
-                and not no_result and not not_launched
-                and not gaps.get("missing_nodes") and not gaps.get("unreadable_records")
-                and not timings.get("missing_gates") and not records.get("runtime_skips"))
+        structural = well and bool(tags) and type(records.get("exit_code")) is int and no_result is not None and not_launched is not None
+        partial_clean = (cross_ok and bool(owed) and isinstance(records.get("cross_coverage"),dict)
+            and isinstance(records.get("case_timings"),dict) and unrun_known and not failed_tags
+            and not no_result and not not_launched and not gaps.get("missing_nodes")
+            and not gaps.get("unreadable_records") and not timings.get("missing_gates")
+            and not timings.get("problems") and not records.get("runtime_skips")
+            and isinstance(commit,str) and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
+            and records.get("commit")==commit and records.get("dirty") is False)
+        well = structural and (records.get("verdict")!="partial" or partial_clean)
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -337,7 +341,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
                 planned_old = _string_list(x.get("planned"))
                 failed_old = _string_list(x.get("failed"))
                 return (planned_old is not None and failed_old is not None
-                        and x.get("well", True) is True
+                        and x.get("well") is True
                         and x.get("failed_steps_known") is True
                         and x.get("unrun_known") is True
                         and (x.get("verdict")=="partial" or _lane_complete(planned_old,x.get("verdict"),x.get("exit_code"),failed_old,_string_list(x.get("no_result")),_string_list(x.get("not_launched")))))

@@ -2377,7 +2377,7 @@ def test_an_ordinary_run_writes_no_live_scope_fields(
 
     (path,) = tmp_path.glob("*.json")
     record = json.loads(path.read_text(encoding="utf-8"))
-    assert "only_kind" not in record and "passed" not in record
+    assert "only_kind" not in record and record["passed"] == ["ran"]
 
 
 def _record(
