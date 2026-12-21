@@ -150,6 +150,9 @@ class Report:
     notes: list[str] = field(default_factory=list)
     #: Checks that did NOT run, as ``(label, kind, reason)``. Never a pass; see ``SKIP_KINDS``.
     skipped: list[tuple[str, str, str]] = field(default_factory=list)
+    #: (label, passed) per check, so coverage can name what really passed.
+    results: list[tuple[str, bool]] = field(default_factory=list)
+    groups: list[str] = field(default_factory=list)
 
     def skip(self, label: str, kind: str, reason: str) -> None:
         """Record a check that did not run. It is not counted in ``checks``."""
@@ -159,6 +162,7 @@ class Report:
 
     def require(self, label: str, condition: bool, detail: str) -> None:
         self.checks += 1
+        self.results.append((label, condition))
         if not condition:
             self.failures.append(f"{label}: {detail}")
 
@@ -166,6 +170,8 @@ class Report:
         self, label: str, python: Outcome, rust: Outcome, *, expected_rc: int
     ) -> None:
         self.checks += 1
+        self.results.append((label, not (
+            python.returncode != expected_rc or rust.returncode != expected_rc or python != rust)))
         if (
             python.returncode != expected_rc
             or rust.returncode != expected_rc
@@ -182,6 +188,7 @@ class Report:
         """Byte-identical outcomes whose exit status is one of ``allowed``, and no crash text."""
         self.checks += 1
         crashed = _crashed(python) or _crashed(rust)
+        self.results.append((label, not (python != rust or python.returncode not in allowed or crashed)))
         if python != rust or python.returncode not in allowed or crashed:
             self.failures.append(
                 f"{label}: expected identical outcomes with rc in {sorted(allowed)} and no "
@@ -5236,6 +5243,13 @@ def build_report(
         _end_to_end(harness, report)
         if launchers:
             _launchers(harness, report)
+    for group in ("reap", "sweep", "status", "unsafe-paths", "e2e"):
+        members = [ok for label, ok in report.results if label.startswith(f"{group}/")]
+        if members and all(members) and not any(
+                label.startswith(f"{group}/") for label, _k, _r in report.skipped):
+            # The name the group skip owes, earned only by the whole group.
+            report.groups.append(f"{group}/all")
+            report.checks += 1
     report.notes.append(
         "the live Herdr protocol is compared end to end (e2e/*) against one fake Herdr that a "
         "preloaded account-home shim puts where production looks, without any executable "

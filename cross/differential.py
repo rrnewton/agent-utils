@@ -363,7 +363,9 @@ class Report:
     #: (label, outcome, seconds) per check, for ``scripts/case_timings.py``.
     #: A check's seconds run from the previous recorded verdict (or Report
     #: creation) to its own; a skip ran nothing and records zero.
-    case_results: list[tuple[str, str, float]] = field(default_factory=list)
+    case_results: list[tuple[str, str, float | None]] = field(default_factory=list)
+    #: Coverage labels a whole group earned; counted in checks, never timed.
+    group_labels: list[str] = field(default_factory=list)
     _last_tick: float = field(default_factory=time.monotonic)
 
     def _record_case(self, label: str, outcome: str) -> None:
@@ -496,7 +498,7 @@ def _passed_labels(rep: Report | None) -> list[str]:
         return []
     passed = {label for label, outcome, _seconds in rep.case_results if outcome == "pass"}
     failed = {label for label, outcome, _seconds in rep.case_results if outcome == "fail"}
-    return sorted(passed - failed)
+    return sorted((passed | set(rep.group_labels)) - failed)
 
 
 def record_coverage(
@@ -544,6 +546,8 @@ def record_coverage(
         # A run of only the checks other runs skip with this kind names the kind and lists the
         # checks that passed, so validate can count those skips as measured (#2388).
         record["only_kind"] = _ONLY_KIND
+        record["passed"] = _passed_labels(rep)
+    else:
         record["passed"] = _passed_labels(rep)
     try:
         fd, temporary = tempfile.mkstemp(prefix=f".{tool}-", suffix=".tmp", dir=directory)
@@ -9224,6 +9228,9 @@ def compare_herdr_run(
     for note in herdr.notes:
         print(f"NOTE [{tool}] {note}")
     rep = Report(checks=herdr.checks, failures=list(herdr.failures))
+    rep.case_results = [(label, "pass" if ok else "fail", None)
+                        for label, ok in herdr.results]
+    rep.group_labels = list(herdr.groups)
     for label, kind, reason in herdr.skipped:
         rep.skip(label, kind, reason)
     summary = f"{rep.checks} paired checks"

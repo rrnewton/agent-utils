@@ -127,6 +127,7 @@ class TimingReport:
     #: record (a problem), a missing one means coverage could not be
     #: confirmed — the PARTIAL shape cross coverage already uses.
     missing_gates: tuple[str, ...] = ()
+    gates: tuple[str, ...] = ()
 
     @property
     def primary_count(self) -> int:
@@ -527,7 +528,10 @@ def _load_tap_file(path: Path, problems: list[str]) -> _RunFile | None:
                 plan = int(stripped[3:].split()[0])
             except (ValueError, IndexError):
                 plan = None
-    if plan is not None and plan != len(cases):
+    if plan is None:
+        problems.append(f"{source}: TAP record has no plan, so its cases can't be confirmed")
+        return None
+    if plan != len(cases):
         problems.append(
             f"{source}: TAP plan is {plan} case(s) but {len(cases)} result(s) were reported"
         )
@@ -570,7 +574,8 @@ def primary_cases(directory: Path, problems: list[str]) -> list[CaseRecord]:
 
 
 def verify_directory(
-    directory: Path, *, expected_gates: Sequence[str] = ()
+    directory: Path, *, expected_gates: Sequence[str] = (),
+    failed_gates: frozenset[str] = frozenset(),
 ) -> TimingReport:
     """Verify exact per-record inventory equality and build the primary aggregate.
 
@@ -603,6 +608,10 @@ def verify_directory(
             runs.append(loaded_tap)
     for run in runs:
         loaded += 1
+        if not run.cases and not run.nested and run.gate not in failed_gates:
+            # A collection error leaves an empty record under a red gate,
+            # and nested records are reported, never counted.
+            problems.append(f"{run.source}: timing record for {run.gate} has no cases")
         if len(set(run.inventory)) != len(run.inventory):
             problems.append(f"{run.source}: duplicate inventory entries in {run.gate}")
         seen: set[str] = set()
@@ -630,7 +639,8 @@ def verify_directory(
             primary[key] = case
     missing_gates = tuple(sorted(set(expected_gates) - primary_gates))
     ordered = tuple(sorted(primary.values(), key=lambda case: (case.runner, case.gate, case.case_id)))
-    return TimingReport(problems, ordered, nested_count, loaded, missing_gates)
+    return TimingReport(problems, ordered, nested_count, loaded, missing_gates,
+                        tuple(sorted({run.gate for run in runs})))
 
 
 def render_report(report: TimingReport, *, slowest: int = 20) -> list[str]:
