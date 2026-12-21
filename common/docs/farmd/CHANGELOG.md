@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.52.2] - 2026-12-20
+
+### Security
+
+- Closed six security review items from `#426 farmd-security-medium-low`:
+  - **MED-4**: Rejected control characters and internal whitespace in `read_token_file()`, HTTPS `Authorization: Bearer` headers (`https_wire.rs`), and `write_private_token_file()`; validated `entry.platform` against `safe_id` in `fetch_release_binary()`.
+  - **MED-5**: Hardened `--http-listen unix:<path>` in `server.rs` with `claim_http_unix_path` (own non-symlink parent with no world bits `mode & 0o007 == 0`, refuses regular files, symlinks, and live sockets, holds an exclusive `O_NOFOLLOW` lock file).
+  - **MED-6**: Delegated Linux `write_private_token_file()` to `atomic_write()` (`create_new(true)`, unique temp name, `0o600`, `sync_all`) and failed closed on parent `chmod 0700` errors; opened `read_token_file()` with `O_NOFOLLOW` and verified `fstat` (`is_file`, `uid == geteuid()`, `mode & 0o077 == 0`) on the open file descriptor.
+  - **LOW-1**: Replaced `ct_eq` `u8` length-diff truncation in `server.rs` with non-truncating constant-time comparison.
+  - **LOW-2**: Rejected malformed/duplicate `Content-Length`, duplicate `Authorization`, and `Transfer-Encoding` headers with HTTP `400` in `server.rs`, and returned `400` (not `401`) on duplicate `Authorization` on `dashboard.rs` `/api/handoff`.
+  - **LOW-3**: Returned a uniform `pairing-invalid` error on `/redeem` for unknown, used, and expired pairing tokens, and checked role conflicts at `mint_pairing` time.
+
 ## [0.52.1] - 2026-12-20
 
 ### Fixed

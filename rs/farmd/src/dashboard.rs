@@ -2207,11 +2207,12 @@ pub(crate) fn serve_with_controls(
                 if let Err(r) = guard(req, &host, &["POST"]) {
                     return r;
                 }
-                let given = header(req, "authorization")
-                    .ok()
-                    .flatten()
-                    .and_then(|v| v.strip_prefix("Bearer "))
-                    .map(str::to_string);
+                let given = match header(req, "authorization") {
+                    Ok(v) => v
+                        .and_then(|v| v.strip_prefix("Bearer "))
+                        .map(str::to_string),
+                    Err(status) => return error(status, "bad-request"),
+                };
                 let mut held = codes.lock().unwrap();
                 let now = std::time::Instant::now();
                 held.retain(|(_, until)| now < *until);

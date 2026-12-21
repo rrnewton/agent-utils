@@ -291,7 +291,16 @@ fn post_json_auth(
     let body = serde_json::to_vec(payload).unwrap();
     let full_path = format!("{}{}", u.base_path, endpoint);
     let auth_header = match bearer_token {
-        Some(t) if !t.is_empty() => format!("Authorization: Bearer {t}\r\n"),
+        Some(t) if !t.is_empty() => {
+            let trimmed = t.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(
+                    "bad-token-value: bearer token must not contain control characters or whitespace"
+                        .into(),
+                );
+            }
+            format!("Authorization: Bearer {trimmed}\r\n")
+        }
         _ => String::new(),
     };
     let req_bytes = format!(
@@ -404,6 +413,19 @@ fn get_bearer(
     deadline: Duration,
     max_response: usize,
 ) -> Result<(u16, Vec<u8>), String> {
+    let tok = token.trim();
+    if tok.is_empty() || tok.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "bad-token-value: bearer token must not contain control characters or whitespace"
+                .into(),
+        );
+    }
+    if endpoint
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("bad-http-endpoint: endpoint contains control characters or whitespace".into());
+    }
     let u = parse_url(base_url)?;
     let end = Instant::now() + deadline;
     let remaining = || -> Result<Duration, String> {

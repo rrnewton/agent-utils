@@ -5423,11 +5423,9 @@ fn write_private_token_file(path: &Path, raw_token: &str) -> Result<(), String> 
     let token = raw_token.trim();
     if token.is_empty()
         || token.len() > 4096
-        || token.contains('\n')
-        || token.contains('\r')
-        || token.contains('\0')
+        || token.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-        return Err("bad-token-value: token must be a single non-empty line".into());
+        return Err("bad-token-value: token must be a single non-empty token without whitespace or control characters".into());
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -5436,27 +5434,14 @@ fn write_private_token_file(path: &Path, raw_token: &str) -> Result<(), String> 
             #[cfg(not(windows))]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("token dir chmod 700 {}: {e}", parent.display()))?;
             }
         }
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let tmp = path.with_extension("token.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| format!("token write {}: {e}", tmp.display()))?;
-        std::io::Write::write_all(&mut f, format!("{token}\n").as_bytes())
-            .map_err(|e| format!("token write {}: {e}", tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("token chmod {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, path).map_err(|e| format!("token rename {}: {e}", path.display()))?;
-        Ok(())
+        atomic_write(path, format!("{token}\n").as_bytes())
     }
     #[cfg(windows)]
     {

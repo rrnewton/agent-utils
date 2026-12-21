@@ -2561,32 +2561,58 @@ pub fn request_with_deadline(
 /// Administrators can read through; either way, a wider file
 /// refuses by name before its contents are touched.
 pub fn read_token_file(path: &Path) -> Result<String, String> {
-    // Metadata first on both platforms, so a missing token reads
-    // as a missing token rather than as a permissions puzzle.
-    let found =
-        std::fs::metadata(path).map_err(|e| format!("token file {}: {e}", path.display()))?;
     #[cfg(not(windows))]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = found.permissions().mode() & 0o777;
+    let raw = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| format!("token file {}: {e}", path.display()))?;
+        let meta = f
+            .metadata()
+            .map_err(|e| format!("token file {}: {e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "token-file-mode: {} is not a regular file",
+                path.display()
+            ));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!(
+                "token-file-owner: {} is owned by uid {}, expected {euid}",
+                path.display(),
+                meta.uid()
+            ));
+        }
+        let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(format!(
                 "token-file-mode: {} is {mode:03o}, must be 600",
                 path.display()
             ));
         }
-    }
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut f, &mut buf)
+            .map_err(|e| format!("token file {}: {e}", path.display()))?;
+        buf
+    };
     #[cfg(windows)]
-    {
-        let _ = found;
+    let raw = {
+        let _found =
+            std::fs::metadata(path).map_err(|e| format!("token file {}: {e}", path.display()))?;
         win32::token_file_private(path)?;
-    }
-    let t = std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())?
-        .trim()
-        .to_string();
+        std::fs::read_to_string(path).map_err(|e| e.to_string())?
+    };
+    let t = raw.trim().to_string();
     if t.is_empty() {
         return Err("token file is empty".into());
+    }
+    if t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(
+            "bad-token-value: token must not contain control characters or whitespace".into(),
+        );
     }
     Ok(t)
 }

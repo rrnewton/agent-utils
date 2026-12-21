@@ -555,6 +555,9 @@ pub fn fetch_release_binary(
     entry: &ReleaseEntry,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
+    if !safe_id(&entry.platform) {
+        return Err(format!("bad-release-platform: {:?}", entry.platform));
+    }
     if https_wire::is_http_server(addr) {
         let endpoint = format!("/releases/{}", entry.platform);
         https_wire::get_authenticated(

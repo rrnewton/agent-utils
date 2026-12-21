@@ -407,6 +407,19 @@ pub fn mint_pairing(
     let ttl_ms = ttl_secs.clamp(60, 86_400).saturating_mul(1000);
     let _lock = txn_lock(state)?;
     dirs(state)?;
+    let existing_tok = state.join("tokens").join(format!("{id}.json"));
+    if existing_tok.exists() {
+        let existing_text =
+            std::fs::read_to_string(&existing_tok).map_err(|e| format!("token read: {e}"))?;
+        let existing: TokenRecord =
+            serde_json::from_str(&existing_text).map_err(|e| format!("token parse: {e}"))?;
+        if existing.role != role {
+            return Err(format!(
+                "wrong-role: {id} is reserved for role {}, not {role}",
+                existing.role
+            ));
+        }
+    }
     let now = now_ms();
     if let Ok(entries) = std::fs::read_dir(state.join("pairings")) {
         for e in entries.flatten() {
@@ -453,21 +466,20 @@ pub fn redeem_pairing(
     let hash = sha256_hex(trimmed.as_bytes());
     let pairings_dir = state.join("pairings");
     let path = pairings_dir.join(format!("{hash}.json"));
-    let text = std::fs::read_to_string(&path)
-        .map_err(|_| "pairing-invalid: connection code is unknown or already used".to_string())?;
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        "pairing-invalid: connection code is unknown, already used, or expired".to_string()
+    })?;
     // Fail closed on unlink failure and fsync pairings/ BEFORE minting so a
     // crash or permission fault can never allow single-use replay (HIGH-4).
     std::fs::remove_file(&path).map_err(|e| format!("pairing-consume-failed: {e}"))?;
     std::fs::File::open(&pairings_dir)
         .and_then(|f| f.sync_all())
         .map_err(|e| format!("pairing-consume-sync: {e}"))?;
-    let rec: PairingRecord = serde_json::from_str(&text)
-        .map_err(|_| "pairing-invalid: corrupt pairing record".to_string())?;
+    let rec: PairingRecord = serde_json::from_str(&text).map_err(|_| {
+        "pairing-invalid: connection code is unknown, already used, or expired".to_string()
+    })?;
     if now_ms() >= rec.expires_ms {
-        return Err(
-            "pairing-expired: connection code has expired; generate a new one on your farm portal"
-                .into(),
-        );
+        return Err("pairing-invalid: connection code is unknown, already used, or expired".into());
     }
     let tok_path = state.join("tokens").join(format!("{}.json", rec.id));
     if tok_path.exists() {
@@ -585,9 +597,9 @@ pub fn token_revoke(state: &Path, id: &str) -> Result<(), String> {
 
 fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
-        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
+        diff |= (a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
     diff == 0
 }
@@ -2674,6 +2686,86 @@ fn claim_unix_path(path: &Path) -> Result<std::fs::File, String> {
     Ok(lock)
 }
 
+/// Claim a Unix socket path for `--http-listen unix:<path>` (MED-5):
+/// verifies the parent directory is owned by this user, is not a symlink,
+/// and has no world permissions (`mode & 0o007 == 0`; allows `0700` or
+/// `0750` for reverse-proxy group access), refuses regular files, symlinks,
+/// and live sockets, and holds an exclusive `O_NOFOLLOW` lock file.
+fn claim_http_unix_path(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    let parent = path
+        .parent()
+        .ok_or("bad-http-listen: unix socket has no parent")?;
+    let uid = unsafe { libc::geteuid() };
+    let pm = std::fs::symlink_metadata(parent)
+        .map_err(|e| format!("http-unix-socket-parent: {}: {e}", parent.display()))?;
+    if !pm.is_dir()
+        || pm.file_type().is_symlink()
+        || pm.uid() != uid
+        || pm.permissions().mode() & 0o007 != 0
+    {
+        return Err(format!(
+            "http-unix-socket-parent: {} must be an own non-symlink directory with no world permissions (uid {} mode {:03o})",
+            parent.display(),
+            pm.uid(),
+            pm.permissions().mode() & 0o777
+        ));
+    }
+    let check_target = || -> Result<(), String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_socket() && !m.file_type().is_symlink() && m.uid() == uid => {
+                Ok(())
+            }
+            Ok(_) => Err(format!(
+                "http-unix-socket-path: {} exists and is not an own socket",
+                path.display()
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("http-unix-socket-path: {}: {e}", path.display())),
+        }
+    };
+    check_target()?;
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_name)
+        .map_err(|e| format!("http-unix-socket-lock: {}: {e}", path.display()))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "http-unix-socket-in-use: another farmd holds {}",
+            path.display()
+        ));
+    }
+    check_target()?;
+    if std::fs::symlink_metadata(path).is_ok() {
+        match unix_connect(path, Duration::from_millis(500)) {
+            Ok(_) => {
+                return Err(format!(
+                    "http-unix-socket-in-use: a live server answers {}",
+                    path.display()
+                ))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("stale http socket {}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "http-unix-socket-in-use: {} not proven stale ({e})",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Ok(lock)
+}
+
 /// Refuse a corrupt live record by name, hold the one-server lock, then serve
 /// a loopback listener forever. Prints one JSON line naming the address.
 pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
@@ -2748,19 +2840,23 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
         Tcp(TcpListener),
         Unix(std::os::unix::net::UnixListener),
     }
-    let http_listener = match &cfg.http_listen {
+    let (http_listener, _http_socket_lock) = match &cfg.http_listen {
         Some(h) => {
             if let Some(upath) = h.strip_prefix("unix:") {
                 let path = PathBuf::from(upath);
                 if !path.is_absolute() {
                     return Err(format!("bad-http-listen: unix:{upath} must be absolute"));
                 }
-                let _ = std::fs::remove_file(&path);
+                let http_lock = claim_http_unix_path(&path)?;
                 let l = std::os::unix::net::UnixListener::bind(&path)
                     .map_err(|e| format!("bind http unix:{}: {e}", path.display()))?;
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660));
-                Some((HttpListener::Unix(l), format!("unix:{}", path.display())))
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660))
+                    .map_err(|e| format!("chmod http unix:{}: {e}", path.display()))?;
+                (
+                    Some((HttpListener::Unix(l), format!("unix:{}", path.display()))),
+                    Some(http_lock),
+                )
             } else {
                 let a: SocketAddr = h
                     .parse()
@@ -2772,10 +2868,10 @@ pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
                 }
                 let l = TcpListener::bind(a).map_err(|e| format!("bind http {a}: {e}"))?;
                 let shown_http = l.local_addr().unwrap().to_string();
-                Some((HttpListener::Tcp(l), shown_http))
+                (Some((HttpListener::Tcp(l), shown_http)), None)
             }
         }
-        None => None,
+        None => (None, None),
     };
     cfg.started = Instant::now();
     cfg.started_ms = now_ms();
@@ -3046,6 +3142,8 @@ fn handle_http_conn<S: Read + Write>(
     let method = parts.next().unwrap_or("");
     let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
     let mut content_len = 0usize;
+    let mut seen_content_len = false;
+    let mut seen_auth = false;
     let mut bearer_token = String::new();
     let mut forwarded_ip: Option<String> = None;
     let mut cf_ip: Option<String> = None;
@@ -3053,9 +3151,44 @@ fn handle_http_conn<S: Read + Write>(
         if let Some((k, v)) = line.split_once(':') {
             let kl = k.trim();
             let vl = v.trim();
-            if kl.eq_ignore_ascii_case("content-length") {
-                content_len = vl.parse().unwrap_or(0);
+            if kl.eq_ignore_ascii_case("transfer-encoding") {
+                write_http_json(
+                    &mut stream,
+                    400,
+                    &json!({"ok": false, "error": "bad-request: transfer-encoding unsupported"}),
+                );
+                return;
+            } else if kl.eq_ignore_ascii_case("content-length") {
+                if seen_content_len {
+                    write_http_json(
+                        &mut stream,
+                        400,
+                        &json!({"ok": false, "error": "bad-request: duplicate content-length"}),
+                    );
+                    return;
+                }
+                seen_content_len = true;
+                match vl.parse::<usize>() {
+                    Ok(n) => content_len = n,
+                    Err(_) => {
+                        write_http_json(
+                            &mut stream,
+                            400,
+                            &json!({"ok": false, "error": "bad-request: malformed content-length"}),
+                        );
+                        return;
+                    }
+                }
             } else if kl.eq_ignore_ascii_case("authorization") {
+                if seen_auth {
+                    write_http_json(
+                        &mut stream,
+                        400,
+                        &json!({"ok": false, "error": "bad-request: duplicate authorization"}),
+                    );
+                    return;
+                }
+                seen_auth = true;
                 if let Some(tok) = vl.strip_prefix("Bearer ") {
                     bearer_token = tok.trim().to_string();
                 }
@@ -3699,5 +3832,81 @@ mod tests {
             explain(&cfg, &cold, std::slice::from_ref(&cold), &both, now),
             "all fitting workers full or vetoed"
         );
+    }
+
+    #[test]
+    fn ct_eq_does_not_truncate_length_diff_mod_256() {
+        let b = "a".repeat(257);
+        assert!(!ct_eq("a", &b));
+        assert!(ct_eq("abcdef", "abcdef"));
+        assert!(!ct_eq("abcdef", "abcdeg"));
+    }
+
+    #[test]
+    fn pairing_checks_role_at_mint_and_returns_uniform_invalid_on_redeem() {
+        let dir = std::env::temp_dir().join(format!("farmd-low3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dirs(&dir).unwrap();
+        let _ = mint(&dir, "node-a", "worker").unwrap();
+        let err = mint_pairing(&dir, "node-a", "client", 300).unwrap_err();
+        assert!(err.starts_with("wrong-role:"), "{err}");
+
+        let (tok, _) = mint_pairing(&dir, "node-b", "client", 300).unwrap();
+        // Force expiry on disk to prove expired vs unknown produce the same uniform error.
+        let hash = sha256_hex(tok.as_bytes());
+        let p = dir.join("pairings").join(format!("{hash}.json"));
+        let mut rec: PairingRecord =
+            serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        rec.expires_ms = 1;
+        std::fs::write(&p, serde_json::to_vec(&rec).unwrap()).unwrap();
+        let err_expired = redeem_pairing(&dir, &tok).unwrap_err();
+        let err_unknown = redeem_pairing(&dir, "farmd_pair_does_not_exist").unwrap_err();
+        assert_eq!(err_expired, err_unknown);
+        assert!(err_expired.starts_with("pairing-invalid:"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claim_http_unix_path_refuses_regular_file_and_world_writable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("farmd-med5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let sock = dir.join("http.sock");
+        let err_world = claim_http_unix_path(&sock).unwrap_err();
+        assert!(
+            err_world.starts_with("http-unix-socket-parent:"),
+            "{err_world}"
+        );
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::fs::write(&sock, b"regular file").unwrap();
+        let err_file = claim_http_unix_path(&sock).unwrap_err();
+        assert!(err_file.starts_with("http-unix-socket-path:"), "{err_file}");
+
+        std::fs::remove_file(&sock).unwrap();
+        let _lock = claim_http_unix_path(&sock).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_token_file_refuses_symlinks_and_whitespace() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("farmd-med46-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.token");
+        std::fs::write(&real, "abc def\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let err_ws = read_token_file(&real).unwrap_err();
+        assert!(err_ws.starts_with("bad-token-value:"), "{err_ws}");
+
+        std::fs::write(&real, "validtoken123\n").unwrap();
+        let link = dir.join("link.token");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_token_file(&link).is_err());
+        assert_eq!(read_token_file(&real).unwrap(), "validtoken123");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
