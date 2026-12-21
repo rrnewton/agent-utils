@@ -243,6 +243,9 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # check beside the scripts means a one-line helper fix no longer drags in the unrelated Rust
     # and Python workspaces merely to reach the repository-wide mypy invocation.
     ("vibe-talk/scripts/", frozenset({VIBE_TALK})),
+    # Two graph steps invoke its targets (see PATH_STEPS); the focused
+    # workflow triggers on the whole directory and runs container-smoke.
+    ("vibe-talk/Makefile", frozenset()),
     ("vibe-talk/", frozenset({VIBE_TALK})),
     # The root container-context filter exists only for the vibe-talk image build.
     (".dockerignore", frozenset({VIBE_TALK})),
@@ -535,6 +538,11 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
         "vibe-talk.check.scripts"),
     # One unowned skill a Rust test reads at runtime (#2762).
     "skills/agentctl-chat/SKILL.md": ("rust.agentctl.test",),
+    # The pin-set test parses the real script with strict regexes.
+    "scripts/provision-node22": ("python.repository-infrastructure.test",),
+    "vibe-talk/Makefile": (
+        "vibe-talk.check.contract", "vibe-talk.check.scripts",
+        "python.repository-infrastructure.validation-graph"),
 }
 
 #: Paths whose named step's dependents also observe the change.
