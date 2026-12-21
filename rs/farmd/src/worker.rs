@@ -3282,33 +3282,42 @@ impl LeaseGuard {
     }
 
     fn start_renewal(&self, ctx: Ctx) -> Result<(), String> {
-        self.spawn_renewal(move |l| {
-            if let Err(e) = l.renew_locked(&ctx) {
-                if !l.stale.load(Ordering::SeqCst) {
-                    eprintln!("farmd worker: renew {}: {e}", l.job_id);
+        self.spawn_renewal(move |lease| match lease.renew_locked(&ctx) {
+            Ok(_) => true,
+            Err(err) => {
+                if !lease.stale.load(Ordering::SeqCst) {
+                    eprintln!("farmd worker: renew {}: {err}", lease.job_id);
                 }
+                false
             }
         })
     }
 
-    /// The renewal loop. The gate is held across the stop check and the
-    /// renewal itself, and `stop_renewal` takes the same gate, so no
-    /// renewal starts once the guard has dropped; one already in flight
-    /// is bounded by its lease-sized deadline.
-    fn spawn_renewal(&self, renew: impl Fn(&Lease) + Send + 'static) -> Result<(), String> {
-        let l = self.0.clone();
+    /// Start immediately to account for time between claim and dispatch.
+    /// A short retry after a failed request leaves time in the same lease.
+    /// Holding the gate across a request prevents renewal after guard drop.
+    fn spawn_renewal(&self, renew: impl Fn(&Lease) -> bool + Send + 'static) -> Result<(), String> {
+        let lease = self.0.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                while !l.stop.load(Ordering::SeqCst) {
-                    let until = Instant::now() + l.interval;
-                    while Instant::now() < until && !l.stop.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(10));
+                let mut due = Instant::now();
+                let retry = (lease.interval / 4)
+                    .clamp(Duration::from_millis(25), Duration::from_millis(500));
+                while !lease.stop.load(Ordering::SeqCst) && !lease.stale.load(Ordering::SeqCst) {
+                    let now = Instant::now();
+                    if now < due {
+                        std::thread::sleep((due - now).min(Duration::from_millis(10)));
+                        continue;
                     }
-                    let _g = l.gate.lock().unwrap_or_else(|e| e.into_inner());
-                    if l.stop.load(Ordering::SeqCst) {
+                    let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if lease.stop.load(Ordering::SeqCst) || lease.stale.load(Ordering::SeqCst) {
                         break;
                     }
-                    renew(&l);
+                    due = if renew(&lease) {
+                        now + lease.interval
+                    } else {
+                        Instant::now() + retry
+                    };
                 }
             })
             .map(|_| ())
@@ -3346,7 +3355,7 @@ impl Lease {
             json!({"job_id": self.job_id, "generation": self.generation,
                    "progress": self.phase.lock().unwrap().clone()}),
             &[],
-            self.deadline(),
+            Duration::from_millis((self.lease_ms / 3).clamp(100, 10_000)),
         ) {
             Ok((body, _)) => {
                 let c = body["cancel_requested"].as_bool() == Some(true);
@@ -4549,6 +4558,31 @@ mod tests {
     }
 
     #[test]
+    fn first_lease_renewal_is_immediate_and_transient_errors_retry_early() {
+        let lease = LeaseGuard::new(
+            "job-renew".into(),
+            Grant {
+                generation: 1,
+                lease_ms: 60_000,
+                log_cap: 1,
+                artifact_cap: 1,
+            },
+            15_000,
+        );
+        let (events, observed) = std::sync::mpsc::channel();
+        let calls = AtomicUsize::new(0);
+        lease
+            .spawn_renewal(move |_| {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                events.send(call).unwrap();
+                call > 0
+            })
+            .unwrap();
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        assert_eq!(observed.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+    }
+
+    #[test]
     fn panicking_attempt_stops_lease_renewal() {
         // The real renewal loop, counted instead of dialled: it must be
         // running before the panic and must never run again after the
@@ -4569,6 +4603,7 @@ mod tests {
         lease
             .spawn_renewal(move |_| {
                 counted.fetch_add(1, Ordering::SeqCst);
+                true
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);

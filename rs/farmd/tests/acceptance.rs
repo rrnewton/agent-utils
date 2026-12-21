@@ -1266,12 +1266,11 @@ fn bundle_cache_hit_needs_no_fetch_and_timings_ride_the_reason() {
 }
 
 #[test]
-fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
-    let mut f = Farm::new("setup", &["--lease-ms", "600"]);
+fn held_setup_renews_its_lease_and_git_is_isolated() {
+    let mut f = Farm::new("setup", &["--lease-ms", "15000"]);
     let (commit, tree, bundle) = bundle_repo(&f);
-    // A clone that takes 2 s against a 600 ms lease, an operator gitconfig
-    // whose smudge filter the bundle's .gitattributes names, and a bogus
-    // inherited GIT_DIR: none may expire, execute, or redirect setup.
+    // Block checkout until the server observes an independent renewal.
+    // The operator gitconfig filter and inherited GIT_DIR must not affect it.
     let real_git = String::from_utf8(
         Command::new("sh")
             .args(["-c", "command -v git"])
@@ -1285,10 +1284,8 @@ fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
     let shim = f.dir.join("shim");
     std::fs::create_dir_all(&shim).unwrap();
     let g = shim.join("git");
-    // A clone sleeps 2 s ordinarily; while the hold file stands it
-    // names itself held and waits for the test instead, so the
-    // cancelled-setup half below knows setup owns the attempt and
-    // cannot finish it first, however loaded the machine.
+    // A held clone signals that the attempt still owns setup. Both halves
+    // release that same latch after observing their server-side event.
     let hold_clone = f.dir.join("hold-clone");
     let clone_held = f.dir.join("clone-held");
     std::fs::write(
@@ -1296,7 +1293,7 @@ fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
         format!(
             "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = clone ]; then \
              if [ -e '{0}' ]; then touch '{1}'; \
-             while [ -e '{0}' ]; do sleep 0.05; done; else sleep 2; fi; \
+             while [ -e '{0}' ]; do sleep 0.05; done; fi; \
              fi; done\nexec {real_git} \"$@\"\n",
             hold_clone.display(),
             clone_held.display()
@@ -1340,10 +1337,31 @@ fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
         s["input"] = json!({"kind": "git-bundle", "commit": commit, "tree": tree});
         s
     };
+    std::fs::write(&hold_clone, "").unwrap();
     let id = f.submit(job("slow"), &bundle)["job"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    wait_until("clone held in setup", || clone_held.exists().then_some(()));
+    let first = f
+        .call("me", "status", json!({"job_id": id}), &[])
+        .unwrap()
+        .0;
+    let first_deadline = first["job"]["attempts"][0]["lease_expires_ms"]
+        .as_u64()
+        .unwrap();
+    wait_until("lease deadline extended while checkout was blocked", || {
+        let snapshot = f
+            .call("me", "status", json!({"job_id": id}), &[])
+            .unwrap()
+            .0;
+        let attempts = snapshot["job"]["attempts"].as_array()?;
+        assert_eq!(attempts.len(), 1, "setup was reclaimed");
+        let deadline = attempts[0]["lease_expires_ms"].as_u64()?;
+        (deadline > first_deadline).then_some(())
+    });
+    std::fs::remove_file(&hold_clone).unwrap();
+    std::fs::remove_file(&clone_held).unwrap();
     let done = f.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
     assert_eq!(done["job"]["state"], "succeeded", "{done}");
     assert_eq!(

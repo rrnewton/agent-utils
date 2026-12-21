@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.55.1] - 2026-12-20
+
+### Fixed
+
+- Begin renewing job leases as soon as attempts start and retry transient renewal failures before the normal interval. Verify setup renewal by observing the server extend a lease while checkout is deliberately blocked.
+
 ## [0.55.0] - 2026-12-20
 
 ### Added
