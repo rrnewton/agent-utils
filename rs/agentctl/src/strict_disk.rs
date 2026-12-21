@@ -85,9 +85,15 @@ pub(crate) fn gate_creation(
     let Some(project) = project_root(registry, cwd) else {
         return Ok(None);
     };
+    // Absence stays cheap: only a declaration naming strict_disk
+    // requires a current wrkslots at all.
+    let declared = std::fs::read_to_string(project.join(".wrkslots.yml")).unwrap_or_default();
+    if !declared.contains("strict_disk") { return Ok(None); }
     let state = ask_wrkslots(registry, &project, None)?;
-    if state["strict_disk"] != serde_json::json!(true) {
-        return Ok(None);
+    match state.get("strict_disk") {
+        Some(serde_json::Value::Bool(true)) => {}
+        Some(serde_json::Value::Bool(false)) => return Ok(None),
+        _ => return Err(fail("strict disk mode couldn't be checked: wrkslots gave no boolean strict_disk")),
     }
     if mode == "headless" && slot.is_none() {
         return Err(fail(
@@ -101,7 +107,7 @@ pub(crate) fn gate_creation(
     }
     let slot = slot
         .map(str::to_owned)
-        .or_else(|| crate::subagents::slot_from_cwd(cwd))
+        .or_else(|| crate::subagents::slot_from_cwd(cwd).map(|(slot,_)| slot))
         .ok_or_else(|| {
             fail(format!(
                 "strict disk mode refuses a lane without a slot: {} isn't inside one. Create an image slot with wrkslots, then pass --slot NAME or start inside worktrees/slots/<name>",

@@ -1982,6 +1982,7 @@ const PY_ONLY: &[&str] = &[
     "retire-pending",
     "run",
     "sandbox",
+    "strict-provision",
     "worktrees-image",
 ];
 

@@ -54,7 +54,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 43] = [
+const OPTIONAL: [&str; 44] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -65,6 +65,7 @@ const OPTIONAL: [&str; 43] = [
     "eden_hand_unit_patterns",
     "eden_probe_slice",
     "build_cache_root",
+    "strict_disk",
     "kache",
     "kache_store",
     "kache_daemon_unit",
