@@ -250,6 +250,11 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # the directory, builds it and runs container-smoke, so the suite
     # wasn't proving a Containerfile edit locally either.
     ("vibe-talk/Containerfile", frozenset()),
+    # Prose hygiene judges, plus two files unit tests read (PATH_STEPS).
+    *((f"vibe-talk/{name}", frozenset()) for name in (
+        "README.md", "SETUP.md", "CHANGELOG.md", "RELATED_WORK.md",
+        "QUICKSTART.md", "AGENTS.md", "docs/", "systemd/",
+        "vibe-talk.example.toml", "vibe-talk.env.example")),
     ("vibe-talk/", frozenset({VIBE_TALK})),
     # The root container-context filter exists only for the vibe-talk image build.
     (".dockerignore", frozenset({VIBE_TALK})),
@@ -547,6 +552,8 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
     "vibe-talk/Makefile": (
         "vibe-talk.check.contract", "vibe-talk.check.scripts",
         "python.repository-infrastructure.validation-graph"),
+    "vibe-talk/README.md": ("vibe-talk.test.unit",),
+    "vibe-talk/vibe-talk.example.toml": ("vibe-talk.test.unit",),
 }
 
 #: Paths whose named step's dependents also observe the change.
@@ -3554,7 +3561,7 @@ def self_test() -> int:
 
     expect(["vibe-talk/src/ops.rs"], {VIBE_TALK}, "a vibe-talk change must not drag in the workspace contract")
     expect([".dockerignore"], {VIBE_TALK}, "the root container-context filter belongs to the vibe-talk image build")
-    expect(["vibe-talk/web/voice.js", "vibe-talk/README.md"], {VIBE_TALK, VIBE_TALK_PAGE}, "a page file plus a vibe-talk doc selects both the page group and the full vibe-talk group")
+    expect(["vibe-talk/web/voice.js", "vibe-talk/src/ops.rs"], {VIBE_TALK, VIBE_TALK_PAGE}, "a page file plus vibe-talk source selects both groups")
     expect(["vibe-talk/web/src/present/card.js"], {VIBE_TALK_PAGE}, "a page-only change selects the page group, not the operator and formatting checks")
     expect(["vibe-talk/web/voice.js", "rs/tick-hub/src/lib.rs"], {VIBE_TALK_PAGE, RUST}, "a cross-area change is the union of both areas", {"tick-hub"})
     expect(
