@@ -1469,7 +1469,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         cwd: &Path,
-        mut options: HeadlessStart,
+        options: HeadlessStart,
     ) -> Result<Value> {
         let brief = options.brief.clone();
         let result = self.start_headless_inner(agent_name, cwd, options);
