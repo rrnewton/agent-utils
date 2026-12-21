@@ -2308,6 +2308,9 @@ impl Wrapper {
                             }
                         }
                     }
+                    if first && self.config.adapter.serial_turns() {
+                        self.set_status("idle")?;
+                    }
                     if !self.busy && self.config.adapter.init_begins_turn() {
                         self.begin_turn("self", None)?;
                     }
@@ -3496,6 +3499,17 @@ impl Wrapper {
     }
 
     fn check_ack_deadline(&mut self) -> Result<()> {
+        if self.config.adapter.serial_turns()
+            && self.stopping.is_none()
+            && self.harness.as_ref().is_some_and(|harness| {
+                !harness.initialized && harness.spawned_at.elapsed() >= self.config.startup_grace
+            })
+        {
+            let message = "the harness did not bind a conversation before the startup deadline";
+            self.emit("error", None, json!({"class": "harness_init_timeout", "message": message}))?;
+            return Err(fail(message));
+        }
+
         let Some(current) = self.current.as_ref() else {
             return Ok(());
         };
@@ -4579,7 +4593,9 @@ pub fn run(
     wrapper.observe_recorded_stop()?;
     if wrapper.stopping.is_none() {
         wrapper.spawn_harness(hooks)?;
-        wrapper.set_status("idle")?;
+        if !wrapper.config.adapter.serial_turns() {
+            wrapper.set_status("idle")?;
+        }
     }
     let exit = loop {
         wrapper.begin_stop_if_requested(&terminate)?;
@@ -4653,7 +4669,11 @@ pub fn run(
             }
             wrapper.spawn_harness(hooks)?;
             wrapper.idle_since = Instant::now();
-            wrapper.set_status("idle")?;
+            if wrapper.config.adapter.serial_turns() {
+                wrapper.set_status("starting")?;
+            } else {
+                wrapper.set_status("idle")?;
+            }
             if std::mem::take(&mut wrapper.restart_notice) {
                 let text = wrapper.restart_text("Your harness exited and was restarted");
                 let id = format!("restart-g{generation}-h{}", wrapper.next_instance);
