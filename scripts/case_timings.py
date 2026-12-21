@@ -574,7 +574,8 @@ def primary_cases(directory: Path, problems: list[str]) -> list[CaseRecord]:
 
 
 def verify_directory(
-    directory: Path, *, expected_gates: Sequence[str] = ()
+    directory: Path, *, expected_gates: Sequence[str] = (),
+    failed_gates: frozenset[str] = frozenset(),
 ) -> TimingReport:
     """Verify exact per-record inventory equality and build the primary aggregate.
 
@@ -607,7 +608,9 @@ def verify_directory(
             runs.append(loaded_tap)
     for run in runs:
         loaded += 1
-        if not run.cases:
+        if not run.cases and not run.nested and run.gate not in failed_gates:
+            # A collection error leaves an empty record under a red gate,
+            # and nested records are reported, never counted.
             problems.append(f"{run.source}: timing record for {run.gate} has no cases")
         if len(set(run.inventory)) != len(run.inventory):
             problems.append(f"{run.source}: duplicate inventory entries in {run.gate}")

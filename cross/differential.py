@@ -363,7 +363,7 @@ class Report:
     #: (label, outcome, seconds) per check, for ``scripts/case_timings.py``.
     #: A check's seconds run from the previous recorded verdict (or Report
     #: creation) to its own; a skip ran nothing and records zero.
-    case_results: list[tuple[str, str, float]] = field(default_factory=list)
+    case_results: list[tuple[str, str, float | None]] = field(default_factory=list)
     _last_tick: float = field(default_factory=time.monotonic)
 
     def _record_case(self, label: str, outcome: str) -> None:

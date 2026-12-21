@@ -396,7 +396,8 @@ def _lane(tmp_path: Path, name: str, verdict: str = "partial",
           cross: Sequence[object] | None = None, failed: list[str] | None = None,
           unlaunched: list[str] | None = None, records: dict[str, object] | None = None,
           planned: list[str] | None = None, expected: list[str] | None = None,
-          tools: dict[str, list[str]] | None = None, timing: bool = True) -> str:
+          tools: dict[str, list[str]] | None = None, timing: bool = True,
+          timing_files: dict[str, bytes] | None = None) -> str:
     """Evidence from the producer's own accounting, summaries included."""
     import hashlib
     import case_timings
@@ -423,11 +424,15 @@ def _lane(tmp_path: Path, name: str, verdict: str = "partial",
             "schema": case_timings.SCHEMA, "runner": "pytest", "gate": "x.b",
             "nested": False, "inventory": ["case"],
             "cases": [{"case_id": "case", "outcome": "pass", "duration_s": 0.1}]}))
+    for rel, raw in (timing_files or {}).items():
+        path = root / rel; path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
     cov = validate.cross_coverage_report(
         root / "cross-coverage", expected, bound=True, planned=frozenset(planned),
         failed_nodes=frozenset(failed or []), stranded_nodes=frozenset(unlaunched or []),
         expected_tools=tools, only_kind_nodes=frozenset(only))
-    verified = case_timings.verify_directory(root / "case-timings", expected_gates=["x.b"])
+    verified = case_timings.verify_directory(root / "case-timings", expected_gates=["x.b"],
+                                             failed_gates=frozenset(failed or []))
     files = [{"path": path.relative_to(root).as_posix(), "bytes": path.stat().st_size,
               "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
              for sub in ("cross-coverage", "case-timings") if (root / sub).is_dir()
@@ -443,7 +448,7 @@ def _lane(tmp_path: Path, name: str, verdict: str = "partial",
                            "unreadable_records": cov.unreadable, "lines": cov.lines,
                            "measured_lines": list(cov.measured), "problems": list(cov.problems)},
         "case_timings": {"expected_gates": ["x.b"], "missing_gates": list(verified.missing_gates),
-                         "problems": verified.problems,
+                         "problems": verified.problems + validate.timing_contradictions(verified, frozenset(failed or [])),
                          "lines": case_timings.render_report(verified)},
         "files": files}
     body.update(records or {})
@@ -791,22 +796,22 @@ def test_each_new_check_refuses_on_its_own(tmp_path: Path) -> None:
 def test_empty_timing_and_malformed_commits_refuse(tmp_path: Path) -> None:
     import hashlib
     def with_file(name: str, rel: str, raw: bytes) -> str:
-        lane = _lane(tmp_path, name, "pass", [_record("OK", [], ["box"])], timing=False)
-        root = Path(lane.split("=", 1)[1])
-        path = root / rel; path.parent.mkdir(exist_ok=True); path.write_bytes(raw)
-        body = json.loads((root / "records.json").read_text())
-        body["files"].append({"path": rel, "bytes": len(raw),
-                              "sha256": hashlib.sha256(raw).hexdigest()})
-        (root / "records.json").write_text(json.dumps(body))
-        return lane
+        return _lane(tmp_path, name, "pass", [_record("OK", [], ["box"])],
+                     timing=False, timing_files={rel: raw})
     cases = [
         with_file("tap0", "case-timings/node-x.b.tap", b"1..0\n"),
-        with_file("tapgarbage", "case-timings/node-x.b.tap", b"garbage\n1..0\n"),
+        with_file("tapgarbage", "case-timings/node-x.b.tap", b"garbage\n"),
         with_file("emptyjson", "case-timings/t.json", json.dumps({
             "schema": "agent-utils-case-timing/v1", "runner": "pytest", "gate": "x.b",
             "nested": False, "inventory": [], "cases": []}).encode()),
         with_file("playwright", "case-timings/playwright-x.b.json", b'{"suites": []}'),
-        with_file("junk", "case-timings/junk.txt", b"junk"),
+        _lane(tmp_path, "junk", "pass", [_record("OK", [], ["box"])],
+              timing_files={"case-timings/junk.txt": b"junk"}),
+        _lane(tmp_path, "unplanned", "pass", [_record("OK", [], ["box"])],
+              timing_files={"case-timings/u.json": json.dumps({
+                  "schema": "agent-utils-case-timing/v1", "runner": "pytest",
+                  "gate": "nope", "nested": False, "inventory": ["c"],
+                  "cases": [{"case_id": "c", "outcome": "pass", "duration_s": 0.1}]}).encode()}),
         with_file("failcase", "case-timings/t.json", json.dumps({
             "schema": "agent-utils-case-timing/v1", "runner": "pytest", "gate": "x.b",
             "nested": False, "inventory": ["c"],
@@ -843,3 +848,88 @@ def test_herdr_run_passes_are_recorded_by_the_producer() -> None:
     report.require("e2e", True, "x")
     report.require("bad", False, "x")
     assert report.results == [("e2e", True), ("bad", False)]
+
+
+def test_remaining_checks_each_refuse_alone(tmp_path: Path) -> None:
+    def mutate(name: str, plan: dict[str, object] | None = None,
+               records: dict[str, object] | None = None) -> str:
+        lane = _proof(tmp_path, name)
+        root = Path(lane.split("=", 1)[1])
+        for filename, changes in (("plan.json", plan), ("records.json", records)):
+            if changes is None:
+                continue
+            body = json.loads((root / filename).read_text())
+            for key, value in changes.items():
+                if isinstance(value, dict) and isinstance(body.get(key), dict):
+                    body[key].update(value)
+                else:
+                    body[key] = value
+            (root / filename).write_text(json.dumps(
+                {k: v for k, v in body.items() if v != "DELETE"}))
+        return lane
+    cases = [
+        mutate("plan-key", {"expected_timing_gates": "DELETE"}),
+        mutate("problems", records={"cross_coverage": {"problems": ["invented"]}}),
+        mutate("only-key", {"cross_only_kind_nodes": "DELETE"}),
+    ]
+    # Symlinked record directory, otherwise honest.
+    lane = _proof(tmp_path, "symlink")
+    root = Path(lane.split("=", 1)[1])
+    (root / "real-cross").mkdir()
+    for path in (root / "cross-coverage").iterdir():
+        path.rename(root / "real-cross" / path.name)
+    (root / "cross-coverage").rmdir()
+    (root / "cross-coverage").symlink_to(root / "real-cross")
+    cases.append(lane)
+    for case in cases:
+        assert not nightly_report.report([case], None, SHA)["measured"], case
+    # Empty timing under a red gate, and nested empty, both measure.
+    red = _lane(tmp_path, "red-empty", "failed", [_record("OK", [], ["box"])], failed=["x.b"],
+                timing_files={"case-timings/t.json": json.dumps({
+                    "schema": "agent-utils-case-timing/v1", "runner": "pytest",
+                    "gate": "x.b", "nested": False, "inventory": [], "cases": []}).encode()})
+    assert nightly_report.report([red], None, SHA)["measured"]
+    nested = _lane(tmp_path, "nested", "pass", [_record("OK", [], ["box"])],
+                   timing_files={"case-timings/n.json": json.dumps({
+                       "schema": "agent-utils-case-timing/v1", "runner": "pytest",
+                       "gate": "x.b", "nested": True, "inventory": [], "cases": []}).encode()})
+    assert nightly_report.report([nested], None, SHA)["measured"]
+    # Integer SHA and top-level mismatch, in either order.
+    base: dict[str, object] = {"planned": ["x.b"], "verdict": "failed", "exit_code": 1,
+        "failed": ["x.b"], "no_result": [], "not_launched": [], "well": True,
+        "failed_steps_known": True, "unrun_known": True}
+    for index, (lanes, top) in enumerate((
+            ([{**base, "name": "h", "commit": "1" * 40},
+              {**base, "name": "r", "commit": int("1" * 40)}], None),
+            ([{**base, "name": "h", "commit": SHA},
+              {**base, "name": "r", "commit": SHA}], "b" * 40))):
+        previous = tmp_path / f"p{index}.json"
+        previous.write_text(json.dumps({"measured": True, "commit": top,
+                                        "red_steps": ["x.b"], "lanes": lanes}))
+        result = nightly_report.report(
+            [_proof(tmp_path, f"h{index}").replace(f"h{index}=", "h=", 1),
+             _proof(tmp_path, f"r{index}").replace(f"r{index}=", "r=", 1)],
+            str(previous), SHA)
+        assert result["comparable"] is False
+
+
+def test_herdr_group_skips_compose_with_an_honest_proof(tmp_path: Path) -> None:
+    groups = ["reap/all", "sweep/all", "status/all", "unsafe-paths/all", "e2e/all"]
+    partial = _lane(tmp_path, "h", "partial", [_record(
+        skipped=[{"label": g, "kind": "c-compiler", "reason": "no cc", "allowed": True}
+                 for g in groups], tool="herdr-run", checks=50)],
+        tools={"cross.a": ["herdr-run"]})
+    proof = _lane(tmp_path, "r", "pass",
+                  [_record("OK", [], groups, tool="herdr-run", checks=50)],
+                  tools={"cross.a": ["herdr-run"]})
+    assert nightly_report.report([partial, proof], None, SHA)["measured"]
+    # The producer earns /all only when every member passes.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cross"))
+    import herdr_differential
+    report = herdr_differential.Report()
+    report.require("reap/empty", True, "x")
+    outcome = herdr_differential.Outcome(0, "", "")
+    report.exact("sweep/empty", outcome, outcome, expected_rc=0)
+    report.same("e2e/run", outcome, outcome, allowed=frozenset({0}))
+    assert [label for label, ok in report.results if ok] == [
+        "reap/empty", "sweep/empty", "e2e/run"]
