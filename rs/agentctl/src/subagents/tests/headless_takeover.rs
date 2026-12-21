@@ -164,6 +164,22 @@ fn argv_names_session_needs_the_flag_and_the_exact_id() {
         &["pi", &format!("--session={id}")],
         id
     ));
+    // Antigravity's native conversation and Codex's positional
+    // resume forms both count; a bare resume word elsewhere doesn't.
+    assert!(wrapper::argv_names_session(
+        &["agy", "--conversation", id],
+        id
+    ));
+    assert!(wrapper::argv_names_session(
+        &["agy", &format!("--conversation={id}")],
+        id
+    ));
+    assert!(wrapper::argv_names_session(
+        &["codex", "exec", "resume", id],
+        id
+    ));
+    assert!(wrapper::argv_names_session(&["codex", "resume", id], id));
+    assert!(!wrapper::argv_names_session(&["other", "resume", id], id));
     assert!(!wrapper::argv_names_session(&["grep", id, "log"], id));
     assert!(!wrapper::argv_names_session(
         &["claude", "--resume", &id[..30]],

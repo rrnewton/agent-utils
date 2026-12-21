@@ -56,6 +56,8 @@ struct Shared {
     name: String,
     /// Whether this lane can ever ask an approval (`approve aN`).
     approvals: bool,
+    /// Whether this lane's harness takes an interrupt at all.
+    interrupt: bool,
 }
 
 impl Shared {
@@ -564,6 +566,17 @@ fn submit<A: ManagedApi + ?Sized>(
     if line == "/quit" {
         return true;
     }
+    if line == "/interrupt" || line.starts_with("/interrupt ") {
+        if !shared.interrupt {
+            if line.len() > "/interrupt".len() {
+                restore_buffer(shared, &line);
+            }
+            shared.print_line(
+                "this lane takes no interrupt: its harness stream has no interrupt command, so stopping the lane is the route",
+            );
+            return false;
+        }
+    }
     if line == "/interrupt" {
         send_interrupt(socket, shared, None, user, tty);
         return false;
@@ -587,7 +600,7 @@ fn submit<A: ManagedApi + ?Sized>(
         return false;
     }
     if line == "/help" {
-        for help in console_help(shared.approvals) {
+        for help in console_help(shared.approvals, shared.interrupt) {
             shared.print_line(help);
         }
         return false;
@@ -890,7 +903,7 @@ fn restore_buffer(shared: &Arc<Shared>, line: &str) {
 /// The console's opening line; the agent's recorded purpose (#1342
 /// agent-purpose-line) is named when it has one, and approvals only
 /// when this lane can ask one.
-fn console_banner(name: &str, purpose: Option<&str>, approvals: bool) -> String {
+fn console_banner(name: &str, purpose: Option<&str>, approvals: bool, interrupt: bool) -> String {
     let subject = match purpose {
         Some(purpose) => format!("{name} ({purpose})"),
         None => name.to_owned(),
@@ -900,25 +913,38 @@ fn console_banner(name: &str, purpose: Option<&str>, approvals: bool) -> String 
     } else {
         ""
     };
+    let interrupt = if interrupt {
+        "; /interrupt [MSG] or Ctrl-C twice interrupts the turn (MSG becomes the next turn)"
+    } else {
+        ""
+    };
     format!(
-        "agentctl console {subject}: Enter sends a plain turn; /help lists the console commands; /interrupt [MSG] or Ctrl-C twice interrupts the turn (MSG becomes the next turn); Ctrl-D or /quit leaves{approvals}"
+        "agentctl console {subject}: Enter sends a plain turn; /help lists the console commands{interrupt}; Ctrl-D or /quit leaves{approvals}"
     )
 }
 
-/// `/help`, with the approval line only where an approval can wait.
-fn console_help(approvals: bool) -> Vec<&'static str> {
+/// `/help`, with approval and interrupt lines only where they can work.
+fn console_help(approvals: bool, interrupt: bool) -> Vec<&'static str> {
     let mut lines = vec![
         "console commands (handled here, never sent to the agent):",
         "  /help       show this help",
         "  /effort [LEVEL]  show or set the reasoning effort (menu without LEVEL)",
         "  /model [NAME]    show or set the model (menu without NAME)",
-        "  /interrupt [MSG]  interrupt the running turn; MSG (if given) becomes the next turn",
-        "  /quit       leave the console (the agent keeps running)",
     ];
+    if interrupt {
+        lines.push(
+            "  /interrupt [MSG]  interrupt the running turn; MSG (if given) becomes the next turn",
+        );
+    }
+    lines.push("  /quit       leave the console (the agent keeps running)");
     if approvals {
         lines.push("  approve aN / deny aN [reason]  answer an approval");
     }
-    lines.push("keys: Enter sends a plain turn; Ctrl-C twice on an empty line interrupts the turn; Ctrl-D on an empty line leaves");
+    lines.push(if interrupt {
+        "keys: Enter sends a plain turn; Ctrl-C twice on an empty line interrupts the turn; Ctrl-D on an empty line leaves"
+    } else {
+        "keys: Enter sends a plain turn; Ctrl-D on an empty line leaves"
+    });
     lines
 }
 
@@ -979,6 +1005,7 @@ pub fn run<A: ManagedApi + ?Sized>(
         menu: Mutex::new(None),
         name: name.to_owned(),
         approvals: manager.headless_takes_approvals(name),
+        interrupt: manager.headless_supports_interrupt(name),
     });
     options.follow = true;
     options.console = true;
@@ -988,6 +1015,7 @@ pub fn run<A: ManagedApi + ?Sized>(
         name,
         manager.purpose_of(name).as_deref(),
         shared.approvals,
+        shared.interrupt,
     ));
     let follower_shared = shared.clone();
     let follower_quit = quit.clone();
@@ -1074,12 +1102,13 @@ pub fn run<A: ManagedApi + ?Sized>(
                         break 'input;
                     }
                 }
-                Action::Interrupt => {
+                Action::Interrupt if shared.interrupt => {
                     let _ = send_interrupt(&socket, &shared, None, &user, &tty);
                 }
-                Action::Hint => {
+                Action::Hint if shared.interrupt => {
                     shared.print_line("press Ctrl-C again to interrupt");
                 }
+                Action::Interrupt | Action::Hint => {}
                 Action::Quit => break 'input,
             }
         }
@@ -1225,18 +1254,23 @@ mod tests {
 
     #[test]
     fn banner_names_the_purpose_when_one_is_recorded() {
-        assert!(console_banner("worker", None, true).starts_with("agentctl console worker:"));
-        assert!(console_banner("worker", Some("fix the parser"), true)
+        assert!(console_banner("worker", None, true, true).starts_with("agentctl console worker:"));
+        assert!(console_banner("worker", Some("fix the parser"), true, true)
             .starts_with("agentctl console worker (fix the parser):"));
         // A lane that can't ask an approval isn't offered one (#1233).
-        assert!(console_banner("worker", None, true).contains("approve aN"));
-        assert!(!console_banner("worker", None, false).contains("approve"));
-        assert!(console_help(true)
+        assert!(console_banner("worker", None, true, true).contains("approve aN"));
+        assert!(!console_banner("worker", None, false, true).contains("approve"));
+        assert!(console_help(true, true)
             .iter()
             .any(|line| line.contains("approve aN")));
-        assert!(!console_help(false)
+        assert!(!console_help(false, true)
             .iter()
             .any(|line| line.contains("approve")));
+        // Nor an interrupt where the stream has no such command.
+        assert!(!console_banner("worker", None, false, false).contains("interrupt"));
+        assert!(!console_help(false, false)
+            .iter()
+            .any(|line| line.contains("interrupt")));
     }
 
     #[test]
@@ -1328,6 +1362,7 @@ mod console_override_tests {
             menu: Mutex::new(None),
             name: name.to_owned(),
             approvals: true,
+            interrupt: true,
         })
     }
 

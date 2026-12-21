@@ -7,6 +7,23 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.3] - 2026-12-21
+
+### Fixed
+
+- A headless Codex leader that obeys SIGTERM can't call off the
+  SIGKILL over a tool child that ignored it (#1233
+  headless-codex). The third review drove that orphan through
+  the real relay: the kill was keyed to the running slot, so
+  the loop reaping the leader inside the grace cancelled it.
+  The relay tracks ending groups with their kill deadlines
+  now, and only group death clears one. A turn settles and a
+  stop signal leaves only once the groups they ended are gone,
+  and a stop brings every deadline inside its own budget, the
+  group the loop registered with the full grace and already
+  reaped the leader of included. Still no live turn; that and
+  a slot drill remain open.
+
 ## [0.49.2] - 2026-12-21
 
 ### Fixed

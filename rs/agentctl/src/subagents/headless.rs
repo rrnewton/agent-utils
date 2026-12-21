@@ -1622,6 +1622,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
     }
 
+    /// Whether this headless lane's adapter takes an interrupt, for
+    /// the console's banner and help. Antigravity's positional stream
+    /// has no interrupt command, so offering one there would promise
+    /// a command that can only refuse.
+    pub(crate) fn headless_supports_interrupt(&self, agent_name: &str) -> bool {
+        let Ok(record) = self.load(agent_name) else {
+            return false;
+        };
+        hl::adapter::adapter_for(&record.harness)
+            .is_some_and(|adapter| adapter.supports_interrupt())
+    }
+
     /// Whether `agent_name` is driven by the generic rules (`--harness unknown`): agentctl reads
     /// no transcript of it, so the chat bridge cannot capture reply blocks from it reliably and
     /// asks it to reply with `chat reply` (#896 chat-receipt-needs-evidence).
