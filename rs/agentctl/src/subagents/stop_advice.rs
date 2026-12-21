@@ -330,11 +330,34 @@ impl StopContext {
     /// bare command that could resolve a different registry or Herdr
     /// (#3000); callers print nothing rather than an approximation.
     pub(super) fn exact_command(&self, recovery: &RecoveryAction) -> Option<String> {
-        let mut arguments = self.prefix.clone()?;
         if !recovery.valid_retirement_authority() {
             return None;
         }
-        arguments.extend(recovery.arguments());
+        self.exact_argv(&recovery.arguments())
+    }
+
+    /// One exact copyable command from the argv after the globals, or
+    /// `None` when no faithful one can be printed.
+    ///
+    /// Doctor's fixes (#3354 agentctl-cli-slice3) need commands stop
+    /// recovery never prints, so the prefix renders an arbitrary argv
+    /// rather than only a [`RecoveryAction`]. The promise doesn't
+    /// move: the registry and the Herdr that was probed through stay
+    /// pinned and quoted, globals stand before `adv` as the tier
+    /// prescan requires, and a missing prefix or an empty or
+    /// NUL-bearing word answers `None` instead of a bare or lossy
+    /// approximation. Judging whether the argv itself is honest stays
+    /// with the caller, exactly as it does for a recovery action.
+    pub(super) fn exact_argv(&self, argv: &[String]) -> Option<String> {
+        if argv.is_empty()
+            || argv
+                .iter()
+                .any(|argument| argument.is_empty() || argument.contains('\0'))
+        {
+            return None;
+        }
+        let mut arguments = self.prefix.clone()?;
+        arguments.extend(argv.iter().cloned());
         Some(
             arguments
                 .iter()

@@ -404,11 +404,14 @@ its tier, and exit codes keep their meanings.
 Two kinds of spelling in this guide stay old on purpose. Rendered and
 installed units keep the old form, because a unit outlives a binary
 upgrade and discovery reads its command line back to classify it, and the
-exact commands agentctl prints — a bridge prompt's reply and `sent`
-commands, the `receipt` field of a send, a `fix` or remedy field — keep it
-too, since a prompt sitting in a queue may be read by an older binary than
-the one that wrote it. The programs that read somebody else's command line
-learned both forms in the same change: services discovery classifies a
+exact commands agentctl prints into places an older binary may read later
+keep it too: a bridge prompt's reply and `sent` commands, the `receipt`
+field of a send, and a persisted `fix` or remedy field, since a prompt
+sitting in a queue may meet an older binary than the one that wrote it.
+Doctor's `fixes` are the exception, because they go to an operator now
+rather than into a unit or a queue, so they spell the `adv` form with the
+globals pinned in front of it, as the doctor section describes. The
+programs that read somebody else's command line learned both forms in the same change: services discovery classifies a
 hand-written `adv` unit beside the rendered old ones (the bridge's
 `--state` still means bridge state there), a lock report names the
 canonical verb for an `adv` holder, and the lean hook allows the exact
@@ -418,7 +421,7 @@ The core reads also answer `--json` with a versioned document, while their
 default output hasn't changed at all, since scripts parse it. `list --json`
 prints `agentctl-list/v1` (`registry` naming the registry that answered,
 `agents` holding today's array, an incomplete listing still exiting 1);
-`status`, `doctor`, `profiles` and `capabilities` keep their object and
+`status NAME`, `doctor`, `profiles` and `capabilities` keep their object and
 carry `agentctl-status/v1`, `agentctl-doctor/v1`,
 `agentctl-profiles-listing/v1` and `agentctl-capabilities/v1` (for status
 that schema replaces the record's storage schema, which the stored record
@@ -455,7 +458,63 @@ deadline. A probe that finishes late keeps its real state, marked
 agent's registry record only, with no Herdr call; those record-only rows
 carry `probe: "skipped"` and no live status fields.
 
-Every status, list, and tabs row carries `last_turn_end_at`,
+Bare `agentctl status`, with no name, answers the shorter question: what's
+running in this project? The glance summarises the very rows `list`
+probed, so the probe bounds, the owner ordering and an unreadable record
+standing as its own row don't drift, and each edition's `list` limits come
+with it — Python's ordinary loader, for instance, already reports some
+records such as headless-wrapper, cloud and tmux ones as record errors
+where Rust probes them, and the glance inherits that rather than papering
+over it. `status NAME` hasn't moved in either mode, because scripts parse
+it, and MCP's `status` still requires a name.
+
+The default is human text, rendered from the document after the same
+redaction the JSON form gets, so the two modes can't describe different
+rows. That redaction masks only what it recognises — tokens the document
+carries and token-bearing path contexts like `archive/` — and the glance
+drops the tokens, so it promises no more masking than `--json` does:
+
+```text
+registry: /work/project/.agentctl
+agents: 4 (idle 2, unknown 1, working 1)
+alice idle lifecycle=running harness=muse adapter=herdr slot=lane-a queue=pending:1,inflight:0,failed:0
+head working lifecycle=running harness=claude adapter=harness-wrapper queue=pending:2,inflight:1,failed:0
+cloud idle lifecycle=running harness=claude adapter=agentcloud queue=unknown
+broken unknown queue=unknown record-error
+```
+
+An empty registry prints the registry line and `agents: 0`, and it also
+names unchecked bridges on stderr, as `list` does, since no row stands to
+carry them. Missing optional fields simply don't appear on a line, while
+`queue=unknown` always stands, so nobody reads silence as zero.
+
+`status --json` prints `agentctl-project-status/v1`, its own schema rather
+than the single-agent `agentctl-status/v1`: `registry`, `counts`,
+`tab_hygiene` (the object `list` and `status NAME` already carry), and
+`agents` in the owner ordering `list` returned, with nothing re-sorted.
+`counts` is `{total, by_agent_status}`, and `by_agent_status` holds only
+the statuses that actually stand, in name order, so an empty registry
+gives a total of 0 beside an empty `by_agent_status`. Each agent row carries
+`name`, `agent_status`, `lifecycle`, `harness`, `adapter`, `slot`, `queue`
+and `record_error`. The queue is one `{pending, inflight, failed}` object
+or `null`: all three arrays on a probed interactive row prove it, as do
+all three headless `queue_state` counts, while a partial, cloud, timed-out,
+failed or unreadable row stays `null`, because an unproved queue isn't an
+empty one. A row with no usable `agent_status` reads `"unknown"`, every
+other missing field stays `null`, and `record_error` is always a boolean.
+
+The glance exits 1 only for a `record_error` row, exactly as `list` does,
+since `blocked` and `unknown` are answers rather than failures.
+`--message` and `--show-argv` without a name exit 2 in the same sentence
+in both editions (`status --message requires NAME`, and likewise for
+`--show-argv`; `--message` is named first when both stand), with an
+`agentctl-error/v1` document under `--json`. The tab-hygiene warning goes
+to stderr once, only when gardening is off. The registry spelling mirrors
+each edition's own `list --json`, which includes how each one treats a
+`..` in the path.
+
+Every single-agent status, list, and tabs row carries (the glance's compact
+rows don't) `last_turn_end_at`,
 `last_turn_end_outcome`, `idle_seconds`, and `idle_source` (#2990).
 Interactive agents measure their own transcript turn ends and headless
 agents their exact event log. `idle_seconds` is set only when no turn,
@@ -5844,6 +5903,111 @@ name of an owned agent only when every other check still passes. agentctl does
 not schedule doctor; run it by hand, from cron, or from a coordinator's health
 tick.
 
+Each finding also says what to do about it, because naming the drift and
+leaving you to guess the next command was most of doctor's cost. A record
+row carries `fixes`, one `{finding, command, note}` per finding in the same
+order, with `fixes: []` on a clean row. Registry, workspace,
+shared-terminal and native-session-duplicate entries carry `command` and
+`note` directly, and a duplicate entry names its
+`native-session-duplicate` finding too. `findings`, `clean` and the exit
+code haven't changed, and the archived-native-sessions report gains
+nothing, since it has no findings. Shared-terminal entries get their fix
+inside doctor only, so a single agent's status document doesn't move.
+
+Where an exact command exists, `command` holds it copyably, as in
+`agentctl --registry=/work/project/.agentctl --herdr-bin=/path/to/herdr
+--term-backend=herdr adv session rebind-slot reviewer`. The registry and
+the Herdr this run probed through stay pinned and properly quoted, with
+`--term-backend=herdr` after them and the globals standing before `adv`.
+That last pin matters because backend selection also reads an environment
+variable and the registry's profiles, so a command printed under Herdr
+could otherwise resolve to tmux when you copy it, and a headless record has
+no backend check of its own to refuse the mismatch. Doctor adds the pin
+itself, so stop recovery's printed commands keep the bytes they already
+had. A path the redactor masks won't be copyable as printed, a registry
+nested under an `archive/` segment above all — `--show-tokens` is the way
+through that, as it is elsewhere. Doctor output
+goes to an operator now rather than into a unit or a queued prompt, which
+is why these commands use the `adv` spelling while rendered units keep the
+old one. Several fixes live at the top level anyway, so don't expect every
+command to contain `adv`.
+
+The mapping reads the whole row, not one finding at a time, because the
+repairs already work that way:
+
+| Findings | Command doctor prints |
+| --- | --- |
+| Label or Herdr-name mismatch, row qualifies | `doctor --repair-labels` |
+| Native session missing or ambiguous, row qualifies | `doctor --repair-native-sessions` |
+| Slot-owner bind owed, no rename standing | `adv session rebind-slot NAME` |
+| Unanchored, running, with no identity blocker | `adv session anchor NAME` |
+| Viewer missing or stale tail, running and unpaused | `adv recovery repair NAME`, unless a stop was recorded or a rename stands |
+| Takeover needs handback, running with a session | `adv recovery handback NAME`, unless a stop was recorded or a rename stands |
+| Headless input quarantined, no rename standing | `adv delivery failed list NAME` |
+| Pane, tab or workspace missing, or harness exited | `revive NAME`, where the row doesn't prove a refusal |
+| Wrapper not running | `revive NAME`, unless a stop was recorded |
+| Rename incomplete, exactly one journal | `rename OLD NEW`, binding flag as journalled |
+| Everything else | `null`, with the reason in the note |
+
+The qualifications stay conservative. The two doctor repairs follow
+doctor's own all-findings rules, including no rename journal anywhere in
+the registry, and a row this run already repaired says so instead of
+offering the command again; a row this run tried and couldn't repair
+doesn't get it back either. `revive` earns its place because it re-proves
+before it acts and never relaunches a live or unverifiable harness, but
+doctor withholds it for a stopped record, an incomplete rename, an
+orphaned harness, a duplicate claim it can't adjudicate, a missing
+headless session, or a recorded stop. A recorded stop withholds the
+viewer repair and handback too, since handback clears the stop marker
+before it relaunches — and where handback does stand, its note says
+plainly that it ends any session writers still holding the session,
+SIGTERM first and then SIGKILL, rather than refusing while they run. A
+standing rename withholds more than revive, because the viewer repair,
+handback and the failed listing all load the record and would refuse it on
+arrival, while `rebind-slot` never consults the journals at all and could
+bind the slot to a name that's still moving. An anchor needs a running
+record, since doctor probes interactive records whatever their lifecycle and
+anchor won't guard its own, and it's withheld beside identity mismatches,
+another session in the pane and a Herdr name that no longer owns its
+recorded pane included, and dead-harness findings, since those make its pane
+check untrustworthy or make it refuse outright; a drifted tab label alone
+still earns the pin, and doctor never prints `anchor --replace` at all. If
+doctor can't read the rename journal directory, every command is withheld
+and the repairs don't run either: an unreadable directory isn't an empty
+one, however alike the two look in the report, and a command like
+`rebind-slot` wouldn't refuse a standing rename on its own. A rename rerun
+needs exactly one journal naming
+the row, and the command spells `--move-bindings` or `--end-bindings`
+exactly when the journal recorded one, because the journal's terms are
+authoritative and a different flag refuses. For a quarantined input doctor
+prints only the listing, since acknowledging it is your decision.
+
+A good third of the findings have no fixing command, and `command: null`
+with a reason is the honest answer there rather than a plausible guess.
+Identity mismatches, duplicate claims, duplicate native sessions, label
+collisions, absent or unreadable records, an unreadable journal, a backend
+mismatch, unproven viewers, shared terminals, unmanaged tabs, unreadable
+headless evidence and wrapper session mismatches all read that way. An
+orphaned harness keeps its prose remedy naming the pids, because `kill-pid`
+needs a command line and a start time the row doesn't carry. Tmux and cloud
+records also answer `null` where a command would otherwise stand, since the
+manager doesn't know the tmux binary, socket or cloud endpoint it would
+have to pin, and a finding that already had no command keeps its own reason.
+A cloud record's missing pane reads the second way rather than the first,
+because revive refuses a cloud record outright, so no pinned endpoint could
+make that command real.
+
+The editions print the same mapping in the same words, with one deliberate
+difference. Where Python emits a finding whose fix only Rust runs — an owed
+slot bind, a dead wrapper, a takeover, a wrapper viewer, and a few more —
+the command may stand, since bare `agentctl` is the Rust primary, but the
+note says which edition runs it. The tests derive each edition's emitted
+findings from the emitter sources themselves and hold the mapping's lists
+to them, with Python's lists also held to Rust's, so a new finding fails
+until somebody decides what doctor says about it in both editions. A
+finding nobody knows at runtime still answers `null` with a reason instead
+of crashing the report.
+
 ## Goals and native conversation identity
 
 ```sh
@@ -7074,18 +7238,44 @@ the same optional already-reported `session` assertion as the CLI.
 
 ## Compatibility entry points
 
-The agent-control package supplies `herdr-agent` as a compatibility entry point.
-Installations with worker and Chat extensions also supply `herdr-subagents` and
-`herdr-chat`. Prefer the single `agentctl` command for new integrations:
+The agent-control package supplies `herdr-agent` as a compatibility entry
+point. Installations with worker and Chat extensions also supply
+`herdr-subagents` and `herdr-chat`, and each one's `--help` says what it
+still owns and where new work goes. None of the three is a drop-in alias
+for an `agentctl` command, so this table names ownership rather than
+mapping commands across as if they were interchangeable:
 
-| Existing entry point | Unified operation |
-| --- | --- |
-| `herdr-agent start NAME` | `agentctl start NAME` |
-| `herdr-agent send --name NAME TEXT` | `agentctl send NAME TEXT` |
-| `herdr-agent status --name NAME` | `agentctl status NAME` |
-| `herdr-subagents up NAME ...` | `agentctl start NAME --mode headless ...` |
-| `herdr-subagents send NAME ...` | `agentctl send NAME ...` |
-| `herdr-chat COMMAND ...` | `agentctl chat COMMAND ...` |
+| Entry point | What it still owns | Where new work goes |
+| --- | --- | --- |
+| `herdr-agent` | The queue for a Herdr pane that was never registered as a named agent (the `--pane` commands, with `--queue`), plus the `.herdr-agents` and `.herdr-agent` defaults a continued registry needs | `agentctl`, whose registry is `.agentctl` |
+| `herdr-subagents` | The turn-runner worker registry and runtime state, keeper, `migrate` and the internal `__runner` entry included | `agentctl`, headless lanes included |
+| `herdr-chat` | The Python-only Google Chat transport and its `.herdr-chat` state | `agentctl chat` |
+
+`herdr-agent` is the closest of the three, and even it isn't a rename.
+Its managed sessions share agentctl's record machinery, so `agentctl
+--registry .herdr-agents` continues that registry and the named commands
+line up once `--registry` says which registry you mean; a name registered
+in one isn't visible to the other otherwise. The unregistered-pane queue
+has no `agentctl` form at all, though, which is why the entry point stays.
+
+`herdr-subagents up` isn't `agentctl start --mode headless`. It writes an
+independent turn-runner registry with its own home, while an `agentctl`
+headless lane lives in the agent registry — and what headless even means
+depends on the edition, since Rust runs a wrapper and Python's headless
+mode is the turn-runner. A worker started one way keeps its own command
+and environment until you stop it and start it through `agentctl`. The one
+place the two meet in ordinary use is stopping: `herdr-subagents down` is
+still how a live turn runner stops when `agentctl stop` asks for it, and
+you rerun that stop afterwards so the record doesn't outlive its runtime.
+
+`herdr-chat COMMAND` isn't `agentctl chat COMMAND` either. It's the
+Python-only Google Chat transport, kept for deployments that still run it,
+and it has no Rust binary. Rust `agentctl chat` is a different bridge that
+speaks to other transports through plugins and carries different verbs, so
+a command from one help won't run in the other, and `.herdr-chat` state has
+no migration path. Python's own `agentctl chat` is the polling transport,
+which is why the compatibility pointer appears only under the
+`herdr-chat` program name.
 
 Compatibility commands retain their state-directory defaults: `herdr-agent`
 uses `.herdr-agents` for managed sessions and `.herdr-agent` for an explicit
