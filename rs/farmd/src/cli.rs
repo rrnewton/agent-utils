@@ -238,7 +238,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name; the Condor start still counts,\n  since no attempt-free retry exists yet. Podman work only.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
         "storage" => "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n",
         "mode" => "farmd mode full|light|pause [1h|4h|forever]|resume [--control-file FILE]\n  Switch the machine's farm mode ceiling or pause timer from the CLI.\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full\n",
-        "config" => "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb.\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n",
+        "config" => "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n",
         "uninstall" => "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n",
         "machine-service" => "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n",
         "accept-cache" => "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n",
@@ -2469,12 +2469,37 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
         return crate::win32::run_windows_service_main(
             crate::machine_service::WINDOWS_SERVICE_NAME,
             move |stop| {
-                crate::machine_service::serve_bridge(&listen_c, ctrl_c, ep_c, f_c, jobs, stop)
+                crate::machine_service::serve_bridge(
+                    &listen_c,
+                    ctrl_c,
+                    ep_c,
+                    f_c,
+                    jobs,
+                    stop,
+                    crate::win32::is_process_elevated(),
+                )
             },
         );
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    crate::machine_service::serve_bridge(&listen, control_path, endpoint_path, fetcher, jobs, stop)
+    crate::machine_service::serve_bridge(
+        &listen,
+        control_path,
+        endpoint_path,
+        fetcher,
+        jobs,
+        stop,
+        false,
+    )
+}
+
+fn installed_wsl_priority(
+    control_path: &Path,
+) -> Option<crate::machine_service::WslVmPriorityStatus> {
+    let endpoint = machine_endpoint_path(control_path.parent()?);
+    crate::machine_service::client_fetch_wsl_priority(&endpoint)
+        .ok()
+        .flatten()
 }
 
 /// `farmd mode full | light | pause [1h|4h|forever] | resume [--control-file FILE]`
@@ -2508,6 +2533,7 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
                 "control": cur,
                 "presence": pres,
                 "policy": pol,
+                "wsl_vm_priority": installed_wsl_priority(&control_path),
             })
         );
         return Ok(());
@@ -2588,6 +2614,7 @@ fn config_cli(rest: &[String]) -> Result<(), String> {
                 let val = match key {
                     "wsl.processors" => json!(wsl.processors),
                     "wsl.memory_gb" => json!(wsl.memory_gb),
+                    "wsl.priority" => json!(installed_wsl_priority(&control_path)),
                     other => pol
                         .get_key(other)
                         .ok_or_else(|| format!("unknown config key {other:?}"))?,
@@ -2600,6 +2627,7 @@ fn config_cli(rest: &[String]) -> Result<(), String> {
                         "policy_path": policy_path.display().to_string(),
                         "policy": pol,
                         "wsl": wsl,
+                        "wsl_vm_priority": installed_wsl_priority(&control_path),
                         "farm_slice": slice,
                     })
                 );

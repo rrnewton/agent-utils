@@ -281,21 +281,22 @@ pub(crate) struct ModeTransition {
     pub(crate) idle_secs: Option<u64>,
 }
 
-pub(crate) fn append_mode_transition(control_path: &Path, ev: &ModeTransition) {
+pub(crate) fn append_mode_transition(control_path: &Path, ev: &impl Serialize) {
     let Some(dir) = control_path.parent() else {
         return;
     };
     let path = dir.join("mode-transitions.jsonl");
-    let Ok(line) = serde_json::to_string(ev) else {
+    let Ok(mut line) = serde_json::to_vec(ev) else {
         return;
     };
+    line.push(b'\n');
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{line}");
+        let _ = f.write_all(&line);
     }
 }
 

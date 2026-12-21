@@ -307,6 +307,18 @@ function showSettingsStatus(msg, isErr) {
   box.hidden = false;
 }
 
+function paintWslPriority(priority) {
+  const note = document.getElementById("wsl-priority");
+  if (!note) return;
+  note.hidden = !priority;
+  if (priority) {
+    const current = priority.current ? "Live: " + priority.current :
+      priority.error ? "Live priority unavailable" : "WSL VM is stopped";
+    const detail = priority.error ? " · " + priority.error : "";
+    note.textContent = "WSL VM priority: Below normal (Light) / Normal (Full) · " + current + detail;
+  }
+}
+
 async function openSettingsDialog() {
   const byId = (id) => typeof document.getElementById === "function" ? document.getElementById(id) : null;
   const dlg = byId("settings-dialog");
@@ -338,6 +350,7 @@ async function openSettingsDialog() {
         : "";
       wslSum.textContent = ".wslconfig: " + cfgText + liveText + note;
     }
+    paintWslPriority(data.wsl_vm_priority);
     if (byId("set-wsl-cpus")) byId("set-wsl-cpus").value = wsl.processors || live.cpus || 14;
     if (byId("set-wsl-mem")) byId("set-wsl-mem").value = wsl.memory_gb || live.memory_gb || 72;
     const sliceSum = byId("slice-summary");
@@ -377,6 +390,25 @@ if (settingsClose && typeof settingsClose.addEventListener === "function") {
 const settingsDlg = typeof document.getElementById === "function" ? document.getElementById("settings-dialog") : null;
 if (settingsDlg && typeof settingsDlg.addEventListener === "function") {
   settingsDlg.addEventListener("input", updateReserveReadout);
+  setInterval(async () => {
+    const priority = document.getElementById("wsl-priority");
+    if (!settingsDlg.open || !priority || priority.hidden) return;
+    const controller = new AbortController();
+    const giveUp = setTimeout(() => controller.abort(), POLL_MS - 500);
+    try {
+      const r = await fetch("/api/wsl-priority", {
+        headers: { Authorization: "Bearer " + token },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      const status = r.ok ? await r.json() : null;
+      paintWslPriority(status || { error: "Machine service unavailable" });
+    } catch (_) {
+      paintWslPriority({ error: "Machine service unavailable" });
+    } finally {
+      clearTimeout(giveUp);
+    }
+  }, POLL_MS);
 }
 const saveWslBtn = typeof document.getElementById === "function" ? document.getElementById("save-wsl-btn") : null;
 if (saveWslBtn && typeof saveWslBtn.addEventListener === "function") {

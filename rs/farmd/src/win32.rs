@@ -173,6 +173,8 @@ unsafe extern "system" {
     fn Process32FirstW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
     fn Process32NextW(snapshot: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut c_void;
+    fn GetPriorityClass(process: *mut c_void) -> u32;
+    fn SetPriorityClass(process: *mut c_void, priority_class: u32) -> i32;
     fn QueryFullProcessImageNameW(
         process: *mut c_void,
         flags: u32,
@@ -918,25 +920,15 @@ pub(crate) fn non_farm_gpu_3d_percent() -> Option<u32> {
 }
 
 #[cfg(windows)]
-fn farm_and_wsl_pids() -> Vec<u32> {
+fn process_snapshot() -> Result<Vec<(u32, String)>, std::io::Error> {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    let mut out = vec![unsafe { GetCurrentProcessId() }];
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap.is_null() || snap as isize == -1 {
-        return out;
+        return Err(std::io::Error::last_os_error());
     }
-    let mut entry = ProcessEntry32W {
-        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
-        cnt_usage: 0,
-        th32_process_id: 0,
-        th32_default_heap_id: 0,
-        th32_module_id: 0,
-        cnt_threads: 0,
-        th32_parent_process_id: 0,
-        pc_pri_class_base: 0,
-        dw_flags: 0,
-        sz_exe_file: [0; 260],
-    };
+    let mut entries = Vec::new();
+    let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
+    entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
     if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
         loop {
             let nul = entry
@@ -944,17 +936,128 @@ fn farm_and_wsl_pids() -> Vec<u32> {
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(entry.sz_exe_file.len());
-            let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
-            if is_farm_or_wsl_image(&name) {
-                out.push(entry.th32_process_id);
-            }
+            entries.push((
+                entry.th32_process_id,
+                String::from_utf16_lossy(&entry.sz_exe_file[..nul]),
+            ));
             if unsafe { Process32NextW(snap, &mut entry) } == 0 {
                 break;
             }
         }
     }
     unsafe { CloseHandle(snap) };
+    Ok(entries)
+}
+
+#[cfg(windows)]
+fn farm_and_wsl_pids() -> Vec<u32> {
+    let mut out = vec![unsafe { GetCurrentProcessId() }];
+    out.extend(
+        process_snapshot()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(pid, name)| is_farm_or_wsl_image(&name).then_some(pid)),
+    );
     out
+}
+
+#[cfg(windows)]
+pub(crate) struct WslVmPriorityReading {
+    pub(crate) pid: u32,
+    pub(crate) previous: &'static str,
+    pub(crate) current: &'static str,
+    pub(crate) error: Option<std::io::Error>,
+}
+
+#[cfg(windows)]
+fn priority_label(value: u32) -> &'static str {
+    match value {
+        0x0000_0040 => "Idle",
+        0x0000_4000 => "Below normal",
+        0x0000_0020 => "Normal",
+        0x0000_8000 => "Above normal",
+        0x0000_0080 => "High",
+        0x0000_0100 => "Realtime",
+        _ => "Unknown",
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn reconcile_wsl_vm_priority(
+    target: Option<crate::machine_service::WslPriorityTarget>,
+) -> Result<Option<WslVmPriorityReading>, std::io::Error> {
+    use crate::machine_service::WslPriorityTarget;
+    const QUERY_LIMITED: u32 = 0x1000;
+    const SET_INFORMATION: u32 = 0x0200;
+    fn is_vm_image(name: &str) -> bool {
+        name.eq_ignore_ascii_case("vmmemWSL") || name.eq_ignore_ascii_case("vmmemWSL.exe")
+    }
+    fn require_service_session(pid: u32) -> Result<(), std::io::Error> {
+        let mut session = u32::MAX;
+        if unsafe { ProcessIdToSessionId(pid, &mut session) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if session != 0 {
+            return Err(std::io::Error::other("WSL VM process is outside session 0"));
+        }
+        Ok(())
+    }
+    let entries = process_snapshot()?;
+    let mut matches = entries.iter().filter(|(_, name)| is_vm_image(name));
+    let Some((pid, _)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() {
+        return Err(std::io::Error::other("multiple WSL VM processes matched"));
+    }
+    require_service_session(*pid)?;
+    let rights = QUERY_LIMITED | if target.is_some() { SET_INFORMATION } else { 0 };
+    let mut process = unsafe { OpenProcess(rights, 0, *pid) };
+    let mut set_error = None;
+    if process.is_null() && target.is_some() {
+        set_error = Some(std::io::Error::last_os_error());
+        process = unsafe { OpenProcess(QUERY_LIMITED, 0, *pid) };
+    }
+    if process.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = (|| {
+        // Hold the process handle while confirming the exact image and
+        // service session, so a restarted VM cannot redirect the setter.
+        if !process_snapshot()?
+            .iter()
+            .any(|(id, name)| id == pid && is_vm_image(name))
+        {
+            return Ok(None);
+        }
+        require_service_session(*pid)?;
+        let previous = unsafe { GetPriorityClass(process) };
+        if previous == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let desired = match target {
+            Some(WslPriorityTarget::BelowNormal) => 0x0000_4000,
+            Some(WslPriorityTarget::Normal) => 0x0000_0020,
+            None => previous,
+        };
+        if desired == previous {
+            set_error = None;
+        } else if set_error.is_none() && unsafe { SetPriorityClass(process, desired) } == 0 {
+            set_error = Some(std::io::Error::last_os_error());
+        }
+        let current = unsafe { GetPriorityClass(process) };
+        if current == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Some(WslVmPriorityReading {
+            pid: *pid,
+            previous: priority_label(previous),
+            current: priority_label(current),
+            error: set_error,
+        }))
+    })();
+    unsafe { CloseHandle(process) };
+    result
 }
 
 /// Format a Unix epoch millisecond timestamp as local wall-clock time (e.g. `5:12 PM`).

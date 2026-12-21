@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.55.0] - 2026-12-20
+
+### Added
+
+- The elevated Windows machine service applies Below normal priority to the WSL VM process in Light and Normal priority in Full. The service rechecks after VM restarts, records the result in the mode transition log, and exposes the live readback in Settings and the CLI.
+
 ## [0.54.7] - 2026-12-20
 
 ### Fixed

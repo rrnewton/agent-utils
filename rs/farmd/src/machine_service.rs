@@ -250,6 +250,147 @@ pub(crate) fn client_fetch_jobs(endpoint_path: &Path) -> Result<WorkerJobs, Stri
     serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/jobs JSON: {e}"))
 }
 
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct WslVmPriorityStatus {
+    pub(crate) current: Option<String>,
+    pub(crate) target: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WslPriorityTarget {
+    BelowNormal,
+    Normal,
+}
+
+#[cfg(any(windows, test))]
+impl WslPriorityTarget {
+    fn for_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "light" => Some(Self::BelowNormal),
+            "full" => Some(Self::Normal),
+            _ => None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn label(self) -> &'static str {
+        match self {
+            Self::BelowNormal => "Below normal",
+            Self::Normal => "Normal",
+        }
+    }
+}
+
+pub(crate) fn client_fetch_wsl_priority(
+    endpoint_path: &Path,
+) -> Result<Option<WslVmPriorityStatus>, String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let (status, resp) =
+        bridge_http_call(&ep, "GET", "/v1/wsl-priority", None, Duration::from_secs(2))?;
+    if status != 200 {
+        return Err(format!(
+            "machine-service /v1/wsl-priority returned HTTP {status}"
+        ));
+    }
+    serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/wsl-priority JSON: {e}"))
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WslVmPriorityMonitor {
+    last_check: Option<Instant>,
+    last_mode: Option<String>,
+    last_ceiling: Option<String>,
+    last_pid: Option<u32>,
+    last_status: WslVmPriorityStatus,
+}
+
+#[cfg(windows)]
+impl WslVmPriorityMonitor {
+    fn check(
+        &mut self,
+        control_path: &Path,
+        aggregator: &Mutex<PresenceAggregator>,
+        shared: &Mutex<Option<WslVmPriorityStatus>>,
+    ) {
+        if self
+            .last_check
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        {
+            return;
+        }
+        self.last_check = Some(Instant::now());
+        let now = now_ms();
+        let control = ControlState::load(control_path, now);
+        let policy = crate::policy::ModePolicy::load_beside_control(control_path);
+        let signals = aggregator.lock().unwrap().aggregate(now);
+        let presence = crate::tray::presence_snapshot_for_signals(signals, &control, &policy, now);
+        let mode = presence.effective_mode.as_deref().unwrap_or("light");
+        let target = WslPriorityTarget::for_mode(mode);
+        let result = crate::win32::reconcile_wsl_vm_priority(target);
+        let mut status = WslVmPriorityStatus {
+            target: target.map(|p| p.label().into()),
+            ..Default::default()
+        };
+        let mut pid = None;
+        let mut previous = self.last_status.current.clone();
+        match result {
+            Ok(Some(reading)) => {
+                pid = Some(reading.pid);
+                previous = Some(reading.previous.into());
+                status.current = Some(reading.current.into());
+                status.error = reading.error.map(|e| e.to_string());
+            }
+            Ok(None) => (),
+            Err(e) => status.error = Some(e.to_string()),
+        }
+        let priority_changed = previous != status.current;
+        if (pid.is_some() || status.error.is_some() || self.last_pid.is_some())
+            && (self.last_mode.as_deref() != Some(mode)
+                || self.last_pid != pid
+                || status != self.last_status
+                || priority_changed)
+        {
+            #[derive(Serialize)]
+            struct PriorityTransition<'a> {
+                #[serde(flatten)]
+                mode: crate::policy::ModeTransition,
+                wsl_vm_pid: Option<u32>,
+                from_wsl_vm_priority: Option<&'a str>,
+                to_wsl_vm_priority: Option<&'a str>,
+                target_wsl_vm_priority: Option<&'a str>,
+                wsl_vm_priority_error: Option<&'a str>,
+            }
+            crate::policy::append_mode_transition(
+                control_path,
+                &PriorityTransition {
+                    mode: crate::policy::ModeTransition {
+                        ts_ms: now,
+                        from_mode: self.last_mode.clone().unwrap_or_else(|| "unknown".into()),
+                        to_mode: mode.into(),
+                        from_ceiling: self.last_ceiling.clone(),
+                        to_ceiling: presence.mode.clone(),
+                        reason: "wsl-vm-priority".into(),
+                        idle_secs: presence.idle_secs,
+                    },
+                    wsl_vm_pid: pid,
+                    from_wsl_vm_priority: previous.as_deref(),
+                    to_wsl_vm_priority: status.current.as_deref(),
+                    target_wsl_vm_priority: status.target.as_deref(),
+                    wsl_vm_priority_error: status.error.as_deref(),
+                },
+            );
+        }
+        self.last_mode = Some(mode.into());
+        self.last_ceiling = Some(presence.mode);
+        self.last_pid = pid;
+        self.last_status = status.clone();
+        *shared.lock().unwrap() = Some(status);
+    }
+}
+
 pub(crate) fn client_fetch_state(
     endpoint_path: &Path,
 ) -> Result<(ControlState, crate::policy::ModePolicy, PresenceSnapshot), String> {
@@ -348,6 +489,7 @@ pub(crate) fn serve_bridge(
     fetcher: HealthFetcher,
     jobs: JobsFetcher,
     stop: Arc<AtomicBool>,
+    _manage_wsl_priority: bool,
 ) -> Result<(), String> {
     let addr = crate::dashboard::loopback(listen)?;
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
@@ -379,6 +521,14 @@ pub(crate) fn serve_bridge(
     }
 
     let aggregator = Arc::new(Mutex::new(PresenceAggregator::default()));
+    let wsl_priority = Arc::new(Mutex::new(None::<WslVmPriorityStatus>));
+    let priority_for_client = wsl_priority.clone();
+    #[cfg(windows)]
+    let (mut priority_monitor, priority_control, priority_aggregator) = (
+        WslVmPriorityMonitor::default(),
+        control_path.clone(),
+        aggregator.clone(),
+    );
     let health_cache: Arc<Mutex<Option<CachedHealth>>> = Arc::new(Mutex::new(None));
     let max_body = 8 * 1024usize;
 
@@ -442,6 +592,17 @@ pub(crate) fn serve_bridge(
                         status: 200,
                         content_type: "application/json",
                         body: serde_json::to_vec(&jobs()).unwrap(),
+                        set_cookie: None,
+                    }
+                }
+                ("GET", "/v1/wsl-priority") => {
+                    if let Err(r) = guard(req, &host, &["GET"]) {
+                        return r;
+                    }
+                    Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&*priority_for_client.lock().unwrap()).unwrap(),
                         set_cookie: None,
                     }
                 }
@@ -554,6 +715,10 @@ pub(crate) fn serve_bridge(
         });
 
     while !stop.load(Ordering::SeqCst) {
+        #[cfg(windows)]
+        if _manage_wsl_priority {
+            priority_monitor.check(&priority_control, &priority_aggregator, &wsl_priority);
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -670,6 +835,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vm_priority_tracks_effective_light_and_full() {
+        assert_eq!(
+            WslPriorityTarget::for_mode("light"),
+            Some(WslPriorityTarget::BelowNormal)
+        );
+        assert_eq!(
+            WslPriorityTarget::for_mode("full"),
+            Some(WslPriorityTarget::Normal)
+        );
+        assert_eq!(WslPriorityTarget::for_mode("paused"), None);
+    }
+
+    #[test]
     fn presence_aggregator_combines_multiple_interactive_sessions() {
         let mut agg = PresenceAggregator::default();
         let now = 1_797_810_000_000u64;
@@ -743,6 +921,7 @@ mod tests {
                 fetcher,
                 Arc::new(|| (Vec::new(), None)),
                 stop_bg,
+                false,
             )
             .unwrap();
         });
@@ -760,6 +939,16 @@ mod tests {
         let (st_unauth, _) =
             bridge_http_call(&bad_ep, "GET", "/v1/health", None, Duration::from_secs(2)).unwrap();
         assert_eq!(st_unauth, 401);
+        let (st_unauth, _) = bridge_http_call(
+            &bad_ep,
+            "GET",
+            "/v1/wsl-priority",
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(st_unauth, 401);
+        assert_eq!(client_fetch_wsl_priority(&ep_path).unwrap(), None);
 
         // Authenticated tray client fetches health, posts presence from session 2, and toggles mode.
         let h = client_fetch_health(&ep_path, Duration::from_secs(2)).unwrap();

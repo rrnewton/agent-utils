@@ -2393,7 +2393,9 @@ pub(crate) fn serve_with_controls(
                     set_cookie: None,
                 };
             }
-            if req.path == "/api/settings" && req.method == "GET" {
+            if matches!(req.path.as_str(), "/api/settings" | "/api/wsl-priority")
+                && req.method == "GET"
+            {
                 if let Err(r) = guard(req, &host, &["GET"]) {
                     return r;
                 }
@@ -2403,6 +2405,19 @@ pub(crate) fn serve_with_controls(
                     .and_then(|v| v.strip_prefix("Bearer "));
                 if !given.is_some_and(|g| token_matches(g, &token)) {
                     return error(401, "unauthorized");
+                }
+                let wsl_priority = controls.machine_endpoint.as_deref().and_then(|ep| {
+                    crate::machine_service::client_fetch_wsl_priority(ep)
+                        .ok()
+                        .flatten()
+                });
+                if req.path == "/api/wsl-priority" {
+                    return Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&wsl_priority).unwrap(),
+                        set_cookie: None,
+                    };
                 }
                 let pol = match &controls.control_path {
                     Some(path) => crate::policy::ModePolicy::load_beside_control(path),
@@ -2432,6 +2447,7 @@ pub(crate) fn serve_with_controls(
                         "wsl": wsl,
                         "live_wsl": { "cpus": live_cpus, "memory_gb": live_mem_gb },
                         "farm_slice": farm_slice,
+                        "wsl_vm_priority": wsl_priority,
                         "dev_agent_reserve": {
                             "basis": reserve_basis,
                             "host_cpus": host_cpus,
