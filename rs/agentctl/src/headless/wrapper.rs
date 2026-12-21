@@ -1055,7 +1055,6 @@ impl Wrapper {
             // Piped, not inherited (#2248): the reader copies it on to the wrapper's own stderr
             // and keeps its last lines for the exit event.
             .stderr(Stdio::piped())
-            .env("AGENTCTL_AGENT", &self.config.agent)
             .process_group(0);
         for entry in &self.config.environment {
             if let Some((name, value)) = entry.split_once('=') {
@@ -1065,6 +1064,12 @@ impl Wrapper {
         for name in &self.config.unset_env {
             command.env_remove(name);
         }
+        // Last, and so not the profile's to set or unset (#3328
+        // review): this name is how the lane's own agentctl calls say
+        // who they are, and a profile entry or an `unset_env` naming it
+        // would leave the harness speaking for another lane, or for
+        // nobody.
+        command.env("AGENTCTL_AGENT", &self.config.agent);
         let mut child = command
             .spawn()
             .map_err(|error| io_fail(&format!("start {}", self.config.command[0]), error))?;

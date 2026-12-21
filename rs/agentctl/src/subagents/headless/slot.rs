@@ -111,16 +111,132 @@ fn rendered_boxed_argv(
     Ok(argv)
 }
 
+/// The record key a start pins a shell-only slot manager under.
+pub(super) const WRKSLOTS_BIN_KEY: &str = "wrkslots_bin";
+
+/// The slot manager `record` pinned at start, when it pinned one.
+///
+/// A hand-edited or torn value refuses by name rather than falling
+/// through to the configuration, because a launch that quietly asked
+/// a different manager could box the lane to a slot that manager
+/// happens to keep under the same name. Only an absolute UTF-8 path
+/// with no NUL counts, which is the only thing start writes.
+fn recorded_wrkslots(record: &AgentRecord) -> Result<Option<PathBuf>> {
+    let Some(value) = record
+        .extra
+        .get("headless")
+        .and_then(|spec| spec.get(WRKSLOTS_BIN_KEY))
+    else {
+        return Ok(None);
+    };
+    let Some(value) = value.as_str() else {
+        return Err(fail(format!(
+            "headless agent {:?} records a {WRKSLOTS_BIN_KEY} that isn't a string ({value}); \
+             refusing to guess its slot manager — fix the record or start the lane again",
+            record.name
+        )));
+    };
+    let path = PathBuf::from(value);
+    if !path.is_absolute() || value.contains('\0') {
+        return Err(fail(format!(
+            "headless agent {:?} records {WRKSLOTS_BIN_KEY} {value:?}, which isn't an \
+             absolute path without a NUL; refusing to guess its slot manager — fix the \
+             record or start the lane again",
+            record.name
+        )));
+    }
+    Ok(Some(path))
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// The shell-only slot manager a start records, when it resolved
+    /// one that way (#3328 review).
+    ///
+    /// An explicit executable and a usable `AGENTCTL_WRKSLOTS_BIN` are
+    /// the two sources nothing later can reconstruct: a timer, restore,
+    /// a takeover pane and the wrapper's own unit may all run without
+    /// the variable the starting shell had. A configured or team
+    /// manager records nothing, since pinning one would freeze the
+    /// project's own choice into every lane it started. This has to be
+    /// asked before the launch fills its executable in from the
+    /// configuration, or the source is already lost.
+    pub(super) fn shell_only_wrkslots(&self, explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+        let resolved = match explicit {
+            Some(executable) => explicit_wrkslots(executable)?,
+            None => {
+                #[cfg(test)]
+                if self.revive_wrkslots_executable.is_some() {
+                    // The seam stands in for configuration in a test, so
+                    // a start through it pinned nothing in the shell.
+                    return Ok(None);
+                }
+                wrkslots_executable()
+            }
+        };
+        match resolved {
+            Some(path) if path.to_str().is_none() => Err(fail(format!(
+                "the slot manager {} isn't UTF-8, so the record can't carry it for a \
+                 relaunch that runs without this shell; name one whose path is",
+                path.display()
+            ))),
+            resolved => Ok(resolved),
+        }
+    }
+
     /// The wrkslots a headless launch asks: the test seam where one
-    /// stands, else the project's configured one, else the environment
-    /// (`slot_shell_command` fills that last step in itself).
-    pub(super) fn headless_wrkslots(&self) -> Result<Option<PathBuf>> {
+    /// stands, else the manager this caller named in
+    /// `AGENTCTL_WRKSLOTS_BIN`, else the pin on `record`, else the
+    /// project's configured one.
+    ///
+    /// A nonempty variable settles the question even when it resolves
+    /// to nothing, as it does for the configuration: a bare name is a
+    /// caller naming a manager agentctl won't look up on `PATH`, and
+    /// answering with the recorded one instead would run a manager
+    /// nobody asked for. `None` then reaches `slot_shell_command`,
+    /// which reads the same variable and refuses by name.
+    pub(super) fn headless_wrkslots(
+        &self,
+        record: Option<&AgentRecord>,
+    ) -> Result<Option<PathBuf>> {
         #[cfg(test)]
         if self.revive_wrkslots_executable.is_some() {
             return Ok(self.revive_wrkslots_executable.clone());
         }
+        if std::env::var_os(WRKSLOTS_BIN_ENV).is_some_and(|value| !value.is_empty()) {
+            return Ok(wrkslots_executable());
+        }
+        if let Some(record) = record {
+            if let Some(pinned) = recorded_wrkslots(record)? {
+                return Ok(Some(pinned));
+            }
+        }
         revive::configured_wrkslots(&self.registry)
+    }
+
+    /// The slot manager a stop judges `record`'s slot through.
+    ///
+    /// A headless lane answers through its recorded pin, as its
+    /// launches do (#3328 review): resolving the project instead
+    /// asked whatever manager the stopping shell could find, which
+    /// for a lane started with a shell-only `AGENTCTL_WRKSLOTS_BIN`
+    /// is nobody at all. A caller naming one now still settles it.
+    /// There's no test seam here on purpose, since the revive seam
+    /// stands in for configuration and stop's fakes are real
+    /// executables at the team folder's `bin/wrkslots`, which the
+    /// unpinned path below still finds.
+    pub(in crate::subagents) fn slot_stop_wrkslots(
+        &self,
+        record: &AgentRecord,
+    ) -> Result<Option<PathBuf>> {
+        if record.is_headless() {
+            if std::env::var_os(WRKSLOTS_BIN_ENV).is_some_and(|value| !value.is_empty()) {
+                return Ok(wrkslots_executable());
+            }
+            if let Some(pinned) = recorded_wrkslots(record)? {
+                return Ok(Some(pinned));
+            }
+        }
+        Ok(project_wrkslots(&self.registry))
     }
 
     /// Re-prove `record`'s slot through the slot manager, or `None` when
@@ -171,7 +287,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: slot.clone(),
             isolation: Some(isolation.clone()),
             project: Some(project.clone()),
-            executable: self.headless_wrkslots()?,
+            executable: self.headless_wrkslots(Some(record))?,
             checkout_alias: record.slot_checkout_alias.clone().map(PathBuf::from),
             ..SlotLaunch::default()
         };

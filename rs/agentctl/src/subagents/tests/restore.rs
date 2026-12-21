@@ -3112,17 +3112,27 @@ fn slotted_with_slot_dir(fixture: &Fixture, name: &str, slot: &str, eden: bool) 
 }
 
 fn script_slot_transfer(host: &ScriptedHost, slot: &str, agent: &str) {
+    script_slot_transfer_owned_by(host, slot, agent, None);
+}
+
+/// The same row naming `owner`, queued twice: a bind reads it before
+/// the transfer and again before it unholds (#3328 review), and a
+/// lane that's already back is read at the hold and at the release.
+fn script_slot_transfer_owned_by(host: &ScriptedHost, slot: &str, agent: &str, owner: Option<u64>) {
     let status = json!({"active": [{
         "slot": slot, "agent": agent, "generation": 3,
         "hold_reason": format!("reboot: agent {agent} waits for agentctl restore"),
+        "owner": owner.map(|pid| json!({"pid": pid})),
     }]})
     .to_string();
-    host.answer(
-        &format!("status --slot {slot} --format json"),
-        0,
-        &status,
-        "",
-    );
+    for _ in 0..2 {
+        host.answer(
+            &format!("status --slot {slot} --format json"),
+            0,
+            &status,
+            "",
+        );
+    }
 }
 
 #[test]
@@ -4834,7 +4844,9 @@ fn after_a_restart_restore_holds_boxed_slots_then_hands_each_to_its_back_agent()
         "hold_reason": "reboot: agent boxed waits for agentctl restore",
     }]})
     .to_string();
-    host.answer("status --slot boxed-slot --format json", 0, &status, "");
+    for _ in 0..2 {
+        host.answer("status --slot boxed-slot --format json", 0, &status, "");
+    }
     let registry = fixture.root.join("registry");
     let report = restore(
         &fixture.client,
@@ -11389,16 +11401,23 @@ fn spawned_on_this_boot() -> super::headless::FakeWrapperLaunch {
     }
 }
 
-/// Script the slot's status row for a host call, with restore's reboot
-/// hold standing on it.
+/// Script the slot's status row, with restore's reboot hold standing
+/// on it and the previous boot's harness still its owner. Queued
+/// twice, as `script_slot_transfer_owned_by` documents.
 fn script_held_slot(host: &ScriptedHost, name: &str) {
+    script_held_slot_owned_by(host, name, 111);
+}
+
+fn script_held_slot_owned_by(host: &ScriptedHost, name: &str, owner: u64) {
     let status = json!({"active": [{
         "slot": "lane1", "agent": "lane1", "generation": 3,
         "hold_reason": format!("reboot: agent {name} waits for agentctl restore"),
-        "owner": {"pid": 111},
+        "owner": {"pid": owner},
     }]})
     .to_string();
-    host.answer("status --slot lane1 --format json", 0, &status, "");
+    for _ in 0..2 {
+        host.answer("status --slot lane1 --format json", 0, &status, "");
+    }
 }
 
 #[test]
@@ -11536,7 +11555,9 @@ fn restore_does_not_strand_a_reboot_hold_on_a_live_headless_lane() {
     // standing: the recorded report names an earlier epoch of this
     // boot, and this lane's pin is from this boot.
     let host = ScriptedHost::new();
-    script_held_slot(&host, "lead");
+    // The live harness owns the slot: that, not the wrapper answering,
+    // is what lets this run skip the hold and drop the standing one.
+    script_held_slot_owned_by(&host, "lead", 777);
     let launches = super::headless::pretend_wrapper_launch(spawned_on_this_boot());
     let registry = fixture.root.join("registry");
     let bin = fixture.root.join("bin/wrkslots");
@@ -11772,8 +11793,10 @@ fn a_live_lane_the_bind_check_refuses_still_loses_its_reboot_hold() {
             &format!("work/lane1 at {} (ready)\n", slot_path.display()),
             "",
         );
+        // The hold and the lane loop each check the bind.
         host.answer("findmnt", 1, "", "");
-        script_held_slot(&host, "lead");
+        host.answer("findmnt", 1, "", "");
+        script_held_slot_owned_by(&host, "lead", 777);
         let launches = super::headless::pretend_wrapper_launch(spawned_on_this_boot());
         let reports = fixture.root.join("reports");
         fs::create_dir_all(&reports).unwrap();
@@ -11821,61 +11844,248 @@ fn a_live_lane_the_bind_check_refuses_still_loses_its_reboot_hold() {
 fn a_live_pane_lane_the_bind_check_refuses_still_loses_its_reboot_hold() {
     // A pane that survived the restart has no later bind coming at
     // all: revive won't touch it and nothing respawns its harness. The
-    // hold restore placed on it this run has to go here or nowhere.
-    let fixture = Fixture::new();
-    fixture
-        .client
-        .fresh_presentations
-        .store(true, Ordering::Relaxed);
-    fixture
-        .manager()
-        .start(
+    // hold restore placed on it this run has to go here or nowhere —
+    // but only when that harness is the slot's owner (#3328 review).
+    // Somebody else's pid on the row means the lane hasn't proved it's
+    // back, however alive the pane looks.
+    for owner_matches in [true, false] {
+        let fixture = Fixture::new();
+        fixture
+            .client
+            .fresh_presentations
+            .store(true, Ordering::Relaxed);
+        fixture
+            .manager()
+            .start(
+                "boxed",
+                &fixture.root,
+                StartOptions {
+                    harness: "codex".to_owned(),
+                    resume: Some("goal-conversation".to_owned()),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        fixture.client.started.store(true, Ordering::Relaxed);
+        let mut record = fixture.manager().load("boxed").unwrap();
+        record.slot = Some("boxed-slot".to_owned());
+        record.slot_project = Some(fixture.root.display().to_string());
+        record.slot_isolation = Some("userns".to_owned());
+        record.launch_spec = None;
+        fixture.manager().save(&record).unwrap();
+        let harness = fixture
+            .manager()
+            .live_harness_pid("boxed")
+            .expect("the pane's harness is live");
+        let host = ScriptedHost::new();
+        let root = fixture.root.display().to_string();
+        host.answer(
+            "image status",
+            0,
+            &format!("work/boxed-slot at {root} (ready)\n"),
+            "",
+        );
+        // The hold and the lane loop each check the bind.
+        host.answer("findmnt", 1, "", "");
+        host.answer("findmnt", 1, "", "");
+        script_slot_transfer_owned_by(
+            &host,
+            "boxed-slot",
             "boxed",
-            &fixture.root,
-            StartOptions {
-                harness: "codex".to_owned(),
-                resume: Some("goal-conversation".to_owned()),
-                harness_args: vec!["--yolo".to_owned()],
-                ..StartOptions::default()
-            },
+            Some(if owner_matches { harness } else { harness + 1 }),
+        );
+        let registry = fixture.root.join("registry");
+        let report = restore(
+            &fixture.client,
+            &registry,
+            &host,
+            &config(&fixture, None),
+            &options(Some("/opt/wrkslots")),
         )
         .unwrap();
-    fixture.client.started.store(true, Ordering::Relaxed);
-    let mut record = fixture.manager().load("boxed").unwrap();
-    record.slot = Some("boxed-slot".to_owned());
-    record.slot_project = Some(fixture.root.display().to_string());
-    record.slot_isolation = Some("userns".to_owned());
-    record.launch_spec = None;
-    fixture.manager().save(&record).unwrap();
+
+        assert_eq!(report["slot_holds"][0]["action"], "held", "{report}");
+        let row = agent_row(&report, "boxed");
+        assert_eq!(row["action"], "refused", "{report}");
+        let unheld = host
+            .commands()
+            .iter()
+            .any(|command| command.contains("unhold boxed-slot"));
+        if owner_matches {
+            assert_eq!(row["slot_hold"]["action"], "unheld", "{report}");
+            assert_eq!(row["slot_hold"]["owner_pid"], harness, "{report}");
+            assert!(unheld, "{:?}", host.commands());
+        } else {
+            assert_eq!(row["slot_hold"]["action"], "kept", "{report}");
+            assert_eq!(row["slot_hold"]["harness_pid"], harness, "{report}");
+            assert_eq!(
+                row["slot_hold"]["remedy"], "agentctl rebind-slot boxed",
+                "{report}"
+            );
+            assert!(!unheld, "no unhold ran: {:?}", host.commands());
+        }
+    }
+}
+
+/// One restore of a slotted headless lane whose wrapper already
+/// answers, naming `harness` as its child when it has one, in a slot
+/// whose bind mount is present exactly when `mounted` and whose row
+/// names `owner`. The restart is a user-manager restart, which leaves
+/// wrappers standing.
+fn answering_headless_hold(
+    coordinator: Option<&str>,
+    harness: Option<u64>,
+    mounted: bool,
+    owner: u64,
+) -> (ScriptedHost, Value, Vec<String>) {
+    let fixture = Fixture::new();
+    let slot_path = slotted_headless_lane(&fixture, "lead");
+    let manager = fixture.manager();
+    let mut record = manager.load("lead").unwrap();
+    record.harness_identity = Some(headless_restore_identity(BOOT, 777));
+    manager.save(&record).unwrap();
+    super::headless::serve_fake_wrapper(
+        &manager.directory("lead").unwrap(),
+        json!({"ok": true, "status": if harness.is_some() { "idle" } else { "starting" },
+               "busy": false, "harness_pid": harness,
+               "session": record.headless_session().unwrap(), "wrapper_pid": 4242,
+               "running_turn": null}),
+    );
     let host = ScriptedHost::new();
-    let root = fixture.root.display().to_string();
-    host.answer(
+    host.answer_in(
         "image status",
+        &fixture.root.join("project").display().to_string(),
         0,
-        &format!("work/boxed-slot at {root} (ready)\n"),
+        &format!("work/lane1 at {} (ready)\n", slot_path.display()),
         "",
     );
-    host.answer("findmnt", 1, "", "");
-    script_slot_transfer(&host, "boxed-slot", "boxed");
+    // The hold and the lane loop can each check the bind.
+    for _ in 0..2 {
+        if mounted {
+            host.answer(
+                "findmnt",
+                0,
+                &format!("{} /dev/loop0\n", slot_path.display()),
+                "",
+            );
+        } else {
+            host.answer("findmnt", 1, "", "");
+        }
+    }
+    script_held_slot_owned_by(&host, "lead", owner);
+    let launches = super::headless::pretend_wrapper_launch(spawned_on_this_boot());
+    let reports = fixture.root.join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    fs::write(
+        reports.join(format!("{BOOT}.json")),
+        json!({
+            "schema": "agentctl-restore-report/v1", "boot_id": BOOT, "complete": true,
+            "epoch": {"boot_id": BOOT, "user_manager": "invocation:manager-0"},
+            "agents": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
     let registry = fixture.root.join("registry");
+    let bin = fixture.root.join("bin/wrkslots");
+    let config = config(&fixture, coordinator);
     let report = restore(
         &fixture.client,
         &registry,
         &host,
-        &config(&fixture, None),
-        &options(Some("/opt/wrkslots")),
+        &config,
+        &options(Some(&bin.display().to_string())),
     )
     .unwrap();
+    let calls = launches.calls();
+    // The fixture's directories go with it; the host's script and the
+    // report are what the assertions read.
+    (host, report, calls)
+}
 
+#[test]
+fn a_wrapper_in_backoff_keeps_the_reboot_hold_that_protects_its_slot() {
+    // #3328 review, blocker 6. A wrapper whose harness died into
+    // restart backoff answers its socket fine, so asking only whether
+    // something answered dropped the hold on a lane whose slot hadn't
+    // even mounted, while the report claimed it was alive in there.
+    // The coordinator's seat and an ordinary lane both keep it, and a
+    // verified bind doesn't change the answer: there's still no
+    // harness that owns anything.
+    for coordinator in [None, Some("lead")] {
+        let (host, report, calls) = answering_headless_hold(coordinator, None, false, 777);
+        assert_eq!(report["slot_holds"][0]["action"], "held", "{report}");
+        let row = if coordinator.is_some() {
+            &report["coordinator"]
+        } else {
+            agent_row(&report, "lead")
+        };
+        assert_eq!(row["action"], "refused", "{coordinator:?}: {report}");
+        assert_eq!(row["slot_bind"]["action"], "refused", "{report}");
+        assert_eq!(row["slot_hold"]["action"], "kept", "{report}");
+        assert_eq!(row["slot_hold"]["owner_pid"], 777, "{report}");
+        assert_eq!(row["slot_hold"]["harness_pid"], Value::Null, "{report}");
+        assert!(
+            row["slot_hold"]["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("binds the harness it spawns next")),
+            "{report}"
+        );
+        assert!(calls.is_empty());
+        assert!(
+            !host
+                .commands()
+                .iter()
+                .any(|command| command.contains("unhold lane1")),
+            "no unhold ran: {:?}",
+            host.commands()
+        );
+    }
+
+    // Mounted and verified, still in backoff: the lane skips as alive,
+    // because its wrapper is, and the hold stands all the same.
+    let (host, report, calls) = answering_headless_hold(None, None, true, 777);
     assert_eq!(report["slot_holds"][0]["action"], "held", "{report}");
-    let row = agent_row(&report, "boxed");
-    assert_eq!(row["action"], "refused", "{report}");
-    assert_eq!(row["slot_hold"]["action"], "unheld", "{report}");
+    let row = agent_row(&report, "lead");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(row["slot_bind"]["action"], "verified", "{report}");
+    assert_eq!(row["slot_hold"]["action"], "kept", "{report}");
+    assert!(calls.is_empty());
     assert!(
-        host.commands()
+        !host
+            .commands()
             .iter()
-            .any(|command| command.contains("unhold boxed-slot")),
-        "{:?}",
+            .any(|command| command.contains("unhold lane1")),
+        "no unhold ran: {:?}",
+        host.commands()
+    );
+}
+
+#[test]
+fn a_live_harness_that_does_not_own_its_slot_keeps_the_reboot_hold() {
+    // The other half of blocker 6: the harness is back and the slot
+    // mounted, but the row still names somebody else, so nothing has
+    // proved this lane is the one standing in there. The hold stands
+    // with the remedy that makes it the owner.
+    let (host, report, calls) = answering_headless_hold(None, Some(777), true, 111);
+    assert_eq!(report["slot_holds"][0]["action"], "held", "{report}");
+    let row = agent_row(&report, "lead");
+    assert_eq!(row["action"], "skipped", "{report}");
+    assert_eq!(row["slot_hold"]["action"], "kept", "{report}");
+    assert_eq!(row["slot_hold"]["owner_pid"], 111, "{report}");
+    assert_eq!(row["slot_hold"]["harness_pid"], 777, "{report}");
+    assert_eq!(
+        row["slot_hold"]["remedy"], "agentctl rebind-slot lead",
+        "{report}"
+    );
+    assert!(calls.is_empty());
+    assert!(
+        !host
+            .commands()
+            .iter()
+            .any(|command| command.contains("unhold lane1")),
+        "no unhold ran: {:?}",
         host.commands()
     );
 }

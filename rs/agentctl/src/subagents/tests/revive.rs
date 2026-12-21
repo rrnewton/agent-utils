@@ -8989,6 +8989,88 @@ fn an_archived_headless_lane_revives_and_a_blocked_one_refuses_before_the_rename
 }
 
 #[test]
+fn a_shell_only_slot_manager_survives_in_the_record_and_a_configured_one_isnt_pinned() {
+    // #3328 review: only the starting shell knew this manager, so a
+    // revive from a timer or restore had nothing to prove the slot
+    // with. The record carries it now, and the revive below runs with
+    // no variable, no test seam and no team copy to fall back on.
+    let fixture = Fixture::new();
+    let (project, _, calls) = headless_slot_project(&fixture);
+    let shell = fixture.root.join("shell-only");
+    fs::create_dir_all(&shell).unwrap();
+    let script = shell.join("wrkslots");
+    fs::rename(fixture.root.join("bin/wrkslots"), &script).unwrap();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &project,
+            headless_start(Some(SlotLaunch {
+                slot: "lane1".to_owned(),
+                project: Some(project.clone()),
+                executable: Some(script.clone()),
+                ..SlotLaunch::default()
+            })),
+        )
+        .unwrap();
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["wrkslots_bin"],
+        json!(script.display().to_string())
+    );
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    let before = fs::read_to_string(&calls).unwrap();
+    let result = manager.revive("lead", false, None, TIMEOUT).unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_eq!(launches.calls(), ["lead"]);
+    assert!(
+        fs::read_to_string(&calls).unwrap().len() > before.len(),
+        "the recorded manager answered the slot proof"
+    );
+
+    // A hand-edited pin refuses by name rather than falling through to
+    // a manager that might keep a different slot under this name.
+    let mut record = manager.load("lead").unwrap();
+    record.extra.get_mut("headless").unwrap()["wrkslots_bin"] = json!("relative/wrkslots");
+    manager.save(&record).unwrap();
+    // The fake wrapper the revive launched still serves, so judge the
+    // proof itself: that's what every relaunch asks first.
+    let error = manager
+        .prove_recorded_headless_slot(&record)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("wrkslots_bin"), "{error}");
+    assert!(error.contains("absolute"), "{error}");
+
+    // A team manager isn't pinned, since the project's own choice
+    // shouldn't freeze into every lane it started.
+    let fixture = Fixture::new();
+    let (project, _, _) = headless_slot_project(&fixture);
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &project,
+            headless_start(Some(SlotLaunch {
+                slot: "lane1".to_owned(),
+                project: Some(project.clone()),
+                ..SlotLaunch::default()
+            })),
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert!(
+        record.extra["headless"].get("wrkslots_bin").is_none(),
+        "{record:?}"
+    );
+    let launches = super::headless::pretend_wrapper_launch(spawned_wrapper());
+    assert_eq!(
+        manager.revive("lead", false, None, TIMEOUT).unwrap()["revived"],
+        true
+    );
+    assert_eq!(launches.calls(), ["lead"]);
+}
+
+#[test]
 fn slot_ownership_follows_the_child_the_wrapper_names_not_the_pin() {
     // The pin is pid 777 in both cases, as it stays until a spawn
     // rewrites it; the wrapper names pid 999 as its child. Only the

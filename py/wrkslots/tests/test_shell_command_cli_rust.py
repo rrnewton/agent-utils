@@ -559,3 +559,73 @@ def test_shell_command_refusals_match_python(tmp_path: Path) -> None:
         assert rust_result.returncode != 0, args
         core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ")
         assert core.split(" (")[0] in rust_result.stderr, (args, rust_result.stderr)
+
+
+def test_readers_soak_serves_the_headless_call_in_rust(tmp_path: Path) -> None:
+    # #3328: the differential above drives wrkslotsd directly, so it
+    # can't see the dispatcher a real launch goes through. The soak
+    # appended --root after the harness's own words, and a recorded
+    # slot's ordinary call -- --project-root first, the harness after
+    # -- -- reached Rust with no project at all. This runs the real
+    # wrkslots-soak over the real binary from a directory that holds
+    # no project, so only a correctly placed --root can find the slot,
+    # and the harness tail spells --root, --machine and a flag no
+    # wrkslots command has.
+    import shutil
+
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    handoffs = tmp_path / "handoffs"
+    tail = [
+        "/bin/harness", "--root", "/elsewhere", "--machine", "other",
+        "--muse-bin", "/bin/muse", "",
+    ]
+    args = (
+        "slot-a", "--isolation", "userns", "--require-in-place",
+        "--read-write", str(handoffs), "--format", "json", "--", *tail,
+    )
+    python_result = _python(root, *args)
+    if python_result.returncode != 0:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    # The dispatcher finds its editions beside itself, so give it a
+    # tree of its own: the fixture's wrkslotsd on the Rust side, and a
+    # Python side that fails by name, because a silent fallback is
+    # exactly what this case must not pass on.
+    tree = tmp_path / "au"
+    for directory in (tree / "common" / "bin", tree / "py" / "bin", tree / "rs" / "bin"):
+        directory.mkdir(parents=True)
+    shutil.copy2(AU_ROOT / "common" / "bin" / "wrkslots-soak",
+                 tree / "common" / "bin" / "wrkslots-soak")
+    (tree / "rs" / "bin" / "wrkslotsd").symlink_to(rust_wrkslotsd())
+    (tree / "py" / "bin" / "wrkslots").write_text(
+        "import sys\nprint('the soak fell back to Python', file=sys.stderr)\nsys.exit(97)\n"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = dict(os.environ)
+    env.update(
+        WRKSLOTS_SOAK_READERS_ONLY="1",
+        WRKSLOTS_SOAK_LOG=str(tmp_path / "soak.log"),
+        WRKSLOTS_SHADOW="off",
+    )
+    for name in ("WRKSLOTS_RUST_DISABLE", "AGENT_UTILS_RS_NO_BUILD", "CI_HUB_PYTHON",
+                 "WRKSLOTSD_FIXTURE_WRITER", "WRKSLOTS_PYCOMPAT"):
+        env.pop(name, None)
+    served = subprocess.run(
+        [str(tree / "common" / "bin" / "wrkslots-soak"),
+         "--project-root", str(root), "--machine", "node-a",
+         "shell-command", *args],
+        cwd=elsewhere, capture_output=True, text=True, check=False, timeout=300, env=env,
+    )
+    assert served.returncode == 0, served.stderr
+    assert "shell-command: rust (soak)" in served.stderr, served.stderr
+    document = cast(dict[str, object], json.loads(served.stdout))
+    # The same document Python printed, whole: the tail came back as
+    # the command, empty word included, and the run line names this
+    # project rather than anything the cwd could have discovered.
+    assert document == json.loads(python_result.stdout)
+    argv = cast(list[str], document["argv"])
+    assert argv[argv.index("--"):] == ["--", *tail]
+    assert "cmd=shell-command edition=rust rc=0" in (tmp_path / "soak.log").read_text()

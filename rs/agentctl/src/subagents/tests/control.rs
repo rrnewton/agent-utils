@@ -276,6 +276,130 @@ fn handover_judges_the_old_stop_before_it_designates() {
 }
 
 #[test]
+fn a_handover_stop_refuses_before_the_designation_moves() {
+    // #3328 review. The guard preflighted `--keep-slot` alone, and
+    // skipped the dead paths outright, so a wrong token or digest
+    // moved the designation and only then refused. Each case here is
+    // a stop that can't run, and the old coordinator has to come out
+    // of every one still designated and still running.
+    fn refused(manager: &ManagedAgents<'_, Fake>, old: &str, mut options: StopOptions) -> String {
+        match crate::cli::guard_designated_coordinator_stop(
+            manager,
+            old,
+            Some("coord-new"),
+            false,
+            &mut options,
+        ) {
+            Err(crate::cli::CoordinatorStopError::Usage(message)) => message,
+            Err(crate::cli::CoordinatorStopError::Agent(error)) => error.to_string(),
+            Ok(_) => panic!("the guard handed over for a stop that can't run"),
+        }
+    }
+    fn still_old(fixture: &Fixture, old: &str) {
+        let manager = fixture.manager();
+        assert_eq!(
+            manager.designated_coordinator().unwrap().as_deref(),
+            Some(old),
+            "the designation moved"
+        );
+        assert_eq!(manager.load(old).unwrap().lifecycle, "running");
+    }
+    let wrong_token = || StopOptions {
+        expected_token: Some("someone-elses-generation".to_owned()),
+        ..StopOptions::default()
+    };
+
+    // A pane, a headless lane and a cloud record each refuse a wrong
+    // generation through their own guards.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let old_token = register(&fixture, "coord-old", 88);
+    register(&fixture, "coord-new", 99);
+    manager.coordinator_set("coord-old").unwrap();
+    assert!(refused(&manager, "coord-old", wrong_token()).contains("was replaced"));
+    still_old(&fixture, "coord-old");
+    // The dead path's exact bytes are the likeliest refusal of all,
+    // and they used to be the one thing never judged.
+    let error = refused(
+        &manager,
+        "coord-old",
+        StopOptions {
+            expected_token: Some(old_token.clone()),
+            retire_dead_native: true,
+            expected_record_sha256: Some("a".repeat(64)),
+            ..StopOptions::default()
+        },
+    );
+    assert!(error.contains("record changed"), "{error}");
+    still_old(&fixture, "coord-old");
+    // A flag for another runtime, and an archive already standing
+    // where this record would go.
+    let error = refused(
+        &manager,
+        "coord-old",
+        StopOptions {
+            skip_cloud_halt: true,
+            ..StopOptions::default()
+        },
+    );
+    assert!(error.contains("only to agentcloud"), "{error}");
+    still_old(&fixture, "coord-old");
+    let archive = registry(&fixture).join("archive");
+    fs::create_dir_all(archive.join(format!("coord-old-{old_token}"))).unwrap();
+    let error = refused(&manager, "coord-old", StopOptions::default());
+    assert!(error.contains("existing agent archive"), "{error}");
+    still_old(&fixture, "coord-old");
+
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "coord-old",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    register(&fixture, "coord-new", 99);
+    manager.coordinator_set("coord-old").unwrap();
+    assert!(refused(&manager, "coord-old", wrong_token()).contains("was replaced"));
+    still_old(&fixture, "coord-old");
+
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    register_cloud(
+        &fixture,
+        &manager,
+        "coord-old",
+        88,
+        "11111111-2222-3333-4444-555555555555",
+    );
+    register(&fixture, "coord-new", 99);
+    manager.coordinator_set("coord-old").unwrap();
+    assert!(refused(&manager, "coord-old", wrong_token()).contains("was replaced"));
+    still_old(&fixture, "coord-old");
+    // The cloud stop only reaches its archive after the halt, so a
+    // collision there is exactly what a preflight is for. Skipping
+    // the halt keeps agentcloud out of it entirely.
+    let token = manager.load("coord-old").unwrap().token;
+    fs::create_dir_all(registry(&fixture).join(format!("archive/coord-old-{token}"))).unwrap();
+    let error = refused(
+        &manager,
+        "coord-old",
+        StopOptions {
+            skip_cloud_halt: true,
+            ..StopOptions::default()
+        },
+    );
+    assert!(error.contains("existing agent archive"), "{error}");
+    still_old(&fixture, "coord-old");
+}
+
+#[test]
 fn the_designation_names_one_generation_and_reports_what_became_of_it() {
     let fixture = Fixture::new();
     let manager = fixture.manager();
