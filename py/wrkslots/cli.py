@@ -59,10 +59,6 @@ import traceback
 import unicodedata
 import urllib.parse
 import uuid
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the tomli package provides the same API
-    import tomli as tomllib
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence, Set as AbstractSet
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
@@ -18470,6 +18466,17 @@ def _heavy_memory_floor_bytes(mem_total: int) -> int | None:
     except (OSError, UnicodeError):
         return None
     else:
+        # The TOML reader loads here, not at module scope, so the
+        # command starts on Python 3.10 even where its declared
+        # tomli dependency is absent; a present floor file that
+        # can't be read fails closed either way.
+        if sys.version_info >= (3, 11):
+            import tomllib
+        else:  # Python 3.10: the tomli package provides the same API
+            try:
+                import tomli as tomllib
+            except ModuleNotFoundError:
+                return None
         try:
             raw = tomllib.loads(text)
         except ValueError:

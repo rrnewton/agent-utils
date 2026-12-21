@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.1] - 2026-12-20
+
+### Fixed
+
+- Both editions honour their declared toolchain floors again
+  (#2895 hosted-recovery-gate). The Rust create writer compares
+  the worktree root git reports as a path, the way the Python
+  edition already judged it, instead of comparing a `String`
+  with a `PathBuf` — an impl newer than the declared Rust 1.85
+  MSRV, so the hosted MSRV check couldn't compile the crate at
+  all. On Python 3.10 the TOML reader now loads where a floor or
+  buck-settings file is actually read, and the package declares
+  the `tomli` dependency those paths need there; `--help`,
+  `--version` and the guides therefore start in an environment
+  without it, a present memory-floor file still fails closed,
+  and reading buck settings without it names the install that
+  repairs the environment.
+
 ## [0.25.0] - 2026-12-20
 
 ### Added

@@ -218,7 +218,7 @@ PROJECTS: tuple[Project, ...] = (
             "py.typed",
             "examples/liveness_probe.py",
         ),
-        required_dependencies=(),
+        required_dependencies=("tomli",),
         # A coordinator box (`wrkslots box`) keeps the agent launcher's registry writable
         # (a directory it names, never an import), so the guide names that launcher.
         # `~/agent_scratch` is an existing host path spelling in the guide, not the
