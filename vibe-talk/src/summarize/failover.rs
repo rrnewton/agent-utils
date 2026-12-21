@@ -58,7 +58,7 @@ pub enum FailureKind {
 #[must_use]
 pub fn classify_failure(error: &SummaryError) -> FailureKind {
     let flat = error.to_string().to_ascii_lowercase();
-    if flat.contains("local pacing limit") {
+    if flat.contains("local pacing limit") || flat.contains("the summariser's rate limit") {
         FailureKind::LocalLimit
     } else if flat.contains("out of tokens")
         || flat.contains("quota")
@@ -926,6 +926,14 @@ mod tests {
             failover.summarizer_health().unwrap().overall,
             "ok",
             "local pacing refusal must not bench or degrade the backend"
+        );
+        assert_eq!(
+            classify_failure(&SummaryError::Transport(
+                "the summariser's rate limit (15 a minute, burst 3) has no free call for another 12s"
+                    .to_owned()
+            )),
+            FailureKind::LocalLimit,
+            "HTTP backend local rate-limiter refusals must map to LocalLimit"
         );
         // Primary is NOT benched: once its local limiter allows a call, it serves immediately.
         primary.set_ok("Primary served.");
