@@ -2014,52 +2014,124 @@ class CrossCoverage(NamedTuple):
     skipped: int
     #: Records that could not be read or did not have the expected shape.
     unreadable: int
-    #: Selected cross nodes, in the order given, with no readable record naming them.
+    #: Selected cross nodes, in the order given, with no valid record naming them.
     missing: list[str]
     #: Skipped checks across all readable records, counted per skip kind and sorted by kind.
     by_kind: tuple[tuple[str, int], ...] = ()
     #: Lines to print, one per record whose ``delegated-live-scope`` skips a passing live-scope
     #: record of the same run measured (#2388). Those skips are not counted in ``skipped``.
     measured: tuple[str, ...] = ()
-    obligations: tuple[tuple[str,str,str], ...] = ()
-    passed: tuple[tuple[str,str], ...] = ()
+    #: (tool, label, kind) another lane must prove. A red node's skips aren't
+    #: here: the red is the measurement (#3244).
+    obligations: tuple[tuple[str, str, str], ...] = ()
+    #: (tool, label) this run proved. Red, stranded and contradictory nodes
+    #: prove nothing, however their records read.
+    passed: tuple[tuple[str, str], ...] = ()
     recorded: tuple[str, ...] = ()
+    #: Records that contradict the lane context the caller supplied.
+    problems: tuple[str, ...] = ()
 
 
 #: The skip kind a ``cross/differential.py --only-kind`` record can measure: the live
 #: systemd-scope cases a parent-owned delegated cgroup forbids, which the validation node
 #: ``cross.dagrun.live-scope`` runs outside it (#2388).
 LIVE_SCOPE_KIND = "delegated-live-scope"
-CROSS_SKIP_KINDS = frozenset({"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu","c-compiler","system-herdr"})
+# Tied to cross/differential.py and cross/herdr_differential.py by a contract
+# test, so a producer kind, tool or verdict can't drift from this reader.
+CROSS_SKIP_KINDS = frozenset({"boxing", "eight-cpu", "pid-namespace", "delegated-live-scope", "hard-cpuset", "multi-cpu", "c-compiler", "system-herdr"})
+CROSS_VERDICTS = ("OK", "PARTIAL", "INCOMPLETE", "FAILED")
+CROSS_TOOLS = ("dagrun", "cpuset-alloc", "herdr-run", "herdr-agent", "agentctl")
+_CROSS_RED = ("FAILED", "INCOMPLETE")
+
+
+def _cross_record_problem(
+    value: dict[str, object], *, bound: bool, planned: frozenset[str] | None,
+    expected_tools: Mapping[str, Sequence[str]] | None,
+) -> str | None:
+    """The first field that isn't what the producer writes, or None.
+
+    Unbound is validate's own summary, which still reads pre-stack records
+    without ``passed`` or ``allowed``. Bound is evidence another lane will
+    compose with, so it requires every field the producer always writes,
+    a real tool, and a node the plan planned. Types come before hashing
+    throughout: a list kind used to traceback out of validate itself.
+    """
+    skipped = value.get("skipped")
+    if not isinstance(skipped, list):
+        return "skipped"
+    tool, node, verdict = value.get("tool"), value.get("node"), value.get("verdict")
+    if not isinstance(tool, str) or not tool.strip() or (bound and tool not in CROSS_TOOLS):
+        return "tool"
+    if not isinstance(verdict, str) or verdict not in CROSS_VERDICTS:
+        return "verdict"
+    if "node" in value and node is not None and not isinstance(node, str):
+        return "node"
+    if bound and (not isinstance(node, str) or (planned is not None and node not in planned)):
+        # planned here is the expected cross nodes: a record from any other
+        # planned step is unattributed evidence, not a proof.
+        return "node"
+    if bound and expected_tools is not None and isinstance(node, str) \
+            and node in expected_tools and tool not in expected_tools[node]:
+        return "tool"
+    if ("schema" in value or bound) and value.get("schema") != 1:
+        return "schema"
+    if bound and "checks" not in value:
+        return "checks"
+    checks = value.get("checks")
+    if checks is not None and (type(checks) is not int or checks < 0):
+        return "checks"
+    if bound and "passed" not in value:
+        return "passed"
+    passed = value.get("passed", [])
+    if not isinstance(passed, list) or any(not isinstance(x, str) or not x for x in passed):
+        return "passed"
+    if "only_kind" in value and (value.get("only_kind") != LIVE_SCOPE_KIND
+                                  or (bound and tool not in ("dagrun", "cpuset-alloc"))):
+        return "only_kind"
+    for item in skipped:
+        if not isinstance(item, dict):
+            return "skipped"
+        label, kind = item.get("label"), item.get("kind")
+        if not isinstance(label, str) or not label:
+            return "label"
+        if not isinstance(kind, str) or kind not in CROSS_SKIP_KINDS:
+            return "kind"
+        if (bound or "allowed" in item) and type(item.get("allowed")) is not bool:
+            return "allowed"
+        if (bound or "reason" in item) and not isinstance(item.get("reason"), str):
+            return "reason"
+    # The record against itself, in coverage_verdict()'s terms.
+    allowed = [x["allowed"] for x in skipped if isinstance(x, dict) and type(x.get("allowed")) is bool]
+    if verdict == "OK" and skipped:
+        return "verdict"
+    if verdict == "PARTIAL" and (not skipped or False in allowed):
+        return "verdict"
+    if verdict == "INCOMPLETE" and (not skipped or (len(allowed) == len(skipped) and False not in allowed)):
+        return "verdict"
+    if {(str(x["label"])) for x in skipped if isinstance(x, dict)} & set(passed):
+        return "passed"
+    return None
 
 
 def _live_scope_coverage(
     records: Sequence[Mapping[str, object]],
 ) -> tuple[dict[tuple[str, str], str], set[tuple[str, str]]]:
-    """What the run's live-scope records measured, and what they skipped themselves.
+    """What valid live-scope records measured, and what they skipped themselves.
 
-    Returns ``(measured, superseded)``. ``measured`` maps ``(tool, label)`` to the node of a
-    passing (OK or PARTIAL) record written with ``--only-kind delegated-live-scope`` that lists
-    the label among the checks that passed. ``superseded`` holds the ``(tool, label)`` pairs such
-    a record skipped itself: that record already counts the skip, so a delegated node's skip of
-    the same check is not counted a second time.
+    Only records the caller already judged valid and in context reach this,
+    so a stranded, red or malformed live record subtracts nothing.
     """
-
     measured: dict[tuple[str, str], str] = {}
     superseded: set[tuple[str, str]] = set()
     for value in records:
-        if value.get("only_kind") != LIVE_SCOPE_KIND:
+        if value.get("only_kind") != LIVE_SCOPE_KIND or value.get("verdict") not in ("OK", "PARTIAL"):
             continue
-        if value.get("verdict") not in ("OK", "PARTIAL"):
-            continue
-        tool = str(value.get("tool"))
-        node = str(value.get("node") or "top level")
-        passed = value.get("passed")
+        tool, node = str(value["tool"]), str(value.get("node") or "top level")
+        passed, skipped = value.get("passed", []), value.get("skipped", [])
         if isinstance(passed, list):
             for label in passed:
                 if isinstance(label, str):
                     measured[(tool, label)] = node
-        skipped = value.get("skipped")
         if isinstance(skipped, list):
             for item in skipped:
                 if isinstance(item, dict) and isinstance(item.get("label"), str):
@@ -2073,122 +2145,148 @@ def _kind_counts(counts: Mapping[str, int]) -> str:
     return ", ".join(f"{kind} {counts[kind]}" for kind in sorted(counts))
 
 
-def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> CrossCoverage:
-    """Describe the cross verdict records in `directory` against the nodes that should write them.
+def cross_coverage_report(
+    directory: Path, expected_nodes: Sequence[str], *,
+    bound: bool = False, planned: frozenset[str] | None = None,
+    failed_nodes: frozenset[str] = frozenset(),
+    stranded_nodes: frozenset[str] = frozenset(),
+    expected_tools: Mapping[str, Sequence[str]] | None = None,
+) -> CrossCoverage:
+    """Describe cross records against expected nodes and, when bound, the lane.
 
-    Each node in `expected_nodes` runs ``cross/differential.py`` and must leave a record naming it.
-    A record that cannot be read, and a node with no readable record, are counted rather than
-    ignored: either may have been the one PARTIAL node, so the summary must not claim full
-    coverage without it. Among the readable records, those that skipped checks are listed,
-    including a record from a node that was not expected.
+    The one cross authority: validate's summary and the nightly report read
+    records only here. Records are judged whole before delegated subtraction,
+    so an erased skip can't escape and a bad record satisfies no node.
+
+    Bound context decides red nights. A red node needs a FAILED or
+    INCOMPLETE record among any it left (multi-tool siblings may pass), it
+    owes nothing and proves nothing. A stranded or no-result node left no
+    honest record, and a FAILED or INCOMPLETE record whose node isn't red
+    contradicts the lane, whatever another lane proves.
     """
-
     lines: list[str] = []
     measured_lines: list[str] = []
-    skipped_total = 0
-    unreadable = 0
-    recorded_nodes: set[str] = set()
+    problems: list[str] = []
+    skipped_total = unreadable = 0
     by_kind: dict[str, int] = {}
-    obligations: list[tuple[str,str,str]]=[]
-    passed: list[tuple[str,str]]=[]
-    # Read every record first: a live-scope record can measure a skip listed in a record read
-    # before it. Each entry is a readable record or the line describing one that is not, kept in
-    # file order so the summary lists them in that order.
-    entries: list[dict[str, object] | str] = []
-    for path in sorted(directory.glob("*.json")):
+    obligations: list[tuple[str, str, str]] = []
+    passed_labels: list[tuple[str, str]] = []
+    # (filename, record or error line, problem field or None)
+    entries: list[tuple[str, dict[str, object] | str, str | None]] = []
+    for path in sorted(directory.glob("*.json")) if directory.is_dir() else []:
         try:
             value: object = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            entries.append(f"  unreadable cross coverage record {path.name}: {exc}")
-            unreadable += 1
+            entries.append((path.name, f"  unreadable cross coverage record {path.name}: {exc}", "json"))
             continue
-        skipped = value.get("skipped") if isinstance(value, dict) else None
-        if not isinstance(value, dict) or not isinstance(skipped, list):
-            entries.append(f"  malformed cross coverage record {path.name}: {value!r}")
-            unreadable += 1
+        if not isinstance(value, dict):
+            entries.append((path.name, f"  malformed cross coverage record {path.name}: not an object", "record"))
             continue
-        node = value.get("node")
-        if isinstance(node, str):
-            recorded_nodes.add(node)
-        entries.append(value)
-    measured, superseded = _live_scope_coverage(
-        [entry for entry in entries if isinstance(entry, dict)]
-    )
-    for value in entries:
+        entries.append((path.name, value, _cross_record_problem(
+            value, bound=bound, planned=frozenset(expected_nodes) if bound else planned, expected_tools=expected_tools)))
+    valid = [v for _, v, bad in entries if isinstance(v, dict) and bad is None]
+    # Context per node, before any label travels.
+    by_node: dict[str, list[dict[str, object]]] = {}
+    for value in valid:
+        if isinstance(value.get("node"), str):
+            by_node.setdefault(str(value["node"]), []).append(value)
+    contradictory: set[str] = set()
+    if bound:
+        for node, records in sorted(by_node.items()):
+            red = any(r.get("verdict") in _CROSS_RED for r in records)
+            if node in stranded_nodes:
+                problems.append(f"{node}: record from a node that never ran")
+            elif node in failed_nodes and not red:
+                problems.append(f"{node}: red node with only passing records")
+            elif node not in failed_nodes and red:
+                problems.append(f"{node}: FAILED or INCOMPLETE record, node not red")
+            else:
+                continue
+            contradictory.add(node)
+    trustworthy = [v for v in valid if str(v.get("node")) not in contradictory
+                   and str(v.get("node")) not in failed_nodes]
+    measured, superseded = _live_scope_coverage(trustworthy if bound else valid)
+    recorded_nodes: set[str] = set()
+    for name, value, bad in entries:
         if isinstance(value, str):
+            unreadable += 1
             lines.append(value)
             continue
-        where = value.get("node") or "top level"
-        tool = str(value.get("tool"))
         raw_skipped = value.get("skipped")
-        assert isinstance(raw_skipped, list)
-        skipped = []
-        measured_here: dict[str, list[str]] = {}
-        left_to_live: list[str] = []
-        for item in raw_skipped:
-            if (
-                isinstance(item, dict)
-                and item.get("kind") == LIVE_SCOPE_KIND
-                and value.get("only_kind") != LIVE_SCOPE_KIND
-            ):
-                key = (tool, str(item.get("label")))
-                if key in measured:
-                    measured_here.setdefault(measured[key], []).append(key[1])
-                    continue
-                if key in superseded:
-                    left_to_live.append(key[1])
-                    continue
-            skipped.append(item)
-        for live_node, measured_labels in measured_here.items():
-            measured_lines.append(
-                f"  {where} ({tool}): {len(measured_labels)} {LIVE_SCOPE_KIND} skip(s) measured "
-                f"by {live_node}: {', '.join(measured_labels)}"
-            )
-        if left_to_live:
-            lines.append(
-                f"  {where} ({tool}): {len(left_to_live)} {LIVE_SCOPE_KIND} skip(s) counted "
-                f"once, in the live-scope record that skipped them too: {', '.join(left_to_live)}"
-            )
-        bad = (not isinstance(value.get("tool"),str) or not value["tool"] or value.get("verdict") not in ("OK","PARTIAL","FAILED","INCOMPLETE")
-            or ("passed" in value and (not isinstance(value["passed"],list) or any(not isinstance(x,str) for x in value["passed"])))
-            or any(not isinstance(x,dict) or not isinstance(x.get("label"),str) or x.get("kind") not in CROSS_SKIP_KINDS for x in skipped))
-        if bad:
-            unreadable += 1; lines.append(f"  malformed cross coverage record {where}: {value!r}")
+        skipped_items = raw_skipped if isinstance(raw_skipped, list) else []
+        if bad is not None:
+            unreadable += 1
+            lines.append(f"  malformed cross coverage record {name}: bad {bad}")
+            # Still name its skips below; it satisfies no node and carries no labels.
+            remaining: list[object] = list(skipped_items)
         else:
-            raw_passed=value.get("passed",[]); passed += [(tool,x) for x in raw_passed if isinstance(x,str)] if isinstance(raw_passed,list) else []
-            obligations += [(tool,x["label"],x["kind"]) for x in skipped]
-        if not skipped:
+            record_node: object = value.get("node")
+            if isinstance(record_node, str):
+                recorded_nodes.add(record_node)
+            tool = str(value["tool"])
+            remaining = []
+            measured_here: dict[str, list[str]] = {}
+            left_to_live: list[str] = []
+            for item in skipped_items:
+                assert isinstance(item, dict)
+                if item.get("kind") == LIVE_SCOPE_KIND and value.get("only_kind") != LIVE_SCOPE_KIND \
+                        and str(record_node) not in contradictory:
+                    key = (tool, str(item["label"]))
+                    if key in measured:
+                        measured_here.setdefault(measured[key], []).append(key[1])
+                        continue
+                    if key in superseded:
+                        left_to_live.append(key[1])
+                        continue
+                remaining.append(item)
+            where0 = record_node or "top level"
+            for live_node, labels_m in measured_here.items():
+                measured_lines.append(
+                    f"  {where0} ({tool}): {len(labels_m)} {LIVE_SCOPE_KIND} skip(s) measured "
+                    f"by {live_node}: {', '.join(labels_m)}")
+            if left_to_live:
+                lines.append(
+                    f"  {where0} ({tool}): {len(left_to_live)} {LIVE_SCOPE_KIND} skip(s) counted "
+                    f"once, in the live-scope record that skipped them too: {', '.join(left_to_live)}")
+            if value in trustworthy or not bound:
+                raw_passed = value.get("passed", [])
+                if isinstance(raw_passed, list):
+                    passed_labels += [(tool, x) for x in raw_passed if isinstance(x, str)]
+                obligations += [(tool, str(x["label"]), str(x["kind"]))
+                                for x in remaining if isinstance(x, dict)]
+        if not remaining:
             continue
         labels: list[str] = []
         kinds: dict[str, int] = {}
-        for item in skipped:
-            if isinstance(item, dict):
-                labels.append(str(item.get("label")))
-                kind = str(item.get("kind"))
+        for item in remaining:
+            if isinstance(item, dict) and isinstance(item.get("label"), str) \
+                    and isinstance(item.get("kind"), str):
+                labels.append(str(item["label"]))
+                kind = str(item["kind"])
             else:
-                labels.append(repr(item))
+                labels.append(repr(item)[:80])
                 kind = "malformed"
             kinds[kind] = kinds.get(kind, 0) + 1
             by_kind[kind] = by_kind.get(kind, 0) + 1
-        skipped_total += len(skipped)
+        skipped_total += len(remaining)
+        where = str(value["node"]) if isinstance(value.get("node"), str) else "top level"
         lines.append(
             f"  {where} ({value.get('tool')}, {value.get('verdict')}): {value.get('checks')} "
-            f"check(s) ran; {len(skipped)} skipped [{_kind_counts(kinds)}]: "
-            f"{', '.join(labels)}"
-        )
+            f"check(s) ran; {len(remaining)} skipped [{_kind_counts(kinds)}]: "
+            f"{', '.join(labels)}")
+    # A delegated skip measured in-lane is still proved by the live record's
+    # passed label; an obligation a record in this lane passed isn't owed
+    # elsewhere only through that subtraction, so self-satisfaction outside
+    # live scope stays visible to the caller as overlap.
     missing = [node for node in expected_nodes if node not in recorded_nodes]
     for node in missing:
         lines.append(
-            f"  {node}: no readable coverage record, so its coverage could not be confirmed"
-        )
+            f"  {node}: no readable coverage record, so its coverage could not be confirmed")
     return CrossCoverage(
-        lines,
-        skipped_total,
-        unreadable,
-        missing,
-        tuple(sorted(by_kind.items())),
-        tuple(measured_lines), tuple(obligations), tuple(passed), tuple(sorted(recorded_nodes)),
-    )
+        lines, skipped_total, unreadable, missing,
+        tuple(sorted(by_kind.items())), tuple(measured_lines),
+        tuple(obligations), tuple(passed_labels), tuple(sorted(recorded_nodes)),
+        tuple(problems))
 
 
 def _workflow_command_data(text: str) -> str:
@@ -3224,7 +3322,16 @@ EVIDENCE_PLAN_SCHEMA = "agent-utils-validate-plan/v1"
 EVIDENCE_RECORDS_SCHEMA = "agent-utils-validate-records/v1"
 EVIDENCE_CROSS_DIR = "cross-coverage"
 EVIDENCE_TIMING_DIR = "case-timings"
-_EVIDENCE_HEAD: str | None = None
+_EVIDENCE_IDENTITY: tuple[str | None, bool | None] = (None, None)
+
+
+def _evidence_identity() -> tuple[str | None, bool | None]:
+    """Head and dirtiness together; git refusing either records None."""
+    head = subprocess.run(("git", "rev-parse", "HEAD"), cwd=REPO_ROOT,
+                          capture_output=True, text=True, check=False)
+    sha = head.stdout.strip()
+    return (sha if head.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}", sha) else None,
+            _dirty_or_none())
 
 
 def _evidence_dir(raw: str) -> Path:
@@ -3362,6 +3469,12 @@ def _structured_plan(
             } for tag in sorted(chosen)},
         "dropped_steps": dropped,
         "expected_cross_nodes": expected_cross,
+        # Which tools each node runs, from the same command snapshot, so a
+        # later reader can attribute records instead of trusting names.
+        "expected_cross_tools": {
+            tag: sorted({t for t in re.findall(r"--tool ([a-z-]+)", str(steps[tag].get("cmd", "")))
+                         if t != "all"} or set(CROSS_TOOLS))
+            for tag in expected_cross if tag in steps},
         "expected_timing_gates": expected_timing,
         "resources": sorted({
             resource
@@ -3429,8 +3542,11 @@ def _write_evidence_records(
     to scrape the transcript to learn what was missing."""
     _write_json_atomic(root / "records.json", {
         "schema": EVIDENCE_RECORDS_SCHEMA,
-        "commit": _EVIDENCE_HEAD,
-        "dirty": _dirty_or_none(),
+        "commit": _EVIDENCE_IDENTITY[0],
+        # Start identity, confirmed at the end: a head that moved, or a
+        # tree that changed dirtiness, isn't the tree that was measured.
+        "dirty": (_EVIDENCE_IDENTITY[1] if _evidence_identity() == _EVIDENCE_IDENTITY
+                  and _EVIDENCE_IDENTITY[0] is not None else None),
         "verdict": verdict,
         "exit_code": exit_code,
         "dag_exit_code": dag_exit_code,
@@ -4614,7 +4730,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             parser.error("--evidence-dir and --self-test cannot be combined")
         try:
             evidence = _evidence_dir(args.evidence_dir)
-            globals()["_EVIDENCE_HEAD"] = subprocess.run(("git","rev-parse","HEAD"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip() or None
+            globals()["_EVIDENCE_IDENTITY"] = _evidence_identity()
         except (OSError, ValueError) as error:
             print(f"validate: {error}", file=sys.stderr)
             return 2
