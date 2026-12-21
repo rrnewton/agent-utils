@@ -39,10 +39,11 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   health       bounded read-only health JSON for a tray poll (exit 0/2/3)
   dashboard    local dark-theme web dashboard and Full/Light/Pause controls
   tray         run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it
+  machine-service  run the machine-wide client bridge service (for --scope machine)
   mode         switch farm mode: full | light | pause [1h|4h|forever] | resume
   config       get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits
-  install      plan|apply|status|gui [--code-file FILE] [--request FILE|-]
-  uninstall    stop the tray and remove installed farmd files, config, and autostart
+  install      plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]
+  uninstall    stop the tray/service and remove installed farmd files, config, and autostart
   governor     probe|status for a governed worker config
   storage      audit: bounded read-only present bytes by tier (no mount)
   accept-cache prove a custody journal against its slot and destination
@@ -91,10 +92,11 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   health       bounded read-only health JSON for a tray poll (exit 0/2/3)
   dashboard    local web dashboard with Full/Light/Pause controls
   tray         run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it
+  machine-service  run the machine-wide client bridge service (for --scope machine)
   mode         switch farm mode: full | light | pause [1h|4h|forever] | resume
   config       get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits
-  install      plan|apply|status|gui [--code-file FILE] [--request FILE|-]
-  uninstall    stop the tray and remove installed farmd files, config, and autostart
+  install      plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]
+  uninstall    stop the tray/service and remove installed farmd files, config, and autostart
   --version    version, and the source commit when the build named one
 
 The farm's own commands -- serve, worker, doctor, token, identity,
@@ -231,7 +233,8 @@ fn help(cmd: &str) -> Option<&'static str> {
         "storage" => "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n",
         "mode" => "farmd mode full|light|pause [1h|4h|forever]|resume [--control-file FILE]\n  Switch the machine's farm mode ceiling or pause timer from the CLI.\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full\n",
         "config" => "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb.\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n",
-        "uninstall" => "farmd uninstall [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (if running) and remove installed farmd files, config, and autostart\n  file stored inside config_dir. Prints JSON listing every path removed.\n",
+        "uninstall" => "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n",
+        "machine-service" => "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n",
         "accept-cache" => "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n",
         _ => return None,
     })
@@ -312,6 +315,9 @@ enum BackendChoice {
         token_file: String,
         key: String,
     },
+    /// Per-session client talking to the local `farmd-client` machine service
+    /// over its authenticated loopback bridge (never reads `client.token`).
+    MachineService { endpoint: PathBuf },
 }
 
 /// The one backend selection, shared by the job verbs and health so
@@ -352,6 +358,9 @@ fn backend_choice(o: &Opts) -> Result<BackendChoice, String> {
         #[cfg(not(windows))]
         if let Some(f) = c.backend_config {
             return Ok(BackendChoice::HtCondor(htcondor::load_config(&f)?));
+        }
+        if let (Some(endpoint), None) = (c.machine_service_endpoint, &c.token_file) {
+            return Ok(BackendChoice::MachineService { endpoint });
         }
         return Ok(BackendChoice::Reference {
             addr: c.server.unwrap(),
@@ -401,6 +410,14 @@ fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
             read_token_file(Path::new(&token_file))?,
             key,
         )),
+        BackendChoice::MachineService { .. } => {
+            return Err(
+                "machine-service-read-only: this machine-wide client config talks to the local \
+                 farmd-client service and holds no submitter token; pass --server/--server-key/--token-file \
+                 with a submitter credential to submit or cancel jobs"
+                    .into(),
+            );
+        }
     })
 }
 
@@ -616,6 +633,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
         "governor" => governor_cli(rest),
         "dashboard" => dashboard_cli(rest),
         "tray" => tray_cli(rest),
+        "machine-service" => machine_service_cli(rest),
         "mode" => mode_cli(rest),
         "config" => config_cli(rest),
         "install" => install_cli(rest),
@@ -1150,6 +1168,22 @@ fn fetch_health(
 ) -> Result<(health::Health, i32), String> {
     let (now, deadline) = (now_ms(), Instant::now() + Duration::from_millis(timeout));
     let local = health::local_snapshot(cfg, now)?;
+    if let BackendChoice::MachineService { endpoint } = choice {
+        return match crate::machine_service::client_fetch_health(
+            endpoint,
+            Duration::from_millis(timeout),
+        ) {
+            Ok(h) => {
+                let code = match h.status.as_str() {
+                    "ok" => 0,
+                    "degraded" => 2,
+                    _ => 3,
+                };
+                Ok((h, code))
+            }
+            Err(e) => Ok(health::snapshot(now, "machine-service", Err(e), local)),
+        };
+    }
     let (kind, sections) = match choice {
         #[cfg(not(windows))]
         BackendChoice::HtCondor(cfg) => (
@@ -1172,6 +1206,7 @@ fn fetch_health(
                 serde_json::from_value(v).map_err(|e| format!("malformed-health-response: {e}"))
             }),
         ),
+        BackendChoice::MachineService { .. } => unreachable!(),
     };
     Ok(health::snapshot(now, kind, sections, local))
 }
@@ -1413,6 +1448,11 @@ fn dashboard_provider_with_controls(
         BackendChoice::Reference { addr, .. } => Some(addr.clone()),
         #[cfg(not(windows))]
         BackendChoice::HtCondor(_) => Some("HTCondor".into()),
+        BackendChoice::MachineService { .. } => client_config(o)
+            .ok()
+            .flatten()
+            .and_then(|c| c.server)
+            .or_else(|| Some("farmd-client service".into())),
     };
     #[cfg(not(windows))]
     let veto_file = cfg.as_ref().and_then(|c| c.veto_file.clone());
@@ -1478,10 +1518,17 @@ fn dashboard_cli(rest: &[String]) -> Result<(), String> {
     let o = dashboard_opts(rest, &["listen"], &["handoff", "no-open"])?;
     let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
     let control_path = control_file_path(&o);
-    let control = Arc::new(std::sync::Mutex::new(initial_control(
-        &o,
-        control_path.as_deref(),
-    )?));
+    let machine_endpoint = o
+        .get("client-config")
+        .and_then(|cc| install::load_client(Path::new(cc)).ok())
+        .and_then(|c| c.client.machine_service_endpoint);
+    let control = Arc::new(std::sync::Mutex::new(
+        machine_endpoint
+            .as_deref()
+            .and_then(|ep| crate::machine_service::client_fetch_state(ep).ok())
+            .map(|(c, _, _)| c)
+            .unwrap_or(initial_control(&o, control_path.as_deref())?),
+    ));
     let (provider, log_fetcher, veto_file) =
         dashboard_provider_with_controls(&o, control.clone(), control_path.clone())?;
     #[cfg(windows)]
@@ -1489,6 +1536,7 @@ fn dashboard_cli(rest: &[String]) -> Result<(), String> {
     let controls = dashboard::DashboardControls {
         control,
         control_path,
+        machine_endpoint,
         #[cfg(not(windows))]
         veto_file,
         log_fetcher,
@@ -1710,7 +1758,17 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
     let launcher_dir = o
         .get("client-config")
         .and_then(|cc| Path::new(cc).parent().map(Path::to_path_buf));
-    let mut control = initial_control(&o, control_path.as_deref())?;
+    let tray_client_cfg = o
+        .get("client-config")
+        .and_then(|cc| install::load_client(Path::new(cc)).ok());
+    let machine_endpoint = tray_client_cfg
+        .as_ref()
+        .and_then(|c| c.client.machine_service_endpoint.clone());
+    let mut control = machine_endpoint
+        .as_deref()
+        .and_then(|ep| crate::machine_service::client_fetch_state(ep).ok())
+        .map(|(c, _, _)| c)
+        .unwrap_or(initial_control(&o, control_path.as_deref())?);
     let autostart_enabled = launcher_dir.as_ref().map(|_| {
         let p = autostart_stub_path();
         p.exists() || p.is_symlink()
@@ -1802,11 +1860,16 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 println!("{}", json!({"invoked": action, "ok": true}));
             }
             _ => {
-                control.apply_action(action, now);
-                if let Some(path) = &control_path {
-                    control.save(path)?;
+                if let Some(ref ep) = machine_endpoint {
+                    let updated = crate::machine_service::client_send_control(ep, action)?;
+                    println!("{}", json!({"invoked": action, "control": updated}));
+                } else {
+                    control.apply_action(action, now);
+                    if let Some(path) = &control_path {
+                        control.save(path)?;
+                    }
+                    println!("{}", json!({"invoked": action, "control": control}));
                 }
-                println!("{}", json!({"invoked": action, "control": control}));
             }
         }
         return Ok(());
@@ -1933,33 +1996,72 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         // input transitions presence.json to Light within 2 seconds without
         // waiting for the 5-second server health poll.
         let presence_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let presence_thread = control_path.clone().map(|p| {
+        let presence_thread = if let Some(ep) = machine_endpoint.clone() {
             let stop = presence_stop.clone();
             let ctrl_ref = shared_ctrl.clone();
-            std::thread::Builder::new()
-                .name("presence-poll".into())
-                .spawn(move || {
-                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                        let now = now_ms();
-                        let cur = tray::ControlState::load(&p, now);
-                        *ctrl_ref.lock().unwrap() = cur.clone();
-                        let _ = tray::publish_presence_beside(&p, &cur, now);
-                        for _ in 0..15 {
-                            if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                                return;
+            let sid = crate::machine_service::current_session_id();
+            Some(
+                std::thread::Builder::new()
+                    .name("presence-bridge".into())
+                    .spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            let signals = tray::host().presence_signals();
+                            let _ =
+                                crate::machine_service::client_report_presence(&ep, sid, signals);
+                            if let Ok((cur, _, _)) = crate::machine_service::client_fetch_state(&ep)
+                            {
+                                *ctrl_ref.lock().unwrap() = cur;
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            for _ in 0..15 {
+                                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
                         }
-                    }
-                })
-                .ok()
-        });
+                    })
+                    .ok(),
+            )
+        } else {
+            control_path.clone().map(|p| {
+                let stop = presence_stop.clone();
+                let ctrl_ref = shared_ctrl.clone();
+                std::thread::Builder::new()
+                    .name("presence-poll".into())
+                    .spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            let now = now_ms();
+                            let cur = tray::ControlState::load(&p, now);
+                            *ctrl_ref.lock().unwrap() = cur.clone();
+                            let _ = tray::publish_presence_beside(&p, &cur, now);
+                            for _ in 0..15 {
+                                if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                        }
+                    })
+                    .ok()
+            })
+        };
         let poll_ctrl = shared_ctrl.clone();
         let poll_auto = shared_auto.clone();
         let poll_path = control_path.clone();
+        let poll_ep = machine_endpoint.clone();
         let mut poll = move || {
             let now = now_ms();
-            let (cur, pol) = if let Some(path) = &poll_path {
+            let (cur, pol) = if let Some(ref ep) = poll_ep {
+                if let Ok((c, p, _)) = crate::machine_service::client_fetch_state(ep) {
+                    *poll_ctrl.lock().unwrap() = c.clone();
+                    (c, p)
+                } else {
+                    (
+                        poll_ctrl.lock().unwrap().effective(now),
+                        crate::policy::ModePolicy::default(),
+                    )
+                }
+            } else if let Some(path) = &poll_path {
                 let loaded = tray::ControlState::load(path, now);
                 let pol = crate::policy::ModePolicy::load_beside_control(path);
                 *poll_ctrl.lock().unwrap() = loaded.clone();
@@ -2011,6 +2113,13 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 let next = toggle_autostart(launcher_dir.as_deref());
                 *shared_auto.lock().unwrap() = Some(next);
                 return true;
+            }
+            if let Some(ref ep) = machine_endpoint {
+                if let Ok(updated) = crate::machine_service::client_send_control(ep, act) {
+                    *shared_ctrl.lock().unwrap() = updated;
+                    return true;
+                }
+                return false;
             }
             let mut guard = shared_ctrl.lock().unwrap();
             if guard.apply_action(act, now) {
@@ -2090,8 +2199,132 @@ fn resolve_default_control_path(o: &Opts) -> PathBuf {
     if let Some(p) = control_file_path(o) {
         return p;
     }
+    let m = machine_install_defaults();
+    let m_cfg = PathBuf::from(&m.config_dir).join("client.json");
+    if m_cfg.is_file() {
+        return PathBuf::from(&m.config_dir).join("control.json");
+    }
     let d = default_install_defaults();
     PathBuf::from(&d.config_dir).join("control.json")
+}
+
+/// `farmd machine-service`: runs the privileged all-users client bridge
+/// service (Windows `farmd-client` SCM service or foreground bridge).
+fn machine_service_cli(rest: &[String]) -> Result<(), String> {
+    let o = parse_opts(
+        rest,
+        &["client-config", "endpoint-file", "listen"],
+        &["foreground"],
+    )?;
+    let default_cfg =
+        machine_service_config_path(Path::new(&machine_install_defaults().config_dir));
+    let cfg_path = o
+        .get("client-config")
+        .map(PathBuf::from)
+        .unwrap_or(default_cfg);
+    let cfg = install::load_client(&cfg_path)?;
+    let config_dir = cfg_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let control_path = config_dir.join("control.json");
+    let endpoint_path = o
+        .get("endpoint-file")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| machine_endpoint_path(&config_dir));
+    let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
+    let addr = cfg
+        .client
+        .server
+        .clone()
+        .ok_or("machine-service: service.json missing server")?;
+    let key = cfg
+        .client
+        .server_key
+        .clone()
+        .ok_or("machine-service: service.json missing server_key")?;
+    let token_file = cfg
+        .client
+        .token_file
+        .clone()
+        .ok_or("machine-service: service.json missing token_file")?;
+    let choice = BackendChoice::Reference {
+        addr: addr.clone(),
+        token_file: token_file.to_string_lossy().into_owned(),
+        key: key.clone(),
+    };
+    let fetcher: crate::machine_service::HealthFetcher =
+        Arc::new(move || fetch_health(&choice, None, 4000).map(|(h, _)| h));
+
+    if let Ok(exe) = std::env::current_exe() {
+        crate::self_update::cleanup_prev_binary(&exe);
+    }
+    // Background self-update for the machine install (runs as LocalSystem on Windows).
+    if cfg.client.auto_update && !cfg.client.release_keys.is_empty() {
+        let release_keys = cfg.client.release_keys.clone();
+        let rec_dir = config_dir.clone();
+        let interval_secs = std::env::var("FARMD_UPDATE_CHECK_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(crate::self_update::UPDATE_CHECK_INTERVAL_SECS);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            loop {
+                if let (Ok(exe), Ok(tok)) = (std::env::current_exe(), read_token_file(&token_file))
+                {
+                    if let Ok(Some(rec)) = crate::self_update::check_and_apply(
+                        &addr,
+                        &key,
+                        &release_keys,
+                        &tok,
+                        &token_file,
+                        &exe,
+                        &rec_dir,
+                        env!("CARGO_PKG_VERSION"),
+                        Duration::from_secs(15),
+                    ) {
+                        eprintln!(
+                            "farmd machine-service: updated {} -> {}; restarting service",
+                            rec.from_version, rec.to_version
+                        );
+                        #[cfg(windows)]
+                        {
+                            if let Some(prefix) = exe.parent().and_then(Path::parent) {
+                                crate::win32::register_windows_uninstall_scope(
+                                    prefix,
+                                    &rec.to_version,
+                                    true,
+                                );
+                            }
+                            // Exit nonzero so SCM failure recovery restarts the new binary promptly.
+                            std::process::exit(1);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = crate::self_update::reexec_self(&exe);
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(interval_secs));
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    if !o.flag("foreground") {
+        let listen_c = listen.clone();
+        let ctrl_c = control_path.clone();
+        let ep_c = endpoint_path.clone();
+        let f_c = fetcher.clone();
+        return crate::win32::run_windows_service_main(
+            crate::machine_service::WINDOWS_SERVICE_NAME,
+            move |stop| crate::machine_service::serve_bridge(&listen_c, ctrl_c, ep_c, f_c, stop),
+        );
+    }
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::machine_service::serve_bridge(&listen, control_path, endpoint_path, fetcher, stop)
 }
 
 /// `farmd mode full | light | pause [1h|4h|forever] | resume [--control-file FILE]`
@@ -2310,8 +2543,12 @@ fn read_connection_code_file(path: &str) -> Result<https_wire::ConnectionCode, S
     https_wire::parse_connection_code(raw.trim())
 }
 
-fn default_request_for_code(code: &https_wire::ConnectionCode) -> install::Request {
-    let d = default_install_defaults();
+fn default_request_for_code(code: &https_wire::ConnectionCode, scope: &str) -> install::Request {
+    let d = if scope == "machine" {
+        machine_install_defaults()
+    } else {
+        default_install_defaults()
+    };
     install::Request {
         schema: "farmd/install-request/v1".into(),
         prefix: PathBuf::from(d.prefix),
@@ -2327,8 +2564,224 @@ fn default_request_for_code(code: &https_wire::ConnectionCode) -> install::Reque
             ssh_tunnel: None,
             auto_update: true,
             release_keys: code.release_keys.clone(),
+            machine_service_endpoint: None,
+            install_scope: Some(scope.into()),
         },
     }
+}
+
+fn is_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        crate::win32::is_process_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { libc::geteuid() == 0 }
+    }
+}
+
+fn machine_endpoint_path(config_dir: &Path) -> PathBuf {
+    config_dir
+        .parent()
+        .unwrap_or(config_dir)
+        .join("state")
+        .join("service-endpoint.json")
+}
+
+fn machine_service_config_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("service.json")
+}
+
+fn write_admin_only_token_file(path: &Path, raw_token: &str) -> Result<(), String> {
+    let token = raw_token.trim();
+    if token.is_empty()
+        || token.len() > 4096
+        || token.contains('\n')
+        || token.contains('\r')
+        || token.contains('\0')
+    {
+        return Err("bad-token-value: token must be a single non-empty line".into());
+    }
+    #[cfg(windows)]
+    {
+        crate::win32::write_admin_only_token_file(path, format!("{token}\n").as_bytes())
+    }
+    #[cfg(not(windows))]
+    {
+        write_private_token_file(path, token)
+    }
+}
+
+struct MachineApplyOutcome {
+    report: install::Report,
+    public_request: install::Request,
+    migrated_from_user: Option<String>,
+}
+
+/// Apply an all-users (`--scope machine`) install:
+/// - Requires Administrator elevation on Windows.
+/// - Migrates any existing per-user install (preserving its credential if no
+///   fresh token/code was supplied, then removing the old per-user install).
+/// - Writes `client.token` with an admin/SYSTEM-only DACL and `service.json`
+///   for the `farmd-client` service.
+/// - Writes user-readable `client.json` pointing to `service-endpoint.json`
+///   (never `token_file`), installs & starts the `farmd-client` Windows service,
+///   and registers the `HKLM` Uninstall entry.
+fn apply_machine_install(
+    request: &install::Request,
+    fresh_token: Option<&str>,
+    self_bytes: &[u8],
+    progress: Option<&(dyn Fn(&str) + Send + Sync)>,
+) -> Result<MachineApplyOutcome, String> {
+    #[cfg(windows)]
+    if !crate::win32::is_process_elevated() {
+        return Err(
+            "elevation-required: installing for all users requires Administrator permission; \
+             restart the installer as Administrator"
+                .into(),
+        );
+    }
+    let user_d = default_install_defaults();
+    let user_prefix = PathBuf::from(&user_d.prefix);
+    let user_config_dir = PathBuf::from(&user_d.config_dir);
+    let user_units_dir = PathBuf::from(&user_d.units_dir);
+    let user_client_path = user_config_dir.join("client.json");
+    let migrated_from_user = if user_prefix != request.prefix {
+        detect_existing_version(&user_prefix)
+    } else {
+        None
+    };
+    let existing_user_cfg = install::load_client(&user_client_path).ok();
+
+    let mut effective_server = request.client.server.clone();
+    let mut effective_key = request.client.server_key.clone();
+    let mut effective_release_keys = request.client.release_keys.clone();
+    let mut resolved_token: Option<String> = fresh_token.map(str::to_string);
+
+    if resolved_token.is_none() {
+        // First check existing machine token (in-place machine upgrade), then per-user token (migration).
+        if let Some(tf) = request.client.token_file.as_deref() {
+            if let Ok(tok) = read_token_file(tf) {
+                resolved_token = Some(tok);
+            }
+        }
+    }
+    if resolved_token.is_none() {
+        if let Some(ref ucfg) = existing_user_cfg {
+            if let Some(ref utf) = ucfg.client.token_file {
+                if let Ok(tok) = read_token_file(utf) {
+                    resolved_token = Some(tok);
+                    if effective_server.is_none()
+                        || effective_server.as_deref() == Some("127.0.0.1:7411")
+                    {
+                        effective_server = ucfg.client.server.clone();
+                    }
+                    if effective_key.as_deref().is_none_or(|k| k.is_empty()) {
+                        effective_key = ucfg.client.server_key.clone();
+                    }
+                    if effective_release_keys.is_empty() {
+                        effective_release_keys = ucfg.client.release_keys.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    // Stop any running per-user and machine tray/dashboard processes before replacing files.
+    if user_prefix != request.prefix {
+        stop_installed_processes(&user_prefix);
+    }
+    stop_installed_processes(&request.prefix);
+
+    let machine_token_path = request
+        .client
+        .token_file
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(machine_install_defaults().token_file));
+    if let Some(ref tok) = resolved_token {
+        write_admin_only_token_file(&machine_token_path, tok)?;
+    }
+
+    let endpoint_path = machine_endpoint_path(&request.config_dir);
+    let service_cfg_path = machine_service_config_path(&request.config_dir);
+    let _ = std::fs::create_dir_all(&request.config_dir);
+    let service_client = install::ClientConfig {
+        schema: install::CLIENT_SCHEMA.into(),
+        client: install::Client {
+            server: effective_server.clone(),
+            server_key: effective_key.clone(),
+            token_file: Some(machine_token_path.clone()),
+            backend_config: None,
+            worker_config: None,
+            ssh_tunnel: request.client.ssh_tunnel.clone(),
+            auto_update: request.client.auto_update,
+            release_keys: effective_release_keys.clone(),
+            machine_service_endpoint: None,
+            install_scope: Some("machine".into()),
+        },
+    };
+    let service_json_bytes = serde_json::to_vec_pretty(&service_client).unwrap();
+    #[cfg(windows)]
+    crate::win32::write_admin_only_token_file(&service_cfg_path, &service_json_bytes)?;
+    #[cfg(not(windows))]
+    {
+        std::fs::write(&service_cfg_path, &service_json_bytes)
+            .map_err(|e| format!("write {}: {e}", service_cfg_path.display()))?;
+    }
+
+    let mut public_request = request.clone();
+    public_request.client.server = effective_server;
+    public_request.client.server_key = effective_key;
+    public_request.client.token_file = None;
+    public_request.client.machine_service_endpoint = Some(endpoint_path.clone());
+    public_request.client.install_scope = Some("machine".into());
+    public_request.client.release_keys = effective_release_keys;
+
+    let report = match progress {
+        Some(cb) => install::run_progress("apply", &public_request, self_bytes, cb)
+            .map_err(|e| e.message)?,
+        None => install::run("apply", &public_request, self_bytes)?,
+    };
+    cleanup_prev_binary(&public_request.prefix);
+
+    #[cfg(windows)]
+    {
+        let bin = public_request.prefix.join("bin").join("farmd.exe");
+        crate::machine_service::install_windows_service(&bin, &service_cfg_path)?;
+        // Wait briefly for the service to bind its loopback bridge and write service-endpoint.json.
+        for _ in 0..40 {
+            if endpoint_path.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(125));
+        }
+        crate::win32::register_windows_uninstall_scope(
+            &public_request.prefix,
+            env!("CARGO_PKG_VERSION"),
+            true,
+        );
+    }
+
+    // Remove the migrated per-user install so the user doesn't end up with duplicate trays/entries.
+    if migrated_from_user.is_some() && user_prefix != public_request.prefix {
+        let user_tok = existing_user_cfg
+            .as_ref()
+            .and_then(|c| c.client.token_file.as_deref());
+        let _ = remove_managed_install_with_scope(
+            &user_prefix,
+            &user_config_dir,
+            &user_units_dir,
+            user_tok,
+            false,
+        );
+    }
+
+    Ok(MachineApplyOutcome {
+        report,
+        public_request,
+        migrated_from_user,
+    })
 }
 
 /// `farmd install`: the GUI's typed backend. One JSON request on
@@ -2354,6 +2807,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             "prefix",
             "config-dir",
             "units-dir",
+            "scope",
         ],
         &[
             "yes",
@@ -2365,6 +2819,25 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             "worker",
         ],
     )?;
+    let requested_scope = match o.get("scope") {
+        Some("user") => Some("user"),
+        Some("machine") => Some("machine"),
+        Some(other) => {
+            return Err(format!(
+                "bad-install-scope: --scope must be user or machine (got {other:?})"
+            ))
+        }
+        None => None,
+    };
+    let effective_scope = requested_scope.unwrap_or_else(|| {
+        if mode == "status" {
+            let m = machine_install_defaults();
+            if PathBuf::from(&m.config_dir).join("client.json").is_file() {
+                return "machine";
+            }
+        }
+        "user"
+    });
     let code_file_path = o.get("code-file").map(PathBuf::from);
     let keep_code_file = o.flag("keep-code-file");
     let initial_code = match o.get("code-file") {
@@ -2390,10 +2863,12 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
     } else if mode == "gui" && !o.flag("yes") {
         None
     } else if let Some(ref code) = initial_code {
-        let mut r = default_request_for_code(code);
+        let mut r = default_request_for_code(code, effective_scope);
         if let Some(p) = o.get("prefix") {
             r.prefix = PathBuf::from(p);
-            r.client.token_file = Some(r.prefix.join("credentials").join("client.token"));
+            if effective_scope != "machine" {
+                r.client.token_file = Some(r.prefix.join("credentials").join("client.token"));
+            }
         }
         if let Some(c) = o.get("config-dir") {
             r.config_dir = PathBuf::from(c);
@@ -2402,8 +2877,12 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             r.units_dir = PathBuf::from(u);
         }
         Some(r)
-    } else if mode == "status" {
-        let d = default_install_defaults();
+    } else if mode == "status" || (mode == "apply" && effective_scope == "machine") {
+        let d = if effective_scope == "machine" {
+            machine_install_defaults()
+        } else {
+            default_install_defaults()
+        };
         let cfg_path = PathBuf::from(&d.config_dir).join("client.json");
         let existing_client = install::load_client(&cfg_path).ok().map(|c| c.client);
         let client = existing_client.unwrap_or_else(|| install::Client {
@@ -2419,6 +2898,8 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             ssh_tunnel: None,
             auto_update: true,
             release_keys: Vec::new(),
+            machine_service_endpoint: None,
+            install_scope: Some(effective_scope.into()),
         });
         Some(install::Request {
             schema: "farmd/install-request/v1".into(),
@@ -2452,10 +2933,60 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             o.get("listen").unwrap_or("127.0.0.1:0"),
             !o.flag("no-open"),
             o.flag("uninstall"),
+            effective_scope.into(),
         );
     }
     let request = request.ok_or("missing --request (or pass --code-file FILE)")?;
     let mode = if mode == "gui" { "apply" } else { mode };
+    if mode == "apply" && effective_scope == "machine" {
+        let existing_version = detect_existing_version(&request.prefix);
+        let (redeemed_tok, worker_id, role) = if let Some(code) = initial_code {
+            let (tok, wid, r) = https_wire::redeem_pairing_code(&code, Duration::from_secs(15))?;
+            if !keep_code_file {
+                if let Some(ref cf) = code_file_path {
+                    let _ = std::fs::remove_file(cf);
+                }
+            }
+            (Some(tok), Some(wid), Some(r))
+        } else {
+            (None, None, None)
+        };
+        let applied = apply_machine_install(&request, redeemed_tok.as_deref(), &self_bytes, None)?;
+        let health = check_installed_health(&applied.public_request);
+        let h = match &health {
+            Ok(h) if h.backend.reachable => h.clone(),
+            _ => {
+                let (detail, hint) = diagnose_install_health(&applied.public_request, &health);
+                return Err(format!("install-health-failed ({detail}): {hint}"));
+            }
+        };
+        let mut tray_launched = false;
+        if o.flag("launch-tray") {
+            let _child = spawn_installed_tray(&applied.public_request)?;
+            tray_launched = true;
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "schema": "farmd/install-paired/v1",
+                "install_scope": "machine",
+                "version": env!("CARGO_PKG_VERSION"),
+                "existing_version": existing_version.or(applied.migrated_from_user),
+                "paired_id": worker_id,
+                "paired_role": role,
+                "tray_launched": tray_launched,
+                "health": {
+                    "reachable": h.backend.reachable,
+                    "status": h.status,
+                    "summary": h.tray.summary,
+                    "server_version": h.backend.version,
+                },
+                "report": applied.report,
+            }))
+            .unwrap()
+        );
+        return Ok(());
+    }
     if mode == "apply" {
         if let Some(code) = initial_code {
             let existing_version = detect_existing_version(&request.prefix);
@@ -2671,6 +3202,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             .is_some_and(|h| h.backend.reachable);
         let mut val = serde_json::to_value(&report).unwrap();
         if let Some(obj) = val.as_object_mut() {
+            obj.insert("install_scope".into(), json!(effective_scope));
             obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
             obj.insert(
                 "installed_version".into(),
@@ -3211,21 +3743,79 @@ fn default_install_defaults() -> InstallDefaults {
     d
 }
 
+fn machine_install_defaults() -> InstallDefaults {
+    let mut d = {
+        #[cfg(windows)]
+        {
+            let prog_files =
+                std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+            let prog_data =
+                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+            InstallDefaults {
+                prefix: format!(r"{prog_files}\farmd"),
+                config_dir: format!(r"{prog_data}\farmd\config"),
+                units_dir: format!(r"{prog_data}\Microsoft\Windows\Start Menu\Programs\Startup"),
+                tray_autostart: true,
+                server: "127.0.0.1:7411".into(),
+                server_key: String::new(),
+                token_file: format!(r"{prog_data}\farmd\credentials\client.token"),
+                ssh_target: String::new(),
+                ssh_remote: "/run/farmd/farmd.sock".into(),
+                ssh_identity_file: format!(r"{prog_data}\farmd\credentials\id_ed25519"),
+                ssh_public_key: String::new(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            InstallDefaults {
+                prefix: "/opt/farmd".into(),
+                config_dir: "/etc/farmd".into(),
+                units_dir: "/etc/systemd/user".into(),
+                tray_autostart: true,
+                server: "127.0.0.1:7411".into(),
+                server_key: String::new(),
+                token_file: "/var/lib/farmd/credentials/client.token".into(),
+                ssh_target: String::new(),
+                ssh_remote: "/run/farmd/farmd.sock".into(),
+                ssh_identity_file: "/var/lib/farmd/credentials/id_ed25519".into(),
+                ssh_public_key: String::new(),
+            }
+        }
+    };
+    let existing_cfg = PathBuf::from(&d.config_dir).join("client.json");
+    if let Ok(cfg) = install::load_client(&existing_cfg) {
+        if let Some(s) = cfg.client.server {
+            d.server = s;
+        }
+        if let Some(k) = cfg.client.server_key {
+            d.server_key = k;
+        }
+    }
+    d
+}
+
 #[cfg(windows)]
 fn windows_double_click() -> Result<(), String> {
-    let defaults = default_install_defaults();
-    let installed_exe = PathBuf::from(&defaults.prefix)
-        .join("bin")
-        .join("farmd.exe");
-    let client_json = PathBuf::from(&defaults.config_dir).join("client.json");
-    let running_installed = std::env::current_exe().ok().is_some_and(|me| {
-        me.to_string_lossy()
-            .eq_ignore_ascii_case(&installed_exe.to_string_lossy())
-    });
+    let user_d = default_install_defaults();
+    let mach_d = machine_install_defaults();
+    let me = std::env::current_exe().ok();
+    let mut running_client_json: Option<PathBuf> = None;
+    for d in [&mach_d, &user_d] {
+        let installed_exe = PathBuf::from(&d.prefix).join("bin").join("farmd.exe");
+        let client_json = PathBuf::from(&d.config_dir).join("client.json");
+        if me.as_ref().is_some_and(|p| {
+            p.to_string_lossy()
+                .eq_ignore_ascii_case(&installed_exe.to_string_lossy())
+        }) && client_json.is_file()
+        {
+            running_client_json = Some(client_json);
+            break;
+        }
+    }
     // Double-clicking a downloaded farmd.exe (outside the install folder)
     // opens the install/upgrade wizard even when an older version is
     // already installed; double-clicking the installed copy runs the tray.
-    let res = if running_installed && client_json.is_file() {
+    let res = if let Some(client_json) = running_client_json {
         tray_cli(&[
             "--client-config".into(),
             client_json.to_string_lossy().into_owned(),
@@ -3321,6 +3911,8 @@ fn managed_install_paths(
     for extra in [
         prefix.join(".install.lock"),
         config_dir.join(".install.lock"),
+        config_dir.join("service.json"),
+        machine_endpoint_path(config_dir),
         prefix.join("credentials").join("known_hosts"),
         prefix.join("credentials").join("id_ed25519"),
         prefix.join("credentials").join("id_ed25519.pub"),
@@ -3338,9 +3930,27 @@ fn remove_managed_install(
     units_dir: &Path,
     token_file: Option<&Path>,
 ) -> Vec<String> {
+    let is_machine = config_dir.join("service.json").is_file()
+        || PathBuf::from(machine_install_defaults().config_dir) == config_dir;
+    remove_managed_install_with_scope(prefix, config_dir, units_dir, token_file, is_machine)
+}
+
+fn remove_managed_install_with_scope(
+    prefix: &Path,
+    config_dir: &Path,
+    units_dir: &Path,
+    token_file: Option<&Path>,
+    all_users: bool,
+) -> Vec<String> {
+    #[cfg(windows)]
+    if all_users {
+        let _ = crate::machine_service::remove_windows_service();
+    }
     stop_installed_processes(prefix);
     #[cfg(windows)]
-    crate::win32::unregister_windows_uninstall_entry();
+    crate::win32::unregister_windows_uninstall_scope(all_users);
+    #[cfg(not(windows))]
+    let _ = all_users;
     let self_exe = std::env::current_exe().ok();
     let mut removed = Vec::new();
     for path in managed_install_paths(prefix, config_dir, units_dir, token_file) {
@@ -3413,10 +4023,18 @@ fn remove_managed_install(
         }
     }
     // Best-effort cleanup of empty managed directories (never deletes non-empty user dirs).
+    let state_dir = config_dir.parent().unwrap_or(config_dir).join("state");
+    let config_parent_creds = config_dir
+        .parent()
+        .unwrap_or(config_dir)
+        .join("credentials");
     for dir in [
         prefix.join("bin"),
         config_dir.to_path_buf(),
+        state_dir,
+        config_parent_creds,
         prefix.join("credentials"),
+        config_dir.parent().unwrap_or(config_dir).to_path_buf(),
         prefix.to_path_buf(),
     ] {
         let _ = std::fs::remove_dir(&dir);
@@ -3425,25 +4043,63 @@ fn remove_managed_install(
 }
 
 fn uninstall_cli(rest: &[String]) -> Result<(), String> {
-    let o = parse_opts(rest, &["prefix", "config-dir", "units-dir"], &["yes"])?;
-    let d = default_install_defaults();
+    let o = parse_opts(
+        rest,
+        &["prefix", "config-dir", "units-dir", "scope"],
+        &["yes"],
+    )?;
+    let scope = match o.get("scope") {
+        Some("machine") => "machine",
+        Some("user") => "user",
+        Some(other) => {
+            return Err(format!(
+                "bad-install-scope: --scope must be user or machine (got {other:?})"
+            ))
+        }
+        None => {
+            let m = machine_install_defaults();
+            if o.get("prefix").is_none()
+                && PathBuf::from(&m.config_dir).join("client.json").is_file()
+            {
+                "machine"
+            } else {
+                "user"
+            }
+        }
+    };
+    let all_users = scope == "machine";
+    let d = if all_users {
+        machine_install_defaults()
+    } else {
+        default_install_defaults()
+    };
     let prefix = PathBuf::from(o.get("prefix").unwrap_or(&d.prefix));
     let config_dir = PathBuf::from(o.get("config-dir").unwrap_or(&d.config_dir));
     let units_dir = PathBuf::from(o.get("units-dir").unwrap_or(&d.units_dir));
-    let token_from_cfg = std::fs::read_to_string(config_dir.join("client.json"))
+    let token_from_cfg = std::fs::read_to_string(config_dir.join("service.json"))
+        .or_else(|_| std::fs::read_to_string(config_dir.join("client.json")))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| {
-            v.get("token_file")
+            v.get("client")
+                .and_then(|c| c.get("token_file"))
+                .or_else(|| v.get("token_file"))
                 .and_then(|x| x.as_str())
                 .map(PathBuf::from)
-        });
-    let removed =
-        remove_managed_install(&prefix, &config_dir, &units_dir, token_from_cfg.as_deref());
+        })
+        .or_else(|| Some(PathBuf::from(&d.token_file)));
+    let removed = remove_managed_install_with_scope(
+        &prefix,
+        &config_dir,
+        &units_dir,
+        token_from_cfg.as_deref(),
+        all_users,
+    );
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "schema": "farmd/uninstall/v1",
+            "install_scope": scope,
             "removed": removed,
         }))
         .unwrap()
@@ -3495,6 +4151,7 @@ fn install_gui(
     listen: &str,
     open: bool,
     uninstall_mode: bool,
+    initial_scope: String,
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
@@ -3512,6 +4169,11 @@ fn install_gui(
         existing_version: Option<String>,
         commit: String,
         scope: String,
+        install_scope: String,
+        elevated: bool,
+        per_user_existing: Option<String>,
+        user_defaults: Option<InstallDefaults>,
+        machine_defaults: Option<InstallDefaults>,
         phase: String,
         code_from_file: bool,
         defaults: Option<InstallDefaults>,
@@ -3551,9 +4213,21 @@ fn install_gui(
             })
             .collect()
     }
+    let user_defaults_val = default_install_defaults();
+    let machine_defaults_val = machine_install_defaults();
+    let per_user_existing = detect_existing_version(Path::new(&user_defaults_val.prefix));
+    let machine_existing = detect_existing_version(Path::new(&machine_defaults_val.prefix));
     let (initial_phase, initial_plan, defaults, initial_removed, existing_version) =
         if uninstall_mode {
-            let d = default_install_defaults();
+            let is_mach = initial_scope == "machine"
+                || PathBuf::from(&machine_defaults_val.config_dir)
+                    .join("client.json")
+                    .is_file();
+            let d = if is_mach {
+                machine_defaults_val.clone()
+            } else {
+                user_defaults_val.clone()
+            };
             let existing: Vec<String> = managed_install_paths(
                 Path::new(&d.prefix),
                 Path::new(&d.config_dir),
@@ -3574,12 +4248,20 @@ fn install_gui(
                     ("planned", Some(plan), None, Vec::new(), ev)
                 }
                 None => {
-                    let mut d = default_install_defaults();
+                    let mut d = if initial_scope == "machine" {
+                        machine_defaults_val.clone()
+                    } else {
+                        user_defaults_val.clone()
+                    };
                     if let Some(ref code) = initial_code {
                         d.server = code.server.clone();
                         d.server_key = code.server_key.clone();
                     }
-                    let ev = detect_existing_version(Path::new(&d.prefix));
+                    let ev = if initial_scope == "machine" {
+                        machine_existing.clone().or(per_user_existing.clone())
+                    } else {
+                        per_user_existing.clone()
+                    };
                     // Read-only check for an existing SSH public key; never write
                     // files before the user clicks Install (and HTTPS mode needs no SSH key).
                     let pub_path = PathBuf::from(&d.ssh_identity_file).with_extension("pub");
@@ -3598,6 +4280,8 @@ fn install_gui(
         .as_ref()
         .map(|r| r.prefix.clone())
         .unwrap_or_else(|| PathBuf::from(default_install_defaults().prefix));
+    let trusted_machine_prefix = PathBuf::from(&machine_defaults_val.prefix);
+    let selected_scope_state = Arc::new(Mutex::new(initial_scope.clone()));
     let active_request = Arc::new(Mutex::new(initial_request));
     let pending_token: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let pending_known_hosts: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -3619,6 +4303,15 @@ fn install_gui(
             .take(12)
             .collect(),
         scope: INSTALL_SCOPE.into(),
+        install_scope: initial_scope.clone(),
+        elevated: is_elevated(),
+        per_user_existing,
+        user_defaults: Some(user_defaults_val),
+        machine_defaults: if cfg!(windows) {
+            Some(machine_defaults_val)
+        } else {
+            None
+        },
         phase: initial_phase.into(),
         code_from_file: has_preloaded_code,
         defaults,
@@ -3750,12 +4443,39 @@ fn install_gui(
                 | ("POST", "/api/recheck")
                 | ("POST", "/api/undo")
                 | ("POST", "/api/close")
+                | ("POST", "/api/relaunch-elevated")
                 | ("POST", "/api/start-tray") => {
                     if !given
                         .as_deref()
                         .is_some_and(|g| dashboard::token_matches(g, &token))
                     {
                         return dashboard::error(401, "unauthorized");
+                    }
+                    if req.path == "/api/relaunch-elevated" {
+                        #[cfg(windows)]
+                        {
+                            let mut args = String::from("install gui --scope machine");
+                            if let Some(ref cf) = *pending_code_file.lock().unwrap() {
+                                args.push_str(&format!(" --code-file \"{}\"", cf.display()));
+                            }
+                            if let Err(e) = crate::win32::relaunch_elevated(&args) {
+                                return dashboard::Response {
+                                    status: 500,
+                                    content_type: "application/json",
+                                    body: json!({"error": e}).to_string().into_bytes(),
+                                    set_cookie: None,
+                                };
+                            }
+                            std::thread::spawn(|| {
+                                std::thread::sleep(Duration::from_millis(300));
+                                std::process::exit(0);
+                            });
+                            return page("application/json", r#"{"relaunched":true}"#);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            return dashboard::error(400, "not-supported-on-this-platform");
+                        }
                     }
                     if req.path == "/api/plan" {
                         let mut s = session.lock().unwrap();
@@ -3773,6 +4493,18 @@ fn install_gui(
                                     );
                                 }
                             };
+                        let req_scope = raw_val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("install_scope"))
+                            .and_then(|v| v.as_str().map(str::to_string))
+                            .unwrap_or_else(|| "user".into());
+                        let req_scope = if req_scope == "machine" {
+                            "machine".to_string()
+                        } else {
+                            "user".to_string()
+                        };
+                        *selected_scope_state.lock().unwrap() = req_scope.clone();
+                        s.install_scope = req_scope.clone();
                         let pasted_token = raw_val
                             .as_object_mut()
                             .and_then(|o| o.remove("token"))
@@ -3855,10 +4587,18 @@ fn install_gui(
                                     .map(|plan| (parsed, plan))
                             }) {
                             Ok((parsed, plan)) => {
-                                // Only probe existing_version on the trusted default/CLI prefix;
+                                // Only probe existing_version on trusted default/CLI prefixes;
                                 // never execute an arbitrary binary named in POST /api/plan (HIGH-7).
-                                s.existing_version = if parsed.prefix == trusted_prefix {
-                                    detect_existing_version(&parsed.prefix)
+                                s.existing_version = if parsed.prefix == trusted_prefix
+                                    || parsed.prefix == trusted_machine_prefix
+                                {
+                                    detect_existing_version(&parsed.prefix).or_else(|| {
+                                        if req_scope == "machine" {
+                                            s.per_user_existing.clone()
+                                        } else {
+                                            None
+                                        }
+                                    })
                                 } else {
                                     None
                                 };
@@ -4074,11 +4814,131 @@ fn install_gui(
                         let kh_to_write = pending_known_hosts.lock().unwrap().take();
                         let code_to_redeem = pending_code.lock().unwrap().take();
                         let code_file_to_delete = pending_code_file.lock().unwrap().take();
+                        let apply_scope = selected_scope_state.lock().unwrap().clone();
                         s.phase = "running".into();
                         drop(s);
-                        let (session, self_bytes, launched_tray) =
-                            (session.clone(), self_bytes.clone(), launched_tray.clone());
+                        let (session, self_bytes, launched_tray, active_request_bg) = (
+                            session.clone(),
+                            self_bytes.clone(),
+                            launched_tray.clone(),
+                            active_request.clone(),
+                        );
                         std::thread::spawn(move || {
+                            if apply_scope == "machine" {
+                                let mut redeem_err: Option<String> = None;
+                                let mut fresh_tok = token_to_write;
+                                if let Some(code) = code_to_redeem {
+                                    match https_wire::redeem_pairing_code(
+                                        &code,
+                                        Duration::from_secs(15),
+                                    ) {
+                                        Ok((tok, _, _)) => {
+                                            fresh_tok = Some(tok);
+                                            if !keep_code_file {
+                                                if let Some(ref cf) = code_file_to_delete {
+                                                    let _ = std::fs::remove_file(cf);
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            redeem_err = Some(format!(
+                                                "Could not redeem connection code: {e}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                let mark = session.clone();
+                                let cb = move |kind: &str| {
+                                    if let Some(step) =
+                                        mark.lock().unwrap().steps.iter_mut().find(|x| x.id == kind)
+                                    {
+                                        step.state = "done".into();
+                                    }
+                                };
+                                let applied = apply_machine_install(
+                                    &request,
+                                    fresh_tok.as_deref(),
+                                    &self_bytes,
+                                    Some(&cb),
+                                );
+                                match applied {
+                                    Err(msg) => {
+                                        let mut s = session.lock().unwrap();
+                                        s.phase = "rolled-back".into();
+                                        s.error = msg;
+                                        return;
+                                    }
+                                    Ok(out) => {
+                                        *active_request_bg.lock().unwrap() =
+                                            Some(out.public_request.clone());
+                                        {
+                                            let mut s = session.lock().unwrap();
+                                            for a in &out.report.actions {
+                                                if let Some(step) =
+                                                    s.steps.iter_mut().find(|x| x.id == a.kind)
+                                                {
+                                                    step.state = if a.action == "unchanged" {
+                                                        "unchanged".into()
+                                                    } else {
+                                                        "done".into()
+                                                    };
+                                                }
+                                            }
+                                            s.report = Some(out.report);
+                                        }
+                                        let health = if let Some(ref re) = redeem_err {
+                                            Err(re.clone())
+                                        } else {
+                                            check_installed_health(&out.public_request)
+                                        };
+                                        let mut s = session.lock().unwrap();
+                                        match &health {
+                                            Ok(h) if h.backend.reachable => {
+                                                s.health = Some(h.clone());
+                                                s.steps[4].state = "done".into();
+                                                s.steps[4].detail.clear();
+                                                s.steps[5].state = "done".into();
+                                                s.steps[5].detail.clear();
+                                                s.health_hint.clear();
+                                                if out.public_request.tray_autostart
+                                                    && !s.tray_launched
+                                                {
+                                                    if let Ok(child) =
+                                                        spawn_installed_tray(&out.public_request)
+                                                    {
+                                                        *launched_tray.lock().unwrap() =
+                                                            Some(child);
+                                                        s.tray_launched = true;
+                                                    }
+                                                }
+                                                s.phase = "done".into();
+                                            }
+                                            _ => {
+                                                let (detail, hint) = if let Some(re) = redeem_err {
+                                                    (
+                                                        "pairing-failed".into(),
+                                                        format!(
+                                                            "{re}. Paste a fresh connection code from your farm portal below and click Try again, or click Undo install."
+                                                        ),
+                                                    )
+                                                } else {
+                                                    diagnose_install_health(
+                                                        &out.public_request,
+                                                        &health,
+                                                    )
+                                                };
+                                                s.steps[4].state = "failed".into();
+                                                s.steps[4].detail = detail;
+                                                s.steps[5].state = "waiting".into();
+                                                s.steps[5].detail = "not connected".into();
+                                                s.health_hint = hint;
+                                                s.phase = "installed-health-failed".into();
+                                            }
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
                             // Stop any running older tray and dashboards before upgrading files in place.
                             stop_installed_processes(&request.prefix);
                             if let Some(ref tunnel) = request.client.ssh_tunnel {
@@ -4944,6 +5804,7 @@ mod tests {
                     "health",
                     "dashboard",
                     "tray",
+                    "machine-service",
                     "mode",
                     "config",
                     "install",
@@ -4998,6 +5859,8 @@ mod tests {
                 ssh_tunnel: None,
                 auto_update: true,
                 release_keys: Vec::new(),
+                machine_service_endpoint: None,
+                install_scope: None,
             },
         };
         let (code, hint) = diagnose_install_health(&req, &Err("nope".into()));
@@ -5088,7 +5951,7 @@ mod tests {
         let parsed = read_connection_code_file(&path.to_string_lossy()).unwrap();
         assert_eq!(parsed.server, "https://farm.example.com/farm-api/v1");
         assert_eq!(parsed.pairing_token, "tok_test_123");
-        let req = default_request_for_code(&parsed);
+        let req = default_request_for_code(&parsed, "user");
         assert_eq!(
             req.client.server.as_deref(),
             Some("https://farm.example.com/farm-api/v1")

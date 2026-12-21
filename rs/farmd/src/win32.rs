@@ -264,6 +264,32 @@ unsafe extern "system" {
         security_descriptor: *mut *mut c_void,
         security_descriptor_size: *mut u32,
     ) -> i32;
+    fn StartServiceCtrlDispatcherW(table: *const ServiceTableEntryW) -> i32;
+    fn RegisterServiceCtrlHandlerExW(
+        service_name: *const u16,
+        handler_proc: unsafe extern "system" fn(u32, u32, *mut c_void, *mut c_void) -> u32,
+        context: *mut c_void,
+    ) -> *mut c_void;
+    fn SetServiceStatus(status_handle: *mut c_void, status: *const ServiceStatus) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ServiceTableEntryW {
+    service_name: *const u16,
+    service_proc: Option<unsafe extern "system" fn(u32, *mut *mut u16)>,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ServiceStatus {
+    dw_service_type: u32,
+    dw_current_state: u32,
+    dw_controls_accepted: u32,
+    dw_win32_exit_code: u32,
+    dw_service_specific_exit_code: u32,
+    dw_check_point: u32,
+    dw_wait_hint: u32,
 }
 
 /// Fill `bytes` from the system generator, the `/dev/urandom` of
@@ -384,6 +410,220 @@ pub(crate) fn console_owned_by_other_session(
         Some(mine) => active_console_session != mine,
         None => false,
     }
+}
+
+/// Return this process's Windows interactive session ID.
+#[cfg(windows)]
+pub(crate) fn current_session_id() -> Option<u32> {
+    let mut id = 0u32;
+    if unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut id) } != 0 {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Whether this Windows process is currently running elevated (Administrator).
+#[cfg(windows)]
+pub(crate) fn is_process_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+    let mut token: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return false;
+    }
+    let mut elevated: u32 = 0;
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            (&mut elevated as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+            &mut needed,
+        )
+    } != 0;
+    unsafe { CloseHandle(token) };
+    ok && elevated != 0
+}
+
+/// Launch a fresh elevated copy of this executable via UAC (`runas`).
+#[cfg(windows)]
+pub(crate) fn relaunch_elevated(args: &str) -> Result<(), String> {
+    const SW_SHOWNORMAL: i32 = 1;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let op = wide("runas");
+    let file = wide_os(exe.as_os_str());
+    let params = wide(args);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file.as_ptr(),
+            params.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if rc <= 32 {
+        Err(format!("UAC elevation was cancelled or failed (code {rc})"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Run `body(stop_flag)` as a Windows Service under SCM when launched by the
+/// Service Control Manager, or directly in the foreground if not attached to
+/// SCM (`ERROR_FAILED_SERVICE_CONTROLLER_CONNECT = 1063`).
+#[cfg(windows)]
+pub(crate) fn run_windows_service_main(
+    service_name: &str,
+    body: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String>
+        + Send
+        + 'static,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type BoxBody = Box<dyn FnOnce(Arc<AtomicBool>) -> Result<(), String> + Send + 'static>;
+    struct ScmState {
+        name_w: Vec<u16>,
+        body: Option<BoxBody>,
+        stop: Arc<AtomicBool>,
+        result: Option<Result<(), String>>,
+        status_handle: usize,
+    }
+    static SCM: OnceLock<Mutex<Option<ScmState>>> = OnceLock::new();
+
+    unsafe extern "system" fn ctrl_handler(
+        control: u32,
+        _event_type: u32,
+        _event_data: *mut c_void,
+        _context: *mut c_void,
+    ) -> u32 {
+        const SERVICE_CONTROL_STOP: u32 = 1;
+        const SERVICE_CONTROL_SHUTDOWN: u32 = 5;
+        const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10;
+        const SERVICE_STOP_PENDING: u32 = 3;
+        if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
+            if let Some(lock) = SCM.get() {
+                if let Ok(guard) = lock.lock() {
+                    if let Some(ref st) = *guard {
+                        st.stop.store(true, Ordering::SeqCst);
+                        if st.status_handle != 0 {
+                            let s = ServiceStatus {
+                                dw_service_type: SERVICE_WIN32_OWN_PROCESS,
+                                dw_current_state: SERVICE_STOP_PENDING,
+                                dw_controls_accepted: 0,
+                                dw_win32_exit_code: 0,
+                                dw_service_specific_exit_code: 0,
+                                dw_check_point: 1,
+                                dw_wait_hint: 5_000,
+                            };
+                            unsafe { SetServiceStatus(st.status_handle as *mut c_void, &s) };
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+
+    unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+        const SERVICE_WIN32_OWN_PROCESS: u32 = 0x10;
+        const SERVICE_RUNNING: u32 = 4;
+        const SERVICE_STOPPED: u32 = 1;
+        const SERVICE_ACCEPT_STOP: u32 = 1;
+        const SERVICE_ACCEPT_SHUTDOWN: u32 = 4;
+        let Some(lock) = SCM.get() else { return };
+        let (name_w, stop, body_fn) = {
+            let Ok(mut guard) = lock.lock() else { return };
+            let Some(ref mut st) = *guard else { return };
+            (st.name_w.clone(), st.stop.clone(), st.body.take())
+        };
+        let handle = unsafe {
+            RegisterServiceCtrlHandlerExW(name_w.as_ptr(), ctrl_handler, std::ptr::null_mut())
+        };
+        if !handle.is_null() {
+            if let Ok(mut guard) = lock.lock() {
+                if let Some(ref mut st) = *guard {
+                    st.status_handle = handle as usize;
+                }
+            }
+            let running = ServiceStatus {
+                dw_service_type: SERVICE_WIN32_OWN_PROCESS,
+                dw_current_state: SERVICE_RUNNING,
+                dw_controls_accepted: SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+                dw_win32_exit_code: 0,
+                dw_service_specific_exit_code: 0,
+                dw_check_point: 0,
+                dw_wait_hint: 0,
+            };
+            unsafe { SetServiceStatus(handle, &running) };
+        }
+        let res = match body_fn {
+            Some(f) => f(stop),
+            None => Ok(()),
+        };
+        let exit_code = if res.is_ok() { 0 } else { 1 };
+        if let Ok(mut guard) = lock.lock() {
+            if let Some(ref mut st) = *guard {
+                st.result = Some(res);
+            }
+        }
+        if !handle.is_null() {
+            let stopped = ServiceStatus {
+                dw_service_type: SERVICE_WIN32_OWN_PROCESS,
+                dw_current_state: SERVICE_STOPPED,
+                dw_controls_accepted: 0,
+                dw_win32_exit_code: exit_code,
+                dw_service_specific_exit_code: 0,
+                dw_check_point: 0,
+                dw_wait_hint: 0,
+            };
+            unsafe { SetServiceStatus(handle, &stopped) };
+        }
+    }
+
+    let name_w = wide(service_name);
+    let stop = Arc::new(AtomicBool::new(false));
+    let lock = SCM.get_or_init(|| Mutex::new(None));
+    *lock.lock().unwrap() = Some(ScmState {
+        name_w: name_w.clone(),
+        body: Some(Box::new(body)),
+        stop: stop.clone(),
+        result: None,
+        status_handle: 0,
+    });
+    let table = [
+        ServiceTableEntryW {
+            service_name: name_w.as_ptr(),
+            service_proc: Some(service_main),
+        },
+        ServiceTableEntryW {
+            service_name: std::ptr::null(),
+            service_proc: None,
+        },
+    ];
+    let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if ok == 0 {
+        const ERROR_FAILED_SERVICE_CONTROLLER_CONNECT: u32 = 1063;
+        let err = unsafe { GetLastError() };
+        if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
+            let taken = lock.lock().unwrap().take().and_then(|s| s.body);
+            if let Some(f) = taken {
+                return f(stop);
+            }
+        }
+        return Err(format!("StartServiceCtrlDispatcherW failed ({err})"));
+    }
+    lock.lock()
+        .unwrap()
+        .take()
+        .and_then(|s| s.result)
+        .unwrap_or(Ok(()))
 }
 
 /// Whether another Windows user account currently owns the active physical
@@ -742,19 +982,37 @@ pub(crate) fn terminate_processes_under(prefix: &Path) -> usize {
 }
 
 /// Register a per-user Windows Apps & Features Uninstall entry under
+/// Register a per-user Windows Apps & Features Uninstall entry under
 /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd`
 /// (requires no administrator elevation).
 #[cfg(windows)]
 pub(crate) fn register_windows_uninstall_entry(prefix: &Path, version: &str) {
+    register_windows_uninstall_scope(prefix, version, false);
+}
+
+/// Register a Windows Apps & Features Uninstall entry (HKCU for per-user,
+/// HKLM for all-users machine installs).
+#[cfg(windows)]
+pub(crate) fn register_windows_uninstall_scope(prefix: &Path, version: &str, all_users: bool) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd";
+    let key = if all_users {
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd"
+    } else {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd"
+    };
     let exe = prefix.join("bin").join("farmd.exe");
-    let uninstall_cmd = format!("\"{}\" install gui --uninstall", exe.display());
-    let quiet_cmd = format!("\"{}\" uninstall --yes", exe.display());
+    let scope_flag = if all_users { " --scope machine" } else { "" };
+    let uninstall_cmd = format!("\"{}\" install gui --uninstall{scope_flag}", exe.display());
+    let quiet_cmd = format!("\"{}\" uninstall --yes{scope_flag}", exe.display());
     let install_loc = prefix.display().to_string();
+    let display_name = if all_users {
+        "farmd (job farm client — all users)"
+    } else {
+        "farmd (job farm client)"
+    };
     let entries: &[(&str, &str, &str)] = &[
-        ("DisplayName", "REG_SZ", "farmd (job farm client)"),
+        ("DisplayName", "REG_SZ", display_name),
         ("DisplayVersion", "REG_SZ", version),
         ("Publisher", "REG_SZ", "farmd"),
         ("InstallLocation", "REG_SZ", &install_loc),
@@ -766,7 +1024,7 @@ pub(crate) fn register_windows_uninstall_entry(prefix: &Path, version: &str) {
     let reg_exe = system32_exe("reg.exe");
     for (name, kind, val) in entries {
         let _ = std::process::Command::new(&reg_exe)
-            .args(["add", KEY, "/v", name, "/t", kind, "/d", val, "/f"])
+            .args(["add", key, "/v", name, "/t", kind, "/d", val, "/f"])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -775,14 +1033,18 @@ pub(crate) fn register_windows_uninstall_entry(prefix: &Path, version: &str) {
     }
 }
 
-/// Remove the per-user Windows Apps & Features Uninstall entry.
+/// Remove the Windows Apps & Features Uninstall entry for the specified scope.
 #[cfg(windows)]
-pub(crate) fn unregister_windows_uninstall_entry() {
+pub(crate) fn unregister_windows_uninstall_scope(all_users: bool) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd";
+    let key = if all_users {
+        r"HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd"
+    } else {
+        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\farmd"
+    };
     let _ = std::process::Command::new(system32_exe("reg.exe"))
-        .args(["delete", KEY, "/f"])
+        .args(["delete", key, "/f"])
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -898,6 +1160,137 @@ pub(crate) fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), Str
         b_inherit_handle: 0,
     };
 
+    let write_res = (|| -> Result<(), String> {
+        let handle = unsafe {
+            CreateFileW(
+                tmp_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &sa,
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return Err(format!(
+                "token write {}: CreateFileW failed ({})",
+                tmp.display(),
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let chunk = &bytes[offset..bytes.len().min(offset + 65536)];
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    chunk.as_ptr(),
+                    chunk.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                let err = unsafe { GetLastError() };
+                unsafe { CloseHandle(handle) };
+                return Err(format!(
+                    "token write {}: WriteFile failed ({err})",
+                    tmp.display()
+                ));
+            }
+            offset += written as usize;
+        }
+        let flushed = unsafe { FlushFileBuffers(handle) };
+        let flush_err = unsafe { GetLastError() };
+        unsafe { CloseHandle(handle) };
+        if flushed == 0 {
+            return Err(format!(
+                "token write {}: FlushFileBuffers failed ({flush_err})",
+                tmp.display()
+            ));
+        }
+        token_file_private(&tmp)?;
+        let dst_w = wide_os(path.as_os_str());
+        if unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            return Err(format!(
+                "token rename {}: MoveFileExW failed ({})",
+                path.display(),
+                unsafe { GetLastError() }
+            ));
+        }
+        token_file_private(path)
+    })();
+    unsafe { LocalFree(sd) };
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// Atomically write a machine-level token file on Windows whose protected
+/// DACL allows ONLY `SYSTEM` and built-in `Administrators` (`D:P(A;;FA;;;SY)(A;;FA;;;BA)`),
+/// so signed-in non-admin users can never read the farm credential.
+#[cfg(windows)]
+pub(crate) fn write_admin_only_token_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("token dir {}: {e}", parent.display()))?;
+        }
+    }
+    write_token_file_with_sddl(path, bytes, "D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+}
+
+#[cfg(windows)]
+fn write_token_file_with_sddl(path: &Path, bytes: &[u8], sddl_str: &str) -> Result<(), String> {
+    const SDDL_REVISION_1: u32 = 1;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x0000_0001;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x0000_0008;
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+
+    let sddl = wide(sddl_str);
+    let mut sd: *mut c_void = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(format!(
+            "token-file-permissions: failed to build security descriptor ({})",
+            unsafe { GetLastError() }
+        ));
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("client.token"),
+        std::process::id()
+    );
+    let tmp = path.with_file_name(tmp_name);
+    let tmp_w = wide_os(tmp.as_os_str());
+    let sa = SecurityAttributes {
+        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: sd,
+        b_inherit_handle: 0,
+    };
     let write_res = (|| -> Result<(), String> {
         let handle = unsafe {
             CreateFileW(

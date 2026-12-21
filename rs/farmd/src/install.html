@@ -12,6 +12,30 @@
 <p id="summary" class="summary-line">Loading setup…</p>
 <div id="health-hint" class="banner" hidden></div>
 <form id="setup-form" hidden>
+<section id="scope-section" class="setup-card" hidden>
+<h2>Who can use farmd on this PC?</h2>
+<div class="scope-options">
+  <label class="scope-choice" for="scope-user">
+    <input id="scope-user" name="install_scope" type="radio" value="user" checked>
+    <div>
+      <strong>Install for this user only</strong>
+      <p class="muted">Installs into your user folder (no Administrator prompt). Only your Windows account sees the tray icon and farm controls.</p>
+    </div>
+  </label>
+  <label class="scope-choice" for="scope-machine">
+    <input id="scope-machine" name="install_scope" type="radio" value="machine">
+    <div>
+      <strong>Install for all users on this PC</strong>
+      <p class="muted">Installs a background service for the whole PC (requires Administrator). Every signed-in user gets a tray icon to view or pause the farm, farm credentials stay admin-only, and activity in any user's session counts as present.</p>
+    </div>
+  </label>
+</div>
+<div id="scope-migration-note" class="banner" hidden></div>
+<div id="elevation-banner" class="banner" hidden>
+  <span>Installing for all users needs Administrator permission.</span>
+  <button id="relaunch-admin-btn" type="button" class="secondary-btn">Restart as Administrator</button>
+</div>
+</section>
 <section class="setup-card">
 <h2>Connect to Your Farm</h2>
 <label for="f-connection-code">Connection code (from Step 2 on your farm portal)</label>

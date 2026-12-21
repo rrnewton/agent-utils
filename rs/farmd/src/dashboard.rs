@@ -1894,6 +1894,10 @@ fn write_response(stream: &mut impl Write, r: &Response) {
 /// and a held connection is a slot another local user can sit on.
 pub(crate) type Handler = Arc<dyn Fn(&Request) -> Response + Send + Sync>;
 
+pub(crate) fn handle_bridge_stream(stream: TcpStream, handler: &Handler, max_body: usize) {
+    handle_within_body(stream, handler, HEAD_DEADLINE, max_body);
+}
+
 #[cfg(test)]
 fn handle_within(stream: TcpStream, handler: &Handler, head_within: Duration) {
     handle_within_body(stream, handler, head_within, 0);
@@ -2083,6 +2087,7 @@ pub(crate) type LogFetcher = Arc<dyn Fn(&str) -> Result<String, String> + Send +
 pub(crate) struct DashboardControls {
     pub(crate) control: Arc<Mutex<crate::tray::ControlState>>,
     pub(crate) control_path: Option<PathBuf>,
+    pub(crate) machine_endpoint: Option<PathBuf>,
     #[cfg(not(windows))]
     pub(crate) veto_file: Option<PathBuf>,
     pub(crate) log_fetcher: Option<LogFetcher>,
@@ -2422,18 +2427,31 @@ pub(crate) fn serve_with_controls(
                     Err(_) => return error(400, "bad-request"),
                 };
                 let now = now_ms();
-                let next = match crate::tray::ControlState::from_mode(
-                    &parsed.mode,
-                    parsed.pause_minutes,
-                    now,
-                ) {
-                    Ok(v) => v,
-                    Err(_) => return error(400, "bad-control-mode"),
+                let next = if let Some(ref ep) = controls.machine_endpoint {
+                    match crate::machine_service::client_send_control_mode(
+                        ep,
+                        &parsed.mode,
+                        parsed.pause_minutes,
+                    ) {
+                        Ok(v) => v,
+                        Err(_) => return error(502, "machine-service-unavailable"),
+                    }
+                } else {
+                    match crate::tray::ControlState::from_mode(
+                        &parsed.mode,
+                        parsed.pause_minutes,
+                        now,
+                    ) {
+                        Ok(v) => {
+                            if let Some(path) = &controls.control_path {
+                                let _ = v.save(path);
+                                let _ = crate::tray::publish_presence_beside(path, &v, now);
+                            }
+                            v
+                        }
+                        Err(_) => return error(400, "bad-control-mode"),
+                    }
                 };
-                if let Some(path) = &controls.control_path {
-                    let _ = next.save(path);
-                    let _ = crate::tray::publish_presence_beside(path, &next, now);
-                }
                 #[cfg(not(windows))]
                 if let Some(veto) = &controls.veto_file {
                     crate::tray::sync_veto_file(veto, &next, now);

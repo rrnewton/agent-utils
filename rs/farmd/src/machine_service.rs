@@ -1,0 +1,757 @@
+//! Machine-level client service for multi-user Windows installs (`--scope machine`).
+//!
+//! In an all-users install:
+//! - One privileged service (`farmd-client`, running as `LocalSystem`) owns the
+//!   farm server credential (`%ProgramData%\farmd\credentials\client.token`,
+//!   locked with an admin/SYSTEM-only DACL so standard users can never read it).
+//! - Each signed-in Windows user runs a lightweight per-session tray that talks
+//!   to the machine service over an authenticated loopback HTTP bridge
+//!   (`service-endpoint.json`, bearer token readable by signed-in users).
+//! - The service aggregates presence signals (input idle time, WTS active
+//!   console session, full-screen foreground app, non-farm GPU 3D usage) across
+//!   ALL active user sessions and writes the single authoritative machine
+//!   `presence.json` read by the WSL/Linux worker.
+
+use crate::dashboard::{
+    error, guard, guard_body, header, mint_token, token_matches, Request, Response,
+};
+use crate::tray::{ControlState, MachinePresenceSignals, PresenceSnapshot};
+use crate::*;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[allow(dead_code)]
+pub(crate) const WINDOWS_SERVICE_NAME: &str = "farmd-client";
+pub(crate) const ENDPOINT_SCHEMA: &str = "farmd/machine-service-endpoint/v1";
+const SESSION_STALE_MS: u64 = 15_000;
+const HEALTH_CACHE_TTL: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct ServiceEndpoint {
+    pub(crate) schema: String,
+    /// Loopback base URL, e.g. `http://127.0.0.1:17420`.
+    pub(crate) url: String,
+    /// Random per-boot 256-bit hex bearer token for local session trays.
+    pub(crate) bridge_token: String,
+    pub(crate) pid: u32,
+    pub(crate) updated_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct SessionPresenceReport {
+    pub(crate) session_id: u32,
+    pub(crate) idle_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) other_user_at_console: bool,
+    #[serde(default)]
+    pub(crate) fullscreen_app_active: bool,
+    #[serde(default)]
+    pub(crate) non_farm_gpu_3d_percent: Option<u32>,
+    #[serde(default)]
+    pub(crate) reported_ms: u64,
+}
+
+/// Aggregates presence across all active interactive sessions on the machine.
+#[derive(Default)]
+pub(crate) struct PresenceAggregator {
+    sessions: BTreeMap<u32, SessionPresenceReport>,
+}
+
+impl PresenceAggregator {
+    pub(crate) fn record(&mut self, mut report: SessionPresenceReport, now_ms: u64) {
+        report.reported_ms = now_ms;
+        self.sessions.insert(report.session_id, report);
+        self.prune(now_ms);
+    }
+
+    pub(crate) fn prune(&mut self, now_ms: u64) {
+        self.sessions
+            .retain(|_, r| now_ms.saturating_sub(r.reported_ms) <= SESSION_STALE_MS);
+    }
+
+    /// Combine all fresh session reports into one machine-wide signal:
+    /// - Minimum `idle_ms` across all sessions (activity in ANY session counts).
+    /// - Logical OR of `other_user_at_console` and `fullscreen_app_active`.
+    /// - Maximum `non_farm_gpu_3d_percent` across all sessions.
+    pub(crate) fn aggregate(&mut self, now_ms: u64) -> MachinePresenceSignals {
+        self.prune(now_ms);
+        if self.sessions.is_empty() {
+            return MachinePresenceSignals::default();
+        }
+        let mut min_idle: Option<u64> = None;
+        let mut other_user = false;
+        let mut fullscreen = false;
+        let mut max_gpu: Option<u32> = None;
+        for r in self.sessions.values() {
+            if let Some(ms) = r.idle_ms {
+                min_idle = Some(min_idle.map_or(ms, |cur| cur.min(ms)));
+            }
+            other_user |= r.other_user_at_console;
+            fullscreen |= r.fullscreen_app_active;
+            if let Some(pct) = r.non_farm_gpu_3d_percent {
+                max_gpu = Some(max_gpu.map_or(pct, |cur| cur.max(pct)));
+            }
+        }
+        MachinePresenceSignals {
+            idle_ms: min_idle,
+            other_user_at_console: other_user,
+            fullscreen_app_active: fullscreen,
+            non_farm_gpu_3d_percent: max_gpu,
+        }
+    }
+
+    pub(crate) fn active_session_count(&mut self, now_ms: u64) -> usize {
+        self.prune(now_ms);
+        self.sessions.len()
+    }
+}
+
+pub(crate) fn read_endpoint(path: &Path) -> Result<ServiceEndpoint, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("machine-service endpoint {}: {e}", path.display()))?;
+    let ep: ServiceEndpoint = serde_json::from_str(&text)
+        .map_err(|e| format!("bad machine-service endpoint {}: {e}", path.display()))?;
+    if ep.schema != ENDPOINT_SCHEMA || ep.bridge_token.len() < 32 {
+        return Err(format!(
+            "invalid machine-service endpoint {}",
+            path.display()
+        ));
+    }
+    let host_port = ep
+        .url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("non-http machine-service endpoint {}", ep.url))?;
+    let addr: SocketAddr = host_port
+        .parse()
+        .map_err(|_| format!("bad loopback address in endpoint {}", ep.url))?;
+    if !addr.ip().is_loopback() {
+        return Err(format!(
+            "refusing non-loopback machine-service endpoint {}",
+            ep.url
+        ));
+    }
+    Ok(ep)
+}
+
+fn bridge_http_call(
+    ep: &ServiceEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), String> {
+    let host_port = ep
+        .url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("bad endpoint url {}", ep.url))?;
+    let addr: SocketAddr = host_port
+        .parse()
+        .map_err(|_| format!("bad endpoint addr {host_port}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("machine-service unreachable ({host_port}): {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let payload = body.unwrap_or(&[]);
+    let content_headers = if !payload.is_empty() {
+        format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        )
+    } else {
+        String::new()
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {}\r\n{content_headers}Connection: close\r\n\r\n",
+        ep.bridge_token
+    );
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| format!("machine-service write: {e}"))?;
+    if !payload.is_empty() {
+        stream
+            .write_all(payload)
+            .map_err(|e| format!("machine-service body write: {e}"))?;
+    }
+    let mut raw = Vec::new();
+    stream
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("machine-service read: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "machine-service: truncated HTTP response".to_string())?;
+    let head_str = String::from_utf8_lossy(&raw[..split]);
+    let status = head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| "machine-service: malformed HTTP status".to_string())?;
+    Ok((status, raw[split + 4..].to_vec()))
+}
+
+pub(crate) fn client_fetch_health(
+    endpoint_path: &Path,
+    timeout: Duration,
+) -> Result<crate::health::Health, String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let (status, body) = bridge_http_call(&ep, "GET", "/v1/health", None, timeout)?;
+    if status != 200 {
+        return Err(format!("machine-service /v1/health returned HTTP {status}"));
+    }
+    serde_json::from_slice(&body).map_err(|e| format!("machine-service /v1/health bad JSON: {e}"))
+}
+
+pub(crate) fn client_report_presence(
+    endpoint_path: &Path,
+    session_id: u32,
+    signals: MachinePresenceSignals,
+) -> Result<PresenceSnapshot, String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let body = serde_json::to_vec(&SessionPresenceReport {
+        session_id,
+        idle_ms: signals.idle_ms,
+        other_user_at_console: signals.other_user_at_console,
+        fullscreen_app_active: signals.fullscreen_app_active,
+        non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
+        reported_ms: now_ms(),
+    })
+    .map_err(|e| e.to_string())?;
+    let (status, resp) = bridge_http_call(
+        &ep,
+        "POST",
+        "/v1/presence",
+        Some(&body),
+        Duration::from_secs(2),
+    )?;
+    if status != 200 {
+        return Err(format!(
+            "machine-service /v1/presence returned HTTP {status}"
+        ));
+    }
+    serde_json::from_slice(&resp).map_err(|e| format!("machine-service /v1/presence bad JSON: {e}"))
+}
+
+pub(crate) fn client_fetch_state(
+    endpoint_path: &Path,
+) -> Result<(ControlState, crate::policy::ModePolicy, PresenceSnapshot), String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let (status, resp) = bridge_http_call(&ep, "GET", "/v1/state", None, Duration::from_secs(2))?;
+    if status != 200 {
+        return Err(format!("machine-service /v1/state returned HTTP {status}"));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/state JSON: {e}"))?;
+    let ctrl: ControlState = serde_json::from_value(parsed["control"].clone())
+        .map_err(|e| format!("bad /v1/state control: {e}"))?;
+    let pol: crate::policy::ModePolicy = serde_json::from_value(parsed["policy"].clone())
+        .map_err(|e| format!("bad /v1/state policy: {e}"))?;
+    let pres: PresenceSnapshot = serde_json::from_value(parsed["presence"].clone())
+        .map_err(|e| format!("bad /v1/state presence: {e}"))?;
+    Ok((ctrl, pol, pres))
+}
+
+pub(crate) fn client_send_control(
+    endpoint_path: &Path,
+    action: &str,
+) -> Result<ControlState, String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let body = serde_json::json!({ "action": action }).to_string();
+    let (status, resp) = bridge_http_call(
+        &ep,
+        "POST",
+        "/v1/control",
+        Some(body.as_bytes()),
+        Duration::from_secs(3),
+    )?;
+    if status != 200 {
+        return Err(format!(
+            "machine-service /v1/control returned HTTP {status}"
+        ));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/control JSON: {e}"))?;
+    serde_json::from_value(parsed["control"].clone())
+        .map_err(|e| format!("bad /v1/control state: {e}"))
+}
+
+pub(crate) fn client_send_control_mode(
+    endpoint_path: &Path,
+    mode: &str,
+    pause_minutes: Option<u64>,
+) -> Result<ControlState, String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let body = serde_json::json!({ "mode": mode, "pause_minutes": pause_minutes }).to_string();
+    let (status, resp) = bridge_http_call(
+        &ep,
+        "POST",
+        "/v1/control",
+        Some(body.as_bytes()),
+        Duration::from_secs(3),
+    )?;
+    if status != 200 {
+        return Err(format!(
+            "machine-service /v1/control returned HTTP {status}"
+        ));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/control JSON: {e}"))?;
+    serde_json::from_value(parsed["control"].clone())
+        .map_err(|e| format!("bad /v1/control state: {e}"))
+}
+
+pub(crate) fn current_session_id() -> u32 {
+    #[cfg(windows)]
+    {
+        crate::win32::current_session_id().unwrap_or(1)
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe { libc::geteuid() }
+    }
+}
+
+/// Callback type for fetching fresh farm health inside the machine service.
+pub(crate) type HealthFetcher =
+    Arc<dyn Fn() -> Result<crate::health::Health, String> + Send + Sync>;
+
+struct CachedHealth {
+    fetched: Instant,
+    health: crate::health::Health,
+}
+
+/// Run the authenticated loopback bridge server until `stop` becomes true.
+/// Writes `endpoint_path` atomically once bound so per-session trays discover
+/// the bound port and bearer token immediately.
+pub(crate) fn serve_bridge(
+    listen: &str,
+    control_path: PathBuf,
+    endpoint_path: PathBuf,
+    fetcher: HealthFetcher,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let addr = crate::dashboard::loopback(listen)?;
+    let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("nonblocking listener: {e}"))?;
+    let bound = listener
+        .local_addr()
+        .map_err(|e| format!("local_addr: {e}"))?;
+    let host = bound.to_string();
+    let bridge_token = mint_token()?;
+    let endpoint = ServiceEndpoint {
+        schema: ENDPOINT_SCHEMA.into(),
+        url: format!("http://{bound}"),
+        bridge_token: bridge_token.clone(),
+        pid: std::process::id(),
+        updated_ms: now_ms(),
+    };
+    if let Some(parent) = endpoint_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let tmp = endpoint_path.with_extension("json.tmp");
+    let body = serde_json::to_string_pretty(&endpoint).unwrap() + "\n";
+    std::fs::write(&tmp, &body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if std::fs::rename(&tmp, &endpoint_path).is_err() {
+        let _ = std::fs::remove_file(&endpoint_path);
+        std::fs::rename(&tmp, &endpoint_path)
+            .map_err(|e| format!("rename {}: {e}", endpoint_path.display()))?;
+    }
+
+    let aggregator = Arc::new(Mutex::new(PresenceAggregator::default()));
+    let health_cache: Arc<Mutex<Option<CachedHealth>>> = Arc::new(Mutex::new(None));
+    let max_body = 8 * 1024usize;
+
+    let handler: Arc<dyn Fn(&Request) -> Response + Send + Sync> =
+        Arc::new(move |req: &Request| {
+            if let Err(r) = guard_body(req, &host, &["GET", "POST"], max_body) {
+                return r;
+            }
+            let given = match header(req, "authorization") {
+                Ok(v) => v.and_then(|v| v.strip_prefix("Bearer ")),
+                Err(s) => return error(s, "bad-request"),
+            };
+            if !given.is_some_and(|g| token_matches(g, &bridge_token)) {
+                return error(401, "unauthorized");
+            }
+            match (req.method.as_str(), req.path.as_str()) {
+                ("GET", "/v1/health") => {
+                    if let Err(r) = guard(req, &host, &["GET"]) {
+                        return r;
+                    }
+                    {
+                        let guard_h = health_cache.lock().unwrap();
+                        if let Some(ref c) = *guard_h {
+                            if c.fetched.elapsed() < HEALTH_CACHE_TTL {
+                                return Response {
+                                    status: 200,
+                                    content_type: "application/json",
+                                    body: serde_json::to_vec(&c.health).unwrap(),
+                                    set_cookie: None,
+                                };
+                            }
+                        }
+                    }
+                    match fetcher() {
+                        Ok(h) => {
+                            let bytes = serde_json::to_vec(&h).unwrap();
+                            *health_cache.lock().unwrap() = Some(CachedHealth {
+                                fetched: Instant::now(),
+                                health: h,
+                            });
+                            Response {
+                                status: 200,
+                                content_type: "application/json",
+                                body: bytes,
+                                set_cookie: None,
+                            }
+                        }
+                        Err(e) => Response {
+                            status: 503,
+                            content_type: "application/json",
+                            body: serde_json::json!({"error": e}).to_string().into_bytes(),
+                            set_cookie: None,
+                        },
+                    }
+                }
+                ("GET", "/v1/state") => {
+                    let now = now_ms();
+                    let ctrl = ControlState::load(&control_path, now);
+                    let pol = crate::policy::ModePolicy::load_beside_control(&control_path);
+                    let mut agg = aggregator.lock().unwrap();
+                    let signals = agg.aggregate(now);
+                    let sessions = agg.active_session_count(now);
+                    let snap =
+                        crate::tray::presence_snapshot_for_signals(signals, &ctrl, &pol, now);
+                    Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::json!({
+                            "control": ctrl,
+                            "policy": pol,
+                            "presence": snap,
+                            "active_sessions": sessions,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                        set_cookie: None,
+                    }
+                }
+                ("POST", "/v1/presence") => {
+                    let report: SessionPresenceReport = match serde_json::from_slice(&req.body) {
+                        Ok(r) => r,
+                        Err(_) => return error(400, "bad-request"),
+                    };
+                    let now = now_ms();
+                    let signals = {
+                        let mut agg = aggregator.lock().unwrap();
+                        agg.record(report, now);
+                        agg.aggregate(now)
+                    };
+                    let ctrl = ControlState::load(&control_path, now);
+                    let snap = crate::tray::publish_presence_with_signals(
+                        &control_path,
+                        &ctrl,
+                        signals,
+                        now,
+                    )
+                    .unwrap_or_else(|| {
+                        let pol = crate::policy::ModePolicy::load_beside_control(&control_path);
+                        crate::tray::presence_snapshot_for_signals(signals, &ctrl, &pol, now)
+                    });
+                    Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&snap).unwrap(),
+                        set_cookie: None,
+                    }
+                }
+                ("POST", "/v1/control") => {
+                    #[derive(Deserialize)]
+                    struct CtrlReq {
+                        #[serde(default)]
+                        action: Option<String>,
+                        #[serde(default)]
+                        mode: Option<String>,
+                        #[serde(default)]
+                        pause_minutes: Option<u64>,
+                    }
+                    let parsed: CtrlReq = match serde_json::from_slice(&req.body) {
+                        Ok(v) => v,
+                        Err(_) => return error(400, "bad-request"),
+                    };
+                    let now = now_ms();
+                    let mut ctrl = ControlState::load(&control_path, now);
+                    if let Some(ref act) = parsed.action {
+                        if !ctrl.apply_action(act, now) {
+                            return error(400, "bad-control-action");
+                        }
+                    } else if let Some(ref mode) = parsed.mode {
+                        match ControlState::from_mode(mode, parsed.pause_minutes, now) {
+                            Ok(next) => ctrl = next,
+                            Err(_) => return error(400, "bad-control-mode"),
+                        }
+                    } else {
+                        return error(400, "bad-control-action");
+                    }
+                    if let Err(e) = ctrl.save(&control_path) {
+                        return Response {
+                            status: 500,
+                            content_type: "application/json",
+                            body: serde_json::json!({"error": e}).to_string().into_bytes(),
+                            set_cookie: None,
+                        };
+                    }
+                    let signals = aggregator.lock().unwrap().aggregate(now);
+                    let snap = crate::tray::publish_presence_with_signals(
+                        &control_path,
+                        &ctrl,
+                        signals,
+                        now,
+                    );
+                    Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::json!({"control": ctrl, "presence": snap})
+                            .to_string()
+                            .into_bytes(),
+                        set_cookie: None,
+                    }
+                }
+                _ => error(404, "not-found"),
+            }
+        });
+
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let h = handler.clone();
+                let _ = std::thread::Builder::new().spawn(move || {
+                    crate::dashboard::handle_bridge_stream(stream, &h, max_body);
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&endpoint_path);
+    Ok(())
+}
+
+/// Register and start the Windows `farmd-client` service via `%SystemRoot%\System32\sc.exe`.
+#[cfg(windows)]
+pub(crate) fn install_windows_service(
+    exe_path: &Path,
+    client_config_path: &Path,
+) -> Result<(), String> {
+    let sc = crate::win32::system32_exe("sc.exe");
+    // Stop and remove any previous definition cleanly before creating the fresh one.
+    let _ = std::process::Command::new(&sc)
+        .args(["stop", WINDOWS_SERVICE_NAME])
+        .output();
+    std::thread::sleep(Duration::from_millis(600));
+    let _ = std::process::Command::new(&sc)
+        .args(["delete", WINDOWS_SERVICE_NAME])
+        .output();
+    std::thread::sleep(Duration::from_millis(400));
+
+    let bin_path = format!(
+        "\"{}\" machine-service --client-config \"{}\"",
+        exe_path.display(),
+        client_config_path.display()
+    );
+    let out = std::process::Command::new(&sc)
+        .args([
+            "create",
+            WINDOWS_SERVICE_NAME,
+            "binPath=",
+            &bin_path,
+            "start=",
+            "auto",
+            "DisplayName=",
+            "farmd Job Farm Client",
+        ])
+        .output()
+        .map_err(|e| format!("sc create failed to launch: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sc create {WINDOWS_SERVICE_NAME} failed (run as Administrator): {}",
+            String::from_utf8_lossy(&out.stdout).trim()
+        ));
+    }
+    let _ = std::process::Command::new(&sc)
+        .args([
+            "description",
+            WINDOWS_SERVICE_NAME,
+            "Shares farm status, machine-wide presence, and farm controls with all signed-in users without exposing farm credentials.",
+        ])
+        .output();
+    let _ = std::process::Command::new(&sc)
+        .args([
+            "failure",
+            WINDOWS_SERVICE_NAME,
+            "reset=",
+            "86400",
+            "actions=",
+            "restart/5000/restart/10000/restart/30000",
+        ])
+        .output();
+    let start = std::process::Command::new(&sc)
+        .args(["start", WINDOWS_SERVICE_NAME])
+        .output()
+        .map_err(|e| format!("sc start failed: {e}"))?;
+    if !start.status.success() {
+        return Err(format!(
+            "sc start {WINDOWS_SERVICE_NAME} failed: {}",
+            String::from_utf8_lossy(&start.stdout).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Stop and delete the Windows `farmd-client` service if registered.
+#[cfg(windows)]
+pub(crate) fn remove_windows_service() -> bool {
+    let sc = crate::win32::system32_exe("sc.exe");
+    let q = std::process::Command::new(&sc)
+        .args(["query", WINDOWS_SERVICE_NAME])
+        .output();
+    if !q.is_ok_and(|o| o.status.success()) {
+        return false;
+    }
+    let _ = std::process::Command::new(&sc)
+        .args(["stop", WINDOWS_SERVICE_NAME])
+        .output();
+    std::thread::sleep(Duration::from_millis(600));
+    let _ = std::process::Command::new(&sc)
+        .args(["delete", WINDOWS_SERVICE_NAME])
+        .output();
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presence_aggregator_combines_multiple_interactive_sessions() {
+        let mut agg = PresenceAggregator::default();
+        let now = 1_797_810_000_000u64;
+        // Session 1 (owner) has been idle 20 min, session 2 (second user) typed 3 s ago.
+        agg.record(
+            SessionPresenceReport {
+                session_id: 1,
+                idle_ms: Some(20 * 60_000),
+                other_user_at_console: false,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: Some(0),
+                reported_ms: now,
+            },
+            now,
+        );
+        agg.record(
+            SessionPresenceReport {
+                session_id: 2,
+                idle_ms: Some(3_000),
+                other_user_at_console: false,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: Some(42),
+                reported_ms: now,
+            },
+            now,
+        );
+        let combined = agg.aggregate(now + 1_000);
+        assert_eq!(combined.idle_ms, Some(3_000));
+        assert_eq!(combined.non_farm_gpu_3d_percent, Some(42));
+        assert!(combined.gpu_3d_active());
+
+        // After session 2 goes stale (>15 s), only session 1 remains -> away 20 min.
+        agg.record(
+            SessionPresenceReport {
+                session_id: 1,
+                idle_ms: Some(20 * 60_000),
+                other_user_at_console: false,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: Some(0),
+                reported_ms: now + 20_000,
+            },
+            now + 20_000,
+        );
+        let after = agg.aggregate(now + 20_000);
+        assert_eq!(after.idle_ms, Some(20 * 60_000));
+        assert!(!after.secondary_active());
+    }
+
+    #[test]
+    fn bridge_authenticates_proxies_health_and_aggregates_sessions() {
+        let dir = std::env::temp_dir().join(format!("farmd-machine-svc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctrl_path = dir.join("control.json");
+        let ep_path = dir.join("service-endpoint.json");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let ctrl_bg = ctrl_path.clone();
+        let ep_bg = ep_path.clone();
+        let sample =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap()
+                .health;
+        let fetcher: HealthFetcher = Arc::new(move || Ok(sample.clone()));
+
+        let th = std::thread::spawn(move || {
+            serve_bridge("127.0.0.1:0", ctrl_bg, ep_bg, fetcher, stop_bg).unwrap();
+        });
+        for _ in 0..80 {
+            if ep_path.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ep_path.is_file(), "service-endpoint.json not written");
+
+        // Unauthenticated request refused with 401.
+        let mut bad_ep = read_endpoint(&ep_path).unwrap();
+        bad_ep.bridge_token = "0".repeat(64);
+        let (st_unauth, _) =
+            bridge_http_call(&bad_ep, "GET", "/v1/health", None, Duration::from_secs(2)).unwrap();
+        assert_eq!(st_unauth, 401);
+
+        // Authenticated tray client fetches health, posts presence from session 2, and toggles mode.
+        let h = client_fetch_health(&ep_path, Duration::from_secs(2)).unwrap();
+        assert!(h.backend.reachable);
+        let snap = client_report_presence(
+            &ep_path,
+            2,
+            MachinePresenceSignals {
+                idle_ms: Some(1_000),
+                other_user_at_console: false,
+                fullscreen_app_active: true,
+                non_farm_gpu_3d_percent: Some(35),
+            },
+        )
+        .unwrap();
+        assert_eq!(snap.effective_mode.as_deref(), Some("light"));
+        assert!(snap.fullscreen_app_active);
+        assert!(dir.join("presence.json").is_file());
+
+        let ctrl = client_send_control(&ep_path, "pause-1h").unwrap();
+        assert_eq!(ctrl.mode, "paused");
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = th.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

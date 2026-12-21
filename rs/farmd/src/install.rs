@@ -72,6 +72,14 @@ pub(crate) struct Client {
     /// fail-closed when empty (HIGH-2).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) release_keys: Vec<String>,
+    /// Optional path to the machine-level service endpoint file (used on
+    /// multi-user Windows installs so non-admin session trays talk to the
+    /// local `farmd-client` service without reading `client.token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) machine_service_endpoint: Option<PathBuf>,
+    /// Install scope recorded by the installer: `"user"` or `"machine"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) install_scope: Option<String>,
 }
 
 fn auto_update_default() -> bool {
@@ -339,8 +347,9 @@ pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
         &client.server_key,
         &client.token_file,
         &client.backend_config,
+        &client.machine_service_endpoint,
     ) {
-        (Some(server), Some(key), Some(token), None) => {
+        (Some(server), Some(key), Some(token), None, ep) => {
             if server.is_empty() || server.len() > 512 || server.chars().any(char::is_control) {
                 return Err("bad-install-request: server".into());
             }
@@ -351,14 +360,34 @@ pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
                 return Err("bad-install-request: server_key must be 64 lowercase hex".into());
             }
             absolute(token, "token_file")?;
+            if let Some(ep) = ep {
+                absolute(ep, "machine_service_endpoint")?;
+            }
         }
-        (None, None, None, Some(backend)) => absolute(backend, "backend_config")?,
+        (Some(server), Some(key), None, None, Some(ep)) => {
+            if server.is_empty() || server.len() > 512 || server.chars().any(char::is_control) {
+                return Err("bad-install-request: server".into());
+            }
+            if server.starts_with("http://") || server.starts_with("https://") {
+                crate::https_wire::validate_http_server(server)?;
+            }
+            if !sha256_id(key) {
+                return Err("bad-install-request: server_key must be 64 lowercase hex".into());
+            }
+            absolute(ep, "machine_service_endpoint")?;
+        }
+        (None, None, None, Some(backend), None) => absolute(backend, "backend_config")?,
         _ => {
             return Err(
-                "bad-install-request: a client names server, server_key, and token_file, \
-                 or a backend_config, never a mixture"
+                "bad-install-request: a client names server, server_key, and token_file \
+                 (or machine_service_endpoint), or a backend_config, never a mixture"
                     .into(),
             )
+        }
+    }
+    if let Some(scope) = &client.install_scope {
+        if !matches!(scope.as_str(), "user" | "machine") {
+            return Err("bad-install-request: install_scope must be user or machine".into());
         }
     }
     if let Some(w) = &client.worker_config {
@@ -1409,8 +1438,40 @@ mod tests {
                 ssh_tunnel: None,
                 auto_update: true,
                 release_keys: Vec::new(),
+                machine_service_endpoint: None,
+                install_scope: None,
             },
         }
+    }
+
+    #[test]
+    fn machine_service_client_validates_without_token_file() {
+        let ep = if cfg!(windows) {
+            PathBuf::from(r"C:\ProgramData\farmd\state\service-endpoint.json")
+        } else {
+            PathBuf::from("/var/lib/farmd/service-endpoint.json")
+        };
+        let c = Client {
+            server: Some("https://farm.example.com/farm-api/v1".into()),
+            server_key: Some("a".repeat(64)),
+            token_file: None,
+            backend_config: None,
+            worker_config: None,
+            ssh_tunnel: None,
+            auto_update: true,
+            release_keys: Vec::new(),
+            machine_service_endpoint: Some(ep),
+            install_scope: Some("machine".into()),
+        };
+        assert!(validate_client(&c).is_ok());
+
+        let mut bad_scope = c.clone();
+        bad_scope.install_scope = Some("other".into());
+        assert!(validate_client(&bad_scope).is_err());
+
+        let mut missing_both = c;
+        missing_both.machine_service_endpoint = None;
+        assert!(validate_client(&missing_both).is_err());
     }
 
     #[cfg(not(windows))]
@@ -1652,6 +1713,8 @@ mod tests {
                 ssh_tunnel: None,
                 auto_update: true,
                 release_keys: Vec::new(),
+                machine_service_endpoint: None,
+                install_scope: None,
             },
         }
     }
@@ -1968,6 +2031,8 @@ mod tests {
                 ssh_tunnel: None,
                 auto_update: true,
                 release_keys: Vec::new(),
+                machine_service_endpoint: None,
+                install_scope: None,
             },
         };
         let r = request("/farmd/prefix", "/farmd/config");

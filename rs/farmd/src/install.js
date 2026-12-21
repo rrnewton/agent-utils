@@ -20,9 +20,16 @@ const closeBtn = document.getElementById("close-installer");
 const setupForm = document.getElementById("setup-form");
 const tokenFix = document.getElementById("token-fix");
 const retryTokenInput = document.getElementById("f-retry-token");
+const scopeSection = document.getElementById("scope-section");
+const scopeUserRadio = document.getElementById("scope-user");
+const scopeMachineRadio = document.getElementById("scope-machine");
+const scopeMigrationNote = document.getElementById("scope-migration-note");
+const elevationBanner = document.getElementById("elevation-banner");
+const relaunchAdminBtn = document.getElementById("relaunch-admin-btn");
 let formSeeded = false;
 let closed = false;
 let lastState = null;
+let selectedScope = "user";
 
 async function call(path, method, payload) {
   const headers = {"Authorization": "Bearer " + token};
@@ -35,9 +42,47 @@ async function call(path, method, payload) {
   if (!r.ok) throw new Error(path + " answered " + r.status);
   return r.json();
 }
-function seedForm(defaults) {
+function applyScopeDefaults(state, scope) {
+  selectedScope = scope === "machine" ? "machine" : "user";
+  if (scopeUserRadio) scopeUserRadio.checked = selectedScope === "user";
+  if (scopeMachineRadio) scopeMachineRadio.checked = selectedScope === "machine";
+  const src = selectedScope === "machine"
+    ? (state.machine_defaults || state.defaults)
+    : (state.user_defaults || state.defaults);
+  if (src) {
+    document.getElementById("f-prefix").value = src.prefix || "";
+    document.getElementById("f-config-dir").value = src.config_dir || "";
+    document.getElementById("f-units-dir").value = src.units_dir || "";
+    document.getElementById("f-token-file").value = src.token_file || "";
+  }
+  updateScopeBanners(state);
+}
+function updateScopeBanners(state) {
+  if (!state) return;
+  const isMachine = selectedScope === "machine";
+  if (scopeMigrationNote) {
+    if (isMachine && state.per_user_existing) {
+      scopeMigrationNote.hidden = false;
+      scopeMigrationNote.textContent = "Upgrading from your existing per-user install (farmd " + state.per_user_existing + "). Your current farm connection will be moved automatically unless you paste a new connection code.";
+    } else {
+      scopeMigrationNote.hidden = true;
+      scopeMigrationNote.textContent = "";
+    }
+  }
+  const needsAdmin = isMachine && state.elevated === false;
+  if (elevationBanner) elevationBanner.hidden = !needsAdmin;
+  if (button && !button.hidden) {
+    button.disabled = needsAdmin || !(state.phase === "planned" || state.phase === "setup");
+  }
+}
+function seedForm(defaults, state) {
   if (!defaults || formSeeded) return;
   formSeeded = true;
+  if (state && state.install_scope === "machine") {
+    selectedScope = "machine";
+  }
+  if (scopeUserRadio) scopeUserRadio.checked = selectedScope === "user";
+  if (scopeMachineRadio) scopeMachineRadio.checked = selectedScope === "machine";
   document.getElementById("f-server").value = defaults.server || "127.0.0.1:7411";
   document.getElementById("f-server-key").value = defaults.server_key || "";
   document.getElementById("f-token-file").value = defaults.token_file || "";
@@ -125,8 +170,12 @@ function draw(state) {
   scopeEl.hidden = hideScope;
   scopeEl.textContent = hideScope ? "" : (state.scope || "");
   if (state.defaults) {
-    seedForm(state.defaults);
+    seedForm(state.defaults, state);
     setupForm.hidden = !(state.phase === "setup" || state.phase === "planned");
+    if (scopeSection) {
+      scopeSection.hidden = !state.machine_defaults;
+    }
+    updateScopeBanners(state);
     if (state.code_from_file && connBox && !connBox.value) {
       connBox.placeholder = "(loaded from --code-file — leave blank to use it, or paste a different code)";
       const st = document.getElementById("pairing-status");
@@ -179,7 +228,8 @@ function draw(state) {
   const isUninstalled = state.phase === "uninstalled";
   const finished = isDone || isFailed || isUninstallConfirm || isUninstalled;
   button.hidden = finished;
-  button.disabled = !(state.phase === "planned" || state.phase === "setup");
+  const needsAdmin = selectedScope === "machine" && state.elevated === false;
+  button.disabled = needsAdmin || !(state.phase === "planned" || state.phase === "setup");
   button.textContent = state.existing_version ? "Upgrade farmd" : "Install farmd";
   if (tokenFix) tokenFix.hidden = !isFailed;
   recheck.hidden = !isFailed;
@@ -301,6 +351,7 @@ async function submitPlan() {
     token_file: document.getElementById("f-token-file").value.trim(),
     backend_config: null,
     worker_config: null,
+    install_scope: selectedScope,
   };
   if (!connCode && sshTarget && sshIdentity) {
     client.ssh_tunnel = {
@@ -319,12 +370,39 @@ async function submitPlan() {
   };
   const rawToken = (document.getElementById("f-token-value")?.value || "").trim();
   const payload = Object.assign({}, req);
+  payload.install_scope = selectedScope;
   if (connCode) payload.connection_code = connCode;
   if (rawToken) payload.token = rawToken;
   if (sshKnownHosts) payload.ssh_known_hosts = sshKnownHosts;
   const state = await call("/api/plan", "POST", payload);
   draw(state);
   return state;
+}
+
+if (scopeUserRadio) {
+  scopeUserRadio.addEventListener("change", () => {
+    if (scopeUserRadio.checked && lastState) applyScopeDefaults(lastState, "user");
+  });
+}
+if (scopeMachineRadio) {
+  scopeMachineRadio.addEventListener("change", () => {
+    if (scopeMachineRadio.checked && lastState) applyScopeDefaults(lastState, "machine");
+  });
+}
+if (relaunchAdminBtn) {
+  relaunchAdminBtn.addEventListener("click", async () => {
+    relaunchAdminBtn.disabled = true;
+    outcome.textContent = "Opening Administrator prompt…";
+    try {
+      await call("/api/relaunch-elevated", "POST");
+      heading.textContent = "Continuing as Administrator";
+      summary.textContent = "An elevated installer window has been opened. You can close this tab once it appears.";
+      outcome.textContent = "";
+    } catch (e) {
+      relaunchAdminBtn.disabled = false;
+      outcome.textContent = "Could not restart as Administrator: " + e.message;
+    }
+  });
 }
 
 setupForm.addEventListener("submit", async (ev) => {

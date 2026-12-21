@@ -458,6 +458,23 @@ pre.code {
   word-break: break-all;
 }
 .check-row { display: flex; align-items: center; gap: 8px; font-weight: 500; margin: 8px 0; }
+.scope-options { display: grid; gap: 10px; margin: 6px 0; }
+.scope-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  cursor: pointer;
+  margin-top: 0 !important;
+}
+.scope-choice input[type="radio"] { margin-top: 4px; flex-shrink: 0; }
+.scope-choice strong { display: block; font-size: 14px; color: var(--ink); }
+.scope-choice p.muted { margin: 3px 0 0; font-weight: 400; font-size: 12.5px; line-height: 1.4; }
+#elevation-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+#elevation-banner[hidden] { display: none; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 12px 0; }
 .wizard-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; margin-bottom: 6px; }
 .version-badge {

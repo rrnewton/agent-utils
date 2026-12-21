@@ -62,6 +62,8 @@ pub(crate) mod https_wire;
 /// Kubelet-style image GC over a proved, quota-bounded cache filesystem.
 #[cfg(not(windows))]
 pub mod image_gc;
+/// Machine-level multi-user Windows client service and session bridge.
+pub(crate) mod machine_service;
 /// Canonical hash-addressed job, profile, and result manifests.
 #[cfg(not(windows))]
 pub mod manifest;

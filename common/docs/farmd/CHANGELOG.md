@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.52.0] - 2026-12-20
+
+### Added
+
+- **Windows multi-user install (`--scope machine` / "Install for all users on this PC")**:
+  - Added the `farmd machine-service` subcommand and Windows SCM integration (`farmd-client` running as `LocalSystem`), storing the farm credential (`%ProgramData%\farmd\credentials\client.token`) and `service.json` with an explicit admin/SYSTEM-only DACL (`D:P(A;;FA;;;SY)(A;;FA;;;BA)`).
+  - Added an authenticated loopback bridge (`service-endpoint.json`, random 256-bit per-boot bearer token) so every signed-in Windows user's tray and dashboard can view live farm health, toggle Full/Light/Pause, and report per-session presence (input idle, WTS console session, full-screen foreground app, non-farm GPU 3D usage) without ever having read access to the farm token.
+  - Added `PresenceAggregator` to combine presence signals across all active interactive sessions on the PC and write one authoritative machine-wide `presence.json`.
+  - Added plain-language `"Install for this user only"` vs `"Install for all users on this PC"` scope selection to the installer wizard (with automatic UAC elevation relaunch via `/api/relaunch-elevated`), automatic in-place migration from an existing per-user `%LOCALAPPDATA%\farmd` install (preserving valid credentials and cleaning up duplicate per-user entries), `HKLM` vs `HKCU` Apps & Features uninstall entries, and `--scope user|machine` support in `install apply`, `install status`, `install gui`, and `uninstall`.
+
 ## [0.51.0] - 2026-12-20
 
 ### Added
