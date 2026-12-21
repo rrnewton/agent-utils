@@ -1126,7 +1126,9 @@ reference scheduler defaults to zero and compares priority within the
 existing aged-job protection and foreground/background tiers. Equal
 priorities retain the normal class credits and submission ordering.
 HTCondor applies priority within a schedd owner and starts each job at
-its class priority (CI 20, benchmark 10, batch 0, background -10).
+its class priority (CI 20, benchmark 10, batch 0, background -10). A
+reorder survives the new cluster a giveback creates, and releasing a
+manual hold doesn't free a node a giveback is still holding off.
 
 The child's log is drained into a local file capped at the server cap plus
 one byte (the rest discarded as it arrives), with bounded drain shutdown
