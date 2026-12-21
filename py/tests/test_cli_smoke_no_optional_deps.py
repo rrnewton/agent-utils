@@ -38,8 +38,12 @@ DEPFREE_FLAGS = ["-h", "--help", "--version", ""]
 
 
 def _run_blocked(module: str, args: list[str]) -> subprocess.CompletedProcess[str]:
+    # The child finds the module through its working directory, so
+    # name that directory rather than inheriting whatever one an
+    # earlier test in the shard left the process standing in.
     return subprocess.run(
         [sys.executable, "-c", _BLOCK_YAML_BOOT, module, *args],
+        cwd=Path(__file__).resolve().parents[1],
         capture_output=True,
         text=True,
         check=False,
