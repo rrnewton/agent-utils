@@ -95,6 +95,7 @@ environment wins. Each run prints the file and the keys it set, never their valu
 from __future__ import annotations
 
 import argparse
+import ast
 import atexit
 import contextlib
 import copy
@@ -603,31 +604,57 @@ def _close_over_deps(
     return chosen
 
 
+def _script_references(text: str) -> set[str]:
+    """Sibling modules a script imports at any depth or names as text,
+    which covers lazy imports, plugin loads and spawned helpers."""
+    names: set[str] = set()
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        tree = None
+    if tree is not None:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names.add(node.module.split(".")[0])
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                names |= set(re.findall(r"([A-Za-z_]\w*)\.py\b", node.value))
+                if re.fullmatch(r"[A-Za-z_]\w*", node.value):
+                    names.add(node.value)
+    else:
+        names |= set(re.findall(r"[A-Za-z_]\w*", text))
+    return names
+
+
 def path_steps(
-    steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
+    steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str],
+    *, root: Path = REPO_ROOT,
 ) -> set[str]:
     """Add exact steps, plus every step whose command names a changed
-    script. Tables kept missing wrappers like case_timings, which runs
-    beside every cargo test; the graph already says who invokes what."""
-    tags = {tag for path in paths for tag in PATH_STEPS.get(path, ())}
-    scripts = [p for p in paths if "/" in p]
-    # A module a command script imports is that command's input too:
-    # private_tmp wraps wrkslots through with-private-tmp.
+    path or a script that reaches it. Tables kept missing wrappers like
+    case_timings; the graph and target tree's scripts say who uses what."""
+    scripts = list(paths)
+    directory = root / "scripts"
+    texts = {f"scripts/{f.name}": f.read_text(errors="ignore")
+             for f in directory.iterdir()
+             if f.is_file()} if directory.is_dir() else {}
     pending = list(scripts)
     while pending:
         path = pending.pop()
-        if path.startswith("scripts/") and path.endswith(".py"):
+        # Validate's self-test runs, but its text names half the tree.
+        if path.startswith("scripts/") and path.endswith(".py") \
+                and path not in {"scripts/validate.py", "scripts/gate.py"}:
             module = path[8:-3]
-            for f in (REPO_ROOT / "scripts").iterdir():
-                name = f"scripts/{f.name}"
-                if f.is_file() and name not in scripts and re.search(
-                        rf"(?m)^(?:import|from) {module}\b",
-                        f.read_text(errors="ignore")):
-                    scripts.append(name); pending.append(name)
+            for name, text in texts.items():
+                if name not in scripts and module in _script_references(text):
+                    scripts.append(name)
+                    pending.append(name)
+    tags = {tag for path in scripts for tag in PATH_STEPS.get(path, ())}
+    downstream = {tag for path in scripts for tag in PATH_DEPENDENTS.get(path, ())}
     tags |= {tag for tag, step in steps.items()
-             if any(re.search(rf"(?:(?<![\w./-])|\.\./){re.escape(p)}(?![\w./-])",
+             if any("/" in p and re.search(rf"(?:(?<![\w./-])|\.\./|\./){re.escape(p)}(?![\w./-])",
                               str(step.get("cmd", ""))) for p in scripts)}
-    downstream = {tag for path in paths for tag in PATH_DEPENDENTS.get(path, ())}
     if not tags and not downstream:
         return chosen
     if not (tags | downstream) <= set(steps):
@@ -1818,7 +1845,7 @@ def target_manifest(change: ChangeRange, *, repo_root: Path = REPO_ROOT) -> Mani
 #: What the graph loader needs from a tree. Everything else a step names is
 #: a command string the loader doesn't open.
 GRAPH_INPUTS = ("validation.dag.yaml", "validation", "vibe-talk/tests.dag.yaml",
-                "vibe-talk/tests/dag.d")
+                "vibe-talk/tests/dag.d", "scripts")
 
 
 def target_graph_dir(change: ChangeRange, *, repo_root: Path = REPO_ROOT) -> Path:
@@ -4690,7 +4717,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             plan_because = {**because, CROSS: f"forced by {flag}"}
     if not all_contract:
         graph_chosen = fragment_steps(graph_steps, paths, graph_chosen)
-        graph_chosen = path_steps(graph_steps, paths, graph_chosen)
+        graph_chosen = path_steps(graph_steps, paths, graph_chosen, root=graph_root)
     if mode == "path":
         # After the forcing above, so the header and the steps agree.
         report(plan_selected, plan_because, components, component_because, paths,
