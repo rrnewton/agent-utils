@@ -2915,6 +2915,35 @@ fn client_gone(stream: &std::os::unix::net::UnixStream) -> bool {
             ))
 }
 
+fn launcher_duplicate(job: &str) -> (i32, String, String, String) {
+    (
+        97,
+        String::new(),
+        "launcher-duplicate: this scratch already has an attempt in flight".into(),
+        job.to_string(),
+    )
+}
+
+/// An ordinary refusal, unless another arrival declared this
+/// scratch while a probe was out. The state lock stays held across
+/// the recheck and the write, because declaration inserts under the
+/// same lock and a check that let go first would still let this
+/// refusal land in a live attempt's scratch.
+fn refuse_unless_declared(
+    scratch: &Path,
+    node: &str,
+    why: &str,
+    job: &str,
+    state: &Mutex<BTreeMap<PathBuf, Declared>>,
+) -> (i32, String, String, String) {
+    let running = state.lock().unwrap();
+    if running.contains_key(scratch) {
+        return launcher_duplicate(job);
+    }
+    let rc = crate::htcondor::refuse_scratch(scratch, node, why);
+    (rc, String::new(), why.to_string(), job.to_string())
+}
+
 /// A manifest mismatch as the launcher's answer, where this start
 /// is still the launcher's to answer. A client that went away
 /// during the runtime probe gets `None`, so the caller keeps the
@@ -2934,8 +2963,17 @@ fn manifest_refusal(
     risk: &Path,
     stream: &std::os::unix::net::UnixStream,
     job: &str,
+    state: &Mutex<BTreeMap<PathBuf, Declared>>,
     mismatch: Option<(crate::htcondor::Giveback, String)>,
 ) -> Option<(i32, String, String, String)> {
+    // The resolver argument has already run by the time this is
+    // called, and a runtime probe is long enough for another arrival
+    // to declare the same scratch. Judge that first, whatever the
+    // claim said, and keep the lock across the write below.
+    let running = state.lock().unwrap();
+    if running.contains_key(scratch) {
+        return Some(launcher_duplicate(job));
+    }
     let (giveback, why) = mismatch?;
     if client_gone(stream) || custody_held(scratch, risk) {
         return None;
@@ -3041,12 +3079,14 @@ impl Launcher {
             risk,
             stream,
             job,
+            state,
             crate::htcondor::manifest_mismatch(cfg, transfer, &*self.manifests),
         ) {
             return Some(out);
         }
-        let rc = crate::htcondor::refuse_scratch(scratch, &self.node, &why);
-        Some((rc, String::new(), why, job.clone()))
+        Some(refuse_unless_declared(
+            scratch, &self.node, &why, job, state,
+        ))
     }
 
     fn launch(
@@ -3120,6 +3160,7 @@ impl Launcher {
                             &risk,
                             stream,
                             &transfer.job.id,
+                            state,
                             crate::htcondor::manifest_unavailable(&transfer, &e),
                         ) {
                             return out;
@@ -3169,12 +3210,12 @@ impl Launcher {
                     &risk,
                     stream,
                     &job,
+                    state,
                     crate::htcondor::manifest_mismatch(&cfg, &transfer, &*self.manifests),
                 ) {
                     return out;
                 }
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                return (rc, String::new(), why, job);
+                return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
             }
         };
         // A scratch already in flight answers duplicate before
@@ -3200,7 +3241,8 @@ impl Launcher {
         // the shared helper below gives a pinned claim the box
         // can't prove back typed. What the gate saves either way is
         // everything the host would have done first.
-        if let Some(out) = self.readiness_answer(&cfg, &transfer, profile, &scratch, &risk, stream)
+        if let Some(out) =
+            self.readiness_answer(&cfg, &transfer, profile, &scratch, &risk, stream, state)
         {
             return out;
         }
@@ -3245,6 +3287,7 @@ impl Launcher {
             &risk,
             stream,
             &job,
+            state,
             crate::htcondor::manifest_mismatch(&cfg, &transfer, &*self.manifests),
         ) {
             return out;
@@ -3286,7 +3329,7 @@ impl Launcher {
             // pass already marked victims can't unmark them, but
             // it still stops the declaration they were marked for.
             if let Some(out) =
-                self.readiness_answer(&cfg, &transfer, profile, &scratch, &risk, stream)
+                self.readiness_answer(&cfg, &transfer, profile, &scratch, &risk, stream, state)
             {
                 return out;
             }
@@ -6332,6 +6375,7 @@ mod tests {
             &d.join("risk-none"),
             &server,
             "job-000003",
+            &state,
             Some((
                 crate::htcondor::Giveback {
                     kind: crate::htcondor::GivebackKind::ManifestClaimMismatch,
@@ -6389,9 +6433,19 @@ mod tests {
         let claim: ManifestAd = serde_json::from_value(proved.clone()).unwrap();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cold = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (counted, flipped) = (calls.clone(), cold.clone());
+        let (hold, inside, let_go) = (blocked.clone(), entered.clone(), release.clone());
         launcher.manifests = Arc::new(move |_, _| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if hold.load(std::sync::atomic::Ordering::SeqCst) {
+                inside.store(true, std::sync::atomic::Ordering::SeqCst);
+                while !let_go.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
             if flipped.load(std::sync::atomic::Ordering::SeqCst) {
                 Err("image-absent: fixture".into())
             } else {
@@ -6510,6 +6564,43 @@ mod tests {
             "the victim a pass already reclaimed stays marked"
         );
         assert_eq!(state.lock().unwrap().len(), 1, "only the victim stands");
+
+        // The resolver is a runtime probe, and another arrival can
+        // declare the same scratch while it's out. Block it, declare
+        // the scratch with a sentinel where a result would land, and
+        // the recheck under the state lock answers duplicate without
+        // writing into the live attempt.
+        let raced = root.join("raced");
+        pinned(&raced, "job-000004");
+        blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out = std::thread::scope(|scope| {
+            let running = scope.spawn(|| ask(&raced));
+            for _ in 0..6000 {
+                if entered.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                entered.load(std::sync::atomic::Ordering::SeqCst),
+                "the resolver never blocked, so the race proves nothing"
+            );
+            std::fs::write(raced.join("farmd-result.json"), "live attempt\n").unwrap();
+            state
+                .lock()
+                .unwrap()
+                .insert(raced.canonicalize().unwrap(), Declared::default());
+            release.store(true, std::sync::atomic::Ordering::SeqCst);
+            running.join().unwrap()
+        });
+        assert_eq!(out.0, 97, "{}", out.2);
+        assert!(out.2.starts_with("launcher-duplicate:"), "{}", out.2);
+        assert_eq!(
+            std::fs::read_to_string(raced.join("farmd-result.json")).unwrap(),
+            "live attempt\n",
+            "the giveback wrote into a declared scratch"
+        );
+        assert!(!raced.join("started").exists());
     }
 
     #[test]
