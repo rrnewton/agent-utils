@@ -198,7 +198,10 @@ def _lane_complete(
     return verdict == "failed" and exit_code != 0 and bool(red)
 
 
-CROSS_KINDS={"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu","c-compiler","system-herdr"}
+import sys
+sys.path.insert(0,str(Path(__file__).parent))
+import validate
+CROSS_KINDS=set(validate.CROSS_SKIP_KINDS) if hasattr(validate,"CROSS_SKIP_KINDS") else {"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu","c-compiler","system-herdr"}
 
 def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,str]], set[tuple[str,str]], bool]:
     owed=set(); passed=set(); ok=True
@@ -224,9 +227,6 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
             for label in labels if isinstance(labels,list) else [None]:
                 if not isinstance(label,str): ok=False
                 else: passed.add((tool,label))
-    import sys
-    sys.path.insert(0,str(Path(__file__).parent))
-    import validate
     raw=records.get("cross_coverage"); expected=raw.get("expected_nodes",[]) if isinstance(raw,dict) else []
     cov=validate.cross_coverage_report(root/"cross-coverage", expected if isinstance(expected,list) else [])
     if cov.unreadable or cov.missing: ok=False
