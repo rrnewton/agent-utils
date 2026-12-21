@@ -170,6 +170,7 @@ Older changes are in the git history. If your team went down, start with the
 - local-ci-hub 0.2.0 adds the policy half of bulk transfer in Rust — validated manifests for exact digest-addressed bytes, and route selection among an internal object store, a direct pull and private external staging, where classification goes before availability so a broken bucket can't carry internal content external and every skipped route keeps its refusal; no connector or live route exists, and the CLI doesn't move (#3119 store-transfer-routes).
 
 **merge-queue**
+- merge-queue 0.2.1: a donor route error never carries the live lease token, because an unparseable answer and the tails of a failed route omit JSON lines and echoed requests and withhold any hex as long as the token itself wherever it sits, while plain remote errors stay readable (#3170 lease-token-error-redaction).
 - merge-queue 0.2.0: an unstamped donor refuses with the stamped build command in the message, and `scripts/build_stamped.py` stamps hand builds while refusing a build that raced an edit; thirteen crates move provenance beside the binary in this change, with herdr-run 0.4.2, tick-hub 0.2.2, wrkviz 0.1.5, pr-landing-planner 0.1.2, agent-usage, change-classifier, dirsize, and gh-paced each at 0.1.2 (#3199 head-provenance-stamping).
 
 **gate**

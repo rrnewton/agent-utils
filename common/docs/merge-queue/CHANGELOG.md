@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.2.1] - 2026-12-17
+
+### Fixed
+
+- A donor route error never carries the live lease token. An answer the donor can't parse and the stdout and stderr tails of a failed route omit any line holding JSON or a request the route echoed, and they withhold any hex as long as the token itself — a fragment cut from a reply, the bare token, a piece of a report echoed back — leaving only counts. Plain noise and remote errors still show, job ids and 40-character commits included (#3170 lease-token-error-redaction).
+
 ## [0.2.0] - 2026-12-16
 
 ### Changed

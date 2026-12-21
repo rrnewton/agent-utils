@@ -1602,7 +1602,13 @@ host through its `--queue` route. Each request appends its arguments to the rout
 `ssh QUEUEHOST merge-queue --repo ...`, or a local path. The route is the authentication: only
 someone who can already run commands on the queue host as its owner can change the store.
 Requests are short calls that print JSON. The lease token travels on stdin, never in arguments,
-so it never appears in process listings, logs or `status`.
+so it never appears in process listings or `status`. Logs take the same care on the way back: a
+claim's reply carries the live token, so a donor error never quotes a line holding JSON or a
+request the route echoed, and it withholds any hex as long as the token itself wherever that hex
+sits — a fragment cut from a reply, the bare token, a piece of a report the route echoed back.
+It names byte or character counts instead. Plain noise and the remote's own errors stay readable,
+job ids and 40-character commits included; a SHA-256-length object name doesn't, because it is
+exactly as long as the secret.
 
 **Leases.** Each validation becomes a job in `<state>/donor/jobs/`, behind its own lock: donors
 never wait for the writer lock a running work cycle holds. A claim leases the oldest job the
