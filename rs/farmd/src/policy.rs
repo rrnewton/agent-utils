@@ -275,6 +275,8 @@ pub(crate) struct ModeTransition {
     pub(crate) ts_ms: u64,
     pub(crate) from_mode: String,
     pub(crate) to_mode: String,
+    pub(crate) from_ceiling: Option<String>,
+    pub(crate) to_ceiling: String,
     pub(crate) reason: String,
     pub(crate) idle_secs: Option<u64>,
 }

@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.1] - 2026-12-20
+
+### Fixed
+
+- Allow administrators to bind a dashboard client to its worker and show every job running there, with matching summary counts and CPU allocations.
+- Report exact worker mode offers, read live WSL memory from `MemTotal`, record initial and changed presence modes, and ignore generic Windows busy-state verdicts as full-screen activity.
+- Record manual upgrades, label same-version installs as repairs, and load the installed client config for tray menu inspection.
+
 ## [0.54.0] - 2026-12-20
 
 ### Added

@@ -109,14 +109,15 @@ function versionLabel(state) {
 }
 function headingFor(state) {
   const name = versionLabel(state);
+  const repair = state.existing_version && state.existing_version === state.version;
   const upg = state.existing_version && state.version
     ? "farmd " + state.existing_version + " → " + state.version
     : name;
   switch (state.phase) {
-    case "setup": return state.existing_version ? "Upgrade " + upg : "Install " + name;
-    case "planned": return state.existing_version ? "Ready to upgrade " + upg : "Ready to install " + name;
-    case "running": return state.existing_version ? "Upgrading " + upg + "…" : "Installing " + name + "…";
-    case "done": return state.existing_version ? "Upgraded " + upg : name + " is installed";
+    case "setup": return repair ? "Repair " + name : state.existing_version ? "Upgrade " + upg : "Install " + name;
+    case "planned": return repair ? "Ready to repair " + name : state.existing_version ? "Ready to upgrade " + upg : "Ready to install " + name;
+    case "running": return repair ? "Repairing " + name + "…" : state.existing_version ? "Upgrading " + upg + "…" : "Installing " + name + "…";
+    case "done": return repair ? "Repaired " + name : state.existing_version ? "Upgraded " + upg : name + " is installed";
     case "installed-health-failed": return name + " is installed (not connected yet)";
     case "uninstall-confirm": return "Uninstall " + name;
     case "uninstalled": return name + " was removed";
@@ -230,7 +231,7 @@ function draw(state) {
   button.hidden = finished;
   const needsAdmin = selectedScope === "machine" && state.elevated === false;
   button.disabled = needsAdmin || !(state.phase === "planned" || state.phase === "setup");
-  button.textContent = state.existing_version ? "Upgrade farmd" : "Install farmd";
+  button.textContent = state.existing_version && state.existing_version === state.version ? "Repair farmd" : state.existing_version ? "Upgrade farmd" : "Install farmd";
   if (tokenFix) tokenFix.hidden = !isFailed;
   recheck.hidden = !isFailed;
   recheck.disabled = false;

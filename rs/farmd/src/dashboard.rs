@@ -71,6 +71,8 @@ pub(crate) struct JobRow {
     pub(crate) progress: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) why: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_millicores: Option<u64>,
 }
 
 /// `farmd/dashboard/v1`: health whole, plus the panels health
@@ -99,6 +101,8 @@ pub(crate) struct Dashboard {
     pub(crate) control: Option<crate::tray::ControlState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) job_rows: Vec<JobRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) jobs_worker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_update: Option<crate::self_update::UpdateRecord>,
 }
@@ -404,6 +408,7 @@ pub(crate) fn build(
         server_target: None,
         control: None,
         job_rows: Vec::new(),
+        jobs_worker: None,
         last_update: None,
     }
 }
@@ -896,7 +901,11 @@ fn control_buttons(ctrl: &crate::tray::ControlState, health: &Health, now: u64) 
 fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> String {
     let h = &d.health;
     let eff = ctrl.effective(now);
-    let running = h.jobs.as_ref().map_or(0, |j| j.by_state.running);
+    let running = if d.jobs_worker.is_some() {
+        d.job_rows.iter().filter(|j| j.state == "running").count() as u64
+    } else {
+        h.jobs.as_ref().map_or(0, |j| j.by_state.running)
+    };
     let queued = h.jobs.as_ref().map_or(0, |j| j.by_state.queued);
     let presence = if d.source == "live" {
         Some(crate::tray::probe_user_presence(&eff, now))
@@ -983,12 +992,18 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             let w_off_cpu = if item.vetoed {
                 0
             } else {
-                (item.cpu_millicores * pct / 100).max(item.free_cpu_millicores)
+                item.mode_offer
+                    .as_ref()
+                    .map_or(item.cpu_millicores * pct / 100, |cap| cap.cpu_millicores)
+                    .max(item.free_cpu_millicores)
             };
             let w_off_mem = if item.vetoed {
                 0
             } else {
-                (item.memory_bytes * pct / 100).max(item.free_memory_bytes)
+                item.mode_offer
+                    .as_ref()
+                    .map_or(item.memory_bytes * pct / 100, |cap| cap.memory_bytes)
+                    .max(item.free_memory_bytes)
             };
             let w_alloc_cpu = if item.running == 0 {
                 0
@@ -1005,8 +1020,10 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             offered_mem = offered_mem.saturating_add(w_off_mem);
             alloc_mem = alloc_mem.saturating_add(w_alloc_mem);
             online_parts.push(format!("{} {}", esc(&item.id), cores(item.cpu_millicores)));
-            if desktop_worker.is_none()
-                && (item.budget_reason.is_some() || item.gpu_memory_bytes.is_some())
+            if d.jobs_worker.as_deref() == Some(item.id.as_str())
+                || (d.jobs_worker.is_none()
+                    && desktop_worker.is_none()
+                    && (item.budget_reason.is_some() || item.gpu_memory_bytes.is_some()))
             {
                 desktop_worker = Some(item);
             }
@@ -1033,24 +1050,58 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             let dw_off_cpu = if dw.vetoed {
                 0
             } else {
-                (dw.cpu_millicores * pct / 100).max(dw.free_cpu_millicores)
+                dw.mode_offer
+                    .as_ref()
+                    .map_or(dw.cpu_millicores * pct / 100, |cap| cap.cpu_millicores)
+                    .max(dw.free_cpu_millicores)
             };
-            let dw_alloc_cpu = if dw.running == 0 {
-                0
-            } else {
-                dw_off_cpu.saturating_sub(dw.free_cpu_millicores)
-            };
-            let gpu_bit = match (dw.free_gpu_memory_bytes, dw.gpu_memory_bytes) {
-                (Some(fg), Some(tg)) if tg > 0 => {
+            let dw_alloc_cpu =
+                if d.jobs_worker.as_deref() == Some(dw.id.as_str()) && !d.job_rows.is_empty() {
+                    d.job_rows
+                        .iter()
+                        .filter(|j| j.state == "running")
+                        .filter_map(|j| j.cpu_millicores)
+                        .sum()
+                } else if dw.running == 0 {
+                    0
+                } else {
+                    dw_off_cpu.saturating_sub(dw.free_cpu_millicores)
+                };
+            let gpu_bit = match (
+                &dw.mode_offer,
+                dw.free_gpu_memory_bytes,
+                dw.gpu_memory_bytes,
+            ) {
+                (Some(cap), _, _)
+                    if cap.gpu_compute_percent == 0 && cap.gpu_memory_bytes.is_some() =>
+                {
+                    format!(
+                        " · GPU compute paused · {} VRAM limit",
+                        bytes(cap.gpu_memory_bytes.unwrap_or(0))
+                    )
+                }
+                (Some(cap), _, _) if cap.gpu_memory_bytes.is_some() => {
+                    format!(
+                        " · {} VRAM limit · {}% GPU compute duty",
+                        bytes(cap.gpu_memory_bytes.unwrap_or(0)),
+                        cap.gpu_compute_percent
+                    )
+                }
+                (_, Some(fg), Some(tg)) if tg > 0 => {
                     format!(" · {} of {} GPU offered", bytes(fg), bytes(tg))
                 }
                 _ => String::new(),
+            };
+            let cap_label = if dw.mode_offer.is_some() {
+                "mode cap".into()
+            } else {
+                format!("{pct}% cap")
             };
             metrics.push_str(&format!(
                 "<div class=\"metric-box\">\
                  <div class=\"metric-head\"><span>This machine (<code>{}</code>) — job CPUs allocated</span>\
                  <strong>{} / {} offered</strong></div>\
-                 {}<div class=\"metric-sub\">Offering {} of {} ({pct}% cap){gpu_bit}</div></div>",
+                 {}<div class=\"metric-sub\">Offering {} of {} ({cap_label}){gpu_bit}</div></div>",
                 esc(&dw.id),
                 cores_decimal(dw_alloc_cpu),
                 cores_decimal(dw_off_cpu),
@@ -1084,13 +1135,11 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             "<div class=\"metric-box\">\
              <div class=\"metric-head\"><span>Farm job RAM allocated</span>\
              <strong>{} / {} offered</strong></div>\
-             {}<div class=\"metric-sub\">Sum reserved by running job containers ({} total configured · {} running · {} queued)</div></div>",
+             {}<div class=\"metric-sub\">Sum reserved by running job containers across the farm · {} total configured</div></div>",
             bytes(alloc_mem),
             bytes(offered_mem),
             bar(alloc_mem, offered_mem),
             bytes(c.memory_bytes),
-            running,
-            queued
         ));
     }
 
@@ -1135,20 +1184,26 @@ fn jobs_card(d: &Dashboard) -> String {
     if !running_rows.is_empty() || !queued_rows.is_empty() {
         if !running_rows.is_empty() {
             out.push_str("<h3>Running now</h3><div class=\"table-wrap\"><table class=\"jobs-table\">\
-                <tr><th>Job</th><th>Profile</th><th>Worker</th><th>Elapsed</th><th>Progress</th><th></th></tr>");
+                <tr><th>Job</th><th>Profile</th><th>Class</th><th>Worker</th><th>CPU allocated</th><th>Elapsed</th><th>Progress</th><th></th></tr>");
             for r in &running_rows {
                 let name = if r.label.is_empty() { &r.id } else { &r.label };
                 out.push_str(&format!(
                     "<tr><td class=\"job-name\" title=\"{}\">{}</td><td><code>{}</code></td>\
-                     <td>{}</td><td>{}</td><td>{}</td>\
-                     <td class=\"n\"><button type=\"button\" class=\"link-btn\" data-log-job=\"{}\">Log</button></td></tr>",
+                     <td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>\
+                     <td class=\"n\">{}</td></tr>",
                     esc(&r.id),
                     esc(name),
                     esc(&r.profile),
+                    esc(&r.class),
                     esc(r.worker.as_deref().unwrap_or("—")),
+                    r.cpu_millicores.map_or_else(|| "—".into(), cores),
                     r.running_ms.map_or_else(|| "—".into(), duration),
                     esc(r.progress.as_deref().unwrap_or("running")),
-                    esc(&r.id),
+                    if d.jobs_worker.is_none() {
+                        format!("<button type=\"button\" class=\"link-btn\" data-log-job=\"{}\">Log</button>", esc(&r.id))
+                    } else {
+                        String::new()
+                    },
                 ));
             }
             out.push_str("</table></div>");
@@ -2093,38 +2148,39 @@ pub(crate) struct DashboardControls {
     pub(crate) log_fetcher: Option<LogFetcher>,
 }
 
-fn live_wsl_totals(cache: &Cache) -> (Option<u32>, Option<u32>) {
+fn wsl_memory_gib(meminfo: &str) -> Option<u32> {
+    let kib: u64 = meminfo.lines().find_map(|line| {
+        line.strip_prefix("MemTotal:")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })?;
+    u32::try_from(kib.saturating_add(1 << 19) >> 20).ok()
+}
+
+fn live_wsl_totals() -> (Option<u32>, Option<u32>) {
     #[cfg(target_os = "linux")]
     {
-        let _ = cache;
         let cpus = std::thread::available_parallelism()
             .ok()
             .map(|n| n.get() as u32);
-        let mem_gb = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
-            s.lines().find_map(|line| {
-                let rest = line.strip_prefix("MemTotal:")?;
-                let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-                Some(((kb as f64) / (1024.0 * 1024.0)).round() as u32)
-            })
-        });
-        (cpus, mem_gb)
+        let mem = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| wsl_memory_gib(&s));
+        (cpus, mem)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        if let Ok((json_str, _)) = cache.snapshot() {
-            if let Ok(doc) = serde_json::from_str::<Dashboard>(&json_str) {
-                if let Some(workers) = doc.health.workers {
-                    if let Some(w) = workers.items.iter().find(|w| {
-                        !w.stale && (w.budget_reason.is_some() || w.gpu_memory_bytes.is_some())
-                    }) {
-                        let cpus = Some((w.cpu_millicores / 1000) as u32).filter(|&c| c > 0);
-                        let mem_gb =
-                            Some((w.memory_bytes / (1u64 << 30)) as u32).filter(|&m| m > 0);
-                        return (cpus, mem_gb);
-                    }
-                }
-            }
-        }
+        let Ok(output) = crate::win32::running_wsl_totals() else {
+            return (None, None);
+        };
+        let mut lines = output.lines();
+        let cpus = lines.next().and_then(|line| line.trim().parse().ok());
+        (cpus, wsl_memory_gib(&output))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
         (None, None)
     }
 }
@@ -2284,7 +2340,7 @@ pub(crate) fn serve_with_controls(
                 };
                 let wsl = crate::policy::read_wslconfig_summary();
                 let farm_slice = crate::policy::read_farm_slice_status();
-                let (live_cpus, live_mem_gb) = live_wsl_totals(&cache);
+                let (live_cpus, live_mem_gb) = live_wsl_totals();
                 let host_cpus = wsl.processors.or(live_cpus).unwrap_or(16);
                 let host_mem = wsl.memory_gb.or(live_mem_gb).unwrap_or(72);
                 let (full_rc, full_rm) =
@@ -2631,6 +2687,43 @@ mod tests {
     }
 
     #[test]
+    fn wsl_live_totals_parse_vm_memtotal() {
+        assert_eq!(
+            wsl_memory_gib(
+                "16
+MemTotal: 73400320 kB
+MemAvailable: 1248 kB"
+            ),
+            Some(70)
+        );
+        assert_eq!(wsl_memory_gib("MemAvailable: 73400320 kB"), None);
+    }
+
+    #[test]
+    fn the_hero_uses_the_worker_roster_when_client_cannot_see_submissions() {
+        let mut d = fixture_doc("busy");
+        d.health.jobs.as_mut().unwrap().by_state.running = 0;
+        d.jobs_worker = Some("wg".into());
+        d.job_rows = vec![JobRow {
+            id: "job-local".into(),
+            label: "batch 1".into(),
+            profile: "compute".into(),
+            class: "batch".into(),
+            state: "running".into(),
+            worker: Some("wg".into()),
+            running_ms: Some(500),
+            progress: Some("shard 4".into()),
+            cpu_millicores: Some(2500),
+            why: None,
+        }];
+        let page = render(&d);
+        assert!(page.contains("Running 1 job"));
+        assert!(page.contains("batch 1") && page.contains("shard 4"));
+        assert!(page.contains("CPU allocated") && page.contains("2.5"));
+        assert!(!page.contains("data-log-job=\"job-local\""));
+    }
+
+    #[test]
     fn the_unproven_panels_name_themselves_rather_than_showing_zeroes() {
         let d = fixture_doc("busy");
         assert_eq!(d.gpu.reason.as_deref(), Some("no-gpu-model"));
@@ -2709,6 +2802,7 @@ mod tests {
                     free_gpu_memory_bytes: Some(8 * (1u64 << 30)),
                     budget_percent: Some(50),
                     budget_reason: Some("desktop-active".into()),
+                    mode_offer: None,
                 },
                 crate::health::WorkerItem {
                     id: "srv1".into(),
@@ -2729,6 +2823,7 @@ mod tests {
                     free_gpu_memory_bytes: None,
                     budget_percent: None,
                     budget_reason: None,
+                    mode_offer: None,
                 },
             ],
             items_omitted: 0,

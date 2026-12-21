@@ -238,6 +238,18 @@ pub(crate) fn client_report_presence(
     serde_json::from_slice(&resp).map_err(|e| format!("machine-service /v1/presence bad JSON: {e}"))
 }
 
+pub(crate) type WorkerJobs = (Vec<crate::dashboard::JobRow>, Option<String>);
+pub(crate) type JobsFetcher = Arc<dyn Fn() -> WorkerJobs + Send + Sync>;
+
+pub(crate) fn client_fetch_jobs(endpoint_path: &Path) -> Result<WorkerJobs, String> {
+    let ep = read_endpoint(endpoint_path)?;
+    let (status, resp) = bridge_http_call(&ep, "GET", "/v1/jobs", None, Duration::from_secs(3))?;
+    if status != 200 {
+        return Err(format!("machine-service /v1/jobs returned HTTP {status}"));
+    }
+    serde_json::from_slice(&resp).map_err(|e| format!("bad /v1/jobs JSON: {e}"))
+}
+
 pub(crate) fn client_fetch_state(
     endpoint_path: &Path,
 ) -> Result<(ControlState, crate::policy::ModePolicy, PresenceSnapshot), String> {
@@ -334,6 +346,7 @@ pub(crate) fn serve_bridge(
     control_path: PathBuf,
     endpoint_path: PathBuf,
     fetcher: HealthFetcher,
+    jobs: JobsFetcher,
     stop: Arc<AtomicBool>,
 ) -> Result<(), String> {
     let addr = crate::dashboard::loopback(listen)?;
@@ -419,6 +432,17 @@ pub(crate) fn serve_bridge(
                             body: serde_json::json!({"error": e}).to_string().into_bytes(),
                             set_cookie: None,
                         },
+                    }
+                }
+                ("GET", "/v1/jobs") => {
+                    if let Err(r) = guard(req, &host, &["GET"]) {
+                        return r;
+                    }
+                    Response {
+                        status: 200,
+                        content_type: "application/json",
+                        body: serde_json::to_vec(&jobs()).unwrap(),
+                        set_cookie: None,
                     }
                 }
                 ("GET", "/v1/state") => {
@@ -712,7 +736,15 @@ mod tests {
         let fetcher: HealthFetcher = Arc::new(move || Ok(sample.clone()));
 
         let th = std::thread::spawn(move || {
-            serve_bridge("127.0.0.1:0", ctrl_bg, ep_bg, fetcher, stop_bg).unwrap();
+            serve_bridge(
+                "127.0.0.1:0",
+                ctrl_bg,
+                ep_bg,
+                fetcher,
+                Arc::new(|| (Vec::new(), None)),
+                stop_bg,
+            )
+            .unwrap();
         });
         for _ in 0..80 {
             if ep_path.is_file() {

@@ -117,6 +117,12 @@ struct PdhFmtCounterValueItemW {
 #[cfg(windows)]
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn GetForegroundWindow() -> *mut c_void;
+    fn FindWindowW(class: *const u16, title: *const u16) -> *mut c_void;
+    fn MonitorFromWindow(window: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetWindowRect(window: *mut c_void, rect: *mut DesktopRect) -> i32;
+    fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+
     fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
 }
 
@@ -638,22 +644,115 @@ pub(crate) fn other_user_at_console() -> bool {
     console_owned_by_other_session(ok.then_some(my_session), active)
 }
 
-/// Pure helper mapping Windows `QUERY_USER_NOTIFICATION_STATE` values to
-/// whether a full-screen foreground app, D3D game, or presentation is active.
-/// (`QUNS_BUSY = 2`, `QUNS_RUNNING_D3D_FULL_SCREEN = 3`, `QUNS_PRESENTATION_MODE = 4`).
-pub(crate) fn fullscreen_state_is_active(quns: u32) -> bool {
-    matches!(quns, 2..=4)
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct DesktopRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
 }
 
-/// Whether a full-screen foreground app, Direct3D game, or presentation mode
-/// is currently active on the Windows desktop (so controller gaming counts as
-/// present even without keyboard/mouse motion).
+#[cfg(windows)]
+#[repr(C)]
+struct MonitorInfo {
+    size: u32,
+    monitor: DesktopRect,
+    work: DesktopRect,
+    flags: u32,
+}
+
+/// The shell's explicit Direct3D full-screen verdict. Its generic busy
+/// verdict also includes borderless desktop windows.
+pub(crate) fn fullscreen_state_is_active(quns: u32) -> bool {
+    quns == 3
+}
+
 #[cfg(windows)]
 pub(crate) fn fullscreen_app_active() -> bool {
     let mut quns = 0u32;
-    // SAFETY: `quns` is a valid out-pointer; S_OK is 0.
-    let hr = unsafe { SHQueryUserNotificationState(&mut quns) };
-    hr == 0 && fullscreen_state_is_active(quns)
+    if unsafe { SHQueryUserNotificationState(&mut quns) } != 0 || !fullscreen_state_is_active(quns)
+    {
+        return false;
+    }
+    let foreground = unsafe { GetForegroundWindow() };
+    let taskbar = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
+    if foreground.is_null() || taskbar.is_null() {
+        return false;
+    }
+    let monitor = unsafe { MonitorFromWindow(foreground, 0) };
+    if monitor.is_null() || monitor != unsafe { MonitorFromWindow(taskbar, 0) } {
+        return false;
+    }
+    let mut rect = DesktopRect::default();
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        monitor: DesktopRect::default(),
+        work: DesktopRect::default(),
+        flags: 0,
+    };
+    (unsafe {
+        GetWindowRect(foreground, &mut rect) != 0 && GetMonitorInfoW(monitor, &mut info) != 0
+    }) && rect.left <= info.monitor.left
+        && rect.top <= info.monitor.top
+        && rect.right >= info.monitor.right
+        && rect.bottom >= info.monitor.bottom
+}
+
+#[cfg(windows)]
+pub(crate) fn running_wsl_totals() -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let run = |args: &[&str]| -> Result<String, String> {
+        let mut child = Command::new(system32_exe("wsl.exe"))
+            .args(args)
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("WSL probe timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err("WSL probe unavailable".into());
+        }
+        if out.stdout.contains(&0) || out.stdout.starts_with(&[0xff, 0xfe]) {
+            let words: Vec<u16> = out
+                .stdout
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            Ok(String::from_utf16_lossy(&words)
+                .trim_start_matches('\u{feff}')
+                .to_string())
+        } else {
+            String::from_utf8(out.stdout).map_err(|e| e.to_string())
+        }
+    };
+    let running = run(&["--list", "--running", "--quiet"])?;
+    let mut names = running.lines().map(str::trim).filter(|s| !s.is_empty());
+    let distro = names.next().ok_or("no running WSL distribution")?;
+    if names.next().is_some() {
+        return Err("more than one WSL distribution is running".into());
+    }
+    run(&[
+        "--distribution",
+        distro,
+        "--exec",
+        "/bin/sh",
+        "-c",
+        "getconf _NPROCESSORS_ONLN; head -n 1 /proc/meminfo",
+    ])
 }
 
 /// Parse the PID from a Windows GPU Engine counter instance name such as

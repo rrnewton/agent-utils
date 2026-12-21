@@ -1155,6 +1155,20 @@ fn conc() -> u64 {
     128
 }
 
+/// Exact resource limits applied by an explicit worker mode policy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModeOffer {
+    /// CPU limit in millicores.
+    pub cpu_millicores: u64,
+    /// Memory limit in bytes.
+    pub memory_bytes: u64,
+    /// GPU memory limit in bytes, when the worker offers a GPU.
+    pub gpu_memory_bytes: Option<u64>,
+    /// GPU compute duty cycle (0 to 100).
+    pub gpu_compute_percent: u8,
+}
+
 /// What a worker advertises on every claim poll, vetoed and full included,
 /// so `queue --explain` reads the same records the claim pass reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1216,6 +1230,9 @@ pub struct Advertisement {
     /// Closed reason code for the active budget (`desktop-idle | desktop-active | light-mode | paused | presence-stale | presence-missing`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_reason: Option<String>,
+    /// Exact cap, when a worker applies an explicit mode policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_offer: Option<ModeOffer>,
 }
 
 impl Advertisement {
@@ -1743,6 +1760,12 @@ pub fn validate_ad(ad: &Advertisement) -> Result<(), String> {
             .free_gpu_memory_bytes
             .is_some_and(|f| f > ad.gpu_memory_bytes.unwrap_or(0))
         || ad.budget_percent.is_some_and(|p| p > 100)
+        || ad.mode_offer.as_ref().is_some_and(|cap| {
+            cap.cpu_millicores > ad.millicores()
+                || cap.memory_bytes > ad.memory_bytes
+                || cap.gpu_compute_percent > 100
+                || cap.gpu_memory_bytes.is_some_and(|gpu| gpu > ad.gpu_memory_bytes.unwrap_or(0))
+        })
         || ad
             .budget_reason
             .as_deref()
@@ -2379,7 +2402,8 @@ fn response_caps(verb: &str) -> (u64, u64) {
         | "upload" => (4 << 20, 0),
         // 64 capped worker items fit easily; the cap is a refusal,
         // not a truncation.
-        "health" | "worker-jobs" | "releases" => (256 * 1024, 0),
+        "worker-jobs" => (1 << 20, 0),
+        "health" | "releases" => (256 * 1024, 0),
         _ => (HEADER_CAP, 0),
     }
 }

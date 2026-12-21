@@ -2286,6 +2286,26 @@ fn advertise_probed(
             )
         }
     };
+    let mode_offer = presence_budget.as_ref().and_then(|budget| {
+        let limits = budget.limits.as_ref()?;
+        let (cpu_millicores, memory_bytes) = budget.cpu_and_memory_caps(total_milli, total_memory);
+        Some(ModeOffer {
+            cpu_millicores,
+            memory_bytes,
+            gpu_memory_bytes: cfg
+                .gpu_memory_bytes
+                .map(|configured| configured.min(u64::from(limits.gpu_memory_gb) << 30)),
+            gpu_compute_percent: limits.gpu_compute_percent,
+        })
+    });
+    let (free_milli, free_memory) = if let Some(offer) = &mode_offer {
+        (
+            free_milli.min(offer.cpu_millicores.saturating_sub(raw.primary_cpu)),
+            free_memory.min(offer.memory_bytes.saturating_sub(raw.memory())),
+        )
+    } else {
+        (free_milli, free_memory)
+    };
     let (gpu_memory_bytes, free_gpu_memory_bytes) = match cfg.gpu_memory_bytes {
         Some(total_gpu) => {
             let free = if vetoed {
@@ -2361,6 +2381,7 @@ fn advertise_probed(
         free_gpu_memory_bytes,
         budget_percent,
         budget_reason,
+        mode_offer,
     }
 }
 
@@ -6543,6 +6564,11 @@ mod tests {
         std::fs::write(&p2, serde_json::to_vec(&active).unwrap()).unwrap();
         let ad = advertise(&cfg, &[], None, &[], &BTreeMap::new());
         assert_eq!(ad.free_cpu_millicores, 6_000);
+        let offer = ad.mode_offer.as_ref().expect("explicit Light offer");
+        assert_eq!(offer.cpu_millicores, 6000);
+        assert_eq!(offer.memory_bytes, 24u64 << 30);
+        assert_eq!(offer.gpu_memory_bytes, Some(4u64 << 30));
+        assert_eq!(offer.gpu_compute_percent, 0);
         assert_eq!(ad.free_gpu_memory_bytes, Some(0));
         assert_eq!(ad.budget_percent, Some(50));
         assert_eq!(ad.budget_reason.as_deref(), Some("desktop-active"));

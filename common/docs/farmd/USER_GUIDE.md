@@ -291,6 +291,12 @@ Run `farmd help <command>` for each command's exact options.
   `--server-key`, and `--token-file`. A submitter sees and cancels only its own jobs; admin sees
   all; a worker acts only on its current fenced attempt.
 
+A farm administrator can associate a desktop client with its worker using
+`farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER`.
+A registered client can then see the labels, profiles, CPU allocations and
+progress of running jobs on its associated worker. The grant covers job
+metadata. Access to job logs and artifacts still follows the job credential.
+
 ## Container profiles
 
 A profile may carry `executor`: `{"kind": "podman", "image":

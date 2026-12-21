@@ -782,20 +782,9 @@ pub(crate) fn publish_presence_with_signals(
     }
     let policy = crate::policy::ModePolicy::load_beside_control(control_path);
     let target = dir.join("presence.json");
-    let prev_mode = std::fs::read_to_string(&target)
+    let previous = std::fs::read_to_string(&target)
         .ok()
-        .and_then(|s| serde_json::from_str::<PresenceSnapshot>(&s).ok())
-        .and_then(|prev| {
-            prev.effective_mode.or_else(|| {
-                Some(if prev.mode == "paused" {
-                    "paused".into()
-                } else if prev.mode == "light" || prev.state == "present" {
-                    "light".into()
-                } else {
-                    "full".into()
-                })
-            })
-        });
+        .and_then(|s| serde_json::from_str::<PresenceSnapshot>(&s).ok());
     let snap = presence_snapshot_for_signals(signals, control, &policy, now_ms);
     let next_mode = snap
         .effective_mode
@@ -811,19 +800,24 @@ pub(crate) fn publish_presence_with_signals(
             let _ = std::fs::rename(&tmp, &target);
         }
     }
-    if let Some(prev) = prev_mode {
-        if prev != next_mode {
-            crate::policy::append_mode_transition(
-                control_path,
-                &crate::policy::ModeTransition {
-                    ts_ms: now_ms,
-                    from_mode: prev,
-                    to_mode: next_mode,
-                    reason: snap.budget_reason.clone(),
-                    idle_secs: snap.idle_secs,
-                },
-            );
-        }
+    let before = previous.as_ref();
+    let prior_mode = before
+        .and_then(|p| p.effective_mode.as_deref())
+        .unwrap_or("unknown");
+    let prior_ceiling = before.map(|p| p.mode.as_str());
+    if prior_mode != next_mode || prior_ceiling != Some(snap.mode.as_str()) {
+        crate::policy::append_mode_transition(
+            control_path,
+            &crate::policy::ModeTransition {
+                ts_ms: now_ms,
+                from_mode: prior_mode.into(),
+                to_mode: next_mode,
+                from_ceiling: prior_ceiling.map(str::to_string),
+                to_ceiling: snap.mode.clone(),
+                reason: snap.budget_reason.clone(),
+                idle_secs: snap.idle_secs,
+            },
+        );
     }
     Some(snap)
 }
@@ -1589,6 +1583,36 @@ mod tests {
     }
 
     #[test]
+    fn mode_log_records_ceilings_even_when_effective_mode_stays_light() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-transition-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let control_path = dir.join("control.json");
+        let active = MachinePresenceSignals {
+            idle_ms: Some(0),
+            ..Default::default()
+        };
+        let mut control = ControlState::default_full();
+        publish_presence_with_signals(&control_path, &control, active, 1).unwrap();
+        publish_presence_with_signals(&control_path, &control, active, 2).unwrap();
+        control.apply_action("mode-light", 3);
+        publish_presence_with_signals(&control_path, &control, active, 3).unwrap();
+        let data = std::fs::read_to_string(dir.join("mode-transitions.jsonl")).unwrap();
+        let rows: Vec<serde_json::Value> = data
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["from_mode"], "unknown");
+        assert_eq!(rows[1]["from_ceiling"], "full");
+        assert_eq!(rows[1]["to_ceiling"], "light");
+        assert_eq!(rows[1]["to_mode"], "light");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn user_presence_and_top_level_pause_checkmarks() {
         let now = 1_797_798_000_000u64;
         let full = ControlState::default_full();
@@ -1668,6 +1692,8 @@ mod tests {
 
         // Secondary presence signals: full-screen D3D game and non-farm GPU 3D usage
         // (controller gaming with zero keyboard/mouse motion).
+        assert!(!crate::win32::fullscreen_state_is_active(2)); // QUNS_BUSY
+        assert!(!crate::win32::fullscreen_state_is_active(4)); // QUNS_PRESENTATION_MODE
         assert!(crate::win32::fullscreen_state_is_active(3)); // QUNS_RUNNING_D3D_FULL_SCREEN
         assert!(!crate::win32::fullscreen_state_is_active(5)); // QUNS_ACCEPTS_NOTIFICATIONS
         assert!(crate::win32::is_farm_or_wsl_image("vmmemWSL"));

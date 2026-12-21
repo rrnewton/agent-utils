@@ -23,7 +23,7 @@ wide-area-shaped backend (HTCONDOR.md). Host or pinned-container profiles.
 Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   install and run the local demo, limits first
   userguide    detailed rules, defaults, limits, and non-claims
-  token        mint|mint-pairing|list|revoke tokens (hash stored, shown once)
+  token        mint|mint-pairing|list|revoke|bind-worker-view tokens (hash stored, shown once)
   identity     print the server public key clients pin (--server-key)
   serve        queue server on numeric loopback or unix:/abs/path (+ --http-listen)
   worker       pull worker from a strict JSON config
@@ -189,7 +189,7 @@ fn print_help(cmd: &str, text: &str) {
 
 fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
+        "token" => "farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER\n  Give an existing dashboard client access to the running jobs on one\n  registered worker. Example: farmd token bind-worker-view --state state --id desktop --worker w1\nfarmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n",
         "release" => "farmd release --job ID [farm connection options]\n  Return the manually held job with ID from farmd queue to admission.\n  Example: farmd release --job job-000042 --backend-config farm.json\n\nfarmd release keygen --out FILE\nfarmd release sign --key FILE --dir DIR --version X.Y.Z [--platform-file PLAT=FILE]...\n  Offline Ed25519 release signing (separate from the live server's transport\n  identity.key). keygen writes a mode-600 private key to FILE and prints its\n  64-hex public key for pinning in client/worker release_keys and portal\n  --release-key. sign hashes each release binary in DIR and writes a pre-signed\n  DIR/releases.json; farmd serve never signs releases itself.\n",
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000] [--releases-dir DIR]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0, soak 0; aged protection is decided before credits.\n  --releases-dir DIR publishes signed client/worker binaries from DIR over the\n  authenticated releases API (Linux farmd + Windows farmd.exe) for self-update.\n",
@@ -573,6 +573,10 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                         "{}",
                         json!({"pairing_token": pairing_token, "expires_ms": expires_ms})
                     );
+                }
+                Some("bind-worker-view") => {
+                    let o = parse_opts(&rest[1..], &["state", "id", "worker"], &[])?;
+                    server::bind_worker_view(Path::new(o.req("state")?), o.req("id")?, o.req("worker")?)?;
                 }
                 Some("list") => {
                     let o = parse_opts(&rest[1..], &["state"], &[])?;
@@ -1338,7 +1342,16 @@ fn initial_control(o: &Opts, path: Option<&Path>) -> Result<tray::ControlState, 
         .unwrap_or_else(tray::ControlState::default_full))
 }
 
-fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRow> {
+fn fetch_live_jobs(
+    choice: &BackendChoice,
+    timeout: u64,
+) -> (Vec<dashboard::JobRow>, Option<String>) {
+    if let BackendChoice::MachineService {
+        endpoint: endpoint_path,
+    } = choice
+    {
+        return crate::machine_service::client_fetch_jobs(endpoint_path).unwrap_or_default();
+    }
     #[allow(irrefutable_let_patterns)]
     let BackendChoice::Reference {
         addr,
@@ -1346,10 +1359,10 @@ fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRo
         key,
     } = choice
     else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let Ok(token) = read_token_file(Path::new(token_file)) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let left = Duration::from_millis(timeout);
     let response = request_with_deadline(
@@ -1365,11 +1378,11 @@ fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRo
         request_with_deadline(addr, key, Some(&token), "worker-jobs", json!({}), &[], left)
     });
     let Ok((v, _)) = response else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let now = now_ms();
     let Some(entries) = v.get("jobs").and_then(|x| x.as_array()) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let mut rows = Vec::new();
     for entry in entries {
@@ -1434,9 +1447,21 @@ fn fetch_live_jobs(choice: &BackendChoice, timeout: u64) -> Vec<dashboard::JobRo
             running_ms,
             progress,
             why,
+            cpu_millicores: job
+                .get("cpu_millicores")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    let resources = spec?.get("resources")?;
+                    resources
+                        .get("cpu_millicores")
+                        .and_then(|v| v.as_u64())
+                        .filter(|n| *n > 0)
+                        .or_else(|| Some(resources.get("cpus")?.as_u64()?.saturating_mul(1000)))
+                }),
         });
     }
-    rows
+    let worker = v["worker_id"].as_str().map(str::to_string);
+    (rows, worker)
 }
 
 fn fetch_live_log(choice: &BackendChoice, job_id: &str, timeout: u64) -> Result<String, String> {
@@ -1540,10 +1565,11 @@ fn dashboard_provider_with_controls(
             };
             d.control = Some(cur_ctrl);
             if let Some(record_dir) = control_path.as_deref().and_then(Path::parent) {
-                d.last_update = crate::self_update::load_recent_update_record(record_dir, now);
+                d.last_update = crate::self_update::load_recent_update_record(record_dir, now)
+                    .filter(|rec| rec.to_version == env!("CARGO_PKG_VERSION"));
             }
             if d.health.backend.reachable {
-                d.job_rows = fetch_live_jobs(&choice, timeout);
+                (d.job_rows, d.jobs_worker) = fetch_live_jobs(&choice, timeout);
             }
             Ok(d)
         })),
@@ -1796,11 +1822,23 @@ fn toggle_autostart(launcher_dir: Option<&Path>) -> bool {
 /// `--stream`, and this platform's tray without either — the Linux
 /// StatusNotifierItem, or `Shell_NotifyIconW` on Windows.
 fn tray_cli(rest: &[String]) -> Result<(), String> {
-    let o = dashboard_opts(
+    let mut o = dashboard_opts(
         rest,
         &["polls", "invoke"],
         &["once", "dump-menu", "stream", "detach-console"],
     )?;
+    if o.flag("dump-menu")
+        && CLIENT.iter().all(|k| o.get(k).is_none())
+        && o.get("client-config").is_none()
+    {
+        let installed = resolve_default_control_path(&o).with_file_name("client.json");
+        if installed.is_file() {
+            o.0.insert(
+                "client-config".into(),
+                vec![installed.to_string_lossy().into_owned()],
+            );
+        }
+    }
     if o.flag("stream") && !o.flag("once") && !o.flag("dump-menu") && o.get("invoke").is_none() {
         return tray_stream(&o);
     }
@@ -2306,6 +2344,9 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
         token_file: token_file.to_string_lossy().into_owned(),
         key: key.clone(),
     };
+    let job_choice = choice.clone();
+    let jobs: crate::machine_service::JobsFetcher =
+        Arc::new(move || fetch_live_jobs(&job_choice, 2000));
     let fetcher: crate::machine_service::HealthFetcher =
         Arc::new(move || fetch_health(&choice, None, 4000).map(|(h, _)| h));
 
@@ -2373,11 +2414,13 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
         let f_c = fetcher.clone();
         return crate::win32::run_windows_service_main(
             crate::machine_service::WINDOWS_SERVICE_NAME,
-            move |stop| crate::machine_service::serve_bridge(&listen_c, ctrl_c, ep_c, f_c, stop),
+            move |stop| {
+                crate::machine_service::serve_bridge(&listen_c, ctrl_c, ep_c, f_c, jobs, stop)
+            },
         );
     }
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    crate::machine_service::serve_bridge(&listen, control_path, endpoint_path, fetcher, stop)
+    crate::machine_service::serve_bridge(&listen, control_path, endpoint_path, fetcher, jobs, stop)
 }
 
 /// `farmd mode full | light | pause [1h|4h|forever] | resume [--control-file FILE]`
@@ -3013,6 +3056,12 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                 return Err(format!("install-health-failed ({detail}): {hint}"));
             }
         };
+        record_manual_upgrade(
+            &applied.public_request.config_dir,
+            existing_version
+                .as_deref()
+                .or(applied.migrated_from_user.as_deref()),
+        );
         let mut tray_launched = false;
         if o.flag("launch-tray") {
             let _child = spawn_installed_tray(&applied.public_request)?;
@@ -3069,6 +3118,7 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                     return Err(format!("install-health-failed ({detail}): {hint}"));
                 }
             };
+            record_manual_upgrade(&request.config_dir, existing_version.as_deref());
             let mut tray_launched = false;
             #[cfg_attr(windows, allow(unused_mut))]
             let mut systemd_started: Vec<String> = Vec::new();
@@ -3240,7 +3290,13 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
             return Ok(());
         }
     }
+    let prior = (mode == "apply")
+        .then(|| detect_existing_version(&request.prefix))
+        .flatten();
     let report = install::run(mode, &request, &self_bytes)?;
+    if mode == "apply" {
+        record_manual_upgrade(&request.config_dir, prior.as_deref());
+    }
     if mode == "apply" && o.flag("launch-tray") {
         let _child = spawn_installed_tray(&request)?;
     }
@@ -3643,6 +3699,21 @@ fn ensure_ssh_keypair(cred_dir: &Path) -> Option<(PathBuf, String)> {
         return None;
     }
     Some((key_path, pub_text))
+}
+
+fn record_manual_upgrade(config_dir: &Path, from: Option<&str>) {
+    let to = env!("CARGO_PKG_VERSION");
+    if let Some(from) = from.filter(|from| *from != to) {
+        crate::self_update::save_update_record(
+            config_dir,
+            &crate::self_update::UpdateRecord {
+                schema: "farmd/update-record/v1".into(),
+                from_version: from.into(),
+                to_version: to.into(),
+                updated_ms: now_ms(),
+            },
+        );
+    }
 }
 
 fn detect_existing_version(prefix: &Path) -> Option<String> {
@@ -4949,6 +5020,12 @@ fn install_gui(
                                                     };
                                                 }
                                             }
+                                            record_manual_upgrade(
+                                                &out.public_request.config_dir,
+                                                s.existing_version
+                                                    .as_deref()
+                                                    .or(out.migrated_from_user.as_deref()),
+                                            );
                                             s.report = Some(out.report);
                                         }
                                         let health = if let Some(ref re) = redeem_err {
@@ -5105,6 +5182,10 @@ fn install_gui(
                                             };
                                         }
                                     }
+                                    record_manual_upgrade(
+                                        &request.config_dir,
+                                        s.existing_version.as_deref(),
+                                    );
                                     s.report = Some(report);
                                     cleanup_prev_binary(&request.prefix);
                                     #[cfg(windows)]

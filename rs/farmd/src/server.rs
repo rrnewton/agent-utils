@@ -82,6 +82,73 @@ fn checked<T>(
     Ok(out)
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerViewGrant {
+    worker: String,
+    client_sha256: String,
+    worker_sha256: String,
+}
+
+/// Bind a dashboard client to a named worker without granting fleet queue access.
+pub fn bind_worker_view(state: &Path, client: &str, worker: &str) -> Result<(), String> {
+    if !safe_id(client) || !safe_id(worker) {
+        return Err("bad-worker-view: use safe client and worker ids".into());
+    }
+    let _lock = txn_lock(state)?;
+    let tokens = token_records(state)?;
+    let client = tokens
+        .iter()
+        .find(|t| t.id == client && t.role == "client")
+        .ok_or("bad-worker-view: registered client credential required")?;
+    let worker = tokens
+        .iter()
+        .find(|t| t.id == worker && t.role == "worker")
+        .ok_or("bad-worker-view: registered worker credential required")?;
+    let grant = WorkerViewGrant {
+        worker: worker.id.clone(),
+        client_sha256: client.sha256.clone(),
+        worker_sha256: worker.sha256.clone(),
+    };
+    let dir = state.join("worker-views");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("worker-view directory: {e}"))?;
+    atomic_write(&dir.join(&client.id), &serde_json::to_vec(&grant).unwrap())
+}
+
+fn worker_view(state: &Path, who: &TokenRecord) -> Result<Option<String>, String> {
+    if who.role == "admin" {
+        return Ok(None);
+    }
+    if who.role == "client" {
+        match std::fs::read(state.join("worker-views").join(&who.id)) {
+            Ok(bytes) => {
+                let grant: WorkerViewGrant = serde_json::from_slice(&bytes)
+                    .map_err(|_| "bad-worker-view: unreadable grant")?;
+                if !safe_id(&grant.worker) {
+                    return Err("bad-worker-view: invalid worker id".into());
+                }
+                // Do not transfer a grant when a pairing rotates either credential.
+                if grant.client_sha256 == who.sha256 {
+                    let path = state.join("tokens").join(format!("{}.json", grant.worker));
+                    if let Ok(bytes) = std::fs::read(path) {
+                        let worker: TokenRecord = serde_json::from_slice(&bytes)
+                            .map_err(|_| "bad-worker-view: unreadable worker record")?;
+                        if worker.id == grant.worker
+                            && worker.role == "worker"
+                            && worker.sha256 == grant.worker_sha256
+                        {
+                            return Ok(Some(grant.worker));
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("read-worker-view: {e}")),
+        }
+    }
+    Ok(Some(who.id.clone()))
+}
+
 fn jobs(state: &Path) -> Result<Vec<Job>, String> {
     let mut v = checked(
         load_dir(&state.join("jobs"))?,
@@ -656,6 +723,23 @@ pub fn token_revoke(state: &Path, id: &str) -> Result<(), String> {
     }
     let _lock = txn_lock(state)?;
     let path = state.join("tokens").join(format!("{id}.json"));
+    let views = state.join("worker-views");
+    if views.is_dir() {
+        for entry in
+            std::fs::read_dir(&views).map_err(|e| format!("worker-view revoke scan: {e}"))?
+        {
+            let entry = entry.map_err(|e| format!("worker-view revoke entry: {e}"))?;
+            if entry.file_name() == id
+                || std::fs::read(entry.path())
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<WorkerViewGrant>(&bytes).ok())
+                    .is_some_and(|grant| grant.worker == id)
+            {
+                std::fs::remove_file(entry.path())
+                    .map_err(|e| format!("worker-view-revoke: {e}"))?;
+            }
+        }
+    }
     std::fs::remove_file(&path).map_err(|e| format!("token-unknown: {id}: {e}"))?;
     // A revoke a crash resurrects is no revoke.
     std::fs::File::open(state.join("tokens"))
@@ -1758,32 +1842,32 @@ fn handle_htcondor_gateway(
         }
         "worker-jobs" => {
             role(&who, "worker-jobs", &["client", "worker", "admin"])?;
+            let target = worker_view(state, &who)?;
             let q = sched.queue()?;
             let mut rows = Vec::new();
-            if let Some(items) = q.get("jobs").and_then(|v| v.as_array()) {
+            if let Some(items) = q["jobs"].as_array() {
                 for item in items {
-                    let Some(j) = item.get("job") else { continue };
-                    let st = j["state"].as_str().unwrap_or("");
-                    if st == "running" || st == "queued" {
-                        let worker_id = j["attempts"]
-                            .as_array()
-                            .and_then(|a| a.last())
-                            .and_then(|a| a["worker"].as_str())
-                            .unwrap_or("");
-                        rows.push(json!({
-                            "id": j["id"],
-                            "label": j["spec"]["label"],
-                            "profile": j["spec"]["profile"],
-                            "class": j["spec"]["class"],
-                            "state": st,
-                            "worker": worker_id,
-                            "started_ms": j["attempts"].as_array().and_then(|a| a.last()).and_then(|a| a["started_ms"].as_u64()).unwrap_or(0),
-                            "progress": j["progress"],
-                        }));
+                    let j = &item["job"];
+                    let last = j["attempts"].as_array().and_then(|a| a.last());
+                    let Some(last) = last else { continue };
+                    if j["state"] != "running"
+                        || target.as_ref().is_some_and(|w| last["worker"] != w.as_str())
+                    {
+                        continue;
                     }
+                    let r = &j["spec"]["resources"];
+                    let cpu = r["cpu_millicores"].as_u64().filter(|n| *n > 0)
+                        .or_else(|| r["cpus"].as_u64().map(|c| c.saturating_mul(1000)));
+                    rows.push(json!({
+                        "id": j["id"], "label": j["spec"]["label"],
+                        "profile": j["spec"]["profile"], "class": j["spec"]["class"],
+                        "state": j["state"], "worker": last["worker"],
+                        "started_ms": last["started_ms"], "progress": j["progress"],
+                        "cpu_millicores": cpu,
+                    }));
                 }
             }
-            Ok((json!({"jobs": rows}), no_blob()))
+            Ok((json!({"jobs": rows, "worker_id": target}), no_blob()))
         }
         other => Err(format!(
             "unsupported-in-htcondor-gateway: verb {other:?} is handled directly by HTCondor daemons"
@@ -1865,29 +1949,31 @@ fn handle(
         }
         "worker-jobs" => {
             role(&who, "worker-jobs", &["client", "worker", "admin"])?;
+            let target = worker_view(state, &who)?;
             let rows: Vec<Value> = all
                 .iter()
-                .filter(|j| {
-                    j.state == "running"
-                        && (who.role == "admin"
-                            || j.attempts.last().is_some_and(|a| a.worker == who.id))
-                })
-                .take(50)
-                .map(|j| {
-                    let last = j.attempts.last();
-                    json!({
+                .filter_map(|j| {
+                    let last = j.attempts.last()?;
+                    if j.state != "running"
+                        || target.as_ref().is_some_and(|worker| worker != &last.worker)
+                    {
+                        return None;
+                    }
+                    Some(json!({
                         "id": j.id,
                         "label": j.spec.label,
                         "profile": j.spec.profile,
                         "class": j.spec.class,
                         "state": j.state,
-                        "worker": last.map(|a| a.worker.as_str()),
-                        "running_ms": last.map(|a| now.saturating_sub(a.started_ms)),
+                        "worker": last.worker,
+                        "running_ms": now.saturating_sub(last.started_ms),
                         "progress": j.progress,
-                    })
+                        "cpu_millicores": j.spec.resources.millicores(),
+                    }))
                 })
+                .take(if target.is_some() { 256 } else { 50 })
                 .collect();
-            Ok((json!({"jobs": rows}), no_blob()))
+            Ok((json!({"jobs": rows, "worker_id": target}), no_blob()))
         }
         "releases" => {
             role(

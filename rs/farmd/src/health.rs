@@ -183,6 +183,8 @@ pub(crate) struct WorkerItem {
     pub(crate) budget_percent: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) budget_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode_offer: Option<crate::ModeOffer>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -546,6 +548,7 @@ pub(crate) fn workers_rollup(
             free_gpu_memory_bytes: r.ad.free_gpu_memory_bytes,
             budget_percent: r.ad.budget_percent,
             budget_reason: r.ad.budget_reason.clone(),
+            mode_offer: r.ad.mode_offer.clone(),
         })
         .collect();
     w
@@ -1180,6 +1183,7 @@ mod tests {
                 free_gpu_memory_bytes: None,
                 budget_percent: None,
                 budget_reason: None,
+                mode_offer: None,
             },
         }
     }
@@ -1403,6 +1407,7 @@ mod tests {
                     free_gpu_memory_bytes: None,
                     budget_percent: None,
                     budget_reason: None,
+                    mode_offer: None,
                 }],
                 items_omitted: 0,
             },

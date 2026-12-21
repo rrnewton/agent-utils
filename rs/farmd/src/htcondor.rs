@@ -1517,6 +1517,7 @@ impl HtCondorScheduler {
                     free_gpu_memory_bytes,
                     budget_percent,
                     budget_reason,
+                    mode_offer: None,
                 },
             };
             // A claim no farmd record may hold is dropped, not shown.

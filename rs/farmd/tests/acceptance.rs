@@ -814,6 +814,75 @@ fn cli_help_quickstart_userguide() {
 }
 
 #[test]
+fn bound_desktop_sees_only_its_workers_job_metadata() {
+    let mut f = Farm::new("worker-view", &[]);
+    let state = f.dir.join("state");
+    let client = f.cli(&[
+        "token",
+        "mint",
+        "--state",
+        state.to_str().unwrap(),
+        "--id",
+        "desktop",
+        "--role",
+        "client",
+    ]);
+    assert!(client.status.success());
+    f.tokens.insert(
+        "desktop".into(),
+        String::from_utf8(client.stdout).unwrap().trim().into(),
+    );
+    let local = f.submit(spec("local-batch", "check"), &[])["job"]["id"].clone();
+    let remote = f.submit(spec("remote-batch", "check"), &[])["job"]["id"].clone();
+    assert_eq!(
+        f.call("w1", "claim", raw_ad(), &[]).unwrap().0["job"]["id"],
+        local
+    );
+    assert_eq!(
+        f.call("w2", "claim", raw_ad(), &[]).unwrap().0["job"]["id"],
+        remote
+    );
+    let view = || f.call("desktop", "worker-jobs", json!({}), &[]).unwrap().0;
+    assert!(view()["jobs"].as_array().unwrap().is_empty());
+    let bound = f.cli(&[
+        "token",
+        "bind-worker-view",
+        "--state",
+        state.to_str().unwrap(),
+        "--id",
+        "desktop",
+        "--worker",
+        "w1",
+    ]);
+    assert!(bound.status.success());
+    let visible = view();
+    assert_eq!(visible["worker_id"], "w1");
+    let rows = visible["jobs"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["id"], local);
+    assert_eq!(rows[0]["label"], "local-batch");
+    assert_eq!(rows[0]["cpu_millicores"], 1000);
+    assert!(f
+        .call(
+            "desktop",
+            "get-log",
+            json!({"job_id": local, "offset": 0}),
+            &[]
+        )
+        .is_err());
+    let revoked = f.cli(&[
+        "token",
+        "revoke",
+        "--state",
+        state.to_str().unwrap(),
+        "--id",
+        "w1",
+    ]);
+    assert!(revoked.status.success());
+    assert!(view()["jobs"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn queue_controls_survive_restart_and_apply_to_the_next_claim() {
     let mut f = Farm::new("queue-control", &["--max-queued-jobs", "3"]);
     let submit = |key| {
