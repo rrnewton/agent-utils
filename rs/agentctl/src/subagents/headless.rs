@@ -270,8 +270,8 @@ fn binary_harness(name: &str) -> Option<&'static str> {
 }
 
 /// Why a `--claude-bin` override isn't the record's harness, when it
-/// provably isn't (#3328 review). The flag keeps its historical name
-/// for every headless harness, so the check is belonging, not the
+/// provably isn't (#3328 review). The flag keeps its name for every
+/// headless harness, so the check is belonging, not the
 /// flag: a unit that pinned whatever `claude` stood on PATH must
 /// refuse a Muse or Pi lane by name rather than run Claude Code
 /// boxed under a Muse adapter. Both the given spelling and the

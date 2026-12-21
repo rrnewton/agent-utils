@@ -123,7 +123,7 @@ fn environment_of(pid: u64, name: &str) -> Option<String> {
 ///
 /// A boxed harness keeps its pid through every exec (#3328), so once it stands in the box
 /// `argv[0]` is Claude Code again. While the box is still being entered it isn't: the same
-/// pid is `env`, `bash` running the engine resolver, the Python slot manager, its userns
+/// pid is `env`, `bash` running the engine resolver, the slot manager, its userns
 /// helper, or — when the user manager's D-Bus API was unavailable and `wrkslots run` fell
 /// back to `systemd-run --scope` — a monitor that never execs the harness at all. Every one
 /// of those spells the command it is about to run after a `--`, so the harness is the word

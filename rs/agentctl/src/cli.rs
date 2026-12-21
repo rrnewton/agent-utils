@@ -1888,7 +1888,7 @@ struct RunHeadless {
     /// Owner-declared off-limits path to mask for this agent; repeatable. Recorded on the agent record and winning over its launch profile's masked_paths on every launch; a wrapper launch whose mask cannot be set up is refused (default: the recorded or profile masks, else no masking)
     #[arg(long = "masked-paths", value_name = "PATH")]
     masked_paths: Vec<String>,
-    /// The recorded harness's executable, despite the historical flag name: a binary belonging to another headless harness refuses by name, and a Muse exec lane carries it as its relay's --muse-bin rather than losing the relay (default: the harness binary on PATH)
+    /// The recorded harness's executable, despite this flag's name: a binary belonging to another headless harness refuses by name, and a Muse exec lane carries it as its relay's --muse-bin rather than losing the relay (default: the harness binary on PATH)
     #[arg(long, value_name = "PATH")]
     claude_bin: Option<PathBuf>,
     /// Lines of each tool result kept, credential-shaped words masked, as the `preview` of its tool.completed event, at most 8; 0 keeps no output in the log (default: 8)
