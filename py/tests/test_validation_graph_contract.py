@@ -3918,5 +3918,7 @@ def test_script_references_use_the_target_tree(tmp_path: Path) -> None:
              "b.other": {"cmd": "true", "deps": [], "labels": []}}
     assert validate.path_steps(steps, ["scripts/helper.py"], set(),
                                root=tmp_path) == {"a.check"}
-    # This checkout has no such checker, so the same plan differs.
-    assert validate.path_steps(steps, ["scripts/helper.py"], set()) == set()
+    empty = tmp_path / "empty"; empty.mkdir()
+    assert validate.path_steps(steps, ["scripts/helper.py"], set(),
+                               root=empty) == set()
+    assert "helper" in validate._script_references('x = "helper"\n')
