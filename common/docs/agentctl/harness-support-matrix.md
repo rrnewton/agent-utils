@@ -579,7 +579,11 @@ nothing while a turn runs on any adapter that takes no mid-turn input
 couldn't be recalled, so a tombstone, an expiry, a supersede and a
 bare interrupt's hold would all have become no-ops for the whole turn.
 The durable queue keeps it until the boundary, where that machinery
-still applies and idle selection ranks it as usual.
+still applies and idle selection ranks it as usual. The
+acknowledgement deadline doesn't reopen that gate: an acknowledged
+turn that hasn't started yet stays unsettled, and delivery waits for
+its result, while a relay that never acknowledged the input is ended
+and restarted clean.
 `/compact` is likewise only a prompt there. Codex exec has no
 compaction command and reports no compaction events, so the status row
 doesn't offer `compact` for a Codex lane. Antigravity is stricter still
@@ -629,10 +633,12 @@ or `/interrupt` in `agentctl console`.
   interrupt request prints `turn N error`.
 - Codex gets no request, because there's nothing to send one to: the
   relay sends SIGTERM to the running `codex exec` process group, tool
-  children included, and SIGKILL to the same pid and turn after five
+  children included, and SIGKILL to the same pid and turn after two
   seconds if the group ignores it, so it can't hold the lane busy
   forever. The relay ends that group itself when its stdin closes or
-  a signal asks it to stop, with a parent-death SIGKILL on the exec
+  a signal asks it to stop — waiting out an exec caught mid-spawn,
+  and well inside the five seconds the wrapper gives the relay —
+  with a parent-death SIGKILL on the exec
   as the backstop: a fresh exec's argv names no thread for the writer
   census, and it mustn't outlive the relay that started it. With no
   exec running, the interrupt is a refusal, as it is on every adapter that takes one. A tool call the

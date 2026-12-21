@@ -505,4 +505,55 @@ fn a_headless_codex_start_is_pending_and_approvals_refuse_it() {
             && !findings.contains(&"wrapper-session-mismatch"),
         "{findings:?} {detail}"
     );
+
+    // An unpersisted answer must name the sidecar's thread where a
+    // sidecar stands (#1233 review), not any UUID a socket offers,
+    // and the blocked message that follows names no placeholder.
+    let placeholder = record.headless_session().unwrap();
+    let thread = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2";
+    let stranger = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3";
+    let directory = fixture.root.join("blocked-lane");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join(crate::headless::wrapper::DISCOVERED_SESSION_FILE),
+        json!({"schema": "agentctl-headless-discovered-session/v1",
+               "pending_session": placeholder, "session": thread})
+        .to_string(),
+    )
+    .unwrap();
+    let answer = |session: &str| {
+        json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+               "session": session, "session_pending": false,
+               "session_unpersisted": true, "wrapper_pid": 4242,
+               "running_turn": null})
+    };
+    assert!(super::headless::wrapper_serves_record(
+        &record,
+        &directory,
+        &answer(thread)
+    ));
+    assert!(!super::headless::wrapper_serves_record(
+        &record,
+        &directory,
+        &answer(stranger)
+    ));
+    // No sidecar is the wrapper's memory alone, which still counts.
+    let bare = fixture.root.join("bare-lane");
+    std::fs::create_dir_all(&bare).unwrap();
+    assert!(super::headless::wrapper_serves_record(
+        &record,
+        &bare,
+        &answer(thread)
+    ));
+    super::headless::serve_fake_wrapper(&directory, answer(stranger));
+    let super::headless::WrapperState::Blocked(message) =
+        super::headless::wrapper_state_at(&record, &directory)
+    else {
+        panic!("a stranger's thread didn't block");
+    };
+    assert!(message.contains("pending session"), "{message}");
+    assert!(
+        !message.contains(&placeholder),
+        "the placeholder isn't a conversation: {message}"
+    );
 }

@@ -6820,10 +6820,14 @@ Claude lane would start it between tool calls. `/compact` is only a prompt here
 as well: exec has no compaction command and reports no compaction events, and
 the status row doesn't offer `compact` for a Codex lane. `agentctl interrupt`
 sends SIGTERM to the running exec's process group, tool children included,
-SIGKILL to the same turn after five seconds if the group ignores it, and a
+SIGKILL to the same turn after two seconds if the group ignores it, and a
 refusal when none is running. The relay ends that group itself when its stdin
-closes or a signal asks it to stop, so a fresh exec can't outlive a stop or
-relaunch as an orphan. That's blunter than a control request, so don't use it
+closes or a signal asks it to stop, well inside the grace the wrapper gives
+the relay, so a fresh exec can't outlive a stop or relaunch as an orphan. An
+exec that's still starting when the acknowledgement deadline files its input
+failed doesn't reopen delivery either: the queue keeps the next input until
+that turn's result, while a relay that never acknowledged anything is ended
+and restarted clean. That's blunter than a control request, so don't use it
 casually on a lane that's mid-write.
 
 **Approvals stay off, by refusal.** The bypass flag is required at start and at

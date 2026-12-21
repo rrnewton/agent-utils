@@ -7,6 +7,26 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.2] - 2026-12-21
+
+### Fixed
+
+- The second review of headless Codex lands, and this time the code
+  compiled and its focused tests ran before anything was claimed
+  (#1233 headless-codex). The relay's SIGKILL grace is now two
+  seconds against the wrapper's five, with the margin asserted at
+  compile time, because equal graces meant a relaunch raced the
+  relay's kill against the wrapper's and a hot host could leave tool
+  children writing as orphans. A stop signal also waits for an exec
+  caught mid-spawn to register instead of exiting over it, and the
+  acknowledgement deadline no longer reopens mid-turn delivery: an
+  acknowledged turn that hasn't started stays unsettled until its
+  result, while a relay that never acknowledged anything ends and
+  restarts clean. An unpersisted wrapper answer must name the
+  sidecar's thread where a sidecar stands, and blocked-wrapper
+  messages stop printing the placeholder. Still no live turn; that
+  and a slot drill remain open.
+
 ## [0.49.1] - 2026-12-21
 
 ### Fixed

@@ -1205,8 +1205,18 @@ fn item_completed(item: &Value) -> Vec<Value> {
 }
 
 /// How long a `codex exec` group gets after SIGTERM before the relay
-/// SIGKILLs it. The same grace the wrapper gives a harness group.
-const EXEC_TERM_GRACE: Duration = Duration::from_secs(5);
+/// SIGKILLs it. Strictly shorter than the grace the wrapper gives a
+/// harness group, with room to spare: a relaunch and a dropping
+/// wrapper close the relay's stdin and terminate its group at once,
+/// so at equal graces the relay's SIGKILL raced the wrapper's and
+/// won only by the wrapper's polling overshoot. A hot host delaying
+/// the signal thread past that would leave parent-death to kill the
+/// exec's leader alone, with its tool children still writing.
+const EXEC_TERM_GRACE: Duration = Duration::from_secs(2);
+const _: () = assert!(
+    EXEC_TERM_GRACE.as_secs() + 2 <= super::wrapper::HARNESS_TERM_GRACE.as_secs(),
+    "the relay must keep a real margin inside the wrapper's grace"
+);
 
 /// The exec the relay is running, with the turn it belongs to and
 /// whether an interrupt asked for its end. One record under one lock,
@@ -1226,6 +1236,12 @@ struct RelayState {
     /// stop: no new exec starts, and one registering late is ended
     /// at registration.
     closed: bool,
+    /// The turn loop claimed an exec spawn and hasn't registered or
+    /// failed it yet. A stop signal landing in that window used to
+    /// find nothing running and exit at once, which left the
+    /// spawning exec to parent-death alone — its leader, and not
+    /// any tool child it had already made.
+    spawning: bool,
 }
 
 type SharedRelayState = Arc<Mutex<RelayState>>;
@@ -1280,6 +1296,80 @@ fn end_running_exec(
         }
     });
     Some(pid)
+}
+
+/// Claim the spawn of one turn's exec, unless the relay already
+/// closed. The claim and the closed check share the lock, so a stop
+/// signal either bars the spawn outright or finds `spawning` standing
+/// and waits for the exec to register.
+fn claim_spawn(state: &SharedRelayState) -> bool {
+    state.lock().is_ok_and(|mut guard| {
+        if guard.closed {
+            false
+        } else {
+            guard.spawning = true;
+            true
+        }
+    })
+}
+
+/// Give back a spawn claim whose exec never started.
+fn release_spawn(state: &SharedRelayState) {
+    if let Ok(mut guard) = state.lock() {
+        guard.spawning = false;
+    }
+}
+
+/// Register a spawned exec as the running one, answering whether the
+/// relay closed while it spawned. A late registration takes its
+/// SIGTERM here, under the lock, so the stop that waited for it and
+/// the loop that made it agree on the group.
+fn register_exec(state: &SharedRelayState, pid: u32, turn: &str) -> bool {
+    state.lock().is_ok_and(|mut guard| {
+        guard.running = Some(RunningExec {
+            pid,
+            turn: turn.to_owned(),
+            interrupted: false,
+        });
+        guard.spawning = false;
+        if guard.closed {
+            kill_exec_group(pid, libc::SIGTERM);
+        }
+        guard.closed
+    })
+}
+
+/// What a stop signal does before the relay leaves: close the relay,
+/// wait for an exec caught mid-spawn to register, end the running
+/// group, and leave only once that group is gone.
+///
+/// The grace is a budget from the signal, not from the registration.
+/// A spawn that ate most of it on a hot host gets what's left rather
+/// than a fresh grace the wrapper won't wait out, because the
+/// wrapper SIGKILLs this relay on its own clock whatever the relay
+/// still means to do. A spawn still standing past the budget is
+/// waited for anyway and then ended at once: exiting over it is the
+/// orphan this exists to prevent, and parent-death only reaches the
+/// leader.
+fn handle_stop_signal(state: &SharedRelayState, grace: Duration) {
+    let began = std::time::Instant::now();
+    if let Ok(mut guard) = state.lock() {
+        guard.closed = true;
+    }
+    while state.lock().is_ok_and(|guard| guard.spawning) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let remaining = grace.saturating_sub(began.elapsed());
+    let pid = end_running_exec(state, remaining, false, true);
+    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
+        let deadline = std::time::Instant::now() + grace + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline
+            // SAFETY: signal 0 only checks that the group exists.
+            && unsafe { libc::kill(-pid, 0) == 0 }
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 /// The version in `codex --version` output (`codex-cli 0.178.0`, with
@@ -1378,24 +1468,15 @@ pub fn run_exec_relay(
     // The wrapper's group kill reaches this relay alone, because each
     // exec sits in a group of its own: the signal this thread takes is
     // how a stop or relaunch reaches the exec at all. It leaves only
-    // once the group is gone, SIGKILL escalation included.
+    // once the group is gone, SIGKILL escalation and an exec caught
+    // mid-spawn included.
     if let Ok(mut signals) =
         signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGINT, libc::SIGHUP])
     {
         let state = Arc::clone(&state);
         std::thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
-                let pid = end_running_exec(&state, EXEC_TERM_GRACE, false, true);
-                if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
-                    let deadline =
-                        std::time::Instant::now() + EXEC_TERM_GRACE + Duration::from_secs(2);
-                    while std::time::Instant::now() < deadline
-                        // SAFETY: signal 0 only checks that the group exists.
-                        && unsafe { libc::kill(-pid, 0) == 0 }
-                    {
-                        std::thread::sleep(Duration::from_millis(20));
-                    }
-                }
+                handle_stop_signal(&state, EXEC_TERM_GRACE);
                 std::process::exit(128 + signal);
             }
         });
@@ -1511,9 +1592,10 @@ fn relay_loop(
             .stderr(Stdio::piped());
         command.process_group(0);
         // The backstop behind the signal thread and stdin close: a
-        // relay killed outright, or one that exits in the window
-        // between spawn and registration, takes the exec's leader
-        // with it instead of orphaning it.
+        // relay killed outright takes the exec's leader with it
+        // instead of orphaning it. It reaches the leader alone,
+        // which is why the signal thread waits a claimed spawn out
+        // rather than leaning on this.
         let parent = std::process::id();
         // SAFETY: the closure calls only async-signal-safe libc
         // functions and reads nothing it doesn't own.
@@ -1533,9 +1615,18 @@ fn relay_loop(
                 Ok(())
             });
         }
+        if !claim_spawn(state) {
+            turn.reason = "the relay's stdin closed before the turn started".to_owned();
+            turn.terminal = Some("failed".to_owned());
+            for value in turn.finish(false, None, "", started.elapsed().as_millis() as u64) {
+                emit(value);
+            }
+            continue;
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
+                release_spawn(state);
                 turn.reason = format!("the codex exec process could not start: {error}");
                 turn.terminal = Some("failed".to_owned());
                 for value in turn.finish(false, None, "", started.elapsed().as_millis() as u64) {
@@ -1545,17 +1636,7 @@ fn relay_loop(
             }
         };
         let pid = child.id();
-        let closed = state.lock().is_ok_and(|mut guard| {
-            guard.running = Some(RunningExec {
-                pid,
-                turn: id.clone(),
-                interrupted: false,
-            });
-            if guard.closed {
-                kill_exec_group(pid, libc::SIGTERM);
-            }
-            guard.closed
-        });
+        let closed = register_exec(state, pid, &id);
         if closed {
             // The close raced the spawn; the escalation half of
             // `end_running_exec` still owes this group a SIGKILL.
@@ -2011,7 +2092,9 @@ mod tests {
     /// and shapes the turn by the prompt it read — `hang` and
     /// `ignore-term` stay running with a tool child beside them,
     /// `wrong-thread` names another lane's thread and stays, and
-    /// anything else completes.
+    /// anything else completes. A staying exec names its pids before
+    /// it prints any event, because the relay may rightly kill the
+    /// group the moment it reads one.
     fn fake_codex(root: &Path) -> PathBuf {
         let fake = root.join("codex");
         let script = r#"#!/bin/sh
@@ -2023,18 +2106,18 @@ case "$prompt" in
 esac
 case "$prompt" in
   *wrong-thread*)
-    printf '%s\n' '{"type":"thread.started","thread_id":"01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3"}'
     sleep 300 &
     echo $! > __ROOT__/child.pid
     echo $$ > __ROOT__/exec.pid
+    printf '%s\n' '{"type":"thread.started","thread_id":"01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3"}'
     wait
     ;;
   *hang*|*ignore-term*)
-    printf '%s\n' '{"type":"thread.started","thread_id":"__THREAD__"}'
-    printf '%s\n' '{"type":"turn.started"}'
     sleep 300 &
     echo $! > __ROOT__/child.pid
     echo $$ > __ROOT__/exec.pid
+    printf '%s\n' '{"type":"thread.started","thread_id":"__THREAD__"}'
+    printf '%s\n' '{"type":"turn.started"}'
     wait
     ;;
   *)
@@ -2254,6 +2337,7 @@ esac
             .is_some_and(|reason| reason.contains("not this lane's thread")));
         relay.close_and_join();
         assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
         // The wrong thread was never reported as the lane's session.
         assert!(relay
             .lines
@@ -2261,6 +2345,194 @@ esac
             .unwrap()
             .iter()
             .all(|value| value["session"].as_str().is_none_or(|s| s == THREAD)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Wait for a file the fake writes, on the condition itself.
+    fn wait_for_file(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} never appeared",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_stop_signal_waits_for_an_exec_caught_mid_spawn() {
+        // #1233 review: the spawn is claimed and the group exists,
+        // but nothing has registered it when the stop lands. The
+        // handler must wait for the registration and then end the
+        // whole group, tool child included, where exiting at once
+        // left parent-death to kill the leader alone.
+        use std::os::unix::process::CommandExt;
+        let root = relay_root("mid-spawn");
+        let state: SharedRelayState = Arc::new(Mutex::new(RelayState::default()));
+        assert!(claim_spawn(&state));
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "trap '' TERM; sleep 300 & echo $! > {}/child.pid; \
+                 echo $$ > {}/exec.pid; wait",
+                root.display(),
+                root.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id();
+        // The turn loop reaps its exec; reaping here is that half.
+        let reaper = std::thread::spawn(move || child.wait());
+        wait_for_file(&root.join("exec.pid"));
+        wait_for_file(&root.join("child.pid"));
+        let stop = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || handle_stop_signal(&state, Duration::from_millis(200)))
+        };
+        // The stop has closed the relay and found the spawn standing.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !state.lock().unwrap().closed {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stop never closed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            register_exec(&state, pid, "u1"),
+            "a late registration hears that the relay closed"
+        );
+        stop.join().unwrap();
+        let _ = reaper.join();
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        // And a claim after the close bars the spawn outright.
+        assert!(!claim_spawn(&state));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Set in the child process the signal-thread test starts: the
+    /// fake `codex` that child runs as the real relay.
+    const RELAY_CHILD: &str = "AGENTCTL_CODEX_RELAY_CHILD";
+
+    #[test]
+    fn the_signal_thread_ends_the_exec_group_before_the_relay_leaves() {
+        use std::io::Write;
+        if let Ok(fake) = std::env::var(RELAY_CHILD) {
+            std::process::exit(run_exec_relay(
+                THREAD,
+                false,
+                &fake,
+                Some("model-a"),
+                &strings(&[BYPASS]),
+            ));
+        }
+        // The real relay process and its signal thread, not
+        // `relay_loop` in-process (#1233 review): a relaunch or a
+        // dropping wrapper sends exactly this SIGTERM while an exec
+        // and its tool child ignore theirs, and the relay may leave
+        // only once its own SIGKILL — well inside the wrapper's
+        // grace, by the compile-time margin — has ended the group.
+        let root = relay_root("signal-thread");
+        let fake = fake_codex(&root);
+        let spawn_relay = |fake: &Path| {
+            std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "headless::codex::tests::the_signal_thread_ends_the_exec_group_before_the_relay_leaves",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(RELAY_CHILD, fake)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("start the relay")
+        };
+        let stop_and_wait = |relay: &mut std::process::Child| {
+            // SAFETY: the relay is this test's own child.
+            unsafe {
+                libc::kill(relay.id() as i32, libc::SIGTERM);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                match relay.try_wait().unwrap() {
+                    Some(status) => return status,
+                    None => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "the relay never left after its stop signal"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        };
+        let mut relay = spawn_relay(&fake);
+        writeln!(
+            relay.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"relay": "turn", "id": "u1", "text": "ignore-term", "effort": "high"})
+        )
+        .unwrap();
+        wait_for_file(&root.join("exec.pid"));
+        wait_for_file(&root.join("child.pid"));
+        let status = stop_and_wait(&mut relay);
+        assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status}");
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A signal before any exec exists: the version probe is still
+        // standing, a turn sits in the pipe, and the relay leaves
+        // without ever spawning that turn's exec.
+        let root = relay_root("signal-early");
+        let fake = root.join("codex");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo $$ > {}/probe.pid; \
+                 exec sleep 120; fi\nprintf '%s\\n' \"$*\" >> {}/argv.log\n",
+                root.display(),
+                root.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut relay = spawn_relay(&fake);
+        wait_for_file(&root.join("probe.pid"));
+        writeln!(
+            relay.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"relay": "turn", "id": "u1", "text": "hang", "effort": "high"})
+        )
+        .unwrap();
+        let status = stop_and_wait(&mut relay);
+        assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status}");
+        assert!(
+            !root.join("argv.log").exists(),
+            "no exec was spawned for the queued turn"
+        );
+        // The probe the relay left behind is this test's to end.
+        if let Ok(pid) = std::fs::read_to_string(root.join("probe.pid")) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                // SAFETY: the fake probe this test's relay spawned.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

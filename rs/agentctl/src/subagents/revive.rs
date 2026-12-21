@@ -8656,8 +8656,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         use super::headless::WrapperState;
         match super::headless::wrapper_state_at(record, directory) {
             WrapperState::Alive(answer) => {
-                let recorded = record.headless_session().ok();
-                if super::headless::wrapper_serves_record(record, &answer) {
+                if super::headless::wrapper_serves_record(record, directory, &answer) {
                     WrapperState::Alive(answer)
                 } else {
                     WrapperState::Blocked(format!(
@@ -8665,7 +8664,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                          its session (the record names {}, the answer names {}); refusing to \
                          treat it as this agent or to launch beside it",
                         record.name,
-                        recorded.as_deref().unwrap_or("no valid session"),
+                        super::headless::recorded_session_words(record),
                         answer["session"].as_str().unwrap_or("none")
                     ))
                 }

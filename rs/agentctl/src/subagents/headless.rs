@@ -926,19 +926,49 @@ pub(super) fn marker_block(record: &AgentRecord) -> Option<String> {
 /// Whether a wrapper's status answer serves `record`'s session. A
 /// pending record's wrapper may already hold the thread Codex minted
 /// while the record write is still owed (#1233 review); it says so
-/// with `session_unpersisted`, and this lane's socket naming a real
-/// thread that way is this lane, not another one beside it.
-pub(super) fn wrapper_serves_record(record: &AgentRecord, answer: &Value) -> bool {
+/// with `session_unpersisted`, and this lane's socket naming that
+/// thread is this lane, not another one beside it. Where the sidecar
+/// beside the record names the thread for this placeholder, the
+/// answer must name that one and no other. A sidecar that couldn't
+/// be written leaves the wrapper's memory as the only copy, so its
+/// unpersisted answer still counts there rather than the lane
+/// reading as a stranger's.
+pub(super) fn wrapper_serves_record(
+    record: &AgentRecord,
+    directory: &Path,
+    answer: &Value,
+) -> bool {
     let Some(recorded) = record.headless_session().ok() else {
         return false;
     };
     let Some(serving) = answer["session"].as_str() else {
         return false;
     };
-    serving == recorded
-        || (record.headless_session_pending()
-            && answer["session_unpersisted"] == true
-            && claude::is_uuid(serving))
+    if serving == recorded {
+        return true;
+    }
+    if !record.headless_session_pending()
+        || answer["session_unpersisted"] != true
+        || !claude::is_uuid(serving)
+    {
+        return false;
+    }
+    wrapper::discovered_session(directory, &recorded)
+        .filter(|session| claude::is_uuid(session))
+        .is_none_or(|session| session == serving)
+}
+
+/// How a blocked-wrapper message names `record`'s session: the real
+/// one, a pending lane in words, or none. The placeholder itself
+/// names no conversation, so no message prints it as one.
+pub(super) fn recorded_session_words(record: &AgentRecord) -> String {
+    if record.headless_session_pending() {
+        "a pending session with no thread yet".to_owned()
+    } else {
+        record
+            .headless_session()
+            .unwrap_or_else(|_| "no valid session".to_owned())
+    }
 }
 
 /// Keep a pending placeholder out of a presented wrapper answer: the
@@ -978,13 +1008,14 @@ pub(super) fn wrapper_state_at(record: &AgentRecord, directory: &Path) -> Wrappe
             // A wrapper serving another session in this directory isn't
             // this record's wrapper, whatever it calls itself.
             let recorded = record.headless_session().ok();
-            if let (Some(recorded), Some(serving)) = (&recorded, answer["session"].as_str()) {
-                if !wrapper_serves_record(record, &answer) {
+            if let (Some(_), Some(serving)) = (&recorded, answer["session"].as_str()) {
+                if !wrapper_serves_record(record, directory, &answer) {
                     return WrapperState::Blocked(format!(
-                        "the wrapper in the directory of {:?} serves session {serving}, not the \
-                         recorded session {recorded}; refusing to treat it as this agent or to \
+                        "the wrapper in the directory of {:?} serves session {serving}, while \
+                         the record names {}; refusing to treat it as this agent or to \
                          launch beside it",
-                        record.name
+                        record.name,
+                        recorded_session_words(record)
                     ));
                 }
             }
@@ -1285,14 +1316,14 @@ impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
         // wrapper keeps retrying in the background / on init.
         self.with_record(|record| {
             record.harness_identity = None;
-            Ok(())
+            Ok::<(), String>(())
         })?;
         let observed =
             agent_queue::identity::observe_stable(u64::from(pid), Duration::from_secs(2))
                 .map_err(|error| format!("observe harness process {pid}: {error}"))?;
         self.with_record(|record| {
             record.harness_identity = Some(observed.identity.clone());
-            Ok(())
+            Ok::<(), String>(())
         })?;
         if let Some(binds) = &self.slot_binds {
             let mut sent = self
@@ -3936,7 +3967,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Ok(mut answer) if answer["ok"] == true => {
                 if session.is_some()
                     && answer["session"].as_str().is_some()
-                    && !wrapper_serves_record(record, &answer)
+                    && !wrapper_serves_record(record, &directory, &answer)
                 {
                     findings.push("wrapper-session-mismatch");
                 }
