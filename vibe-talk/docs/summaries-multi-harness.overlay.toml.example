@@ -1,0 +1,57 @@
+# Multi-harness warm-session summarizer overlay for vibe-talk
+#
+# Copy this file to your host config directory (e.g. ~/.config/vibe-talk/summaries-overlay.toml),
+# reorder [[summaries.llm.backends]] to prefer whichever subscription currently has the most
+# headroom, and point the service at it via:
+#
+#   VIBE_TALK_CONFIG_OVERLAY=/path/to/summaries-overlay.toml
+#
+# (or `--config-overlay /path/to/summaries-overlay.toml`). An overlay that defines
+# `[summaries.llm]` replaces any `[summaries.llm]` section in the base config whole.
+#
+# Container deploy note:
+#   Warm harness sessions invoke the local `agy`, `claude`, and `codex` CLIs and read their
+#   subscription credentials (and `agent-usage` quota reset times) from:
+#     - `$AGY_CONFIG_DIR`   (default `~/.gemini/antigravity-cli`)
+#     - `$CLAUDE_CONFIG_DIR` (default `~/.claude`)
+#     - `$CODEX_HOME`       (default `~/.codex`)
+#   When running vibe-talk in a container, bind-mount the overlay file, the CLI binaries (or
+#   install them in the image), and those credential directories read-only/read-write as needed,
+#   then rebuild and restart the container via `vibe-talk/scripts/run.sh`.
+#
+# Verification after deploy:
+#   1. Startup logs should print:
+#        "summaries, thread names, and Discuss run through an ordered multi-harness failover chain"
+#      and `thread_summaries_enabled=true discuss_enabled=true`.
+#   2. `curl -s http://127.0.0.1:8080/healthz | jq .summarizer` should report:
+#        overall: "ok", configured: true, backend: "failover",
+#        thread_summaries_enabled: true, discuss_enabled: true.
+
+[summaries.llm]
+# Backoff used when a backend fails and no provider reset timestamp is available from agent-usage.
+fallback_cooldown_seconds = 300
+# Warm session pool settings inherited by each backend entry unless overridden per entry.
+pool_size = 1
+recycle_turns = 50
+recycle_tokens = 100000
+
+# 1. Antigravity warm session (cheapest Gemini tier)
+[[summaries.llm.backends]]
+backend = "agy_session"
+model = "gemini-4-hydrogen-low"
+agy_program = "agy"
+effort = "low"
+
+# 2. Claude Code warm session (cheapest Claude tier: Haiku)
+[[summaries.llm.backends]]
+backend = "claude_session"
+model = "claude-haiku-5-5"
+claude_program = "claude"
+effort = "low"
+
+# 3. Codex warm session (cheapest Codex tier)
+[[summaries.llm.backends]]
+backend = "codex_session"
+model = "gpt-5.4-mini"
+codex_program = "codex"
+effort = "low"
