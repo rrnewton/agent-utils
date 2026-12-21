@@ -1162,10 +1162,10 @@ fn collector_requirements(cfg: &PoolConfig) -> String {
     let server_name = cfg.server.name.replace('.', "[.]");
     let mut clauses = vec![
         // Scope the collector's internal undefined-identity self-ad strictly to
-        // the server's own hostname/pool name so unauthenticated startd ads can
-        // never bypass identity checks (HIGH-8).
+        // the pool's own collector name (`farmd-pool@<host>`) or server name so
+        // unauthenticated startd ads can never bypass identity checks (HIGH-8).
         format!(
-            "(TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@)?{server_name}[.]{dotted}(@.*)?$\", TARGET.Name))"
+            "(TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@.*|{server_name}[.]{dotted}(@.*)?)$\", TARGET.Name))"
         ),
         "(TARGET.AuthenticatedIdentity == \"condor@family\")".to_string(),
         format!("(TARGET.AuthenticatedIdentity == \"condor@{domain}\")"),
@@ -1293,17 +1293,16 @@ fn common(cfg: &PoolConfig, name: &str, address: &str, daemons: &str) -> String 
          DENY_ADMINISTRATOR = *\n\
          DENY_CONFIG = *\n\
          DENY_OWNER = *\n\
-         DENY_DAEMON = {eps}\n\
-         DENY_WRITE = {eps}\n\
          DENY_NEGOTIATOR = {eps}\n\
          ALLOW_READ = {user}@{domain} condor@{domain}\n\
          DENY_READ = {eps}\n\
-         ALLOW_CLIENT = {user}@{domain} condor@{domain} {eps} condor@password\n\
+         ALLOW_CLIENT = {user}@{domain} condor@{domain} {eps} condor@password condor@parent condor@family\n\
          ALLOW_WRITE = {user}@{domain}\n\
          ALLOW_NEGOTIATOR = condor@{domain}\n\
          ALLOW_ADVERTISE_STARTD = {eps}\n\
          ALLOW_ADVERTISE_MASTER = {eps} condor@{domain}\n\
          ALLOW_ADVERTISE_SCHEDD = condor@{domain}\n\
+         DAGMAN_USE_STRICT = 0\n\
          STARTER_DISABLE_USER_SUPPLIED_TRANSFER_PLUGINS = True\n\
          BASE_CGROUP =\n\
          CGROUP_MEMORY_LIMIT_POLICY = none\n\
@@ -1464,7 +1463,10 @@ fn podman_unit(
                 ),
             )
         }
-        None => (String::new(), String::new()),
+        None => (
+            String::new(),
+            format!(" -v {root}/condor_config:/etc/condor/condor_config:ro,z"),
+        ),
     };
     // Generous runaway bounds, not proven needs: a schedd holding a
     // queue gets more than a startd transferring job material, and
@@ -1729,6 +1731,7 @@ pub fn pool_templates(path: &Path) -> Result<String, String> {
     ));
     for tool in [
         "condor_submit",
+        "condor_submit_dag",
         "condor_q",
         "condor_rm",
         "condor_status",
@@ -3118,7 +3121,7 @@ mod tests {
         for want in [
             // Identity plus name, no MyType, and the family and
             // server-scoped undefined clause the collector needs for its own ads.
-            "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@)?server1[.]pool[.]invalid(@.*)?$\", TARGET.Name)) || (TARGET.AuthenticatedIdentity == \"condor@family\")",
+            "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@.*|server1[.]pool[.]invalid(@.*)?)$\", TARGET.Name)) || (TARGET.AuthenticatedIdentity == \"condor@family\")",
             "regexp(\"^(slot[0-9]+(_[0-9]+)?@)?ep1[.]pool[.]invalid(@.*)?$\", TARGET.Name)",
             "IGNORE_INVALIDATE = True",
             "ALLOW_ADVERTISE_STARTD = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
@@ -3211,12 +3214,20 @@ mod tests {
             "DENY_ADMINISTRATOR = *\n",
             "DENY_CONFIG = *\n",
             "DENY_OWNER = *\n",
-            "DENY_DAEMON = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
-            "DENY_WRITE = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
+            "DENY_READ = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
             "DENY_NEGOTIATOR = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
         ] {
             assert!(t.contains(deny), "missing explicit deny {deny:?}:\n{t}");
         }
+        assert!(
+            !t.contains("DENY_DAEMON =") && !t.contains("DENY_WRITE ="),
+            "DENY_DAEMON/DENY_WRITE inherit into ADVERTISE_STARTD in HTCondor 26:\n{t}"
+        );
+        assert!(t.contains("condor_submit_dag"), "missing DAGMan shim:\n{t}");
+        assert!(
+            t.contains("condor@parent condor@family"),
+            "missing DAGMan parent/family client auth:\n{t}"
+        );
         assert!(
             !t.contains("COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined) ||"),
             "unscoped AuthenticatedIdentity is undefined must not be allowed:\n{t}"

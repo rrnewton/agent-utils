@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.50.1] - 2026-12-20
+
+### Fixed
+
+- Fixed four live HTCondor 26.1.0 pool/DAGMan compatibility bugs discovered in local container pool validation (`#425 htcondor-primary-backend`, `#424 farmd-dagman-dependencies`):
+  - Removed `DENY_DAEMON`/`DENY_WRITE` from `pool.rs` templates (which inherit into `ADVERTISE_STARTD`/`ADVERTISE_MASTER` in HTCondor 26 and blocked execute nodes from advertising; `ALLOW_WRITE` and unset `ALLOW_DAEMON` already default-deny execute nodes while keeping `SEC_DEFAULT_CRYPTO_METHODS = AES` and explicit `DENY_ADMINISTRATOR`/`CONFIG`/`OWNER`/`READ`/`NEGOTIATOR`).
+  - Scoped `COLLECTOR_REQUIREMENTS` undefined-identity exemption to `^(farmd-pool@.*|<server>.<domain>(@.*)?)$` so the collector's own `farmd-pool@<host>` ad succeeds while spoofed startd ads remain rejected.
+  - Enabled containerized `condor_dagman` in `pool.rs` templates (emits `bin/condor_submit_dag`, mounts server `condor_config` read-only at `/etc/condor/condor_config`, adds `condor@parent condor@family` to `ALLOW_CLIENT`, and sets `DAGMAN_USE_STRICT = 0`).
+  - Updated `htcondor.rs` remote-schedd DAG submission (`schedd.is_some()`) to run `condor_submit_dag -f -no_submit`, strip submitter-local `CONDOR_CONFIG`/`HOME`/`_CONDOR_SCHEDD_*` overrides from `.condor.sub`, and submit via `condor_submit -name <schedd>`.
+
 ## [0.50.0] - 2026-12-20
 
 ### Added

@@ -4129,14 +4129,57 @@ impl HtCondorScheduler {
     }
 
     fn condor_submit_dag(&self, dag_dir: &Path, dag_file: &Path) -> SubmitOutcome {
-        let mut args = self.schedd_args();
-        args.push(dag_file.to_string_lossy().into_owned());
-        let submitted = self.tool_within(
-            "condor_submit_dag",
-            &args,
-            Some(dag_dir),
-            Duration::from_secs(self.cfg.command_timeout_secs),
-        );
+        // `condor_submit_dag` does not accept `-name <schedd>` in HTCondor 26:
+        // when targeting a remote/containerized schedd (`self.cfg.schedd.is_some()`),
+        // generate `<dag>.condor.sub` with `-f -no_submit`, strip submitter-local
+        // environment overrides that would break DAGMan inside the schedd container,
+        // and submit via `condor_submit -name <schedd>`.
+        let submitted = if self.cfg.schedd.is_some() {
+            let gen_args = vec![
+                "-f".to_string(),
+                "-no_submit".to_string(),
+                dag_file.to_string_lossy().into_owned(),
+            ];
+            match self.tool_within(
+                "condor_submit_dag",
+                &gen_args,
+                Some(dag_dir),
+                Duration::from_secs(self.cfg.command_timeout_secs),
+            ) {
+                Err(e) if !e.spawned => return SubmitOutcome::NotStarted(e.message),
+                Err(e) => return SubmitOutcome::Unconfirmed(e.message),
+                Ok((false, out, err)) => {
+                    let why = truncate_str(&clean_text(format!("{out} {err}").trim()), 500);
+                    return SubmitOutcome::NotStarted(format!(
+                        "condor_submit_dag -no_submit failed: {why}"
+                    ));
+                }
+                Ok((true, _, _)) => {}
+            }
+            let mut sub_os = dag_file.as_os_str().to_os_string();
+            sub_os.push(".condor.sub");
+            let sub_path = PathBuf::from(sub_os);
+            if let Ok(raw) = std::fs::read_to_string(&sub_path) {
+                let cleaned = sanitize_remote_dag_sub(&raw);
+                let _ = std::fs::write(&sub_path, cleaned);
+            }
+            let mut sub_args = self.schedd_args();
+            sub_args.push(sub_path.to_string_lossy().into_owned());
+            self.tool_within(
+                "condor_submit",
+                &sub_args,
+                Some(dag_dir),
+                Duration::from_secs(self.cfg.command_timeout_secs),
+            )
+        } else {
+            let args = vec![dag_file.to_string_lossy().into_owned()];
+            self.tool_within(
+                "condor_submit_dag",
+                &args,
+                Some(dag_dir),
+                Duration::from_secs(self.cfg.command_timeout_secs),
+            )
+        };
         match submitted {
             Err(e) if !e.spawned => SubmitOutcome::NotStarted(e.message),
             Err(e) => SubmitOutcome::Unconfirmed(e.message),
@@ -4963,6 +5006,51 @@ fn wrapper_run(
     Ok(())
 }
 
+/// Strip submitter-side environment overrides from a `condor_submit_dag -no_submit`
+/// `.condor.sub` file when submitting to a remote/containerized schedd so
+/// `condor_dagman` uses the schedd container's own `/etc/condor/condor_config`
+/// and local schedd address instead of the submitter's.
+fn sanitize_remote_dag_sub(raw: &str) -> String {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("getenv") {
+            if let Some((_, val)) = rest.split_once('=') {
+                let kept: Vec<&str> = val
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|k| {
+                        !k.is_empty()
+                            && !k.eq_ignore_ascii_case("CONDOR_CONFIG")
+                            && !k.eq_ignore_ascii_case("HOME")
+                    })
+                    .collect();
+                if !kept.is_empty() {
+                    out.push(format!("getenv = {}", kept.join(",")));
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("environment") {
+            if let Some((_, val)) = rest.split_once('=') {
+                let unquoted = val.trim().trim_matches('"');
+                let kept: Vec<&str> = unquoted
+                    .split_whitespace()
+                    .filter(|tok| {
+                        !tok.starts_with("_CONDOR_SCHEDD_ADDRESS_FILE=")
+                            && !tok.starts_with("_CONDOR_SCHEDD_DAEMON_AD_FILE=")
+                            && !tok.starts_with("CONDOR_CONFIG=")
+                    })
+                    .collect();
+                out.push(format!("environment = \"{}\"", kept.join(" ")));
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    out.join("\n") + "\n"
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5436,5 +5524,31 @@ mod tests {
         assert_eq!(qh.queued_blocked, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_remote_dag_sub_strips_submitter_condor_config_and_schedd_files() {
+        let raw = "universe = scheduler\n\
+                   getenv = CONDOR_CONFIG,HOME,PATH,_CONDOR_DAGMAN_LOG\n\
+                   environment = \"_CONDOR_SCHEDD_ADDRESS_FILE=/usr/.schedd_address _CONDOR_SCHEDD_DAEMON_AD_FILE=/usr/.schedd_ad _CONDOR_DAGMAN_LOG=/state/g.out\"\n\
+                   queue\n";
+        let cleaned = sanitize_remote_dag_sub(raw);
+        assert!(
+            cleaned.contains("getenv = PATH,_CONDOR_DAGMAN_LOG\n"),
+            "{cleaned}"
+        );
+        assert!(!cleaned.contains("CONDOR_CONFIG"), "{cleaned}");
+        assert!(
+            !cleaned.contains("_CONDOR_SCHEDD_ADDRESS_FILE"),
+            "{cleaned}"
+        );
+        assert!(
+            !cleaned.contains("_CONDOR_SCHEDD_DAEMON_AD_FILE"),
+            "{cleaned}"
+        );
+        assert!(
+            cleaned.contains("_CONDOR_DAGMAN_LOG=/state/g.out"),
+            "{cleaned}"
+        );
     }
 }
