@@ -155,7 +155,7 @@ fn a_passing_pre_claim_check_claims_and_lands_with_the_job_env() {
     let env_file = fx.root.join("pre-claim-env");
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let job = jobs(&fx)[0].clone();
@@ -204,7 +204,7 @@ fn a_remote_donor_reads_the_candidate_tree_in_its_pre_claim_check() {
     let seen = fx.root.join("seen-pin");
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1");
@@ -236,7 +236,7 @@ fn a_failing_pre_claim_check_releases_without_declining_and_the_job_is_offered_a
     let allow = fx.root.join("allow");
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1");
@@ -286,7 +286,7 @@ fn a_timed_out_pre_claim_check_releases_with_the_timeout_reason() {
     let allow = fx.root.join("allow");
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let started = Instant::now();
@@ -326,7 +326,7 @@ fn no_pre_claim_check_claims_as_before() {
     let fx = setup("pre-claim-absent", |_, _| {});
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1");

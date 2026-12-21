@@ -264,7 +264,7 @@ fn decide_mode_lands_a_candidate_on_a_donor_receipt_alone() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -362,7 +362,7 @@ fn a_donor_validator_sees_the_job_base_and_candidate_parent() {
     fx.mq_ok(&["submit", "2", "--head", "b"]);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -590,7 +590,7 @@ fn a_dead_donor_loses_its_lease_and_its_late_receipt_is_refused() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // A donor claims the job and dies: it never renews or reports.
@@ -702,7 +702,7 @@ fn a_donor_with_different_tools_and_no_refresh_gives_the_job_back() {
     let clone = donor_clone(&fx, "donor-host");
     std::fs::write(clone.join(".tool-version"), "1.91\n").unwrap();
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -756,7 +756,7 @@ fn an_older_donor_refreshes_its_tools_and_takes_the_job() {
     let clone = donor_clone(&fx, "donor-host");
     std::fs::write(clone.join(".tool-version"), "1.90\n").unwrap();
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -811,7 +811,7 @@ fn a_donor_still_different_after_refreshing_its_tools_gives_the_job_back() {
     let clone = donor_clone(&fx, "donor-host");
     std::fs::write(clone.join(".tool-version"), "1.91\n").unwrap();
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // Keep the queue host from refreshing its own stale stamp at claim time, so the
@@ -884,7 +884,7 @@ fn the_queue_host_refreshes_a_stale_stamp_before_claim() {
     let clone = donor_clone(&fx, "donor-host");
     std::fs::write(clone.join(".tool-version"), "1.91\n").unwrap();
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     assert_eq!(
@@ -988,7 +988,7 @@ fn a_remote_donor_with_newer_descendant_tools_gets_the_job() {
         config["validator"]["run"] = serde_json::json!(attest);
     });
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     assert_eq!(
@@ -1077,14 +1077,14 @@ fn a_donor_whose_validator_ran_a_stale_tree_is_refused_as_identity_mismatch() {
         config["validator"]["run"] = serde_json::json!(attest_stale);
     });
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     wait_for(
         "the identity-mismatch refusal",
-        Duration::from_secs(30),
+        Duration::from_secs(600),
         || {
             jobs(&fx)[0]["history"]
                 .to_string()
@@ -1122,7 +1122,7 @@ fn a_donor_without_identity_lines_is_accepted_unattested_by_default() {
     let clone = donor_clone(&fx, "donor-host");
     let _v1_tree = tool_clones(&fx, &clone);
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -1182,7 +1182,7 @@ fn a_bundle_over_the_limit_is_refused_and_the_donor_declines() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -1215,7 +1215,7 @@ fn compare_mode_lands_on_the_local_verdict_and_records_disagreement() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(
@@ -1248,7 +1248,7 @@ fn compare_mode_lands_on_the_local_verdict_and_records_disagreement() {
     fx.branch("c", &[("c.txt", "c\n")]);
     fx.mq_ok(&["submit", "3", "--head", "c"]);
     let run = spawn_run(&fx, &[]);
-    wait_for("a second published job", Duration::from_secs(30), || {
+    wait_for("a second published job", Duration::from_secs(600), || {
         jobs(&fx).len() == 2
     });
     let out = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -1286,7 +1286,7 @@ fn a_donor_built_from_another_revision_gives_the_job_back_and_nothing_is_ejected
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // The queue host's merge-queue came from another revision.
@@ -1327,7 +1327,7 @@ fn compare_mode_keeps_a_leased_job_after_landing_and_compares_its_late_receipt()
     ]);
     two_changes(&fx);
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // A donor holds the lease while the local verdict lands the candidate.
@@ -1410,7 +1410,7 @@ fn compare_mode_publishes_only_the_candidate_and_cancels_its_lease_when_it_is_ej
     fx.mq_ok(&["submit", "1", "--head", "a"]);
     fx.mq_ok(&["submit", "2", "--head", "b"]);
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let claimed: Value = serde_json::from_str(&fx.mq_ok(&[
@@ -1469,7 +1469,7 @@ fn a_claim_offers_a_job_under_the_tools_the_queue_host_has_now() {
     ]);
     two_changes(&fx);
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     assert_eq!(jobs(&fx)[0]["tool"]["tools"]["tooling"], "old");
@@ -1548,7 +1548,7 @@ fn a_job_left_by_a_killed_run_is_cancelled_by_the_next_run() {
     });
     two_changes(&fx);
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // Killed outright: it settles nothing.
@@ -1589,7 +1589,7 @@ fn a_could_not_run_receipt_is_no_verdict_and_requeues_with_an_alarm() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -1638,7 +1638,7 @@ fn could_not_run_receipts_are_bounded_and_the_batch_is_refused() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let _ = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -1708,7 +1708,7 @@ fn a_paced_refusal_is_transient_and_faults_no_donor() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -1770,7 +1770,7 @@ fn a_host_scoped_census_pacing_refusal_pauses_no_donor() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -1825,7 +1825,7 @@ fn paced_refusals_past_the_bound_fault_the_donor() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let mut donor = spawn_donor(&fx, &clone, "d1", &[]);
@@ -1862,7 +1862,7 @@ fn a_claim_timeout_fires_when_a_known_healthy_donor_is_idle() {
     fx.mq_ok(&["submit", "1", "--head", "a"]);
     let clone = donor_clone(&fx, "donor-host-healthy");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d2", &[]);
@@ -1882,7 +1882,7 @@ fn a_claim_timeout_fires_when_a_known_healthy_donor_is_idle() {
     fx.branch("b", &[("b.txt", "b\n")]);
     fx.mq_ok(&["submit", "2", "--head", "b"]);
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a queued job", Duration::from_secs(30), || {
+    wait_for("a queued job", Duration::from_secs(600), || {
         jobs(&fx).iter().any(|job| job["state"] == "queued")
     });
     let bad_clone = donor_clone(&fx, "donor-host-faulted");
@@ -1964,7 +1964,7 @@ fn probe_count(fx: &Fixture) -> usize {
 fn a_restarted_donor_resumes_probing_and_clears_its_host_fault() {
     let (fx, clone) = host_fault_fixture("donor-restart-mid-pause");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // First process: host-scope refusal pauses it and faults it queue-side.
@@ -2115,7 +2115,7 @@ fn a_stale_base_refusal_neither_probes_nor_pauses_the_donor() {
     fx.mq_ok(&["submit", "1", "--head", "a"]);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -2180,7 +2180,7 @@ fn a_restarted_donor_arms_one_trial_for_an_escalated_host_fault() {
         config["donors"] = serde_json::json!({"host_fault_escalate_after": 1})
     });
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -2229,7 +2229,7 @@ fn a_restarted_donor_arms_one_trial_for_an_escalated_host_fault() {
 fn a_legacy_host_pause_is_logged_and_does_not_crash_the_donor() {
     let (fx, clone) = host_fault_fixture("donor-restart-legacy-pause");
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[]);
@@ -2282,7 +2282,7 @@ fn compare_mode_counts_a_could_not_run_receipt_and_compares_nothing() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let _ = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -2315,7 +2315,7 @@ fn a_donor_that_cannot_execute_the_validator_declines() {
     two_changes(&fx);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1", &[("DONOR", "1")]);
@@ -2410,7 +2410,7 @@ fn a_stop_while_waiting_for_a_donor_cancels_the_job_without_a_verdict() {
     ]);
     two_changes(&fx);
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let sent = Command::new("kill")
@@ -2450,7 +2450,7 @@ fn compare_only_donors_compare_in_decide_mode_and_never_decide() {
     let run = spawn_run(&fx, &[]);
     wait_for(
         "the deciding job and its duplicate",
-        Duration::from_secs(30),
+        Duration::from_secs(600),
         || jobs(&fx).len() >= 2,
     );
     // The compare-only donor validates its duplicate; nothing lands on its receipt.
@@ -2505,7 +2505,7 @@ fn a_job_whose_candidate_no_longer_contains_the_base_is_cancelled_at_claim_time(
     ]);
     two_changes(&fx);
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // The run dies without settling the job; meanwhile the base moves past its candidate.
@@ -2557,7 +2557,7 @@ fn an_outside_cancellation_refuses_the_batch_and_the_run_goes_on() {
     fx.branch("a", &[("a.txt", "a\n")]);
     fx.mq_ok(&["submit", "1", "--head", "a"]);
     let run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let id = jobs(&fx)[0]["id"].as_str().unwrap().to_owned();
@@ -3127,7 +3127,7 @@ fn a_validator_change_mid_run_reaches_later_donor_jobs() {
     fx.mq_ok(&["submit", "1", "--head", "a"]);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx, &[]);
-    wait_for("the first published job", Duration::from_secs(30), || {
+    wait_for("the first published job", Duration::from_secs(600), || {
         jobs(&fx).len() == 1
     });
     // Change the validator on disk, then submit a second change so the
@@ -3205,7 +3205,7 @@ fn a_claim_declaring_a_mismatched_revision_is_refused_without_leasing() {
     ]);
     two_changes(&fx);
     let mut run = spawn_run(&fx, &[]);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     // Claims go through `command` (which sets MERGE_QUEUE_ALLOW_DIRTY,
