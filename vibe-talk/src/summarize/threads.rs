@@ -1242,6 +1242,49 @@ impl ThreadNames {
         }
     }
 
+    /// Bounded page size fetched per channel during a background sweep for unsummarized threads.
+    pub const SWEEP_PAGE_LIMIT: u16 = 25;
+
+    /// Scan `channels` for unsummarized or stale threads and enqueue any that are due, within the
+    /// existing per-channel/global queue caps ([`MAX_QUEUED_PER_CHANNEL`], [`MAX_QUEUED`]) and
+    /// channel naming interval pacing.
+    ///
+    /// Called periodically by the background sweep task so threads are summarized automatically
+    /// even when no write-scope reader opens them. Returns how many channels were successfully
+    /// scanned.
+    pub async fn sweep_channels(
+        self: &Arc<Self>,
+        deps: &ThreadDeps,
+        channels: &[ChannelId],
+    ) -> usize {
+        if !deps.summarizer.names_threads() || deps.summarizer.unavailable_reason().is_some() {
+            return 0;
+        }
+        let request = TimelineRequest {
+            view: TimelineView::Threads,
+            limit: Self::SWEEP_PAGE_LIMIT,
+            ..TimelineRequest::default()
+        };
+        let mut swept = 0;
+        for channel in channels {
+            match deps.chat.fetch_timeline(channel, &request).await {
+                Ok(mut page) => {
+                    self.annotate(deps, channel, &request, &mut page, true)
+                        .await;
+                    swept += 1;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        channel = %channel.0,
+                        %error,
+                        "background thread-summary sweep skipped channel after read error"
+                    );
+                }
+            }
+        }
+        swept
+    }
+
     /// Put each named thread's name and sentence on its root among `messages`, by the rule a thread
     /// list's copy is served by (`#484 summary-card-threshold`, `#522 thread-card-max-lines`).
     /// `#528 thread-card-markdown-and-cap`: Main's page, and every other, then brings a thread's
@@ -2841,6 +2884,61 @@ mod tests {
         assert_eq!(
             named_after_36s, 2,
             "both threads should be named once the 30s pacing interval has elapsed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_sweep_automatically_queues_unsummarized_threads_across_channels() {
+        let summarizer = Arc::new(crate::summarize::fake::FakeSummarizer::naming_threads());
+        let (state, discord, _store) =
+            crate::testing::state_with_backend(&crate::testing::config_toml(), summarizer.clone());
+        let ch1 = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let ch2 = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        for (channel, tid) in [(&ch1, "unopened-1"), (&ch2, "unopened-2")] {
+            let root_id = discord.seed_thread_at(
+                channel,
+                "alice",
+                &format!("root for {tid}"),
+                tid,
+                true,
+                None,
+                None,
+            );
+            for idx in 1..=3 {
+                discord.seed_thread_at(
+                    channel,
+                    "bob",
+                    &format!("reply {idx} for {tid}"),
+                    tid,
+                    false,
+                    Some(&root_id),
+                    None,
+                );
+            }
+        }
+        let names = Arc::new(ThreadNames::with_interval(Duration::from_secs(30)));
+        let deps = ThreadDeps::from_state(&state);
+        // No HTTP or browser reader ever opens either channel: the sweep discovers both.
+        let swept = names
+            .sweep_channels(&deps, &[ch1.clone(), ch2.clone()])
+            .await;
+        assert_eq!(swept, 2);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::advance(Duration::from_secs(35)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            names.known_name(&ch1, "unopened-1").is_some(),
+            "sweep must summarize unopened thread in channel 1"
+        );
+        assert!(
+            names.known_name(&ch2, "unopened-2").is_some(),
+            "sweep must summarize unopened thread in channel 2"
         );
     }
 }

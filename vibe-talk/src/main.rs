@@ -1072,6 +1072,45 @@ async fn main() -> anyhow::Result<()> {
             let _ = vibe_talk::diagnostics::summarizer_health(&naming_state);
         }));
     }
+    // Periodic bounded, paced sweep so unsummarized threads across configured channels are
+    // summarized automatically even when no write-scope reader opens them.
+    if state.summarizer.names_threads() && state.summarizer.unavailable_reason().is_none() {
+        let sweep_state = state.clone();
+        let sweep_interval = std::time::Duration::from_secs(
+            sweep_state
+                .config
+                .summaries
+                .thread_naming_interval_seconds
+                .saturating_mul(4)
+                .max(60),
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(sweep_interval);
+            // Skip the immediate startup tick so the startup channel probe settles first.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let mut channels: Vec<vibe_talk::model::ChannelId> = sweep_state
+                    .config
+                    .channels
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .collect();
+                if let Ok(added) = sweep_state.added_channels.read() {
+                    for c in added.iter() {
+                        if !channels.contains(&c.id) {
+                            channels.push(c.id.clone());
+                        }
+                    }
+                }
+                let deps = vibe_talk::summarize::threads::ThreadDeps::from_state(&sweep_state);
+                let _ = sweep_state
+                    .thread_names
+                    .sweep_channels(&deps, &channels)
+                    .await;
+            }
+        });
+    }
     // `#208 persistent-cache`. A cache installed behind the sink keeps the store's summaries in
     // step with what it learns: a summary of an edited or deleted message, or of an erased
     // channel's, is deleted.
