@@ -1098,8 +1098,8 @@ async fn main() -> anyhow::Result<()> {
                     .collect();
                 if let Ok(added) = sweep_state.added_channels.read() {
                     for c in added.iter() {
-                        if !channels.contains(&c.id) {
-                            channels.push(c.id.clone());
+                        if !channels.contains(&c.channel) {
+                            channels.push(c.channel.clone());
                         }
                     }
                 }
