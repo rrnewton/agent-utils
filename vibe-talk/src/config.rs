@@ -3949,6 +3949,8 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
         let parent_pool_size = file.pool_size;
         let parent_recycle_turns = file.recycle_turns;
         let parent_recycle_tokens = file.recycle_tokens;
+        let parent_rpm = file.requests_per_minute;
+        let parent_burst = file.burst;
         let mut resolved = Vec::with_capacity(entries.len());
         for mut entry in entries {
             if entry.fallback_cooldown_seconds.is_none() {
@@ -3965,6 +3967,12 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
             }
             if entry.recycle_tokens.is_none() {
                 entry.recycle_tokens = parent_recycle_tokens;
+            }
+            if entry.requests_per_minute.is_none() {
+                entry.requests_per_minute = parent_rpm;
+            }
+            if entry.burst.is_none() {
+                entry.burst = parent_burst;
             }
             resolved.push(llm_config_inner(entry, true)?);
         }

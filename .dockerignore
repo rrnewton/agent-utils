@@ -16,6 +16,10 @@
 !rs/
 # The Rust-only validation image also builds from the repository root.
 !rs/**
+!common/
+!common/docs/
+!common/docs/agent-usage/
+!common/docs/agent-usage/**
 !validation/
 !validation/rust-only/**
 **/target/

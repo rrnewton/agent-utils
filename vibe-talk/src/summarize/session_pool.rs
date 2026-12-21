@@ -1,5 +1,5 @@
 //! Shared warm-session pool, rate limiter, timeout enforcement, and fallback-chain retry loop
-//! for CLI harness summarizers (`claude_session`, `codex_session`, `agy_session`).
+//! for CLI harness summarizers (`claude_session`, `codex_session`).
 //!
 //! Keeps all three harness backends DRY: one [`RateLimiter`] (default 15 req/min, burst 3),
 //! one FIFO [`Semaphore`] bounding concurrent sessions, one idle per-model pool with turn/token
@@ -84,7 +84,7 @@ impl<F: SessionFactory> Pool<F> {
             .await
             .map_err(|wait| {
                 SummaryError::Transport(format!(
-                    "{} rate limit: would wait {}s (past {}s deadline)",
+                    "local pacing limit: {} would wait {}s (past {}s deadline)",
                     self.factory.backend(),
                     wait.as_secs().max(1),
                     timeout.as_secs()
@@ -342,8 +342,8 @@ mod tests {
         // Second call within 1s at 1 req/min would wait 60s > 1s deadline -> refused immediately!
         let err = fast.complete_prompt("sys", "second").await.unwrap_err();
         assert!(
-            err.to_string().contains("rate limit"),
-            "expected rate limit refusal, got: {err}"
+            err.to_string().contains("local pacing limit"),
+            "expected local pacing limit refusal, got: {err}"
         );
 
         let hanging = SessionPoolSummarizer::new(cfg, TestFactory { hang: true });
