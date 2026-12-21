@@ -29,6 +29,7 @@ export const SUMMARIZER_BANNER_DISMISSED_KEY = "vibe-talk.voice.summarizer-banne
  */
 export function summarizerWarningIdentity(warning: string): string {
   const text = warning.trim();
+  if (text.startsWith("Summaries are off:")) return "summaries-off";
   if (text.startsWith("thread names delayed: Slack rate limit")) return "rate-limit";
   if (text.startsWith("thread names delayed:")) return "thread-names-starved";
   const fallback = /^using \S+ for (\S+):/.exec(text);

@@ -191,7 +191,7 @@ pub fn summarizer_health(state: &AppState) -> crate::summarize::health::Summariz
     // Taken before the computation: a slower read that started earlier can
     // never publish its standing over a faster recovery's (liaison 1756).
     let generation = state.live.next_summaries_generation();
-    let base = state.summarizer.summarizer_health().unwrap_or(
+    let mut base = state.summarizer.summarizer_health().unwrap_or(
         crate::summarize::health::SummarizerHealthReport {
             overall: "ok".to_owned(),
             headline: None,
@@ -202,6 +202,19 @@ pub fn summarizer_health(state: &AppState) -> crate::summarize::health::Summariz
             },
         },
     );
+    if base.overall == "ok" {
+        if let Some(reason) = state.summarizer.unavailable_reason() {
+            base.overall = "unconfigured".to_owned();
+            base.headline = Some(format!("Summaries are off: no model configured ({reason})"));
+        } else if !state.summarizer.names_threads() && state.catchup_summarizer.is_none() {
+            base.overall = "unconfigured".to_owned();
+            base.headline = Some(
+                "Summaries are off: no model configured for thread summaries and Discuss \
+                 (configure [summaries.llm])"
+                    .to_owned(),
+            );
+        }
+    }
     let report =
         crate::summarize::health::merge_thread_naming(base, state.thread_names.health_counts());
     // `#2722 vibe-talk-summaries-health-live-push`: a health read that finds the
@@ -1112,5 +1125,20 @@ mod tests {
         assert!(Diagnosis::NotConfigured("elevenlabs.api_key").is_unconfigured());
         assert!(!Diagnosis::KeyRejected.is_unconfigured());
         assert!(Diagnosis::NotConfigured("elevenlabs.api_key").is_failure());
+    }
+
+    #[test]
+    fn summarizer_health_reports_unconfigured_when_no_model_is_configured() {
+        let (state, _discord) = testing::state();
+        let report = summarizer_health(&state);
+        assert_eq!(report.overall, "unconfigured");
+        let headline = report
+            .headline
+            .as_deref()
+            .expect("unconfigured summarizer must carry a visible headline");
+        assert!(
+            headline.starts_with("Summaries are off: no model configured"),
+            "unexpected headline: {headline}"
+        );
     }
 }

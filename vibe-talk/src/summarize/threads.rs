@@ -1208,8 +1208,16 @@ impl ThreadNames {
                 }
             }
         }
-        self.name_roots(deps, channel, &mut page.messages, max_lines)
-            .await;
+        self.name_roots(
+            deps,
+            channel,
+            &mut page.messages,
+            max_lines,
+            may_write,
+            &answered,
+            read_at,
+        )
+        .await;
         if request.view == TimelineView::Threads && request.after.is_some() {
             // A thread renamed since the page was read may have shrunk under the threshold
             // while it was being named: its delta copy is served by the same rule (`#484`).
@@ -1239,15 +1247,21 @@ impl ThreadNames {
     /// `#528 thread-card-markdown-and-cap`: Main's page, and every other, then brings a thread's
     /// summary with its root, so a page draws the summary card from the read that drew the root, and
     /// from its saved copy on a reload, where it used to wait for a read of the thread list — which
-    /// a page sends after Main's, and then at most once a minute. Nothing is queued here: what is
-    /// due is queued by the thread list's read, as before. A root under the threshold is not looked
-    /// up at all, so a page of roots nobody has answered asks the store nothing.
+    /// a page sends after Main's, and then at most once a minute. For a write-scope caller, any due
+    /// thread root not already handled in `page.threads` / `page.thread` is also queued here so
+    /// flat and main views automatically trigger thread summarization without requiring a separate
+    /// thread-list read. A root under the threshold is not looked up at all, so a page of roots
+    /// nobody has answered asks the store nothing.
+    #[allow(clippy::too_many_arguments)]
     async fn name_roots(
-        &self,
+        self: &Arc<Self>,
         deps: &ThreadDeps,
         channel: &ChannelId,
         messages: &mut [Message],
         max_lines: usize,
+        may_write: bool,
+        answered: &HashSet<String>,
+        read_at: Instant,
     ) {
         for message in messages.iter_mut() {
             let Some(thread) = message.thread.as_ref().filter(|thread| thread.is_root) else {
@@ -1262,19 +1276,60 @@ impl ThreadNames {
                 continue;
             }
             let id = thread.id.clone();
-            let (name, sentence) = match self.lookup(deps, channel, &id).await {
-                Lookup::Known(Some(record)) => (
-                    Some(record.name),
-                    record.sentence.map(|sentence| {
-                        super::cut_for_serving(&sentence.summary, deps.sentence_chars)
-                    }),
-                ),
-                Lookup::Known(None) => continue,
-                Lookup::Unknown(name) => (name, None),
+            let reply_count = thread.reply_count;
+            let reply_count_exact = thread.reply_count_exact;
+            let hue = thread.hue;
+            let (name, sentence, known_record) = match self.lookup(deps, channel, &id).await {
+                Lookup::Known(record) => {
+                    let (name, sentence) = match &record {
+                        Some(record) => (
+                            Some(record.name.clone()),
+                            record.sentence.as_ref().map(|sentence| {
+                                super::cut_for_serving(&sentence.summary, deps.sentence_chars)
+                            }),
+                        ),
+                        None => (None, None),
+                    };
+                    (name, sentence, Some(record))
+                }
+                Lookup::Unknown(name) => (name, None, None),
             };
-            if let Some(thread) = message.thread.as_mut() {
-                thread.display_name = name;
-                thread.summary = sentence;
+            if let Some(record) = known_record {
+                if may_write && !answered.contains(&id) {
+                    let summary = ThreadSummary {
+                        class: None,
+                        id: id.clone(),
+                        root: Some(message.clone()),
+                        title: String::new(),
+                        reply_count,
+                        reply_count_exact,
+                        updated_at: message.timestamp.clone(),
+                        display_name: name.clone(),
+                        summary: sentence.clone(),
+                        hue,
+                        unread_count: None,
+                        unread_exact: false,
+                        last_reply_at: None,
+                        last_reply_author: None,
+                        last_reply_author_id: None,
+                        last_reply_excerpt: None,
+                        participants: Vec::new(),
+                        participants_more: 0,
+                        pinned: None,
+                        root_done: None,
+                        replies_done: None,
+                        binding: None,
+                    };
+                    if due(&summary, record.as_ref(), max_lines) {
+                        self.enqueue(deps, channel, summary, record, read_at);
+                    }
+                }
+            }
+            if name.is_some() || sentence.is_some() {
+                if let Some(thread) = message.thread.as_mut() {
+                    thread.display_name = name;
+                    thread.summary = sentence;
+                }
             }
         }
     }
@@ -2627,5 +2682,73 @@ mod tests {
             ..active_at(0)
         };
         assert!(!needs_touch(&unparseable, &record, named_at + 5 * day));
+    }
+
+    #[tokio::test]
+    async fn flat_view_root_automatically_queues_and_summarizes_due_thread() {
+        let summarizer = Arc::new(crate::summarize::fake::FakeSummarizer::naming_threads());
+        let (state, discord, _store) =
+            crate::testing::state_with_backend(&crate::testing::config_toml(), summarizer.clone());
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let root_id = discord.seed_thread_at(
+            &channel,
+            "alice",
+            "let us investigate the cache invalidation bug",
+            "thread-1",
+            true,
+            None,
+            None,
+        );
+        discord.seed_thread_at(
+            &channel,
+            "bob",
+            "first reply",
+            "thread-1",
+            false,
+            Some(&root_id),
+            None,
+        );
+        discord.seed_thread_at(
+            &channel,
+            "alice",
+            "second reply",
+            "thread-1",
+            false,
+            Some(&root_id),
+            None,
+        );
+        discord.seed_thread_at(
+            &channel,
+            "bob",
+            "third reply",
+            "thread-1",
+            false,
+            Some(&root_id),
+            None,
+        );
+        let request = TimelineRequest {
+            view: TimelineView::Flat,
+            ..TimelineRequest::default()
+        };
+        let mut page = state
+            .chat
+            .fetch_timeline(&channel, &request)
+            .await
+            .expect("flat timeline");
+        let names = Arc::new(ThreadNames::with_interval(Duration::ZERO));
+        let deps = ThreadDeps::from_state(&state);
+        names
+            .annotate(&deps, &channel, &request, &mut page, true)
+            .await;
+        for _ in 0..50 {
+            if names.known_name(&channel, "thread-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            names.known_name(&channel, "thread-1").is_some(),
+            "flat-view root should automatically queue and summarize a due thread"
+        );
     }
 }

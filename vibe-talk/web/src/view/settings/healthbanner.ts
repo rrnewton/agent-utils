@@ -72,7 +72,9 @@ export function createHealthBanner(deps: HealthBannerDependencies): HealthBanner
       shortLines.push(
         lastWarning.startsWith("summaries blocked:")
           ? "Summaries blocked"
-          : "Summaries may be incomplete",
+          : lastWarning.startsWith("Summaries are off:")
+            ? "Summaries are off: no model configured"
+            : "Summaries may be incomplete",
       );
       fullLines.push(lastWarning);
     }
