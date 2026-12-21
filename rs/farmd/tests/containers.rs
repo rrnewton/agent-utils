@@ -4485,11 +4485,14 @@ fn host_machine_id_argv_is_one_read_only_bind_and_default_is_unchanged() {
                 "host machine identity",
                 "the value isn't reported",
                 "ro,nosuid,nodev,noexec",
+                "no network to send the id over",
+                "artifacts remain the trusted-code boundary",
                 "no manifest",
                 "doctor starts no container",
             ] {
                 assert!(text.contains(want), "{want} in {text}");
             }
+            assert!(!text.contains("send that anywhere"), "{text}");
         }
         Err(why) => {
             let fresh = dirs("refused-g1");

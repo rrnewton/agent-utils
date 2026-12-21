@@ -988,7 +988,8 @@ profile doesn't read the file at all.
 Two surfaces deliberately don't have it. HTCondor refuses the grant in
 both `attrs` and the wrapper
 (`host-machine-id-scheduler-unproven`), and a profile naming it has
-no manifest (`manifest-host-machine-id-unmodelled`). That second one
+no manifest (`manifest-host-machine-id-unmodelled`, which speaks
+before unmodelled shapes such as a cpuset). That second one
 is a decision rather than a gap. The id is an undeclared host input a
 job can write into its outputs, so hashing a bool would let two boxes
 share a fingerprint for results that name different hosts, while
@@ -1007,8 +1008,11 @@ grow one at job time. Doctor starts no container, so its line says
 the host file probed clean and what the job may do with it, without
 claiming in-container use. The pinned pytest and Sapling image beside
 the crate, in `rs/farmd/images/pytest-sapling/`, is the worked
-example: its runner refuses an empty identity by name, so a profile
-that forgot the grant doesn't fail somewhere inside a fixture.
+example: its runner mirrors the probe's shape check and refuses an
+empty or malformed identity by name, so a profile that forgot the
+grant doesn't fail somewhere inside a fixture. Doctor's line says
+the rest on the same terms: no network to send the id over, while
+artifacts remain the trusted-code boundary.
 
 An ungoverned host attempt on the reference worker has the same
 successor shape, because a parent-death signal is not custody: it

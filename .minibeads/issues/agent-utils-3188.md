@@ -58,9 +58,24 @@ A disposable farmd job ran the whole Eden salvage suite for real:
 33 collected, 31 passed, 2 failed, none skipped. Both failures are
 `unknown command 'hide'`, because public Sapling hasn't got that
 command and no release extension provides it. The dark profile
-deselects those two by name, and that job succeeded at 31 of 31 with
-2 deselected in the counts. A masked Sapling tree makes the runner
-refuse by name at 78, and a missing identity bind refuses at 82.
-Standing profiles, vetoes, and tokens stayed untouched, and making
-the fixtures dotdir-agnostic, or giving them a hidden-draft seam
-public Sapling can serve, remains suite work rather than image work.
+deselects those two by name, and that job succeeded with
+`junit_tests=31` and 2 deselected in the counts. A masked Sapling
+tree makes the runner refuse by name at 78, and a missing identity
+bind refuses at 82. Standing profiles, vetoes, and tokens stayed
+untouched, and making the fixtures dotdir-agnostic, or giving them a
+hidden-draft seam public Sapling can serve, remains suite work rather
+than image work.
+
+A cold review then caught the runner manufacturing small dishonesties
+of its own, and the follow-up closes them: JUnit's total keeps its
+own `junit_tests` name instead of posing as collection, deselection
+comes only from pytest's first collection line, corrupt or
+self-contradicting JUnit refuses by name with the result written, a
+broken-but-present binary and a malformed identity refuse too, and
+doctor and the terms claim only the boundaries the code holds, since
+artifacts and a checkout's conftest stay trusted-code surfaces. The
+fixes changed the runner, the install step, and the Containerfile
+after the judged bake, so that digest doesn't contain them: a rebake
+from the same pinned inputs, a new recorded digest, and a rerun of
+the disposable job are what's left before the fixed image judges
+anything.

@@ -2566,12 +2566,6 @@ fn static_refusal(
     governed: bool,
     container_host: bool,
 ) -> Result<(), String> {
-    if profile.placements != ["foreground"] || profile.classes.iter().any(|x| x == "soak") {
-        return Err("manifest-background-unmodelled".into());
-    }
-    if profile.cpuset {
-        return Err("manifest-cpuset-unmodelled".into());
-    }
     // No field carries this grant, deliberately, and the producer
     // refuses it rather than hashing a bool. The id is an undeclared
     // host input a job can read and write into its outputs, so a bool
@@ -2580,9 +2574,18 @@ fn static_refusal(
     // advertise a stable correlator for the box in every claim.
     // Neither is an identity worth having, so such a profile simply
     // has no manifest, on the host profile's terms, and the schema
-    // and sandbox version don't move for a grant nothing hashes.
+    // and sandbox version don't move for a grant nothing hashes. It
+    // speaks first, too, because the gaps below may close one day
+    // while this one won't: the dark pytest profile names a cpuset
+    // beside the grant, and its refusal should name the decision.
     if profile.executor.host_machine_id {
         return Err("manifest-host-machine-id-unmodelled: the host machine identity is an undeclared input, so a profile mounting it has no manifest".into());
+    }
+    if profile.placements != ["foreground"] || profile.classes.iter().any(|x| x == "soak") {
+        return Err("manifest-background-unmodelled".into());
+    }
+    if profile.cpuset {
+        return Err("manifest-cpuset-unmodelled".into());
     }
     if profile.executor.kind == "docker" {
         return Err(
@@ -2778,6 +2781,15 @@ mod producer_tests {
             // fingerprint for outputs that name different hosts.
             (
                 |p| p.executor.host_machine_id = true,
+                "host-machine-id-unmodelled",
+            ),
+            // The decision speaks before a gap that may close: the
+            // dark pytest profile names both of these.
+            (
+                |p| {
+                    p.cpuset = true;
+                    p.executor.host_machine_id = true;
+                },
                 "host-machine-id-unmodelled",
             ),
             (|p| p.executor.kind = "host".into(), "no-producer"),

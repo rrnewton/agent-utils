@@ -20,9 +20,9 @@ FROM ${BASE}
 COPY --from=build /opt/pytest-sapling /opt/pytest-sapling
 COPY --chmod=755 pytest_focused.py /usr/local/bin/pytest-focused
 # The toolchain answers in the image that will run jobs, not just in
-# the stage that built it, and the machine identity has a file to
-# mount over under a read-only root.
-RUN test -f /etc/machine-id \
+# the stage that built it, and the machine identity has a real file,
+# not a symlink, to mount over under a read-only root.
+RUN test -f /etc/machine-id && test ! -L /etc/machine-id \
  && HOME=/tmp PYTHONPATH=/opt/pytest-sapling/site python3 -m pytest --version \
  && HOME=/tmp /opt/pytest-sapling/sapling/sl --version \
  && git --version \

@@ -855,7 +855,10 @@ fn probe_machine_id_path(path: &Path) -> Result<(), String> {
         .map_err(|e| bad(&e))?;
     // The opened file, not the name: a swap between the lstat and the
     // open shouldn't be able to hand back a device or a directory.
-    if !f.metadata().map_err(|e| bad(&e))?.is_file() {
+    // Its length is the refusal's too, since the bounded read below
+    // stops at 65 bytes whatever the file really holds.
+    let opened = f.metadata().map_err(|e| bad(&e))?;
+    if !opened.is_file() {
         return Err(format!(
             "host-machine-id-malformed: {} didn't open as a regular file",
             path.display()
@@ -881,7 +884,7 @@ fn probe_machine_id_path(path: &Path) -> Result<(), String> {
         return Err(format!(
             "host-machine-id-malformed: {} holds {} bytes, want 32 lowercase hex digits and an optional newline (the value isn't reported)",
             path.display(),
-            bytes.len()
+            opened.len()
         ));
     }
     Ok(())
@@ -2516,7 +2519,7 @@ impl Executor {
         match host_machine_id_shape_error(self.host_machine_id, self.identity.is_some(), &self.kind, network, container_host) {
             Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             None if self.host_machine_id => match probe_host_machine_id() {
-                Ok(()) => lines.push("  host machine identity: /etc/machine-id probed as a regular file holding 32 lowercase hex digits (the value isn't reported), mounted read-only at the same path (ro,nosuid,nodev,noexec) for named trusted submitters at network none, so the job can read which host it is on and can't write, execute, or send that anywhere; the image needs the file as a mountpoint, doctor starts no container, and a profile naming it has no manifest, because the id is an undeclared host input".into()),
+                Ok(()) => lines.push("  host machine identity: /etc/machine-id probed as a regular file holding 32 lowercase hex digits (the value isn't reported), mounted read-only at the same path (ro,nosuid,nodev,noexec) for named trusted submitters at network none, so the job can read which host it is on, can't write or execute the file, and has no network to send the id over; artifacts remain the trusted-code boundary, since a job can copy the id into a declared output farmd uploads for the submitter; the image needs the file as a mountpoint, doctor starts no container, and a profile naming it has no manifest, because the id is an undeclared host input".into()),
                 Err(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             },
             None => {}
@@ -5096,6 +5099,10 @@ mod tests {
             e.starts_with("host-machine-id-malformed") && e.contains("symlink=true"),
             "{e}"
         );
+        // The read is bounded, while the refusal still names the
+        // file's real length rather than the bound.
+        let e = probe_machine_id_path(&at("long", &[b'a'; 200])).unwrap_err();
+        assert!(e.contains("holds 200 bytes"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
 
         // An old record carries no field and still parses, a default

@@ -6,16 +6,24 @@ Arguments come from the profile's argv, never from the bundle:
     pytest-focused [-k EXPRESSION] TARGET [TARGET ...]
 
 A target is a path or node id under `/checkout`, and `-k` is the one
-option the runner passes through. A bundle can therefore carry any
-tree, but it can't choose the command, add a plugin, widen the
-options, or reach a network the profile didn't give it.
+option the runner passes through, so the bundle can't choose the
+command or reach a network the profile didn't give it. That's an
+argv boundary, not a code one. Pytest loads the checkout's
+`conftest.py` and its ini `addopts` by design — a conftest may
+deselect quarantined cases, and `addopts = -p something` reaches
+pluggy — so job code stays trusted code, and the deselected count
+exists precisely because collection isn't the runner's alone.
 
 The runner's whole job past that is refusing to manufacture evidence.
 A suite that skips itself because `sl` is missing looks exactly like
 a green run in a result file that only carries an exit code, so a
-missing binary, an empty machine identity, zero collected tests, and
-any skip at all each refuse by name as unevaluated. Counts land in
-`out/result.txt` beside the toolchain, whether the run passed or not.
+missing or broken binary, a malformed machine identity, zero JUnit
+tests, and any skip at all each refuse by name as unevaluated. When
+pytest ran and left readable JUnit, counts land in `out/result.txt`
+beside the toolchain whether the run passed or not. A refusal before
+the run, and unreadable JUnit after one, write the result and log but
+no counts, and a pre-run refusal leaves `out/junit.xml` absent rather
+than inventing one.
 """
 
 from __future__ import annotations
@@ -71,45 +79,115 @@ def parse_argv(argv: list[str]) -> tuple[str | None, list[str]]:
 def counts(junit: pathlib.Path, log: str) -> dict[str, int]:
     """JUnit's counts, plus deselection, which JUnit doesn't carry.
 
-    A filter that deselected most of a suite is ordinary, and it's
-    also exactly the number a reader needs beside `collected`, so it
-    comes out of pytest's own summary line rather than staying
-    invisible. Quarantined cases a conftest deselects land here too.
+    The JUnit total keeps its own name, because it isn't collection:
+    a filter leaves it below the collected figure, while one failing
+    test beside its teardown error leaves two JUnit rows for one
+    collected test, so no arithmetic on deselection repairs it into
+    the other number. Deselection itself comes only from the first
+    anchored collection line, which pytest prints before any test
+    runs. Captured test output later in the log can print anything,
+    including that line, and it isn't evidence. Quarantined cases a
+    conftest deselects land on the real line too.
+
+    Raises `OSError`, `ET.ParseError`, or `ValueError` for a record
+    that isn't coherent JUnit; `run_evidence` turns that into the
+    named refusal.
     """
     root = ET.parse(junit).getroot()
-    suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
-    total = {
-        key: sum(int(suite.get(key, "0")) for suite in suites)
-        for key in ("tests", "failures", "errors", "skipped")
-    }
-    deselected = [int(n) for n in re.findall(r"(\d+) deselected", log)]
+    if root.tag == "testsuite":
+        suites = [root]
+    elif root.tag == "testsuites":
+        suites = list(root.iter("testsuite"))
+    else:
+        raise ValueError(f"root is {root.tag!r}, want JUnit testsuites")
+    if not suites:
+        raise ValueError("no testsuite in the JUnit")
+    total = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    for suite in suites:
+        for key in total:
+            raw = suite.get(key)
+            if raw is None:
+                raise ValueError(f"a testsuite carries no {key} count")
+            value = int(raw)
+            if value < 0:
+                raise ValueError(f"a testsuite carries {key}={value}")
+            total[key] += value
+    outcomes = total["failures"] + total["errors"] + total["skipped"]
+    if outcomes > total["tests"]:
+        raise ValueError(f"{outcomes} outcomes beside {total['tests']} JUnit tests")
+    line = re.search(r"(?m)^collecting \.\.\. collected \d+ items?\b.*$", log)
+    named = re.search(r" / (\d+) deselected\b", line.group(0)) if line else None
     return {
-        "collected": total["tests"],
-        "passed": total["tests"] - total["failures"] - total["errors"] - total["skipped"],
+        "junit_tests": total["tests"],
+        "passed": total["tests"] - outcomes,
         "failed": total["failures"],
         "errors": total["errors"],
         "skipped": total["skipped"],
-        "deselected": deselected[-1] if deselected else 0,
+        "deselected": int(named.group(1)) if named else 0,
     }
 
 
 def verdict(got: dict[str, int], pytest_rc: int) -> tuple[int, str | None]:
     """Unevaluated beats red, and red beats nothing.
 
-    Zero collected and any skip refuse whatever pytest said, because
-    both mean the suite somebody asked for wasn't the suite that ran.
-    A plain failure keeps pytest's own exit code, since that one is
-    real evidence and shouldn't be dressed up as a runner problem.
+    Zero JUnit tests and any skip refuse whatever pytest said,
+    because both mean the suite somebody asked for wasn't the suite
+    that ran. Zero keys on JUnit rather than the collection line, and
+    that cuts both ways: a filter that deselects everything still
+    refuses, while a collection error, which collects nothing but
+    leaves one JUnit error row, keeps pytest's own red code. A plain
+    failure keeps that code too, since it's real evidence and
+    shouldn't be dressed up as a runner problem — except where the
+    two records disagree, where taking the greener one would be
+    exactly the evidence this runner exists not to manufacture.
     """
-    if got["collected"] == 0:
-        return EXIT_ZERO_COLLECTED, "REFUSED unevaluated: zero tests collected"
+    if got["junit_tests"] == 0:
+        return EXIT_ZERO_COLLECTED, "REFUSED unevaluated: zero JUnit tests (nothing selected ran)"
     if got["skipped"]:
         return (
             EXIT_SKIPPED,
             f"REFUSED unevaluated: {got['skipped']} skipped test(s) present "
-            "(a suite that skips for a missing tool isn't coverage)",
+            "(a suite that skips for a missing tool isn't coverage, and an "
+            "expected failure lands in the same JUnit count)",
+        )
+    if pytest_rc == 0 and (got["failed"] or got["errors"]):
+        return (
+            EXIT_NO_JUNIT,
+            "REFUSED unevaluated: the JUnit disagrees with pytest, which "
+            f"exited 0 beside {got['failed']} failure(s) and {got['errors']} error(s)",
         )
     return pytest_rc, None
+
+
+def run_evidence(junit: pathlib.Path, log: pathlib.Path, pytest_rc: int) -> tuple[int, list[str]]:
+    """One finished run judged into result lines, never a traceback.
+
+    A disk that filled, or a process killed mid-write, leaves an empty
+    or truncated JUnit file: present, and worth nothing. That's the
+    named refusal, with the result still written by the caller, rather
+    than a crash farmd can only read as a failed job with no outputs.
+    """
+    if not junit.is_file():
+        return EXIT_NO_JUNIT, [
+            f"REFUSED unevaluated: pytest exited {pytest_rc} and wrote no JUnit"
+        ]
+    try:
+        text = log.read_text(errors="replace")
+    except OSError as exc:
+        return EXIT_NO_JUNIT, [
+            f"REFUSED unevaluated: pytest exited {pytest_rc} and the log can't be read ({exc})"
+        ]
+    try:
+        got = counts(junit, text)
+    except (OSError, ET.ParseError, ValueError) as exc:
+        return EXIT_NO_JUNIT, [
+            f"REFUSED unevaluated: pytest exited {pytest_rc} and left unreadable JUnit ({exc})"
+        ]
+    lines = ["COUNTS " + " ".join(f"{k}={got[k]}" for k in got) + f" pytest_rc={pytest_rc}"]
+    code, refusal = verdict(got, pytest_rc)
+    if refusal is not None:
+        lines.append(refusal)
+    return code, lines
 
 
 def checkout_target(target: str) -> str:
@@ -129,15 +207,30 @@ def checkout_target(target: str) -> str:
 
 
 def machine_id_refusal(path: pathlib.Path) -> str | None:
-    """Whether the container got a host identity, without reporting it."""
+    """Whether the container got a host identity, without reporting it.
+
+    Farmd's shape, mirrored rather than approximated: 32 lowercase
+    hex digits and an optional newline, nothing else. The pinned base
+    is empty, so anything non-empty reaches here only through the
+    grant today, but a future image that baked a shared name should
+    refuse instead of running every worker under it. Shape can't
+    prove provenance, though — a well-formed baked id would pass this
+    check, and only the bake's own terms can rule that one out.
+    """
     try:
         value = path.read_bytes()
     except OSError as exc:
         return f"REFUSED unevaluated: {path} can't be read ({exc})"
-    if not value.strip():
+    if not value:
         return (
             f"REFUSED unevaluated: {path} is empty; the profile didn't name "
             'the executor\'s "host_machine_id": true, or the image baked no mountpoint'
+        )
+    if not re.fullmatch(rb"[0-9a-f]{32}\n?", value):
+        return (
+            f"REFUSED unevaluated: {path} isn't 32 lowercase hex digits with an "
+            "optional newline (the value isn't reported), so it isn't a host "
+            "identity this runner will run under"
         )
     return None
 
@@ -178,13 +271,24 @@ def environment(work: pathlib.Path) -> dict[str, str]:
     }
 
 
-def _version(argv: list[str], env: dict[str, str]) -> str:
+def version_line(argv: list[str], env: dict[str, str]) -> str:
+    """One toolchain version, or `ValueError` where it won't answer.
+
+    `shutil.which` proves a name resolves, not that the binary runs,
+    and a present but broken `sl` would otherwise surface as a suite
+    full of fixture failures rather than the missing-binary refusal.
+    """
     try:
         done = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)
     except OSError as exc:
-        return f"{argv[0]}: {exc}"
+        raise ValueError(f"{argv[0]} can't run ({exc})") from exc
     lines = (done.stdout or done.stderr).strip().splitlines()
-    return lines[0] if lines else f"{argv[0]}: no version output"
+    if done.returncode != 0:
+        detail = f": {lines[0]}" if lines else ""
+        raise ValueError(f"{' '.join(argv)} exited {done.returncode}{detail}")
+    if not lines:
+        raise ValueError(f"{' '.join(argv)} printed no version")
+    return lines[0]
 
 
 def main(argv: list[str]) -> int:
@@ -240,12 +344,17 @@ def main(argv: list[str]) -> int:
         (out / "pytest.log").write_text("")
         return finish(EXIT_NO_MACHINE_ID)
     lines.append("host_machine_id=present (the value isn't reported)")
-    for argv_version in (
-        [sys.executable, "-m", "pytest", "--version"],
-        ["sl", "--version"],
-        ["git", "--version"],
-    ):
-        lines.append(_version(argv_version, env))
+    try:
+        for argv_version in (
+            [sys.executable, "-m", "pytest", "--version"],
+            ["sl", "--version"],
+            ["git", "--version"],
+        ):
+            lines.append(version_line(argv_version, env))
+    except ValueError as exc:
+        lines.append(f"REFUSED unevaluated: broken required binary: {exc}")
+        (out / "pytest.log").write_text("")
+        return finish(EXIT_MISSING_BINARY)
 
     junit = out / "junit.xml"
     command = [
@@ -267,16 +376,8 @@ def main(argv: list[str]) -> int:
         done = subprocess.run(
             command, cwd=WORK, env=env, stdout=log, stderr=subprocess.STDOUT, check=False
         )
-    if not junit.is_file():
-        lines.append(f"REFUSED unevaluated: pytest exited {done.returncode} and wrote no JUnit")
-        return finish(EXIT_NO_JUNIT)
-    got = counts(junit, (out / "pytest.log").read_text(errors="replace"))
-    lines.append(
-        "COUNTS " + " ".join(f"{k}={got[k]}" for k in got) + f" pytest_rc={done.returncode}"
-    )
-    code, refusal = verdict(got, done.returncode)
-    if refusal is not None:
-        lines.append(refusal)
+    code, evidence = run_evidence(junit, out / "pytest.log", done.returncode)
+    lines.extend(evidence)
     return finish(code)
 
 

@@ -37,6 +37,23 @@ def run(argv: list[str], env: dict[str, str] | None = None) -> str:
     return done.stdout
 
 
+def mountpoint_refusal(path: pathlib.Path) -> str | None:
+    """Whether the base owes a real identity file to mount over.
+
+    A symlink won't do, however good its target looks: farmd's probe
+    and the terms both insist on a real file, and a future base bump
+    that links the path elsewhere should fail the bake rather than
+    the first job.
+    """
+    if path.is_symlink() or not path.is_file():
+        return (
+            f"install: the base has no {path} real file to mount over "
+            "(absent, a directory, or a symlink), and a read-only root "
+            "won't grow one at job time"
+        )
+    return None
+
+
 def main(argv: list[str]) -> int:
     stage = pathlib.Path(argv[1]) if len(argv) > 1 else pathlib.Path("/build")
     manifest = image_inputs.load(stage / "inputs.json")
@@ -60,11 +77,9 @@ def main(argv: list[str]) -> int:
         raise SystemExit(
             f"install: {version.stdout.strip()!r}, want the base's git {manifest.base_git}"
         )
-    if not pathlib.Path("/etc/machine-id").is_file():
-        raise SystemExit(
-            "install: the base has no /etc/machine-id file to mount over, "
-            "and a read-only root won't grow one at job time"
-        )
+    refusal = mountpoint_refusal(pathlib.Path("/etc/machine-id"))
+    if refusal is not None:
+        raise SystemExit(refusal)
 
     inputs = stage / "inputs"
     site = PREFIX / "site"

@@ -39,8 +39,11 @@ class Input:
 @dataclass(frozen=True)
 class Manifest:
     base_image: str
+    base_os: str
     base_python: str
     base_git: str
+    base_git_package: str
+    base_git_note: str
     inputs: tuple[Input, ...]
 
     def one(self, name: str) -> Input:
@@ -63,27 +66,34 @@ def _str(obj: dict[str, object], key: str, what: str) -> str:
     return value
 
 
+def _keys(obj: dict[str, object], want: set[str], what: str) -> None:
+    if set(obj) != want:
+        raise SystemExit(f"inputs: {what} holds {sorted(obj)}, want exactly {sorted(want)}")
+
+
 def load(path: pathlib.Path) -> Manifest:
     """Parse the manifest strictly: a field nobody reads is a pin
-    nobody enforces, so unknown keys refuse beside missing ones."""
+    nobody enforces, so unknown keys refuse beside missing ones, in
+    the base block as firmly as in an input row. The descriptive
+    base fields ride in the parsed manifest for the same reason."""
     doc = _obj(json.loads(path.read_text()), "manifest")
     if set(doc) != {"schema", "base", "inputs"} or doc.get("schema") != SCHEMA:
         raise SystemExit(f"inputs: want schema {SCHEMA} beside base and inputs, nothing else")
     base = _obj(doc["base"], "base")
+    _keys(base, {"image", "os", "python", "git"}, "base")
     image = _str(base, "image", "base")
     name, sep, digest = image.partition("@sha256:")
     if not sep or not name or ":" in name.rsplit("/", 1)[-1] or not _HEX64.fullmatch(digest):
         raise SystemExit(f"inputs: base {image!r} isn't digest-pinned without a tag")
     git = _obj(base.get("git"), "base.git")
+    _keys(git, {"version", "package", "note"}, "base.git")
     rows = doc["inputs"]
     if not isinstance(rows, list) or not rows:
         raise SystemExit("inputs: no inputs named")
     inputs: list[Input] = []
     for row in cast("list[object]", rows):
         item = _obj(row, "input")
-        want = {"name", "version", "filename", "size", "sha256", "url", "source", "role"}
-        if set(item) != want:
-            raise SystemExit(f"inputs: {sorted(item)} isn't {sorted(want)}")
+        _keys(item, {"name", "version", "filename", "size", "sha256", "url", "source", "role"}, "input")
         size = item["size"]
         if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
             raise SystemExit("inputs: size isn't a positive integer")
@@ -114,8 +124,11 @@ def load(path: pathlib.Path) -> Manifest:
             raise SystemExit(f"inputs: a {field} repeats")
     manifest = Manifest(
         base_image=image,
+        base_os=_str(base, "os", "base"),
         base_python=_str(base, "python", "base"),
         base_git=_str(git, "version", "base.git"),
+        base_git_package=_str(git, "package", "base.git"),
+        base_git_note=_str(git, "note", "base.git"),
         inputs=tuple(inputs),
     )
     # The recipe's own shape, so a manifest edit can't quietly drop

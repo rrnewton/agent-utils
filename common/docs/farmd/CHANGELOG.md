@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.37.1] - 2026-12-20
+
+### Fixed
+
+- The pytest runner and doctor stop claiming more than they hold,
+  after a cold review of the image (#3188
+  farmd-pytest-sapling-image). `COUNTS` names JUnit's total
+  `junit_tests`, because a filter leaves it below collection and a
+  teardown error leaves two rows for one test; deselection comes
+  only from pytest's first collection line, so captured test output
+  can't forge it; empty, truncated, incoherent, or
+  self-contradicting JUnit refuses 81 by name with the result
+  written, and pytest exiting 0 beside failures in its own JUnit
+  refuses rather than winning. A broken-but-present binary is 78, a
+  malformed identity is 82 under farmd's own shape check, and the
+  terms say that an expected failure refuses as a skip and that a
+  pre-run refusal leaves `junit.xml` absent. Doctor says there's no
+  network to send the id over while artifacts remain the
+  trusted-code boundary, the terms admit a checkout's conftest and
+  `addopts` the same way, the input manifest refuses unknown keys in
+  its base block too, the bake insists on a real mountpoint file,
+  and `manifest-host-machine-id-unmodelled` speaks before a cpuset.
+  The judged digest predates these fixes, so the terms now say a
+  rebake and a rerun are owed.
+
 ## [0.37.0] - 2026-12-20
 
 ### Added
