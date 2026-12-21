@@ -1,7 +1,7 @@
 """Differential: wrkslotsd shell-command against Python.
 
 #562 rust-primary-wrkslots soak slice: the Python `shell-command`
-printed line (text form) and its {command, slot_path, isolation}
+printed line (text form) and its {command, argv, slot_path, slot_type, isolation, cwd}
 JSON envelope, plus the box form and the refusal cases, at parity,
 so the soak launcher can run the command in Rust. The printed line
 names the Python `run`/`box` entry in both editions: `run` and `box`
@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -90,6 +91,18 @@ def test_shell_command_json_and_text_match_python(tmp_path: Path) -> None:
     assert python_document["slot_type"] == "agent"
     assert " run slot-a --slot-type agent --cwd " in str(python_document["command"])
     assert str(python_document["command"]).endswith(" -i")
+    # Nothing new was asked, so no new word stands in the line: the
+    # words are exactly the ones this call always printed (#3328).
+    # argv drops only the shell's leading exec, and the line is those
+    # words quoted, which is what keeps the two forms one command.
+    argv = cast(list[str], python_document["argv"])
+    assert python_document["command"] == "exec " + shlex.join(argv)
+    assert argv[1:] == [
+        "-I", argv[2], "--project-root", str(root), "run", "slot-a",
+        "--slot-type", "agent", "--cwd", str(python_document["cwd"]),
+        "--", argv[-2], "-i",
+    ]
+    assert Path(argv[0]).is_absolute() and argv[2].endswith("/wrkslots/__main__.py")
     python_text, rust_text = _both(root, "slot-a")
     assert rust_text.returncode == 0, rust_text.stderr
     assert rust_text.stdout == python_text.stdout
@@ -109,6 +122,55 @@ def test_shell_command_with_command_matches_python(tmp_path: Path) -> None:
     assert rust_document == python_document
     assert python_document["isolation"] == "root"
     assert str(python_document["command"]).endswith("--isolation root -- /bin/echo 'a b'")
+
+
+def test_shell_command_argv_carries_require_in_place_and_read_write(tmp_path: Path) -> None:
+    # #3328 headless-slot-box: a caller that spawns the process itself
+    # takes argv, so it neither parses a shell line nor rebuilds run's
+    # words and loses the real interpreter. The command stays last,
+    # behind the one separator, words with spaces and empty ones
+    # included, so the caller can append its launch arguments after it.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    handoffs = tmp_path / "hand offs"
+    other = tmp_path / "other"
+    args = (
+        "slot-a", "--isolation", "userns", "--require-in-place",
+        "--read-write", str(handoffs), "--read-write", str(other),
+        "--format", "json", "--", "/bin/echo", "a b", "", "--flag",
+    )
+    python_result, rust_result = _both(root, *args)
+    if python_result.returncode != 0:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    assert rust_result.returncode == 0, rust_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    argv = cast(list[str], document["argv"])
+    assert document["command"] == "exec " + shlex.join(argv)
+    assert argv[1:] == [
+        "-I", argv[2], "--project-root", str(root), "run", "slot-a",
+        "--slot-type", "agent", "--cwd", str(document["cwd"]),
+        "--isolation", "userns", "--require-in-place",
+        "--read-write", str(handoffs), "--read-write", str(other),
+        "--", "/bin/echo", "a b", "", "--flag",
+    ]
+    # A coordinator box takes --read-write, since box does, and refuses
+    # --require-in-place by name in both editions.
+    python_result, rust_result = _both(
+        root, "--box", "--read-write", str(other), "--format", "json", "--", "/bin/echo", "x"
+    )
+    assert python_result.returncode == 0, python_result.stderr
+    assert rust_result.returncode == 0, rust_result.stderr
+    document = cast(dict[str, object], json.loads(python_result.stdout))
+    assert json.loads(rust_result.stdout) == document
+    assert cast(list[str], document["argv"])[-5:] == [
+        "--read-write", str(other), "--", "/bin/echo", "x",
+    ]
+    for result in _both(root, "--box", "--require-in-place", "--format", "json"):
+        assert result.returncode != 0
+        assert "shell-command --require-in-place applies to a slot's box, not --box" in result.stderr
 
 
 def test_shell_command_box_matches_python(tmp_path: Path) -> None:
@@ -394,7 +456,7 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
     assert rust_result.returncode == 0, rust_result.stderr
     document = cast(dict[str, object], json.loads(python_result.stdout))
     assert json.loads(rust_result.stdout) == document
-    assert {key: document[key] for key in document if key != "command"} == {
+    assert {key: document[key] for key in document if key not in ("command", "argv")} == {
         "slot_path": str(root / "worktrees" / "eden-a"),
         "slot_type": "agent",
         "isolation": "userns",
@@ -406,6 +468,12 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
         f" run eden-a --slot-type agent --cwd {alias} --checkout-alias {alias} -- /bin/echo x"
         in str(document["command"])
     )
+    eden_argv = cast(list[str], document["argv"])
+    assert document["command"] == "exec " + shlex.join(eden_argv)
+    assert eden_argv[eden_argv.index("run"):] == [
+        "run", "eden-a", "--slot-type", "agent", "--cwd", str(alias),
+        "--checkout-alias", str(alias), "--", "/bin/echo", "x",
+    ]
     # A spelling Python's Path collapses is the same alias in both
     # editions, a leading // included. Rust's copied validator used to
     # refuse these, and would have taken others the pane then refused.
@@ -491,3 +559,195 @@ def test_shell_command_refusals_match_python(tmp_path: Path) -> None:
         assert rust_result.returncode != 0, args
         core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ")
         assert core.split(" (")[0] in rust_result.stderr, (args, rust_result.stderr)
+
+
+def test_readers_soak_serves_the_headless_call_in_rust(tmp_path: Path) -> None:
+    # #3328: the differential above drives wrkslotsd directly, so it
+    # can't see the dispatcher a real launch goes through. The soak
+    # appended --root after the harness's own words, and a recorded
+    # slot's ordinary call -- --project-root first, the harness after
+    # -- -- reached Rust with no project at all. This runs the real
+    # wrkslots-soak over the real binary from a directory that holds
+    # no project, so only a correctly placed --root can find the slot,
+    # and the harness tail spells --root, --machine and a flag no
+    # wrkslots command has.
+    import shutil
+
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    handoffs = tmp_path / "handoffs"
+    tail = [
+        "/bin/harness", "--root", "/elsewhere", "--machine", "other",
+        "--muse-bin", "/bin/muse", "",
+    ]
+    args = (
+        "slot-a", "--isolation", "userns", "--require-in-place",
+        "--read-write", str(handoffs), "--format", "json", "--", *tail,
+    )
+    python_result = _python(root, *args)
+    if python_result.returncode != 0:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    # The dispatcher finds its editions beside itself, so give it a
+    # tree of its own: the fixture's wrkslotsd on the Rust side, and a
+    # Python side that fails by name, because a silent fallback is
+    # exactly what this case must not pass on.
+    tree = tmp_path / "au"
+    for directory in (tree / "common" / "bin", tree / "py" / "bin", tree / "rs" / "bin"):
+        directory.mkdir(parents=True)
+    shutil.copy2(AU_ROOT / "common" / "bin" / "wrkslots-soak",
+                 tree / "common" / "bin" / "wrkslots-soak")
+    (tree / "rs" / "bin" / "wrkslotsd").symlink_to(rust_wrkslotsd())
+    (tree / "py" / "bin" / "wrkslots").write_text(
+        "import sys\nprint('the soak fell back to Python', file=sys.stderr)\nsys.exit(97)\n"
+    )
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = dict(os.environ)
+    env.update(
+        WRKSLOTS_SOAK_READERS_ONLY="1",
+        WRKSLOTS_SOAK_LOG=str(tmp_path / "soak.log"),
+        WRKSLOTS_SHADOW="off",
+    )
+    for name in ("WRKSLOTS_RUST_DISABLE", "AGENT_UTILS_RS_NO_BUILD", "CI_HUB_PYTHON",
+                 "WRKSLOTSD_FIXTURE_WRITER", "WRKSLOTS_PYCOMPAT"):
+        env.pop(name, None)
+    served = subprocess.run(
+        [str(tree / "common" / "bin" / "wrkslots-soak"),
+         "--project-root", str(root), "--machine", "node-a",
+         "shell-command", *args],
+        cwd=elsewhere, capture_output=True, text=True, check=False, timeout=300, env=env,
+    )
+    assert served.returncode == 0, served.stderr
+    assert "shell-command: rust (soak)" in served.stderr, served.stderr
+    document = cast(dict[str, object], json.loads(served.stdout))
+    # The same document Python printed, whole: the tail came back as
+    # the command, empty word included, and the run line names this
+    # project rather than anything the cwd could have discovered.
+    assert document == json.loads(python_result.stdout)
+    argv = cast(list[str], document["argv"])
+    assert argv[argv.index("--"):] == ["--", *tail]
+    assert "cmd=shell-command edition=rust rc=0" in (tmp_path / "soak.log").read_text()
+
+
+def _in_image(root: Path, tmp_path: Path) -> tuple[Path, Path, Path]:
+    """Configure an in-image Eden backing beside the Eden slot (#1567).
+
+    The fixture is the nested layout, so control is the worktrees
+    directory itself and the binds mount is ``<worktrees>/.slots-image``;
+    classifying its parent instead is one of the bugs this pins. No
+    real btrfs mount stands here, so the image reads as
+    not-empty-unmounted in both editions -- which still proves the
+    shared helper identifies the configured store, because an
+    unidentified one would print as a host backing. The mounted
+    shapes live in the unit matrices, where the state can be named.
+    """
+    mount, _host = _eden_beside(root, tmp_path)
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text()
+        + "worktrees_image:\n"
+        + "  path: wt.img\n"
+        + "  size_bytes: 1073741824\n"
+        + "  eden_backing_repo: repo\n"
+    )
+    image = root / "worktrees" / ".slots-image"
+    backing = image / ".eden-backing" / "repo"
+    backing.mkdir(parents=True)
+    (image / ".hgcache").mkdir()
+    _set_eden_repository(root, str(backing))
+    return mount, image, backing
+
+
+def _set_eden_repository(root: Path, repository: str) -> None:
+    active_path = root / "worktrees" / "ACTIVE.node-a.json"
+    active = cast(dict[str, object], json.loads(active_path.read_text()))
+    slots = cast(list[dict[str, object]], active["slots"])
+    for record in slots:
+        if record["slot"] == "eden-a":
+            cast(list[dict[str, object]], record["checkouts"])[0][
+                "repository"
+            ] = repository
+    active_path.write_text(json.dumps(active))
+
+
+def _refusal_core(stderr: str) -> str:
+    # The unmounted image warns on stderr before the refusal, and the
+    # warning's reason is each edition's own; the refusal must agree.
+    for line in stderr.splitlines():
+        if line.startswith("REFUSED: "):
+            return line.removeprefix("REFUSED: ")
+    return ""
+
+
+def test_shell_command_in_image_eden_matches_python(tmp_path: Path) -> None:
+    # #1567: both editions read one helper's answer, so a configured
+    # store in an unmounted image refuses in the same words with and
+    # without an alias, cgroup keeps its own answers, and the resolved
+    # spellings that used to print in Rust are still the configured
+    # store here.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    _mount, image, backing = _in_image(root, tmp_path)
+    alias = tmp_path / "checkout"
+    alias.mkdir()
+
+    def refused(*args: str) -> str:
+        python_result = _python(root, *args)
+        rust_result = _rust(root, *args)
+        assert python_result.returncode != 0, (args, python_result.stdout)
+        assert rust_result.returncode != 0, (args, rust_result.stdout)
+        core = _refusal_core(python_result.stderr)
+        assert core, python_result.stderr
+        assert core in rust_result.stderr, (args, core, rust_result.stderr)
+        return core
+
+    for isolation in ("userns", "root"):
+        for extra in ((), ("--checkout-alias", str(alias))):
+            core = refused(
+                "eden-a", "--isolation", isolation, "--format", "json", *extra
+            )
+            assert core == (
+                "worktrees image is not-empty-unmounted; mount or repair "
+                "it before launching an Eden lane"
+            ), core
+    core = refused(
+        "eden-a", "--isolation", "cgroup", "--format", "json",
+        "--checkout-alias", str(alias),
+    )
+    assert "needs a file-system view" in core
+    # Cgroup binds nothing: it prints, or both editions refuse the
+    # missing D-Bus in the same words.
+    python_result = _python(root, "eden-a", "--isolation", "cgroup", "--format", "json")
+    rust_result = _rust(root, "eden-a", "--isolation", "cgroup", "--format", "json")
+    if python_result.returncode == 0:
+        assert rust_result.returncode == 0, rust_result.stderr
+        assert json.loads(rust_result.stdout) == json.loads(python_result.stdout)
+    else:
+        assert "D-Bus" in python_result.stderr, python_result.stderr
+        assert _refusal_core(python_result.stderr) in rust_result.stderr
+
+    # A link recorded by its resolved name, and a missing store behind
+    # a linked root: real directories at every recorded leaf, and the
+    # configured store all the same.
+    other = image / ".eden-backing" / "other"
+    other.mkdir()
+    backing.rmdir()
+    backing.symlink_to(other, target_is_directory=True)
+    _set_eden_repository(root, str(other))
+    assert "not-empty-unmounted" in refused("eden-a", "--format", "json")
+    backing.unlink()
+    other.rmdir()
+    hostroot = tmp_path / "hostroot"
+    hostroot.mkdir()
+    (image / ".eden-backing").rmdir()
+    (image / ".eden-backing").symlink_to(hostroot, target_is_directory=True)
+    _set_eden_repository(root, str(hostroot / "repo"))
+    assert "not-empty-unmounted" in refused("eden-a", "--format", "json")
+    # A relative repository refuses in cgroup too, where Rust used to
+    # be the only edition that parsed it.
+    _set_eden_repository(root, "relative/repo")
+    core = refused("eden-a", "--isolation", "cgroup", "--format", "json")
+    assert "canonical absolute path" in core

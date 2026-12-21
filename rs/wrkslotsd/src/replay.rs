@@ -315,12 +315,12 @@ const SNAPSHOT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Python digests `str(WorktreesImageSettings)`, so the image object
 /// is rendered as that dataclass repr, not as JSON. The differential
 /// covers no image and an image with one- and multi-entry
-/// `eden_backing_repo` lists and a sorted multi-entry map. An unsorted
-/// map is the known gap: Python keeps insertion order, while the
-/// order here depends on serde_json's `preserve_order`, which this
-/// crate does not declare (a workspace build may unify it in). Any
-/// spelling this edition cannot reproduce simply mismatches and
-/// falls back to a full replay, never serves wrongly.
+/// `eden_backing_repo` lists and an unsorted multi-entry map. Map
+/// order is exact too, since this crate declares serde_json's
+/// `preserve_order` rather than leaving it to workspace feature
+/// unification, so a standalone build keeps Python's insertion
+/// order. Any spelling this edition cannot reproduce simply
+/// mismatches and falls back to a full replay, never serves wrongly.
 pub(crate) fn snapshot_config_digest(
     cfg: &crate::active_state::Cfg,
     machine: &str,

@@ -152,6 +152,7 @@ pub(crate) struct PlaceOnlyGiven {
     pub(crate) git_config_policy: bool,
     pub(crate) expect_masks: bool,
     pub(crate) closed_set: bool,
+    pub(crate) require_in_place: bool,
 }
 
 fn run_refusal(message: &str) -> (i32, String, String) {
@@ -321,6 +322,7 @@ pub(crate) fn run_place_only(
         ("--git-config-policy", given.git_config_policy),
         ("--expect-masks", given.expect_masks),
         ("--closed-set", given.closed_set),
+        ("--require-in-place", given.require_in_place),
     ] {
         if is_given {
             return run_refusal(&format!("--place-only runs nothing and takes no {option}"));
@@ -401,6 +403,16 @@ pub(crate) fn place_in_scope_argv(unit: &str, slice_unit: &str, pid: u32) -> Vec
         slice_unit.to_string(),
         "0".to_string(),
     ]
+}
+
+/// Why `--require-in-place` refuses instead of taking the fallback
+/// below, mirroring Python `sandbox.run` (#3328). `run` stays with
+/// the Python edition at dispatch, so this is the text a later Rust
+/// entry owes, kept beside the argv it replaces.
+pub(crate) fn require_in_place_refusal(unit: &str, slice_unit: &str) -> String {
+    format!(
+        "--require-in-place: the systemd user manager's D-Bus API couldn't place this process in scope {unit} in {slice_unit} in place, so wrkslots won't fall back to `systemd-run --scope`, whose monitor would change the process ID; restore the user manager's D-Bus (busctl --user) and retry"
+    )
 }
 
 /// The fallback when the D-Bus path is unavailable, mirroring
@@ -586,6 +598,7 @@ pub(crate) struct InScopeGiven {
     pub(crate) git_config_policy: String,
     pub(crate) closed_set: bool,
     pub(crate) no_protect_system: bool,
+    pub(crate) require_in_place: bool,
 }
 
 /// Host facts for the in-scope plan.
@@ -661,7 +674,13 @@ pub(crate) fn run_in_scope_print(
     given: &InScopeGiven,
     facts: &InScopeFacts,
 ) -> (i32, String, String) {
-    use crate::sandbox_state::{build_spec, mask_report, planned_private_sources, writable_set};
+    use crate::sandbox_state::{build_spec, mask_report, planned_created_sources, writable_set};
+    if given.require_in_place {
+        return refusal_for(
+            "--require-in-place doesn't apply with --in-scope: that entry creates no scope, since the caller already stands in its own, so there's no `systemd-run --scope` fallback to refuse",
+            "run",
+        );
+    }
     if given.unit.is_none() || given.expect_slices.is_none() {
         return refusal_for("--in-scope and --expect-slices are given together", "run");
     }
@@ -728,7 +747,7 @@ pub(crate) fn run_in_scope_print(
         Ok(spec) => spec,
         Err(message) => return refusal_for(&message, "run"),
     };
-    let writable = writable_set(&spec, &planned_private_sources(view, settings));
+    let writable = writable_set(&spec, &planned_created_sources(view, settings));
     if let Some(want) = &expected_writable {
         if writable != *want {
             return refusal_for(
@@ -968,6 +987,13 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
             scope_fallback_argv("u.scope", "wrkslots.slice", &[], &["/bin/true".to_string()]);
         assert_eq!(fallback[6], "--slice=wrkslots.slice");
         assert_eq!(fallback[7..], ["--", "/bin/true"]);
+        // --require-in-place takes this refusal instead (#3328).
+        let refusal = require_in_place_refusal("u.scope", "wrkslots.slice");
+        assert!(refusal.starts_with("--require-in-place: "), "{refusal}");
+        assert!(
+            refusal.contains("won't fall back to `systemd-run --scope`"),
+            "{refusal}"
+        );
         let literal = scope_fallback_argv(
             "u.scope",
             "wrkslots.slice",
@@ -1364,6 +1390,9 @@ sys.stdout.write(f"{rc}\n{out.getvalue()}---STDERR---\n{err.getvalue()}")
                 kache_store: None,
                 eden_checkout: None,
                 eden_backing: None,
+                eden_backing_writable: false,
+                eden_cache: None,
+                eden_problem: None,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
@@ -1438,6 +1467,9 @@ SLICES = json.dumps({"enclosing": None, "all_slots": "wrkslots.slice", "slot": S
 cgroup = base / "cgroup"
 cgroup.write_text("0::/user.slice/user@1000.service/wrkslots.slice/" + SLOT + "/run-1.scope\n" if case != "wrong-process" else "0::/user.slice/user@1000.service/app.slice/run-9.scope\n")
 view = sandbox.SlotView(slot="slot-a", slot_type="agent", slot_path=base / "slot-a", state_directory=base / "state" / "slot-a", git_directories=(base / "gitcommon",), control_directory=base / "control", representation="worktrees", project_root=base / "project", coordinator=False, writable=(), propagate=())
+if case == "eden-missing-cache":
+    import dataclasses
+    view = dataclasses.replace(view, git_directories=(), eden_checkout=base / "checkout", eden_backing=base / "image/.eden-backing/repo", eden_backing_writable=True, eden_cache=base / "image/.hgcache")
 settings = sandbox.settings_from_obj({"isolation": "cgroup" if case == "wrong-isolation" else "root", "limits": {"memory_max": "32G"}})
 expected = sandbox.SlicePlacement(enclosing=None, all_slots="wrkslots.slice", slot=SLOT)
 out, err = io.StringIO(), io.StringIO()
@@ -1488,6 +1520,10 @@ sys.stdout.write(render(rc))
             root.join("gitcommon"),
             root.join("control"),
             root.join("project/ai_docs"),
+            root.join("checkout"),
+            // The backing stands and the lazy cache doesn't: the
+            // plan has to name the cache the entry will create.
+            root.join("image/.eden-backing/repo"),
         ] {
             std::fs::create_dir_all(&dir).expect("fixture dir");
         }
@@ -1518,6 +1554,7 @@ sys.stdout.write(render(rc))
             "wrong-isolation",
             "missing-expect",
             "closed-noprotect",
+            "eden-missing-cache",
         ] {
             let cgroup_text = if case == "wrong-process" {
                 "0::/user.slice/user@1000.service/app.slice/run-9.scope\n"
@@ -1538,7 +1575,7 @@ sys.stdout.write(render(rc))
             let text = String::from_utf8(output.stdout).expect("utf8");
             let (head, rest) = text.split_once('\n').expect("exit line");
             let (stdout, stderr) = rest.split_once("---STDERR---\n").expect("marker");
-            let view = SlotView {
+            let mut view = SlotView {
                 slot: "slot-a".to_string(),
                 slot_type: "agent".to_string(),
                 slot_path: root.join("slot-a"),
@@ -1556,9 +1593,19 @@ sys.stdout.write(render(rc))
                 kache_store: None,
                 eden_checkout: None,
                 eden_backing: None,
+                eden_backing_writable: false,
+                eden_cache: None,
+                eden_problem: None,
                 eden_hidden: Vec::new(),
                 checkout_alias: None,
             };
+            if case == "eden-missing-cache" {
+                view.git_directories = Vec::new();
+                view.eden_checkout = Some(root.join("checkout"));
+                view.eden_backing = Some(root.join("image/.eden-backing/repo"));
+                view.eden_backing_writable = true;
+                view.eden_cache = Some(root.join("image/.hgcache"));
+            }
             let settings = settings_from_obj(&json!({
                 "isolation": if case == "wrong-isolation" { "cgroup" } else { "root" },
                 "limits": {"memory_max": "32G"}
@@ -1586,6 +1633,7 @@ sys.stdout.write(render(rc))
                 git_config_policy: "inherit".to_string(),
                 closed_set: false,
                 no_protect_system: false,
+                require_in_place: false,
             };
             let outcome = match case {
                 "missing-expect" => run_in_scope_print(
@@ -1651,6 +1699,22 @@ sys.stdout.write(render(rc))
                     &facts,
                 ),
             };
+            if case == "eden-missing-cache" {
+                // Equality alone wouldn't notice both editions
+                // dropping the cache again, which is the bug.
+                let plan: Value = serde_json::from_str(outcome.1.trim_end()).expect("plan");
+                let cache = root.join("image/.hgcache").to_string_lossy().into_owned();
+                assert!(
+                    plan["writable"]["binds"]
+                        .as_array()
+                        .expect("binds")
+                        .iter()
+                        .any(|bind| { bind["source"] == cache && bind["target"] == cache }),
+                    "the plan dropped the missing cache: {}",
+                    plan["writable"]
+                );
+                assert!(!root.join("image/.hgcache").exists());
+            }
             assert_eq!(
                 outcome,
                 (
@@ -1698,6 +1762,13 @@ sys.stdout.write(render(rc))
                     ..Default::default()
                 },
                 "--closed-set",
+            ),
+            (
+                PlaceOnlyGiven {
+                    require_in_place: true,
+                    ..Default::default()
+                },
+                "--require-in-place",
             ),
         ] {
             let (exit, stdout, stderr) =

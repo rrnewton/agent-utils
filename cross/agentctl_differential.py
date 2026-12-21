@@ -5368,10 +5368,13 @@ def _restore_team(harness: Harness, report: Report) -> None:
         # Multi-project images (#2089): `slot_images` is the restore
         # project's own row, so the #2089 change decorates it with the project
         # path, and the additive `slot_images_by_project` carries the same row.
+        # Restore asks each lane's own manager (#3328), so the row names the
+        # manager it settled on too -- null here, where nobody configured one.
         and value.get("slot_images") == {
             "action": "skipped",
             "project": "<ROOT>",
-            "reason": "no wrkslots configured or on PATH",
+            "reason": "no wrkslots configured (PATH is never consulted)",
+            "wrkslots": None,
         }
         and value.get("slot_images_by_project") == [value.get("slot_images")]
         and isinstance(persisted, dict) and persisted.get("complete") is True

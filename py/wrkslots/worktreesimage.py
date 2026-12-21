@@ -211,9 +211,13 @@ WORKTREES_IMAGE_DOCS: dict[str, str] = {
         "Optional Eden backing repositories inside the image: one plain name, "
         "a list of names, or a map of name to relative path suffix, each under "
         "<image mount>/.eden-backing/ (its own subvolume outside every slot). "
-        "When set, create --eden accepts only a configured name or its resolved "
-        "in-image path and refuses anything else, so Eden metadata stays in "
-        "the image. Seed each with `wrkslots worktrees-image seed-eden-backing`; "
+        "When set, create --eden accepts only a configured name, its suffix, or its "
+        "in-image path, refuses anything else, and refuses a link anywhere on the "
+        "configured path it identifies; a configured store named by its own name "
+        "or path wins over a neighbour's link pointing at it, while a store nobody "
+        "configured still identifies the link and refuses, so Eden metadata stays "
+        "in the image. Seed each with "
+        "`wrkslots worktrees-image seed-eden-backing`; "
         "absent keeps caller-supplied backing paths. The list and map forms "
         "need every wrkslots reader on the host to include #1804: older readers "
         "refuse a non-string value."
@@ -552,15 +556,17 @@ def classify_mount(
     return MOUNTED
 
 
-def current_state(root: Path, worktrees: Path, settings: WorktreesImageSettings) -> str:
+def current_state(root: Path, control: Path, worktrees: Path, settings: WorktreesImageSettings) -> str:
     """Classify the live image mount (reads the real mount table).
 
-    The mount classified is the configured one: beside the control
-    directory in the bind layout, the slots directory itself when
-    ``settings.direct``. ``root`` is kept for call-site stability.
+    The mount classified is the configured one, from
+    ``settings.mount_point`` rather than a second derivation: the
+    nested layout's control directory is the slots directory itself,
+    so ``worktrees.parent`` named a different path there and a mounted
+    image read as missing. ``root`` is kept for call-site stability.
     """
 
-    mount_dir = worktrees if settings.direct else worktrees.parent / IMAGE_MOUNT_NAME
+    mount_dir = settings.mount_point(control, worktrees)
     exists = mount_dir.is_dir()
     empty = True
     if exists:
@@ -589,6 +595,12 @@ def eden_backing_repo_path(mount_point: Path, name: str) -> Path:
     """One in-image Eden backing repo inside :func:`eden_backing_root`."""
 
     return eden_backing_root(mount_point) / name
+
+
+def real_directory(path: Path) -> bool:
+    """A directory at exactly this spelling: no link at or above it."""
+
+    return not path.is_symlink() and path.is_dir() and path.resolve() == path
 
 
 def eden_backing_path(mount_point: Path, backing: EdenBacking) -> Path:
@@ -4094,11 +4106,11 @@ def ensure_binds(
     return actions
 
 
-def status_report(root: Path, worktrees: Path, settings: WorktreesImageSettings) -> dict[str, object]:
+def status_report(root: Path, control: Path, worktrees: Path, settings: WorktreesImageSettings) -> dict[str, object]:
     """Mount state, quota mode, apparent and host-allocated bytes of the image."""
     image_file = settings.image_file(root)
-    mount_point = worktrees if settings.direct else worktrees.parent / IMAGE_MOUNT_NAME
-    state = current_state(root, worktrees, settings)
+    mount_point = settings.mount_point(control, worktrees)
+    state = current_state(root, control, worktrees, settings)
     report: dict[str, object] = {
         "image_file": str(image_file),
         "mount_point": str(mount_point),
@@ -4110,13 +4122,13 @@ def status_report(root: Path, worktrees: Path, settings: WorktreesImageSettings)
             quota_mode_at(mount_point, image_file) if state == MOUNTED else "unknown"
         ),
         "configured_quota_mode": settings.quota_mode,
-        "binds": {} if settings.direct else load_binds(worktrees.parent),
+        "binds": {} if settings.direct else load_binds(control),
         "doubled_binds": (
             []
             if settings.direct
-            else doubled_bind_targets(worktrees.parent, worktrees)
+            else doubled_bind_targets(control, worktrees)
         ),
-        "reclaim_markers": {} if settings.direct else reclaim_markers(worktrees.parent),
+        "reclaim_markers": {} if settings.direct else reclaim_markers(control),
         "validate_dir": str(validate_external_dir(worktrees)),
         "validate_bind": (
             "mounted"
@@ -4135,25 +4147,19 @@ def status_report(root: Path, worktrees: Path, settings: WorktreesImageSettings)
 
         entries: list[dict[str, object]] = []
         for backing in settings.eden_backing_repos:
-            try:
-                backing_path: Path | None = eden_backing_path(mount_point, backing)
-            except WorktreesImageError:
-                backing_path = None
-            problem = (
-                eden.backing_repo_problem(backing_path)
-                if state == MOUNTED and backing_path is not None
-                else None
-            )
+            # The configured lexical path, present only when it's a
+            # real directory there: a resolved reading followed a
+            # linked root onto the host and reported that store as
+            # the in-image one (#1567). Rust reports the same.
+            backing_path = eden_backing_root(mount_point) / backing.path
+            present = state == MOUNTED and real_directory(backing_path)
+            problem = eden.backing_repo_problem(backing_path) if present else None
             entries.append(
                 {
                     "configured_name": backing.name,
-                    "path": str(backing_path) if backing_path is not None else "",
-                    "present": (
-                        backing_path.is_dir()
-                        if state == MOUNTED and backing_path is not None
-                        else False
-                    ),
-                    "repo_ok": problem is None and state == MOUNTED and backing_path is not None,
+                    "path": str(backing_path),
+                    "present": present,
+                    "repo_ok": present and problem is None,
                 }
             )
         report["eden_backing"] = entries[0] if len(entries) == 1 else entries

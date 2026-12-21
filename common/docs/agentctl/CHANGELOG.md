@@ -7,6 +7,221 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.6] - 2026-12-21
+
+### Fixed
+
+- The headless slot's comments stand alone in the published package
+  (#3328 headless-slot-box). The farm cleared 0.47.5's docstrings and
+  then met the Rust half of the same case, which held eight lines of
+  this stack's own wording. The `--claude-bin` help now says "despite
+  this flag's name", and four private explanations drop the history
+  or the other edition's name without losing their point. Where a
+  banned word is the subject itself — legacy adoption's stop guards,
+  and the test helper that wants the real interpreter rather than the
+  launcher on PATH — the note is a plain comment instead of public
+  rustdoc, because neither item is public.
+
+## [0.47.5] - 2026-12-21
+
+### Fixed
+
+- The headless slot's farm reds get their fixes
+  (#3328 headless-slot-box). The restore tests no longer redefine a
+  helper, because the one that scripts a manager's Eden restart has a
+  name of its own instead of sharing the older per-project one's,
+  which had stopped the whole test target from building. The cross
+  differential expects the `wrkslots` a restore row names, null
+  where nobody configured a manager, rather than
+  dropping a field the guide documents, and the slot manager's
+  docstring stands alone in the published package.
+
+## [0.47.4] - 2026-12-21
+
+### Fixed
+
+- Restore's slot phase asks each lane's own manager
+  (#3328 headless-slot-box, review fixes). Restore took one
+  registry-wide manager, and so did the watch, restore-teams and
+  the team driver behind it, so a lane whose record pinned the
+  only manager there is got no remount, no reboot hold and no
+  transfer. The revive itself already proved the slot through the
+  pin, but the hold exists for the window before that revive, when
+  cleanup can retire a dead lane's slot, and `slot_holds` was
+  simply empty there.
+- Records settle their managers one by one now, through the same
+  resolver a stop uses: a caller-named manager, then the pin, then
+  the registry's as a fallback alone. Remounts and Eden restarts
+  group by project and manager together, and a lane's bind evidence
+  is the check its own manager ran, so a mixed registry never
+  merges two managers' slots or answers one lane from another
+  manager's registry. `slot_images_by_project` carries one row per
+  check, naming its `wrkslots`, while `slot_images` keeps the
+  restore project's first row and a dry run still lists projects
+  alone. A hand-edited pin refuses its lane by name in every row
+  instead of falling through, and a lane that settled on nobody
+  says so in its hold row rather than vanishing from it.
+- The watch's slot-image duty reaches the pin too. Its cadence used
+  to be spelled by clearing the manager between passes, which made
+  "not this pass" and "the registry resolved none" the same value;
+  the cadence travels as itself now, several checks get findings of
+  their own so one project's failure can't silence another's, and a
+  lone check keeps the subject alerts have always keyed on.
+
+## [0.47.3] - 2026-12-21
+
+### Fixed
+
+- A reused pid no longer proves a lane owns its slot
+  (#3328 headless-slot-box, review fixes). Restore compared pids
+  alone where it drops a reboot hold and again where it decides a
+  lane needs no hold, while a live revive plan did the same in both
+  editions, so a harness that reused the previous boot's owner pid
+  before its bind landed looked like the owner while wrkslots still
+  judged that generation dead. Ownership now takes wrkslots' own
+  `live` answer for the recorded generation beside the pid, and the
+  report names the state it got instead of repeating one number.
+- The remedy reaches the manager the record pinned. Launches, a
+  stop, takeover and the wrapper's bind already used it, while a
+  live plan, a slot recycle and `rebind-slot` itself still resolved
+  the project, so a shell-only lane whose bind failed was told to
+  run a command that couldn't find its manager. A cgroup caller's
+  box identity doesn't reach a boxed spawn either: a wrapper run by
+  hand drops it at each harness spawn, as a detached launch and a
+  takeover holder drop it from the child they start, rather than
+  turning a supported launch into a userns crash loop.
+- The two review tests prove what they were written for. The stop
+  rejudgement fake stands where the explicit launch pinned its
+  manager, with the team copy refusing by name, and both handover
+  archive collisions are built private, since the
+  private-directory refusal arrived before the collision.
+
+## [0.47.2] - 2026-12-21
+
+### Fixed
+
+- A headless relaunch proves a unit somebody wrote by hand under
+  `adv` (#3328 headless-slot-box beside #3351 agentctl-cli-slice2).
+  Services discovery already classified `adv ops run-headless`,
+  prefixes included, as the lane's wrapper, but the preserved-unit
+  proof new with the slot work matched only the rendered old form, so
+  a revive from a timer would have erased that unit's environment,
+  harness pin and recognised words instead of keeping them. The proof
+  now canonicalises through the same tier table, and nothing else
+  loosened: a listing, a usage error, another verb or lane, a global
+  in the middle and every hand-written order stay unproven, and the
+  render still writes the old spelling for this cycle.
+
+## [0.47.1] - 2026-12-21
+
+### Fixed
+
+- The headless slot review compiles: four stop-guard lifetimes stop shadowing the impl, five record helpers stay private to their module tree, the preserved-unit tuple has a name, and the ordinary marker change drops its lock explicitly.
+
+## [0.47.0] - 2026-12-21
+
+### Fixed
+
+- The headless slot's proof now decides everything that runs inside it
+  (#3328 headless-slot-box, review fixes). Start settles the profile
+  file before the slot moves the lane and records that configuration
+  root, refusing a file inside the slot, so a planted
+  `.agentctl/profiles.json` changes nothing and start and restart read
+  one file; `run-headless` refuses profile environment outright, since
+  the child it would land on is the slot manager outside the box, and
+  the wrapper sets `AGENTCTL_AGENT` last. A wrapper or takeover holder
+  run by hand inside a mount view refuses before it writes anything,
+  as a detached launch already did, because a cgroup lane would
+  otherwise keep the caller's view with every slot writable.
+- A relaunch doesn't depend on the shell that asked for it. Start
+  records a shell-only `wrkslots_bin` (a configured one stays
+  unpinned), takeover carries the proved manager into its pane, and a
+  revive, turnover or handback keeps a proved unit's environment and
+  harness pin instead of taking a timer's stripped environment, while
+  a fresh start still rewrites the unit whole. Every launch holds the
+  lifecycle lock until the wrapper holds `headless.lock`, so two
+  revives can't restart each other's wrapper.
+- Restore, handover and stop judge before they move anything. A reboot
+  hold goes only when the live harness owns the verified slot on a
+  fresh row, so a wrapper in backoff keeps its protection and an
+  operator's hold is never the one dropped; `stop --handover-to`
+  preflights the whole stop, token and digest included, before the
+  designation moves; and a keep-slot stop refuses beside a live
+  orphan harness rather than archiving a record nothing names.
+- `-C` and slots agree about where a command stands. A profile's
+  `write_sandbox` derives the slot from the canonicalised `--cwd`,
+  subdirectory and `-C` spellings included, and the manager has to
+  keep that slot at the very directory the name came from. A relative
+  `AGENTCTL_WRKSLOTS_BIN` means what it meant to the shell that set it,
+  the Rust edition ignores a bare name with a warning rather than
+  consulting `PATH`, and a headless unit takes `PATH` and the rest
+  absolute. The live drill refuses a unit it didn't create and counts
+  a refused write only as EROFS, never as a missing directory's errno.
+
+### Changed
+
+- **Breaking** (minor below 1.0): a slotted headless lane carries
+  `agentctl-headless/v2-slot`, so a build from before headless slots
+  refuses it as having no valid session instead of running its harness
+  unboxed; a lane started before the stamp keeps v1 until a current
+  build writes its record, so refresh the units to a current agentctl
+  first during a rollback, and only then start slotted lanes. A
+  headless profile carrying environment entries now refuses on
+  relaunch too, not only at start, and Pi under userns refuses by name
+  — the box doesn't share `~/.pi`, so its sessions wouldn't be there
+  for resume or delivery recovery, and cgroup is its form.
+
+## [0.46.0] - 2026-12-21
+
+### Added
+
+- A headless lane takes a proper wrkslots slot in Rust (#3328
+  headless-slot-box), boxing only the wrapper's harness child through
+  `wrkslots run` while the wrapper keeps the queue, control socket, event
+  log and approvals outside the box. Start resolves `--slot` and a
+  profile's `write_sandbox` through the identical resolver a pane takes
+  and records the same five fields, and `run-headless` re-proves the slot
+  on every launch, so the unit, console, restore, revive, turnover and
+  handback all re-enter it and a boot restart can't drop the box.
+  Agentctl spawns the argv `shell-command` renders, real interpreter
+  included, with `--require-in-place` making a failed scope placement
+  a refusal at spawn rather than a monitor that changes the pid, so
+  the run execs at every step and keeps exactly-once queue delivery, the
+  identity pin and the process-group stop exactly as they were; each
+  spawned harness binds as the slot's owner, restarts included, the build
+  cache comes with the box, and the lane's turnover handoffs directory
+  stays writable; a slot manager older than wrkslots 0.26.0 refuses by
+  name instead of leaving agentctl to rebuild the command. Muse gets
+  the full userns view on both transports, Claude Code gets cgroup and
+  refuses userns by name, Pi follows Muse's policy unproven live, and
+  root refuses for every headless lane, since sudo would stay the
+  wrapper's child with the harness below a monitor.
+  `--project-box` refuses by name where it used to vanish silently. The
+  live drill ran a real Muse turn in a disposable project: the slot, the
+  output, the cache and the handoffs were writable, the sibling slot, the
+  primary checkout, the control directory and the registry refused
+  read-only, and a unit restart brought the same session back in the same
+  slot with ownership rebound before one more message landed exactly
+  once.
+- Headless revive exists, and restore gives every reboot hold an exit
+  (#3328). The wrapper is the liveness — a lane in harness-restart backoff
+  is alive, a silent socket under a held lock is blocked rather than dead
+  — and the relaunch keeps the token, session, queue and slot, archived
+  lanes included, judged whole before any rename. Restore no longer
+  strands a hold on a lane it didn't revive, which recording slot fields
+  alone would have done to every live or refused headless lane; it also
+  asks each lane about the runtime it has, sweeps no viewer tabs for
+  headless lanes, offers them no fresh start, and stops letting a down
+  Herdr block lanes that don't live in it. Headless stop runs the
+  identical slot gate a pane does, keep-slot included, takeover boxes its
+  interactive child and won't fall back to an unboxed session, and
+  coordinator turnover and handover keep the slot they're replacing or
+  leaving. Nothing reaps a harness whose wrapper was killed outright,
+  since its scope sits outside the unit's cgroup; the next wrapper still
+  refuses a second writer. Python has no wrapper to box a child for, so
+  it refuses a headless slot naming the Rust edition and refuses a
+  slotted wrapper record at load.
+
 ## [0.45.0] - 2026-12-21
 
 ### Changed

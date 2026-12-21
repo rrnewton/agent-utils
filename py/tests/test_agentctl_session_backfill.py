@@ -741,6 +741,57 @@ def test_public_revive_stops_a_wrapper_without_naming_its_session(
         assert _X not in str(refused.value)
 
 
+def test_a_slotted_wrapper_session_is_in_the_census_and_still_undrivable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3328 review: a slotted headless lane carries v2-slot so a Rust
+    # build without headless slots refuses it instead of running it
+    # unboxed. This edition drives no wrapper either way, but its scan
+    # has to see the session, or it could hand that conversation to
+    # another lane. The recorded configuration root rides along and is
+    # validated like the other absolute slot paths.
+    from agentctl.errors import AgentDeliveryError
+    from agentctl.subagents import (
+        AgentRecord, ManagedAgents, _configuration_root_for_record,
+        _recorded_session_selectors, _session_bindings,
+    )
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    slot = tmp_path / "worktrees" / "slots" / "lane1"
+    document.update({
+        "adapter": "harness-wrapper", "mode": "headless", "backend": "none",
+        "cwd": str(slot), "slot": "lane1", "slot_project": str(tmp_path),
+        "slot_isolation": "cgroup", "slot_path": str(slot),
+        "configuration_root": str(tmp_path),
+        "headless": {"schema": "agentctl-headless/v2-slot",
+                     "harness": "codex", "session": _X}})
+    path.write_text(json.dumps(document))
+
+    scanned = AgentRecord._load_for_scan(path, "worker")
+    assert _recorded_session_selectors(scanned) == [("headless.session", _X)]
+    assert _session_bindings(scanned) == [_X]
+    assert ManagedAgents._record_binds_session(scanned, "codex", _X)
+    assert scanned.configuration_root == str(tmp_path)
+    assert _configuration_root_for_record(scanned, manager.registry) == tmp_path
+    # Absent stays absent, and a relative root is no root at all.
+    assert scanned.to_document()["configuration_root"] == str(tmp_path)
+    scanned.configuration_root = None
+    assert "configuration_root" not in scanned.to_document()
+    assert _configuration_root_for_record(scanned, manager.registry) != slot
+
+    # Driving it is still refused at the ordinary loader, before any
+    # slot judgement, exactly as a v1 wrapper record is.
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.revive("worker")
+    document["configuration_root"] = "relative/project"
+    path.write_text(json.dumps(document))
+    with pytest.raises(AgentDeliveryError, match="invalid configuration_root"):
+        AgentRecord._load_for_scan(path, "worker")
+
+
 def test_v2_goal_binds_and_stays_readable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1155,3 +1206,37 @@ def test_nested_resume_persists_and_duplicate_migrates(
     assert warning is not None and "already bound" in warning
     document = record.to_document()
     assert document["schema"] == 1 and document["resume"] is None
+
+
+def test_a_slotted_wrapper_record_refuses_before_any_slot_judgement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3328: the Rust wrapper records a slot in the same five flat fields
+    # a pane lane uses, so this edition already refuses the record class
+    # at load. That refusal is the whole safety story here — stop can't
+    # archive the record or leave a slot judgement half-made, and the
+    # slot fields round-trip untouched for the edition that owns them.
+    from agentctl.errors import AgentDeliveryError
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    document.update({
+        "adapter": "harness-wrapper", "mode": "headless", "backend": "none",
+        "slot": "lane1", "slot_project": str(tmp_path),
+        "slot_isolation": "cgroup",
+        "slot_path": str(tmp_path / "worktrees" / "slots" / "lane1"),
+        "slot_checkout_alias": None,
+        "headless": {"schema": "agentctl-headless/v1", "harness": "claude",
+                     "session": _X},
+    })
+    path.write_text(json.dumps(document))
+    before = path.read_bytes()
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.status("worker")
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.stop("worker")
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.revive("worker")
+    assert path.read_bytes() == before

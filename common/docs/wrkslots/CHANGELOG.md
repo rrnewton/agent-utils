@@ -5,6 +5,93 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-21
+
+### Added
+
+- A boxed Eden lane binds its configured in-image backing and lazy
+  cache writable (#1567), so Sapling reads the store it's adopted
+  against. One helper in each edition judges the configured lexical
+  path, so a linked, missing, read-only or unmounted store refuses a
+  writable view in the same words whether Python or Rust is asked,
+  while cgroup and a closed set keep their own answers. A host
+  backing stays masked, a checkout alias can't overlap either path,
+  and only a real entry creates a missing cache, after the full spec
+  and, for root, sudo have passed — a printed plan names that cache in its
+  writable set, so the expectations it hands back are the ones the
+  entry accepts; the private state, the slice limits, a required
+  in-place scope placement, the helper and the exec can still fail
+  beside the cache it created. `create` identifies a configured entry before it
+  judges only that entry, so a damaged neighbour costs a healthy one
+  nothing, and it refuses a link on the configured path instead of
+  recording the store it points at, while warning once about a cache
+  only a file-system launch can't use. A seeding dry run reports the
+  refusal `--yes` would give, the source's remote upstream included
+  as the last blocker, so `--clean-staging` can't delete inspected
+  staging before a missing or local default refuses. Whether a
+  default is remote comes from its spelling alone, never from what
+  stands in the caller's current directory, so a bare or `file:`
+  name refuses up front and a judged remote can't turn local while
+  the root is ensured; the report's source fields come from the
+  same re-read under the lock as the upstream. Rust's image
+  status and doctor read a configuration that names a backing
+  through a reader for the normalized pairs, and doctor reports the
+  Eden backing and discovery findings Python does, which a
+  real-configuration differential over both commands holds them to.
+  Rust's loader also makes the empty binds mount point Python's
+  establishing load makes, without mounting anything, so a fresh
+  nested project reads not-mounted in either edition rather than
+  missing in one of them; the generated state and handoff schemas
+  were regenerated for the insertion order `preserve_order` gives
+  them, with no semantic change.
+
+## [0.26.1] - 2026-12-21
+
+### Fixed
+
+- The readers soak stops corrupting boxed commands (#3328
+  headless-slot-box). The dispatcher and the Rust Python-argv
+  translator both split at the first literal `--`, command families
+  included: the capability scan reads only the head, the project
+  globals join the end of the head, and the caller's tail rides
+  through verbatim, so `--root` no longer reaches a boxed harness
+  while Rust discovers the project from the cwd. Without a separator
+  the argv is exactly the one always built.
+- `--require-in-place` keeps its pid promise whole by dropping
+  `WRKSLOTS_DENY_LOG` from the command's environment, with a note when
+  it was enabled, since strace in front of the command would be the
+  process the caller pinned. Build-cache roots aren't inherited into a
+  box either: the box exports only its own slot's roots, so an exported
+  `CARGO_TARGET_DIR` no longer sends a cache-off slot's builds into
+  another slot's cache, and `sandbox.env` can still set one
+  deliberately.
+
+## [0.26.0] - 2026-12-20
+
+### Added
+
+- `shell-command --format json` renders the boxed `argv` beside the
+  line in both editions, and `run --require-in-place` refuses rather
+  than changing the process ID (#3328 headless-slot-box). The words
+  are built once and the line is quoted from them, so they can't
+  drift: `argv` drops only the shell's leading `exec`, keeps the real
+  interpreter a forking wrapper would have hidden, and leaves the
+  command last behind the one `--`, which lets a caller that spawns
+  the process itself append its launch arguments at every spawn
+  instead of parsing a shell line or rebuilding `run`'s words.
+  `shell-command` also takes `--require-in-place` and a repeatable
+  `--read-write`, passed through only when asked for, so a caller that
+  asks for nothing new gets the line it always got, byte for byte. The
+  placement check runs at spawn, since a user manager that stops
+  answering days after an earlier proof found D-Bus up is exactly the
+  case a headless wrapper meets when it restarts a harness; the
+  default still falls back to `systemd-run --scope`, `--place-only`
+  and `--in-scope` refuse the flag by name, and root isolation still
+  execs sudo in front of the command. `run` and `box` stay with the
+  Python edition at dispatch, so the Rust edition renders the same
+  Python entry it always did, with its unwired scope plans carrying
+  the same refusal.
+
 ## [0.25.1] - 2026-12-20
 
 ### Fixed

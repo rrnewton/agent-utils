@@ -894,3 +894,55 @@ fn shared_corpus_verdicts_match_the_recorded_liveness_rules() {
         );
     }
 }
+
+#[test]
+fn a_handover_to_a_turn_runner_coordinator_judges_the_stop_first() {
+    // #3328 review: a wrong generation, and a dead runner with no
+    // token at all, both refuse while the worker is still designated.
+    // The runtime proof runs under its own lock here, as the stop's
+    // does, so a live runner wouldn't reach a designation either.
+    let worker = Worker::new();
+    let manager = worker.fixture.manager();
+    manager
+        .start_headless(
+            "coord-new",
+            &worker.fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    manager.coordinator_set("worker").unwrap();
+    for options in [
+        StopOptions {
+            expected_token: Some("someone-elses-generation".to_owned()),
+            ..StopOptions::default()
+        },
+        StopOptions::default(),
+        StopOptions {
+            expected_token: Some(worker.token.clone()),
+            skip_cloud_halt: true,
+            ..StopOptions::default()
+        },
+    ] {
+        let mut options = options;
+        let handed = with_proc_root(&worker.proc, || {
+            crate::cli::guard_designated_coordinator_stop(
+                &manager,
+                "worker",
+                Some("coord-new"),
+                false,
+                &mut options,
+            )
+        });
+        assert!(handed.is_err(), "the guard handed over");
+        assert_eq!(
+            manager.designated_coordinator().unwrap().as_deref(),
+            Some("worker")
+        );
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+    }
+}

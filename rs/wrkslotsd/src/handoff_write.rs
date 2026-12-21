@@ -444,7 +444,8 @@ pub(crate) fn write_noreplace(path: &Path, payload: &Value) -> Result<()> {
             first.display()
         ));
     }
-    let mut text = serde_json::to_string_pretty(payload).map_err(|error| error.to_string())?;
+    let mut text = serde_json::to_string_pretty(&crate::batch_text::sort_keys(payload))
+        .map_err(|error| error.to_string())?;
     text.push('\n');
     let temp = parent.join(format!(
         "{prefix}{}.{:x}",

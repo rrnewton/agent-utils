@@ -427,6 +427,32 @@ def test_wrkslots_comes_from_the_environment_then_project_configuration_then_pat
     assert wrkslots_executable(None) is None
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", "/explicit/wrkslots")
     assert wrkslots_executable(registry) == "/explicit/wrkslots"
+    # The manager runs in the project directory, so whatever names it is
+    # settled from where this command stands first — which is where -C
+    # left it. A relative path handed over as written would name the
+    # project's copy, and a bare name would be looked up on a PATH whose
+    # relative entries mean something else there.
+    work = tmp_path / "work"
+    (work / "bin").mkdir(parents=True)
+    for name in ("my-wrkslots", "wrkslots"):
+        (work / "bin" / name).write_text("#!/bin/sh\n")
+        (work / "bin" / name).chmod(0o755)
+    monkeypatch.chdir(work)
+    here = Path.cwd()
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", "./bin/../bin/my-wrkslots")
+    # The `..` stays: os.path.abspath would fold it through a link.
+    assert wrkslots_executable(registry) == str(here / "bin/../bin/my-wrkslots")
+    monkeypatch.setenv("PATH", "bin")
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", "my-wrkslots")
+    assert wrkslots_executable(registry) == str(here / "bin/my-wrkslots")
+    monkeypatch.delenv("AGENTCTL_WRKSLOTS_BIN")
+    assert wrkslots_executable(None) == str(here / "bin/wrkslots")
+    # A variable that names nothing usable doesn't fall through to the
+    # project's copy or to the wrkslots on PATH, as it never did.
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", "no-such-slot-manager")
+    assert wrkslots_executable(registry) is None
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", "./missing/wrkslots")
+    assert wrkslots_executable(registry) == str(here / "missing/wrkslots")
     document["wrkslots"] = "relative/wrkslots"
     path.write_text(json.dumps(document))
     with pytest.raises(AgentDeliveryError, match="absolute path"):

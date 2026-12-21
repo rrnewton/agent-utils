@@ -14,7 +14,10 @@
 //! - **`takeover-hold`**, the tab's command, holds `headless.lock` while the interactive harness
 //!   runs, refuses to start one while any writer of the session lives, and when it exits ends
 //!   everything left of it (its process group, then any writer of the session) before it
-//!   records `lifecycle.released` and releases the lock.
+//!   records `lifecycle.released` and releases the lock. The holder itself stays outside a
+//!   recorded slot (`#3328 headless-slot-box`) and boxes only the interactive child, through
+//!   the same `wrkslots run` argv the wrapper uses; a slot it cannot re-prove refuses the
+//!   session rather than running a human-driven harness unboxed.
 //! - **The wrapper** refuses to start beside a writer of the session, and when its own harness
 //!   exits it ends the rest of that harness's process group and any writer left in its own
 //!   Linux session ([`wrapper::own_session_writers`]); a writer in another session, or one
@@ -31,6 +34,10 @@ use super::*;
 pub(super) const TAKEOVER_SCHEMA: &str = "agentctl-headless-takeover/v1";
 /// How long `takeover` waits for the tab's holder to start the interactive harness.
 const HOLD_START: Duration = Duration::from_secs(30);
+/// The same wait for a slotted lane (#3328): the holder re-proves the slot first, and the slot
+/// manager's answer alone is bounded at 60 seconds, so the ordinary wait could give up on a
+/// holder that then starts the session anyway.
+const HOLD_START_SLOTTED: Duration = Duration::from_secs(90);
 
 /// Options of `agentctl takeover`.
 #[derive(Clone, Debug)]
@@ -111,6 +118,42 @@ fn environment_of(pid: u64, name: &str) -> Option<String> {
         .find_map(|entry| entry.strip_prefix(&prefix).map(str::to_owned))
 }
 
+/// The Claude Code executable a wrapper-spawned harness command line names, when it names
+/// one by absolute path.
+///
+/// A boxed harness keeps its pid through every exec (#3328), so once it stands in the box
+/// `argv[0]` is Claude Code again. While the box is still being entered it isn't: the same
+/// pid is `env`, `bash` running the engine resolver, the slot manager, its userns
+/// helper, or — when the user manager's D-Bus API was unavailable and `wrkslots run` fell
+/// back to `systemd-run --scope` — a monitor that never execs the harness at all. Every one
+/// of those spells the command it is about to run after a `--`, so the harness is the word
+/// after the last `--` before the session flag, and the caller's own arguments (which follow
+/// the session, and may hold a `--` of their own) can't be mistaken for it.
+///
+/// What stands there still has to look like the wrapper's launch — the protocol's `-p`
+/// first, then this session — or nothing is inferred and the pane's `claude` is used. That
+/// check is what refuses a mask namespace's `unshare … sh -c …`, a launcher script an
+/// interpreter hasn't execed past yet, and any box prefix a later wrkslots spells in a way
+/// this reading doesn't know, without enumerating anybody's program names.
+fn inferred_claude_bin(argv: &[String], session: &str) -> Option<PathBuf> {
+    let session_at = argv.iter().enumerate().position(|(at, argument)| {
+        (matches!(argument.as_str(), "--resume" | "--session-id")
+            && argv.get(at + 1).is_some_and(|value| value == session))
+            || ["--resume=", "--session-id="]
+                .iter()
+                .any(|flag| argument.strip_prefix(flag) == Some(session))
+    })?;
+    let start = argv[..session_at]
+        .iter()
+        .rposition(|argument| argument == "--")
+        .map_or(0, |separator| separator + 1);
+    if argv.get(start + 1).map(String::as_str) != Some("-p") || start >= session_at {
+        return None;
+    }
+    let program = PathBuf::from(argv.get(start)?);
+    program.is_absolute().then_some(program)
+}
+
 /// The record's harness arguments for an interactive session: the wrapper's
 /// `--permission-prompts` choice is dropped, since a human is there to answer.
 fn interactive_arguments(arguments: &[String]) -> Vec<String> {
@@ -171,7 +214,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         marker_token: &str,
         change: impl FnOnce(&mut Map<String, Value>) -> bool,
     ) -> Result<()> {
-        let _lock = self.lock_with_runtime(
+        let lock = self.change_marker_locked(agent_name, record_token, marker_token, change)?;
+        // The marker change is finished, and only handback needs
+        // the lock held past it.
+        drop(lock);
+        Ok(())
+    }
+
+    /// [`Self::change_marker`], handing the lifecycle lock to the caller.
+    ///
+    /// Handback needs this form (#3328 review). It can't take the lock
+    /// before the marker change, since that change takes it and flock
+    /// isn't reentrant, and taking it again afterwards would leave a
+    /// window with the mark gone and `headless.lock` still in hand: a
+    /// stop that won that window would hold the lifecycle lock while it
+    /// waited minutes for the headless one. One acquisition covers the
+    /// clearing and the launch instead.
+    fn change_marker_locked(
+        &self,
+        agent_name: &str,
+        record_token: &str,
+        marker_token: &str,
+        change: impl FnOnce(&mut Map<String, Value>) -> bool,
+    ) -> Result<LifecycleLock> {
+        let lock = self.lock_with_runtime(
             agent_name,
             &agent::GraceRuntime::new(Duration::from_secs(10)),
         )?;
@@ -190,7 +256,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         let keep = change(&mut marker);
         set_marker(&mut record, keep.then_some(Value::Object(marker)));
-        self.save(&record)
+        self.save(&record)?;
+        Ok(lock)
     }
 
     /// Record that the takeover `marker_token` failed, with why; `handback` recovers from it.
@@ -236,6 +303,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .ok_or_else(|| {
                 fail("takeover needs a Herdr workspace for the tab: pass --workspace ID or run it inside Herdr")
             })?;
+        // #3328: prove the recorded slot before the mark and the stop, so a slot that's
+        // gone or unmounted refuses here with the wrapper still serving the lane. The
+        // holder re-proves it in the tab, which is the answer that counts; this one only
+        // keeps a takeover from dismantling a working lane on its way to that refusal.
+        let slot = self.recorded_headless_slot(&record)?;
+        if let Some(refusal) = masked_slot_refusal(
+            &record.harness,
+            slot.is_some(),
+            &self.effective_masked_paths(&record),
+        ) {
+            return Err(fail(refusal));
+        }
         let directory = self.directory(agent_name)?;
         let socket = hcontrol::socket_path(&directory);
         let status = hcontrol::request(&socket, &json!({"op": "status"}), CONTROL_TIMEOUT).ok();
@@ -263,19 +342,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 transcript.display()
             )));
         }
-        // The executable the wrapper started, when it named one by absolute path (its argv[0];
-        // `/proc/PID/exe` could be an interpreter); otherwise `claude` on the pane's PATH.
+        // The executable the wrapper started, when it named one by absolute path
+        // ([`inferred_claude_bin`]; `/proc/PID/exe` could be an interpreter, and a boxed
+        // harness is the slot manager until the box execs it); otherwise `claude`, which
+        // the pane's PATH finds outside a box and the box's own environment finds inside.
         let claude_bin = options.claude_bin.clone().or_else(|| {
             harness_pid
                 .and_then(|pid| fs::read(format!("/proc/{pid}/cmdline")).ok())
                 .and_then(|cmdline| {
-                    cmdline
+                    let argv: Option<Vec<String>> = cmdline
                         .split(|byte| *byte == 0)
-                        .next()
-                        .and_then(|first| std::str::from_utf8(first).ok())
-                        .map(PathBuf::from)
+                        .filter(|word| !word.is_empty())
+                        .map(|word| std::str::from_utf8(word).ok().map(str::to_owned))
+                        .collect();
+                    inferred_claude_bin(&argv?, &session)
                 })
-                .filter(|path| path.is_absolute())
         });
         let unit = wrapper_pid.and_then(systemd_unit);
         let token = claude::random_uuid().map_err(|error| fail(error.to_string()))?;
@@ -330,6 +411,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(config) = &config_directory {
             environment.push(format!("CLAUDE_CONFIG_DIR={}", config.display()));
         }
+        if let Some(slot) = &slot {
+            // The manager that just proved the slot, whenever the lane
+            // holds one (#3328 review). The holder re-proves it in a
+            // Herdr pane that shares neither this shell's variable nor
+            // necessarily its working directory, and a holder that had
+            // to resolve the manager again could refuse, or ask a
+            // different copy, after the wrapper was already stopped.
+            // A configured manager travels too: the proof's answer is
+            // the one the holder should check, not a fresh guess.
+            environment.push(format!("{WRKSLOTS_BIN_ENV}={}", slot.wrkslots.display()));
+        }
         let label = format!("{agent_name}-tui");
         let (tab, pane) = match self.client.create_tab_with_pane(
             &workspace,
@@ -373,7 +465,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "the takeover tab {tab} did not start its holder: {error}; read the pane, then agentctl handback {agent_name}"
                 ))
             })?;
-        let deadline = Instant::now() + HOLD_START;
+        let wait = if slot.is_some() {
+            HOLD_START_SLOTTED
+        } else {
+            HOLD_START
+        };
+        let deadline = Instant::now() + wait;
         let interactive = loop {
             let current = self.load(agent_name)?;
             let marker = takeover_marker(&current)
@@ -393,7 +490,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if Instant::now() >= deadline {
                 return Err(fail(format!(
                     "the interactive session in tab {tab} did not start within {} s; read the pane, then agentctl handback {agent_name}",
-                    HOLD_START.as_secs()
+                    wait.as_secs()
                 )));
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -408,6 +505,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "pane": pane,
             "holder_pid": hold.pid,
             "interactive_pid": interactive["interactive_identity"]["pid"],
+            "slot": record.slot,
+            "slot_isolation": record.slot_isolation,
             "transcript": transcript,
             "next": format!("agentctl handback {agent_name}"),
         }))
@@ -628,6 +727,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         token: &str,
         claude_bin: Option<&Path>,
     ) -> Result<i32> {
+        self.run_takeover_hold_from_box(agent_name, token, claude_bin, crate::relay::box_kind())
+    }
+
+    /// [`Self::run_takeover_hold`] with the caller's box named, as
+    /// `run_headless_from_box` names its own (#3328 review).
+    pub(crate) fn run_takeover_hold_from_box(
+        &self,
+        agent_name: &str,
+        token: &str,
+        claude_bin: Option<&Path>,
+        caller_box: Option<crate::relay::BoxKind>,
+    ) -> Result<i32> {
         let record = self.load(agent_name)?;
         if takeover_marker(&record).is_none_or(|marker| marker["token"] != token) {
             return Err(fail(format!(
@@ -644,6 +755,72 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(failed(
                 "the headless lock is held: a wrapper or another takeover runs".to_owned(),
             ));
+        };
+        // This holder stands where a hand-run wrapper stands (#3328
+        // review), so it meets the same mount-view guard, after the
+        // lock and before the slot manager is asked anything. Herdr
+        // starts the tab outside a box in the ordinary case; a holder
+        // run by hand from inside one would keep that view, and a
+        // cgroup lane's human-driven session would then see every slot
+        // writable. Failing through `failed` leaves the mark saying
+        // why, as an unprovable slot does.
+        if let Some(refusal) = mount_view_slot_refusal(
+            agent_name,
+            record.slot.as_deref(),
+            caller_box,
+            SlotLaunchForm::Takeover,
+        ) {
+            return Err(failed(refusal));
+        }
+        // #3328 headless-slot-box: the holder stays out here, with the lock, the event log
+        // and the record, and only the interactive child enters the slot. Running that
+        // child directly would put a human-driven session on the host filesystem in
+        // Herdr's cgroup, which is exactly what the slot was taken to prevent, so a slot
+        // that can't be re-proved refuses the session outright — there's no unboxed form
+        // of it to fall back to. The slot manager is the one the takeover
+        // proved the slot with and put in this pane's environment
+        // (`recorded_headless_slot` reads it first, then the record's pin
+        // and the configuration), never this pane's PATH or login shell,
+        // and the proof
+        // runs before the writer scan below, since it can take a minute and the scan has
+        // to be the last thing said before the child stands.
+        let unboxed = |error: AgentError| {
+            failed(format!(
+                "{error}; refusing to run the interactive session of {agent_name:?} unboxed"
+            ))
+        };
+        let slot = self.recorded_headless_slot(&record).map_err(&unboxed)?;
+        if let Some(refusal) = masked_slot_refusal(
+            &record.harness,
+            slot.is_some(),
+            &self.effective_masked_paths(&record),
+        ) {
+            return Err(failed(refusal));
+        }
+        let program = claude_bin.map_or_else(|| PathBuf::from("claude"), Path::to_path_buf);
+        let mut arguments = vec!["--resume".to_owned(), session.clone()];
+        arguments.extend(interactive_arguments(&record.arguments));
+        // The wrapper's own run argv, extra writable handoffs and all, so the holder can't
+        // drift from what a wrapper launch would have been given. Claude Code's headless
+        // slots are cgroup-only by policy, but nothing here assumes it: a namespace launch
+        // would take the harness's runtime form, as `run-headless` takes it.
+        let boxed = match &slot {
+            Some(slot) => {
+                let named = program.display().to_string();
+                let named = if slot.isolation == "userns" {
+                    self.namespace_harness_binary(&record.harness, &named)
+                        .map_err(&unboxed)?
+                } else {
+                    named
+                };
+                let mut inner = vec![named];
+                inner.extend(arguments.iter().cloned());
+                Some(
+                    self.boxed_headless_command(&record, slot, inner)
+                        .map_err(&unboxed)?,
+                )
+            }
+            None => None,
         };
         if let Some(pid) = wrapper::live_previous_harness(&directory) {
             return Err(failed(format!(
@@ -669,7 +846,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .append(
                 "lifecycle.takeover",
                 None,
-                json!({"tab": pane["tab"], "pane": pane["pane"], "holder_pid": std::process::id()}),
+                json!({"tab": pane["tab"], "pane": pane["pane"], "holder_pid": std::process::id(),
+                       "slot": slot.as_ref().map(|slot| slot.launch.slot.clone()),
+                       "slot_isolation": slot.as_ref().map(|slot| slot.isolation.clone())}),
             )
             .map_err(|error| failed(error.to_string()))?;
         const JOB_SIGNALS: [libc::c_int; 7] = [
@@ -681,14 +860,35 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             libc::SIGTERM,
             libc::SIGHUP,
         ];
-        let program = claude_bin.map_or_else(|| PathBuf::from("claude"), Path::to_path_buf);
-        let mut command = std::process::Command::new(&program);
+        // An unslotted lane spawns the harness path as given; a slotted one spawns the slot
+        // manager, which execs its way to the same harness in the box (#3328).
+        let started = boxed
+            .as_ref()
+            .map_or_else(|| program.display().to_string(), |argv| argv[0].clone());
+        let mut command = match &boxed {
+            Some(argv) => {
+                let mut command = std::process::Command::new(&argv[0]);
+                command.args(&argv[1..]);
+                command
+            }
+            None => {
+                let mut command = std::process::Command::new(&program);
+                command.args(&arguments);
+                command
+            }
+        };
         command
-            .arg("--resume")
-            .arg(&session)
-            .args(interactive_arguments(&record.arguments))
             .env("AGENTCTL_AGENT", agent_name)
             .current_dir(&record.cwd);
+        if boxed.is_some() {
+            // As the wrapper's spawn does (#3328 review): a holder run
+            // from a cgroup box carries that box's identity, and it
+            // isn't this lane's. Claude's slots are cgroup-only, so no
+            // userns refusal waits here today, but the box restamps its
+            // own identity either way and none of the caller's should
+            // reach the manager standing outside it.
+            scrub_box_identity(&mut command);
+        }
         // SAFETY: setpgid and signal are async-signal-safe and touch no memory of this process.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut command, move || {
@@ -713,13 +913,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let cause = format!("could not start {}: {error}", program.display());
+                let cause = format!("could not start {started}: {error}");
                 let _ = writer.append("lifecycle.released", None, json!({"cause": cause}));
                 return Err(failed(cause));
             }
         };
         let pid = child.id();
         let group = pid as libc::pid_t;
+        // Job control needs nothing new for a box (#3328). `wrkslots run` places this same
+        // pid in the slot's scope and execs at every step from there, and neither moving a
+        // cgroup nor execing changes a session, a process group or a controlling terminal,
+        // so the group made in `pre_exec` above is the harness's group however long the box
+        // takes to enter. Giving it the terminal now therefore covers the entry too, the
+        // holder's ignored SIGTTOU still lets a background holder do it, and the wait below
+        // resumes a child suspended mid-entry exactly as it resumes a suspended harness.
         // SAFETY: setpgid, isatty and tcsetpgrp change only kernel state of our own child, its
         // group and our terminal.
         let terminal = unsafe {
@@ -754,62 +961,93 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "could not record the interactive session: {error}"
             ));
         }
-        let mut code = None;
-        loop {
-            let mut status: libc::c_int = 0;
-            // SAFETY: waitpid writes only into `status`.
-            let waited = unsafe { libc::waitpid(group, &mut status, libc::WUNTRACED) };
-            if waited == -1 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+        // #3328: the interactive child owns the slot while it runs, so ownership doesn't
+        // sit with the dead headless harness until handback and a cleanup can't read the
+        // slot as free while a human works in it. The bind waits for the child to show the
+        // slot's slice and then asks the slot manager, which can mean minutes under a busy
+        // registry lock, so it runs beside the wait rather than in front of the terminal.
+        // It starts after the mark above, because its outcome note re-reads the record and
+        // must not write back a copy from before the session stood. The end is recorded
+        // and the lock dropped inside the scope, before the join (#3328 review): a
+        // transfer already asked of a busy slot manager can take minutes, and holding
+        // the lock through it made handback time out on a session that had already
+        // ended cleanly. `bind_stop` still ends a bind waiting for its slice within a
+        // poll of the child's exit.
+        let bind_stop = AtomicBool::new(false);
+        let mut lock = Some(lock);
+        let code = std::thread::scope(|scope| {
+            if let Some(slot) = &slot {
+                scope.spawn(|| {
+                    self.bind_headless_slot_owner(agent_name, &record.token, slot, pid, &bind_stop);
+                });
+            }
+            let mut code = None;
+            loop {
+                let mut status: libc::c_int = 0;
+                // SAFETY: waitpid writes only into `status`.
+                let waited = unsafe { libc::waitpid(group, &mut status, libc::WUNTRACED) };
+                if waited == -1 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if libc::WIFSTOPPED(status) {
+                    // A suspended harness would freeze the tab: the holder's shell never sees it.
+                    // SAFETY: as above.
+                    unsafe {
+                        if terminal {
+                            libc::tcsetpgrp(libc::STDIN_FILENO, group);
+                        }
+                        libc::kill(-group, libc::SIGCONT);
+                    }
                     continue;
+                }
+                if libc::WIFEXITED(status) {
+                    code = Some(libc::WEXITSTATUS(status));
                 }
                 break;
             }
-            if libc::WIFSTOPPED(status) {
-                // A suspended harness would freeze the tab: the holder's shell never sees it.
-                // SAFETY: as above.
+            bind_stop.store(true, Ordering::Relaxed);
+            if terminal {
+                // SAFETY: taking our terminal back for our own process group.
                 unsafe {
-                    if terminal {
-                        libc::tcsetpgrp(libc::STDIN_FILENO, group);
-                    }
-                    libc::kill(-group, libc::SIGCONT);
+                    libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
                 }
-                continue;
             }
-            if libc::WIFEXITED(status) {
-                code = Some(libc::WEXITSTATUS(status));
+            // A launcher can exit while the real harness it started keeps the session open: end
+            // the rest of its group, then any writer of the session, before recording the end.
+            // What the session daemonized into its own session isn't reached by either, so a
+            // boxed lane can leave orphans holding its scope in the slot's slice, sharing the
+            // slice's limits with whatever handback starts there (#3328; nothing reaps them).
+            let lingering = wrapper::session_processes(&session);
+            wrapper::end_process_group(pid, Duration::from_secs(10));
+            let writers = wrapper::session_processes(&session);
+            if !writers.is_empty() {
+                wrapper::end_processes(&writers, Duration::from_secs(5));
             }
-            break;
-        }
-        drop(child);
-        if terminal {
-            // SAFETY: taking our terminal back for our own process group.
-            unsafe {
-                libc::tcsetpgrp(libc::STDIN_FILENO, libc::getpgrp());
-            }
-        }
-        // A launcher can exit while the real harness it started keeps the session open: end
-        // the rest of its group, then any writer of the session, before recording the end.
-        let lingering = wrapper::session_processes(&session);
-        wrapper::end_process_group(pid, Duration::from_secs(10));
-        let writers = wrapper::session_processes(&session);
-        if !writers.is_empty() {
-            wrapper::end_processes(&writers, Duration::from_secs(5));
-        }
-        wrapper::clear_harness_file(&directory);
-        let _ = writer.append(
-            "lifecycle.released",
-            None,
-            json!({"cause": "interactive session ended", "code": code, "ended_leftovers": lingering}),
-        );
-        let _ = self.change_marker(agent_name, &record.token, token, |marker| {
-            marker.insert("state".to_owned(), json!("ended"));
-            marker.insert("ended_at".to_owned(), json!(now_seconds()));
-            marker.insert("code".to_owned(), json!(code));
-            true
+            wrapper::clear_harness_file(&directory);
+            let _ = writer.append(
+                "lifecycle.released",
+                None,
+                json!({"cause": "interactive session ended", "code": code, "ended_leftovers": lingering}),
+            );
+            let _ = self.change_marker(agent_name, &record.token, token, |marker| {
+                marker.insert("state".to_owned(), json!("ended"));
+                marker.insert("ended_at".to_owned(), json!(now_seconds()));
+                marker.insert("code".to_owned(), json!(code));
+                true
+            });
+            // Handback may proceed from here, however long the bind
+            // join below takes; restoring the job signals lets the tab
+            // close handback asks for end this lingering holder rather
+            // than leave it beside the resumed lane.
+            drop(lock.take());
+            restore_default_signals(&JOB_SIGNALS);
+            code
         });
+        drop(child);
         drop(writer);
-        drop(lock);
         note(&format!(
             "the interactive session of {agent_name} ended; run `agentctl handback {agent_name}` to resume it headless"
         ));
@@ -818,6 +1056,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// End a takeover: end the interactive session, close its tab, and start the wrapper again
     /// on the same session (through its systemd unit when it ran under one).
+    ///
+    /// A recorded slot is re-proved before anything ends (#3328 review), so a slot that's
+    /// gone or unmounted refuses with the interactive session still running rather than
+    /// after handback killed it. The mark is still the only thing handback takes out of
+    /// the record, and the wrapper it restarts re-proves the slot fields that stay and
+    /// rebinds the slot to the harness it spawns, exactly as any other relaunch does.
     pub fn handback_headless(&self, agent_name: &str, wait: Duration) -> Result<Value> {
         let record = self.load(agent_name)?;
         let marker = takeover_marker(&record)
@@ -837,6 +1081,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         let session = record.headless_session()?;
+        self.prove_recorded_headless_slot(&record)?;
         let started = Instant::now();
         let mut terminated = false;
         let mut killed = false;
@@ -876,7 +1121,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let tab_closed = marker["tab"]
             .as_str()
             .is_some_and(|tab| self.client.close_tab(tab).is_ok());
-        self.change_marker(agent_name, &record.token, &token, |_| false)?;
+        // The lifecycle lock comes out of the marker change, before
+        // `headless.lock` goes back (#3328 review): from here no
+        // revive, stop or second handback can judge the lane until the
+        // wrapper this handback starts holds its own lock, and the
+        // socket wait is what gives the lifecycle lock up.
+        let lifecycle = self.change_marker_locked(agent_name, &record.token, &token, |_| false)?;
         drop(lock);
         // A handback is an explicit relaunch: clear any recorded stop first, or the
         // unit-started wrapper would honor it and exit at once (#2695).
@@ -885,12 +1135,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let unit = marker["systemd_unit"].as_str().map(str::to_owned);
         let mut unit_error = None;
         if let Some(unit) = &unit {
-            match std::process::Command::new(crate::restore::systemctl_program())
-                .args(["--user", "start", unit])
-                .output()
-            {
-                Ok(output) if output.status.success() => {
-                    self.wait_for_unit_wrapper(agent_name, unit)?;
+            // Restart, not start (#3328 review): the pre-takeover
+            // wrapper can still be the unit's active main process,
+            // joining a slot-owner bind long after it dropped the lock.
+            match restart_headless_unit(unit) {
+                Ok(()) => {
+                    self.wait_for_unit_wrapper(agent_name, unit, lifecycle)?;
                     return Ok(json!({
                         "name": agent_name,
                         "handed_back": true,
@@ -900,14 +1150,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "next": format!("agentctl console {agent_name}"),
                     }));
                 }
-                Ok(output) => {
-                    unit_error = Some(String::from_utf8_lossy(&output.stderr).trim().to_owned());
-                }
-                Err(error) => unit_error = Some(error.to_string()),
+                Err(error) => unit_error = Some(error),
             }
         }
-        // No unit, or it would not start: run the wrapper detached instead.
-        let pid = self.launch_wrapper(agent_name)?;
+        // No unit, or it would not restart: run the wrapper the way a
+        // relaunch does instead.
+        let pid = self.launch_wrapper(agent_name, lifecycle)?;
         Ok(json!({
             "name": agent_name,
             "handed_back": true,
@@ -940,6 +1188,153 @@ mod tests {
             interactive_arguments(&given),
             vec!["--model", "m", "--settings=f"]
         );
+    }
+
+    #[test]
+    fn the_inferred_claude_bin_is_never_the_box_that_runs_it() {
+        // #3328: a boxed harness keeps its pid, so takeover can read its command line at
+        // any point in the entry. Only the last of these is Claude Code standing there.
+        let session = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        let words =
+            |argv: &[&str]| -> Vec<String> { argv.iter().map(|word| (*word).to_owned()).collect() };
+        let launch = [
+            "/opt/claude/bin/claude",
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--resume",
+            session,
+            "--permission-mode=bypassPermissions",
+        ];
+        let boxed = |prefix: &[&str]| {
+            let mut argv = words(prefix);
+            argv.extend(words(&launch));
+            argv
+        };
+        // Standing in the box, and the ordinary unslotted launch: argv[0] as before.
+        assert_eq!(
+            inferred_claude_bin(&words(&launch), session),
+            Some(PathBuf::from("/opt/claude/bin/claude"))
+        );
+        for prefix in [
+            // The spawn itself, before any exec.
+            vec![
+                "/proj/bin/wrkslots",
+                "--project-root",
+                "/proj",
+                "run",
+                "lane1",
+                "--slot-type",
+                "agent",
+                "--cwd",
+                "/proj/slots/lane1",
+                "--isolation",
+                "cgroup",
+                "--",
+            ],
+            // Its shebang, then bash running the engine resolver.
+            vec![
+                "/usr/bin/env",
+                "-S",
+                "-u",
+                "BASH_ENV",
+                "bash",
+                "/proj/bin/wrkslots",
+                "--project-root",
+                "/proj",
+                "run",
+                "lane1",
+                "--",
+            ],
+            vec!["bash", "/proj/bin/wrkslots", "run", "lane1", "--"],
+            // The Python slot manager, and its userns helper if the policy ever allows one.
+            vec![
+                "/usr/bin/python3",
+                "/proj/py/wrkslots.py",
+                "run",
+                "lane1",
+                "--",
+            ],
+            vec![
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                "-S",
+                "/proj/py/wrkslots/sandbox.py",
+                "enter",
+                "{\"slot\": \"lane1\"}",
+                "--",
+            ],
+            // No user manager: systemd-run stays the wrapper's child for good.
+            vec![
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit=wrkslots-run-lane1-9.scope",
+                "--",
+                "/usr/bin/python3",
+                "-S",
+                "/proj/py/wrkslots/sandbox.py",
+                "enter",
+                "{}",
+                "--",
+            ],
+        ] {
+            assert_eq!(
+                inferred_claude_bin(&boxed(&prefix), session),
+                Some(PathBuf::from("/opt/claude/bin/claude")),
+                "{prefix:?}"
+            );
+        }
+        // The caller's own `--` follows the session, so it isn't the box's.
+        let mut own = words(&launch);
+        own.extend(words(&["--", "/usr/bin/tee"]));
+        assert_eq!(
+            inferred_claude_bin(&own, session),
+            Some(PathBuf::from("/opt/claude/bin/claude"))
+        );
+        // Nothing absolute to name, or nothing this reading can prove: the pane's claude.
+        let mut bare = words(&launch);
+        bare[0] = "claude".to_owned();
+        assert_eq!(inferred_claude_bin(&bare, session), None);
+        for argv in [
+            // A mask namespace, which spells no separator at all.
+            vec![
+                "unshare",
+                "-r",
+                "-m",
+                "sh",
+                "-c",
+                "mount --bind /x /x && exec unshare \"$@\"",
+                "sh",
+            ],
+            // A launcher script its interpreter hasn't execed past.
+            vec!["/bin/sh", "/opt/claude/launcher"],
+            // A box around the mask: the word after `--` is unshare.
+            vec![
+                "/proj/bin/wrkslots",
+                "run",
+                "lane1",
+                "--",
+                "unshare",
+                "-r",
+                "-m",
+                "sh",
+            ],
+        ] {
+            let mut argv = words(&argv);
+            argv.extend(words(&launch));
+            assert_eq!(inferred_claude_bin(&argv, session), None, "{argv:?}");
+        }
+        // Another session's harness, and a command line with no session in it.
+        assert_eq!(inferred_claude_bin(&words(&launch), "other"), None);
+        assert_eq!(
+            inferred_claude_bin(&words(&["/opt/claude/bin/claude", "-p"]), session),
+            None
+        );
+        assert_eq!(inferred_claude_bin(&[], session), None);
     }
 
     #[test]

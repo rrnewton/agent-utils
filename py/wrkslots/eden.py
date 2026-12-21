@@ -978,49 +978,108 @@ def _set_hgrc_default_path(hgrc: Path, value: str) -> None:
     _set_hgrc_value(hgrc, "paths", "default", value)
 
 
-def _is_remote_path(value: str) -> bool:
-    """Whether a ``[paths] default`` names a remote, not a local path."""
+#: Schemes that still name this host, in Sapling's own list (`sl
+#: help urls`, `sl help clone`): ``file:///path`` and a Git repo
+#: reached through ``git+file``.
+_LOCAL_SCHEMES = frozenset({"file", "git+file"})
 
-    if value.startswith(("/", ".", "~")):
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_SCP_LIKE = re.compile(r"[^/@\s]+@[^/@\s]+")
+
+
+def _is_remote_path(value: str) -> bool:
+    """Whether a ``[paths] default`` names a remote, not a local path.
+
+    Judged from the spelling alone, never from the filesystem. The
+    handler judges the default before the lock and again under it,
+    and the clone asks once more as its own backstop, so an answer
+    that depended on what stood in the caller's current directory
+    could change between cleaning the inspected staging and cloning
+    (#1567 delta 16). A pure function of the string can't: the
+    judged default means the same thing at every asking, whoever
+    creates a directory beside the operator meanwhile.
+
+    The spellings are Sapling's. A scheme of more than one letter
+    names a remote, Git's included, and Sapling treats any other
+    scheme as a remote-API repository; the file schemes are the
+    exception, since they name this host. An scp-like
+    ``user@host:path`` converts to ssh. Everything else is
+    a local path or a bundle, a bare relative name included: that
+    one only ever looked remote when nothing of the name stood
+    nearby, and a bare alias goes the same way, since the clone runs
+    outside the source and only the operator's global configuration
+    could give it a meaning. Whether a remote spelling actually
+    clones stays Sapling's answer, since no spelling check can
+    predict it.
+    """
+
+    head, separator, rest = value.partition(":")
+    if not separator or not any(character.isalnum() for character in rest):
         return False
-    return not Path(value).exists()
+    if _URL_SCHEME.fullmatch(head) is not None and len(head) > 1:
+        return head.lower() not in _LOCAL_SCHEMES
+    return _SCP_LIKE.fullmatch(head) is not None
+
+
+def seed_upstream_problem(source: Path, default_path: str | None) -> str | None:
+    """Why ``source``'s recorded default can't be lazily cloned, or None.
+
+    The seeding handler asks this before the lock and again under it,
+    so a dry run reports the refusal ``--yes`` would give and cleaning
+    never runs ahead of it; :func:`seed_backing_repo` asks it once
+    more as its own backstop. No staging exists yet at any of those
+    points, so the words don't claim any was kept.
+    """
+
+    if default_path is None:
+        return (
+            f"backing source {source} records no [paths] default; a lazy "
+            "seed needs a remote upstream to clone from"
+        )
+    if not _is_remote_path(default_path):
+        return (
+            f"backing source {source} default path {default_path!r} is "
+            "a local path, not a remote; a lazy seed clones the upstream, "
+            "so name a remote there first"
+        )
+    return None
 
 
 def seed_backing_repo(
-    runner: Runner, source: Path, staging: Path, cachepath: Path
+    runner: Runner,
+    source: Path,
+    staging: Path,
+    cachepath: Path,
+    source_default: str | None,
 ) -> None:
     """Lazily clone ``source``'s upstream into ``staging`` (#1804).
 
-    A lazy no-update clone of the source's ``[paths] default`` (never a
-    full local clone of the source), so the seeded backing is megabytes,
-    not the whole store; its ``[remotefilelog] cachepath`` points at the
-    in-image ``cachepath``, written only into the new clone's own hgrc.
-    Refuses when the source records no default, or a local one: there
-    is then nothing remote to be lazy against. Proves the clone stands
-    alone (no shared store, its default is the upstream, never the
-    source checkout, and a standalone log read). The caller owns the
-    staging directory, the atomic rename into place, and reporting.
+    A lazy no-update clone of ``source_default``, the ``[paths]
+    default`` the caller already judged (never a full local clone of
+    the source), so the seeded backing is megabytes, not the whole
+    store; its ``[remotefilelog] cachepath`` points at the in-image
+    ``cachepath``, written only into the new clone's own hgrc. The
+    source itself isn't re-read here: the handler judged its shape
+    and its default under the lock, before it created the cache and
+    the parents or cleaned any staging, so a source that turns local
+    or shared in that window can't cost the operator that staging
+    and then refuse, and the clone runs from exactly the remote the
+    report names. Refuses when no default was judged, or a local
+    one: there is then nothing remote to be lazy against. Proves the
+    clone stands alone (no shared store, its default is the
+    upstream, never the source checkout, and a standalone log read).
+    The caller owns the staging directory, the atomic rename into
+    place, and reporting.
     """
 
-    problem = backing_repo_problem(source)
+    # The backstop, over the judged default alone: the handler judged
+    # the upstream before and under its lock, and this stays for a
+    # direct caller. Asking again is safe only because the answer
+    # comes from the spelling, so it can't have moved since.
+    problem = seed_upstream_problem(source, source_default)
     if problem is not None:
         raise EdenError(problem)
-    source_default_obj = backing_facts(source)["default_path"]
-    source_default = (
-        source_default_obj if isinstance(source_default_obj, str) else None
-    )
-    if source_default is None:
-        raise EdenError(
-            f"backing source {source} records no [paths] default; a lazy "
-            "seed needs a remote upstream to clone from (staging kept "
-            "for inspection)"
-        )
-    if not _is_remote_path(source_default):
-        raise EdenError(
-            f"backing source {source} default path {source_default!r} is "
-            "a local path, not a remote; a lazy seed clones the upstream, "
-            "so name a remote there first (staging kept for inspection)"
-        )
+    assert source_default is not None
     rc, stdout, stderr = runner(
         ["sl", "clone", "-U", source_default, str(staging)]
     )

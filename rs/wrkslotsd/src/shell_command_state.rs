@@ -5,8 +5,13 @@
 //! active record, take the slot type from that record when the caller
 //! didn't name one, require the systemd user D-Bus (the boxed shell must
 //! keep the pane's process ID), then print one quoted line, or the
-//! `{command, slot_path, slot_type, isolation, cwd}` JSON envelope with `--format
-//! json`. The printed line still names the Python `run`/`box` entry
+//! `{command, argv, slot_path, slot_type, isolation, cwd}` JSON envelope with
+//! `--format json` (a coordinator box carries no `slot_type` or `cwd`).
+//! The words are built once and the line is rendered
+//! from them, so `argv` — the same command without the shell's leading
+//! `exec`, ending in the COMMAND a caller can append words after —
+//! can't drift from the line a pane types (#3328). The printed line
+//! still names the Python `run`/`box` entry
 //! (`python3 -I py/wrkslots/__main__.py`), exactly as the Python
 //! edition prints it: `run` and `box` are not ported yet, so the
 //! boxed step stays Python in both editions until they are. The
@@ -233,8 +238,8 @@ fn other_eden_state_dirs(cfg: &crate::active_state::Cfg, own_slot_path: &Path) -
 /// `stored_path`, which looks at the filesystem and refuses a
 /// symlinked component, exactly as Python's `_stored_path` does; the
 /// reference form printed a line the pane's `run` then refused. An
-/// alias goes through `sandbox_state::preflight_checkout_alias`, the
-/// view's own `checkout_alias_bind` judged against the masks the
+/// alias goes through `sandbox_state::preflight_eden_launch`, the
+/// one store-and-alias check judged against the masks the
 /// printed run will apply, never a second copy of the rules here.
 fn shell_launch(
     cfg: &crate::active_state::Cfg,
@@ -268,60 +273,66 @@ fn shell_launch(
         )?),
         None => None,
     };
-    let mut bound = None;
-    if let Some(alias) = alias {
-        // The view carries exactly what `spec_masks` reads, derived
-        // the way Python's `slot_view` derives it: the control
-        // directory, the checkout, its backing store and other slots'
-        // Eden state. The whole view stays the printed run's job
-        // (build cache, Git directories, image state); none of it
-        // reaches a mask.
-        let slot = record
-            .get("slot")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let slot_type = record
-            .get("slot_type")
-            .and_then(Value::as_str)
-            .unwrap_or("agent")
-            .to_owned();
-        let view = crate::sandbox_state::SlotView {
-            state_directory: cfg.control.join("slot-state").join(&slot_type).join(&slot),
-            slot,
-            slot_type,
-            slot_path: slot_path.clone(),
-            git_directories: Vec::new(),
-            control_directory: cfg.control.clone(),
-            representation: "shell-command".to_owned(),
-            project_root: None,
-            coordinator: false,
-            writable: Vec::new(),
-            propagate: Vec::new(),
-            build_cache_root: None,
-            kache: false,
-            kache_wrapper: "kache".to_owned(),
-            kache_store: None,
-            eden_checkout: checkout.clone(),
-            eden_backing: match eden.first() {
-                Some(held) => Some(eden_backing_repository(
-                    held.get("repository")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                )?),
-                None => None,
-            },
-            eden_hidden: if eden.is_empty() {
-                Vec::new()
-            } else {
-                other_eden_state_dirs(cfg, &slot_path)
-            },
-            checkout_alias: Some(PathBuf::from(alias)),
-        };
-        bound = crate::sandbox_state::preflight_checkout_alias(
-            &view, settings, home, mountinfo, "inherit",
-        )?;
-    }
+    // Parsed in every isolation: a cgroup launch binds nothing, but
+    // the printed run still reads this repository, so a relative one
+    // refuses here rather than inside the pane.
+    let backing = match eden.first() {
+        Some(held) => Some(eden_backing_repository(
+            held.get("repository")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?),
+        None => None,
+    };
+    // One helper call, and it only validates: printing a command
+    // doesn't create the cache the printed run will repair. The view
+    // carries exactly what `spec_masks` reads, derived the way
+    // Python's `slot_view` derives it; the whole view stays the
+    // printed run's job (build cache, Git directories, image state),
+    // since none of it reaches a mask.
+    let (eden_backing_writable, eden_cache, eden_problem) =
+        crate::active_state::writable_eden(cfg, backing.as_deref(), false);
+    let slot = record
+        .get("slot")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let slot_type = record
+        .get("slot_type")
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .to_owned();
+    let view = crate::sandbox_state::SlotView {
+        state_directory: cfg.control.join("slot-state").join(&slot_type).join(&slot),
+        slot,
+        slot_type,
+        slot_path: slot_path.clone(),
+        git_directories: Vec::new(),
+        control_directory: cfg.control.clone(),
+        representation: "shell-command".to_owned(),
+        project_root: None,
+        coordinator: false,
+        writable: Vec::new(),
+        propagate: Vec::new(),
+        build_cache_root: None,
+        kache: false,
+        kache_wrapper: "kache".to_owned(),
+        kache_store: None,
+        eden_checkout: checkout.clone(),
+        eden_backing: backing,
+        eden_backing_writable,
+        eden_cache,
+        eden_problem,
+        eden_hidden: if eden.is_empty() || alias.is_none() {
+            Vec::new()
+        } else {
+            other_eden_state_dirs(cfg, &slot_path)
+        },
+        checkout_alias: alias.map(PathBuf::from),
+    };
+    let bound = crate::sandbox_state::preflight_eden_launch(
+        &view, settings, home, mountinfo, "inherit", true,
+    )?;
     let cwd = match bound {
         Some((_, target)) => target,
         None => checkout.clone().unwrap_or_else(|| slot_path.clone()),
@@ -358,6 +369,8 @@ pub(crate) fn shell_command_cli(
     isolation: Option<&str>,
     shell: Option<&str>,
     checkout_alias: Option<&str>,
+    require_in_place: bool,
+    read_write: &[String],
     format_json: bool,
     command: &[String],
     after_separator: &[String],
@@ -381,6 +394,11 @@ pub(crate) fn shell_command_cli(
     }
     if box_mode && slot_type.is_some() {
         return Err("shell-command --slot-type applies to a slot's box, not --box".to_owned());
+    }
+    if box_mode && require_in_place {
+        return Err(
+            "shell-command --require-in-place applies to a slot's box, not --box".to_owned(),
+        );
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
     let mut effective_command: Vec<String> = command.to_vec();
@@ -507,8 +525,9 @@ pub(crate) fn shell_command_cli(
         })
         .unwrap_or_else(|| "/bin/bash".to_owned());
     let python = python_interpreter()?;
+    // No leading "exec": that's the shell's builtin, not a program,
+    // and spawning argv directly is what the field is for.
     let mut argv: Vec<String> = vec![
-        "exec".to_owned(),
         python,
         "-I".to_owned(),
         python_main()?,
@@ -549,6 +568,17 @@ pub(crate) fn shell_command_cli(
         argv.push("--isolation".to_owned());
         argv.push(value.to_owned());
     }
+    // Passed through only when asked, so a caller that asks for
+    // nothing new gets the line it always got, byte for byte.
+    if require_in_place {
+        argv.push("--require-in-place".to_owned());
+    }
+    for path in read_write {
+        argv.push("--read-write".to_owned());
+        argv.push(path.clone());
+    }
+    // The command stays last, behind the one separator, so a caller
+    // spawning argv can append its own launch arguments after it.
     if effective_command.is_empty() {
         let resolved = which(&shell_name)
             .map(|path| realpath(&path))
@@ -560,7 +590,7 @@ pub(crate) fn shell_command_cli(
         argv.push("--".to_owned());
         argv.append(&mut effective_command);
     }
-    let line = crate::unpushed_state::shell_join(&argv[1..]);
+    let line = crate::unpushed_state::shell_join(&argv);
     let line = format!("exec {line}");
     if !format_json {
         return Ok(format!("{line}\n"));
@@ -568,6 +598,7 @@ pub(crate) fn shell_command_cli(
     let payload = if box_mode {
         json!({
             "command": line,
+            "argv": argv,
             "slot_path": box_cwd.as_deref().unwrap_or(&cfg.root).to_string_lossy(),
             "isolation": isolation_out,
             "box": name,
@@ -576,6 +607,7 @@ pub(crate) fn shell_command_cli(
         let (slot_path, checkout, cwd) = launch.expect("a slot launch");
         let mut payload = json!({
             "command": line,
+            "argv": argv,
             "slot_path": slot_path.to_string_lossy(),
             "slot_type": held_slot_type.expect("a slot record"),
             "isolation": isolation_out,
@@ -694,13 +726,34 @@ mod validate_root_tests {
             std::fs::create_dir_all(&path).unwrap();
             path
         };
+        // Each case names the root that's supposed to refuse it, so
+        // a guard that stopped reading one of them can't hide behind
+        // a neighbouring overlap.
         let masked = [
-            empty(backing.join("alias")),
-            empty(cfg.control.join("slot-state/alias")),
-            empty(home.join("private-thing/alias")),
-            empty(home.join("local/.eden/alias")),
-            empty(root.join("worktrees/other/.eden-state/alias")),
-            backing.parent().unwrap().to_path_buf(),
+            (
+                empty(backing.join("alias")),
+                "must not overlap the Eden backing",
+            ),
+            (
+                empty(cfg.control.join("slot-state/alias")),
+                "must not overlap the masked path",
+            ),
+            (
+                empty(home.join("private-thing/alias")),
+                "must not overlap the masked path",
+            ),
+            (
+                empty(home.join("local/.eden/alias")),
+                "must not overlap the masked path",
+            ),
+            (
+                empty(root.join("worktrees/other/.eden-state/alias")),
+                "must not overlap the masked path",
+            ),
+            (
+                backing.parent().unwrap().to_path_buf(),
+                "must not overlap the Eden backing",
+            ),
         ];
         let nonempty = empty(base.join("nonempty"));
         std::fs::write(nonempty.join("file"), "x\n").unwrap();
@@ -739,7 +792,7 @@ mod validate_root_tests {
                 &eden,
                 "userns",
                 Some(format!("/{}", backing.join("alias").display())),
-                "masked path",
+                "must not overlap the Eden backing",
             ),
             (
                 &eden,
@@ -774,7 +827,7 @@ mod validate_root_tests {
                         .to_string_lossy()
                         .into_owned(),
                 ),
-                "masked path",
+                "must not overlap the Eden backing",
             ),
             (
                 &eden,
@@ -809,12 +862,12 @@ mod validate_root_tests {
         ];
         // The view masks last, so each of these would lose its bind and
         // the lane's chdir would fail inside the pane.
-        for path in &masked {
+        for (path, message) in &masked {
             cases.push((
                 &eden,
                 "userns",
                 Some(path.to_string_lossy().into_owned()),
-                "masked path",
+                message,
             ));
         }
         assert!(!Path::new("/wrkslots-alias-missing-3195").exists());
@@ -844,5 +897,294 @@ mod validate_root_tests {
         let error = launch(&eden, "cgroup", None).expect_err("symlinked mount refuses");
         assert!(error.contains("crosses a symlink"), "{error}");
         let _ = std::fs::remove_dir_all(&base);
+    }
+    const EDEN_STORE_DRIVER: &str = r####"import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["WRKSLOTS_PY_ROOT"])
+from wrkslots import cli, imagecmd, worktreesimage
+root, recorded, suffix, state = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+config = cli.Config(config_path=root / ".wrkslots.yml", root=root, worktrees=root / "worktrees", control=root / "worktrees", machine="node-a", default_remote="origin", default_landed_ref="refs/remotes/origin/main", heartbeat_ttl_seconds=60, liveness_command=root / "live.py", worktrees_image=worktreesimage.WorktreesImageSettings(relative_path="worktrees.img", size_bytes=1024**3, eden_backing_repos=(worktreesimage.EdenBacking("repo", suffix),)), worktrees_image_state=state)
+writable, cache, problem = imagecmd._writable_eden(config, recorded, repair=False)
+print(json.dumps([writable, str(cache) if cache is not None else None, problem]))
+"####;
+
+    /// #1567: the configured store, in every shape the reviews drove
+    /// by hand, through the real `shell_launch`. The resolved
+    /// spellings are the point -- a link recorded by its resolved
+    /// name and a missing store behind a linked root both have real
+    /// directories at every recorded leaf, so only the lexical walk
+    /// in `writable_eden` refuses them, in Python's words.
+    #[test]
+    fn eden_in_image_store_matrix() {
+        use std::os::unix::fs::PermissionsExt;
+        // (case, the problem a writable view reports, or "")
+        let cases: [(&str, &str); 20] = [
+            ("healthy", ""),
+            ("missing-cache", ""),
+            ("host-backing", ""),
+            ("unconfigured-sibling", ""),
+            ("linked-cache", "Eden cache"),
+            ("broken-cache", "[Errno 17] File exists"),
+            ("file-cache", "[Errno 17] File exists"),
+            ("missing-backing", "Eden backing"),
+            ("linked-backing", "Eden backing"),
+            ("file-backing", "Eden backing"),
+            ("linked-root", "Eden backing root"),
+            ("linked-root-missing", "Eden backing root"),
+            ("linked-image-mount", "image mount"),
+            ("unmounted", "worktrees image is not-mounted"),
+            ("readonly-backing", "is not writable"),
+            ("readonly-cache", "Eden cache"),
+            (
+                "readonly-mount-missing-cache",
+                "[Errno 13] Permission denied",
+            ),
+            ("internal-link", "Eden backing"),
+            ("nested-internal", "Eden backing"),
+            ("relative-repo", "canonical absolute path"),
+        ];
+        for (case, problem) in cases {
+            let base = std::env::temp_dir()
+                .join(format!("wrkslots-eden-1567-{}-{case}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            std::fs::create_dir_all(&base).unwrap();
+            let base = base.canonicalize().unwrap();
+            let root = base.join("project");
+            let mounts = base.join("mounts");
+            let mount = mounts.join("agent/lane-a");
+            let img = root.join("worktrees/.slots-image");
+            let backing_root = img.join(".eden-backing");
+            let repo = backing_root.join("repo");
+            let cache = img.join(".hgcache");
+            let home = base.join("home");
+            let alias = base.join("checkout");
+            for dir in [
+                &mount,
+                &home,
+                &alias,
+                &root.join("worktrees/lane-a/.eden-state"),
+            ] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let mut state = "mounted";
+            let mut repository = repo.clone();
+            match case {
+                "linked-root" => {
+                    std::fs::create_dir_all(base.join("hostroot/repo")).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                    std::os::unix::fs::symlink(base.join("hostroot"), &backing_root).unwrap();
+                    repository = base.join("hostroot/repo");
+                }
+                "linked-root-missing" => {
+                    std::fs::create_dir_all(base.join("hostroot")).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                    std::os::unix::fs::symlink(base.join("hostroot"), &backing_root).unwrap();
+                    repository = base.join("hostroot/repo");
+                }
+                "linked-image-mount" => {
+                    std::fs::create_dir_all(base.join("hostimg/.eden-backing/repo")).unwrap();
+                    std::fs::create_dir_all(base.join("hostimg/.hgcache")).unwrap();
+                    std::fs::create_dir_all(root.join("worktrees")).unwrap();
+                    std::os::unix::fs::symlink(base.join("hostimg"), &img).unwrap();
+                }
+                _ => {
+                    std::fs::create_dir_all(&repo).unwrap();
+                    std::fs::create_dir_all(&cache).unwrap();
+                }
+            }
+            match case {
+                "linked-cache" => {
+                    std::fs::remove_dir(&cache).unwrap();
+                    std::fs::create_dir_all(base.join("host")).unwrap();
+                    std::os::unix::fs::symlink(base.join("host"), &cache).unwrap();
+                }
+                "broken-cache" => {
+                    std::fs::remove_dir(&cache).unwrap();
+                    std::os::unix::fs::symlink(base.join("gone"), &cache).unwrap();
+                }
+                "file-cache" => {
+                    std::fs::remove_dir(&cache).unwrap();
+                    std::fs::write(&cache, "x").unwrap();
+                }
+                "missing-cache" => std::fs::remove_dir(&cache).unwrap(),
+                "missing-backing" => std::fs::remove_dir(&repo).unwrap(),
+                "linked-backing" => {
+                    std::fs::remove_dir(&repo).unwrap();
+                    std::fs::create_dir_all(base.join("host")).unwrap();
+                    std::os::unix::fs::symlink(base.join("host"), &repo).unwrap();
+                }
+                "file-backing" => {
+                    std::fs::remove_dir(&repo).unwrap();
+                    std::fs::write(&repo, "x").unwrap();
+                }
+                "unmounted" => state = "not-mounted",
+                "readonly-backing" => {
+                    std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o555)).unwrap()
+                }
+                "readonly-cache" => {
+                    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o555))
+                        .unwrap()
+                }
+                "readonly-mount-missing-cache" => {
+                    std::fs::remove_dir(&cache).unwrap();
+                    std::fs::set_permissions(&img, std::fs::Permissions::from_mode(0o555)).unwrap();
+                }
+                "internal-link" => {
+                    std::fs::remove_dir(&repo).unwrap();
+                    std::fs::create_dir_all(backing_root.join("other")).unwrap();
+                    std::os::unix::fs::symlink(backing_root.join("other"), &repo).unwrap();
+                    repository = backing_root.join("other");
+                }
+                "nested-internal" => {
+                    std::fs::remove_dir(&repo).unwrap();
+                    std::fs::create_dir_all(backing_root.join("other/repo")).unwrap();
+                    std::os::unix::fs::symlink(
+                        backing_root.join("other"),
+                        backing_root.join("team"),
+                    )
+                    .unwrap();
+                    repository = backing_root.join("other/repo");
+                }
+                "host-backing" => {
+                    std::fs::create_dir_all(base.join("hostrepo")).unwrap();
+                    std::fs::remove_dir(&cache).unwrap();
+                    std::os::unix::fs::symlink(base.join("hostrepo"), &cache).unwrap();
+                    repository = base.join("hostrepo");
+                }
+                "unconfigured-sibling" => {
+                    std::fs::create_dir_all(backing_root.join("sibling")).unwrap();
+                    std::fs::remove_dir(&cache).unwrap();
+                    repository = backing_root.join("sibling");
+                }
+                _ => {}
+            }
+            if case.starts_with("readonly")
+                && rustix::fs::access(
+                    if case == "readonly-cache" {
+                        &cache
+                    } else if case == "readonly-backing" {
+                        &repo
+                    } else {
+                        &img
+                    },
+                    rustix::fs::Access::WRITE_OK,
+                )
+                .is_ok()
+            {
+                // Root writes through 0o555, so the shape isn't
+                // read-only for this process at all.
+                for path in [&repo, &cache, &img] {
+                    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+                }
+                let _ = std::fs::remove_dir_all(&base);
+                continue;
+            }
+            let mut cfg = crate::active_state::test_cfg(root.clone());
+            cfg.eden_mount_root = Some(mounts);
+            cfg.eden_backing_root = Some(backing_root.clone());
+            cfg.eden_backing_paths = vec![if case == "nested-internal" {
+                backing_root.join("team/repo")
+            } else {
+                repo.clone()
+            }];
+            cfg.worktrees_image_state = state.to_owned();
+            let repository_text = if case == "relative-repo" {
+                "relative/repo".to_owned()
+            } else {
+                repository.to_string_lossy().into_owned()
+            };
+            let record = json!({"slot": "lane-a", "slot_type": "agent", "checkouts": [
+                {"name": "main", "vcs": "eden", "path": mount.to_string_lossy(),
+                 "repository": repository_text}]});
+            // The helper's own answer carries the flag, so a bad store
+            // is never writable and a healthy one names its cache.
+            if case != "relative-repo" {
+                let (writable, held_cache, held_problem) =
+                    crate::active_state::writable_eden(&cfg, Some(&repository), false);
+                assert_eq!(held_cache.as_deref(), Some(cache.as_path()), "{case}");
+                assert_eq!(
+                    writable,
+                    problem.is_empty() && case != "host-backing" && case != "unconfigured-sibling",
+                    "{case}: {held_problem:?}"
+                );
+                assert_eq!(held_problem.is_some(), !problem.is_empty(), "{case}");
+                // The same fixture through Python's helper, whole:
+                // substrings here wouldn't notice the mounted wording,
+                // its quoting or the named path drifting apart, and a
+                // CLI differential can't mount btrfs to see it either.
+                let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .and_then(|path| path.parent())
+                    .expect("repo root")
+                    .to_path_buf();
+                let output = Command::new("python3")
+                    .arg("-c")
+                    .arg(EDEN_STORE_DRIVER)
+                    .arg(&root)
+                    .arg(&repository)
+                    .arg(if case == "nested-internal" {
+                        "team/repo"
+                    } else {
+                        "repo"
+                    })
+                    .arg(state)
+                    .env("WRKSLOTS_PY_ROOT", repo_root.join("py"))
+                    .output()
+                    .expect("python helper runs");
+                assert!(output.status.success(), "{case}: {:?}", output.stderr);
+                let python: Value = serde_json::from_slice(&output.stdout).expect("python answer");
+                assert_eq!(
+                    python,
+                    json!([
+                        writable,
+                        held_cache.map(|path| path.to_string_lossy().into_owned()),
+                        held_problem
+                    ]),
+                    "{case}"
+                );
+            }
+            for isolation in ["userns", "cgroup", "root"] {
+                for given in [None, alias.to_str()] {
+                    let cache_before = std::fs::symlink_metadata(&cache).is_ok();
+                    let mut settings = crate::sandbox_state::settings_from_obj(&json!({})).unwrap();
+                    settings.isolation = isolation.to_owned();
+                    let out = shell_launch(&cfg, &record, &settings, &home, None, given);
+                    assert_eq!(
+                        std::fs::symlink_metadata(&cache).is_ok(),
+                        cache_before,
+                        "{case} {isolation} {given:?}: printing created the cache"
+                    );
+                    if case == "relative-repo" {
+                        let error = out.expect_err("a relative repository refuses everywhere");
+                        assert!(error.contains(problem), "{case} {isolation}: {error}");
+                    } else if isolation == "cgroup" && given.is_some() {
+                        let error = out.expect_err("a cgroup alias has no view to bind in");
+                        assert!(
+                            error.contains("needs a file-system view"),
+                            "{case} {isolation}: {error}"
+                        );
+                    } else if problem.is_empty() || isolation == "cgroup" {
+                        out.unwrap_or_else(|error| panic!("{case} {isolation} {given:?}: {error}"));
+                    } else {
+                        let error = out.expect_err("a bad configured store refuses");
+                        assert!(error.contains(problem), "{case} {isolation}: {error}");
+                        if matches!(case, "internal-link" | "nested-internal") {
+                            // The lexical path is the one named, never
+                            // the resolved name the record carried.
+                            assert!(
+                                error.contains(
+                                    &cfg.eden_backing_paths[0].to_string_lossy().into_owned()
+                                ),
+                                "{case}: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+            for path in [&repo, &cache, &img] {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 }

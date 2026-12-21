@@ -52,6 +52,8 @@ _DIRTY = {
     "KACHE_RUSTC_PATH_NORMALIZE": "1",
     "KACHE_SOME_FUTURE_KNOB": "1",
     "WRKSLOTS_BUCK_OUT_ROOT": "/stale/buck-out",
+    "WRKSLOTS_BUILD_CACHE_ROOT": "/stale/cache",
+    "CARGO_TARGET_DIR": "/stale/cache/cargo",
     "KEEP": "yes",
 }
 
@@ -414,19 +416,26 @@ def test_child_environment_exports(tmp_path: Path) -> None:
     # coordinator box -- pops the inherited wrapper instead of merely
     # not setting one. (Daemon-inactive never reaches a view with
     # kache set; that path is covered through slot_view above.)
-    # The buck-out root follows the cache root alone: still this
+    # Every build-cache root follows the cache root alone: still this
     # slot's when kache is off/storeless, absent with no cache root
     # and in a coordinator box (even one carrying a root), never the
-    # stale inherited value.
-    for inactive, buck_out in (
-        (dataclasses.replace(view, kache=False), str(root / "buck-out")),
-        (dataclasses.replace(view, kache_store=None), str(root / "buck-out")),
-        (dataclasses.replace(view, build_cache_root=None), None),
-        (dataclasses.replace(view, coordinator=True), None),
+    # stale inherited value. The buck-out root got that in #2973 and
+    # the other two in #3328, when a lane whose slot had no root of
+    # its own turned out to keep building into another slot's.
+    roots = {
+        "WRKSLOTS_BUILD_CACHE_ROOT": str(root),
+        "CARGO_TARGET_DIR": str(root / "cargo"),
+        "WRKSLOTS_BUCK_OUT_ROOT": str(root / "buck-out"),
+    }
+    for inactive, expected_roots in (
+        (dataclasses.replace(view, kache=False), roots),
+        (dataclasses.replace(view, kache_store=None), roots),
+        (dataclasses.replace(view, build_cache_root=None), {}),
+        (dataclasses.replace(view, coordinator=True), {}),
     ):
         env = sandbox.child_environment(inactive, sandbox.SandboxSettings(), dict(_DIRTY))
         assert _wrapper_vars(env) == {}, inactive
-        assert env.get("WRKSLOTS_BUCK_OUT_ROOT") == buck_out, inactive
+        assert {key: env[key] for key in roots if key in env} == expected_roots, inactive
         assert env["KEEP"] == "yes"
     # Order, pinned: settings.env is applied last, so
     # configuration.sandbox.env (and --env, merged into it) may re-add
@@ -438,6 +447,8 @@ def test_child_environment_exports(tmp_path: Path) -> None:
                 "RUSTC_WRAPPER": "my-wrapper",
                 "KACHE_CACHE_DIR": "/deliberate",
                 "WRKSLOTS_BUCK_OUT_ROOT": "/deliberate-buck-out",
+                "WRKSLOTS_BUILD_CACHE_ROOT": "/deliberate-cache",
+                "CARGO_TARGET_DIR": "/deliberate-cargo",
             }
         }
     )
@@ -448,10 +459,21 @@ def test_child_environment_exports(tmp_path: Path) -> None:
         "KACHE_CACHE_DIR": "/deliberate",
     }
     assert env["WRKSLOTS_BUCK_OUT_ROOT"] == "/deliberate-buck-out"
+    assert env["WRKSLOTS_BUILD_CACHE_ROOT"] == "/deliberate-cache"
+    assert env["CARGO_TARGET_DIR"] == "/deliberate-cargo"
     env = sandbox.child_environment(view, deliberate, dict(_DIRTY))
     assert env["RUSTC_WRAPPER"] == "my-wrapper"
     assert env["KACHE_CACHE_DIR"] == "/deliberate"
     assert env["WRKSLOTS_BUCK_OUT_ROOT"] == "/deliberate-buck-out"
+    assert env["WRKSLOTS_BUILD_CACHE_ROOT"] == "/deliberate-cache"
+    assert env["CARGO_TARGET_DIR"] == "/deliberate-cargo"
+    # And a slot with no root at all may still be given one by name:
+    # only inheritance is refused, never a configured choice.
+    env = sandbox.child_environment(
+        dataclasses.replace(view, build_cache_root=None), deliberate, dict(_DIRTY)
+    )
+    assert env["WRKSLOTS_BUILD_CACHE_ROOT"] == "/deliberate-cache"
+    assert env["CARGO_TARGET_DIR"] == "/deliberate-cargo"
 
 
 def test_status_reports_root(tmp_path: Path) -> None:

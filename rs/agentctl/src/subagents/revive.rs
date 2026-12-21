@@ -2582,16 +2582,33 @@ fn fresh_selector(harness: &str, arguments: Vec<String>, session: &str) -> Resul
 /// The project's configured wrkslots, unless `AGENTCTL_WRKSLOTS_BIN` already names one:
 /// the `wrkslots` key of profiles.json, else the team folder's `bin/wrkslots` (#742).
 /// PATH is never consulted: a non-login shell's PATH silently hung restore for 300 s.
+///
+/// A nonempty variable blocks this entirely, even one that resolves to
+/// nothing. A bare `AGENTCTL_WRKSLOTS_BIN=wrkslots` is a caller naming a
+/// slot manager agentctl won't look up, and answering with the team's
+/// copy instead would run a manager nobody asked for while the warning
+/// claimed the variable was ignored.
 pub(super) fn configured_wrkslots(registry: &Path) -> Result<Option<PathBuf>> {
     if std::env::var_os(WRKSLOTS_BIN_ENV).is_some_and(|value| !value.is_empty()) {
         return Ok(None);
     }
     if let Some(configured) = crate::profiles::wrkslots_for_registry(registry)? {
-        return Ok(Some(PathBuf::from(configured)));
+        // profiles.json already requires an absolute path, so the
+        // directory goes unused; the spelling still comes back through
+        // the one helper, with `.` dropped and `..` kept.
+        return Ok(Some(crate::units::absolute_from(
+            Path::new("/"),
+            Path::new(&configured),
+        )));
     }
+    // The team folder is only as absolute as the registry it came from,
+    // and a registry is routinely spelled `.agentctl`. The slot manager
+    // runs in the project directory, so a `bin/wrkslots` judged there
+    // names the project's copy rather than the team's.
     let team = registry
         .parent()
-        .map(|root| root.join("bin").join("wrkslots"));
+        .map(|root| root.join("bin").join("wrkslots"))
+        .and_then(|candidate| crate::units::absolute_from_current_dir(&candidate));
     Ok(team.filter(|candidate| fs::metadata(candidate).is_ok_and(|metadata| metadata.is_file())))
 }
 
@@ -3086,7 +3103,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         extras.drain(..effort.len());
         if let Some(profile_name) = record.profile.as_deref() {
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             let profile = profiles
                 .get(profile_name)
@@ -3131,7 +3148,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // on a policy relaunch (a spec relaunch already replays the
         // rendered arguments from the record).
         if let Some(profile_name) = record.profile.as_deref() {
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             if profiles
                 .get(profile_name)
@@ -3146,7 +3163,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         // Strict-MCP rendering (#2558): from the current profile, never doubled.
         if let Some(profile_name) = record.profile.as_deref() {
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             if let Some(path) = profiles
                 .get(profile_name)
@@ -3242,7 +3259,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "recorded environment cannot be replayed safely without its launch profile",
                 ));
             };
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             let profile = profiles
                 .get(profile_name)
@@ -3316,11 +3333,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             crate::profiles::require_permission_bypass(&label, &record.harness, &arguments)?;
         }
         {
-            let (registry_required, selected, profiles) = crate::profiles::required_env_for_launch(
-                &cwd,
-                &self.registry,
-                record.profile.as_deref(),
-            )?;
+            let root = self.configuration_root_for_record(record, true)?;
+            let (registry_required, selected, profiles) =
+                crate::profiles::required_env_at(&root, record.profile.as_deref())?;
             crate::profiles::check_required_env(
                 &record.harness,
                 &crate::profiles::effective_environment(&options.environment),
@@ -3387,6 +3402,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 executable: slot_executable,
                 write_sandbox: false,
                 checkout_alias: None,
+                derived_slot_path: None,
             })
         } else {
             None
@@ -4377,11 +4393,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if !crate::client::muse_hooks_trust_dialog(&screen) {
             return Ok(());
         }
-        let (decision, source) = crate::profiles::hooks_trust_policy(
-            std::path::Path::new(&candidate.cwd),
-            &self.registry,
-            candidate.profile.as_deref(),
-        )?;
+        let (decision, source) = self.hooks_trust_policy_for(candidate)?;
         let Some(count) = self.client.answer_hooks_trust_dialog(pane, &decision)? else {
             return Err(fail(format!(
                 "revive candidate {}'s hooks dialog changed before it could be answered; nothing was confirmed",
@@ -4700,25 +4712,43 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Slot ownership for a live-skip plan (#1130 restore-slot-rebind): read
-    /// the slot's status row and compare its owner pid with the pinned live
-    /// harness pid. `None` when the record names no slot; otherwise
-    /// `"already-owned"` when they match, or `{"owed": ...}` with the rebind
-    /// remedy. This never transfers over a live harness — only the
-    /// `finish_revive` path, behind its death proof, rebinds — and a status
-    /// read mutates nothing, so an already-owned slot needs no new write.
-    fn live_slot_owner(&self, record: &AgentRecord) -> Option<Value> {
+    /// the slot's status row through the record's own manager and ask
+    /// whether wrkslots judges the live harness its live owner
+    /// generation, since a reused pid matches a dead owner exactly.
+    /// A pane lane's pin names that harness, since the plan
+    /// just proved the pinned process alive; a headless lane's doesn't,
+    /// because only a spawn rewrites the pin and a wrapper in backoff
+    /// still pins the harness that died into it. `wrapper_child` carries
+    /// what the wrapper names as its child instead, and a wrapper naming
+    /// no child owes the bind its next spawn makes. `None` when the record
+    /// names no slot; otherwise `"already-owned"` when they match, or
+    /// `{"owed": ...}`. This never transfers over a live harness — only
+    /// the `finish_revive` path, behind its death proof, rebinds — and a
+    /// status read mutates nothing, so an already-owned slot needs no new
+    /// write.
+    fn live_slot_owner(&self, record: &AgentRecord, wrapper_child: Option<u64>) -> Option<Value> {
         let slot = record.slot.as_deref()?;
         let owed = |reason: String| {
             Some(json!({"owed": format!(
                 "{reason}; run `agentctl rebind-slot {}`", record.name
             )}))
         };
-        let Some(pid) = record
-            .harness_identity
-            .as_ref()
-            .or(record.custom_process_identity.as_ref())
-            .map(|identity| identity.pid)
-        else {
+        if record.is_headless() && wrapper_child.is_none() {
+            // No rebind remedy: `rebind-slot` binds the pin, and the
+            // pin is the harness that just died.
+            return Some(json!({"owed": format!(
+                "slot {slot} has no live owner to verify: the wrapper names no harness \
+                 child, so it's still starting or waiting out a restart backoff, and it \
+                 binds the slot as it spawns one"
+            )}));
+        }
+        let Some(pid) = wrapper_child.or_else(|| {
+            record
+                .harness_identity
+                .as_ref()
+                .or(record.custom_process_identity.as_ref())
+                .map(|identity| identity.pid)
+        }) else {
             return owed(format!(
                 "slot {slot} ownership is unverified: the live harness has no pinned process"
             ));
@@ -4728,10 +4758,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "slot {slot} ownership is unverified: the record names no slot project"
             ));
         };
-        let Some(wrkslots) = project_wrkslots(&self.registry) else {
-            return owed(format!(
-                "slot {slot} ownership is unverified: no wrkslots found"
-            ));
+        let wrkslots = match self.record_slot_wrkslots(record) {
+            Ok(Some(wrkslots)) => wrkslots,
+            Ok(None) => {
+                return owed(format!(
+                    "slot {slot} ownership is unverified: no wrkslots found"
+                ));
+            }
+            // A pin that isn't a manager leaves ownership unverified
+            // by name; asking the project instead could answer for a
+            // different slot that happens to share this name.
+            Err(error) => return owed(format!("slot {slot} ownership is unverified: {error}")),
         };
         match crate::restore::slot_row(
             &crate::restore::SystemHost,
@@ -4739,7 +4776,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Path::new(project),
             slot,
         ) {
-            Ok(row) if row["owner"]["pid"].as_u64() == Some(pid) => Some(json!("already-owned")),
+            Ok(row) if crate::restore::slot_owned_by(&row, pid) => Some(json!("already-owned")),
+            Ok(row) if row["owner"]["pid"].as_u64() == Some(pid) => owed(format!(
+                "slot {slot} still names pid {pid}, but wrkslots doesn't judge that owner \
+                 generation live (owner_state {}), so the pid match alone doesn't prove \
+                 the live harness owns it",
+                crate::restore::slot_owner_state(&row)
+            )),
             Ok(row) => owed(format!(
                 "slot {slot} is owned by {}, not by the live harness pid {pid}",
                 row["owner"]["pid"]
@@ -5182,7 +5225,126 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Checked where it sits (#1603 agentctl-orphaned-harness), before
         // the dry-run answer and before the rename: a disagreement must
         // not restore the record and mark it running first.
-        refuse_session_disagreement(&read_record_at(&archived, agent_name)?.1, "revive")?;
+        let stored = read_record_at(&archived, agent_name)?.1;
+        refuse_session_disagreement(&stored, "revive")?;
+        // A headless lane is judged whole where it sits (#3328), for the
+        // same reason and one more: this path used to rename the record
+        // back, mark it running, and only then learn that no revive
+        // existed for it, which left a dead running record behind a
+        // refusal. A marker, a held lock, a moved slot, a replaced
+        // token or a pending pane journal now refuses before the rename,
+        // and a dry run says the same thing the real one would.
+        if stored.is_headless() {
+            // The checks the live revive makes first, made here too,
+            // because this path now renames and launches itself rather
+            // than handing a restored record to `revive` afterwards.
+            name(agent_name)?;
+            if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
+                return Err(fail("startup timeout must be between 0 and 300 seconds"));
+            }
+            if expected_token.is_some_and(|value| !expected_token_valid(value)) {
+                return Err(fail("expected-token is invalid"));
+            }
+            agent::validate_private_directory(&self.registry, "agent registry", false)?;
+            // A real revive takes the lifecycle lock before it judges
+            // anything (#3328 review), and keeps it through the rename
+            // and into the launch. Judging first left a window in which
+            // a start, a stop or the same archived revive could put a
+            // live record back under this name, and the rename would
+            // then land on top of whatever they made. A dry run takes
+            // no lock, as the live plan doesn't: it says what the real
+            // one would judge, without making anybody wait for it.
+            let held = if dry_run {
+                None
+            } else {
+                let lock = self.lock(agent_name)?;
+                if self.read_record(agent_name).is_ok() {
+                    // Somebody restored or started this name while the
+                    // lock was waited for, so the live record wins, as
+                    // it does at the top of this function.
+                    drop(lock);
+                    return self.revive(agent_name, dry_run, expected_token, startup_timeout);
+                }
+                self.refuse_live_alias(agent_name)?;
+                Some(lock)
+            };
+            // Read where it sits again under the lock: the copy above
+            // only settled which branch this is, and an archive another
+            // operation rewrote meanwhile must be judged as it stands.
+            let stored = if held.is_some() {
+                let stored = read_record_at(&archived, agent_name)?.1;
+                if !stored.is_headless() {
+                    return Err(fail(format!(
+                        "archived agent {agent_name:?} changed meanwhile; run the revive again"
+                    )));
+                }
+                refuse_session_disagreement(&stored, "revive")?;
+                stored
+            } else {
+                stored
+            };
+            if expected_token.is_some_and(|value| !token_matches(value, &stored.token)) {
+                return Err(fail("agent was replaced before revive"));
+            }
+            let mut running = stored.clone();
+            running.lifecycle = "running".to_owned();
+            // The journal first, as the live revive asks it: that check
+            // living only there left this path renaming the record back
+            // and marking it running before it met the refusal.
+            let blocked = match self.pane_journal_block(agent_name)? {
+                Some(reason) => Some(reason),
+                None => match self.headless_revive_state(&running, &archived, None, false) {
+                    super::headless::WrapperState::Dead => None,
+                    super::headless::WrapperState::Alive(_) => Some(format!(
+                        "a wrapper still answers for the archived headless agent {agent_name:?}; \
+                         refusing to rename its record back beside a live wrapper"
+                    )),
+                    super::headless::WrapperState::Blocked(reason) => Some(reason),
+                },
+            };
+            if let Some(reason) = blocked {
+                return if dry_run {
+                    Ok(
+                        json!({"name": agent_name, "archived": archived, "action": "blocked",
+                              "reason": reason, "slot": stored.slot,
+                              "native_session": Self::headless_plan_session(&stored)}),
+                    )
+                } else {
+                    Err(fail(reason))
+                };
+            }
+            if dry_run {
+                return Ok(
+                    json!({"name": agent_name, "archived": archived, "action": "revive",
+                    "slot": stored.slot,
+                    "native_session": Self::headless_plan_session(&stored),
+                    "detail": "archived headless record would be restored and its wrapper relaunched in place"}),
+                );
+            }
+            // The rename, the running mark and the launch all happen
+            // under the lock the judgement was made under, and the
+            // live revive judges the restored record once more before
+            // it launches, so nothing here trusts a stale directory.
+            let destination = self.directory(agent_name)?;
+            fs::rename(&archived, &destination).map_err(|e| fail(e.to_string()))?;
+            let mut record = self.read_record(agent_name)?;
+            record.lifecycle = "running".to_owned();
+            self.save(&record)?;
+            // Reviving an archived record is an explicit start: a stop
+            // recorded before the retire that archived it must not make
+            // the revived wrapper exit at once (#2695).
+            crate::headless::control::clear_stop_marker(&destination)
+                .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
+            return self.revive_headless(
+                agent_name,
+                false,
+                expected_token,
+                false,
+                None,
+                false,
+                held,
+            );
+        }
         if dry_run {
             return Ok(
                 json!({"name": agent_name, "archived": archived, "action": "revive",
@@ -5639,9 +5801,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         profile_name: &str,
         distinct: bool,
     ) -> Result<crate::profiles::LaunchProfile> {
-        let cwd = fs::canonicalize(&record.cwd)
+        fs::canonicalize(&record.cwd)
             .map_err(|_| fail("recorded starting directory is unavailable"))?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let root = self.configuration_root_for_record(record, false)?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
         let profile = profiles
             .get(profile_name)
@@ -6053,7 +6215,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map(PathBuf::from)
             .or_else(|| discovered_slot_project(Path::new(&record.cwd)))
             .ok_or_else(|| fail(format!("slot {slot} has no project root to recycle in")))?;
-        let executable = project_wrkslots(&self.registry)
+        let executable = self
+            .record_slot_wrkslots(record)?
             .ok_or_else(|| fail("no wrkslots found to recycle the slot"))?;
         // A local status read, never slot-blockers: that command fetches,
         // and recycle does no network (#3137). The shared helper spells
@@ -8393,6 +8556,366 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(result)
     }
 
+    /// The recorded wrapper session of a headless record, in the plan's
+    /// native-session vocabulary. The record's own conversation fields
+    /// stand empty for a headless lane, so a plan that read only those
+    /// would name no session at all.
+    fn headless_plan_session(record: &AgentRecord) -> Option<NativeSession> {
+        record
+            .headless_session()
+            .ok()
+            .map(|session| NativeSession::new(&record.harness, &session, "asserted"))
+    }
+
+    /// What `run-headless` would refuse about `record`, asked before a
+    /// launch exists so a dry run and a restore plan say it by name.
+    ///
+    /// This is deliberately not a second copy of the wrapper's launch:
+    /// declared arguments, masked paths, session writers and the box
+    /// itself stay `run-headless`'s to render and judge on every start.
+    /// What's judged here is what makes a relaunch the wrong answer
+    /// altogether — a harness this build can't drive, a conversation
+    /// the record doesn't settle, a lane somebody else is mid-operation
+    /// on, a harness still running without its wrapper — plus the slot,
+    /// re-proved through the slot manager exactly as the wrapper will
+    /// re-prove it, so a moved mount refuses the plan rather than
+    /// killing a unit.
+    fn preflight_headless_revive(
+        &self,
+        record: &AgentRecord,
+        planned: Option<&str>,
+        own_journal: bool,
+    ) -> Result<()> {
+        if let Some(refusal) = headless_refusal(&record.harness) {
+            return Err(fail(refusal));
+        }
+        // A fresh mark names a conversation a pane candidate would
+        // start on. Nothing headless reads it, so honouring the revive
+        // would relaunch the old session and call it fresh.
+        if fresh_revive(record).is_some() {
+            return Err(fail(format!(
+                "headless agent {:?} carries a fresh-revive mark, which no wrapper launch \
+                 reads; a headless lane moves to a fresh session with `agentctl turnover {}`",
+                record.name, record.name
+            )));
+        }
+        refuse_session_disagreement(record, "revive")?;
+        let session = record.headless_session()?;
+        if let Some(planned) = planned.filter(|planned| *planned != session) {
+            return Err(fail(format!(
+                "refusing to revive {:?} on session {session:?}: its restart planned \
+                 {planned:?} before the exit, and agentctl will not choose another \
+                 conversation",
+                record.name
+            )));
+        }
+        if !own_journal {
+            self.refuse_switch_journal(record, "a bare revive")?;
+        }
+        if record.reasoning_effort.is_none() {
+            return Err(fail(format!(
+                "no reasoning effort declared for headless agent {:?}: record one with \
+                 agentctl set-effort {} LEVEL",
+                record.name, record.name
+            )));
+        }
+        if !Path::new(&record.cwd).is_dir() {
+            return Err(fail(format!(
+                "the recorded starting directory {} of {:?} is unavailable",
+                record.cwd, record.name
+            )));
+        }
+        // The wrapper refuses a second writer on its session anyway;
+        // saying so here keeps a live orphan harness from reading as a
+        // wrapper that died on launch.
+        if let Some(identity) = record
+            .harness_identity
+            .as_ref()
+            .filter(|identity| self.client.process_liveness(identity) == ProcessLiveness::Alive)
+        {
+            return Err(fail(format!(
+                "the harness a previous wrapper of {:?} started (pid {}) is still running \
+                 without its wrapper; stop it before reviving another on the same session",
+                record.name, identity.pid
+            )));
+        }
+        self.prove_recorded_headless_slot(record)
+    }
+
+    /// The wrapper state a revive may act on (#3328).
+    ///
+    /// `wrapper_state_at` refuses a wrapper serving another session,
+    /// but only when both sides name one, so an answer naming no
+    /// session — or a record that hasn't got a usable one — read as
+    /// alive with nothing tying the socket to this lane. Alive here
+    /// needs the agreement itself.
+    fn judged_wrapper_state(
+        record: &AgentRecord,
+        directory: &Path,
+    ) -> super::headless::WrapperState {
+        use super::headless::WrapperState;
+        match super::headless::wrapper_state_at(record, directory) {
+            WrapperState::Alive(answer) => {
+                let recorded = record.headless_session().ok();
+                if recorded.is_some() && answer["session"].as_str() == recorded.as_deref() {
+                    WrapperState::Alive(answer)
+                } else {
+                    WrapperState::Blocked(format!(
+                        "something answers the control socket of {:?} without agreeing on \
+                         its session (the record names {}, the answer names {}); refusing to \
+                         treat it as this agent or to launch beside it",
+                        record.name,
+                        recorded.as_deref().unwrap_or("no valid session"),
+                        answer["session"].as_str().unwrap_or("none")
+                    ))
+                }
+            }
+            state => state,
+        }
+    }
+
+    /// Why a pending pane journal blocks a headless revive of
+    /// `agent_name`, when one stands. No launch this build makes writes
+    /// one beside a headless record, and finishing it would publish a
+    /// candidate nobody proved. The archived judgement asks this too,
+    /// before it renames anything back.
+    fn pane_journal_block(&self, agent_name: &str) -> Result<Option<String>> {
+        Ok(journals(&self.registry)?
+            .iter()
+            .any(|journal| journal.name == agent_name)
+            .then(|| {
+                format!(
+                    "an interrupted pane revive of {agent_name:?} is pending beside its \
+                     headless record; inspect the journal before reviving it"
+                )
+            }))
+    }
+
+    /// The live harness of `agent_name`, asked of the runtime it has
+    /// and nothing else (#3328 review).
+    ///
+    /// Restore needs a pid rather than a yes, because only a harness
+    /// that already owns its slot can retire a reboot hold. A wrapper
+    /// sitting in harness backoff answers its socket fine while naming
+    /// no child, so reading `Alive` alone dropped the hold on a lane
+    /// that wasn't back in its slot at all. A full dry-run plan is
+    /// still the wrong tool here: it would preflight a dead lane, slot
+    /// manager included, to answer a question about life alone. A
+    /// pending journal proves nothing either way, since the plan for
+    /// that lane isn't an alive skip.
+    pub(crate) fn live_harness_pid(&self, agent_name: &str) -> Option<u64> {
+        let record = self.read_record(agent_name).ok()?;
+        if record.lifecycle != "running"
+            || !journals(&self.registry)
+                .is_ok_and(|all| !all.iter().any(|journal| journal.name == agent_name))
+        {
+            return None;
+        }
+        if record.is_headless() {
+            let directory = self.directory(agent_name).ok()?;
+            match Self::judged_wrapper_state(&record, &directory) {
+                super::headless::WrapperState::Alive(answer) => answer["harness_pid"].as_u64(),
+                _ => None,
+            }
+        } else if self.revive_liveness(&record) == ProcessLiveness::Alive {
+            Self::liveness_identity(&record).map(|identity| identity.pid)
+        } else {
+            None
+        }
+    }
+
+    /// The state a headless revive acts on: the wrapper's own state,
+    /// with a dead wrapper's preflight refusal folded into blocked.
+    /// `directory` is where the record sits, so an archived lane is
+    /// judged before anything renames it back.
+    fn headless_revive_state(
+        &self,
+        record: &AgentRecord,
+        directory: &Path,
+        planned: Option<&str>,
+        own_journal: bool,
+    ) -> super::headless::WrapperState {
+        use super::headless::WrapperState;
+        match Self::judged_wrapper_state(record, directory) {
+            WrapperState::Dead => {
+                match self.preflight_headless_revive(record, planned, own_journal) {
+                    Ok(()) => WrapperState::Dead,
+                    Err(error) => WrapperState::Blocked(error.to_string()),
+                }
+            }
+            state => state,
+        }
+    }
+
+    /// Revive a headless lane by relaunching its wrapper in place
+    /// (#3328 headless-slot-box).
+    ///
+    /// The pane machinery below mints a generation because a pane, a
+    /// terminal anchor and a queue all have to move to a launch
+    /// agentctl proved dead first. None of that stands here. The record
+    /// already names the session, the slot and the working directory,
+    /// the queue never left the directory the wrapper drains, and
+    /// `run-headless` re-renders the declared arguments and re-proves
+    /// the slot on every start — so there's no new token to publish, no
+    /// candidate to journal, and no queue to carry. That also makes the
+    /// pane gates the wrong tool rather than a gate to relax: a death
+    /// proof about an owned pane can't say anything true about a
+    /// wrapper, and a launch plan that boxes a pane would box the wrong
+    /// process, since only the harness child belongs in the box.
+    ///
+    /// A dry run launches nothing and clears nothing, the recorded stop
+    /// included. A real revive that finds the wrapper alive or blocked
+    /// is an error rather than a row, as the pane path errors: restore
+    /// and `revive --all` plan first and only launch what the plan
+    /// said to revive, so an `Ok` that launched nothing would count as a
+    /// lane brought back.
+    #[allow(clippy::too_many_arguments)]
+    fn revive_headless(
+        &self,
+        agent_name: &str,
+        dry_run: bool,
+        expected_token: Option<&str>,
+        abandon_candidate: bool,
+        planned: Option<&str>,
+        own_journal: bool,
+        // The lifecycle lock an archived revive already holds across
+        // its judgement and rename, when it holds one. A live revive
+        // passes `None` and takes the lock at its own judgement.
+        held: Option<LifecycleLock>,
+    ) -> Result<Value> {
+        use super::headless::WrapperState;
+        let record = self.read_record(agent_name)?;
+        if expected_token.is_some_and(|value| !token_matches(value, &record.token)) {
+            return Err(fail("agent was replaced before revive"));
+        }
+        if let Some(reason) = self.pane_journal_block(agent_name)? {
+            return if dry_run {
+                Ok(self.revive_plan_document(
+                    &record,
+                    "blocked",
+                    &reason,
+                    Self::headless_plan_session(&record).as_ref(),
+                ))
+            } else {
+                Err(fail(reason))
+            };
+        }
+        if abandon_candidate {
+            return Err(fail(format!(
+                "agent {agent_name:?} has no interrupted revive candidate to abandon"
+            )));
+        }
+        let directory = self.directory(agent_name)?;
+        if dry_run {
+            if record.lifecycle != "running" {
+                return Ok(self.revive_plan_document(
+                    &record,
+                    "skip",
+                    "record lifecycle is not running",
+                    Self::headless_plan_session(&record).as_ref(),
+                ));
+            }
+            return Ok(
+                match self.headless_revive_state(&record, &directory, planned, own_journal) {
+                    WrapperState::Alive(answer) => {
+                        // The reason stays word for word the pane skip's:
+                        // restore's resume proof and the watch pass match
+                        // on it, and a wrapper in backoff is a lane that
+                        // already came back.
+                        let mut plan = self.revive_plan_document(
+                            &record,
+                            "skip",
+                            "recorded harness process is alive",
+                            Self::headless_plan_session(&record).as_ref(),
+                        );
+                        if let Some(slot_owner) =
+                            self.live_slot_owner(&record, answer["harness_pid"].as_u64())
+                        {
+                            plan["slot_owner"] = slot_owner;
+                        }
+                        plan
+                    }
+                    WrapperState::Blocked(reason) => self.revive_plan_document(
+                        &record,
+                        "blocked",
+                        &reason,
+                        Self::headless_plan_session(&record).as_ref(),
+                    ),
+                    WrapperState::Dead => self.revive_plan_document(
+                        &record,
+                        "revive",
+                        "the headless wrapper is not running and its recorded launch is verified",
+                        Self::headless_plan_session(&record).as_ref(),
+                    ),
+                },
+            );
+        }
+        // Judged under the lifecycle lock, and the lock goes into the
+        // launch (#3328 review). This used to drop it here, on the
+        // claim that two revives would meet at `headless.lock`. They
+        // don't: the systemd path writes the unit, reloads, enables
+        // and then restarts unconditionally, so the slower of two
+        // revives that both judged the lane dead could restart a
+        // wrapper that had already drained a queue item into a turn,
+        // and a stop-plus-start could replace the generation in the
+        // same window. The socket wait gives the lock back as soon as
+        // somebody holds `headless.lock`, which is early enough for
+        // the spawn hook's five-second grace in the ordinary case and
+        // still leaves its retry loop to cover a slow probe.
+        let lock = match held {
+            Some(lock) => lock,
+            None => self.lock(agent_name)?,
+        };
+        let record = self.read_record(agent_name)?;
+        if !record.is_headless()
+            || expected_token.is_some_and(|value| !token_matches(value, &record.token))
+        {
+            return Err(fail("agent was replaced before revive"));
+        }
+        if record.lifecycle != "running" {
+            return Err(fail("record lifecycle is not running"));
+        }
+        match self.headless_revive_state(&record, &directory, planned, own_journal) {
+            WrapperState::Dead => {}
+            WrapperState::Alive(answer) => {
+                return Err(fail(format!(
+                    "recorded harness process is alive — the headless wrapper of {agent_name:?} \
+                     answers its control socket ({}), so there's nothing to revive; stop it \
+                     first with `agentctl stop {agent_name}` if it should come back differently",
+                    answer["status"].as_str().unwrap_or("running")
+                )));
+            }
+            WrapperState::Blocked(reason) => return Err(fail(reason)),
+        }
+        let token = record.token.clone();
+        let slot = record.slot.clone();
+        let launched = self.launch_wrapper(agent_name, lock)?;
+        let record = self.read_record(agent_name)?;
+        if record.token != token || !record.is_headless() {
+            return Err(fail(
+                "agent was replaced while its wrapper launched; the wrapper now serving the \
+                 name isn't the generation this revive judged",
+            ));
+        }
+        let mut result = self.status_record(&record)?;
+        result["revived"] = json!(true);
+        result["wrapper_launched_pid"] = json!(launched);
+        // No archive rides along, so the queue carry above stays out of
+        // it: the queue is where the new wrapper already drains it.
+        if let Some(slot) = slot {
+            // The socket answers before the first harness spawns, and
+            // the wrapper binds each spawn on a thread of its own, so
+            // this launch can't honestly call the slot transferred.
+            // A refused bind is recorded owed on the record, where
+            // status and doctor keep naming it.
+            result["slot_owner"] = json!({"starting": format!(
+                "the relaunched wrapper binds slot {slot} to its harness as it spawns one; a \
+                 refused bind stands owed in `agentctl status {agent_name}`"
+            )});
+        }
+        Ok(result)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn revive_once(
         &self,
@@ -8413,6 +8936,28 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail("expected-token is invalid"));
         }
         agent::validate_private_directory(&self.registry, "agent registry", false)?;
+        // A headless lane branches before the journal and proof
+        // machinery (#3328), so the CLI, `revive --all`, an archived
+        // revive, restore and the watch pass all judge a wrapper the
+        // same way. A recorded-only revive needs no extra gate here:
+        // the wrapper session is the recorded conversation, and the
+        // branch refuses a record that hasn't got a usable one instead
+        // of discovering anything. A name with no record falls through,
+        // since a pane journal mid-publication is exactly that shape.
+        if self
+            .read_record(agent_name)
+            .is_ok_and(|record| record.is_headless())
+        {
+            return self.revive_headless(
+                agent_name,
+                dry_run,
+                expected_token,
+                abandon_candidate,
+                planned,
+                own_journal,
+                None,
+            );
+        }
         let pending = journals(&self.registry)?
             .into_iter()
             .find(|journal| journal.name == agent_name);
@@ -8519,7 +9064,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "recorded harness process is alive",
                     None,
                 );
-                if let Some(slot_owner) = self.live_slot_owner(&record) {
+                if let Some(slot_owner) = self.live_slot_owner(&record, None) {
                     plan["slot_owner"] = slot_owner;
                 }
                 return Ok(plan);
@@ -9895,9 +10440,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.name
             ))
         })?;
-        let cwd = fs::canonicalize(&record.cwd)
+        fs::canonicalize(&record.cwd)
             .map_err(|_| fail("recorded starting directory is unavailable"))?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let root = self.configuration_root_for_record(record, false)?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
         let profile = profiles.get(profile_name).ok_or_else(|| {
             fail(format!(
@@ -10379,8 +10924,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .profile
             .as_deref()
             .ok_or(ManifestProfileState::Absent)?;
-        let cwd = fs::canonicalize(&record.cwd).map_err(|_| ManifestProfileState::Unreadable)?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)
+        fs::canonicalize(&record.cwd).map_err(|_| ManifestProfileState::Unreadable)?;
+        let root = self
+            .configuration_root_for_record(record, false)
             .map_err(|_| ManifestProfileState::Unreadable)?;
         let (_, mut profiles) = crate::profiles::load_profiles(&root, false)
             .map_err(|_| ManifestProfileState::Unreadable)?;
@@ -10541,6 +11087,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// a launch profile that sets `CLAUDE_CONFIG_DIR`, which moves the transcripts).
     pub fn revive_unresumable_reason(&self, agent_name: &str) -> Result<Option<String>> {
         let record = self.read_record(agent_name)?;
+        // A headless lane never starts fresh from a restore (#3328).
+        // Its wrapper owns the session and resumes or recovers it on
+        // its own terms, a fresh session is a turnover with a handoff,
+        // and judging it here would start from session discovery,
+        // since the record's conversation fields stand empty.
+        if record.is_headless() {
+            return Ok(None);
+        }
         if record.harness != "claude"
             || fresh_revive(&record).is_some()
             || record
@@ -10588,6 +11142,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         let mut record = self.read_record(agent_name)?;
+        // Refused before the mark exists (#3328), so `revive --fresh`
+        // can't leave a mark no wrapper launch reads and then relaunch
+        // the old session under its name.
+        if record.is_headless() {
+            return Err(fail(format!(
+                "a fresh revive doesn't apply to headless agent {agent_name:?}; move it to a \
+                 fresh session with `agentctl turnover {agent_name}`, which carries a handoff"
+            )));
+        }
         if let Some((session, _)) = fresh_revive(&record) {
             return Ok(session);
         }
@@ -10637,6 +11200,7 @@ mod discovery_tests {
             former_names: vec![],
             native_session: None,
             profile: None,
+            configuration_root: None,
             slot: None,
             slot_project: None,
             slot_isolation: None,

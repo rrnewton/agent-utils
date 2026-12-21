@@ -1,6 +1,6 @@
 [package]
 name = "wrkslotsd"
-version = "0.25.1"
+version = "0.27.0"
 description = "Read-only observer and disposable index for hash-linked slot event logs"
 publish = false
 edition.workspace = true
@@ -17,7 +17,12 @@ libc = "0.2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 rustix = { version = "1.1", features = ["fs", "process", "event", "time", "pipe"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+# preserve_order is declared, not left to workspace feature
+# unification (agent-teams/tick-hub enable it, so a workspace build
+# already had it while a standalone one sorted): Python keeps
+# insertion order, and config maps such as eden_backing_repo must
+# report in the order they were written.
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 schemars = { version = "1", default-features = false, features = ["derive"] }
 sha2 = "0.10"
 

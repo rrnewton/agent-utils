@@ -1314,9 +1314,12 @@ With `kache: "opt-in"` and a `kache_store` path in the configuration, slot build
 `KACHE_RUNTIME_DIR=<store>/run` while the shared kache daemon unit is active (`kache_daemon_unit`,
 default `kache-engine-449.service`). An inactive daemon, or no `kache_store`, means uncached
 builds — the wrapper is never exported without the store it must use, so a build cannot fall
-silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`
-and `KACHE_*` variables are never forwarded into a box, so a dirty parent environment cannot wrap
-a build or point it at a stale store; `sandbox.env` is applied last and may set one deliberately.
+silently to kache's default store — and wrkslots never starts a daemon. Inherited `RUSTC_WRAPPER`,
+`KACHE_*` and build-cache roots (`WRKSLOTS_BUILD_CACHE_ROOT`, `CARGO_TARGET_DIR`,
+`WRKSLOTS_BUCK_OUT_ROOT`) are never forwarded into a box, so a dirty parent environment cannot wrap
+a build, point it at a stale store, or send a slot that has no root of its own into another slot's;
+the box exports only its own slot's roots, and `sandbox.env` is applied last and may set any of
+them deliberately.
 `kache_store` expands a leading `~` and `$USER` or `$HOME`, resolves a relative path against the
 project root, and accepts `"none"` for no store. It must not be empty, `/`, the home directory,
 the project root, or an ancestor of the project, control, slot or configured validation roots (an active store is bound
@@ -4070,11 +4073,30 @@ With a worktrees image, `configuration.worktrees_image.eden_backing_repo`
 names the in-image backing repositories `create --eden` may clone
 from, each under `<image mount>/.eden-backing/`: one plain name, a
 list of names, or a map of name to relative path suffix. `create
---eden NAME=<name>` selects one by its configured name (or resolved
-in-image path); anything else refuses and lists the configured
-entries. Seed each with `wrkslots worktrees-image seed-eden-backing
+--eden NAME=<name>` selects one by its configured name, its suffix, or
+its in-image path; anything else refuses and lists the configured
+entries by those paths, and a damaged neighbour doesn't refuse the
+entry you asked for; configured names win first, so a name never
+loses to another entry's suffix. A link anywhere on the configured
+path `create` identifies refuses it, since the resolved path would
+record a host or neighbouring store nobody asked for. A configured
+store named by its own name or path is the exception: it wins over a
+neighbour's link pointing at it, while a store nobody configured
+still identifies the link and refuses. An alias that lands on a
+configured store records that standing entry too, even when the
+alias passes through another entry's link, so name the entry itself
+when the name matters. A linked or read-only lazy
+cache only warns once, because a `cgroup` lane can still use that
+store. Boxed lanes bind a
+configured in-image backing and its lazy cache writable, so Sapling
+works there; a host backing stays masked, and a configured store
+that's linked, missing, read-only or in an unmounted image refuses a
+writable view rather than binding something else. Seed each with `wrkslots worktrees-image seed-eden-backing
 --name <name>`, which lazily clones the host backing's remote
-upstream and fetches into an in-image cache. The list and map forms
+upstream and fetches into an in-image cache. That upstream has to
+be remote in its spelling, a scheme or `user@host:path`, because
+a bare, relative, absolute or `file:` default names this host and
+refuses before any staging is touched. The list and map forms
 need every wrkslots reader on the host to include the multi-backing
 change: an older reader refuses a non-string `eden_backing_repo`
 value, so upgrade all readers before using them.
@@ -5293,9 +5315,19 @@ user. What each mode leaves open is listed under "Limits of the box" below.
   one budget. When the caller is already inside a slice (a harness's own sandbox slice, for
   example), the slot's slices are created inside it: wrkslots never moves a process out of an
   enclosing slice.
-- **Process identity.** Every step execs, so COMMAND keeps the caller's PID and stays a child of
+- **Process identity.** The calling process joins its scope through the user manager's D-Bus
+  API and every step after that execs, so COMMAND keeps the caller's PID and stays a child of
   the caller. A terminal multiplexer that only starts agents in a pane whose own shell is at its
-  prompt keeps working (except with `root` isolation; see below).
+  prompt keeps working (except with `root` isolation; see below). That placement can fail or
+  time out, though, and the default then falls back to `systemd-run --scope`, whose monitor
+  never execs COMMAND, so the PID changes. `--require-in-place` refuses by name instead. The
+  check runs at spawn rather than trusting an earlier proof that D-Bus was up, which matters to
+  a caller that pinned the PID it spawned, such as a headless agent wrapper restarting a harness
+  days after it proved the slot. `WRKSLOTS_DENY_LOG` goes the same way, since strace in front
+  of COMMAND would be the process the caller pinned: the variable is dropped from
+  COMMAND's environment however it arrived, with a note when it was enabled, so run without the flag to trace
+  denied writes. The promise covers the scope placement and that wrapper: `root` still execs
+  `sudo` in front of COMMAND.
 - **Isolation** (`--isolation`, `configuration.sandbox.isolation`):
 
   | Mode | Limits | File-system view | Needs |
@@ -5390,9 +5422,15 @@ other slot's
 `.eden-state`, and the checkout's host backing store are masked, so the lane sees only its own
 checkout and its own `.eden-state`; the backing store's mask leaves a bare shared-directory
 skeleton (an empty `.hg/store` and an empty `requires` on a per-launch tmpfs) so the lane's own
-`sl root` still works, while no host store file can be read; Sapling commands that read the store
-— status, diffs, commits — therefore don't work in this view yet (#1567), which is what `cgroup`
-is for. The namespace is also re-rooted on a
+`sl root` still works, while no host store file can be read. A
+configured in-image backing and its lazy cache bind writable
+instead, so Sapling works there; a host backing stays masked, and
+`cgroup` is still the answer for it. A closed set masks even a
+healthy backing and binds neither Eden path, though it doesn't hide
+the shared lazy cache or other configured backings, which stay
+readable through the ordinary read-only view like the rest of the
+image. The namespace
+is also re-rooted on a
 tmpfs owned by the boxed user (the old root is cloned entry by entry and detached before COMMAND
 starts) and any still root-owned ancestors of the checkout and its backing are covered the same
 way: Sapling walks those ancestors checking that each is owned by the user or by root, a check a
@@ -5578,13 +5616,22 @@ Per-run options override it: `--isolation`, `--home`, `--tmp-size`, `--env NAME=
 
 ### Starting an agent in a slot
 
-`wrkslots shell-command SLOT [--isolation MODE] [--format json] [-- COMMAND...]` prints one
-exec-only command line that replaces an interactive shell with `wrkslots run SLOT -- $SHELL -i`
-(or, with a COMMAND, with that program boxed; the pane then closes when it exits). It uses
-absolute interpreter paths and adds nothing to the shell's environment. With `--format json` it
-also prints the slot directory, the record's slot type, the effective isolation and the landing
-directory (`cwd`), plus the checkout and alias for an Eden slot. An agent launcher runs it in a
-fresh terminal pane,
+`wrkslots shell-command SLOT [--isolation MODE] [--require-in-place] [--read-write PATH]
+[--format json] [-- COMMAND...]` prints one exec-only command line that replaces an interactive
+shell with `wrkslots run SLOT -- $SHELL -i` (or, with a COMMAND, with that program boxed; the
+pane then closes when it exits). It uses the real interpreter's absolute path, because a wrapper
+that forks would change the PID, and it adds nothing to the shell's environment.
+`--require-in-place` and each `--read-write` path are passed through to `run` only when asked
+for, so a caller that asks for nothing new gets the line it always got.
+
+With `--format json` it also prints the slot directory, the record's slot type, the effective
+isolation, the landing directory (`cwd`), plus the checkout and alias for an Eden slot, and
+`argv`: the
+same command as words, without the shell's leading `exec`, since that's a builtin rather than a
+program. A launcher that spawns a process itself should spawn `argv` rather than parsing the
+line or rebuilding `run`'s words, because rebuilding loses the interpreter the line was careful
+to name. The command stays last, behind the one `--`, so the launcher can append its own launch
+arguments after it at every spawn. An agent launcher runs it in a fresh terminal pane,
 waits until the pane's own shell PID is again the foreground shell inside a wrkslots slice,
 registers that landing directory as the agent's working directory, and then starts the harness.
 Agentctl binds lanes to agent slots only, so a validate slot refuses there by name; run a command

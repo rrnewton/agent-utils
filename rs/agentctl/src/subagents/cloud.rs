@@ -1338,6 +1338,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             former_names: Vec::new(),
             native_session: None,
             profile: options.profile.clone(),
+            configuration_root: None,
             slot: None,
             slot_project: None,
             slot_isolation: None,
@@ -2555,12 +2556,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(true)
     }
 
-    /// Halt and archive the session, close the recorded terminal pane, and archive the record.
-    pub(super) fn cloud_stop(
+    /// The cloud stop's local guards: the flag that doesn't apply,
+    /// Herdr answering, and the recorded pane still where the record
+    /// put it. Answers that pane and whether the stop will contact
+    /// agentcloud at all.
+    fn cloud_stop_guards(
         &self,
-        mut record: AgentRecord,
+        record: &AgentRecord,
         options: &StopOptions,
-    ) -> Result<Value> {
+    ) -> Result<(Option<Pane>, bool)> {
         let agent_name = record.name.clone();
         if options.recover_legacy_adoption {
             return Err(fail(
@@ -2586,19 +2590,56 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        let session = record.session_value.clone();
-        let mut retry_arguments = vec!["stop", agent_name.as_str()];
-        if options.skip_cloud_halt {
-            retry_arguments.push("--skip-cloud-halt");
-        }
-        let retry = self.agentctl_command(&retry_arguments);
         // --skip-cloud-halt never contacts agentcloud, so it needs no endpoint and always works.
         // An attach-self record is the caller's own session: halting it would end the caller.
         let attached_self = record
             .agentcloud
             .as_ref()
             .is_some_and(|cloud| cloud.attached_self);
-        let contact = session.is_some() && !options.skip_cloud_halt && !attached_self;
+        let contact = record.session_value.is_some() && !options.skip_cloud_halt && !attached_self;
+        Ok((owned, contact))
+    }
+
+    /// Whether a cloud stop can run, judged without contacting
+    /// agentcloud or persisting anything (#3328 review). A handover
+    /// asks this before it designates, so the endpoint is resolved
+    /// read-only rather than through `persist_endpoint`, and the
+    /// archive is checked here even though the stop itself only
+    /// reaches it after the halt. The halt, the session archive and
+    /// the pane's final ownership proof stay with the stop, because
+    /// none of them can be answered without doing them.
+    pub(super) fn cloud_stop_preflight(
+        &self,
+        record: &AgentRecord,
+        options: &StopOptions,
+    ) -> Result<()> {
+        let (_owned, contact) = self.cloud_stop_guards(record, options)?;
+        if contact {
+            self.cloud_endpoint(record)?;
+            resolve_tool(&self.cloud_tools.agentcloudctl, "--agentcloudctl-bin")?;
+        }
+        self.archive_destination(record)?;
+        Ok(())
+    }
+
+    /// Halt and archive the session, close the recorded terminal pane, and archive the record.
+    pub(super) fn cloud_stop(
+        &self,
+        mut record: AgentRecord,
+        options: &StopOptions,
+    ) -> Result<Value> {
+        let agent_name = record.name.clone();
+        let (owned, contact) = self.cloud_stop_guards(&record, options)?;
+        let session = record.session_value.clone();
+        let mut retry_arguments = vec!["stop", agent_name.as_str()];
+        if options.skip_cloud_halt {
+            retry_arguments.push("--skip-cloud-halt");
+        }
+        let retry = self.agentctl_command(&retry_arguments);
+        let attached_self = record
+            .agentcloud
+            .as_ref()
+            .is_some_and(|cloud| cloud.attached_self);
         let endpoint = if contact {
             Some(self.persist_endpoint(&mut record)?)
         } else {

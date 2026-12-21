@@ -1526,25 +1526,251 @@ pub(crate) fn within_managed_worktrees(cfg: &Cfg, candidate: &Path) -> bool {
             .is_some_and(|root| path_is_within(candidate, root))
 }
 
-/// The backing root holding `candidate`, when it is a configured
-/// in-image Eden backing location (#2102), mirroring Python
-/// `_configured_eden_backing_root`. A lexical match wins; a
-/// canonicalized match covers a stored spelling recorded through
-/// symlinked prefixes, as Python's resolved comparison does.
-pub(crate) fn configured_eden_backing_root(cfg: &Cfg, candidate: &Path) -> Option<PathBuf> {
+/// The backing root holding `candidate` and the configured path it
+/// matched, when it is a configured in-image Eden backing location
+/// (#2102), mirroring Python `_configured_eden_backing_root` plus the
+/// entry that answered. A lexical match wins. Otherwise the
+/// configured path is resolved the way Python's `realpath` resolves
+/// it -- through the prefix that exists, so a missing store still
+/// has a resolved spelling -- held inside the resolved root, and
+/// compared with the candidate as spelled.
+pub(crate) fn configured_eden_backing(cfg: &Cfg, candidate: &Path) -> Option<(PathBuf, PathBuf)> {
     let root = cfg.eden_backing_root.as_ref()?;
-    if cfg.eden_backing_paths.iter().any(|path| path == candidate) {
-        return Some(root.clone());
+    if let Some(path) = cfg
+        .eden_backing_paths
+        .iter()
+        .find(|path| *path == candidate)
+    {
+        return Some((root.clone(), path.clone()));
     }
-    let canonical = candidate.canonicalize().ok()?;
-    if cfg.eden_backing_paths.iter().any(|path| {
-        path.canonicalize()
-            .map(|seen| seen == canonical)
-            .unwrap_or(false)
-    }) {
-        return root.canonicalize().ok().or_else(|| Some(root.clone()));
+    let resolved_root = crate::config_validate::resolve_existing_prefix(root);
+    for path in &cfg.eden_backing_paths {
+        let resolved = crate::config_validate::resolve_existing_prefix(path);
+        if resolved != resolved_root && !resolved.starts_with(&resolved_root) {
+            continue;
+        }
+        if candidate == resolved {
+            return Some((resolved_root, path.clone()));
+        }
     }
     None
+}
+
+pub(crate) fn configured_eden_backing_root(cfg: &Cfg, candidate: &Path) -> Option<PathBuf> {
+    configured_eden_backing(cfg, candidate).map(|(root, _path)| root)
+}
+
+/// A directory at exactly this spelling: no link at or above it.
+pub(crate) fn real_directory(path: &Path) -> bool {
+    !path.is_symlink()
+        && path.is_dir()
+        && crate::config_validate::resolve_existing_prefix(path) == path
+}
+
+/// Python `os.access(path, W_OK | X_OK)`.
+fn directory_writable(path: &Path) -> bool {
+    rustix::fs::access(
+        path,
+        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+    )
+    .is_ok()
+}
+
+/// Python's OSError rendering for a call given `path`.
+fn python_os_error(error: &std::io::Error, path: &Path) -> String {
+    let message = error.to_string();
+    let message = message
+        .rsplit_once(" (os error ")
+        .map(|(head, _tail)| head)
+        .unwrap_or(&message);
+    format!(
+        "[Errno {}] {}: '{}'",
+        error.raw_os_error().unwrap_or(1),
+        message,
+        path.display()
+    )
+}
+
+/// Why an existing lazy cache can't bind, in the launch's words.
+fn eden_cache_problem(cache: &Path) -> Option<String> {
+    if !cache.is_dir() {
+        return Some(format!(
+            "Eden cache {} cannot be created: [Errno 17] File exists: '{}'",
+            cache.display(),
+            cache.display()
+        ));
+    }
+    if !real_directory(cache) {
+        return Some(format!(
+            "Eden cache {} is missing or linked; seed or repair the in-image backing first",
+            cache.display()
+        ));
+    }
+    if !directory_writable(cache) {
+        return Some(format!(
+            "Eden cache {} is not writable; repair its permissions before launching an Eden lane",
+            cache.display()
+        ));
+    }
+    None
+}
+
+/// Why the configured lexical store isn't real directories, in
+/// launch words, mirroring Python `_eden_store_shape_problem`.
+///
+/// `missing_ok` is for callers that give a missing store their own
+/// remedy -- doctor names the seed verb -- while a link anywhere on
+/// the path is never theirs to follow.
+pub(crate) fn eden_store_shape_problem(
+    mount: &Path,
+    root: &Path,
+    lexical: &Path,
+    missing_ok: bool,
+) -> Option<String> {
+    for (path, what) in [
+        (mount, "image mount"),
+        (root, "Eden backing root"),
+        (lexical, "Eden backing"),
+    ] {
+        if missing_ok && std::fs::symlink_metadata(path).is_err() {
+            // A missing root or backing is the seed verb's business;
+            // anything below it can't be judged, and can't exist.
+            return None;
+        }
+        if !real_directory(path) {
+            return Some(format!(
+                "{what} {} is missing or linked; seed or repair the in-image backing first",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
+/// Why `path` is not a self-contained Sapling backing repo, or
+/// None, mirroring Python `eden.backing_repo_problem`.
+///
+/// Filesystem-only, with no sl or Eden execution, so doctor and
+/// status can judge a store without a daemon.
+pub(crate) fn backing_repo_problem(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return Some(format!("eden backing repo not seeded: {}", path.display()));
+    }
+    if path.is_symlink() || !path.is_dir() {
+        return Some(format!(
+            "eden backing repo is not a directory: {}",
+            path.display()
+        ));
+    }
+    if !path.join(".hg/requires").is_file() || !path.join(".hg/store").is_dir() {
+        return Some(format!(
+            "not a Sapling backing repo: {} (no .hg/requires or .hg/store)",
+            path.display()
+        ));
+    }
+    if path.join(".hg/sharedpath").exists() {
+        return Some(format!(
+            "eden backing repo is a shared clone, not a self-contained store: {}",
+            path.display()
+        ));
+    }
+    None
+}
+
+/// One answer about a configured store: `(writable, cache, problem)`,
+/// mirroring Python `_writable_eden` exactly (#1567).
+///
+/// Identification comes first and stays lexical: an exact configured
+/// spelling wins, then a spelling that resolves to a configured one,
+/// where resolution follows the prefix that exists so a missing
+/// store behind a linked root is still the configured store. The
+/// walk then judges the configured path, never the recorded one -- a
+/// link recorded by its resolved name has real directories at every
+/// leaf, which is exactly how it used to pass. `repair` separates
+/// validation from the one write: a view that's about to bind the
+/// cache creates a missing one and re-checks it, while a print only
+/// judges whether it could be created. `shell-command` is the only
+/// Rust route today and it prints, so it passes false.
+pub(crate) fn writable_eden(
+    cfg: &Cfg,
+    backing: Option<&Path>,
+    repair: bool,
+) -> (bool, Option<PathBuf>, Option<String>) {
+    let (Some(backing), Some(root)) = (backing, cfg.eden_backing_root.as_ref()) else {
+        return (false, None, None);
+    };
+    if cfg.eden_backing_paths.is_empty() {
+        return (false, None, None);
+    }
+    let mount = root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.clone());
+    let cache = mount.join(".hgcache");
+    let lexical = cfg
+        .eden_backing_paths
+        .iter()
+        .find(|path| *path == backing)
+        .or_else(|| {
+            let resolved = crate::config_validate::resolve_existing_prefix(backing);
+            cfg.eden_backing_paths
+                .iter()
+                .find(|path| crate::config_validate::resolve_existing_prefix(path) == resolved)
+        })
+        .cloned();
+    let Some(lexical) = lexical else {
+        return (false, Some(cache), None);
+    };
+    let problem = |text: String| (false, Some(cache.clone()), Some(text));
+    if cfg.worktrees_image_state != "mounted" {
+        return problem(format!(
+            "worktrees image is {}; mount or repair it before launching an Eden lane",
+            cfg.worktrees_image_state
+        ));
+    }
+    if let Some(shape) = eden_store_shape_problem(&mount, root, &lexical, false) {
+        return problem(shape);
+    }
+    if !directory_writable(&lexical) {
+        return problem(format!(
+            "Eden backing {} is not writable; repair its permissions before launching an Eden lane",
+            lexical.display()
+        ));
+    }
+    if std::fs::symlink_metadata(&cache).is_err() {
+        if !directory_writable(&mount) {
+            return problem(format!(
+                "Eden cache {} cannot be created: [Errno 13] Permission denied: '{}'",
+                cache.display(),
+                cache.display()
+            ));
+        }
+        if !repair {
+            return (true, Some(cache), None);
+        }
+        // Python `mkdir(exist_ok=True)`: a directory that wins the
+        // race is fine and gets judged below; anything else refuses
+        // with Python's own rendering of the error.
+        if let Err(error) = std::fs::create_dir(&cache) {
+            if !cache.is_dir() {
+                return problem(format!(
+                    "Eden cache {} cannot be created: {}",
+                    cache.display(),
+                    python_os_error(&error, &cache)
+                ));
+            }
+        }
+        if std::fs::symlink_metadata(&cache).is_err() {
+            return problem(format!(
+                "Eden cache {} is missing or linked; seed or repair the in-image backing first",
+                cache.display()
+            ));
+        }
+    }
+    match eden_cache_problem(&cache) {
+        Some(text) => problem(text),
+        None => (true, Some(cache), None),
+    }
 }
 
 /// The normalized stored spelling, unresolved path, and allowed root
@@ -2100,8 +2326,10 @@ pub(crate) fn load_cfg(
         .get("worktrees_image")
         .filter(|value| value.is_object())
         .cloned();
-    // Python `worktreesimage.current_state`: the direct mount is the
-    // slots directory, otherwise the image beside its parent. This
+    // Python `worktreesimage.current_state`, through the settings'
+    // own mount point: the slots directory when direct, otherwise the
+    // image under control (the nested layout's control is the slots
+    // directory itself, so its parent named a different path). This
     // loader never mounts, so an unmounted image simply digests as such.
     let worktrees_image_state = match &worktrees_image {
         None => "disabled".to_owned(),
@@ -2110,10 +2338,7 @@ pub(crate) fn load_cfg(
                 if image.get("mount_at").and_then(Value::as_str) == Some("worktrees_dir") {
                     worktrees_path.clone()
                 } else {
-                    worktrees_path
-                        .parent()
-                        .map(|parent| parent.join(crate::worktrees_image::IMAGE_MOUNT_NAME))
-                        .unwrap_or_default()
+                    crate::worktrees_image::image_mount_dir(&control_path)
                 };
             let entries = std::fs::read_to_string("/proc/self/mountinfo")
                 .map(|text| crate::image_mounts::parse_mountinfo(&text))
