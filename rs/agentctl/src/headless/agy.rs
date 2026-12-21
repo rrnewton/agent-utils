@@ -26,6 +26,7 @@ struct Stream {
     conversation: Option<String>,
     input: Option<Input>,
     last_user_step: Option<u64>,
+    last_result_turn: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -274,9 +275,24 @@ impl HarnessAdapter for AgyHarness {
                 if result["conversation_id"].as_str() != Some(conversation) {
                     return protocol_error("Antigravity result belongs to another conversation");
                 }
+                let completed_turn = result["num_turns"].as_u64();
+                if let (Some(last), Some(completed)) = (stream.last_result_turn, completed_turn) {
+                    if completed <= last {
+                        return Vec::new();
+                    }
+                    if completed != last.saturating_add(1) {
+                        return protocol_error("Antigravity result skipped a stream turn");
+                    }
+                }
+                if result["status"] == "SUCCESS" && completed_turn.is_none() {
+                    return protocol_error("Antigravity success lacks a stream turn count");
+                }
                 let Some(input) = stream.input.take() else {
                     return protocol_error("Antigravity returned a result with no queued turn");
                 };
+                if completed_turn.is_some() {
+                    stream.last_result_turn = completed_turn;
+                }
                 result_signals(result, input)
             }
             _ => Vec::new(),
@@ -338,11 +354,17 @@ impl HarnessAdapter for AgyHarness {
     }
 
     fn validate_arguments(&self, arguments: &[String]) -> Result<(), String> {
+        if arguments
+            .iter()
+            .any(|value| value.is_empty() || value.contains('\0'))
+        {
+            return Err("Antigravity arguments must be nonempty and contain no NUL".to_owned());
+        }
         let mut arguments = arguments.iter();
         while let Some(argument) = arguments.next() {
             match argument.as_str() {
                 "--dangerously-skip-permissions" | "--sandbox" => {}
-                "--model" | "--effort" | "--mode" | "--settings" => {
+                "--model" | "--effort" | "--mode" | "--settings" | "--print-timeout" => {
                     let Some(value) = arguments.next().filter(|value| !value.starts_with("--"))
                     else {
                         return Err(format!("Antigravity argument {argument:?} needs a value"));
@@ -445,11 +467,44 @@ mod tests {
             [Signal::ProtocolFailure(_)]
         ));
         let unstarted = json!({"event": "result", "result": {
-            "conversation_id": conversation, "status": "SUCCESS", "response": "unstarted",
+            "conversation_id": conversation, "status": "SUCCESS", "num_turns": 1, "response": "unstarted",
         }});
         assert!(matches!(
             adapter.parse(&unstarted).as_slice(),
             [Signal::ProtocolFailure(_)]
+        ));
+    }
+
+    #[test]
+    fn a_duplicate_result_cannot_complete_the_next_input() {
+        let adapter = AgyHarness::default();
+        let conversation = "21111111-2222-4333-8444-555555555555";
+        let mut stream = adapter.stream.lock().unwrap();
+        stream.conversation = Some(conversation.to_owned());
+        stream.last_result_turn = Some(1);
+        drop(stream);
+        adapter.input_line("input-2", "probe", "", None);
+
+        let begin = json!({"event": "step_update", "step_update": {
+            "conversation_id": conversation, "step_type": "user_input", "state": "DONE", "step_index": 2,
+        }});
+        assert!(matches!(
+            adapter.parse(&begin).as_slice(),
+            [Signal::Input {
+                state: InputState::Started,
+                ..
+            }]
+        ));
+        let duplicate = json!({"event": "result", "result": {
+            "conversation_id": conversation, "status": "SUCCESS", "num_turns": 1, "response": "old",
+        }});
+        assert!(adapter.parse(&duplicate).is_empty());
+        let mut next = duplicate;
+        next["result"]["num_turns"] = json!(2);
+        next["result"]["response"] = json!("new");
+        assert!(matches!(
+            adapter.parse(&next).as_slice(),
+            [Signal::Text(text), Signal::Result { turn_id: Some(id), .. }] if text == "new" && id == "input-2"
         ));
     }
 

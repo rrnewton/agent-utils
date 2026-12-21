@@ -6454,9 +6454,9 @@ for index, line in enumerate(sys.stdin):
     if prompt == "harness crash":
         sys.exit(17)
     result = {"conversation_id": conversation, "status": "SUCCESS",
-              "response": "echo: " + prompt, "duration_seconds": 0.1}
+              "response": "echo: " + prompt, "duration_seconds": 0.1, "num_turns": index + 1}
     if prompt == "quota":
-        result = {"conversation_id": conversation, "status": "FAILED",
+        result = {"conversation_id": conversation, "status": "FAILED", "num_turns": index + 1,
                   "error": {"code": "RESOURCE_EXHAUSTED", "http_status": 429, "message": "quota exceeded"}}
     emit({"event": "result", "result": result})
 "#;
@@ -6476,6 +6476,7 @@ fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
         format!("FAKE_AGY_ARGS={}", argv.display()),
     ];
     fixture.config.adapter = Arc::new(AgyHarness::default());
+    fixture.config.startup_grace = Duration::from_secs(5);
     fixture.config.config_directory = None;
     let handle = fixture.start();
 
