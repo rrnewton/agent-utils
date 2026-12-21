@@ -2181,7 +2181,7 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
             if isinstance(item,dict) and isinstance(item.get("label"),str) and isinstance(item.get("kind"),str):
                 if item["kind"]==LIVE_SCOPE_KIND and value.get("only_kind")!=LIVE_SCOPE_KIND and (tool,item["label"]) in measured: continue
                 obligations.append((tool,item["label"],item["kind"]))
-    if len(obligations) < skipped_total or any(k not in CROSS_SKIP_KINDS for _,_,k in obligations): unreadable += 1
+    if any(not isinstance(v.get("tool"),str) or ("passed" in v and (not isinstance(v["passed"],list) or any(not isinstance(x,str) for x in v["passed"]))) for v in entries if isinstance(v,dict)) or len(obligations) < skipped_total or any(k not in CROSS_SKIP_KINDS for _,_,k in obligations): unreadable += 1
     missing = [node for node in expected_nodes if node not in recorded_nodes]
     for node in missing:
         lines.append(
