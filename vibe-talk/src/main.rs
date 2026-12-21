@@ -778,16 +778,8 @@ async fn main() -> anyhow::Result<()> {
                     model = %llm.model,
                     program = %llm.codex_program,
                     pool_size = llm.pool_size,
-                    tools_posture = "shell/exec/multi-agent/MCP/web-search disabled, read-only sandbox, approvals never, empty sandbox cwd",
+                    tools_posture = "shell/exec/multi-agent/view_image/apps/plugins/MCP/web-search disabled, read-only sandbox, approvals never, empty sandbox cwd",
                     "summaries and thread names come from a warm persistent Codex session"
-                ),
-                vibe_talk::config::LlmBackend::AgySession => tracing::info!(
-                    backend = llm.backend.as_str(),
-                    model = %llm.model,
-                    program = %llm.agy_program,
-                    pool_size = llm.pool_size,
-                    tools_posture = "sandboxed plan mode, slash commands and MCP disabled, no auto-approved tools, empty sandbox cwd",
-                    "summaries and thread names come from a warm persistent Antigravity session"
                 ),
                 vibe_talk::config::LlmBackend::MuseExec => tracing::info!(
                     backend = llm.backend.as_str(),
