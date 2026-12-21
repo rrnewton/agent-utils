@@ -3506,7 +3506,11 @@ impl Wrapper {
             })
         {
             let message = "the harness did not bind a conversation before the startup deadline";
-            self.emit("error", None, json!({"class": "harness_init_timeout", "message": message}))?;
+            self.emit(
+                "error",
+                None,
+                json!({"class": "harness_init_timeout", "message": message}),
+            )?;
             return Err(fail(message));
         }
 
@@ -3546,7 +3550,9 @@ impl Wrapper {
         if self.config.adapter.serial_turns() {
             // A late positional acknowledgement cannot be matched after we
             // retire the input. Drop the stream before admitting another one.
-            return Err(fail(format!("{error}; restarting the positional harness stream")));
+            return Err(fail(format!(
+                "{error}; restarting the positional harness stream"
+            )));
         }
         Ok(())
     }

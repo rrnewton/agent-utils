@@ -2175,7 +2175,10 @@ mod tests {
         })
         .unwrap_err()
         .to_string();
-        assert!(error.contains("123 (agy)") && error.contains(NEW), "{error}");
+        assert!(
+            error.contains("123 (agy)") && error.contains(NEW),
+            "{error}"
+        );
         prove_no_session_writers("agy-test", "agy", &directory, OLD, |_| Vec::new()).unwrap();
         fs::remove_dir_all(directory).unwrap();
     }
