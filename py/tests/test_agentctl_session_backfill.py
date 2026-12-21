@@ -323,10 +323,14 @@ def test_asserted_spec_session_keeps_its_source_at_stop(
     spec["native_session"] = {"agent": "codex", "value": "asserted-session", "source": "asserted"}
     record.set_launch_spec(spec)
     assert manager._last_chance_native_session(record, None) is None
-    assert record.native_session == {
+    # The call above fills native_session in place. Mypy keeps the None
+    # narrowing from the setup across that mutation, so reading the
+    # record through a fresh name is what lets it see the field again.
+    captured = record
+    assert captured.native_session == {
         "schema": "agentctl-native-session/v1", "agent": "codex",
         "value": "asserted-session", "source": "asserted"}
-    assert record.session_value is None
+    assert captured.session_value is None
 
 
 def _row(report: dict[str, object], name: str) -> dict[str, object]:
