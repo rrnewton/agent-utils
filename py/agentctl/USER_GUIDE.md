@@ -5363,7 +5363,9 @@ same treatment in reverse: a fresh start rewrites it whole, while a
 revive, turnover or handback keeps a proved unit's environment,
 harness pin and recognised `run-headless` words, renders the current
 agentctl binary and template around them, and never touches a
-drop-in. An old slot-manager line is the exception — unless the caller
+drop-in. A unit you wrote by hand counts too, including one that
+spells the verb `adv ops run-headless`, because the proof reads the
+same tier table the command itself does. An old slot-manager line is the exception — unless the caller
 named one, the record and the configuration decide again. Launches
 also hold the lane's lifecycle lock from their judgement until the
 wrapper holds `headless.lock`, so two revives can't both judge a lane
