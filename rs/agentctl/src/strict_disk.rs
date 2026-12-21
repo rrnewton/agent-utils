@@ -87,8 +87,17 @@ pub(crate) fn gate_creation(
     };
     // Absence stays cheap: only a declaration naming strict_disk
     // requires a current wrkslots at all.
-    let declared = std::fs::read_to_string(project.join(".wrkslots.yml")).unwrap_or_default();
-    if !declared.contains("strict_disk") {
+    let declared = std::fs::read_to_string(project.join(".wrkslots.yml"))
+        .map_err(|e| fail(format!("strict disk mode couldn't be checked: {e}")))?;
+    let top_level = declared.lines().any(|line| {
+        let line = line.trim_end();
+        !line.starts_with([' ', '\t', '#'])
+            && line
+                .trim_start_matches(['"', '\''])
+                .starts_with("strict_disk")
+    }) || (declared.trim_start().starts_with('{')
+        && declared.contains("strict_disk"));
+    if !top_level {
         return Ok(None);
     }
     let state = ask_wrkslots(registry, &project, None)?;
