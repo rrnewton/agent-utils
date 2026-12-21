@@ -3275,8 +3275,8 @@ struct DeadRecordStop<'a> {
     destination: PathBuf,
 }
 
-/// The legacy-adoption form, which also captures the dead pane's
-/// output between its two shell proofs.
+// The legacy-adoption form, which also captures the dead pane's
+// output between its two shell proofs.
 struct LegacyAdoptionStop<'a> {
     expected_token: &'a str,
     expected_hash: &'a str,
@@ -24830,10 +24830,10 @@ its drain would also type, so it was not queued",
         self.recover_legacy_adoption_locked_with(record, pinned, options, || {})
     }
 
-    /// Every guard legacy adoption recovery makes before it publishes
-    /// anything: the exact token and record bytes, the record class,
-    /// the dead pane's shell proof on both sides of its output
-    /// capture, and a free archive destination.
+    // Every guard legacy adoption recovery makes before it publishes
+    // anything: the exact token and record bytes, the record class,
+    // the dead pane's shell proof on both sides of its output
+    // capture, and a free archive destination.
     fn legacy_adoption_stop_guards<'opt>(
         &self,
         record: &AgentRecord,
@@ -26048,10 +26048,10 @@ its drain would also type, so it was not queued",
     /// pane's, or the boxed child the wrapper runs — tests only the
     /// structured finish handoff, so write-handoff+release still reads
     /// no-handoff, and hard-blocks a successor's branch-changed
-    /// checkout. The awkward default that follows is parity rather
-    /// than an oversight: a plain stop of a live slotted lane usually
-    /// refuses, which makes `--keep-slot` the ordinary teardown of one,
-    /// headless exactly as interactive.
+    /// checkout. The awkward default that follows is one rule for
+    /// both lane kinds rather than an oversight: a plain stop of a
+    /// live slotted lane usually refuses, which makes `--keep-slot`
+    /// the ordinary teardown of one, headless exactly as interactive.
     fn slot_stop_plan(
         &self,
         agent_name: &str,
