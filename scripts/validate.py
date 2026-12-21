@@ -2217,6 +2217,8 @@ def cross_coverage_report(
                 elif expected_tools is not None and node not in failed_nodes \
                         and set(tools_here) != set(expected_tools.get(node, ())):
                     problems.append(f"{node}: passing node missing an expected tool")
+                # Tool-count problems refuse the night, but the records that
+                # arrived still really passed what they passed.
                 continue
             contradictory.add(node)
     trustworthy = [v for v in valid if str(v.get("node")) not in contradictory]
@@ -2599,8 +2601,16 @@ def _is_timing_gate(command: str) -> bool:
     return any(marker in command for marker in TIMING_COMMAND_MARKERS)
 
 
+def timing_contradictions(verified: case_timings.TimingReport,
+                          failed_gates: frozenset[str]) -> list[str]:
+    return [f"{gate}: failing timing case, gate not red" for gate in sorted(
+        {case.gate for case in verified.primary_cases
+         if case.outcome in ("fail", "error")} - failed_gates)]
+
+
 def case_timing_report(
-    directory: Path, expected_gates: Sequence[str] = ()
+    directory: Path, expected_gates: Sequence[str] = (),
+    failed_gates: frozenset[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Verify the per-case timing records of one run and render the bounded report.
 
@@ -2613,7 +2623,8 @@ def case_timing_report(
     verified = case_timings.verify_directory(directory, expected_gates=expected_gates)
     return (
         case_timings.render_report(verified),
-        verified.problems,
+        verified.problems + (timing_contradictions(verified, failed_gates)
+                             if failed_gates is not None else []),
         list(verified.missing_gates),
     )
 
@@ -2651,6 +2662,8 @@ def _print_failed_run_coverage(
         print("validate: delegated-live-scope skips measured by the live-scope node:")
         for line in coverage_state.measured:
             print(line)
+    for problem in coverage_state.problems:
+        print(f"  {problem}")
     missing = set(coverage_state.missing)
     for line in coverage_state.lines:
         if any(line.startswith(f"  {node}: no readable") for node in missing):
@@ -5160,9 +5173,6 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             failed_out=failed_steps,
             no_result_out=no_result_steps,
         )
-        timing_lines, timing_problems, timing_missing = case_timing_report(
-            timing_dir, expected_timing
-        )
         stranded = sorted({
             x for phase in failed_steps for entry in phase or []
             for x in (entry["not_launched"]  # type: ignore[attr-defined]
@@ -5177,6 +5187,10 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
                         skip_reasons.setdefault(str(skip.get("tag")), []).append(
                             str(skip.get("reason")))
 
+        timing_lines, timing_problems, timing_missing = case_timing_report(
+            timing_dir, expected_timing,
+            frozenset(str(x["tag"]) for phase in failed_steps
+                      for x in phase or [] if x.get("tag")))
         # The bound reading, so evidence summaries are the judgment the
         # nightly reader checks rather than a second, context-free one.
         coverage_state = cross_coverage_report(

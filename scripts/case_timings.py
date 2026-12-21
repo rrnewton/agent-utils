@@ -127,6 +127,7 @@ class TimingReport:
     #: record (a problem), a missing one means coverage could not be
     #: confirmed — the PARTIAL shape cross coverage already uses.
     missing_gates: tuple[str, ...] = ()
+    gates: tuple[str, ...] = ()
 
     @property
     def primary_count(self) -> int:
@@ -606,6 +607,8 @@ def verify_directory(
             runs.append(loaded_tap)
     for run in runs:
         loaded += 1
+        if not run.cases:
+            problems.append(f"{run.source}: timing record for {run.gate} has no cases")
         if len(set(run.inventory)) != len(run.inventory):
             problems.append(f"{run.source}: duplicate inventory entries in {run.gate}")
         seen: set[str] = set()
@@ -633,7 +636,8 @@ def verify_directory(
             primary[key] = case
     missing_gates = tuple(sorted(set(expected_gates) - primary_gates))
     ordered = tuple(sorted(primary.values(), key=lambda case: (case.runner, case.gate, case.case_id)))
-    return TimingReport(problems, ordered, nested_count, loaded, missing_gates)
+    return TimingReport(problems, ordered, nested_count, loaded, missing_gates,
+                        tuple(sorted({run.gate for run in runs})))
 
 
 def render_report(report: TimingReport, *, slowest: int = 20) -> list[str]:

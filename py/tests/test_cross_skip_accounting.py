@@ -232,7 +232,7 @@ def test_a_herdr_run_skip_counts_like_any_other_tool(
     differential = _differential()
     herdr = SimpleNamespace(
         checks=3,
-        failures=[],
+        failures=[], results=[("a", True), ("b", True), ("c", True)],
         notes=["a note"],
         skipped=[("e2e/all", "c-compiler", "no C compiler (cc, gcc, or clang) is on PATH")],
     )

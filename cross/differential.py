@@ -9226,6 +9226,8 @@ def compare_herdr_run(
     for note in herdr.notes:
         print(f"NOTE [{tool}] {note}")
     rep = Report(checks=herdr.checks, failures=list(herdr.failures))
+    rep.case_results = [(label, "pass" if ok else "fail", 0.0)
+                        for label, ok in herdr.results]
     for label, kind, reason in herdr.skipped:
         rep.skip(label, kind, reason)
     summary = f"{rep.checks} paired checks"
