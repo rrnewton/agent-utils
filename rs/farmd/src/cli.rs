@@ -4918,6 +4918,8 @@ mod tests {
             "health",
             "dashboard",
             "tray",
+            "mode",
+            "config",
             "install",
         ] {
             assert!(rows.contains(&cmd), "{cmd} not in {rows:?}");
@@ -4942,6 +4944,8 @@ mod tests {
                     "health",
                     "dashboard",
                     "tray",
+                    "mode",
+                    "config",
                     "install",
                     "uninstall"
                 ]
