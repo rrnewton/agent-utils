@@ -418,3 +418,22 @@ def test_stranded_record_cannot_prove(tmp_path: Path) -> None:
     (root/"records.json").write_text(json.dumps({"verdict":"failed","exit_code":1,"failed_steps":["rust.b"],"no_result_steps":[],"not_launched":["cross.a"],"schema":1,"dirty":False,"commit":"a"*40,"cross_coverage":{"expected_nodes":["cross.a"]},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
     result=nightly_report.report([f"lane={root}"],None,"a"*40)
     assert not result["measured"] and result["unmeasured_lanes"]==["lane"]
+
+
+def _lane(tmp_path: Path, name: str, verdict: str, cross: dict[str, object], failed: list[str]) -> str:
+    import hashlib
+    root=tmp_path/name; (root/"cross-coverage").mkdir(parents=True)
+    raw=json.dumps(cross).encode(); (root/"cross-coverage/x.json").write_bytes(raw)
+    (root/"plan.json").write_text('{"phases":{"main":["cross.a"]}}')
+    (root/"records.json").write_text(json.dumps({"verdict":verdict,"exit_code":1 if failed else 0,"failed_steps":failed,"no_result_steps":[],"not_launched":[],"schema":1,"dirty":False,"commit":"a"*40,"cross_coverage":{"expected_nodes":["cross.a"]},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
+    return f"{name}={root}"
+
+
+def test_red_and_partial_proof_directions(tmp_path: Path) -> None:
+    red=_lane(tmp_path,"red","failed",{"tool":"dagrun","node":"cross.a","verdict":"INCOMPLETE","skipped":[{"label":"box","kind":"boxing","allowed":False}],"passed":[]},["cross.a"])
+    proof=_lane(tmp_path,"proof","pass",{"tool":"dagrun","node":"cross.a","verdict":"OK","skipped":[],"passed":["box"]},[])
+    assert nightly_report.report([red,proof],None,"a"*40)["measured"] is True
+    partial=_lane(tmp_path,"partial","partial",{"tool":"dagrun","node":"cross.a","verdict":"PARTIAL","skipped":[{"label":"box","kind":"boxing","allowed":True}],"passed":[]},[])
+    result=nightly_report.report([partial],None,"a"*40)
+    assert result["unmeasured_lanes"]==["partial"]
+    assert nightly_report.report([partial,proof],None,"a"*40)["unmeasured_lanes"]==[]
