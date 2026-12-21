@@ -944,6 +944,8 @@ struct Ctx {
     token: String,
     cfg: WorkerConfig,
     governor: Option<Arc<governor::Runtime>>,
+    #[cfg(target_os = "linux")]
+    gpu_duty_disabled: Arc<AtomicBool>,
     bundles: Arc<BundleCache>,
     /// Host device probes and when they were taken: `advertise` runs
     /// every poll, and a 2 Hz device open in a claim loop is still a
@@ -961,6 +963,41 @@ struct Ctx {
     image_gates: Arc<ImageGates>,
     /// Manifest claims produced once at startup, off the claim loop.
     manifests: Arc<Mutex<BTreeMap<String, ManifestAd>>>,
+}
+
+#[cfg(target_os = "linux")]
+fn scoped_gpu_duty_requested() -> bool {
+    std::env::var_os("FARMD_SCOPED_GPU_DUTY").is_some_and(|value| value == "1")
+}
+
+#[cfg(target_os = "linux")]
+fn scoped_gpu_duty_disabled(cfg: &WorkerConfig) -> bool {
+    cfg.state_dir.join("gpu-duty.disabled").exists()
+}
+
+#[cfg(target_os = "linux")]
+fn disable_scoped_gpu_duty(ctx: &Ctx, why: &str) {
+    if ctx.gpu_duty_disabled.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Err(err) = std::fs::write(
+        ctx.cfg.state_dir.join("gpu-duty.disabled"),
+        format!("{why}\n"),
+    ) {
+        eprintln!("farmd worker: could not persist GPU duty disable: {err}");
+    }
+    eprintln!("farmd worker: scoped GPU duty disabled: {why}");
+}
+
+fn actual_gpu_compute(_cfg: &WorkerConfig, configured: u8) -> u8 {
+    #[cfg(target_os = "linux")]
+    if (1..100).contains(&configured)
+        && scoped_gpu_duty_requested()
+        && scoped_gpu_duty_disabled(_cfg)
+    {
+        return 100;
+    }
+    configured
 }
 
 /// Probe every configured device, unless a Podman service would run
@@ -1781,6 +1818,8 @@ pub fn run_with_token_file(
         addr,
         server_key,
         token,
+        #[cfg(target_os = "linux")]
+        gpu_duty_disabled: Arc::new(AtomicBool::new(scoped_gpu_duty_disabled(&cfg))),
         cfg,
         governor,
         bundles,
@@ -2295,7 +2334,7 @@ fn advertise_probed(
             gpu_memory_bytes: cfg
                 .gpu_memory_bytes
                 .map(|configured| configured.min(u64::from(limits.gpu_memory_gb) << 30)),
-            gpu_compute_percent: limits.gpu_compute_percent,
+            gpu_compute_percent: actual_gpu_compute(cfg, limits.gpu_compute_percent),
         })
     });
     let (free_milli, free_memory) = if let Some(offer) = &mode_offer {
@@ -3960,6 +3999,31 @@ fn execute(
         );
     }
     let container = plan.container;
+    let job_is_gpu = is_gpu_job_request(Some(profile), &job.spec.profile, &job.spec.requirements);
+    #[cfg(target_os = "linux")]
+    let strict_duty = scoped_gpu_duty_requested();
+    #[cfg(target_os = "linux")]
+    let mut gpu_duty = if strict_duty
+        && job_is_gpu
+        && !ctx.gpu_duty_disabled.load(Ordering::Acquire)
+    {
+        let scope = if job_cg.is_none() && plan.host_argv.is_some() {
+            crate::policy::ScopedGpuDuty::create(&format!("{}-g{generation}", job.id))
+        } else {
+            Err(std::io::Error::other(
+                "GPU duty requires a delegated host attempt",
+            ))
+        };
+        match scope {
+            Ok(scope) => Some(scope),
+            Err(err) => {
+                disable_scoped_gpu_duty(ctx, &format!("cannot create an owned GPU cgroup: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     // A governed job's cgroup (plus a governed container's record),
     // an ungoverned container's record, or — only here — a recorded
     // host group a successor can reap when this worker dies with the
@@ -4008,7 +4072,16 @@ fn execute(
         .stdout(log_stdout)
         .stderr(log_file)
         .process_group(0);
-    let job_is_gpu = is_gpu_job_request(Some(profile), &job.spec.profile, &job.spec.requirements);
+    #[cfg(target_os = "linux")]
+    if let Some(duty) = &gpu_duty {
+        if let Err(err) = duty.attach_before_exec(&mut cmd) {
+            disable_scoped_gpu_duty(
+                ctx,
+                &format!("cannot attach a child to its GPU cgroup: {err}"),
+            );
+            gpu_duty = None;
+        }
+    }
     if ctx.cfg.gpu_memory_bytes.is_some() || job_is_gpu {
         let initial_limits = resolve_presence_budget(&ctx.cfg, now_ms())
             .and_then(|b| b.limits)
@@ -4049,6 +4122,10 @@ fn execute(
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
+            #[cfg(target_os = "linux")]
+            if gpu_duty.is_some() {
+                disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} could not start", job.id));
+            }
             return fail_setup(&mut log, format!("spawn profile {}: {e}", job.spec.profile));
         }
     };
@@ -4094,7 +4171,7 @@ fn execute(
         Instant::now(),
     );
     #[cfg(target_os = "linux")]
-    let mut freeze_handle = if !ctx.cfg.presence_files.is_empty() {
+    let mut freeze_handle = if !strict_duty && !ctx.cfg.presence_files.is_empty() {
         Some(crate::policy::JobFreezeHandle::attach(
             &job.id,
             pid,
@@ -4175,6 +4252,13 @@ fn execute(
         }
         if lease.stale.load(Ordering::SeqCst) {
             #[cfg(target_os = "linux")]
+            if let Some(duty) = &mut gpu_duty {
+                if duty.applied() {
+                    disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} lost its lease", job.id));
+                }
+                let _ = duty.set_frozen(false);
+            }
+            #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
                 fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
             }
@@ -4191,6 +4275,10 @@ fn execute(
         }
         if lease.cancelled.load(Ordering::SeqCst) {
             #[cfg(target_os = "linux")]
+            if let Some(duty) = &mut gpu_duty {
+                let _ = duty.set_frozen(false);
+            }
+            #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
                 fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
             }
@@ -4201,6 +4289,10 @@ fn execute(
             break ("aborted", format!("cancelled; {}", proof.text), None);
         }
         if lease.reclaimed.load(Ordering::SeqCst) {
+            #[cfg(target_os = "linux")]
+            if let Some(duty) = &mut gpu_duty {
+                let _ = duty.set_frozen(false);
+            }
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
                 fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
@@ -4223,6 +4315,35 @@ fn execute(
         }
         // Local timeout excludes frozen time; the server wall timeout
         // plus attempt grace still bounds a frozen lease.
+        #[cfg(target_os = "linux")]
+        if let Some(duty) = &mut gpu_duty {
+            if last_policy_check.elapsed() >= Duration::from_millis(100) {
+                last_policy_check = Instant::now();
+                let now = now_ms();
+                let freeze = !ctx.gpu_duty_disabled.load(Ordering::Acquire)
+                    && resolve_presence_budget(&ctx.cfg, now).is_some_and(|budget| {
+                        budget.policy.is_some_and(|policy| {
+                            let mode = budget.effective_mode;
+                            let percent = policy.limits_for(mode).gpu_compute_percent;
+                            (1..100).contains(&percent)
+                                && crate::policy::evaluate_job_control(
+                                    mode, &policy, true, 0, 0, 0, now,
+                                )
+                                .freeze
+                        })
+                    });
+                if let Err(err) = duty.set_frozen(freeze) {
+                    disable_scoped_gpu_duty(
+                        ctx,
+                        &format!("GPU cgroup freeze or thaw failed: {err}"),
+                    );
+                    let _ = duty.set_frozen(false);
+                }
+            }
+            if duty.is_frozen() {
+                start += last_tick.elapsed();
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(ref mut fh) = freeze_handle {
             if last_policy_check.elapsed() >= Duration::from_millis(200) {
@@ -4273,6 +4394,13 @@ fn execute(
         last_tick = Instant::now();
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
             #[cfg(target_os = "linux")]
+            if let Some(duty) = &mut gpu_duty {
+                if duty.applied() {
+                    disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} timed out", job.id));
+                    let _ = duty.set_frozen(false);
+                }
+            }
+            #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
                 fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
             }
@@ -4296,6 +4424,14 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    #[cfg(target_os = "linux")]
+    let duty_was_applied = gpu_duty.as_ref().is_some_and(|duty| duty.applied());
+    #[cfg(target_os = "linux")]
+    drop(gpu_duty);
+    #[cfg(target_os = "linux")]
+    if duty_was_applied && outcome == "failed" {
+        disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} failed", job.id));
+    }
     let peaks = job_cg.as_ref().and_then(|cg| cg.peaks());
     // No cgroup cleanup here: the storage daemon serves collection,
     // and the guards drop in order at the end of the attempt.
@@ -4371,6 +4507,10 @@ fn execute(
     if let Some(t) = setup.borrow_mut().as_mut() {
         t.collect_ms = Some(elapsed_ms(collect_start));
         t.artifact_bytes = artifact_bytes;
+    }
+    #[cfg(target_os = "linux")]
+    if duty_was_applied && outcome == "failed" {
+        disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} failed", job.id));
     }
     let reason = named(&reason_with_setup(&reason, &setup.borrow()));
     report(

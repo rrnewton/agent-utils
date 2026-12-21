@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.5] - 2026-12-20
+
+### Fixed
+
+- Support cgroup-only GPU duty cycle on delegated Linux host workers with `FARMD_SCOPED_GPU_DUTY=1`. Freeze and thaw only worker-owned job cgroups below `farm.slice`. Pause errors and failed or timed-out jobs disable the limiter, persist the reason, and withdraw the advertised fractional compute cap.
+
 ## [0.54.4] - 2026-12-20
 
 ### Fixed

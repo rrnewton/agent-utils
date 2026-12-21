@@ -774,6 +774,95 @@ pub(crate) fn apply_farm_slice_limits(
     ))
 }
 
+/// Fractional GPU duty for an explicitly delegated host worker. Its child
+/// joins a new private cgroup before exec, so descendants inherit the scope.
+#[cfg(target_os = "linux")]
+pub(crate) struct ScopedGpuDuty {
+    dir: PathBuf,
+    frozen: bool,
+    applied: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ScopedGpuDuty {
+    pub(crate) fn create(attempt_id: &str) -> std::io::Result<Self> {
+        use std::io::{Error, ErrorKind};
+        let outside = || Error::new(ErrorKind::PermissionDenied, "worker must run in farm.slice");
+        let slice = find_farm_slice_cgroup().ok_or_else(outside)?;
+        let current = std::fs::read_to_string("/proc/self/cgroup")?;
+        let path = current
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .ok_or_else(outside)?;
+        let worker = Path::new("/sys/fs/cgroup").join(path).canonicalize()?;
+        if worker == slice || !worker.starts_with(&slice) {
+            return Err(outside());
+        }
+        if attempt_id.is_empty()
+            || !attempt_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "invalid attempt identifier",
+            ));
+        }
+        let dir = worker.join(format!("gpu-duty-{attempt_id}"));
+        std::fs::create_dir(&dir)?;
+        Ok(Self {
+            dir,
+            frozen: false,
+            applied: false,
+        })
+    }
+
+    pub(crate) fn attach_before_exec(
+        &self,
+        cmd: &mut std::process::Command,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let mut membership = std::fs::OpenOptions::new()
+            .write(true)
+            .open(self.dir.join("cgroup.procs"))?;
+        // Writing zero moves the calling child. No PID is accepted from a job
+        // or looked up after spawn, and the payload cannot start outside it.
+        unsafe {
+            cmd.pre_exec(move || membership.write_all(b"0\n"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_frozen(&mut self, freeze: bool) -> std::io::Result<()> {
+        if self.frozen != freeze {
+            std::fs::write(
+                self.dir.join("cgroup.freeze"),
+                if freeze { "1\n" } else { "0\n" },
+            )?;
+            self.frozen = freeze;
+            self.applied |= freeze;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_frozen(&self) -> bool {
+        self.frozen
+    }
+
+    pub(crate) fn applied(&self) -> bool {
+        self.applied
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScopedGpuDuty {
+    fn drop(&mut self) {
+        let _ = self.set_frozen(false);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 /// Lightweight per-job cgroup handle under `farm.slice` for instant
 /// `cgroup.freeze` / thaw (with `SIGSTOP`/`SIGCONT` process-group fallback
 /// when running outside `farm.slice`).

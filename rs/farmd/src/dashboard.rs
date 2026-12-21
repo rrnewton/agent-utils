@@ -2867,7 +2867,7 @@ MemAvailable: 1248 kB"
             None,
             storage_not_configured(),
         ));
-        assert!(page.contains("Farm job CPUs allocated"), "{page}");
+        assert!(page.contains("Farm job CPUs</span>"), "{page}");
         assert!(page.contains("Auto-refreshes every 5 s"), "{page}");
         assert!(page.contains("Icon colors:"), "{page}");
         assert!(page.contains("Workers"), "{page}");
@@ -2948,8 +2948,14 @@ MemAvailable: 1248 kB"
             items_omitted: 0,
         });
         let page = render(&doc);
-        assert!(page.contains("0.0 CPUs / 9.0 CPUs offered"), "{page}");
-        assert!(page.contains("0.0 CPUs / 8.0 CPUs offered"), "{page}");
+        assert!(
+            page.contains("0.0 CPUs allocated · 9.0 CPUs offered"),
+            "{page}"
+        );
+        assert!(
+            page.contains("0.0 CPUs allocated · 8.0 CPUs offered"),
+            "{page}"
+        );
         assert!(
             page.contains("Farm: 2 of 4 workers online (from farm.example.com)"),
             "{page}"

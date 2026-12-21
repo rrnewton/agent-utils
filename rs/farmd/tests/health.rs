@@ -124,22 +124,29 @@ fn schema_keys(v: &Value) {
             keys(&v["jobs"]["by_class"]),
             ["backfill", "batch", "benchmark", "ci", "soak"]
         );
-        assert_eq!(
-            keys(&v["workers"]),
-            [
-                "can_claim",
-                "capacity_fresh",
-                "fresh",
-                "frozen",
-                "governed",
-                "items",
-                "items_omitted",
-                "running_reported",
-                "stale",
-                "total",
-                "vetoed"
-            ]
-        );
+        let mut worker_keys = vec![
+            "can_claim",
+            "capacity_fresh",
+            "fresh",
+            "frozen",
+            "governed",
+            "items",
+            "items_omitted",
+            "running_reported",
+            "stale",
+            "total",
+            "vetoed",
+        ];
+        if v["backend"]["kind"] == "reference" {
+            worker_keys.splice(
+                0..0,
+                [
+                    "allocated_fresh_cpu_millicores",
+                    "allocated_fresh_memory_bytes",
+                ],
+            );
+        }
+        assert_eq!(keys(&v["workers"]), worker_keys);
         assert_eq!(
             keys(&v["storage"]),
             [
