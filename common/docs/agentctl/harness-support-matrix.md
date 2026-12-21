@@ -860,7 +860,10 @@ record class by name; it changes no per-harness cell. Codex headless:
 none in this edition, and `start`, `restore` and `turnover` refuse it up
 front naming this row (#1879). The Python edition's headless workers are
 a different mechanism; see
-[The Python edition](#the-python-edition).
+[The Python edition](#the-python-edition). Its Codex and agy headless launch
+commands and profiles omit structured effort because those turn runners
+cannot set it. The CLI still requires declared effort for interactive launches
+and Muse headless launches.
 
 ### Transcript reading
 
