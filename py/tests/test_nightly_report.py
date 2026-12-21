@@ -420,12 +420,12 @@ def test_stranded_record_cannot_prove(tmp_path: Path) -> None:
     assert not result["measured"] and result["unmeasured_lanes"]==["lane"]
 
 
-def _lane(tmp_path: Path, name: str, verdict: str, cross: dict[str, object], failed: list[str]) -> str:
+def _lane(tmp_path: Path, name: str, verdict: str, cross: dict[str, object], failed: list[str], unlaunched: list[str] | None = None) -> str:
     import hashlib
     root=tmp_path/name; (root/"cross-coverage").mkdir(parents=True)
     raw=json.dumps(cross).encode(); (root/"cross-coverage/x.json").write_bytes(raw)
     (root/"plan.json").write_text('{"phases":{"main":["cross.a"]}}')
-    (root/"records.json").write_text(json.dumps({"verdict":verdict,"exit_code":1 if failed else 0,"failed_steps":failed,"no_result_steps":[],"not_launched":[],"schema":1,"dirty":False,"commit":"a"*40,"cross_coverage":{"expected_nodes":["cross.a"]},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
+    (root/"records.json").write_text(json.dumps({"verdict":verdict,"exit_code":1 if failed else 0,"failed_steps":failed,"no_result_steps":[],"not_launched":unlaunched or [],"schema":1,"dirty":False,"commit":"a"*40,"cross_coverage":{"expected_nodes":["cross.a"]},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
     return f"{name}={root}"
 
 
@@ -437,3 +437,10 @@ def test_red_and_partial_proof_directions(tmp_path: Path) -> None:
     result=nightly_report.report([partial],None,"a"*40)
     assert result["unmeasured_lanes"]==["partial"]
     assert nightly_report.report([partial,proof],None,"a"*40)["unmeasured_lanes"]==[]
+
+
+def test_stranded_proof_beside_debtor(tmp_path: Path) -> None:
+    partial=_lane(tmp_path,"partial","partial",{"tool":"dagrun","node":"cross.a","verdict":"PARTIAL","skipped":[{"label":"box","kind":"boxing","allowed":True}],"passed":[]},[])
+    stranded=_lane(tmp_path,"stranded","failed",{"tool":"dagrun","node":"cross.a","verdict":"OK","skipped":[],"passed":["box"]},[], ["cross.a"])
+    result=nightly_report.report([partial,stranded],None,"a"*40)
+    assert result["measured"] is False
