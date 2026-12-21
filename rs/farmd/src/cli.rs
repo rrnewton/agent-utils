@@ -554,9 +554,29 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     }
                 }
                 Some("revoke") => {
-                    let o = parse_opts(&rest[1..], &["state", "id"], &[])?;
-                    server::token_revoke(Path::new(o.req("state")?), o.req("id")?)?;
-                    println!("revoked {}", o.req("id")?);
+                    let o = parse_opts(
+                        &rest[1..],
+                        &[
+                            "state",
+                            "id",
+                            "htcondor-revoke-file",
+                            "htcondor-domain",
+                            "condor-reconfig",
+                        ],
+                        &[],
+                    )?;
+                    let id = o.req("id")?;
+                    server::token_revoke(Path::new(o.req("state")?), id)?;
+                    if let Some(revoke_file) = o.get("htcondor-revoke-file") {
+                        let domain = o.req("htcondor-domain")?;
+                        server::revoke_htcondor_node(
+                            Path::new(revoke_file),
+                            domain,
+                            id,
+                            o.get("condor-reconfig").map(Path::new),
+                        )?;
+                    }
+                    println!("revoked {id}");
                 }
                 _ => {
                     return Err(
@@ -663,6 +683,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
                     "listen",
                     "http-listen",
                     "releases-dir",
+                    "backend-config",
                     "lease-ms",
                     "protected-after-ms",
                     "log-cap-bytes",
@@ -681,6 +702,9 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             let mut cfg = ServerConfig::new(PathBuf::from(o.req("state")?));
             cfg.http_listen = o.get("http-listen").map(str::to_string);
             cfg.releases_dir = o.get("releases-dir").map(PathBuf::from);
+            if let Some(bc) = o.get("backend-config") {
+                cfg.htcondor_backend = Some(htcondor::load_config(Path::new(bc))?);
+            }
             cfg.lease_ms = o.num("lease-ms", cfg.lease_ms)?;
             cfg.protected_after_ms = o.num("protected-after-ms", cfg.protected_after_ms)?;
             cfg.log_cap = o.num("log-cap-bytes", cfg.log_cap)?;

@@ -1927,6 +1927,11 @@ pub struct ServerConfig {
     /// Optional directory containing platform binaries (`farmd`, `farmd.exe`,
     /// or `releases.json`) served via authenticated signed releases.
     pub releases_dir: Option<PathBuf>,
+    /// Optional HTCondor backend config enabling coordinator HTTPS gateway
+    /// mode (`--backend-config FILE`, `#425` Step 3) so WAN trays and
+    /// dashboards talk to an HTCondor pool over `/farm-api/v1/*`.
+    #[cfg(not(windows))]
+    pub htcondor_backend: Option<crate::htcondor::CondorConfig>,
 }
 
 impl ServerConfig {
@@ -1960,6 +1965,8 @@ impl ServerConfig {
             started_ms: now_ms(),
             http_listen: None,
             releases_dir: None,
+            #[cfg(not(windows))]
+            htcondor_backend: None,
         }
     }
 

@@ -555,6 +555,75 @@ pub fn token_list(state: &Path) -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
+/// Atomically append a revoked node identity (`<id>@<domain>` and
+/// `<id>-bg@<domain>`) to a durable HTCondor revocation drop-in file covering
+/// `DENY_ADVERTISE_STARTD`, `DENY_ADVERTISE_MASTER`, `DENY_CLIENT`, and
+/// `DENY_READ` (#425 Section 5.3 dual revocation), and optionally invoke
+/// `condor_reconfig` so active HTCondor sessions terminate immediately.
+pub fn revoke_htcondor_node(
+    revoke_file: &Path,
+    domain: &str,
+    id: &str,
+    condor_reconfig: Option<&Path>,
+) -> Result<(), String> {
+    if !safe_id(id) {
+        return Err(format!("bad-id: {id:?}"));
+    }
+    let dom = domain.trim();
+    if dom.is_empty()
+        || dom.len() > 253
+        || !dom
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(format!("bad-htcondor-domain: {domain:?}"));
+    }
+    let mut denied: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Ok(existing) = std::fs::read_to_string(revoke_file) {
+        for line in existing.lines() {
+            if let Some((_, rhs)) = line.split_once('=') {
+                for tok in rhs.split([',', ' ', '\t']) {
+                    let t = tok.trim();
+                    if !t.is_empty() && t.contains('@') {
+                        denied.insert(t.to_string());
+                    }
+                }
+            }
+        }
+    }
+    denied.insert(format!("{id}@{dom}"));
+    denied.insert(format!("{id}-bg@{dom}"));
+    let list = denied.into_iter().collect::<Vec<_>>().join(", ");
+    let body = format!(
+        "# Managed by farmd dual revocation (#425 Section 5.3) -- do not hand-edit\n\
+         DENY_ADVERTISE_STARTD = $(DENY_ADVERTISE_STARTD), {list}\n\
+         DENY_ADVERTISE_MASTER = $(DENY_ADVERTISE_MASTER), {list}\n\
+         DENY_CLIENT = $(DENY_CLIENT), {list}\n\
+         DENY_READ = $(DENY_READ), {list}\n"
+    );
+    if let Some(parent) = revoke_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("htcondor-revoke-dir {}: {e}", parent.display()))?;
+        }
+    }
+    atomic_write(revoke_file, body.as_bytes())?;
+    if let Some(reconfig) = condor_reconfig {
+        let out = std::process::Command::new(reconfig)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("condor-reconfig {}: {e}", reconfig.display()))?;
+        if !out.status.success() {
+            return Err(format!(
+                "condor-reconfig failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Revoke one token under the transaction lock. Records reload per
 /// request, so new requests fail at once; a running attempt is not
 /// stopped by revocation (its report will refuse) — drain first.
@@ -1552,6 +1621,123 @@ fn health_sections(
 
 /// One locked transaction (caller re-authenticated inside): sweep
 /// expired leases, then run the verb. `health` alone skips sweep and
+/// Delegate authenticated wire verbs to an HTCondor coordinator backend
+/// (`farmd serve --backend-config FILE`, `#425` Step 3) so WAN trays,
+/// dashboards, and submitters talk to an HTCondor pool over the exact same
+/// pinned-key `/farm-api/v1/*` HTTPS API.
+fn handle_htcondor_gateway(
+    hc_cfg: &crate::htcondor::CondorConfig,
+    state: &Path,
+    req: Request,
+    timeout: Duration,
+) -> Result<(Value, Outgoing), String> {
+    use crate::scheduler::Scheduler as _;
+    let who = authenticate(state, &req.token)?;
+    let sched = crate::htcondor::HtCondorScheduler::new(hc_cfg.clone());
+    match req.verb.as_str() {
+        "ping" => Ok((
+            json!({
+                "id": who.id,
+                "role": who.role,
+                "version": env!("CARGO_PKG_VERSION"),
+                "wire": WIRE,
+                "backend": "htcondor",
+            }),
+            no_blob(),
+        )),
+        "health" => {
+            role(&who, "health", &["client", "worker", "submitter", "admin"])?;
+            if req.body.as_object().is_none_or(|o| !o.is_empty()) {
+                return Err("malformed-health: want {}".into());
+            }
+            let deadline = Instant::now() + timeout;
+            let sections = sched.health_snapshot(deadline, now_ms())?;
+            Ok((serde_json::to_value(sections).unwrap(), no_blob()))
+        }
+        "queue" => {
+            role(&who, "queue", &["submitter", "admin"])?;
+            Ok((sched.queue()?, no_blob()))
+        }
+        "status" => {
+            role(&who, "status", &["client", "submitter", "worker", "admin"])?;
+            let id = req.body["job_id"].as_str().ok_or("bad-job-id")?;
+            Ok((sched.status(id)?, no_blob()))
+        }
+        "cancel" => {
+            role(&who, "cancel", &["submitter", "admin"])?;
+            let id = req.body["job_id"].as_str().ok_or("bad-job-id")?;
+            Ok((sched.cancel(id)?, no_blob()))
+        }
+        "queue-health" => {
+            role(
+                &who,
+                "queue-health",
+                &["client", "submitter", "worker", "admin"],
+            )?;
+            let mut policy = crate::scheduler::QueueHealthPolicy::default();
+            if let Some(w) = req.body["warn_hours"].as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                policy.warn_hours = w;
+            }
+            if let Some(a) = req.body["alert_hours"].as_f64().filter(|v| v.is_finite() && *v >= 0.0) {
+                policy.alert_hours = a;
+            }
+            if let Some(s) = req.body["default_job_secs"].as_u64().filter(|v| *v > 0) {
+                policy.default_job_secs = s;
+            }
+            let q = sched.queue()?;
+            let qh = crate::scheduler::evaluate_queue_health(&q, &policy, now_ms());
+            Ok((serde_json::to_value(&qh).unwrap(), no_blob()))
+        }
+        "graph-status" => {
+            role(
+                &who,
+                "graph-status",
+                &["client", "submitter", "worker", "admin"],
+            )?;
+            let gid = req.body["graph_id"].as_str().ok_or("bad-graph-id")?;
+            Ok((sched.graph_status(gid)?, no_blob()))
+        }
+        "submit-graph" => {
+            role(&who, "submit-graph", &["submitter", "admin"])?;
+            let manifest: crate::dag::GraphManifest = serde_json::from_value(req.body)
+                .map_err(|e| format!("bad-graph-manifest: {e}"))?;
+            Ok((sched.submit_graph(&manifest)?, no_blob()))
+        }
+        "worker-jobs" => {
+            role(&who, "worker-jobs", &["client", "worker", "admin"])?;
+            let q = sched.queue()?;
+            let mut rows = Vec::new();
+            if let Some(items) = q.get("jobs").and_then(|v| v.as_array()) {
+                for item in items {
+                    let Some(j) = item.get("job") else { continue };
+                    let st = j["state"].as_str().unwrap_or("");
+                    if st == "running" || st == "queued" {
+                        let worker_id = j["attempts"]
+                            .as_array()
+                            .and_then(|a| a.last())
+                            .and_then(|a| a["worker"].as_str())
+                            .unwrap_or("");
+                        rows.push(json!({
+                            "id": j["id"],
+                            "label": j["spec"]["label"],
+                            "profile": j["spec"]["profile"],
+                            "class": j["spec"]["class"],
+                            "state": st,
+                            "worker": worker_id,
+                            "started_ms": j["attempts"].as_array().and_then(|a| a.last()).and_then(|a| a["started_ms"].as_u64()).unwrap_or(0),
+                            "progress": j["progress"],
+                        }));
+                    }
+                }
+            }
+            Ok((json!({"jobs": rows}), no_blob()))
+        }
+        other => Err(format!(
+            "unsupported-in-htcondor-gateway: verb {other:?} is handled directly by HTCondor daemons"
+        )),
+    }
+}
+
 /// retention, so a tray poll mutates no domain state.
 fn handle(
     cfg: &ServerConfig,
@@ -1590,6 +1776,9 @@ fn handle(
             serde_json::to_value(entry).unwrap(),
             Outgoing::Blob(f, actual_hash),
         ));
+    }
+    if let Some(ref hc_cfg) = cfg.htcondor_backend {
+        return handle_htcondor_gateway(hc_cfg, &cfg.state, req, lock_wait);
     }
     let _lock = txn_lock_wait(&cfg.state, lock_wait)?;
     // Re-authenticated under the lock: a token revoked while its blob
@@ -2386,8 +2575,10 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
-        "cancel" | "queue" | "have-blob" => (&["submitter", "admin"], 0),
-        "health" => (&["client", "worker", "submitter", "admin"], 0),
+        "cancel" | "queue" | "have-blob" | "submit-graph" => (&["submitter", "admin"], 0),
+        "health" | "queue-health" | "graph-status" => {
+            (&["client", "worker", "submitter", "admin"], 0)
+        }
         "worker-jobs" => (&["client", "worker", "admin"], 0),
         "status" | "get-log" | "get-blob" | "ping" | "releases" | "get-release" => {
             (&["client", "submitter", "worker", "admin"], 0)
@@ -3917,5 +4108,40 @@ mod tests {
         assert!(read_token_file(&link).is_err());
         assert_eq!(read_token_file(&real).unwrap(), "validtoken123");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn htcondor_dual_revocation_writes_deny_dropin_atomically_and_deduplicates() {
+        let dir = std::env::temp_dir().join(format!("farmd-dualrev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dropin = dir.join("99-revoked.conf");
+        revoke_htcondor_node(&dropin, "pool.example.com", "ep1", None).unwrap();
+        revoke_htcondor_node(&dropin, "pool.example.com", "ep2", None).unwrap();
+        // Repeated revocation of ep1 stays deduplicated.
+        revoke_htcondor_node(&dropin, "pool.example.com", "ep1", None).unwrap();
+        let text = std::fs::read_to_string(&dropin).unwrap();
+        for key in [
+            "DENY_ADVERTISE_STARTD",
+            "DENY_ADVERTISE_MASTER",
+            "DENY_CLIENT",
+            "DENY_READ",
+        ] {
+            let line = text.lines().find(|l| l.starts_with(key)).unwrap();
+            assert!(line.contains("ep1@pool.example.com"), "{line}");
+            assert!(line.contains("ep1-bg@pool.example.com"), "{line}");
+            assert!(line.contains("ep2@pool.example.com"), "{line}");
+            assert_eq!(line.matches("ep1@pool.example.com").count(), 1, "{line}");
+        }
+        assert!(revoke_htcondor_node(&dropin, "bad domain!", "ep1", None).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verb_caps_includes_htcondor_gateway_verbs() {
+        let cfg = ServerConfig::new(PathBuf::from("/tmp"));
+        assert!(verb_caps(&cfg, "queue-health").is_some());
+        assert!(verb_caps(&cfg, "graph-status").is_some());
+        assert!(verb_caps(&cfg, "submit-graph").is_some());
     }
 }

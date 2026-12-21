@@ -116,12 +116,17 @@ Under HTCondor there are two distinct artifacts on each execute host:
        `reasons: ["only-blocked-jobs", "queued-below-alert-threshold"]`.
    - All temporary pool state and containers torn down; HTCondor remains
      strictly off the public internet until Section 5 passes.
-3. **Step 3 — Coordinator HTTPS Gateway over `dyn Scheduler` + Queue Health (`#423`)**:
-   - Wire `/farm-api/v1/{challenge,redeem,wire,releases}` to `HtCondorScheduler`
-     so existing Windows/Linux trays and dashboards connect seamlessly.
-   - Implement `farmd status --queue-health` (`#423`) on `HtCondorScheduler`.
-   - Run side by side with the live reference farm during overlap, then retire
-     the reference scheduler from the live farm after owner sign-off.
+3. **Step 3 — Coordinator HTTPS Gateway over `dyn Scheduler` + Queue Health (`#423`) + Dual Revocation (Section 5.3) — CODE COMPLETE (`0.53.0`; live farm NOT switched)**:
+   - Wired `farmd serve --backend-config FILE` to front `HtCondorScheduler` over
+     `/farm-api/v1/{challenge,redeem,wire,releases}` (`ping`, `health`, `queue`,
+     `status`, `cancel`, `queue-health`, `graph-status`, `submit-graph`,
+     `worker-jobs`) so Windows/Linux trays and dashboards connect seamlessly.
+   - Implemented `farmd status --queue-health` (`#423`) on `HtCondorScheduler`.
+   - Implemented dual revocation (`farmd token revoke --htcondor-revoke-file ...
+     --htcondor-domain ... [--condor-reconfig ...]`).
+   - Remaining before any live farm switch: Section 5.1 TLS cert verification
+     on WAN `9618/tcp`, Section 5.4 host firewall + negative-control tests, and
+     explicit owner sign-off.
 4. **Step 4 — DAGMan Dependencies (`#424`)**:
    - Extend `Scheduler` trait with `submit_graph` + DAG node status parsing.
    - Lower submitted graphs to HTCondor `.dag` + `condor_submit_dag`.

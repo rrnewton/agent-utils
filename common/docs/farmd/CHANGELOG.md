@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.53.0] - 2026-12-20
+
+### Added
+
+- **HTCondor Coordinator HTTPS Gateway (`farmd serve --backend-config FILE`, `#425` Step 3)**:
+  - Enabled `farmd serve` to front an `HtCondorScheduler` over the existing pinned-key `/farm-api/v1/{challenge,redeem,wire,releases}` HTTPS API (`ping`, `health`, `queue`, `status`, `cancel`, `queue-health`, `graph-status`, `submit-graph`, `worker-jobs`) so existing Windows and Linux trays and dashboards connect to an HTCondor pool with zero client changes.
+- **HTCondor Dual Revocation (`#425` Section 5.3)**:
+  - Added `--htcondor-revoke-file FILE --htcondor-domain DOMAIN [--condor-reconfig PATH]` to `farmd token revoke`, atomically revoking both the `farmd` API token + pending pairings and writing `<id>@<domain>` + `<id>-bg@<domain>` into the HTCondor `DENY_ADVERTISE_STARTD` / `DENY_ADVERTISE_MASTER` / `DENY_CLIENT` / `DENY_READ` drop-in (and invoking `condor_reconfig` when provided).
+
 ## [0.52.4] - 2026-12-20
 
 ### Security
