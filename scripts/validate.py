@@ -367,6 +367,10 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # the real known-red list, which nothing judged before. Their
     # component still brings the graph contract. Editions stays global,
     # because the resolver dispatches every tool through it at runtime.
+    # The functional smoke and its fixtures have one observer, the
+    # rust-only check in the Rust group. Nothing builds the Containerfile
+    # today, so the global rule wasn't covering it either.
+    ("validation/rust-only/", frozenset({RUST})),
     ("validation/known-red.toml", frozenset()),
     ("validation/signal-targets.toml", frozenset()),
     # The rest of validation/ stays global, and a new fragment must be
@@ -519,6 +523,8 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
     "scripts/check_no_any.py": (
         "repository.check.python-types", "cross.check.mypy",
         "vibe-talk.check.scripts"),
+    # One unowned skill a Rust test reads at runtime (#2762).
+    "skills/agentctl-chat/SKILL.md": ("rust.agentctl.test",),
 }
 
 
@@ -2434,8 +2440,11 @@ def _node22_runtime_skips(chosen_tags: set[str], env: Mapping[str, str]) -> list
 
     # The graph namespaces its setup steps by fragment, so a bare
     # "setup.node22" matched nothing and this skip never fired.
+    # Farmd's dashboard step provisions Node itself, because a farmd-only
+    # selection doesn't pull in a fragment that owns a setup step.
     setup_tags = sorted(tag for tag in chosen_tags
-                        if tag == "setup.node22" or tag.endswith(".setup.node22"))
+                        if tag == "setup.node22" or tag.endswith(".setup.node22")
+                        or tag == "rust.farmd.dashboard-js")
     if not setup_tags:
         return []
     try:
