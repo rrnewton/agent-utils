@@ -1250,8 +1250,13 @@ impl ThreadNames {
     /// a page sends after Main's, and then at most once a minute. For a write-scope caller, any due
     /// thread root not already handled in `page.threads` / `page.thread` is also queued here so
     /// flat and main views automatically trigger thread summarization without requiring a separate
-    /// thread-list read. A root under the threshold is not looked up at all, so a page of roots
-    /// nobody has answered asks the store nothing.
+    /// thread-list read.
+    ///
+    /// Scope limit: queueing remains read-driven and write-scope only — read-scope callers never
+    /// spend model calls, and a thread whose root has never been loaded on a write-scope page
+    /// (threads list, thread view, main, or flat) is not queued until it appears on one.
+    /// A root under the threshold is not looked up at all, so a page of roots nobody has answered
+    /// asks the store nothing.
     #[allow(clippy::too_many_arguments)]
     async fn name_roots(
         self: &Arc<Self>,
@@ -2749,6 +2754,93 @@ mod tests {
         assert!(
             names.known_name(&channel, "thread-1").is_some(),
             "flat-view root should automatically queue and summarize a due thread"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flat_view_roots_respect_naming_interval_pacing() {
+        let summarizer = Arc::new(crate::summarize::fake::FakeSummarizer::naming_threads());
+        let (state, discord, _store) =
+            crate::testing::state_with_backend(&crate::testing::config_toml(), summarizer.clone());
+        let channel = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        for tid in ["thread-a", "thread-b"] {
+            let root_id = discord.seed_thread_at(
+                &channel,
+                "alice",
+                &format!("root message for {tid}"),
+                tid,
+                true,
+                None,
+                None,
+            );
+            for idx in 1..=3 {
+                discord.seed_thread_at(
+                    &channel,
+                    "bob",
+                    &format!("reply {idx} in {tid}"),
+                    tid,
+                    false,
+                    Some(&root_id),
+                    None,
+                );
+            }
+        }
+        let request = TimelineRequest {
+            view: TimelineView::Flat,
+            ..TimelineRequest::default()
+        };
+        let mut page = state
+            .chat
+            .fetch_timeline(&channel, &request)
+            .await
+            .expect("flat timeline");
+        let interval = Duration::from_secs(30);
+        let names = Arc::new(ThreadNames::with_interval(interval));
+        let deps = ThreadDeps::from_state(&state);
+        names
+            .annotate(&deps, &channel, &request, &mut page, true)
+            .await;
+
+        // First turn runs immediately on the virtual clock.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let named_after_1s = ["thread-a", "thread-b"]
+            .iter()
+            .filter(|tid| names.known_name(&channel, tid).is_some())
+            .count();
+        assert_eq!(
+            named_after_1s, 1,
+            "only one thread should be named before the 30s pacing interval elapses"
+        );
+
+        // Still before the 30s interval: second thread must remain paced.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let named_after_21s = ["thread-a", "thread-b"]
+            .iter()
+            .filter(|tid| names.known_name(&channel, tid).is_some())
+            .count();
+        assert_eq!(
+            named_after_21s, 1,
+            "second thread must wait for the full 30s pacing interval"
+        );
+
+        // Advance past the 30s interval: second thread is now named.
+        tokio::time::advance(Duration::from_secs(15)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let named_after_36s = ["thread-a", "thread-b"]
+            .iter()
+            .filter(|tid| names.known_name(&channel, tid).is_some())
+            .count();
+        assert_eq!(
+            named_after_36s, 2,
+            "both threads should be named once the 30s pacing interval has elapsed"
         );
     }
 }
