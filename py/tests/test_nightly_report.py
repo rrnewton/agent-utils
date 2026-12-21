@@ -406,7 +406,7 @@ def test_unproved_lane_is_named(tmp_path: Path) -> None:
     (root/"plan.json").write_text('{"phases":{"main":["cross.a"]}}')
     (root/"records.json").write_text(json.dumps({"verdict":"failed","exit_code":1,"failed_steps":["cross.a"],"no_result_steps":[],"not_launched":[],"schema":1,"dirty":False,"commit":"a"*40,"cross_coverage":{"expected_nodes":["cross.a"]},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
     result=nightly_report.report([f"lane={root}"],None,"a"*40)
-    assert "well" in str(result["lanes"]) and "box" in str(result["lanes"]) and not result["measured"] and result["unmeasured_lanes"]==["lane"]
+    lanes=result["lanes"]; assert isinstance(lanes,list) and isinstance(lanes[0],dict) and lanes[0]["well"] is True and lanes[0]["complete"] is True and lanes[0]["cross_owed"]==[["dagrun","box","boxing"]] and not result["measured"] and result["unmeasured_lanes"]==["lane"]
 
 
 def test_stranded_record_cannot_prove(tmp_path: Path) -> None:
