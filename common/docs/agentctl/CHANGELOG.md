@@ -7,6 +7,22 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.4] - 2026-12-21
+
+### Fixed
+
+- The guide and harness support matrix no longer lend Antigravity
+  an interrupt or a resumable start it doesn't have (#1233
+  headless-codex). Its console offers no `/interrupt`,
+  `agentctl interrupt` and `turnover --interrupt` meet the same
+  refusal, and urgent delivery stays serial and queued; only a
+  restart, revive or restore of the same record resumes the
+  bound conversation, since a new start refuses `--resume` and
+  the record names a wrapper id. The Python edition's help and
+  turn-runner refusals now count Antigravity among the Rust
+  wrapper records that edition can't run. Code behaviour didn't
+  change, and a live Codex turn and slot drill are still owed.
+
 ## [0.49.3] - 2026-12-21
 
 ### Fixed

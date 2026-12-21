@@ -523,7 +523,8 @@ edition still has no turn object.
   turn the harness reported started, never a queued input, and no
   running turn is a refusal rather than a host-resolved guess; a host
   refusal reaches the caller whole and holds nothing (#3091); no turn
-  running refuses on every adapter, and compaction or another turn's
+  running refuses on every adapter that takes an interrupt, and
+  compaction or another turn's
   completion never ends the tracked turn. Claude Code's control
   request and the exec relay name no turn. Codex has no interrupt
   request to send, because one `codex exec` is the turn, so its relay
@@ -595,8 +596,10 @@ the stream rather than risking the next result landing on the wrong
 input.
 
 **Urgent rank, child-done, and backlog (#2834), the same wrapper code
-for every adapter.** Rank comes from existing queue fields in
-memory; no stored file changes. Owner shape wins first. An exact
+for every adapter, though what a scan may hand over still differs:
+Antigravity's serial stream takes exactly one queued item per turn, so
+the ranking picks that item and no combined backlog ever rides with it.**
+Rank comes from existing queue fields in memory; no stored file changes. Owner shape wins first. An exact
 watch-agents child-done notice (hashed id, supersede key, and verdict line
 agreeing, red included; since #3014 only one an older watcher queued, as a
 finish now rides the `agent-watch-` digest at watcher rank) counts as normal and turn-boundary, with its file
@@ -622,7 +625,10 @@ with the batchable delivery-order prefix. Interactive, unknown-TUI, and
 cloud delivery gain no such rank or backlog here.
 
 **What an interrupt does.** The triggers are `agentctl interrupt NAME`,
-or `/interrupt` in `agentctl console`.
+or `/interrupt` in a console that offers one. An Antigravity console
+doesn't: its banner and `/help` omit the command, a typed `/interrupt`
+line is refused in place (any message stays in the editor), and Ctrl-C
+interrupts nothing there.
 
 - The wrapper sends Claude Code a `control_request` of subtype
   `interrupt` and kills nothing itself. Claude Code stops the running
@@ -1023,7 +1029,11 @@ consecutive, and a failed count can't fence a later success. The status
 row offers no interrupt, approval or compaction for such a lane, and
 its console offers neither interrupt nor approvals. Turnover does work here, unlike Codex, because the journal
 names only a new wrapper id and the fresh native conversation binds to it;
-its writer check reads that binding.
+its writer check reads that binding. `turnover --interrupt` can't end
+a running Antigravity turn, though: the handoff request still queues
+urgent, the serial stream still won't take it mid-turn, and the stop
+that follows meets the interrupt refusal and waits for the turn or for
+`--wait` to run out.
 
 ### Transcript reading
 
@@ -1128,10 +1138,12 @@ screen.
   an event log.
 - **Unknown TUI**: partial — the same snapshot `read`; nothing else.
 - **Headless (all five)**: supported — `tail`
-  follows the event log, `console` adds the owner's input line and
-  `/interrupt` (#670 agentctl-console; `rs/agentctl/src/console.rs`).
-  Approval answers belong to the lanes that can ask, so a Codex,
-  Antigravity, Pi or Muse-exec console doesn't offer them.
+  follows the event log, and `console` adds the owner's input line
+  (#670 agentctl-console; `rs/agentctl/src/console.rs`). The console's
+  commands follow the lane, though. `/interrupt` appears only where the
+  harness takes one, so an Antigravity console offers no interrupt at
+  all, and approval answers belong to the lanes that can ask, so a
+  Codex, Antigravity, Pi or Muse-exec console doesn't offer them.
 
 ### Session identity
 
@@ -1171,7 +1183,14 @@ restore-native-sessions).
   `headless.session` and resumes it across restarts; stop and the
   back-fill mirror it into `native_session`. A dead turn runner is
   not this wrapper: it gets no stop capture and no inferred apply,
-  though a session already recorded stays as recorded. Codex is one
+  though a session already recorded stays as recorded. Antigravity
+  needs the narrower reading of "resumes it": `headless.session` there
+  is a wrapper generation id, and the native conversation the process
+  assigned stands in a binding beside the record, written before the
+  first input can leave. A wrapper restart, revive or restore of that
+  same record resumes the bound conversation, while a new headless
+  start can't be given a conversation at all — `--resume` refuses by
+  name, and the lane starts fresh. Codex is one
   of two headless harnesses whose id agentctl can't choose — Antigravity
   binds its native conversation beside a wrapper id, above — so a fresh
   record holds an internal pending session until the first
@@ -1287,7 +1306,10 @@ Moving one conversation between headless and interactive presentation
   which the code never backed; #1234 headless-muse closed on the
   adapter and a live run, not on a takeover. Converting any of them is
   still stop, then start on the same session where the harness allows
-  it.
+  it. Antigravity isn't one of those: a new headless start refuses a
+  supplied conversation, and the session its record names is the
+  wrapper id rather than the bound native conversation, so only
+  reviving or restoring the same record carries that conversation on.
 - **Unknown TUI**: none.
 
 ### Restore / revive (launch replay)
@@ -1345,7 +1367,11 @@ no cell either.
   a lane revived before its first `thread.started` still has only its
   pending session, so its next turn is a fresh exec. Turnover is the
   exception in this neighbourhood, and it refuses Codex by name because
-  its journal names a caller-chosen new session.
+  its journal names a caller-chosen new session. Antigravity rides the
+  same-record path too, since the record's wrapper id still selects the
+  bound native conversation; that isn't a `--resume` start, which the
+  harness refuses, so stopping the lane and starting a new one loses
+  the conversation where a revive wouldn't.
 
 ### Orphaned harness (`harness-orphaned`, #1603 agentctl-orphaned-harness)
 
@@ -2186,7 +2212,10 @@ holds (`rs/agentctl/src/subagents.rs`, `rs/agentctl/src/headless/wrapper.rs`,
   now knows Codex's positional forms, `codex exec resume <thread>` and
   `codex resume <thread>`, where the id follows a subcommand rather
   than a flag, and Antigravity's `--conversation`, judged against the
-  bound native conversation rather than the wrapper id). A start resuming a session preflights its writers before any
+  bound native conversation rather than the wrapper id). A start
+  resuming a session — every harness but Antigravity, whose new start
+  refuses a supplied conversation and whose bound writers the wrapper's
+  own guard judges on restart — preflights its writers before any
   record, directory or unit exists: it waits briefly for them to exit,
   then refuses by name with each writer's pid and program, signalling
   nothing, because a legitimate interactive session looks exactly like a
