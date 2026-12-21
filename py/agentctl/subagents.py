@@ -2311,6 +2311,37 @@ def _latest_confirmed_delivery(queue: Path) -> float | None:
     return latest
 
 @dataclass
+def _agent_scope_unit(registry: Path, agent: str, token: str) -> str:
+    """Name one agent scope exactly as the other edition does."""
+    value = 0xCBF29CE484222325
+    for byte in str(registry).encode():
+        value = ((value ^ byte) * 0x100000001B3) & ((1 << 64) - 1)
+    clean = "".join(c if c.isascii() and (c.isalnum() or c == "-") else "-" for c in agent)
+    generation = "".join(c for c in token if c.isascii() and c.isalnum())[:12]
+    return f"agentctl-agent-{value:08x}-{clean}-{generation}.scope"
+
+
+def _enter_agent_scope(client: object, pane_id: str, unit: str) -> bool:
+    """Move a fresh pane shell into its own transient scope."""
+    info = client.process_info(pane_id)  # type: ignore[attr-defined]
+    pid = info.shell_pid
+    def landed() -> bool:
+        try:
+            return f"/{unit}" in Path(f"/proc/{pid}/cgroup").read_text()
+        except OSError:
+            return False
+    if landed():
+        return True
+    run = subprocess.run(["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "1", "PIDs", "au", "1", str(pid), "0"], capture_output=True, text=True)
+    if run.returncode:
+        raise RuntimeError(run.stderr.strip())
+    for _ in range(100):
+        if landed():
+            return True
+        time.sleep(0.01)
+    raise RuntimeError(f"pid {pid} didn't land in {unit}")
+
+
 class AgentRecord:
     """Versioned launch identity for managed interactive agents."""
     name: str
@@ -7133,6 +7164,14 @@ class ManagedAgents:
             record, workspace_id, environment, project_workspace
         )
         assert record.pane_id is not None
+        if slot_command is None and relay_command is None and sys.platform == "linux":
+            unit = _agent_scope_unit(self.registry, record.name, record.token)
+            try:
+                if _enter_agent_scope(self.client, record.pane_id, unit):
+                    record._unknown["agent_scope"] = unit
+                    self._save(record)
+            except Exception as exc:
+                print(f"agentctl: warning: {record.name} has no per-agent scope: {exc}; freeze pause won't apply", file=sys.stderr)
         if slot_command is not None:
             self.client.enter_slot_sandbox(
                 record.pane_id, slot_command, timeout=startup_timeout
