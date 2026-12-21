@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.59.6] - 2026-12-20
+
+### Fixed
+
+- Every launcher refusal ahead of declaration rechecks the scratch under the state lock, not only the ones beside a manifest probe. Config, transfer, start, custody, bundle, vacated, veto, bounds and quota refusals all answer duplicate when another arrival declared the scratch meanwhile, while the governor refusals after this arrival's own declaration still write their own attempt. The readiness helper also declares the state parameter its callers were already passing, so the code compiles.
+
+
 ## [0.59.5] - 2026-12-20
 
 ### Fixed
