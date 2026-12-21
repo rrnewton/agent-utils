@@ -4119,7 +4119,12 @@ fn run_step(ctx: StepCtx) {
     ) {
         let channel = crate::pid_namespace::StepEnvChannel::new()
             .expect("pid namespace step environment pipe");
-        base_cmd = wrapper.wrap(&base_cmd, channel.read_fd());
+        base_cmd = wrapper.wrap(
+            &base_cmd,
+            channel.read_fd(),
+            std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1")
+                && std::env::var("DAGRUN_BUS_MASK_EXEMPT").ok().as_deref() != Some(&tag),
+        );
         namespace = Some((wrapper.bash.clone(), channel));
     }
     // cpu.max core cap. `inner_jobs` (declared width) still keys the command's `-j` flag above;
@@ -4234,6 +4239,16 @@ fn run_step(ctx: StepCtx) {
         cmd.env(DELEGATED_UNBOXED_ENV, "1");
     }
     cmd.env_remove(DAGRUN_EXTRA_ARGS_ENV);
+    cmd.env_remove("DAGRUN_BUS_MASK_RUNTIME");
+    if std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() == Some("1")
+        && std::env::var("DAGRUN_BUS_MASK_EXEMPT").ok().as_deref() != Some(&tag)
+    {
+        if let Ok(r) = std::env::var("XDG_RUNTIME_DIR") {
+            cmd.env("DAGRUN_BUS_MASK_RUNTIME", r);
+            cmd.env("DAGRUN_BUS_JOB_UID", unsafe { libc::getuid() }.to_string());
+            cmd.env("DAGRUN_BUS_JOB_GID", unsafe { libc::getgid() }.to_string());
+        }
+    }
     if let Some((name, value)) = &cmdtype_env {
         cmd.env(name, value);
     }
@@ -5881,6 +5896,21 @@ fn run_dag_boxed_deadline_limited_with_cpu_and_resource_caps(
     // door a LIBRARY caller comes through with a hand-built DagConfig -- and a cycle reaching the
     // planner is not a bad report, it is a stack-overflow abort (core dump) in this edition and a
     // RecursionError in the Python edition.
+    if std::env::var_os("DAGRUN_BUS_MASKING").is_some()
+        && (std::env::var("DAGRUN_BUS_MASKING").ok().as_deref() != Some("1")
+            || !pid_namespaces
+            || cfg
+                .steps
+                .iter()
+                .any(|x| x.pid_namespace_opt_out_reason.is_some())
+            || std::env::var_os("DAGRUN_DELEGATED_UNBOXED").is_some()
+            || !matches!(&cgroups,Some(m) if m.enabled())
+            || std::env::var("XDG_RUNTIME_DIR").ok().as_deref()
+                != Some(&format!("/run/user/{}", unsafe { libc::getuid() })))
+    {
+        eprintln!("bus-masking-placement-refused");
+        return RunResult::default();
+    }
     let structural = graph_structure_violations(cfg);
     if !structural.is_empty() {
         eprintln!(

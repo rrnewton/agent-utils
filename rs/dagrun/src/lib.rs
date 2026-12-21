@@ -20,6 +20,7 @@
 pub mod admission;
 pub mod ambient;
 pub mod attribution;
+pub mod bus_masking;
 pub mod capabilities;
 pub mod cgroup;
 pub mod cli;

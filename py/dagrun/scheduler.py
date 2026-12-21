@@ -1629,6 +1629,8 @@ class Runner:
         a failure does not trip fail-fast, so termination rests on the first clause: independent
         work keeps launching and only true dependents enter the dependency-skip closure.
         """
+        if "DAGRUN_BUS_MASKING" in os.environ and os.environ["DAGRUN_BUS_MASKING"]!="0" and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not self.pid_namespaces or not self.cgroups.enabled or any(x.pid_namespace_opt_out_reason for x in self.cfg.steps) or os.environ.get("XDG_RUNTIME_DIR")!=f"/run/user/{os.getuid()}" or os.environ.get("DAGRUN_DELEGATED_UNBOXED") or os.environ.get("DAGRUN_DIRECT_CGROUP")):
+            print("bus-masking-placement-refused",file=sys.stderr); return False
         threads: list[tuple[threading.Thread, Step]] = []
         wall_start = time.time()
         self.run_origin_monotonic = time.monotonic()
@@ -2013,6 +2015,9 @@ class Runner:
             env.pop(name, None)
         cmdtype_env = cmdtype_env_with_inner_jobs(step, inner_jobs)
         env.pop(DAGRUN_EXTRA_ARGS_ENV, None)
+        env.pop("DAGRUN_BUS_MASK_RUNTIME", None)
+        if os.environ.get("DAGRUN_BUS_MASKING") == "1" and os.environ.get("DAGRUN_BUS_MASK_EXEMPT") != step.tag and os.environ.get("XDG_RUNTIME_DIR"):
+            env["DAGRUN_BUS_MASK_RUNTIME"]=os.environ["XDG_RUNTIME_DIR"]; env["DAGRUN_BUS_JOB_UID"]=str(os.getuid()); env["DAGRUN_BUS_JOB_GID"]=str(os.getgid())
         env.update(cmdtype_env)
         # A delegation is one-step authority, never ambient inheritance. Ordinary children must
         # not be able to launch another scheduler merely because their parent was delegated.
@@ -2081,7 +2086,7 @@ class Runner:
             # redirects anything on the host.
             env_channel = StepEnvChannel()
             assert env_channel.read_fd is not None
-            base_cmd = namespace_wrapper.wrap(base_cmd, env_channel.read_fd)
+            base_cmd = namespace_wrapper.wrap(base_cmd, env_channel.read_fd, os.environ.get("DAGRUN_BUS_MASKING")=="1" and os.environ.get("DAGRUN_BUS_MASK_EXEMPT")!=step.tag)
 
         # When per-step cgroups are enabled, prepare_command wraps the command so the bash
         # leader self-moves into the step's child cgroup BEFORE forking any grandchild (the
@@ -3263,6 +3268,8 @@ def run_dag_limited(
     # door a LIBRARY caller comes through with a hand-built DagConfig -- and a cycle reaching the
     # planner is not a bad report, it is a RecursionError here and a stack-overflow abort (core
     # dump) in the Rust edition.
+    if "DAGRUN_BUS_MASKING" in os.environ and (os.environ["DAGRUN_BUS_MASKING"]!="1" or not pid_namespaces or any(x.pid_namespace_opt_out_reason for x in cfg.steps) or os.environ.get("DAGRUN_DELEGATED_UNBOXED")):
+        print("bus-masking-placement-refused",file=sys.stderr); return RunResult(ok=False,wall_s=0.0)
     structural = graph_structure_violations(cfg)
     if structural:
         print(
