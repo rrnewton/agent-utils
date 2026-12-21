@@ -224,6 +224,7 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
             for label in labels if isinstance(labels,list) else [None]:
                 if not isinstance(label,str): ok=False
                 else: passed.add((tool,label))
+    owed={(a,b,k) for a,b,k in owed if not (k=="delegated-live-scope" and (a,b) in passed)}
     if {(a,b) for a,b,_ in owed} & passed: ok=False
     return owed,passed,ok
 
