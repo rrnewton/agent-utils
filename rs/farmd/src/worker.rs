@@ -3405,6 +3405,22 @@ impl Lease {
     }
 }
 
+struct ReportMetrics {
+    peaks: Option<crate::Peaks>,
+    timings: Option<AttemptTimings>,
+    usage: Option<crate::accounting::Measurements>,
+}
+
+impl From<(Option<crate::Peaks>, Option<AttemptTimings>)> for ReportMetrics {
+    fn from((peaks, timings): (Option<crate::Peaks>, Option<AttemptTimings>)) -> Self {
+        Self {
+            peaks,
+            timings,
+            usage: None,
+        }
+    }
+}
+
 fn report(
     ctx: &Ctx,
     lease: &Lease,
@@ -3412,9 +3428,13 @@ fn report(
     reason: &str,
     exit: Option<i64>,
     missing: Vec<String>,
-    measured: (Option<crate::Peaks>, Option<AttemptTimings>),
+    measured: impl Into<ReportMetrics>,
 ) {
-    let (peaks, timings) = measured;
+    let ReportMetrics {
+        peaks,
+        timings,
+        usage,
+    } = measured.into();
     // Transient failures retry with the lease renewed between attempts,
     // so one dropped response does not become a duplicate execution.
     // The gate still serialises each attempt against renewal.
@@ -3428,10 +3448,24 @@ fn report(
     if let Some(timings) = timings {
         body["timings"] = json!(timings);
     }
+    let mut verb = "report";
+    if let Some(usage) = usage {
+        body["measurements"] = json!(usage);
+        verb = "report-usage";
+    }
     for attempt in 0..4 {
         let result = {
             let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
-            ctx.call_deadline("report", body.clone(), &[], lease.deadline())
+            let result = ctx.call_deadline(verb, body.clone(), &[], lease.deadline());
+            if matches!(&result, Err(e) if e == "unknown-verb: report-usage") {
+                // A verified legacy server rejected the new verb before
+                // touching its record. Repeat using its original shape.
+                verb = "report";
+                body.as_object_mut().unwrap().remove("measurements");
+                ctx.call_deadline(verb, body.clone(), &[], lease.deadline())
+            } else {
+                result
+            }
         };
         match result {
             Ok(_) => break,
@@ -3454,6 +3488,88 @@ fn report(
     lease.stop_renewal();
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PayloadGpuUsage {
+    requested_vram_bytes: Option<u64>,
+    peak_vram_bytes: Option<u64>,
+    source: Option<crate::accounting::VramSource>,
+    #[serde(default)]
+    gpu_oom: bool,
+}
+
+fn read_payload_gpu_usage(work: &Path) -> Option<PayloadGpuUsage> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(work.join("farmd-gpu-usage.json"))
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 4096 {
+        return None;
+    }
+    let usage: PayloadGpuUsage = serde_json::from_slice(&bytes).ok()?;
+    (usage.peak_vram_bytes.is_none_or(|n| n <= 1 << 55)
+        && usage.requested_vram_bytes.is_none_or(|n| n <= 1 << 55)
+        && usage.peak_vram_bytes.is_some() == usage.source.is_some())
+    .then_some(usage)
+}
+
+fn gpu_oom_in_log(path: &Path) -> Option<bool> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(size.saturating_sub(64 * 1024)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.take(64 * 1024).read_to_end(&mut tail).ok()?;
+    Some(String::from_utf8_lossy(&tail).lines().any(|line| {
+        let line = line.trim_start();
+        [
+            "torch.OutOfMemoryError: CUDA out of memory",
+            "torch.cuda.OutOfMemoryError: CUDA out of memory",
+            "CUDA error: out of memory",
+            "CUDA_ERROR_OUT_OF_MEMORY",
+        ]
+        .iter()
+        .any(|marker| line.starts_with(marker))
+    }))
+}
+
+#[derive(Default)]
+struct CpuPeak {
+    last: Option<(Instant, u64)>,
+    millicores: Option<u64>,
+}
+
+impl CpuPeak {
+    fn observe(&mut self, root: &Path) {
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|(then, _)| now.duration_since(then) < Duration::from_millis(500))
+        {
+            return;
+        }
+        let Some(cpu) = crate::governor::read_peaks(root).and_then(|p| p.cpu_usec) else {
+            return;
+        };
+        if let Some((then, delta)) = self
+            .last
+            .and_then(|(then, previous)| cpu.checked_sub(previous).map(|delta| (then, delta)))
+        {
+            let rate = (u128::from(delta) * 1000 / now.duration_since(then).as_micros())
+                .min(1 << 30) as u64;
+            self.millicores = Some(self.millicores.unwrap_or(0).max(rate));
+        }
+        self.last = Some((now, cpu));
+    }
+}
+
 /// The child's stdout/stderr pipe, drained into the local log up to the
 /// server cap plus one byte (so truncation is provable), the rest discarded
 /// as it arrives: the log fills neither disk nor a blocked pipe.
@@ -3467,7 +3583,7 @@ pub(crate) fn capped_log(
         return Err("pipe for job log".into());
     }
     unsafe { libc::fcntl(fds[0], libc::F_SETFL, libc::O_NONBLOCK) };
-    let (mut read, write) = unsafe {
+    let (read, write) = unsafe {
         (
             std::fs::File::from_raw_fd(fds[0]),
             std::fs::File::from_raw_fd(fds[1]),
@@ -3477,43 +3593,47 @@ pub(crate) fn capped_log(
     let (s, path) = (stop.clone(), path.to_path_buf());
     let drain = std::thread::Builder::new()
         .spawn(move || {
-            let Ok(mut out) = std::fs::File::create(&path) else {
+            let Ok(out) = std::fs::File::create(&path) else {
                 return;
             };
-            let mut left = cap + 1;
-            let mut buf = [0u8; 8192];
-            // Bounded shutdown: after stop, drain what is already buffered
-            // for a short grace only. A flooding setsid descendant (outside
-            // the proven group; cgroup custody is the named gap) can neither
-            // hang collection nor leak the slot, though it survives.
-            let mut stop_since: Option<Instant> = None;
-            loop {
-                if s.load(Ordering::SeqCst) {
-                    let since = *stop_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() > Duration::from_millis(500) {
-                        break;
-                    }
-                }
-                match read.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let keep = (n as u64).min(left) as usize;
-                        let _ = out.write_all(&buf[..keep]);
-                        left -= keep as u64;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if s.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-            let _ = out.flush();
+            drain_capped_log(read, out, cap, &s);
         })
         .map_err(|e| format!("cannot spawn log drain thread: {e}"))?;
     Ok((write, stop, drain))
+}
+
+fn drain_capped_log(mut read: impl Read, mut out: impl Write, cap: u64, stop: &AtomicBool) {
+    let mut left = cap + 1;
+    let mut buf = [0u8; 8192];
+    let mut stop_since: Option<Instant> = None;
+    loop {
+        // Observe shutdown before reading. An empty read that started
+        // before shutdown may predate the payload's final write.
+        let stopped = stop.load(Ordering::SeqCst);
+        if stopped {
+            let since = *stop_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(500) {
+                break;
+            }
+        }
+        match read.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let keep = (n as u64).min(left) as usize;
+                let _ = out.write_all(&buf[..keep]);
+                left -= keep as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if stopped {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+    let _ = out.flush();
 }
 
 /// Stop a job's group, proven its own at spawn: grace, then kill. Never
@@ -4217,6 +4337,11 @@ fn execute(
         Instant::now() + lease.interval,
         Instant::now(),
     );
+    let usage_root = job_cg.as_ref().map(|cg| cg.root.clone());
+    #[cfg(target_os = "linux")]
+    let usage_root =
+        usage_root.or_else(|| gpu_duty.as_ref().map(|duty| duty.cgroup().to_path_buf()));
+    let mut cpu_peak = CpuPeak::default();
     #[cfg(target_os = "linux")]
     let mut freeze_handle = if !strict_duty && !ctx.cfg.presence_files.is_empty() {
         Some(crate::policy::JobFreezeHandle::attach(
@@ -4232,6 +4357,9 @@ fn execute(
     #[cfg(target_os = "linux")]
     let mut over_limit_since: Option<Instant> = None;
     let (mut outcome, mut reason, exit) = loop {
+        if let Some(root) = usage_root.as_deref() {
+            cpu_peak.observe(root);
+        }
         if let Ok(Some(status)) = child.try_wait() {
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
@@ -4481,6 +4609,11 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let peaks = usage_root.as_deref().and_then(crate::governor::read_peaks);
+    let cgroup_oom = usage_root
+        .as_deref()
+        .is_some_and(|root| crate::governor::read_oom_kills(root) > 0);
+    let payload_failed = outcome == "failed" && !reason.starts_with("timeout:");
     #[cfg(target_os = "linux")]
     let duty_was_applied = gpu_duty.as_ref().is_some_and(|duty| duty.applied());
     #[cfg(target_os = "linux")]
@@ -4489,7 +4622,6 @@ fn execute(
     if duty_was_applied && outcome == "failed" {
         disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} failed", job.id));
     }
-    let peaks = job_cg.as_ref().and_then(|cg| cg.peaks());
     // No cgroup cleanup here: the storage daemon serves collection,
     // and the guards drop in order at the end of the attempt.
     if let Some(t) = setup.borrow_mut().as_mut() {
@@ -4570,6 +4702,25 @@ fn execute(
         disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} failed", job.id));
     }
     let reason = named(&reason_with_setup(&reason, &setup.borrow()));
+    let gpu = job_is_gpu.then(|| read_payload_gpu_usage(&work)).flatten();
+    let memory_failure = if payload_failed && cgroup_oom {
+        Some(crate::accounting::ExitCause::CgroupOom)
+    } else if payload_failed
+        && job_is_gpu
+        && (gpu.as_ref().is_some_and(|usage| usage.gpu_oom)
+            || gpu_oom_in_log(&log.path) == Some(true))
+    {
+        Some(crate::accounting::ExitCause::GpuOom)
+    } else {
+        None
+    };
+    let usage = crate::accounting::Measurements {
+        peak_cpu_millicores: cpu_peak.millicores,
+        requested_vram_bytes: gpu.as_ref().and_then(|usage| usage.requested_vram_bytes),
+        peak_vram_bytes: gpu.as_ref().and_then(|usage| usage.peak_vram_bytes),
+        vram_source: gpu.and_then(|usage| usage.source),
+        memory_failure,
+    };
     report(
         ctx,
         &lease,
@@ -4577,7 +4728,11 @@ fn execute(
         &reason,
         exit,
         missing,
-        (peaks, setup.borrow().as_ref().map(|t| t.typed())),
+        ReportMetrics {
+            peaks,
+            timings: setup.borrow().as_ref().map(|t| t.typed()),
+            usage: Some(usage),
+        },
     );
 }
 
@@ -4585,6 +4740,39 @@ fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn log_drain_rechecks_a_read_that_began_before_shutdown() {
+        struct LastWrite<'a> {
+            stop: &'a AtomicBool,
+            reads: usize,
+        }
+        impl Read for LastWrite<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                match self.reads {
+                    1 => {
+                        self.stop.store(true, Ordering::SeqCst);
+                        Err(std::io::ErrorKind::WouldBlock.into())
+                    }
+                    2 => b"guest-log\n".as_slice().read(buf),
+                    _ => Ok(0),
+                }
+            }
+        }
+        let stop = AtomicBool::new(false);
+        let mut output = Vec::new();
+        drain_capped_log(
+            LastWrite {
+                stop: &stop,
+                reads: 0,
+            },
+            &mut output,
+            1024,
+            &stop,
+        );
+        assert_eq!(output, b"guest-log\n");
+    }
 
     /// A verdict dated where the test says, so expiry is judged by
     /// handing the reader a moment rather than by sleeping toward

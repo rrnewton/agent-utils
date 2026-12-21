@@ -30,13 +30,15 @@
 //! a worker without a governor block admits from its config, veto file,
 //! and accounting alone.
 
+/// Command-line interface.
+#[cfg(not(windows))]
+mod accounting;
 /// Cache custody acceptance: prove the slot and the destination.
 #[cfg(not(windows))]
 pub(crate) mod cache_custody;
 /// Checkout-plus-target custody: one exclusive lease over the pair.
 #[cfg(not(windows))]
 pub mod checkout_target_lease;
-/// Command-line interface.
 pub mod cli;
 /// Per-job CPU width: thread caps by default, opt-in CPU sets.
 #[cfg(not(windows))]
@@ -2457,12 +2459,12 @@ impl Write for DeadlineStream {
 /// only a download may carry bulk bytes back.
 fn response_caps(verb: &str) -> (u64, u64) {
     match verb {
-        "queue" => (RESPONSE_BODY_CAP, 0),
+        "queue" | "memory-loss" => (RESPONSE_BODY_CAP, 0),
         "get-blob" => (HEADER_CAP, BLOB_CAP),
         "get-release" => (HEADER_CAP, self_update::RELEASE_MAX_BYTES),
         "get-log" => (HEADER_CAP, 65 << 20),
         "status" | "submit" | "claim" | "cancel" | "hold" | "release" | "reorder" | "report"
-        | "upload" => (4 << 20, 0),
+        | "report-usage" | "upload" => (4 << 20, 0),
         // 64 capped worker items fit easily; the cap is a refusal,
         // not a truncation.
         "worker-jobs" => (1 << 20, 0),

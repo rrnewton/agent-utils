@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.63.0] - 2026-12-21
+
+### Added
+
+- Reference farms retain typed terminal causes and resource measurements alongside the existing job record. `farmd memory-loss` reports 24-hour and seven-day memory-limit losses by profile and class, with evidence coverage and per-job receipts.
+
+### Fixed
+
+- Keep the last log bytes when a short-lived payload exits while the worker or HTCondor wrapper is waiting for its next log read.
+
 ## [0.62.0] - 2026-12-21
 
 ### Added

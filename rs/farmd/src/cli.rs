@@ -139,6 +139,7 @@ const COMMANDS: &[Command] = &[
     row("submit", Audience::Submit, "submit a whole run (optional git bundle at an exact commit)", Some("submit a whole run (optional git bundle at an exact commit)"), &[], Tier::Top, JsonClass::Answers),
     row("status", Audience::Submit, "one job plus why it waits; also graph, queue health, local status", Some("one job plus why it waits; also queue health and local status"), &[], Tier::Top, JsonClass::Answers),
     row("queue", Audience::Submit, "all visible jobs and workers (reasons always included)", Some("all visible jobs and workers (reasons always included)"), &[], Tier::Top, JsonClass::Answers),
+    row("memory-loss", Audience::Submit, "terminal resource receipts and memory-limit losses", Some("terminal resource receipts and memory-limit losses"), &[], Tier::Top, JsonClass::Answers),
     row("cancel", Audience::Submit, "cancel a queued job or tombstone a running one", Some("cancel a queued job or tombstone a running one"), &[], Tier::Top, JsonClass::Answers),
     row("hold", Audience::Submit, "hold a queued job", Some("hold a queued job"), &[], Tier::Top, JsonClass::Answers),
     row("release", Audience::Submit, "return a held job to the queue (keygen|sign for offline updates)", Some("return a held job to the queue"), &["keygen", "sign"], Tier::Top, JsonClass::Answers),
@@ -678,6 +679,7 @@ const HELP: &[(&str, &str)] = &[
   that keeps stale tails refuses here instead of corrupting a build; it\n  also prints the resolved fuse2fs path (configured fuse2fs_path or PATH\n  discovery) and its bounded -V, which is a name, not a gate. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, a configured device opened on the host (host open\n  only; in-container use is the recorded acceptance probe and the\n  job's own assertion), a subordinate identity's ranges and TMPDIR\n  ancestry read on the host beside its FUSE /work and bounding-set\n  caveats, and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. With a config it also prints\n  read-only storage lines before any governed probe: state_dir,\n  bundles (quota or off), attempts, and each distinct profile\n  storage_root, present or missing (never created by these lines; a\n  missing tier's filesystem is its nearest existing ancestor's, said\n  as such) with st_dev and statvfs capacity/available bytes, a podman or\n  docker profile without a storage_root named as the runtime's\n  resolved store (that profile's report names it when the runtime\n  answers), shared and unbounded, an oci-runner's store not\n  configured and not resolved by farmd (unbounded; jobs refuse\n  anyway), and the worst-case arithmetic once\n  (governed bounded disk_bytes + bundle_cache_bytes, checkout/setup/\n  log and the image store outside it; ungoverned no hard disk quota,\n  retention 20 directories of any size). Available bytes under the\n  bounded worst case are a named finding, not a failure; nothing\n  walks attempts or bundles, and there is no compiler-cache or\n  environment line. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n"),
         ("submit", "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--classification undecided|internal-only|external-approved] [--placement foreground|background]\n             [--approval-ref <64 hex, external-approved only>]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\nfarmd submit --graph MANIFEST.json --backend-config FILE\n  With --graph MANIFEST.json: validates and submits a whole farmd/graph/v1\n  dependency graph in one call (lowered to HTCondor DAGMan; cycles and\n  unknown parents refuse before anything is queued).\n  Classes: ci benchmark batch backfill soak. Soak needs a governed worker with soak_memory_cap_bytes, never runs exclusively, and yields first. Classification says what the\n  content may reach, decided before anything transfers: HTCondor refuses\n  undecided at submit, internal-only runs only on an internal worker, and\n  external-approved needs --approval-ref, 64 lowercase hex hashing the\n  decision record rather than naming it. A worker with no data_tier takes\n  only undecided work, so classifying a job never widens where it can go.\n  No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n  Declare detail logs as fixed --output names and compress the ones\n  that can approach the artifact cap (out/build.log.gz): collection\n  runs after any exit code, while an oversized plain log drops as\n  artifact-cap. Declaration order is priority under that shared\n  cap (at most 64 outputs), so small provenance goes first and\n  build products last; a missing declared output lands in\n  missing_outputs rather than failing the job. See farmd userguide.\n"),
         ("status", "farmd status --job ID (--backend-config FILE | --client-config FILE | --server ADDR --server-key HEX --token-file FILE)\nfarmd status --graph GRAPH_ID --backend-config FILE\nfarmd status --queue-health [--warn-hours 4] [--alert-hours 1] [--default-job-secs 600] (--backend-config FILE | --client-config FILE | --server ...)\nfarmd status [--client-config FILE]\n  With --job ID: the job record plus explain (why it waits, runs, or ended).\n  With --graph GRAPH_ID: live reconciled state of every node in a dependency graph.\n  With --queue-health: farmd/queue-health/v1 JSON grading queue starvation\n  (OK/WARN/ALERT, runnable queued slot-hours excluding waiting/blocked DAG\n  nodes, idle slots, online capacity, and recommended_submit_slot_hours).\n  Bare (no --job): local client status, control mode, and live user presence.\n"),
+        ("memory-loss", "farmd memory-loss [--window 24h|7d | --job ID] (--client-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  Reference server admin report, in JSON. The default window is 24h.\n  Group retained terminal jobs and attempts by profile and class. Report\n  memory-limit job losses, measured core-seconds and evidence coverage.\n  --job returns the selected job's terminal resource receipt instead.\n  Example: farmd memory-loss --window 7d --client-config admin.json\n"),
         ("queue", "farmd queue [--explain] --server ADDR --server-key HEX --token-file FILE\nfarmd queue [--explain] --client-config FILE\n  A paired client sees the same machine jobs as its dashboard.\n  Submitters and administrators see the regular queue.\n  Visible jobs and registered workers; --explain is accepted explicitly\n  (reasons are always included in the JSON).\n"),
         ("hold", "farmd hold --job ID [farm connection options]\n  Hold the queued job with ID from farmd queue.\n  Example: farmd hold --job job-000042 --backend-config farm.json\n"),
         ("reorder", "farmd reorder --job ID --priority INTEGER [farm connection options]\n  Set the signed 32-bit queue priority of a queued or held job. Higher\n  priority comes first among otherwise comparable jobs.\n  Example: farmd reorder --job job-000042 --priority 50 --backend-config farm.json\n"),
@@ -1645,6 +1647,29 @@ fn run(args: &[String], json: bool, via_adv: bool) -> Result<i32, String> {
             )?;
             let job = o.req("job")?.to_string();
             print(&backend(&o)?.cancel(&job)?);
+            Ok(0)
+        }
+        "memory-loss" => {
+            let mut options = CLIENT.to_vec();
+            options.extend(["client-config", "window", "job"]);
+            let o = parse_opts(rest, &options, &[])?;
+            if o.get("job").is_some() && o.get("window").is_some() {
+                return Err("bad-options: --job and --window are mutually exclusive".into());
+            }
+            let hours = match o.get("window").unwrap_or("24h") {
+                "24h" => 24,
+                "7d" => 168,
+                _ => return Err("bad-window: expected 24h or 7d".into()),
+            };
+            let BackendChoice::Reference { addr, key, token_file } = backend_choice(&o)? else {
+                return Err("memory-loss: requires a reference server with an admin connection".into());
+            };
+            let token = read_token_file(Path::new(&token_file))?;
+            let (body, _) = request_with_deadline(
+                &addr, &key, Some(&token), "memory-loss",
+                json!({"hours": hours, "job_id": o.get("job")}), &[], Duration::from_secs(10),
+            )?;
+            print(&body);
             Ok(0)
         }
         "queue" => {
@@ -6787,6 +6812,7 @@ mod tests {
                 "submit",
                 "status",
                 "queue",
+                "memory-loss",
                 "cancel",
                 "hold",
                 "release",
@@ -6813,6 +6839,7 @@ mod tests {
                 "submit",
                 "status",
                 "queue",
+                "memory-loss",
                 "cancel",
                 "hold",
                 "release",

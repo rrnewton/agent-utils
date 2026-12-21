@@ -2778,6 +2778,9 @@ fn stub_worker(
 }
 
 fn stub_verb(verb: &str, body: &Value, blob: &[u8]) -> Option<Result<(Value, Vec<u8>), String>> {
+    if verb == "report-usage" {
+        return Some(Err("unknown-verb: report-usage".into()));
+    }
     Some(Ok(match verb {
         "renew" => (
             json!({"cancel_requested": false, "lease_expires_ms": 1}),
@@ -3005,6 +3008,118 @@ fn peaks_persist_only_on_a_fenced_post_spawn_report() {
     let job = &f.status(&id)["job"];
     assert_eq!(job["state"], "aborted");
     assert!(job["attempts"][0].get("peaks").is_none(), "{job}");
+}
+
+#[test]
+fn memory_loss_counts_terminal_jobs_and_measured_compute() {
+    let f = Farm::new("memory-loss", &["--lease-ms", "30000"]);
+    let submit = |key: &str| {
+        f.submit(spec(key, "check"), &[])["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let finish = |id: &str, verb: &str, outcome: &str, peaks: Value, measurements: Value| {
+        let grant = f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+        assert_eq!(grant["job"]["id"], id);
+        f.call(
+            "w1",
+            verb,
+            json!({"job_id": id, "generation": grant["generation"], "outcome": outcome,
+                   "reason": "test completion", "peaks": peaks, "measurements": measurements}),
+            &[],
+        )
+        .unwrap();
+    };
+    let oom = submit("oom");
+    finish(
+        &oom,
+        "report-usage",
+        "failed",
+        json!({"memory_bytes": 1024, "cpu_usec": 3_000_000}),
+        json!({"memory_failure": "gpu-oom", "peak_cpu_millicores": 500,
+               "requested_vram_bytes": 2048, "peak_vram_bytes": 2304, "vram_source": "framework-allocator"}),
+    );
+    let success = submit("success");
+    finish(
+        &success,
+        "report",
+        "succeeded",
+        json!({"cpu_usec": 9_000_000}),
+        Value::Null,
+    );
+    let cancelled = submit("cancelled");
+    f.call("me", "cancel", json!({"job_id": cancelled}), &[])
+        .unwrap();
+    assert!(f
+        .call("me", "memory-loss", json!({"hours": 24}), &[])
+        .unwrap_err()
+        .starts_with("wrong-role"));
+
+    let cli = |option, value| {
+        let out = f.cli(&[
+            "memory-loss",
+            option,
+            value,
+            "--server",
+            &f.addr,
+            "--server-key",
+            &f.key,
+            "--token-file",
+            f.dir.join("root.token").to_str().unwrap(),
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let report = cli("--window", "7d");
+    assert_eq!(report["hours"], 168);
+    let row = &report["groups"][0];
+    assert_eq!(row["terminal_jobs"], 3);
+    assert_eq!(row["terminal_jobs_with_known_cause"], 3);
+    assert_eq!(row["memory_limit_jobs"], 1);
+    assert_eq!(row["finished_attempts"], 2);
+    assert_eq!(row["attempts_with_cpu"], 2);
+    assert_eq!(row["memory_limit_core_seconds"], 3.0);
+    assert_eq!(row["memory_limit_measured_compute_percent"], 25.0);
+    let job = cli("--job", &oom);
+    assert_eq!(job["job"]["cause"], "gpu-oom");
+    assert_eq!(job["job"]["requested_wall_ms"], 60_000);
+    assert_eq!(job["job"]["attempts"][0]["peak_memory_bytes"], 1024);
+    assert_eq!(
+        job["job"]["attempts"][0]["measurements"]["peak_vram_bytes"],
+        2304
+    );
+    assert!(f.status(&oom)["job"]["attempts"][0]
+        .get("measurements")
+        .is_none());
+    assert!(
+        cli("--job", &success)["job"]["attempts"][0]["measurements"]["peak_vram_bytes"].is_null()
+    );
+}
+
+#[test]
+fn gpu_profile_receipt_is_collected_after_payload_exit() {
+    let mut f = Farm::new("gpu-accounting", &["--lease-ms", "30000"]);
+    let script = f.script("gpu-fail.sh", r#"
+printf '%s\n' '{"requested_vram_bytes":4096,"peak_vram_bytes":5000,"source":"process-sample","gpu_oom":true}' > "$2/farmd-gpu-usage.json"
+exit 1
+"#);
+    f.worker("w1", 1, vec![("check-gpu", argv(&script, "w1"))]);
+    let submitted = f.submit(spec("gpu-payload", "check-gpu"), &[]);
+    let id = submitted["job"]["id"].as_str().unwrap();
+    f.wait_state(id, &["failed"]);
+    let receipt = f
+        .call("root", "memory-loss", json!({"hours":24,"job_id":id}), &[])
+        .unwrap()
+        .0;
+    assert_eq!(receipt["job"]["cause"], "gpu-oom");
+    let usage = &receipt["job"]["attempts"][0]["measurements"];
+    assert_eq!(usage["requested_vram_bytes"], 4096);
+    assert_eq!(usage["peak_vram_bytes"], 5000);
 }
 
 #[test]
@@ -3679,6 +3794,13 @@ fn client_overall_deadline_report_retry_log_failure_and_retention() {
             .then_some(())
     });
     g.kill_worker("stub");
+    let seen = st.seen.lock().unwrap();
+    assert!(seen.iter().any(|(verb, _)| verb == "report-usage"));
+    assert!(seen
+        .iter()
+        .filter(|(verb, _)| verb == "report")
+        .all(|(_, body)| body.get("measurements").is_none()));
+    drop(seen);
 
     // A quota-refused final log is a failure naming the push, never a
     // success with a silently incomplete log; old attempt directories
