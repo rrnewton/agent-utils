@@ -3566,12 +3566,13 @@ def test_fragment_closure_follows_artifacts_and_caps() -> None:
              "other.artifact": step(artifacts=["repository.a"]),
              "other.downstream": step(deps=["other.artifact"]),
              "other.cargo": step(resources={"cargo-target": 1}),
+             "other.after-cargo": step(deps=["other.cargo"]),
              "other.unrelated": step(),
              "python-lifecycle.b": step(),
              "python.host": step(resources={"host-lifecycle": 1})}
     chosen = validate.fragment_steps(steps, ["validation/repository.dag.yaml"], set())
     assert chosen == {"repository.a", "other.artifact", "other.downstream",
-                      "other.cargo"}
+                      "other.cargo", "other.after-cargo"}
     chosen = validate.fragment_steps(
         steps, ["validation/python-lifecycle.dag.yaml"], set())
     assert chosen == {"python-lifecycle.b", "python.host"}
@@ -3621,3 +3622,56 @@ def test_node_scripts_run_every_consumer(
     for path in ("validation/editions.json", "validation/editions.tsv",
                  "validation/python-tools.txt"):
         assert validate.selection_for([path])[0] == validate.ALL_GROUPS
+
+
+def test_every_cap_plans_every_holder(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Derived, because deleting one duplicate cap declaration would
+    otherwise strand its holders without a red test."""
+    import yaml
+
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    sources = sorted((REPO_ROOT / "validation").glob("*.dag.yaml")) + [
+        REPO_ROOT / "vibe-talk/tests.dag.yaml",
+        *sorted((REPO_ROOT / "vibe-talk/tests/dag.d").glob("*.yaml"))]
+    declarers: dict[str, list[str]] = {}
+    for source in sources:
+        document = yaml.safe_load(source.read_text()) or {}
+        for resource in document.get("resource_caps") or {}:
+            declarers.setdefault(resource, []).append(
+                source.relative_to(REPO_ROOT).as_posix())
+    assert declarers
+    for resource, paths in sorted(declarers.items()):
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=paths: list(p))
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        holders = {t for t, s in steps.items()
+                   if validate._step_resources(s).get(resource)
+                   and "disabled-optin" not in (s.get("labels") or [])}
+        assert holders <= chosen, (resource, sorted(holders - chosen))
+
+
+def test_makefile_observers_are_an_inventory() -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    assert {t for t, s in steps.items()
+            if re.search(r"\bmake\b", str(s.get("cmd")))} == {
+        "repository.check.entrypoints", "repository.check.python-types",
+        "repository.check.test-suite-selector", "vibe-talk.check.contract",
+        "vibe-talk.check.scripts"}
+    readers = {p.relative_to(REPO_ROOT).as_posix()
+               for root in ("py", "rs", "scripts", "cross")
+               for p in (REPO_ROOT / root).rglob("*")
+               if p.suffix in {".py", ".rs"} and "__pycache__" not in p.parts
+               and 'REPO_ROOT / "Makefile"' in p.read_text(errors="ignore")}
+    assert readers == {"py/tests/test_cross_skip_accounting.py",
+                       "py/tests/test_packaging_infrastructure.py",
+                       "py/tests/test_validation_graph_contract.py"}
+    workflow = _workflow("cross-dagrun.yml")
+    for name, job in workflow["jobs"].items():  # type: ignore[attr-defined]
+        if any(re.search(r"(?m)^\s*make ", run) for run in _runs(job)):
+            assert "python" in str(job.get("if", "")), name
