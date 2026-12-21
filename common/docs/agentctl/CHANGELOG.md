@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.1] - 2026-12-21
+
+### Fixed
+
+- The headless slot review compiles: four stop-guard lifetimes stop shadowing the impl, five record helpers stay private to their module tree, the preserved-unit tuple has a name, and the ordinary marker change drops its lock explicitly.
+
 ## [0.47.0] - 2026-12-21
 
 ### Fixed
