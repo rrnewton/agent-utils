@@ -5409,10 +5409,18 @@ because masks land last and would quietly take the bind away, and so does a syml
 leads into `/tmp`, the slot or the checkout. That matters more now that a launcher may make the
 alias a lane's working directory rather than an extra path beside it.
 
-`shell-command` runs that validation before it prints, refuses a slot-type mismatch, and its JSON
+`shell-command` runs that validation before it prints, and its JSON
 names `cwd` for every slot plus `checkout` and `checkout_alias` for an Eden one, with `run --cwd`
 in the printed line (#3195 agentctl-eden-slot-launch), so a launcher never guesses the mount from
-the slot directory; both editions answer the same way, and the other edition's loader judges
+the slot directory. The type comes from the record too (#3132 slot-type-launch): slot names are
+unique across types, so `shell-command` and `run` take the record's own type when you omit
+`--slot-type`, refuse a type the record doesn't hold, and carry the held type in the JSON
+(`slot_type`, which a coordinator box doesn't have) and in the printed `run` line. A launcher
+therefore judges what it may bind from evidence rather than from a mismatch it never asked for,
+and agentctl uses that evidence to refuse a validate lane by name, since a lane bound to one
+couldn't finish its lifecycle. The image verbs keep their agent default, because they address
+storage by type and name instead of asking a record. Both editions answer `shell-command` the
+same way, and the other edition's loader judges
 an Eden backing by the Eden rule rather than the Git sibling one, so one Eden slot can't refuse
 another slot's launch. A direct `run` shares the one-Eden-checkout guard, since the view keeps
 one mount and a second would silently lose a checkout, and a direct `run` under `root` refuses
@@ -5574,9 +5582,13 @@ Per-run options override it: `--isolation`, `--home`, `--tmp-size`, `--env NAME=
 exec-only command line that replaces an interactive shell with `wrkslots run SLOT -- $SHELL -i`
 (or, with a COMMAND, with that program boxed; the pane then closes when it exits). It uses
 absolute interpreter paths and adds nothing to the shell's environment. With `--format json` it
-also prints the slot directory and the effective isolation. An agent launcher runs it in a fresh terminal pane,
+also prints the slot directory, the record's slot type, the effective isolation and the landing
+directory (`cwd`), plus the checkout and alias for an Eden slot. An agent launcher runs it in a
+fresh terminal pane,
 waits until the pane's own shell PID is again the foreground shell inside a wrkslots slice,
-registers the slot directory as the agent's working directory, and then starts the harness. The
+registers that landing directory as the agent's working directory, and then starts the harness.
+Agentctl binds lanes to agent slots only, so a validate slot refuses there by name; run a command
+in its checkout with `wrkslots run` instead. The
 agent and everything it runs stay in the slot's box. Under `root` isolation the launcher instead
 runs the COMMAND form with the harness, because the multiplexer cannot start an agent behind sudo.
 

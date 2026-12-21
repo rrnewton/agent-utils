@@ -3417,7 +3417,7 @@ def test_revive_rechecks_slot_mapping_and_reuses_recorded_boxing(
     manager._save(old)
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(recovery, "_slot_shell_command",
-        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path / "changed") if changed else str(tmp_path), "userns", str(tmp_path / "changed") if changed else str(tmp_path), None))
+        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path / "changed") if changed else str(tmp_path), "userns", str(tmp_path / "changed") if changed else str(tmp_path), None, "agent"))
 
     def sandbox(pane: str, command: str, *, timeout: float) -> None:
         assert timeout == 30
@@ -3453,7 +3453,7 @@ def _prepare_slotted_revive(
                          "slot_isolation": old.slot_isolation})
     manager._save(old)
     monkeypatch.setattr(recovery, "_slot_shell_command",
-        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path), "userns", str(tmp_path), None))
+        lambda *_args, **_kwargs: ("boxed-shell-command", str(tmp_path), "userns", str(tmp_path), None, "agent"))
     monkeypatch.setattr(fake, "enter_slot_sandbox",
         lambda _pane, _command, *, timeout: None, raising=False)
     return manager, fake, old
@@ -3568,12 +3568,12 @@ def test_revive_heals_a_slot_project_recorded_as_the_slot_itself(
     manager._save(old)
     seen: list[bool] = []
 
-    def shell_command(*_args: object, **kwargs: object) -> tuple[str, str, str, str, str | None]:
+    def shell_command(*_args: object, **kwargs: object) -> tuple[str, str, str, str, str | None, str]:
         explicit = bool(kwargs.get("explicit_project"))
         seen.append(explicit)
         nested = slot_dir / "worktrees/slots/worker-slot"
         held = str(nested if explicit else slot_dir)
-        return "boxed-shell-command", held, "userns", held, None
+        return "boxed-shell-command", held, "userns", held, None, "agent"
 
     monkeypatch.setattr(recovery, "_slot_shell_command", shell_command)
     policy = recovery._policy(manager, old)
@@ -3761,6 +3761,26 @@ def test_an_old_eden_record_refuses_its_relaunch_by_name_with_the_remedy(
     with pytest.raises(AgentDeliveryError, match=expected):
         manager.revive("worker")
     assert len(fake.launched) == 1 and len(fake.presentations) == 1
+
+
+def test_a_record_naming_a_validate_slot_refuses_its_relaunch_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3132 slot-type-launch: revive asks shell-command again, so a
+    # record an older pairing or a hand wrote meets the same named
+    # refusal a start does, before a candidate or a pane stands.
+    manager, fake, layout, _old = _start_eden_lane(tmp_path, monkeypatch)
+    monkeypatch.setenv(
+        "AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(
+            tmp_path, layout.slot, "eden-validate",
+            payload=_eden_payload(layout, "cgroup", slot_type="validate"))))
+    with pytest.raises(
+        AgentDeliveryError,
+        match="is a validate slot, and agentctl binds lanes to agent slots only",
+    ):
+        manager.revive("worker")
+    assert len(fake.launched) == 1 and len(fake.presentations) == 1
+    assert manager.get("worker").slot == "eden-slot", "the record stands for a coordinator"
 
 
 def test_eden_candidate_verification_covers_the_new_fields_and_the_heal(

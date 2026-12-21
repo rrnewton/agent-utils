@@ -221,11 +221,13 @@ def parser() -> argparse.ArgumentParser:
     first.add_argument("--brief", metavar="TEXT", help="initial task, submitted after launch")
     first.add_argument("--file", metavar="PATH", help="UTF-8 file containing the initial task")
     start.add_argument("--slot", metavar="SLOT",
-        help="interactive only: box the agent to this wrkslots slot (plain-worktree, image-backed, or Eden); "
+        help="interactive only: box the agent to this wrkslots agent slot (plain-worktree, image-backed, or Eden); "
              "the pane shell is replaced by the line `wrkslots shell-command SLOT` prints (per-slot "
              "slice limits and, except with cgroup isolation, a confined file-system view) before "
              "the harness starts, and the agent's cwd is the slot directory, or an Eden slot's mount "
-             "(its alias with --slot-checkout-alias). Root isolation refuses an Eden slot, and a "
+             "(its alias with --slot-checkout-alias). Wrkslots supplies the slot type from its record, "
+             "and a validate slot refuses by name with the routes that stand, because a lane bound to "
+             "one couldn't finish its lifecycle. Root isolation refuses an Eden slot, and a "
              "missing or dead mount refuses before a record or a tab. Needs a wrkslots "
              "executable: AGENTCTL_WRKSLOTS_BIN, profiles.json \"wrkslots\", or wrkslots on PATH")
     start.add_argument("--slot-isolation", choices=("userns", "cgroup", "root"), default=None,
