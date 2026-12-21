@@ -789,7 +789,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "{error}; refusing to run the interactive session of {agent_name:?} unboxed"
             ))
         };
-        let slot = self.recorded_headless_slot(&record).map_err(&unboxed)?;
+        let slot = self.recorded_headless_slot(&record).map_err(unboxed)?;
         if let Some(refusal) = masked_slot_refusal(
             &record.harness,
             slot.is_some(),
@@ -809,7 +809,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let named = program.display().to_string();
                 let named = if slot.isolation == "userns" {
                     self.namespace_harness_binary(&record.harness, &named)
-                        .map_err(&unboxed)?
+                        .map_err(unboxed)?
                 } else {
                     named
                 };
@@ -817,7 +817,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 inner.extend(arguments.iter().cloned());
                 Some(
                     self.boxed_headless_command(&record, slot, inner)
-                        .map_err(&unboxed)?,
+                        .map_err(unboxed)?,
                 )
             }
             None => None,
