@@ -215,7 +215,7 @@ def _cross(root: Path, records: dict[str, object], explained: set[str] | None = 
         if not isinstance(item,dict) or item.get("sha256")!=hashlib.sha256(path.read_bytes()).hexdigest(): ok=False; continue
     raw=records.get("cross_coverage"); expected=raw.get("expected_nodes",[]) if isinstance(raw,dict) else []
     cov=validate.cross_coverage_report(root/"cross-coverage", expected if isinstance(expected,list) else [])
-    if cov.unreadable or set(cov.missing) - (explained or set()): ok=False
+    if cov.unreadable or set(cov.missing) - (explained or set()) or set(cov.recorded) & (explained or set()): ok=False
     owed=set(cov.obligations); passed=set(cov.passed)
     if {(a,b) for a,b,_ in owed} & passed: ok=False
     return owed,passed,ok
