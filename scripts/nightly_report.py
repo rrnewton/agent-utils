@@ -288,9 +288,9 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
             and not timings.get("problems") and not records.get("runtime_skips")
             and isinstance(commit,str) and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
             and records.get("commit")==commit and records.get("dirty") is False)
-        participating = bool(owed or cross_passed)
+        participating = bool(owed or cross_passed or records.get("files") or records.get("cross_coverage") or (root/"cross-coverage").is_dir())
         bound = (cross_ok and isinstance(commit,str) and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
-            and records.get("commit")==commit and records.get("dirty") is False) if participating and commit else True
+            and records.get("commit")==commit and records.get("dirty") is False) if participating and commit is not None else True
         well = structural and bound and (records.get("verdict")!="partial" or partial_clean)
         red.update(failed_tags)
         lanes.append({
