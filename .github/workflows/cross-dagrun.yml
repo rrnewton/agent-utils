@@ -224,7 +224,7 @@ jobs:
     # only on 3.12. Run serially, the whole suite outgrew its 35 minutes by 2026-10-10 and was
     # cancelled at about 92% in every run after that, so nothing said which tests fail here.
     #
-    # Twenty family-preserving shards; twelve still timed out three shards in run 50740381181 (78%, 95%, and 22:10), partitioned by scripts/run_pytest_shard.py, the graph's own
+    # Twenty-eight weighted family shards; twenty timed out shards 10/16 at 22m while fastest took 9.5m (50798834668), and recorded local weights understate hosted namespace waits. Partitioned by scripts/run_pytest_shard.py, the graph's own
     # sharder. This lane differs from the graph on purpose: it re-runs the whole pytest tree on
     # the minimum interpreter, bare, one process per shard, without the graph's namespace wrapper
     # and markers for the lifecycle suite. A test that fails here and also fails when run the
@@ -241,7 +241,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -251,7 +251,7 @@ jobs:
           python-version: '3.10'
       - name: install minimum-runtime test tooling
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools pytest pyyaml
-      - name: tests on declared minimum Python, shard ${{ matrix.shard }} of 20
+      - name: tests on declared minimum Python, shard ${{ matrix.shard }} of 28
         working-directory: py
         timeout-minutes: 22
         # bash, so pipefail holds: the step fails when pytest does, while tee keeps the log for
@@ -259,7 +259,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python ../scripts/run_pytest_shard.py --shard ${{ matrix.shard }}/20 -- \
+          python ../scripts/run_pytest_shard.py --shard ${{ matrix.shard }}/28 -- \
             -q -p run_component_tests --durations=20 \
             --junitxml="$RUNNER_TEMP/py310-shard.xml" 2>&1 | tee "$RUNNER_TEMP/py310-shard.log"
       - name: name this shard's failures in the job summary
