@@ -43,13 +43,13 @@ def test_the_report_routes_reds_beside_last_night(tmp_path: Path) -> None:
     (evidence / "plan.json").write_text(json.dumps(
         {"mode": "groups", "phases": {"main": ["rust.a", "python.b"]}}))
     (evidence / "records.json").write_text(json.dumps(
-        {"verdict": "failed", "exit_code": 1, "failed_steps": ["rust.a"]}))
+        {"commit": "a" * 40, "verdict": "failed", "exit_code": 1, "failed_steps": ["rust.a"]}))
     previous = tmp_path / "previous.json"
     previous.write_text(json.dumps({"red_steps": ["rust.a", "python.b"],
                                     "measured": True,
                                     "lanes": [{"name": "lane", "failed": ["rust.a", "python.b"],
                                                "planned": ["rust.a", "python.b"],
-                                               "complete": True, "verdict": "failed",
+                                               "complete": True, "commit": "a" * 40, "verdict": "failed",
                                                "exit_code": 1, "no_result": [],
                                                "not_launched": [],
                                                "failed_steps_known": True, "unrun_known": True, "well": True}]}))
@@ -64,7 +64,7 @@ def test_a_lane_without_failed_steps_is_unmeasured_not_clean(tmp_path: Path) -> 
     evidence = tmp_path / "lane"
     evidence.mkdir()
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
-    (evidence / "records.json").write_text(json.dumps({"verdict": "failed", "exit_code": 1}))
+    (evidence / "records.json").write_text(json.dumps({"commit": "a" * 40, "verdict": "failed", "exit_code": 1}))
     result = nightly_report.report([f"lane={evidence}"], None)
     assert result["lanes"][0]["failed_steps_known"] is False  # type: ignore[index]
 
@@ -74,7 +74,7 @@ def test_an_unmeasured_lane_never_becomes_a_fixed_step(tmp_path: Path) -> None:
     evidence.mkdir()
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
     (evidence / "records.json").write_text(
-        json.dumps({"verdict": "failed", "exit_code": 1, "failed_steps": None}))
+        json.dumps({"commit": "a" * 40, "verdict": "failed", "exit_code": 1, "failed_steps": None}))
     previous = tmp_path / "previous.json"
     previous.write_text(json.dumps({"red_steps": ["rust.a"], "measured": True}))
     result = nightly_report.report([f"lane={evidence}"], str(previous))
@@ -108,7 +108,7 @@ def test_a_bad_night_does_not_poison_the_chain(tmp_path: Path) -> None:
     evidence.mkdir()
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": ["rust.a"]}}))
     (evidence / "records.json").write_text(
-        json.dumps({"verdict": "pass", "exit_code": 0, "failed_steps": [],
+        json.dumps({"commit": "a" * 40, "verdict": "pass", "exit_code": 0, "failed_steps": [],
                     "no_result_steps": [], "not_launched": []}))
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"red_steps": ["rust.a"], "measured": False,
@@ -127,7 +127,7 @@ def test_a_lane_left_out_is_not_comparable(tmp_path: Path) -> None:
     evidence.mkdir()
     (evidence / "plan.json").write_text(json.dumps({"phases": {"main": []}}))
     (evidence / "records.json").write_text(
-        json.dumps({"verdict": "pass", "exit_code": 0, "failed_steps": []}))
+        json.dumps({"commit": "a" * 40, "verdict": "pass", "exit_code": 0, "failed_steps": []}))
     previous = tmp_path / "previous.json"
     previous.write_text(json.dumps({"red_steps": ["rust.a"], "measured": True,
                                     "lanes": [{"name": "lane"},
@@ -146,7 +146,7 @@ def test_fresh_directories_still_compare_and_a_dropped_step_is_not_fixed(
         root.mkdir()
         (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": "failed" if failed else "pass", "exit_code": 1 if failed else 0,
+            {"commit": "a" * 40, "verdict": "failed" if failed else "pass", "exit_code": 1 if failed else 0,
              "failed_steps": failed, "no_result_steps": [],
              "not_launched": []}))
         return root
@@ -168,7 +168,7 @@ def test_overlapping_lanes_cannot_manufacture_a_fix(tmp_path: Path) -> None:
         root.mkdir()
         (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": "failed" if failed else "pass", "exit_code": 1 if failed else 0,
+            {"commit": "a" * 40, "verdict": "failed" if failed else "pass", "exit_code": 1 if failed else 0,
              "failed_steps": failed, "no_result_steps": [],
              "not_launched": []}))
         return root
@@ -191,7 +191,7 @@ def test_a_failed_lane_cannot_show_a_step_is_no_longer_red(tmp_path: Path) -> No
         root.mkdir()
         (root / "plan.json").write_text(json.dumps({"phases": {"main": planned}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": "failed" if failed else "pass",
+            {"commit": "a" * 40, "verdict": "failed" if failed else "pass",
              "exit_code": 1 if failed else 0, "failed_steps": failed, "no_result_steps": [],
              "not_launched": []}))
         return root
@@ -222,7 +222,7 @@ def test_validates_real_shape_measures_a_pass_and_not_a_failure(tmp_path: Path) 
         (root / "plan.json").write_text(json.dumps(
             {"mode": "path", "phases": {"main": ["rust.a"], "gate_exclusive": []}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": verdict, "exit_code": code, "dag_exit_code": code, "files": []}))
+            {"commit": "a" * 40, "verdict": verdict, "exit_code": code, "dag_exit_code": code, "files": []}))
         return root
 
     assert nightly_report.report([f"gate={lane('ok', 'pass', 0)}"], None)["measured"] is True
@@ -236,7 +236,7 @@ def test_a_skipped_dependent_is_not_a_regression(tmp_path: Path) -> None:
         root.mkdir()
         (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.a", "g.b"]}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": "failed", "exit_code": 1, "failed_steps": failed, "no_result_steps": [],
+            {"commit": "a" * 40, "verdict": "failed", "exit_code": 1, "failed_steps": failed, "no_result_steps": [],
              "not_launched": []}))
         return root
 
@@ -255,7 +255,7 @@ def test_a_real_regression_still_reads_as_new(tmp_path: Path) -> None:
         root.mkdir()
         (root / "plan.json").write_text(json.dumps({"phases": {"main": ["g.a", "g.b"]}}))
         (root / "records.json").write_text(json.dumps(
-            {"verdict": "failed" if failed else "pass",
+            {"commit": "a" * 40, "verdict": "failed" if failed else "pass",
              "exit_code": 1 if failed else 0, "failed_steps": failed, "no_result_steps": [],
              "not_launched": []}))
         return root
@@ -277,7 +277,7 @@ def test_a_mixed_lane_does_not_read_as_measured(tmp_path: Path) -> None:
     (root / "plan.json").write_text(json.dumps(
         {"phases": {"main": ["rust.a", "rust.b"], "gate_exclusive": ["cross.x"]}}))
     (root / "records.json").write_text(json.dumps(
-        {"verdict": "failed", "exit_code": 1, "failed_steps": ["rust.a"],
+        {"commit": "a" * 40, "verdict": "failed", "exit_code": 1, "failed_steps": ["rust.a"],
          "failed": [{"tag": "rust.a", "reason": "exit 1"}],
          "no_result_steps": ["rust.b"]}))
     result = nightly_report.report([f"gate={root}"], None)
@@ -291,7 +291,7 @@ def test_a_passing_lane_with_stranded_steps_is_not_measured(tmp_path: Path) -> N
     (root / "plan.json").write_text(json.dumps(
         {"phases": {"main": ["g.x", "setup.node22"]}}))
     (root / "records.json").write_text(json.dumps(
-        {"verdict": "pass", "exit_code": 0, "failed_steps": [],
+        {"commit": "a" * 40, "verdict": "pass", "exit_code": 0, "failed_steps": [],
          "not_launched": ["g.x", "setup.node22"]}))
     result = nightly_report.report([f"gate={root}"], None)
     assert result["measured"] is False
@@ -307,11 +307,11 @@ def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
         (root / "records.json").write_text(json.dumps(records))
         return root
 
-    tonight = lane("tonight", {"verdict": "failed", "exit_code": 1,
+    tonight = lane("tonight", {"commit": "a" * 40, "verdict": "failed", "exit_code": 1,
                                 "failed_steps": ["g.x"], "no_result_steps": [],
                                 "not_launched": []})
     base: dict[str, object] = {
-        "name": "lane", "planned": ["g.x"], "failed": [], "verdict": "pass",
+        "name": "lane", "planned": ["g.x"], "failed": [], "commit": "a" * 40, "verdict": "pass",
         "exit_code": 0, "no_result": [], "not_launched": [],
         "complete": True, "failed_steps_known": True, "unrun_known": True, "well": True}
     variants: list[dict[str, object]] = [
@@ -320,8 +320,8 @@ def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
         {**base, "exit_code": 1},
         {**base, "exit_code": True},
         {k: v for k, v in base.items() if k not in ("no_result", "not_launched")},
-        {**base, "verdict": "failed", "failed": ["g.x"], "exit_code": 0},
-        {**base, "verdict": "failed", "failed": ["g.x"], "exit_code": 1,
+        {**base, "commit": "a" * 40, "verdict": "failed", "failed": ["g.x"], "exit_code": 0},
+        {**base, "commit": "a" * 40, "verdict": "failed", "failed": ["g.x"], "exit_code": 1,
          "not_launched": ["g.x"]},
         {**base, "not_launched": ["g.elsewhere"]},
     ]
@@ -340,11 +340,11 @@ def test_a_previous_report_answers_to_tonights_standard(tmp_path: Path) -> None:
     assert result["comparable"] is True and result["new_red"] == ["lane/g.x"]
     # Tonight answers to it as well.
     for index, records in enumerate((
-            {"verdict": "pass", "exit_code": 1, "failed_steps": []},
-            {"verdict": "failed", "exit_code": 0, "failed_steps": ["g.x"]},
-            {"verdict": "pass", "exit_code": 0, "failed_steps": [],
+            {"commit": "a" * 40, "verdict": "pass", "exit_code": 1, "failed_steps": []},
+            {"commit": "a" * 40, "verdict": "failed", "exit_code": 0, "failed_steps": ["g.x"]},
+            {"commit": "a" * 40, "verdict": "pass", "exit_code": 0, "failed_steps": [],
              "not_launched": "g.x"},
-            {"verdict": "failed", "exit_code": 1, "failed_steps": ["g.x"],
+            {"commit": "a" * 40, "verdict": "failed", "exit_code": 1, "failed_steps": ["g.x"],
              "not_launched": ["g.x"]})):
         bad = lane(f"bad-{index}", records)
         assert nightly_report.report([f"lane={bad}"], None)["measured"] is False, records
@@ -362,12 +362,12 @@ def test_backfilled_old_evidence_cannot_invent_a_regression(tmp_path: Path) -> N
         return root
 
     old = nightly_report.report(
-        [f"lane={lane('old', {'verdict': 'pass', 'exit_code': 0})}"], None)
+        [f"lane={lane('old', {'commit': 'a'*40, 'verdict': 'pass', 'exit_code': 0})}"], None)
     assert old["measured"] is True
     assert old["lanes"][0]["unrun_known"] is False  # type: ignore[index]
     saved = tmp_path / "old.json"
     saved.write_text(json.dumps(old))
-    current = {"verdict": "failed", "exit_code": 1, "failed_steps": ["g.x"],
+    current = {"commit": "a" * 40, "verdict": "failed", "exit_code": 1, "failed_steps": ["g.x"],
                "no_result_steps": [], "not_launched": []}
     tonight = nightly_report.report([f"lane={lane('new', current)}"], str(saved))
     assert tonight["measured"] is True and tonight["comparable"] is False
@@ -385,7 +385,7 @@ REQUIRED = {**BOX, "allowed": False}
 def _record(verdict: str = "PARTIAL", skipped: list[object] | None = None,
             passed: list[str] | None = None, **kw: object) -> dict[str, object]:
     record: dict[str, object] = {"schema": 1, "tool": "dagrun", "node": "cross.a",
-                                 "verdict": verdict, "checks": 1,
+                                 "commit": "a" * 40, "verdict": verdict, "checks": 1,
                                  "skipped": [BOX] if skipped is None else skipped,
                                  "passed": passed or []}
     record.update(kw)
@@ -786,3 +786,60 @@ def test_each_new_check_refuses_on_its_own(tmp_path: Path) -> None:
     result = nightly_report.report([_proof(tmp_path, "h"), _proof(tmp_path, "r")],
                                    str(previous), SHA)
     assert result["comparable"] is False
+
+
+def test_empty_timing_and_malformed_commits_refuse(tmp_path: Path) -> None:
+    import hashlib
+    def with_file(name: str, rel: str, raw: bytes) -> str:
+        lane = _lane(tmp_path, name, "pass", [_record("OK", [], ["box"])], timing=False)
+        root = Path(lane.split("=", 1)[1])
+        path = root / rel; path.parent.mkdir(exist_ok=True); path.write_bytes(raw)
+        body = json.loads((root / "records.json").read_text())
+        body["files"].append({"path": rel, "bytes": len(raw),
+                              "sha256": hashlib.sha256(raw).hexdigest()})
+        (root / "records.json").write_text(json.dumps(body))
+        return lane
+    cases = [
+        with_file("tap0", "case-timings/node-x.b.tap", b"1..0\n"),
+        with_file("tapgarbage", "case-timings/node-x.b.tap", b"garbage\n1..0\n"),
+        with_file("emptyjson", "case-timings/t.json", json.dumps({
+            "schema": "agent-utils-case-timing/v1", "runner": "pytest", "gate": "x.b",
+            "nested": False, "inventory": [], "cases": []}).encode()),
+        with_file("playwright", "case-timings/playwright-x.b.json", b'{"suites": []}'),
+        with_file("junk", "case-timings/junk.txt", b"junk"),
+        with_file("failcase", "case-timings/t.json", json.dumps({
+            "schema": "agent-utils-case-timing/v1", "runner": "pytest", "gate": "x.b",
+            "nested": False, "inventory": ["c"],
+            "cases": [{"case_id": "c", "outcome": "fail", "duration_s": 0.1}]}).encode()),
+    ]
+    for lane in cases:
+        assert not nightly_report.report([lane], None, SHA)["measured"], lane
+    # Malformed commits are unmeasured evidence, never a crash; a previous
+    # with no commits can't invent a fix.
+    legacy = tmp_path / "legacy"; legacy.mkdir()
+    (legacy / "plan.json").write_text('{"phases":{"main":["g.x"]}}')
+    (legacy / "records.json").write_text('{"verdict":"pass","exit_code":0,"commit":[]}')
+    assert not nightly_report.report(
+        [_proof(tmp_path, "current"), f"old={legacy}"], None)["measured"]
+    commits: list[object] = [None, 5, [], {}]
+    for index, commit in enumerate(commits):
+        lane_old: dict[str, object] = {"name": "h", "planned": ["x.b"], "verdict": "failed",
+            "exit_code": 1, "failed": ["x.b"], "no_result": [], "not_launched": [],
+            "well": True, "failed_steps_known": True, "unrun_known": True}
+        if commit is not None:
+            lane_old["commit"] = commit
+        previous = tmp_path / f"prev{index}.json"
+        previous.write_text(json.dumps({"measured": True, "red_steps": ["x.b"],
+                                        "lanes": [lane_old]}))
+        result = nightly_report.report([_proof(tmp_path, f"h{index}").replace(f"h{index}=", "h=", 1)],
+                                       str(previous), SHA)
+        assert result["comparable"] is False and result["no_longer_red"] is None
+
+
+def test_herdr_run_passes_are_recorded_by_the_producer() -> None:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "cross"))
+    import herdr_differential
+    report = herdr_differential.Report()
+    report.require("e2e", True, "x")
+    report.require("bad", False, "x")
+    assert report.results == [("e2e", True), ("bad", False)]

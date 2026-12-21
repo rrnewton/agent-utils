@@ -347,10 +347,11 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         root / "case-timings", expected_gates=_string_list(timings.get("expected_gates")) or [])
     ok = ok and not verified.problems \
         and _string_list(timings.get("missing_gates")) == sorted(verified.missing_gates) \
-        and timings.get("problems") == verified.problems \
+        and timings.get("problems") == verified.problems + validate.timing_contradictions(verified, frozenset(failed_tags)) \
+        and not validate.timing_contradictions(verified, frozenset(failed_tags)) \
         and timings.get("lines") == case_timings.render_report(verified) \
         and not set(verified.missing_gates) - set(failed_tags) - stranded \
-        and {case.gate for case in verified.primary_cases} <= set(tags)
+        and set(verified.gates) <= set(tags)
     if records.get("verdict") in ("pass", "partial"):
         ok = ok and not cov.missing and not timings.get("missing_gates") and not runtime
     reasons = {str(x["tag"]): str(x["reason"]) for x in runtime}
@@ -475,7 +476,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
     commit_named = commit is not None and _SHA.fullmatch(commit) is not None
     shas = {l["commit"] for l in lanes if isinstance(l["commit"], str)
             and _SHA.fullmatch(str(l["commit"]))}
-    if shas and (len(shas) > 1 or any(l["commit"] not in shas for l in lanes)):
+    if shas and (len(shas) > 1 or any(not isinstance(l["commit"], str) or l["commit"] not in shas for l in lanes)):
         for lane in lanes:
             lane["well"] = False
     measured = (not all_owed or commit_named) and all_owed <= all_passed and bool(lanes) and all(
@@ -555,11 +556,9 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
                 and all(previous_complete(x) for x in parsed)
                 and old_owed <= old_passed
-                and (not {x.get("commit") for x in parsed if isinstance(x.get("commit"), str)
-                          and _SHA.fullmatch(str(x.get("commit")))}
-                     or len({x.get("commit") for x in parsed}) == 1
-                     and isinstance(parsed[0].get("commit"), str)
-                     and _SHA.fullmatch(str(parsed[0].get("commit"))) is not None)
+                and len({str(x.get("commit")) for x in parsed}) == 1
+                and isinstance(parsed[0].get("commit"), str)
+                and _SHA.fullmatch(str(parsed[0].get("commit"))) is not None
                 and (not old_owed or (isinstance(old.get("commit"), str)
                      and _SHA.fullmatch(str(old.get("commit"))) is not None
                      and all(x.get("commit") == old.get("commit") for x in parsed))))
