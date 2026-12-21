@@ -1822,7 +1822,7 @@ def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
     except (OSError, RuntimeError, ValueError):
         return ("deregistration_unreadable", "unreadable")
     code = "deregistered" if stage == "complete" else "deregistration_incomplete"
-    return (code, cast(str, stage))
+    return (code, stage)
 
 
 def _deregistration_code(state: Path) -> str | None:
