@@ -478,7 +478,7 @@ enum Commands {
     BindProfile(BindProfile),
     /// Redo a slot launch's wrkslots owner bind from outside its box (#786)
     #[command(
-        after_help = "Example: agentctl rebind-slot reviewer\n\nEach wrkslots command's non-zero refusal is retried twice (a busy lock 2 seconds apart, any other after 2 then 4 seconds). A bind that lands clears the record's owed bind; one that still refuses records its last reason owed, so status and doctor keep naming it (#1604)."
+        after_help = "Example: agentctl rebind-slot reviewer\n\nEach wrkslots command's non-zero refusal is retried twice (a busy lock 2 seconds apart, any other after 2 then 4 seconds). A bind that lands clears the record's owed bind; one that still refuses records its last reason owed, so status and doctor keep naming it (#1604). The slot manager is the one the lane's record pins when it pins one, as its launches resolve it, so a lane started from a shell-only AGENTCTL_WRKSLOTS_BIN can be rebound from a shell that never had it (#3328)."
     )]
     RebindSlot(Named),
     /// Read, set, or clear a native Codex goal through the app-server protocol, without resuming or prompting its thread

@@ -880,6 +880,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         command
             .env("AGENTCTL_AGENT", agent_name)
             .current_dir(&record.cwd);
+        if boxed.is_some() {
+            // As the wrapper's spawn does (#3328 review): a holder run
+            // from a cgroup box carries that box's identity, and it
+            // isn't this lane's. Claude's slots are cgroup-only, so no
+            // userns refusal waits here today, but the box restamps its
+            // own identity either way and none of the caller's should
+            // reach the manager standing outside it.
+            scrub_box_identity(&mut command);
+        }
         // SAFETY: setpgid and signal are async-signal-safe and touch no memory of this process.
         unsafe {
             std::os::unix::process::CommandExt::pre_exec(&mut command, move || {

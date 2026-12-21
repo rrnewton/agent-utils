@@ -5107,6 +5107,51 @@ fn the_harness_is_spawned_with_the_configured_launch_environment() {
     fixture.stop(handle);
 }
 
+#[test]
+fn the_harness_spawn_removes_the_configured_unset_environment() {
+    // The other half of #3328's direct-wrapper scrub: run-headless
+    // puts the caller's box identity on this list, and the spawn has
+    // to actually drop it. The entries stand in the configured
+    // environment here because a test can't safely stamp its own
+    // process, which parallel tests share; the spawn applies entries
+    // first and removals second, so this is the same removal an
+    // inherited WRKSLOTS_BOX meets.
+    let mut fixture = Fixture::new("unset-env", "normal");
+    let log = fixture.root.join("env.log");
+    let script = fixture.root.join("env_harness.py");
+    fs::write(
+        &script,
+        "import os, sys\n\
+         open(os.environ['ENV_LOG'], 'w').write('|'.join(\n\
+         os.environ.get(name, 'missing') for name in\n\
+         ('WRKSLOTS_BOX', 'WRKSLOTS_SANDBOX', 'RECOVERY_MODE', 'AGENTCTL_AGENT')))\n\
+         sys.stdin.read()\n",
+    )
+    .unwrap();
+    fixture.config.command = vec![
+        "env".to_owned(),
+        format!("ENV_LOG={}", log.display()),
+        "python3".to_owned(),
+        script.display().to_string(),
+    ];
+    fixture.config.environment = vec![
+        "WRKSLOTS_BOX=coordinator".to_owned(),
+        "WRKSLOTS_SANDBOX=cgroup".to_owned(),
+        "RECOVERY_MODE=on".to_owned(),
+    ];
+    fixture.config.unset_env = vec![
+        "WRKSLOTS_BOX".to_owned(),
+        "WRKSLOTS_SANDBOX".to_owned(),
+        "AGENTCTL_AGENT".to_owned(),
+    ];
+    let handle = fixture.start();
+    fixture.wait("unset environment recorded", || {
+        fs::read_to_string(&log)
+            .is_ok_and(|value| value == format!("missing|missing|on|{}", fixture.config.agent))
+    });
+    fixture.stop(handle);
+}
+
 /// A scripted `muse serve` (MSP over stdio JSON-RPC), pinned to the
 /// Muse 1.4.23 shapes `headless/muse.rs` translates: the `initialize`
 /// handshake, `session/start`, one `turn/start` per prompt, an

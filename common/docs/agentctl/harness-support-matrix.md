@@ -2015,12 +2015,16 @@ environment outright, since the child it would set it on is the slot
 manager standing outside the box. A wrapper or takeover holder run by
 hand inside a mount view refuses before it writes or asks anything, as
 a detached launch already did, because a cgroup lane would otherwise
-keep the caller's view with every slot writable. A slotted lane also
+keep the caller's view with every slot writable; a cgroup caller built
+no view, so it proceeds with its box identity scrubbed where one is
+spawned, direct wrapper included. A slotted lane also
 carries `agentctl-headless/v2-slot` rather than v1, so a build from
 before headless slots refuses it as having no valid session instead of
 running its harness unboxed, and a lane started before the stamp takes
 it at its first write under a current build. A shell-only slot
-manager is recorded on the lane (a configured one isn't), takeover
+manager is recorded on the lane (a configured one isn't) and every
+record-based command asks it — launches, a stop, a live plan, a slot
+recycle and the `rebind-slot` remedy alike — while takeover
 carries the proved manager into its pane, and a relaunch keeps a
 proved unit's environment and harness pin instead of taking a timer's
 stripped environment, while a fresh start still rewrites the unit
@@ -2080,9 +2084,11 @@ relaunch keeps the token, session, queue and slot. Restore gives every
 reboot hold an exit (`rs/agentctl/src/restore.rs`) — it used to hold every
 running boxed lane and unhold only rows it revived, which would have
 stranded a hold on a live or refused headless lane forever. Ownership
-decides both ends now: a slot isn't held only when a live harness owns
-its verified slot, a standing reboot hold goes only when the live
-harness is the owner on a fresh row, and a bind re-reads that row
+decides both ends now: a slot isn't held only when wrkslots judges a
+live harness its verified slot's live owner generation, a standing
+reboot hold goes only on that same proof from a fresh row — a pid a
+new harness reused from the previous boot's dead owner isn't it —
+and a bind re-reads that row
 before each unhold attempt, so a wrapper in backoff keeps its
 protection and an operator's hold is never the one dropped. Restore asks
 each lane about the runtime it has, sweeps no viewer tabs for headless
