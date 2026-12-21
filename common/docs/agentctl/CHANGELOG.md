@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.48.2] - 2026-12-21
+
+### Fixed
+
+- Install standalone headless units without requiring a Herdr executable.
+
 ## [0.48.1] - 2026-12-21
 
 ### Fixed
