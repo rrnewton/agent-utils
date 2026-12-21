@@ -1595,7 +1595,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     structured_effort=args.reasoning_effort is not None,
                     structured_resume=args.resume is not None,
                 )
-            if reasoning_effort is None:
+            # These turn runners reject structured effort in both profiles and
+            # start_session. Keep the declaration requirement for other launches.
+            effort_unsupported = mode == "headless" and harness in ("codex", "agy")
+            if reasoning_effort is None and not effort_unsupported:
                 # #1216 parity (owner rule 319): effort is always declared
                 # by the agentctl layer, never left to a harness or machine
                 # default; the Rust edition refuses here, after raw-argument

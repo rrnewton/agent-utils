@@ -7,6 +7,13 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.8] - 2026-12-21
+
+### Fixed
+
+- Python Codex and agy headless starts no longer require an effort setting
+  their turn runners cannot accept.
+
 ## [0.47.7] - 2026-12-21
 
 ### Fixed

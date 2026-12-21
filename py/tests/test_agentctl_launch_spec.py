@@ -632,6 +632,26 @@ def test_start_without_declared_effort_is_refused_like_the_rust_edition(
     )
 
 
+@pytest.mark.parametrize("harness", ["codex", "agy"])
+def test_headless_start_without_unsupported_effort_reaches_turn_runner(
+    harness: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agentctl import cli
+
+    calls = []
+
+    def start_session(_sessions: object, name: str, **kwargs: object) -> dict[str, str]:
+        calls.append((name, kwargs["harness"], kwargs["mode"], kwargs["reasoning_effort"]))
+        return {"name": name}
+
+    monkeypatch.setattr(cli.Sessions, "start_session", start_session)
+    assert cli.main([
+        "--registry", str(tmp_path / "registry"), "start", "worker",
+        "--cwd", str(tmp_path), "--harness", harness, "--mode", "headless",
+    ]) == 0
+    assert calls == [("worker", harness, "headless", None)]
+
+
 def test_revive_fresh_is_a_rust_only_flag_in_this_edition() -> None:
     # agent-utils-986 parity note: same-pane reuse and revive --fresh are
     # Rust-edition behaviour; this edition refuses the flag by name.
