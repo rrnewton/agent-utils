@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -392,42 +393,58 @@ def _record(verdict: str = "PARTIAL", skipped: list[object] | None = None,
 
 
 def _lane(tmp_path: Path, name: str, verdict: str = "partial",
-          cross: list[object] | None = None, failed: list[str] | None = None,
+          cross: Sequence[object] | None = None, failed: list[str] | None = None,
           unlaunched: list[str] | None = None, records: dict[str, object] | None = None,
-          planned: list[str] | None = None, expected: list[str] | None = None) -> str:
-    """Evidence in validate's real shape, summaries reconciled with raw skips."""
+          planned: list[str] | None = None, expected: list[str] | None = None,
+          tools: dict[str, list[str]] | None = None, timing: bool = True) -> str:
+    """Evidence from the producer's own accounting, summaries included."""
     import hashlib
+    import case_timings
+    import validate
     root = tmp_path / name
     root.mkdir(parents=True)
     planned = planned or ["cross.a", "cross.live", "x.b"]
     expected = ["cross.a"] if expected is None else expected
+    tools = tools or {tag: ["dagrun", "cpuset-alloc"] if tag == "cross.live" else ["dagrun"]
+                      for tag in expected}
+    only = [tag for tag in expected if tag == "cross.live"]
     (root / "plan.json").write_text(json.dumps({
-        "schema": "agent-utils-validate-plan/v1",
+        "schema": validate.EVIDENCE_PLAN_SCHEMA,
         "phases": {"main": planned, "gate_exclusive": []},
         "expected_cross_nodes": expected, "expected_timing_gates": ["x.b"],
-        "expected_cross_tools": {tag: ["dagrun", "cpuset-alloc"] for tag in expected}}))
-    files, skipped, missing = [], 0, list(expected)
+        "expected_cross_tools": tools, "cross_only_kind_nodes": only}))
     for index, item in enumerate([_record()] if cross is None else cross):
         (root / "cross-coverage").mkdir(exist_ok=True)
         raw = item if isinstance(item, bytes) else json.dumps(item).encode()
         (root / f"cross-coverage/x{index}.json").write_bytes(raw)
-        files.append({"path": f"cross-coverage/x{index}.json", "bytes": len(raw),
-                      "sha256": hashlib.sha256(raw).hexdigest()})
-        if isinstance(item, dict):
-            raw_skipped = item.get("skipped")
-            skipped += len(raw_skipped) if isinstance(raw_skipped, list) else 0
-            if item.get("node") in missing:
-                missing.remove(str(item["node"]))
+    if timing and "x.b" not in (failed or []) and "x.b" not in (unlaunched or []):
+        (root / "case-timings").mkdir(exist_ok=True)
+        (root / "case-timings/t.json").write_text(json.dumps({
+            "schema": case_timings.SCHEMA, "runner": "pytest", "gate": "x.b",
+            "nested": False, "inventory": ["case"],
+            "cases": [{"case_id": "case", "outcome": "pass", "duration_s": 0.1}]}))
+    cov = validate.cross_coverage_report(
+        root / "cross-coverage", expected, bound=True, planned=frozenset(planned),
+        failed_nodes=frozenset(failed or []), stranded_nodes=frozenset(unlaunched or []),
+        expected_tools=tools, only_kind_nodes=frozenset(only))
+    verified = case_timings.verify_directory(root / "case-timings", expected_gates=["x.b"])
+    files = [{"path": path.relative_to(root).as_posix(), "bytes": path.stat().st_size,
+              "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+             for sub in ("cross-coverage", "case-timings") if (root / sub).is_dir()
+             for path in sorted((root / sub).rglob("*")) if path.is_file()]
     body: dict[str, object] = {
-        "schema": "agent-utils-validate-records/v1", "commit": SHA, "dirty": False,
-        "verdict": verdict, "exit_code": 1 if failed else 0, "dag_exit_code": 0,
-        "failed_steps": failed or [], "failed": [], "no_result_steps": [],
-        "not_launched": unlaunched or [], "runtime_skips": [],
-        "cross_coverage": {"expected_nodes": expected, "missing_nodes": missing,
-                           "skipped_checks": skipped, "skipped_by_kind": {},
-                           "unreadable_records": 0, "lines": [], "measured_lines": []},
-        "case_timings": {"expected_gates": ["x.b"], "missing_gates": [],
-                         "problems": [], "lines": []},
+        "schema": validate.EVIDENCE_RECORDS_SCHEMA, "commit": SHA, "dirty": False,
+        "verdict": verdict, "exit_code": 1 if failed else 0,
+        "dag_exit_code": 1 if failed else 0,
+        "failed_steps": failed or [], "failed": [{"tag": t} for t in failed or []],
+        "no_result_steps": [], "not_launched": unlaunched or [], "runtime_skips": [],
+        "cross_coverage": {"expected_nodes": expected, "missing_nodes": cov.missing,
+                           "skipped_checks": cov.skipped, "skipped_by_kind": dict(cov.by_kind),
+                           "unreadable_records": cov.unreadable, "lines": cov.lines,
+                           "measured_lines": list(cov.measured)},
+        "case_timings": {"expected_gates": ["x.b"], "missing_gates": list(verified.missing_gates),
+                         "problems": verified.problems,
+                         "lines": case_timings.render_report(verified)},
         "files": files}
     body.update(records or {})
     (root / "records.json").write_text(json.dumps(
@@ -461,17 +478,30 @@ def test_red_node_measures_with_its_record_and_owes_nothing(tmp_path: Path) -> N
             result = nightly_report.report([lane], None, commit)
             assert result["measured"] is True, (record, commit)
             assert result["lanes"][0]["cross_owed"] == []  # type: ignore[index]
-    # Multi-tool siblings may pass; a sole passing record contradicts the red.
+    # Multi-tool siblings may pass beside the tool that failed.
     multi = _lane(tmp_path, "multi", "failed",
                   [_record("INCOMPLETE", [REQUIRED], ["ran"]),
-                   _record("OK", [], ["box"], tool="cpuset-alloc")], failed=["cross.a"])
+                   _record("OK", [], ["box"], tool="cpuset-alloc")], failed=["cross.a"], tools={"cross.a": ["dagrun", "cpuset-alloc"]})
     assert nightly_report.report([multi], None, SHA)["measured"]
-    sole_ok = _lane(tmp_path, "sole", "failed", [_record("OK", [], ["box"])], failed=["cross.a"])
-    assert not nightly_report.report([sole_ok, _proof(tmp_path)], None, SHA)["measured"]
+    # Live-scope joins tools with &&: OK-only and both-OK under a red are a
+    # crash and a timeout, not contradictions. Red passes are real proof.
+    for index, records_ in enumerate((
+            [_record("OK", [], ["box"])],
+            [_record("OK", [], ["live"], node="cross.live", only_kind="delegated-live-scope")],
+            [_record("OK", [], ["live"], node="cross.live", only_kind="delegated-live-scope"),
+             _record("OK", [], [], node="cross.live", tool="cpuset-alloc",
+                     only_kind="delegated-live-scope")])):
+        expected = ["cross.a"] if index == 0 else ["cross.live"]
+        lane = _lane(tmp_path, f"okred{index}", "failed", records_,
+                     failed=expected, expected=expected)
+        assert nightly_report.report([lane], None, SHA)["measured"], index
+    diverged = _lane(tmp_path, "diverged", "failed",
+                     [_record("FAILED", [], ["box"])], failed=["cross.a"])
+    assert nightly_report.report([_lane(tmp_path, "debtor"), diverged], None, SHA)["measured"]
     # The same red record in a passing or unrelated-failed lane refuses,
     # proof or no proof, and can't prove a partial either.
     for index, lane in enumerate((
-            _lane(tmp_path, "pass", "pass", [_record("INCOMPLETE", [REQUIRED], ["box"])]),
+            _lane(tmp_path, "pass", "pass", [_record("INCOMPLETE", [REQUIRED], ["ran"])]),
             _lane(tmp_path, "unrel", "failed", [_record("FAILED", [], ["box"])], failed=["x.b"]))):
         debtor = _lane(tmp_path, f"d{index}")
         result = nightly_report.report([debtor, lane], None, SHA)
@@ -481,9 +511,7 @@ def test_red_node_measures_with_its_record_and_owes_nothing(tmp_path: Path) -> N
 
 def test_stranded_records_never_prove_however_they_are_named(tmp_path: Path) -> None:
     stranded = _lane(tmp_path, "s", "failed", [], failed=["x.b"], unlaunched=["cross.a"],
-                     records={"case_timings": {"expected_gates": ["x.b"],
-                              "missing_gates": ["x.b"], "problems": [], "lines": []},
-                              "runtime_skips": [{"tag": "cross.a", "reason": "no host"}]})
+                     records={"runtime_skips": [{"tag": "cross.a", "reason": "no host"}]})
     honest = nightly_report.report([stranded], None, SHA)
     assert honest["measured"] is True
     assert honest["lanes"][0]["absent_cross"] == {"cross.a": "no host"}  # type: ignore[index]
@@ -536,15 +564,22 @@ def test_malformed_and_lying_evidence_refuses_without_crashing(tmp_path: Path) -
 def test_delegated_skip_is_judged_before_subtraction(tmp_path: Path) -> None:
     live = _record("OK", [], ["live"], node="cross.live", only_kind="delegated-live-scope")
     delegated = {"label": "live", "kind": "delegated-live-scope", "reason": "x", "allowed": True}
-    genuine = _lane(tmp_path, "g", "pass", [_record(skipped=[delegated]), live],
-                    expected=["cross.a", "cross.live"],
-                    records={"cross_coverage": {"expected_nodes": ["cross.a", "cross.live"],
-                             "missing_nodes": [], "skipped_checks": 0, "skipped_by_kind": {},
-                             "unreadable_records": 0, "lines": [], "measured_lines": []}})
+    live2 = _record("OK", [], [], node="cross.live", tool="cpuset-alloc",
+                    only_kind="delegated-live-scope")
+    genuine = _lane(tmp_path, "g", "pass", [_record(skipped=[delegated]), live, live2],
+                    expected=["cross.a", "cross.live"])
+    # Red live node whose OK record measured the delegated skip: validate
+    # writes the bound summary, so producer evidence measures.
+    red_live = _lane(tmp_path, "rl", "failed",
+                     [_record(skipped=[delegated]), live,
+                      _record("FAILED", [], [], node="cross.live", tool="cpuset-alloc",
+                              only_kind="delegated-live-scope")],
+                     failed=["cross.live"], expected=["cross.a", "cross.live"])
+    assert nightly_report.report([red_live], None, SHA)["measured"]
     assert nightly_report.report([genuine], None, SHA)["measured"]
     absent_label = _lane(tmp_path, "a", "pass",
                          [_record(skipped=[{"kind": "delegated-live-scope", "reason": "x", "allowed": True}]),
-                          _record("OK", [], ["None"], node="cross.live", only_kind="delegated-live-scope")],
+                          _record("OK", [], ["None"], node="cross.live", only_kind="delegated-live-scope"), live2],
                          expected=["cross.a", "cross.live"])
     assert not nightly_report.report([absent_label], None, SHA)["measured"]
 
@@ -559,7 +594,7 @@ def test_previous_report_must_be_typed_and_honest(tmp_path: Path) -> None:
     for index, lane in enumerate((
             {**base, "cross_passed": 5}, {**base, "cross_owed": 5},
             {**base, "exit_code": 99, "failed": ["x.b"]},
-            {**base, "cross_owed": [["dagrun", "box", "timing"]]},
+
             {**base, "cross_passed": [["dagrun", "box"]]},  # self-proved
             {**base, "cross_owed": []})):
         previous = tmp_path / f"prev{index}.json"
@@ -575,3 +610,74 @@ def test_previous_report_must_be_typed_and_honest(tmp_path: Path) -> None:
     result = nightly_report.report([_proof(tmp_path, "red2").replace("red2=", "red=", 1)],
                                    str(saved), SHA)
     assert result["comparable"] is True and result["no_longer_red"] == ["red/cross.a"]
+
+
+def test_current_claims_tools_and_timing_cannot_be_deleted(tmp_path: Path) -> None:
+    import json as _json
+    def mutate(name: str, plan: dict[str, object] | None = None,
+               records: dict[str, object] | None = None) -> str:
+        lane = _proof(tmp_path, name)
+        root = Path(lane.split("=", 1)[1])
+        for filename, changes in (("plan.json", plan), ("records.json", records)):
+            if changes is None:
+                continue
+            body = _json.loads((root / filename).read_text())
+            body.update(changes)
+            (root / filename).write_text(_json.dumps(
+                {k: v for k, v in body.items() if v != "DELETE"}))
+        return lane
+    deleted = mutate("del", {"expected_cross_nodes": "DELETE", "expected_cross_tools": "DELETE"},
+                     {"cross_coverage": "DELETE", "case_timings": "DELETE",
+                      "runtime_skips": "DELETE", "files": "DELETE"})
+    cases = [
+        deleted, mutate("tools", {"expected_cross_tools": {}}),
+        mutate("schema", {"schema": "garbage"}),
+        _lane(tmp_path, "no-timing", "pass", [_record("OK", [], ["box"])], timing=False),
+        # Missing tool, duplicate tool, self-measured delegated, checks None.
+        _lane(tmp_path, "missing-tool", "pass",
+              [_record("OK", [], ["live"], node="cross.live", only_kind="delegated-live-scope")],
+              expected=["cross.live"]),
+        _lane(tmp_path, "dup", "failed", [_record("FAILED", []), _record("OK", [], ["box"])],
+              failed=["cross.a"]),
+        _lane(tmp_path, "self", "pass",
+              [_record(skipped=[{"label": "live", "kind": "delegated-live-scope",
+                                 "reason": "x", "allowed": True}]),
+               _record("OK", [], ["live"], only_kind="delegated-live-scope")]),
+        _lane(tmp_path, "none", "pass", [_record("OK", [], ["box"], checks=None)]),
+        _lane(tmp_path, "wrong-tool", "pass", [_record("OK", [], ["box"], tool="cpuset-alloc")]),
+    ]
+    for lane in cases:
+        assert not nightly_report.report([lane], None, SHA)["measured"], lane
+    # Garbage timing, inventoried and hashed, is still garbage.
+    lane = _proof(tmp_path, "garbage-timing")
+    root = Path(lane.split("=", 1)[1])
+    (root / "case-timings/t.json").write_text('{"schema": "nope"}')
+    import hashlib
+    body = _json.loads((root / "records.json").read_text())
+    for item in body["files"]:
+        path = root / item["path"]
+        item["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        item["bytes"] = path.stat().st_size
+    (root / "records.json").write_text(_json.dumps(body))
+    assert not nightly_report.report([lane], None, SHA)["measured"]
+    # Different commits don't measure together, owed or not.
+    other = _lane(tmp_path, "other", "failed", [_record("FAILED", [])], failed=["cross.a"],
+                  records={"commit": "b" * 40})
+    assert not nightly_report.report([_proof(tmp_path, "clean"), other], None)["measured"]
+    # Runtime skip outside not_launched, and a timing-kind previous whose
+    # label another lane proves (deleting the kind check reds this).
+    runtime = _lane(tmp_path, "runtime", "failed", [_record("OK", [], ["box"])], failed=["x.b"],
+                    records={"runtime_skips": [{"tag": "cross.a", "reason": "no host"}]})
+    assert not nightly_report.report([runtime], None, SHA)["measured"]
+    previous = tmp_path / "timing-prev.json"
+    lane_old: dict[str, object] = {"name": "h", "planned": ["cross.a", "x.b"], "verdict": "partial",
+        "exit_code": 0, "failed": [], "no_result": [], "not_launched": [], "well": True,
+        "failed_steps_known": True, "unrun_known": True, "commit": SHA,
+        "cross_owed": [["dagrun", "box", "timing"]], "cross_passed": []}
+    proof_old = {**lane_old, "name": "r", "verdict": "pass", "cross_owed": [],
+                 "cross_passed": [["dagrun", "box"]]}
+    previous.write_text(json.dumps({"measured": True, "commit": SHA, "red_steps": [],
+                                    "lanes": [lane_old, proof_old]}))
+    result = nightly_report.report([_proof(tmp_path, "h"), _proof(tmp_path, "r")],
+                                   str(previous), SHA)
+    assert result["comparable"] is False
