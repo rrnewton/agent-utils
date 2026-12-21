@@ -143,7 +143,7 @@ STALE_PYTEST_ROOT_SECONDS = 24 * 3600
 
 
 DOCS = "docs"
-# Full-impact repository wiring (Makefile, setup, validation graph, workflows) activates every
+# Full-impact wiring (the root graph and authoritative workflows) activates every
 # group, including this umbrella for component-only nodes. It deliberately has no narrow emitter.
 WORKSPACE = "workspace"
 PYTHON = "python"
