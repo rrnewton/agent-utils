@@ -3256,6 +3256,7 @@ struct Lease {
     stale: AtomicBool,
     phase: Mutex<String>,
     gate: Mutex<()>,
+    confirmed_until: Mutex<Instant>,
     interval: Duration,
     lease_ms: u64,
 }
@@ -3291,6 +3292,7 @@ impl LeaseGuard {
             stale: AtomicBool::new(false),
             phase: Mutex::new("setup".into()),
             gate: Mutex::new(()),
+            confirmed_until: Mutex::new(Instant::now() + Duration::from_millis(grant.lease_ms)),
             interval: Duration::from_millis(renew_ms.min((grant.lease_ms / 3).max(10)).max(10)),
             lease_ms: grant.lease_ms,
         }))
@@ -3365,14 +3367,26 @@ impl Lease {
     /// `renew` with the gate already held and stop already checked (the
     /// renewal loop's form).
     fn renew_locked(&self, ctx: &Ctx) -> Result<bool, String> {
+        let started = Instant::now();
+        let mut until = self.confirmed_until.lock().unwrap();
+        let Some(remaining) = until
+            .checked_duration_since(started)
+            .filter(|d| !d.is_zero())
+        else {
+            self.stale.store(true, Ordering::SeqCst);
+            return Err("lease-window-expired: no confirmed renewal before the deadline".into());
+        };
         match ctx.call_deadline(
             "renew",
             json!({"job_id": self.job_id, "generation": self.generation,
                    "progress": self.phase.lock().unwrap().clone()}),
             &[],
-            Duration::from_millis((self.lease_ms / 3).clamp(100, 10_000)),
+            remaining.min(Duration::from_millis(
+                (self.lease_ms / 3).clamp(100, 10_000),
+            )),
         ) {
             Ok((body, _)) => {
+                *until = started + Duration::from_millis(self.lease_ms);
                 let c = body["cancel_requested"].as_bool() == Some(true);
                 self.cancelled.store(c, Ordering::SeqCst);
                 self.reclaimed.store(
@@ -3382,7 +3396,7 @@ impl Lease {
                 Ok(c)
             }
             Err(e) => {
-                if e.starts_with("stale-generation") {
+                if e.starts_with("stale-generation") || Instant::now() >= *until {
                     self.stale.store(true, Ordering::SeqCst);
                 }
                 Err(e)
@@ -4286,10 +4300,16 @@ fn execute(
         if lease.stale.load(Ordering::SeqCst) {
             #[cfg(target_os = "linux")]
             if let Some(duty) = &mut gpu_duty {
-                if duty.applied() {
-                    disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} lost its lease", job.id));
+                // Losing lease custody does not imply a cgroup fault.
+                // Thaw before stopping the fenced attempt. Keep the
+                // controller available for the next authenticated job
+                // unless thaw or cleanup cannot be proved.
+                if let Err(err) = duty.set_frozen(false) {
+                    disable_scoped_gpu_duty(
+                        ctx,
+                        &format!("cannot thaw fenced GPU attempt {}: {err}", job.id),
+                    );
                 }
-                let _ = duty.set_frozen(false);
             }
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
@@ -4298,6 +4318,10 @@ fn execute(
             // Fenced out: another attempt owns the job. Stop ours, say
             // nothing; an unproven stop still keeps the slot.
             let proof = stop_attempt(&container, &job_cg, &mut child, pid);
+            #[cfg(target_os = "linux")]
+            if gpu_duty.is_some() && !proof.proven {
+                disable_scoped_gpu_duty(ctx, &format!("cannot stop fenced GPU attempt {}", job.id));
+            }
             if let (_, Some(note)) = settle(proof.proven) {
                 eprintln!("farmd worker: {} {note}", job.id);
             }

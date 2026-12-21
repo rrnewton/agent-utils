@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.60.11] - 2026-12-21
+
+### Fixed
+
+- Bound renewal retries to the last confirmed lease window and report a redacted authentication reply shape on malformed responses. A fenced GPU attempt leaves scoped duty available after verified thaw and cleanup. An actual cgroup failure still disables it.
+
 ## [0.60.10] - 2026-12-21
 
 ### Fixed

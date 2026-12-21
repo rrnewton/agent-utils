@@ -2190,6 +2190,38 @@ pub(crate) struct ServerAuth {
     pub signature: String,
 }
 
+fn parse_server_auth(line: &str) -> Result<ServerAuth, String> {
+    serde_json::from_str(line).map_err(|_| {
+        let shape = match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(serde_json::Value::Object(fields)) => format!(
+                "redacted object: {} fields, schema={}, signature={}, ok={}, error={}",
+                fields.len(),
+                fields.contains_key("schema"),
+                fields.contains_key("signature"),
+                fields.contains_key("ok"),
+                fields.contains_key("error"),
+            ),
+            Ok(_) => "redacted non-object JSON".into(),
+            Err(_) => "redacted invalid JSON".into(),
+        };
+        format!("server-auth: malformed proof ({shape})")
+    })
+}
+
+#[test]
+fn malformed_server_auth_summary_keeps_reply_shape_and_hides_values() {
+    let error = parse_server_auth(
+        r#"{"schema":"private","ok":false,"error":"private","private-field":"private"}"#,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+        error,
+        "server-auth: malformed proof (redacted object: 4 fields, schema=true, signature=false, ok=true, error=true)"
+    );
+    assert!(!error.contains("private"));
+}
+
 /// Loopback TCP or a Unix socket (the SSH stream-local forwarding shape).
 pub(crate) enum WireStream {
     Tcp(TcpStream),
@@ -2565,8 +2597,7 @@ pub fn request_with_deadline(
     r.get_mut()
         .write_all(format!("{hello}\n").as_bytes())
         .map_err(|e| format!("write challenge: {e}"))?;
-    let auth: ServerAuth = serde_json::from_str(read_header_line(&mut r)?.trim())
-        .map_err(|e| format!("server-auth: malformed proof: {e}"))?;
+    let auth = parse_server_auth(read_header_line(&mut r)?.trim())?;
     let signature = unhex::<64>(&auth.signature)
         .map(|b| ed25519_dalek::Signature::from_bytes(&b))
         .filter(|_| auth.schema == WIRE)
