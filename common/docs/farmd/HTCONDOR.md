@@ -134,11 +134,24 @@ digest-pinned images, labels, veto), its attributes in the startd config,
 and farmd as the job wrapper:
 
 ```bash
-farmd htcondor attrs --config worker.json --node ep1   # FarmNode/DataTier/Profiles/Labels
+farmd adv htcondor attrs --config worker.json --node ep1   # FarmNode/DataTier/Profiles/Labels
 # in the startd configuration, beside that output:
 #   USER_JOB_WRAPPER = /usr/local/bin/farmd-wrapper
 # where farmd-wrapper is:  exec farmd htcondor wrapper --config worker.json --node ep1 "$@"
 ```
+
+The two spellings above are both correct, and the difference is who
+runs the command. `attrs`, `pool-templates` and `pool-check` are what
+an operator runs, so `farmd adv htcondor` teaches those three.
+`wrapper`, `launcher`, `launch` and `capacity-ad` are protocol that
+HTCondor, a unit, a shim or a startd cron starts, so they stay off
+that listing, running one under `adv` refuses it by name, and their
+old argv hasn't moved at all. The wrapper's `exec` line therefore
+stays `farmd htcondor wrapper` deliberately, as does every unit,
+cron line, shim and template this page shows or farmd renders for
+this cycle; don't rewrite one to match the guides. The command's
+help still documents the whole surface, since an operator installs
+the protocol even though a person doesn't type it.
 
 The transferred executable is a refusal script and the wrapper ignores it
 (it parses exactly its own `--config`/`--node` pairs, then stops: no
@@ -186,8 +199,9 @@ any submitter and profile. The demo's ALLOW_WRITE is that shape.
 
 ## A standing pool, from one inventory
 
-`farmd htcondor pool-templates --config POOL.json` prints every file a
-standing pool needs and installs nothing. One strict inventory generates
+`farmd adv htcondor pool-templates --config POOL.json` prints every file a
+standing pool needs and installs nothing. What it renders keeps the
+old spelling throughout, for the reason above. One strict inventory generates
 the backend list, every `ALLOW_*` list, `COLLECTOR_REQUIREMENTS`, and the
 token script, so they can't disagree about which nodes exist — a node in
 one list and forgotten in another is how a pool advertises a box it won't
@@ -335,7 +349,7 @@ tier; `queue` names the rest in `not_ready_nodes` and doesn't show a
 node with no partitionable slot as a worker at all, since every job
 requires a partitionable or dynamic slot and a legacy static ad was
 visible but never usable, and
-`farmd htcondor pool-check --backend-config FILE` says which reason applies
+`farmd adv htcondor pool-check --backend-config FILE` says which reason applies
 and exits 1 until every listed node is ready. Run it after any config
 change and believe it over the daemon logs. Submit fit doesn't consult
 readiness, since a shared port that hasn't bound yet may bind in seconds
@@ -745,7 +759,7 @@ doesn't rescue an intent whose adoption matches nothing. The priced
 scratch and the ext4 image still aren't in the storage leaf, health
 reports primary running work alone rather than both placements, and a
 hand-wired box needs the launcher and its capacity cron beside the
-attributes `htcondor attrs` prints, because attributes alone publish
+attributes `adv htcondor attrs` prints, because attributes alone publish
 no capacity and enforce no quota.
 Current and envelope fit on the reference side still compare raw
 numbers, which is conservative rather than unsafe, so an

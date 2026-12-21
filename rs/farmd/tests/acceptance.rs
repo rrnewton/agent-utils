@@ -865,12 +865,7 @@ fn cli_help_stands_in_command_position_only() {
     let usage = run_cli(&["--help"]);
     assert!(usage.status.success());
     let usage = String::from_utf8(usage.stdout).unwrap();
-    for heading in [
-        "Submit work",
-        "Run a machine",
-        "Operate a farm",
-        "Learn more",
-    ] {
+    for heading in ["Submit work", "Run a machine", "Learn more"] {
         assert!(
             usage.contains(&format!("\n{heading}\n")),
             "{heading}: {usage}"
@@ -880,7 +875,15 @@ fn cli_help_stands_in_command_position_only() {
         usage.contains("experimental trusted-machine prototype"),
         "{usage}"
     );
-    // The row names every htcondor verb the parser runs.
+    // The operators' commands aren't rows here any more; adv carries
+    // them, and its htcondor row names the operator verbs while the
+    // help keeps every verb the parser runs.
+    assert!(!usage.contains("\n  token"), "{usage}");
+    let adv = String::from_utf8(run_cli(&["adv"]).stdout).unwrap();
+    for verb in ["attrs", "pool-templates", "pool-check"] {
+        assert!(adv.contains(verb), "{verb}: {adv}");
+    }
+    let htcondor = String::from_utf8(run_cli(&["help", "adv", "htcondor"]).stdout).unwrap();
     for verb in [
         "wrapper",
         "attrs",
@@ -890,7 +893,7 @@ fn cli_help_stands_in_command_position_only() {
         "launch",
         "pool-check",
     ] {
-        assert!(usage.contains(verb), "{verb}: {usage}");
+        assert!(htcondor.contains(verb), "{verb}: {htcondor}");
     }
     // Immediately after a command or a known subcommand, and through
     // `help`: the spellings the installer, the skills, and the older
@@ -1130,6 +1133,188 @@ fn cli_json_errors_documents_and_refusals() {
             "{args:?}"
         );
     }
+}
+
+#[test]
+fn cli_adv_tiering_aliases_prefixes_and_protocol() {
+    let dir = cli_dir("adv");
+    let state = dir.0.join("state");
+    let state_s = state.to_string_lossy().into_owned();
+    // One dispatch by every spelling, byte for byte in a pipe: the old
+    // name prints no note where a caller captures both streams, and a
+    // prefix doesn't change the document either.
+    let first = run_cli(&["--json", "adv", "identity", "--state", &state_s]);
+    assert!(
+        first.status.success() && first.stderr.is_empty(),
+        "{first:?}"
+    );
+    for args in [
+        vec!["--json", "identity", "--state", &state_s],
+        vec!["--json", "adv", "id", "--state", &state_s],
+    ] {
+        let out = run_cli(&args);
+        assert_eq!(out.stdout, first.stdout, "{args:?}");
+        assert!(
+            out.stderr.is_empty(),
+            "{args:?}: {:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status, first.status);
+    }
+    // The listing answers at every level, identically.
+    let listing = run_cli(&["adv"]);
+    assert!(listing.status.success() && listing.stderr.is_empty());
+    for args in [
+        vec!["adv", "--help"],
+        vec!["adv", "-h"],
+        vec!["help", "adv"],
+    ] {
+        let out = run_cli(&args);
+        assert_eq!(out.stdout, listing.stdout, "{args:?}");
+        assert!(out.status.success(), "{args:?}");
+    }
+    // One help page by every spelling, prefixes under help included.
+    let page = run_cli(&["help", "token"]);
+    for args in [
+        vec!["token", "--help"],
+        vec!["adv", "token", "--help"],
+        vec!["help", "adv", "token"],
+        vec!["help", "adv", "tok"],
+        vec!["adv", "tok", "mint", "--help"],
+    ] {
+        let out = run_cli(&args);
+        assert_eq!(out.stdout, page.stdout, "{args:?}");
+        assert!(out.stderr.is_empty(), "{args:?}");
+    }
+    // Prefix errors are one line, the document names adv where nothing
+    // resolved, and a resolved failure names the canonical command.
+    assert_eq!(
+        error_doc(&run_cli(&["--json", "adv", "t"]), json!("adv")),
+        "ambiguous adv prefix 't' in 'adv': token, tray"
+    );
+    assert!(
+        error_doc(&run_cli(&["--json", "adv", "submit"]), json!("adv"))
+            .starts_with("unknown adv command 'submit'")
+    );
+    assert!(
+        error_doc(&run_cli(&["--json", "adv", "bogus"]), json!("adv")).contains("run 'farmd adv'")
+    );
+    assert!(error_doc(
+        &run_cli(&["--json", "adv", "tok", "revoke", "--state", &state_s, "--id", "nope"]),
+        json!("token")
+    )
+    .contains("token-unknown"));
+    // Refusals don't move: a refused mint under adv mints nothing, and
+    // the listing itself is a document.
+    let fresh = dir.0.join("never-minted");
+    let fresh_s = fresh.to_string_lossy().into_owned();
+    assert!(error_doc(
+        &run_cli(&[
+            "--json", "adv", "token", "mint", "--state", &fresh_s, "--id", "w", "--role", "worker"
+        ]),
+        json!("token")
+    )
+    .contains("shown once"));
+    assert!(!fresh.exists(), "a refused mint created state");
+    assert!(error_doc(&run_cli(&["--json", "adv"]), json!("adv")).contains("json-unsupported"));
+    let out = run_cli(&["adv", "--json", "token"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--json goes before 'adv'"));
+    // The top level doesn't prefix, and its unknown command is one line
+    // with no usage inside it.
+    let why = error_doc(&run_cli(&["--json", "tok"]), json!("tok"));
+    assert_eq!(
+        why,
+        "unknown command tok (see farmd --help; operator commands are under farmd adv)"
+    );
+    // Protocol refuses the new spelling and keeps the old one, where a
+    // missing config is still the wrapper's own refusal.
+    for sub in ["wrapper", "launcher", "launch", "capacity-ad"] {
+        let out = run_cli(&["adv", "htcondor", sub]);
+        assert_eq!(out.status.code(), Some(1), "{sub}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("htcondor-protocol:"),
+            "{sub}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let out = run_cli(&["htcondor", "wrapper"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("missing --config"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Mode's aliases have help now, and the page documents them.
+    let mode = run_cli(&["help", "mode"]);
+    for alias in ["paused", "pause-1h", "pause-4h"] {
+        let out = run_cli(&["mode", alias, "--help"]);
+        assert_eq!(out.stdout, mode.stdout, "{alias}");
+        assert!(String::from_utf8_lossy(&mode.stdout).contains(alias));
+    }
+    // A subcommand doesn't prefix either, since the scan never reads
+    // the tail.
+    assert!(
+        error_doc(&run_cli(&["--json", "adv", "token", "mi"]), json!("token"))
+            .starts_with("usage: farmd token")
+    );
+    // Nothing rendered changed spelling. The printed units name a
+    // binary the operator chose, so they keep the old commands even
+    // though a person now types adv.
+    for args in [vec!["unit-templates"], vec!["adv", "unit-templates"]] {
+        let out = run_cli(&args);
+        assert!(out.status.success(), "{args:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains(" serve --state"), "{text}");
+        assert!(text.contains(" worker --config"), "{text}");
+        assert!(
+            !text.contains("adv serve") && !text.contains("adv worker"),
+            "{text}"
+        );
+    }
+    // Protocol help under adv still answers, because documentation
+    // about a thing an operator installs isn't running it.
+    let out = run_cli(&["adv", "htcondor", "wrapper", "--help"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("capacity-ad"));
+    // The terminal half of the alias note, through a real
+    // pseudo-terminal on stderr with stdout still a pipe.
+    {
+        use std::os::unix::io::FromRawFd;
+        let (mut master, mut slave) = (0, 0);
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            },
+            0
+        );
+        let child = Command::new(BIN)
+            .args(["--json", "identity", "--state", &state_s])
+            .stdout(Stdio::piped())
+            .stderr(unsafe { std::fs::File::from_raw_fd(slave) })
+            .spawn()
+            .unwrap();
+        let mut noted = String::new();
+        // A master whose slave has closed may answer EIO rather than
+        // end of file, and either one means the child is done talking.
+        let _ = unsafe { std::fs::File::from_raw_fd(master) }.read_to_string(&mut noted);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(out.stdout, first.stdout, "a terminal changed stdout");
+        assert!(
+            noted.contains("note: 'farmd identity' is now 'farmd adv identity'"),
+            "{noted:?}"
+        );
+    }
+    // A value that happens to be the word adv belongs to the parser.
+    let out = run_cli(&["submit", "--label", "adv"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("missing --idempotency-key"));
 }
 
 #[test]

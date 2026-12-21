@@ -132,7 +132,7 @@ just moved: moving the local file does not unreplicate anything
 (OPERATIONS.md has the migration).
 
 When you follow it, mint tokens non-destructively — a plain
-`farmd token mint ... > me.token` truncates the only copy before a rerun
+`farmd adv token mint ... > me.token` truncates the only copy before a rerun
 is refused:
 
 ```bash
@@ -144,7 +144,7 @@ mint_token() {
   fi
   install -d -m 700 "$(dirname "$file")" || return 1
   tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
-  if farmd token mint --state "$STATE" --id "$id" --role "$role" >"$tmp"; then
+  if farmd adv token mint --state "$STATE" --id "$id" --role "$role" >"$tmp"; then
     chmod 600 "$tmp" && mv "$tmp" "$file"
   else rm -f "$tmp"; return 1; fi
 }
@@ -164,7 +164,9 @@ with the new file.
 On Linux, the same six client verbs also run on HTCondor, picked by one config file
 (`--backend-config FILE` instead of the reference options), with the
 execute box running only its own configured profiles through
-`farmd htcondor wrapper`. The shipped demo is one real container job on
+`farmd htcondor wrapper` — protocol that HTCondor starts, so its
+spelling hasn't moved under `adv` and running it there refuses. The
+shipped demo is one real container job on
 a loopback IDTOKENS pool, keyless execute box, observed on HTCondor
 25.0.15; scratch loopback runs on 26.1.0 ran 3 container jobs
 simultaneous and found two defects measured at 0.5.1, the
@@ -188,8 +190,8 @@ not wide-area proof.
 
 ## The tray, the dashboard, and Windows
 
-A bare `farmd tray` runs a real tray on both platforms, from the one
-typed state `tray --once` prints and `tray --stream` polls as JSON
+A bare `farmd adv tray` runs a real tray on both platforms, from the one
+typed state `adv tray --once` prints and `adv tray --stream` polls as JSON
 lines. It keeps health's poll contract (five-second floor, backoff
 while the farm is sick), goes red when the backend doesn't answer,
 amber degraded, green busy, and grey idle, and its menu holds "Open
@@ -255,21 +257,30 @@ naming the per-user Startup folder
 autostart is a managed `farmd-tray.cmd` launcher beside
 `client.json` and a small Startup stub that calls it; the launcher
 passes `--detach-console`, which both platforms accept and Linux
-ignores. Status is read-only and executes nothing. On Linux it
+ignores. Those installer-written files keep the old `tray` spelling
+for this cycle, because machine argv outlives a downgrade and a
+hidden alias carries it; a tray you start yourself is `farmd adv
+tray`. Status is read-only and executes nothing. On Linux it
 reads the enabled link rather than asking systemd whether anything
 runs, and on Windows it proves the managed files' exact bytes, not
 Task Manager's StartupApproved switch — a tray you disabled there
 still reads enabled here, and that switch stays yours.
 
 Windows scope, plainly: there's no Windows worker and no Windows
-server. The client verbs (`ping`, `submit`, `status`, `queue`,
-`cancel`, `wait`, `collect`), health, dashboard, tray, install,
-uninstall, and the embedded guides speak directly over HTTPS
+server. The job verbs (`submit`, `status`, `queue`, `cancel`,
+`hold`, `release`, `reorder`, `wait`, `collect`), health, dashboard,
+`mode`, `config`, install, uninstall, `machine-service`, the
+embedded guides, and an `adv` that runs `ping` and `tray` speak
+directly over HTTPS
 (`https://host/farm-api/v1`, verifying the pinned Ed25519 server key
 before sending a token) or over numeric loopback TCP through an SSH
 forward as an advanced option.
-Server and worker commands, doctor, governor and storage, token and
-identity, and HTCondor refuse as `windows-client-only:`, as do
+The usage and the `adv` listing name the farm's own commands as
+absent beneath the ones that run. Server and worker commands,
+governor and storage, token and identity, and HTCondor refuse
+as `windows-client-only:` under either spelling, and `doctor`, which
+stayed at the top level, refuses the same way by its own name, though their help
+stays readable behind that refusal, as do
 `--backend-config`, `--config`, and a `worker_config` or
 `backend_config` in `client.json`; a `unix:` server refuses as
 `unix-socket-unsupported:`. A token file is judged by its DACL
@@ -316,7 +327,7 @@ exact rules.
   the worst-case arithmetic; available bytes under the bounded worst
   case are a finding, not a failure). It does not prove SSH, the
   server, Git, a profile program, or a real job.
-- `farmd storage audit --state DIR --config FILE` (either role alone is
+- `farmd adv storage audit --state DIR --config FILE` (either role alone is
   fine) prints what each storage tier actually holds, apparent beside
   allocated bytes, and whether its bound is physical or only
   accounting, following a symlinked tier root and saying so. The audit
@@ -335,21 +346,46 @@ exact rules.
   rather than zeroed. The printed URL
   is a credential, since its fragment carries a per-process token, and a
   tab that stops hearing from farmd says how old its last snapshot is
-  instead of staying green. A bare `farmd tray` draws that state in the
+  instead of staying green. A bare `farmd adv tray` draws that state in the
   Linux session bus tray or the Windows notification area, and
   `--once`/`--stream` print it instead (above).
-- `farmd --help` groups this build's commands by who they're for —
-  submitting work, running a machine, operating a farm, learning more —
-  and says the same thing this page does about maturity. Help stands in
-  command position only, so `farmd <command> --help` works while a
+- `farmd --help` keeps the top level to the two first days —
+  submitting work, and running a machine, beside these guides — and
+  says the same thing this page does about maturity. The operator
+  commands live flat under `farmd adv`: `serve`, `worker`, `token`,
+  `unit-templates`, `storage`, `governor`, `tray`, `ping`,
+  `identity`, `accept-cache` and `htcondor`, and bare `farmd adv`,
+  `farmd adv --help` and `farmd help adv` print one listing.
+  `hold`/`release`/`reorder`, `mode`, `config`, `uninstall`,
+  `machine-service` and `doctor` stay at the top. Every moved command
+  keeps its old spelling as a hidden alias that never touches stdout
+  and notes the new spelling on stderr only at a terminal, so units,
+  the portal, installers and captured streams don't break; rendered
+  units, templates and installer files therefore still show the old
+  spelling on purpose, while a command you type uses `adv`. Inside
+  `adv` alone, the shortest unambiguous prefix works and an ambiguous
+  one lists its candidates and exits 1, though scripts spell commands
+  in full and neither the top level nor a subcommand prefixes.
+  `adv htcondor` teaches `attrs`, `pool-templates` and `pool-check`;
+  the wrapper, launcher, launch client and cron ad are protocol other
+  programs start, so they refuse the `adv` spelling and their argv
+  hasn't moved.
+- Help stands in command position only, so `farmd <command> --help`
+  and `farmd adv token mint --help` work while a
   `--help` late in a line is an unknown option and `--label --help` is
-  simply a label. For a script, the global `--json` stands before the
-  command (`farmd --json status ...`) and turns a usage or runtime
-  failure into one `farmd/error/v1` document on stdout, with exit codes
+  simply a label. An unknown command gets one line rather than the
+  whole usage. For a script, the global `--json` stands before the
+  command, and before `adv` where there's one
+  (`farmd --json adv token list ...`), and it turns a usage or runtime
+  failure into one `farmd/error/v1` document on stdout naming the
+  command by its bare name however you spelled it, with exit codes
   unchanged and commands that already printed JSON printing the same
-  document. Documents, daemons, `unit-templates`, `htcondor`, `install gui` and
-  `token mint` haven't got a JSON form and refuse the flag before doing
-  anything, so a refused mint mints nothing; the user guide has the list
-  and the reasons.
+  document. Documents — a bare `farmd --json adv` among them —
+  daemons, `adv unit-templates`, `adv htcondor`, `install gui` and
+  `adv token mint` haven't got a JSON form and refuse the flag before
+  doing anything, so a refused mint mints nothing; the user guide has
+  the list, the reasons, `mode`'s pause aliases, and which `FARMD_*`
+  variables are yours to set.
 - `farmd userguide` has the detailed rules, defaults, limits, and
-  non-claims. `farmd help <command>` has the exact options for one command.
+  non-claims. `farmd help <command>` and `farmd help adv <command>`
+  have the exact options for one command.

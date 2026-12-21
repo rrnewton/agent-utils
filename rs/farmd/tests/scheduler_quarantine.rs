@@ -52,12 +52,18 @@ impl Scheduler for Fake {
 
 #[test]
 fn client_verbs_are_exactly_the_cli_client_commands() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_farmd"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let usage = String::from_utf8(out.stdout).unwrap();
+    // Both listings, since tiering moved the operator rows under adv
+    // and a reader of only the top level would quietly stop judging
+    // them.
+    let mut usage = String::new();
+    for args in [["--help"].as_slice(), ["adv"].as_slice()] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_farmd"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        usage.push_str(&String::from_utf8(out.stdout).unwrap());
+    }
     // Two-space command rows, first word (`token mint` is `token`).
     let commands: Vec<&str> = usage
         .lines()
@@ -91,6 +97,8 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         // Stops the tray and removes the local install: provisioning's
         // other half, and it never reaches a scheduler either.
         "uninstall",
+        // The listing itself: it runs no job and provisions nothing.
+        "adv",
     ];
     // #3105 farmd-tray-dashboard: local read surfaces over one health
     // snapshot. The dashboard serves a read-only loopback page and
