@@ -271,7 +271,7 @@ def _fake_muse_catalogue(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
 
 
 @pytest.fixture(autouse=True)
-def _private_local_validate_ledger(tmp_path_factory, monkeypatch) -> None:
+def _private_local_validate_ledger(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests driving validate.main mustn't append fake local runs."""
     monkeypatch.setenv(
         "AGENT_UTILS_LOCAL_VALIDATE_LEDGER",
