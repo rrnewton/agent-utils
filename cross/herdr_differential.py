@@ -5242,6 +5242,12 @@ def build_report(
         _end_to_end(harness, report)
         if launchers:
             _launchers(harness, report)
+    for group in ("reap", "sweep", "status", "unsafe-paths", "e2e"):
+        members = [ok for label, ok in report.results if label.startswith(f"{group}/")]
+        if members and all(members) and not any(
+                label.startswith(f"{group}/") for label, _k, _r in report.skipped):
+            # The name the group skip owes, earned only by the whole group.
+            report.results.append((f"{group}/all", True))
     report.notes.append(
         "the live Herdr protocol is compared end to end (e2e/*) against one fake Herdr that a "
         "preloaded account-home shim puts where production looks, without any executable "

@@ -344,7 +344,8 @@ def _cross(root: Path, plan: dict[str, object], records: dict[str, object], tags
         and gaps.get("problems") == list(cov.problems) \
         and not timings.get("problems")
     verified = case_timings.verify_directory(
-        root / "case-timings", expected_gates=_string_list(timings.get("expected_gates")) or [])
+        root / "case-timings", expected_gates=_string_list(timings.get("expected_gates")) or [],
+        failed_gates=frozenset(failed_tags))
     ok = ok and not verified.problems \
         and _string_list(timings.get("missing_gates")) == sorted(verified.missing_gates) \
         and timings.get("problems") == verified.problems + validate.timing_contradictions(verified, frozenset(failed_tags)) \
@@ -556,9 +557,11 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
                            for t in (x["failed"] if isinstance(x["failed"], list) else [])}
                 and all(previous_complete(x) for x in parsed)
                 and old_owed <= old_passed
+                and all(isinstance(x.get("commit"), str)
+                        and _SHA.fullmatch(str(x.get("commit"))) is not None for x in parsed)
                 and len({str(x.get("commit")) for x in parsed}) == 1
-                and isinstance(parsed[0].get("commit"), str)
-                and _SHA.fullmatch(str(parsed[0].get("commit"))) is not None
+                and ("commit" not in old or old.get("commit") is None
+                     or old.get("commit") == parsed[0].get("commit"))
                 and (not old_owed or (isinstance(old.get("commit"), str)
                      and _SHA.fullmatch(str(old.get("commit"))) is not None
                      and all(x.get("commit") == old.get("commit") for x in parsed))))

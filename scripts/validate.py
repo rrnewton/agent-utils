@@ -2620,7 +2620,8 @@ def case_timing_report(
     means coverage could not be confirmed (PARTIAL, like cross coverage).
     """
 
-    verified = case_timings.verify_directory(directory, expected_gates=expected_gates)
+    verified = case_timings.verify_directory(directory, expected_gates=expected_gates,
+                                             failed_gates=failed_gates or frozenset())
     return (
         case_timings.render_report(verified),
         verified.problems + (timing_contradictions(verified, failed_gates)
