@@ -1317,7 +1317,6 @@ pub(crate) fn bounded(s: &str, max: usize) -> bool {
 }
 /// Replace control characters (git stderr carries escapes and carriage
 /// returns) so a genuine reason survives the record validator.
-#[cfg(not(windows))]
 pub(crate) fn clean_text(s: &str) -> String {
     s.chars()
         .map(|c| {

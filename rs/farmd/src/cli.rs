@@ -151,7 +151,7 @@ const COMMANDS: &[Command] = &[
     row("dashboard", Audience::Machine, "local dark-theme web dashboard and Full/Light/Pause controls", Some("local web dashboard with Full/Light/Pause controls"), &[], Tier::Top, JsonClass::Refuses("it serves a page until it's stopped, and health is the bounded JSON read of the state it shows")),
     row("tray", Audience::Machine, "run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it", Some("run the tray; --once/--dump-menu/--invoke/--stream inspect or drive it"), &[], Tier::Adv, JsonClass::Refuses("the tray runs until it's stopped, and its --once and --stream forms already print their own JSON without the flag")),
     row("machine-service", Audience::Machine, "run the machine-wide client bridge service (for --scope machine)", Some("run the machine-wide client bridge service (for --scope machine)"), &[], Tier::Top, DAEMON),
-    aliased(row("mode", Audience::Machine, "switch farm mode: full [--now] | light | pause [1h|4h|forever] | resume", Some("switch farm mode: full [--now] | light | pause [1h|4h|forever] | resume"), &["full", "light", "pause", "resume"], Tier::Top, JsonClass::Answers), &["paused", "pause-1h", "pause-4h"]),
+    aliased(row("mode", Audience::Machine, "switch farm mode: full [--now] | light | pause [1h|4h|forever] | drain | resume", Some("switch farm mode: full [--now] | light | pause [1h|4h|forever] | drain | resume"), &["full", "light", "pause", "drain", "resume"], Tier::Top, JsonClass::Answers), &["paused", "pause-1h", "pause-4h"]),
     row("config", Audience::Machine, "get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits", Some("get|set presence, per-mode CPU/RAM/GPU caps, and .wslconfig limits"), &["get", "set"], Tier::Top, JsonClass::Answers),
     row("install", Audience::Machine, "plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]", Some("plan|apply|status|gui [--scope user|machine] [--code-file FILE] [--request FILE|-]"), &["plan", "apply", "status", "gui"], Tier::Top, JsonClass::RefusesSome(&[("gui", "the browser wizard serves a page until it's done, and install plan, apply, and status already print JSON")])),
     row("uninstall", Audience::Machine, "stop the tray/service and remove installed farmd files, config, and autostart", Some("stop the tray/service and remove installed farmd files, config, and autostart"), &[], Tier::Top, JsonClass::Answers),
@@ -592,6 +592,7 @@ fn replay_form(args: &[String], json: bool) -> Vec<String> {
     out
 }
 
+#[cfg(not(windows))]
 pub(crate) fn replay_args() -> Option<Vec<String>> {
     REPLAY_ARGS.get().cloned()
 }
@@ -704,7 +705,7 @@ const HELP: &[(&str, &str)] = &[
         #[cfg(not(windows))]
         ("tray", "farmd tray [--timeout-ms 2000] [--config WORKER.json]\n           (--client-config FILE | --backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Runs the Linux StatusNotifierItem tray (green tractor when running/Full,\n  amber Light/degraded, grey Paused/idle, red unreachable), keeping one\n  stable local dashboard server per tray lifetime. Menu includes title,\n  status, Open farmd dashboard, Full now, the Full/Light away policy, Pause\n  (1h/4h/until resumed), Start on login, Uninstall farmd..., and Quit farmd.\n  Full now lasts until you're away 10 min by default. Use farmd mode full --now\n  or farmd tray --invoke mode-full-now.\n  --config adds this machine's local governor and no storage tier is probed.\n  --once prints farmd/tray/v1 JSON (Exit 0 whenever a state prints, red included);\n  --dump-menu prints the menu and theme; --invoke ACTION executes an action;\n  --stream [--polls N] prints JSON lines per poll; --fixture replays a\n  saved snapshot. --detach-console is accepted and ignored on Linux.\n  Example:\n    farmd tray --once --client-config ~/.config/farmd/client.json\n  FARMD_UPDATE_CHECK_SECS names the self-update check interval in\n  seconds (default 10800). See farmd userguide, Dashboard and tray.\n"),
         #[cfg(windows)]
-        ("tray", "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Full now, the Full/Light\n  away policy, Pause (1h/4h/until resumed), Start on login, Uninstall\n  farmd..., and Quit farmd. Full now lasts until you're away 10 min by\n  default. Use farmd mode full --now or farmd tray --invoke mode-full-now.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-indefinite, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  FARMD_UPDATE_CHECK_SECS names the self-update check interval in\n  seconds (default 10800). See farmd userguide, Dashboard and tray.\n"),
+        ("tray", "farmd tray [--detach-console] [--timeout-ms 2000]\n           (--client-config FILE |\n            --server https://host/farm-api/v1|127.0.0.1:7411 --server-key HEX --token-file FILE)\n  farmd tray --once|--dump-menu|--invoke ACTION|--stream [--polls N] (the same client options)\n  farmd tray --once --fixture SNAPSHOT.json\n  Bare, runs the Windows system tray (Shell_NotifyIconW; refuses as\n  tray-no-shell where the shell won't take one) with a DPI-aware tractor\n  icon colored by state (green running/Full, amber Light/degraded, grey\n  Paused/idle, red unreachable) and a native popup menu that follows\n  Windows dark/light app theme. Left-click opens or reuses a single local\n  dashboard server on a stable loopback port; right-click shows the farmd\n  version/status header, Open farmd dashboard, Full now, the Full/Light\n  away policy, Pause now (1h/4h/until resumed), Drain then pause, Start on login, Uninstall\n  farmd..., and Quit farmd. Full now lasts until you're away 10 min by\n  default. Use farmd mode full --now or farmd tray --invoke mode-full-now.\n  --detach-console frees the console once the tray is ready to run (used by\n  the installed launcher). --once prints farmd/tray/v1 JSON; --dump-menu\n  prints the menu items and active dark/light theme; --invoke ACTION\n  triggers a menu action on the tray (light, full, pause-1h, pause-4h,\n  pause-forever, drain-forever, open-dashboard, refresh, quit); --stream [--polls N]\n  prints one JSON line per poll. --timeout-ms bounds health fetches\n  (100..=10000, default 2000). Example:\n    farmd tray --dump-menu --client-config \"%LOCALAPPDATA%\\farmd\\config\\client.json\"\n  FARMD_UPDATE_CHECK_SECS names the self-update check interval in\n  seconds (default 10800). See farmd userguide, Dashboard and tray.\n"),
         #[cfg(not(windows))]
         ("install", "Headless CLI install / upgrade (no browser, no TTY):\n  farmd install apply --yes --code-file FILE [--client] [--worker]\n                      [--prefix DIR] [--config-dir DIR] [--units-dir DIR] [--launch-tray]\n\nFull syntax:\n  farmd install plan|apply|status|gui [--code-file FILE] [--keep-code-file]\n                [--client] [--worker] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n                [--request FILE|-] [--listen 127.0.0.1:0] [--yes] [--no-open]\n                [--launch-tray] [--uninstall]\n\n  `install apply --yes --code-file FILE` installs or upgrades farmd in place,\n  redeems the one-time farmd1_ connection code from FILE (deleting FILE on\n  success unless --keep-code-file), writes the client config and systemd user\n  units, starts them, verifies a live round trip to the farm, prints a JSON\n  result, and exits 0. Pass --client (default) for the desktop tray/dashboard\n  client and/or --worker to install and start the worker service.\n  `install gui` opens the optional local browser wizard; --no-open prints an\n  installer_url line carrying the single-use code. Apply is transactional\n  (rolling back partial failures); overlapping directories refuse as\n  install-path-collision. Use `farmd uninstall` or `farmd install gui --uninstall`\n  to remove an installation.\n"),
         #[cfg(windows)]
@@ -713,8 +714,8 @@ const HELP: &[(&str, &str)] = &[
         ("unit-templates", "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n"),
         ("htcondor", "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\n  A pinned envelope's whole manifest claim is re-derived from\n  the one config load just before the plan; a mismatch is a typed\n  giveback and spawns nothing. No submit path pins one yet.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name. An unpinned job still spends\n  that Condor start, while a pinned claim the box can't prove\n  gives back typed at either readiness gate; no submit path pins\n  one yet, so nothing live changes. Podman work only.\n  A pinned manifest claim is judged before anything is displaced,\n  though the wrapper's own check stays the authority.\n  A slow thread also publishes capacity/manifests.json: one\n  hermetic claim or its reason per profile, bound to the config\n  bytes it judged.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store. The launcher's manifest\n  claims ride beside it (FarmManifests, empty where the fact is\n  missing or doesn't judge whole); nothing matches on a claim yet.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n"),
         ("storage", "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n"),
-        ("mode", "farmd mode full [--now] | light | pause [1h|4h|forever] | resume\n    [--control-file FILE] [--client-config FILE]\n  Set the farm's away mode or pause timer. Use full --now to allow Full\n  during the current presence session (until you're away 10 min by default).\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full --now\n  paused, pause-1h and pause-4h are aliases for pause forever,\n  pause 1h and pause 4h. A pause duration also reads indefinite,\n  60m or 60, and 240m or 240.\n"),
-        ("config", "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n  FARMD_WSLCONFIG names the .wslconfig file on Linux where the\n  search through a readable Windows profile finds none, or finds\n  the wrong one.\n"),
+        ("mode", "farmd mode full [--now] | light | pause [1h|4h|forever] [--yes] | drain | resume\n    [--control-file FILE] [--client-config FILE]\n  Set the farm's away mode or pause timer. Pause now closes admission and freezes\n  running jobs. A scoped preview or --yes confirms configured requeues.\n  Drain closes admission and lets active jobs finish before pausing. Use full --now to allow Full\n  during the current presence session (until you're away 10 min by default).\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full --now\n  paused, pause-1h and pause-4h are aliases for pause forever,\n  pause 1h and pause 4h. A pause duration also reads indefinite,\n  60m or 60, and 240m or 240.\n"),
+        ("config", "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  pause.class.CLASS and pause.profile.PROFILE (freeze|requeue),\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n  FARMD_WSLCONFIG names the .wslconfig file on Linux where the\n  search through a readable Windows profile finds none, or finds\n  the wrong one.\n"),
         ("uninstall", "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n"),
         ("machine-service", "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground] [--manage-wsl-priority]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n  --manage-wsl-priority opts the elevated SCM service into WSL VM priority\n  changes. The standard install leaves this off.\n  FARMD_UPDATE_CHECK_SECS names the self-update check interval in\n  seconds (default 10800).\n"),
         ("accept-cache", "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n"),
@@ -2184,6 +2185,46 @@ fn fetch_tray_health(
     Ok(health)
 }
 
+fn pause_preview(
+    choice: &BackendChoice,
+    policy: &crate::policy::ModePolicy,
+    timeout: u64,
+) -> Vec<(String, String)> {
+    let (rows, worker) = fetch_live_jobs(choice, timeout);
+    let Some(worker) = worker else {
+        return Vec::new();
+    };
+    let mut jobs: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            row.state == "running"
+                && row.worker.as_deref() == Some(worker.as_str())
+                && policy.pause_behavior(&row.class, &row.profile)
+                    == crate::policy::PauseBehavior::Requeue
+        })
+        .map(|row| {
+            let label = clean_text(&row.label).replace(['\n', '\t'], " ");
+            let description = format!("{label} ({})", row.class);
+            (row.id, description)
+        })
+        .collect();
+    jobs.sort_unstable();
+    jobs.truncate(64);
+    jobs
+}
+
+fn pause_warning(jobs: &[(String, String)]) -> String {
+    let list = jobs
+        .iter()
+        .map(|(id, label)| format!("- {label} — {id}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "Pausing now will stop and requeue {} time-sensitive farm job(s).\n{list}\n\nContinue?",
+        jobs.len()
+    )
+}
+
 fn fetch_live_log(choice: &BackendChoice, job_id: &str, timeout: u64) -> Result<String, String> {
     #[allow(irrefutable_let_patterns)]
     let BackendChoice::Reference {
@@ -2613,9 +2654,10 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
             "mode-full-now" | "full now" => "mode-full-now",
             "mode-light" | "mode: light" | "light" => "mode-light",
             "resume" | "resume farm jobs" => "resume",
-            "pause-1h" | "pause for 1 hour" => "pause-1h",
-            "pause-4h" | "pause for 4 hours" => "pause-4h",
-            "pause-forever" | "pause until resumed" => "pause-forever",
+            "pause-1h" | "pause for 1 hour" | "pause now for 1 hour" => "pause-1h",
+            "pause-4h" | "pause for 4 hours" | "pause now for 4 hours" => "pause-4h",
+            "pause-forever" | "pause until resumed" | "pause now until resumed" => "pause-forever",
+            "drain-forever" | "drain then pause" => "drain-forever",
             "autostart-toggle" | "start on login" => "autostart-toggle",
             "uninstall" | "uninstall farmd..." => "uninstall",
             "quit-tray" | "quit farmd" | "quit" => "quit-tray",
@@ -2632,8 +2674,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                     "quit-tray" => {
                         crate::tray_windows::close_existing_tray();
                     }
-                    "mode-full" | "mode-light" | "resume" | "pause-1h" | "pause-4h"
-                    | "pause-forever" => {
+                    "mode-full" | "mode-light" | "resume" | "drain-forever" => {
                         control.apply_action(action, now);
                         if let Some(path) = &control_path {
                             control.save(path)?;
@@ -2894,6 +2935,10 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         let poll_auto = shared_auto.clone();
         let poll_path = control_path.clone();
         let poll_ep = machine_endpoint.clone();
+        let pause_source = match &source {
+            TraySource::Live(live) => Some((live.0, live.2.clone())),
+            TraySource::Fixture(_) => None,
+        };
         let mut poll = move || {
             let now = now_ms();
             let (cur, pol, presence) = if let Some(ref ep) = poll_ep {
@@ -2978,8 +3023,43 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 *shared_auto.lock().unwrap() = Some(next);
                 return true;
             }
+            let mut pause_requeues = None;
+            if act.starts_with("pause-") {
+                if let Some((timeout, choice)) = &pause_source {
+                    let policy = machine_endpoint
+                        .as_deref()
+                        .and_then(|ep| {
+                            crate::machine_service::client_fetch_state(ep)
+                                .ok()
+                                .map(|(_, policy, _)| policy)
+                        })
+                        .or_else(|| {
+                            control_path
+                                .as_deref()
+                                .map(crate::policy::ModePolicy::load_beside_control)
+                        })
+                        .unwrap_or_default();
+                    let jobs = pause_preview(choice, &policy, *timeout);
+                    if !jobs.is_empty() {
+                        #[cfg(windows)]
+                        let confirmed = crate::tray_windows::confirm_pause(&pause_warning(&jobs));
+                        #[cfg(not(windows))]
+                        let confirmed = confirm_pause_cli(&jobs);
+                        if !confirmed || pause_preview(choice, &policy, *timeout) != jobs {
+                            return false;
+                        }
+                        pause_requeues = Some(tray::PauseRequeues::Listed(
+                            jobs.into_iter().map(|(id, _)| id).collect(),
+                        ));
+                    }
+                }
+            }
             if let Some(ref ep) = machine_endpoint {
-                if let Ok(updated) = crate::machine_service::client_send_control(ep, act) {
+                if let Ok(updated) = crate::machine_service::client_send_pause_control(
+                    ep,
+                    act,
+                    pause_requeues.as_ref(),
+                ) {
                     *shared_ctrl.lock().unwrap() = updated;
                     return true;
                 }
@@ -2996,6 +3076,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 guard.apply_action(act, now)
             };
             if changed {
+                guard.pause_requeues = pause_requeues;
                 if let Some(path) = &control_path {
                     let _ = guard.save(path);
                     let _ = tray::publish_presence_beside(path, &guard, now);
@@ -3233,13 +3314,25 @@ fn installed_wsl_priority(
         .flatten()
 }
 
-/// `farmd mode full [--now] | light | pause [1h|4h|forever] | resume [--control-file FILE]`
+/// `farmd mode full [--now] | light | pause [1h|4h|forever] | drain | resume [--control-file FILE]`
+fn confirm_pause_cli(jobs: &[(String, String)]) -> bool {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!("{} [y/N] ", pause_warning(jobs));
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
 fn mode_cli(rest: &[String]) -> Result<(), String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut flag_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
-        if rest[i] == "--now" {
+        if matches!(rest[i].as_str(), "--now" | "--yes") {
             flag_args.push(rest[i].clone());
             i += 1;
         } else if rest[i].starts_with("--") {
@@ -3253,9 +3346,16 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
             i += 1;
         }
     }
-    let o = parse_opts(&flag_args, &["control-file", "client-config"], &["now"])?;
+    let o = parse_opts(
+        &flag_args,
+        &["control-file", "client-config"],
+        &["now", "yes"],
+    )?;
     if o.flag("now") && positional.as_slice() != ["full"] {
         return Err("--now applies to farmd mode full only".into());
+    }
+    if o.flag("yes") && positional.first() != Some(&"pause") {
+        return Err("--yes applies to farmd mode pause only".into());
     }
     let control_path = resolve_default_control_path(&o);
     let now = now_ms();
@@ -3299,6 +3399,7 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
         }
         ("pause", Some("1h" | "60m" | "60")) | ("pause-1h", None) => "pause-1h",
         ("pause", Some("4h" | "240m" | "240")) | ("pause-4h", None) => "pause-4h",
+        ("drain", None | Some("forever")) => "drain-forever",
         (a, b) => {
             return Err(format!(
                 "unknown mode {:?}{} (want: {}, pause taking [1h|4h|forever])",
@@ -3308,8 +3409,53 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
             ));
         }
     };
+    let pause_config = o
+        .get("client-config")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| control_path.with_file_name("client.json"));
+    let pause_requeues = if o.flag("yes") {
+        Some(tray::PauseRequeues::All)
+    } else if action.starts_with("pause-") && pause_config.is_file() {
+        let mut options = Opts::default();
+        options.0.insert(
+            "client-config".into(),
+            vec![pause_config.to_string_lossy().into_owned()],
+        );
+        let policy = endpoint
+            .as_deref()
+            .and_then(|ep| {
+                crate::machine_service::client_fetch_state(ep)
+                    .ok()
+                    .map(|(_, policy, _)| policy)
+            })
+            .unwrap_or_else(|| crate::policy::ModePolicy::load_beside_control(&control_path));
+        if let Ok(choice) = backend_choice(&options) {
+            let jobs = pause_preview(&choice, &policy, 2000);
+            if jobs.is_empty() {
+                None
+            } else {
+                if !confirm_pause_cli(&jobs) {
+                    return Err("pause was not confirmed".into());
+                }
+                if pause_preview(&choice, &policy, 2000) != jobs {
+                    return Err("running jobs changed, refresh the pause preview".into());
+                }
+                Some(tray::PauseRequeues::Listed(
+                    jobs.into_iter().map(|(id, _)| id).collect(),
+                ))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (control, snap) = if let Some(ref endpoint) = endpoint {
-        let control = crate::machine_service::client_send_control(endpoint, action)?;
+        let control = crate::machine_service::client_send_pause_control(
+            endpoint,
+            action,
+            pause_requeues.as_ref(),
+        )?;
         let snapshot = crate::machine_service::client_fetch_state(endpoint)
             .ok()
             .map(|(_, _, snapshot)| snapshot);
@@ -3324,11 +3470,8 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
         } else {
             control.apply_action(action, now);
         }
+        control.pause_requeues = pause_requeues;
         control.save(&control_path)?;
-        #[cfg(windows)]
-        if action != "mode-full-now" {
-            let _ = crate::tray_windows::send_action_to_running_tray(action);
-        }
         let snapshot = tray::publish_presence_beside(&control_path, &control, now);
         (control, snapshot)
     };

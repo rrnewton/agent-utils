@@ -416,8 +416,16 @@ pub(crate) fn client_send_control(
     endpoint_path: &Path,
     action: &str,
 ) -> Result<ControlState, String> {
+    client_send_pause_control(endpoint_path, action, None)
+}
+
+pub(crate) fn client_send_pause_control(
+    endpoint_path: &Path,
+    action: &str,
+    requeues: Option<&crate::tray::PauseRequeues>,
+) -> Result<ControlState, String> {
     let ep = read_endpoint(endpoint_path)?;
-    let body = serde_json::json!({ "action": action }).to_string();
+    let body = serde_json::json!({ "action": action, "pause_requeues": requeues }).to_string();
     let (status, resp) = bridge_http_call(
         &ep,
         "POST",
@@ -686,6 +694,8 @@ pub(crate) fn serve_bridge(
                         mode: Option<String>,
                         #[serde(default)]
                         pause_minutes: Option<u64>,
+                        #[serde(default)]
+                        pause_requeues: Option<crate::tray::PauseRequeues>,
                     }
                     let parsed: CtrlReq = match serde_json::from_slice(&req.body) {
                         Ok(v) => v,
@@ -716,6 +726,15 @@ pub(crate) fn serve_bridge(
                         }
                     } else {
                         return error(400, "bad-control-action");
+                    }
+                    if let Some(requeues) = parsed.pause_requeues {
+                        if ctrl.mode != "paused"
+                            || ctrl.pause_kind == Some(crate::tray::PauseKind::Drain)
+                            || !requeues.valid()
+                        {
+                            return error(400, "bad-pause-confirmation");
+                        }
+                        ctrl.pause_requeues = Some(requeues);
                     }
                     if let Err(e) = ctrl.save(&control_path) {
                         return Response {

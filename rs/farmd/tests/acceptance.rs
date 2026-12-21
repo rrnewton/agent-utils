@@ -3134,6 +3134,154 @@ exit 1
 }
 
 #[test]
+fn owner_pause_requeues_same_pins_without_spending_an_attempt() {
+    let f = Farm::new("owner-pause-requeue", &["--lease-ms", "30000"]);
+    let mut spec = spec("pause-requeue", "check");
+    spec["max_attempts"] = json!(1);
+    let job = f.submit(spec, &[])["job"].clone();
+    let id = job["id"].as_str().unwrap();
+    let first = f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+    assert_eq!(first["generation"], 1);
+    let body = json!({"job_id":id,"generation":1,"outcome":"evicted",
+                      "reason":"owner-pause-requeued: verified payload empty",
+                      "peaks":{"cpu_usec":2500000,"memory_bytes":4096}});
+
+    let e = f.call("w1", "report", body.clone(), &[]).unwrap_err();
+    assert!(e.starts_with("bad-outcome"), "{e}");
+    let queued = f.call("w1", "report-usage", body, &[]).unwrap().0["job"].clone();
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(queued["spec"], job["spec"]);
+    assert!(queued["attempts"][0].get("peaks").is_none());
+    let second = f.call("w1", "claim", raw_ad(), &[]).unwrap().0;
+    assert_eq!(second["generation"], 2);
+    assert_eq!(second["job"]["spec"], job["spec"]);
+    let error = f
+        .call("w1", "renew", json!({"job_id":id,"generation":1}), &[])
+        .unwrap_err();
+    assert!(error.starts_with("stale-generation"), "{error}");
+
+    let usage = f
+        .call("root", "memory-loss", json!({"hours":24,"job_id":id}), &[])
+        .unwrap()
+        .0;
+    let previous = &usage["job"]["attempts"][0];
+    assert_eq!(previous["cause"], "owner-pause-requeued");
+    assert_eq!(previous["cpu_usec"], 2500000);
+    let finished_ms = previous["finished_ms"].as_u64().unwrap();
+    let loss = wait_until("report clock covers the recorded attempt", || {
+        let report = f
+            .call("root", "memory-loss", json!({"hours":24}), &[])
+            .ok()?
+            .0;
+        (report["to_ms"].as_u64()? >= finished_ms).then_some(report)
+    });
+    let group = &loss["groups"][0];
+    assert_eq!(
+        group["owner_pause_requeued_core_seconds"], 2.5,
+        "loss={loss}; attempt={previous}"
+    );
+    assert_eq!(group["memory_limit_jobs"], 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an isolated delegated scope inside farm.slice"]
+fn kernel_pause_freezes_a_draining_job_and_resumes_the_same_attempt() {
+    let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap();
+    let scope = Path::new("/sys/fs/cgroup").join(
+        membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::/"))
+            .unwrap(),
+    );
+    assert!(scope.parent().is_some_and(|p| p.ends_with("farm.slice")));
+    assert!(scope
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("cx-farmd-pause-proof"));
+    let mut f = Farm::new("kernel-pause", &["--lease-ms", "6000"]);
+    let presence = f.dir.join("presence.json");
+    let done = f.dir.join("done");
+    let runner = f.script(
+        "ticks.sh",
+        "while [ ! -f \"$1\" ]; do echo tick >> \"$2/out.txt\"; sleep 0.05; done",
+    );
+    let publish = |mode: &str, kind: Option<&str>| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        farmd::atomic_write(
+            &presence,
+            &serde_json::to_vec(&json!({
+                "schema":"farmd/presence/v1","state":"present","mode":mode,
+                "pause_kind":kind,"budget_percent":if mode == "paused" { 0 } else { 50 },
+                "budget_reason":"test","observed_ms":now,"source":"test"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    publish("light", None);
+    f.worker_full(
+        "w1",
+        1,
+        vec![(
+            "check",
+            vec![
+                "/bin/sh".into(),
+                runner,
+                done.to_string_lossy().into_owned(),
+                "{work}".into(),
+            ],
+        )],
+        &[("FARMD_SKIP_SLICE_APPLY", "1".into())],
+        json!({"presence_files":[presence]}),
+    );
+    let job = f.submit(spec("kernel-pause", "check"), &[])["job"].clone();
+    let id = job["id"].as_str().unwrap();
+    let ticks = f
+        .dir
+        .join(format!("w1-state/attempts/{id}-g1/work/out.txt"));
+    let size = || std::fs::metadata(&ticks).map_or(0, |m| m.len());
+    let first = wait_until("payload writes a tick", || (size() > 0).then(size));
+    publish("paused", Some("drain"));
+    wait_until("drain is advertised", || {
+        let queue = f.call("root", "queue", json!({}), &[]).ok()?.0;
+        let ad = &queue["workers"][0]["ad"];
+        (ad["vetoed"] == true && ad["budget_reason"] == "paused").then_some(())
+    });
+    wait_until("draining job keeps writing", || {
+        (size() > first).then_some(())
+    });
+
+    publish("paused", Some("now"));
+    let job_scope = scope.join(format!("owner-pause-{id}-g1"));
+    wait_until("kernel freezes the owned job scope", || {
+        let events = std::fs::read_to_string(job_scope.join("cgroup.events")).ok()?;
+        events.lines().any(|l| l == "frozen 1").then_some(())
+    });
+    let frozen_size = size();
+    let expiry = f.status(id)["job"]["attempts"][0]["lease_expires_ms"]
+        .as_u64()
+        .unwrap();
+    wait_until("frozen attempt renews its lease", || {
+        let status = f.status(id);
+        let lease = status["job"]["attempts"][0]["lease_expires_ms"].as_u64()?;
+        (lease > expiry).then_some(())
+    });
+    assert_eq!(size(), frozen_size);
+    publish("light", None);
+    wait_until("thawed job resumes writing", || {
+        (size() > frozen_size).then_some(())
+    });
+    std::fs::write(done, b"finish").unwrap();
+    let finished = f.wait_state(id, &["succeeded"]);
+    assert_eq!(finished["job"]["attempts"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn timings_persist_only_through_a_fenced_bounded_report() {
     let f = Farm::new("timings", &["--lease-ms", "30000"]);
     f.call("w1", "claim", raw_ad(), &[]).unwrap();

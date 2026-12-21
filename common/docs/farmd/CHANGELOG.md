@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.64.0] - 2026-12-21
+
+### Added
+
+- Pause running payloads in their owned cgroups or drain them before pausing. The tray and CLI can confirm requeues for configured classes and profiles. Resource accounting distinguishes owner requeues.
+
+### Fixed
+
+- Preserve resident job memory through a pause and defer lowering the slice memory cap until it fits.
+
 ## [0.63.1] - 2026-12-21
 
 ### Fixed

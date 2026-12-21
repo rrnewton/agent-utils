@@ -7,12 +7,21 @@
 //! one exact source of truth.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(crate) const POLICY_SCHEMA: &str = "farmd/mode-policy/v1";
 pub(crate) const DEFAULT_AWAY_AFTER_MINS: u32 = 10;
 pub(crate) const DEFAULT_DOWNSHIFT_GRACE_SECS: u64 = 60;
 pub(crate) const DEFAULT_GPU_DUTY_CYCLE_MS: u64 = 2_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PauseBehavior {
+    #[default]
+    Freeze,
+    Requeue,
+}
 
 /// Per-mode resource caps for the live farm layer (`farm.slice` + GPU jobs).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,6 +54,10 @@ pub(crate) struct ModePolicy {
     /// `0 < gpu_compute_percent < 100`.
     #[serde(default = "default_gpu_duty_cycle_ms")]
     pub(crate) gpu_duty_cycle_ms: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pause_by_class: BTreeMap<String, PauseBehavior>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pause_by_profile: BTreeMap<String, PauseBehavior>,
     #[serde(default = "ModeLimits::default_full")]
     pub(crate) full: ModeLimits,
     #[serde(default = "ModeLimits::default_light")]
@@ -102,6 +115,8 @@ impl Default for ModePolicy {
             away_after_mins: DEFAULT_AWAY_AFTER_MINS,
             downshift_grace_secs: DEFAULT_DOWNSHIFT_GRACE_SECS,
             gpu_duty_cycle_ms: DEFAULT_GPU_DUTY_CYCLE_MS,
+            pause_by_class: BTreeMap::new(),
+            pause_by_profile: BTreeMap::new(),
             full: ModeLimits::default_full(),
             light: ModeLimits::default_light(),
             paused: ModeLimits::default_paused(),
@@ -110,6 +125,14 @@ impl Default for ModePolicy {
 }
 
 impl ModePolicy {
+    pub(crate) fn pause_behavior(&self, class: &str, profile: &str) -> PauseBehavior {
+        self.pause_by_profile
+            .get(profile)
+            .or_else(|| self.pause_by_class.get(class))
+            .copied()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn away_threshold_ms(&self) -> u64 {
         u64::from(self.away_after_mins.clamp(1, 240)) * 60_000
     }
@@ -149,6 +172,20 @@ impl ModePolicy {
             }
         }
         self.paused = ModeLimits::default_paused();
+        if self
+            .pause_by_class
+            .keys()
+            .any(|c| !crate::CLASSES.contains(&c.as_str()))
+            || self.pause_by_profile.len() > 64
+            || self
+                .pause_by_profile
+                .keys()
+                .any(|name| !crate::safe_id(name))
+        {
+            return Err(
+                "pause policy needs known classes and at most 64 valid profile names".into(),
+            );
+        }
         Ok(())
     }
 
@@ -208,12 +245,34 @@ impl ModePolicy {
             "paused.memory_gb" => Some(json!(self.paused.memory_gb)),
             "paused.gpu_memory_gb" => Some(json!(self.paused.gpu_memory_gb)),
             "paused.gpu_compute_percent" => Some(json!(self.paused.gpu_compute_percent)),
+            key if key.starts_with("pause.class.") => {
+                self.pause_by_class.get(&key[12..]).map(|v| json!(v))
+            }
+            key if key.starts_with("pause.profile.") => {
+                self.pause_by_profile.get(&key[14..]).map(|v| json!(v))
+            }
             _ => None,
         }
     }
 
     /// Mutate one dotted setting key for `farmd config set`.
     pub(crate) fn set_key(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if let Some((name, policies)) = key
+            .strip_prefix("pause.class.")
+            .map(|name| (name, &mut self.pause_by_class))
+            .or_else(|| {
+                key.strip_prefix("pause.profile.")
+                    .map(|name| (name, &mut self.pause_by_profile))
+            })
+        {
+            let behavior = match value {
+                "freeze" => PauseBehavior::Freeze,
+                "requeue" => PauseBehavior::Requeue,
+                _ => return Err("pause behavior must be freeze or requeue".into()),
+            };
+            policies.insert(name.into(), behavior);
+            return self.validate();
+        }
         let parse_u32 = || {
             value
                 .trim()
@@ -578,7 +637,7 @@ pub(crate) fn evaluate_job_control(
     if effective_mode == "paused" {
         return JobControlDecision {
             freeze: true,
-            over_limit: true,
+            over_limit: false,
             reason: "paused",
         };
     }
@@ -723,11 +782,8 @@ pub(crate) fn read_farm_slice_status() -> FarmSliceStatus {
     FarmSliceStatus::default()
 }
 
-/// Apply live hard CPU & memory limits to `farm.slice` (Linux systemd user
-/// slice + direct cgroup v2 fallback). When `effective_mode == "paused"`,
-/// leaves a small heartbeat quota (`100%` / `2G`) on `farm.slice` itself so
-/// the worker daemon keeps heartbeating while active jobs are frozen in their
-/// own per-job cgroups.
+/// Apply live hard CPU and memory limits to `farm.slice`. A pause
+/// preserves the existing envelope for frozen or draining attempts.
 #[cfg(target_os = "linux")]
 pub(crate) fn apply_farm_slice_limits(
     effective_mode: &str,
@@ -736,13 +792,24 @@ pub(crate) fn apply_farm_slice_limits(
     if std::env::var_os("FARMD_SKIP_SLICE_APPLY").is_some() {
         return Ok("farm.slice skipped (FARMD_SKIP_SLICE_APPLY)".into());
     }
-    let (eff_cpus, eff_mem_gb) = if effective_mode == "paused" || limits.cpus == 0 {
-        (1u32, 2u32)
-    } else {
-        (limits.cpus.max(1), limits.memory_gb.max(1))
-    };
+    if effective_mode == "paused" {
+        return Ok("farm.slice caps retained while paused".into());
+    }
+    let (eff_cpus, eff_mem_gb) = (limits.cpus.max(1), limits.memory_gb.max(1));
     let cpu_quota_arg = format!("CPUQuota={}%", eff_cpus.saturating_mul(100));
     let mem_max_arg = format!("MemoryMax={eff_mem_gb}G");
+    let mem_bytes = u64::from(eff_mem_gb).saturating_mul(1u64 << 30);
+    if let Some(dir) = find_farm_slice_cgroup() {
+        let counter = |file: &str| {
+            std::fs::read_to_string(dir.join(file))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        let current_max = counter("memory.max").unwrap_or(u64::MAX);
+        if !memory_reduction_safe(current_max, counter("memory.current"), mem_bytes) {
+            return Err(format!("retaining farm.slice caps until resident RAM fits {eff_mem_gb} GiB; retrying the downshift"));
+        }
+    }
     if let Ok(out) = std::process::Command::new("systemctl")
         .args([
             "--user",
@@ -767,12 +834,16 @@ pub(crate) fn apply_farm_slice_limits(
     let quota = u64::from(eff_cpus).saturating_mul(period);
     std::fs::write(dir.join("cpu.max"), format!("{quota} {period}\n"))
         .map_err(|e| format!("write cpu.max: {e}"))?;
-    let mem_bytes = u64::from(eff_mem_gb).saturating_mul(1u64 << 30);
     std::fs::write(dir.join("memory.max"), format!("{mem_bytes}\n"))
         .map_err(|e| format!("write memory.max: {e}"))?;
     Ok(format!(
         "farm.slice cgroup -> {eff_cpus} CPUs / {eff_mem_gb} GB ({effective_mode})"
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn memory_reduction_safe(current_max: u64, resident: Option<u64>, requested: u64) -> bool {
+    requested >= current_max || resident.is_some_and(|bytes| bytes <= requested)
 }
 
 /// Fractional GPU duty for an explicitly delegated host worker. Its child
@@ -787,6 +858,18 @@ pub(crate) struct ScopedGpuDuty {
 #[cfg(target_os = "linux")]
 impl ScopedGpuDuty {
     pub(crate) fn create(attempt_id: &str, payload: Option<&Path>) -> std::io::Result<Self> {
+        Self::create_scope(attempt_id, payload, "gpu-duty")
+    }
+
+    pub(crate) fn create_pause_scope(attempt_id: &str) -> std::io::Result<Self> {
+        Self::create_scope(attempt_id, None, "owner-pause")
+    }
+
+    fn create_scope(
+        attempt_id: &str,
+        payload: Option<&Path>,
+        prefix: &str,
+    ) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
         let outside = || Error::new(ErrorKind::PermissionDenied, "worker must run in farm.slice");
         let slice = find_farm_slice_cgroup().ok_or_else(outside)?;
@@ -819,8 +902,15 @@ impl ScopedGpuDuty {
             }
             None => worker,
         };
-        let dir = parent.join(format!("gpu-duty-{attempt_id}"));
+        let dir = parent.join(format!("{prefix}-{attempt_id}"));
         std::fs::create_dir(&dir)?;
+        if let Err(err) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("cgroup.freeze"))
+        {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(err);
+        }
         Ok(Self {
             dir,
             frozen: false,
@@ -863,6 +953,25 @@ impl ScopedGpuDuty {
 
     pub(crate) fn is_frozen(&self) -> bool {
         self.frozen
+    }
+
+    pub(crate) fn stop_remaining(&self) -> std::io::Result<bool> {
+        let empty = || {
+            std::fs::read_to_string(self.dir.join("cgroup.events"))
+                .map(|events| events.lines().any(|line| line == "populated 0"))
+        };
+        if empty()? {
+            return Ok(true);
+        }
+        std::fs::write(self.dir.join("cgroup.kill"), "1\n")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            if empty()? {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        empty()
     }
 
     pub(crate) fn applied(&self) -> bool {
@@ -974,6 +1083,17 @@ impl JobFreezeHandle {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn paused_memory_is_preserved_until_a_lower_envelope_fits() {
+        assert!(!memory_reduction_safe(48, Some(30), 24));
+        assert!(!memory_reduction_safe(48, None, 24));
+        assert!(memory_reduction_safe(48, Some(20), 24));
+        assert!(memory_reduction_safe(24, Some(30), 48));
+        let pause = apply_farm_slice_limits("paused", &ModeLimits::default_paused()).unwrap();
+        assert!(pause.contains("retained") || pause.contains("skipped"));
+    }
+
     #[test]
     fn defaults_and_config_get_set_match_spec() {
         let mut p = ModePolicy::default();
@@ -1043,7 +1163,7 @@ mod tests {
 
         // Paused -> always frozen + over_limit.
         let d_paused = evaluate_job_control("paused", &p, false, 1000, 1 << 30, 0, 100);
-        assert!(d_paused.freeze && d_paused.over_limit);
+        assert!(d_paused.freeze && !d_paused.over_limit);
 
         // GPU env vars compute exact fraction for framework limits.
         let env = gpu_env_vars(&p.light, Some(16u64 << 30));

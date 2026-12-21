@@ -50,6 +50,32 @@ The worker also recognizes standard CUDA OOM diagnostics in a failing GPU
 attempt's retained log tail. Omitted measurements remain unknown. These
 estimates are for accounting and do not change scheduling or limits.
 
+## Pause running jobs
+
+`farmd mode pause` closes admissions and pauses reference-worker payloads
+in their owned Linux cgroups. Use `farmd mode drain` to close admissions
+and let existing attempts finish, then `farmd mode resume` to reopen
+admission. The Windows tray offers Pause Now and Drain then Pause.
+Linux workers that read desktop presence need delegated cgroups or a
+governed executor to prove ownership of the scopes they pause.
+
+By default jobs freeze in place. Set `farmd config set pause.class.CLASS
+requeue` for time-sensitive classes, or `pause.profile.PROFILE` for an
+override such as a GPU training profile. The tray shows and confirms the
+affected local jobs before stopping them. `farmd mode pause --client-config
+FILE` provides the same preview on a terminal with a worker-bound client
+connection. `--yes` authorizes all locally configured requeues. Jobs that
+missed a scoped confirmation freeze in place. A worker paired to an older
+server also freezes those jobs because a fenced owner requeue is unavailable.
+
+Requeues keep the original job and input pins. Farmd starts a fresh
+generation when the job is next admitted. The accounting query reports
+owner-pause requeues and their measured core-seconds separately. Frozen
+attempts retain their RAM and continue renewing their lease. A paused
+reference worker keeps the existing slice caps, and lowering a subsequent
+RAM limit waits until resident memory fits. Use the matching reference
+server and worker versions for the paused-attempt wall clock.
+
 ## Transport choice
 
 Shared boxes use a Unix socket carried by SSH stream-local forwarding:

@@ -126,6 +126,38 @@ fn disabled_item(id: &str, label: String) -> MenuItem {
 
 /// Donor/client mode control state shared between the tray menu and the
 /// dashboard hero buttons (`farmd/control/v1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PauseKind {
+    #[default]
+    Now,
+    Drain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum PauseRequeues {
+    Listed(Vec<String>),
+    All,
+}
+
+impl PauseRequeues {
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn permits(&self, job: &str) -> bool {
+        match self {
+            Self::Listed(ids) => ids.iter().any(|id| id == job),
+            Self::All => true,
+        }
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        match self {
+            Self::Listed(ids) => ids.len() <= 64 && ids.iter().all(|id| crate::safe_id(id)),
+            Self::All => true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ControlState {
     pub(crate) schema: String,
@@ -135,6 +167,10 @@ pub(crate) struct ControlState {
     pub(crate) paused_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pause_choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pause_kind: Option<PauseKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pause_requeues: Option<PauseRequeues>,
     #[serde(default)]
     pub(crate) updated_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,6 +215,8 @@ impl ControlState {
             mode: "full".into(),
             paused_until_ms: None,
             pause_choice: None,
+            pause_kind: None,
+            pause_requeues: None,
             full_now_since_ms: None,
             updated_ms: 0,
         }
@@ -195,6 +233,8 @@ impl ControlState {
                 mode: mode.into(),
                 paused_until_ms: None,
                 pause_choice: None,
+                pause_kind: None,
+                pause_requeues: None,
                 full_now_since_ms: None,
                 updated_ms: now_ms,
             }),
@@ -211,6 +251,8 @@ impl ControlState {
                     mode: "paused".into(),
                     paused_until_ms: until,
                     pause_choice,
+                    pause_kind: None,
+                    pause_requeues: None,
                     full_now_since_ms: None,
                     updated_ms: now_ms,
                 })
@@ -228,6 +270,8 @@ impl ControlState {
                 mode: "full".into(),
                 paused_until_ms: None,
                 pause_choice: None,
+                pause_kind: None,
+                pause_requeues: None,
                 full_now_since_ms: None,
                 updated_ms: now_ms,
             }
@@ -263,6 +307,7 @@ impl ControlState {
             "pause-1h" => Self::from_mode("paused", Some(60), now_ms).ok(),
             "pause-4h" => Self::from_mode("paused", Some(240), now_ms).ok(),
             "pause-forever" => Self::from_mode("paused", None, now_ms).ok(),
+            "drain-forever" => Self::drain(None, now_ms),
             _ => None,
         };
         if let Some(mut n) = next {
@@ -302,6 +347,7 @@ impl ControlState {
         let eff = self.effective(now_ms);
         match eff.mode.as_str() {
             "light" => "Light".into(),
+            "paused" if eff.pause_kind == Some(PauseKind::Drain) => "Drain then pause".into(),
             "paused" => match eff.paused_until_ms {
                 Some(until) if until > now_ms => {
                     if let Some(clock) = local_clock_hhmm_for_unix_ms(until) {
@@ -325,6 +371,12 @@ impl ControlState {
             },
             _ => "Full".into(),
         }
+    }
+
+    fn drain(minutes: Option<u64>, now_ms: u64) -> Option<Self> {
+        let mut next = Self::from_mode("paused", minutes, now_ms).ok()?;
+        next.pause_kind = Some(PauseKind::Drain);
+        Some(next)
     }
 }
 
@@ -656,6 +708,10 @@ pub(crate) struct PresenceSnapshot {
     pub(crate) mode: String,
     #[serde(default)]
     pub(crate) pause_until_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pause_kind: Option<PauseKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pause_requeues: Option<PauseRequeues>,
     /// Effective budget percentage: 100 when idle+Full, 50 when active or Light, 0 when Paused.
     pub(crate) budget_percent: u64,
     /// Closed reason code (`desktop-idle | desktop-active | light-mode | paused | presence-missing`).
@@ -746,24 +802,32 @@ pub(crate) fn presence_snapshot_for_signals(
     let full_now = eff
         .full_now_since_ms
         .filter(|_| eff.mode != "paused" && signals.idle_ms.is_some_and(|idle| idle < threshold));
-    let (state, effective_mode, budget_percent, budget_reason) = if eff.mode == "paused" {
-        ("paused", "paused", 0, "paused")
-    } else if full_now.is_some() {
-        ("present", "full", 100, "full-now-override")
-    } else if eff.mode == "light" {
-        let st = match effective_idle {
-            Some(ms) if ms >= threshold => "idle",
-            Some(_) => "present",
-            None => "unknown",
+    let (state, effective_mode, budget_percent, budget_reason) =
+        if eff.pause_kind == Some(PauseKind::Drain) {
+            let state = match effective_idle {
+                Some(ms) if ms >= threshold => "idle",
+                Some(_) => "present",
+                None => "unknown",
+            };
+            (state, "paused", 0, "draining")
+        } else if eff.mode == "paused" {
+            ("paused", "paused", 0, "paused")
+        } else if full_now.is_some() {
+            ("present", "full", 100, "full-now-override")
+        } else if eff.mode == "light" {
+            let st = match effective_idle {
+                Some(ms) if ms >= threshold => "idle",
+                Some(_) => "present",
+                None => "unknown",
+            };
+            (st, "light", 50, "light-mode")
+        } else {
+            match effective_idle {
+                Some(ms) if ms >= threshold => ("idle", "full", 100, "desktop-idle"),
+                Some(_) => ("present", "light", 50, "desktop-active"),
+                None => ("unknown", "light", 50, "presence-missing"),
+            }
         };
-        (st, "light", 50, "light-mode")
-    } else {
-        match effective_idle {
-            Some(ms) if ms >= threshold => ("idle", "full", 100, "desktop-idle"),
-            Some(_) => ("present", "light", 50, "desktop-active"),
-            None => ("unknown", "light", 50, "presence-missing"),
-        }
-    };
     PresenceSnapshot {
         schema: "farmd/presence/v1".into(),
         state: state.into(),
@@ -771,6 +835,8 @@ pub(crate) fn presence_snapshot_for_signals(
         idle_ms: effective_idle,
         mode: eff.mode,
         pause_until_ms: eff.paused_until_ms,
+        pause_kind: eff.pause_kind,
+        pause_requeues: eff.pause_requeues,
         budget_percent,
         budget_reason: budget_reason.into(),
         observed_ms: now_ms,
@@ -1002,7 +1068,8 @@ fn status_summary(
     }
     let clause = presence_clause(presence);
     if eff.mode == "paused" {
-        let base = format!("Farm now: {}", eff.mode_label(now_ms));
+        let label = paused_label(&eff, health, now_ms);
+        let base = format!("Farm now: {label}");
         return match clause {
             Some(c) => format!("{base} ({c})"),
             None => base,
@@ -1028,6 +1095,18 @@ fn status_summary(
     match clause {
         Some(c) => format!("Farm now: {effective_mode} ({c}){jobs_suffix}"),
         None => format!("Farm now: {effective_mode}{jobs_suffix}"),
+    }
+}
+
+fn paused_label(control: &ControlState, health: &Health, now_ms: u64) -> String {
+    if control.pause_kind != Some(PauseKind::Drain) {
+        return control.mode_label(now_ms);
+    }
+    match health.jobs.as_ref().map(|counts| counts.by_state.running) {
+        Some(0) => "Paused".into(),
+        Some(1) => "Draining · 1 job finishing".into(),
+        Some(n) => format!("Draining · {n} jobs finishing"),
+        None => "Drain then pause".into(),
     }
 }
 
@@ -1124,17 +1203,28 @@ fn build_menu_with_policy(
     let pause_forever_active = eff.mode == "paused" && eff.paused_until_ms.is_none();
     menu.push(item(
         "pause-1h",
-        &check(pause_1h_active, "Pause farm for 1 hour"),
+        &check(pause_1h_active, "Pause now for 1 hour"),
         false,
     ));
     menu.push(item(
         "pause-4h",
-        &check(pause_4h_active, "Pause farm for 4 hours"),
+        &check(pause_4h_active, "Pause now for 4 hours"),
         false,
     ));
     menu.push(item(
         "pause-forever",
-        &check(pause_forever_active, "Pause farm until resumed"),
+        &check(
+            pause_forever_active && eff.pause_kind != Some(PauseKind::Drain),
+            "Pause now until resumed",
+        ),
+        false,
+    ));
+    menu.push(item(
+        "drain-forever",
+        &check(
+            eff.mode == "paused" && eff.pause_kind == Some(PauseKind::Drain),
+            "Drain then pause",
+        ),
         false,
     ));
     if let Some(enabled) = autostart {
@@ -1170,7 +1260,10 @@ fn format_tooltip(
     let eff = control.effective(now_ms);
     if eff.mode == "paused" {
         return truncate_str(
-            &format!("farmd {ver} — Farm now: {}", eff.mode_label(now_ms)),
+            &format!(
+                "farmd {ver} — Farm now: {}",
+                paused_label(&eff, health, now_ms)
+            ),
             126,
         );
     }
@@ -1556,6 +1649,30 @@ pub(crate) fn run_loop_with_actions(
 mod tests {
     use super::*;
 
+    #[test]
+    fn drain_retains_input_state_while_pause_now_requests_freezing() {
+        let mut control = ControlState::default_full();
+        let signals = MachinePresenceSignals {
+            idle_ms: Some(0),
+            ..MachinePresenceSignals::default()
+        };
+        let policy = crate::policy::ModePolicy::default();
+        assert!(control.apply_action("drain-forever", 100));
+        let snapshot = presence_snapshot_for_signals(signals, &control, &policy, 100);
+        assert_eq!(snapshot.state, "present");
+        assert_eq!(snapshot.budget_percent, 0);
+        assert_eq!(snapshot.pause_kind, Some(PauseKind::Drain));
+        assert_eq!(snapshot.budget_reason, "draining");
+        assert!(control.apply_action("pause-1h", 200));
+        let snapshot = presence_snapshot_for_signals(signals, &control, &policy, 200);
+        assert_eq!(snapshot.state, "paused");
+        assert_eq!(snapshot.pause_kind.unwrap_or_default(), PauseKind::Now);
+        let approvals = PauseRequeues::Listed(vec!["job-1".into()]);
+        assert!(approvals.valid() && approvals.permits("job-1") && !approvals.permits("job-2"));
+        assert!(control.apply_action("resume", 300));
+        assert_eq!(control.pause_kind, None);
+    }
+
     fn tray(icon: &str) -> TrayState {
         let mut s = unavailable("backend-unreachable", 7);
         s.icon = icon.into();
@@ -1596,6 +1713,7 @@ mod tests {
                 "pause-1h",
                 "pause-4h",
                 "pause-forever",
+                "drain-forever",
                 "legend",
                 "uninstall",
                 "quit-tray",
@@ -1921,10 +2039,10 @@ mod tests {
         assert!(!menu.iter().any(|m| m.id == "refresh"));
         assert!(menu
             .iter()
-            .any(|m| m.id == "pause-1h" && m.label == "✓ Pause farm for 1 hour"));
+            .any(|m| m.id == "pause-1h" && m.label == "✓ Pause now for 1 hour"));
         assert!(menu
             .iter()
-            .any(|m| m.id == "pause-4h" && m.label == "Pause farm for 4 hours"));
+            .any(|m| m.id == "pause-4h" && m.label == "Pause now for 4 hours"));
         assert!(paused.mode_label(now).starts_with("Paused"));
 
         let idle_menu = build_menu(Some(&busy.health), &full, Some(true), Some(&idle), now);

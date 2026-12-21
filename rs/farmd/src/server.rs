@@ -846,7 +846,13 @@ fn expired_state(cfg: &ServerConfig, j: &Job, now: u64) -> Option<(&'static str,
     let wall = a
         .started_ms
         .saturating_add(j.spec.timeout_secs.saturating_mul(1000))
-        .saturating_add(cfg.attempt_grace_ms);
+        .saturating_add(cfg.attempt_grace_ms)
+        .saturating_add(crate::accounting::excluded_pause_ms(
+            &cfg.state,
+            &j.id,
+            a.generation,
+            now,
+        ));
     (a.lease_expires_ms <= now || wall <= now).then_some((
         if j.cancel_requested {
             "aborted"
@@ -926,6 +932,7 @@ fn gc_state(state: &Path, all: &[Job]) {
         "workers",
         "tokens",
         "accounting",
+        "pause-clocks",
         "staging",
     ] {
         let Ok(entries) = std::fs::read_dir(state.join(d)) else {
@@ -954,7 +961,7 @@ fn gc_state(state: &Path, all: &[Job]) {
             } else if name.starts_with(".tmp-") && d != "staging"
                 || stale_stage
                 || (d == "blobs" && sha256_id(&name) && !keep.contains(name.as_str()))
-                || (d == "accounting"
+                || (matches!(d, "accounting" | "pause-clocks")
                     && name
                         .strip_suffix(".json")
                         .is_some_and(|id| safe_id(id) && !job_ids.contains(id)))
@@ -2444,12 +2451,20 @@ fn handle_rest(
             let reclaim = soak_reclaim_requested(all, workers, &who.id, &all[i]);
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "renew")?;
+            crate::accounting::observe_pause(
+                state,
+                &b.job_id,
+                b.generation,
+                now,
+                b.progress.as_deref() == Some("owner-paused"),
+            )?;
             j.attempts.last_mut().unwrap().lease_expires_ms = now.saturating_add(cfg.lease_ms);
             j.progress = b.progress;
             j.updated_ms = now;
             save_job(state, j)?;
             Ok((
-                json!({"cancel_requested": j.cancel_requested, "soak_reclaim_requested": reclaim, "lease_expires_ms": now.saturating_add(cfg.lease_ms)}),
+                json!({"cancel_requested": j.cancel_requested, "soak_reclaim_requested": reclaim,
+                       "owner_pause_requeue": true, "lease_expires_ms": now.saturating_add(cfg.lease_ms)}),
                 no_blob(),
             ))
         }
@@ -2543,6 +2558,9 @@ fn handle_rest(
         "report" | "report-usage" => {
             role(who, "report", &["worker"])?;
             let b: ReportBody = parse(req.body, "report")?;
+            let owner_pause = req.verb == "report-usage"
+                && b.outcome == "evicted"
+                && b.reason.starts_with("owner-pause-requeued:");
             if !matches!(
                 b.outcome.as_str(),
                 "succeeded" | "failed" | "could_not_run" | "aborted" | "refused" | "evicted"
@@ -2582,7 +2600,7 @@ fn handle_rest(
             }
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "report")?;
-            if b.outcome == "evicted" && !j.spec.background() {
+            if b.outcome == "evicted" && !j.spec.background() && !owner_pause {
                 return Err("bad-outcome: evicted for non-soak work".into());
             }
             // Peaks belong to a payload that spawned, judged on the
@@ -2592,10 +2610,7 @@ fn handle_rest(
             // and judging after the tombstone below would let a
             // cancelled refusal keep numbers for work that never ran,
             // while a cancelled success must keep its real ones.
-            let peaks = if matches!(
-                b.outcome.as_str(),
-                "succeeded" | "failed" | "aborted" | "evicted"
-            ) {
+            let peaks = if matches!(b.outcome.as_str(), "succeeded" | "failed" | "aborted") {
                 b.peaks.clone()
             } else {
                 None
@@ -2663,7 +2678,14 @@ fn handle_rest(
                 b.missing_outputs
             };
             j.updated_ms = now;
-            finish_job_update(state, j, true, b.measurements)?;
+            let usage = if b.outcome == "evicted" {
+                let mut usage = b.measurements.unwrap_or_default();
+                usage.interrupted_peaks = b.peaks;
+                Some(usage)
+            } else {
+                b.measurements
+            };
+            finish_job_update(state, j, true, usage)?;
             Ok((json!({"job": j}), no_blob()))
         }
         _ => handle_read(cfg, who, all, workers, now, req),
