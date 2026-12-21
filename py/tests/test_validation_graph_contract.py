@@ -3598,3 +3598,26 @@ def test_setup_runs_the_launcher_build_and_its_dependents(
                    for tag in chosen)
     # The root graph's memory ceiling bounds every step, so it stays global.
     assert validate.selection_for(["validation.dag.yaml"])[0] == validate.ALL_GROUPS
+
+
+def test_node_scripts_run_every_consumer(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    for path in ("scripts/provision-node22", "scripts/with-node22"):
+        name = path.rsplit("/", 1)[-1]
+        consumers = {t for t, s in steps.items() if name in str(s.get("cmd"))}
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        live = {t for t in consumers
+                if "disabled-optin" not in (steps[t].get("labels") or [])}
+        assert live <= chosen, (path, sorted(live - chosen))
+        assert not any(tag.startswith(("python-lifecycle.", "packages.", "cross."))
+                       for tag in chosen)
+    for path in ("validation/editions.json", "validation/editions.tsv",
+                 "validation/python-tools.txt"):
+        assert validate.selection_for([path])[0] == validate.ALL_GROUPS
