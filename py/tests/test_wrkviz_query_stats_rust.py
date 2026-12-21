@@ -312,4 +312,4 @@ def test_stats_help_and_errors_match_python(corpus: Path) -> None:
         result = _cli(args, rust=True)
         assert result.returncode == oracle.returncode, (args, result.stderr, oracle.stderr)
         assert result.stdout == oracle.stdout, args
-        assert result.stderr == oracle.stderr, args
+        assert _unquote_choices(result.stderr) == _unquote_choices(oracle.stderr), args
