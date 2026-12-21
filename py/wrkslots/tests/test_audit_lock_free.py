@@ -416,9 +416,23 @@ def test_reader_queues_behind_a_stuck_writer_intent_and_refuses_by_name(
                 pass
     finally:
         os.close(fd)
-    # Once the announcement drops, readers pass again.
-    with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=0):
-        pass
+    # Once the announcement drops, readers pass again. Closing the
+    # descriptor doesn't free the lock at once, though: the two
+    # cancelled flock helpers above are still queued in the kernel, so
+    # the kernel hands the lock to them first and the exclusive one
+    # holds it until it's next scheduled and sees its cancellation.
+    # Wait for a zero-wait reader to pass rather than demanding that
+    # handover finish inside one attempt.
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=0):
+                pass
+            break
+        except wrkslots_cli._LockBusy:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
 
 
 def test_nested_reader_does_not_queue_behind_a_writer_waiting_for_it(tmp_path: Path) -> None:
