@@ -675,12 +675,24 @@ pub(crate) fn serve_bridge(
                     let now = now_ms();
                     let mut ctrl = ControlState::load(&control_path, now);
                     if let Some(ref act) = parsed.action {
-                        if !ctrl.apply_action(act, now) {
+                        if act == "mode-full-now" {
+                            let signals = aggregator.lock().unwrap().aggregate(now);
+                            let policy =
+                                crate::policy::ModePolicy::load_beside_control(&control_path);
+                            if !ctrl.request_full_now(signals, &policy, now) {
+                                return error(409, "full-now-requires-presence");
+                            }
+                        } else if !ctrl.apply_action(act, now) {
                             return error(400, "bad-control-action");
                         }
                     } else if let Some(ref mode) = parsed.mode {
                         match ControlState::from_mode(mode, parsed.pause_minutes, now) {
-                            Ok(next) => ctrl = next,
+                            Ok(mut next) => {
+                                if matches!(mode.as_str(), "full" | "light") {
+                                    next.full_now_since_ms = ctrl.full_now_since_ms;
+                                }
+                                ctrl = next;
+                            }
                             Err(_) => return error(400, "bad-control-mode"),
                         }
                     } else {
@@ -967,6 +979,26 @@ mod tests {
         assert_eq!(snap.effective_mode.as_deref(), Some("light"));
         assert!(snap.fullscreen_app_active);
         assert!(dir.join("presence.json").is_file());
+
+        let ctrl = client_send_control(&ep_path, "mode-light").unwrap();
+        assert_eq!(ctrl.mode, "light");
+        let ctrl = client_send_control(&ep_path, "mode-full-now").unwrap();
+        assert_eq!(ctrl.mode, "light");
+        assert!(ctrl.full_now_since_ms.is_some());
+        let (_, _, active) = client_fetch_state(&ep_path).unwrap();
+        assert_eq!(active.effective_mode.as_deref(), Some("full"));
+        let away = client_report_presence(
+            &ep_path,
+            2,
+            MachinePresenceSignals {
+                idle_ms: Some(crate::policy::ModePolicy::default().away_threshold_ms()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(away.effective_mode.as_deref(), Some("light"));
+        let (cleared, _, _) = client_fetch_state(&ep_path).unwrap();
+        assert_eq!(cleared.full_now_since_ms, None);
 
         let ctrl = client_send_control(&ep_path, "pause-1h").unwrap();
         assert_eq!(ctrl.mode, "paused");

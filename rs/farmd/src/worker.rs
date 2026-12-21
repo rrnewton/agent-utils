@@ -2236,6 +2236,15 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
     if pause_active {
         return Some(with_mode(0, true, "paused", "paused"));
     }
+    if snap.full_now_since_ms.is_some()
+        && snap
+            .full_now_present_until_ms
+            .is_some_and(|until| until > now_ms)
+        && snap.state == "present"
+        && snap.effective_mode.as_deref() == Some("full")
+    {
+        return Some(with_mode(idle_pct, false, "full-now-override", "full"));
+    }
     if snap.mode == "light" {
         return Some(with_mode(active_pct, false, "light-mode", "light"));
     }
@@ -6748,6 +6757,29 @@ mod tests {
         assert_eq!(ad.budget_percent, Some(50));
         assert_eq!(ad.budget_reason.as_deref(), Some("desktop-active"));
         assert!(ad.can_claim && !ad.vetoed);
+
+        let mut override_ctrl = tray::ControlState::from_mode("light", None, now).unwrap();
+        let policy = crate::policy::ModePolicy::default();
+        assert!(override_ctrl.request_full_now(
+            tray::MachinePresenceSignals {
+                idle_ms: Some(0),
+                ..Default::default()
+            },
+            &policy,
+            now + 150,
+        ));
+        let mut override_snapshot = tray::presence_snapshot_for(Some(0), &override_ctrl, now + 150);
+        // The desktop may publish just before the away threshold. The worker
+        // must honor the deadline even before another presence write arrives.
+        override_snapshot.full_now_present_until_ms = Some(now + 155);
+        std::fs::write(&p2, serde_json::to_vec(&override_snapshot).unwrap()).unwrap();
+        let full = resolve_presence_budget(&cfg, now + 154).unwrap();
+        assert_eq!(full.effective_mode, "full");
+        assert_eq!(full.reason, "full-now-override");
+        assert_eq!(full.limits.unwrap().cpus, 12);
+        let light = resolve_presence_budget(&cfg, now + 155).unwrap();
+        assert_eq!(light.effective_mode, "light");
+        assert_eq!(light.limits.unwrap().cpus, 6);
 
         // Paused -> 0% CPU, 0 GPU, vetoed=true, can_claim=false
         let mut paused_ctrl = tray::ControlState::default_full();

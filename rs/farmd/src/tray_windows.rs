@@ -115,7 +115,7 @@ struct WndClassW {
 const WM_APP_INVOKE: u32 = 0x8002;
 
 #[cfg_attr(not(windows), allow(dead_code))]
-const INVOKE_ACTIONS: [&str; 11] = [
+const INVOKE_ACTIONS: [&str; 12] = [
     "open-dashboard",
     "mode-full",
     "mode-light",
@@ -127,6 +127,7 @@ const INVOKE_ACTIONS: [&str; 11] = [
     "refresh",
     "uninstall",
     "quit-tray",
+    "mode-full-now",
 ];
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1064,11 +1065,10 @@ impl WindowsTray {
     /// the documented way to make the next click behave like a
     /// fresh one instead of reopening the menu.
     fn show_menu(&mut self) -> Option<String> {
-        let mut items = self.state.as_ref()?.menu.clone();
+        let items = self.state.as_ref()?.menu.clone();
         if items.is_empty() {
             return None;
         }
-        crate::tray::refresh_presence_on_menu_open(&mut items, crate::win32::last_input_idle_ms());
         sync_menu_theme();
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {

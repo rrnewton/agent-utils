@@ -51,6 +51,8 @@ pub(crate) struct UserPresence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) non_farm_gpu_3d_percent: Option<u32>,
     pub(crate) label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) full_now: bool,
 }
 
 /// Raw OS presence signals collected from `PlatformHost`.
@@ -135,6 +137,8 @@ pub(crate) struct ControlState {
     pub(crate) pause_choice: Option<String>,
     #[serde(default)]
     pub(crate) updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) full_now_since_ms: Option<u64>,
 }
 
 pub(crate) const CONTROL_SCHEMA: &str = "farmd/control/v1";
@@ -175,6 +179,7 @@ impl ControlState {
             mode: "full".into(),
             paused_until_ms: None,
             pause_choice: None,
+            full_now_since_ms: None,
             updated_ms: 0,
         }
     }
@@ -190,6 +195,7 @@ impl ControlState {
                 mode: mode.into(),
                 paused_until_ms: None,
                 pause_choice: None,
+                full_now_since_ms: None,
                 updated_ms: now_ms,
             }),
             "paused" => {
@@ -205,6 +211,7 @@ impl ControlState {
                     mode: "paused".into(),
                     paused_until_ms: until,
                     pause_choice,
+                    full_now_since_ms: None,
                     updated_ms: now_ms,
                 })
             }
@@ -221,6 +228,7 @@ impl ControlState {
                 mode: "full".into(),
                 paused_until_ms: None,
                 pause_choice: None,
+                full_now_since_ms: None,
                 updated_ms: now_ms,
             }
         } else {
@@ -257,12 +265,37 @@ impl ControlState {
             "pause-forever" => Self::from_mode("paused", None, now_ms).ok(),
             _ => None,
         };
-        if let Some(n) = next {
+        if let Some(mut n) = next {
+            if matches!(action, "mode-full" | "mode-light") && self.mode != "paused" {
+                n.full_now_since_ms = self.full_now_since_ms;
+            }
             *self = n;
             true
         } else {
             false
         }
+    }
+
+    pub(crate) fn request_full_now(
+        &mut self,
+        signals: MachinePresenceSignals,
+        policy: &crate::policy::ModePolicy,
+        now: u64,
+    ) -> bool {
+        if signals
+            .idle_ms
+            .is_none_or(|idle| idle >= policy.away_threshold_ms())
+        {
+            return false;
+        }
+        let mut next = self.effective(now);
+        if next.mode == "paused" {
+            return false;
+        }
+        next.full_now_since_ms = Some(now);
+        next.updated_ms = now;
+        *self = next;
+        true
     }
 
     pub(crate) fn mode_label(&self, now_ms: u64) -> String {
@@ -365,14 +398,22 @@ pub(crate) fn user_presence_for_signals(
     now_ms: u64,
 ) -> UserPresence {
     let eff = control.effective(now_ms);
+    let full_now = eff.mode != "paused"
+        && eff.full_now_since_ms.is_some()
+        && signals
+            .idle_ms
+            .is_some_and(|idle| idle < policy.away_threshold_ms());
     let farm_if_active = if eff.mode == "paused" {
         "farm is Paused"
+    } else if full_now {
+        "farm gets Full until you step away"
     } else {
         "farm gets Light"
     };
     if signals.other_user_at_console {
         return UserPresence {
             state: "active".into(),
+            full_now,
             idle_ms: Some(0),
             other_user_at_console: true,
             fullscreen_app_active: signals.fullscreen_app_active,
@@ -383,6 +424,7 @@ pub(crate) fn user_presence_for_signals(
     if signals.fullscreen_app_active {
         return UserPresence {
             state: "active".into(),
+            full_now,
             idle_ms: Some(0),
             other_user_at_console: false,
             fullscreen_app_active: true,
@@ -396,6 +438,7 @@ pub(crate) fn user_presence_for_signals(
     {
         return UserPresence {
             state: "active".into(),
+            full_now,
             idle_ms: Some(0),
             other_user_at_console: false,
             fullscreen_app_active: false,
@@ -406,6 +449,7 @@ pub(crate) fn user_presence_for_signals(
     let Some(ms) = signals.idle_ms else {
         return UserPresence {
             state: "unavailable".into(),
+            full_now: false,
             idle_ms: None,
             other_user_at_console: false,
             fullscreen_app_active: false,
@@ -417,6 +461,7 @@ pub(crate) fn user_presence_for_signals(
     let span = format_idle_span(ms);
     let farm_uses = match eff.mode.as_str() {
         "paused" => "farm is Paused",
+        _ if full_now => "farm gets Full until you step away",
         "light" => "farm gets Light",
         _ => {
             if is_active {
@@ -429,6 +474,7 @@ pub(crate) fn user_presence_for_signals(
     if is_active {
         UserPresence {
             state: "active".into(),
+            full_now,
             idle_ms: Some(ms),
             other_user_at_console: false,
             fullscreen_app_active: false,
@@ -438,6 +484,7 @@ pub(crate) fn user_presence_for_signals(
     } else {
         UserPresence {
             state: "idle".into(),
+            full_now: false,
             idle_ms: Some(ms),
             other_user_at_console: false,
             fullscreen_app_active: false,
@@ -567,36 +614,6 @@ pub(crate) fn host() -> &'static dyn PlatformHost {
     &NativeHost
 }
 
-/// Shared menu-open presence refresh: opening the tray menu is itself live
-/// mouse/keyboard input, so both Windows and Linux refresh the top effective
-/// `status` row immediately through this single helper.
-pub(crate) fn refresh_presence_on_menu_open(items: &mut [MenuItem], idle_ms: Option<u64>) {
-    let live_idle_ms = idle_ms.unwrap_or(0).min(1_000);
-    let secs = live_idle_ms / 1000;
-    let is_paused = items.iter().any(|m| m.id == "resume");
-    if let Some(status) = items.iter_mut().find(|m| m.id == "status") {
-        if status.label.contains("Offline") {
-            return;
-        }
-        let jobs_suffix = status
-            .label
-            .find(" · ")
-            .map(|idx| status.label[idx..].to_string())
-            .unwrap_or_default();
-        if is_paused {
-            let base = status
-                .label
-                .split(" (")
-                .next()
-                .unwrap_or("Farm now: Paused");
-            status.label = format!("{base} (you're active, input {secs} s ago)");
-        } else {
-            status.label =
-                format!("Farm now: Light (you're active, input {secs} s ago){jobs_suffix}");
-        }
-    }
-}
-
 /// Probe live user presence for this session through the shared `PlatformHost`.
 pub(crate) fn probe_user_presence(control: &ControlState, now_ms: u64) -> UserPresence {
     probe_user_presence_with_policy(control, &crate::policy::ModePolicy::default(), now_ms)
@@ -661,6 +678,10 @@ pub(crate) struct PresenceSnapshot {
     /// Live mode resource policy mirrored to the WSL/Linux worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) policy: Option<crate::policy::ModePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) full_now_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) full_now_present_until_ms: Option<u64>,
 }
 
 /// Derive a `PresenceSnapshot` from raw OS idle milliseconds and the user's
@@ -723,8 +744,13 @@ pub(crate) fn presence_snapshot_for_signals(
     };
     let eff = control.effective(now_ms);
     let threshold = policy.away_threshold_ms();
+    let full_now = eff
+        .full_now_since_ms
+        .filter(|_| eff.mode != "paused" && signals.idle_ms.is_some_and(|idle| idle < threshold));
     let (state, effective_mode, budget_percent, budget_reason) = if eff.mode == "paused" {
         ("paused", "paused", 0, "paused")
+    } else if full_now.is_some() {
+        ("present", "full", 100, "full-now-override")
     } else if eff.mode == "light" {
         let st = match effective_idle {
             Some(ms) if ms >= threshold => "idle",
@@ -755,7 +781,35 @@ pub(crate) fn presence_snapshot_for_signals(
         fullscreen_app_active: signals.fullscreen_app_active,
         non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
         policy: Some(policy.clone()),
+        full_now_since_ms: full_now,
+        full_now_present_until_ms: full_now
+            .map(|_| now_ms.saturating_add(threshold.saturating_sub(signals.idle_ms.unwrap_or(0)))),
     }
+}
+
+pub(crate) fn user_presence_from_snapshot(
+    snapshot: &PresenceSnapshot,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now: u64,
+) -> UserPresence {
+    let mut control = control.clone();
+    control.full_now_since_ms = snapshot.full_now_since_ms.filter(|_| {
+        snapshot
+            .full_now_present_until_ms
+            .is_some_and(|until| until > now)
+    });
+    user_presence_for_signals(
+        MachinePresenceSignals {
+            idle_ms: snapshot.idle_ms,
+            other_user_at_console: snapshot.other_user_at_console,
+            fullscreen_app_active: snapshot.fullscreen_app_active,
+            non_farm_gpu_3d_percent: snapshot.non_farm_gpu_3d_percent,
+        },
+        &control,
+        policy,
+        now,
+    )
 }
 
 /// Atomically publish `presence.json` in the same config directory as
@@ -785,7 +839,27 @@ pub(crate) fn publish_presence_with_signals(
     let previous = std::fs::read_to_string(&target)
         .ok()
         .and_then(|s| serde_json::from_str::<PresenceSnapshot>(&s).ok());
-    let snap = presence_snapshot_for_signals(signals, control, &policy, now_ms);
+    let mut observed_control = control.clone();
+    let override_expired = control.full_now_since_ms.is_some_and(|started| {
+        let prior_deadline = previous
+            .as_ref()
+            .filter(|p| p.full_now_since_ms == Some(started))
+            .and_then(|p| p.full_now_present_until_ms)
+            .unwrap_or_else(|| started.saturating_add(policy.away_threshold_ms()));
+        signals.idle_ms.is_some_and(|idle| {
+            idle >= policy.away_threshold_ms()
+                || (now_ms >= prior_deadline && now_ms.saturating_sub(idle) >= prior_deadline)
+        })
+    });
+    if override_expired {
+        observed_control.full_now_since_ms = None;
+        let mut saved_control = ControlState::load(control_path, now_ms);
+        if saved_control.full_now_since_ms == control.full_now_since_ms {
+            saved_control.full_now_since_ms = None;
+            let _ = saved_control.save(control_path);
+        }
+    }
+    let snap = presence_snapshot_for_signals(signals, &observed_control, &policy, now_ms);
     let next_mode = snap
         .effective_mode
         .clone()
@@ -805,7 +879,21 @@ pub(crate) fn publish_presence_with_signals(
         .and_then(|p| p.effective_mode.as_deref())
         .unwrap_or("unknown");
     let prior_ceiling = before.map(|p| p.mode.as_str());
-    if prior_mode != next_mode || prior_ceiling != Some(snap.mode.as_str()) {
+    let previous_override = before.and_then(|p| p.full_now_since_ms);
+    let override_reason = if snap.full_now_since_ms.is_some()
+        && previous_override != snap.full_now_since_ms
+    {
+        Some("full-now-override-start")
+    } else if snap.full_now_since_ms.is_none() && (previous_override.is_some() || override_expired)
+    {
+        Some("full-now-override-clear")
+    } else {
+        None
+    };
+    if prior_mode != next_mode
+        || prior_ceiling != Some(snap.mode.as_str())
+        || override_reason.is_some()
+    {
         crate::policy::append_mode_transition(
             control_path,
             &crate::policy::ModeTransition {
@@ -814,7 +902,7 @@ pub(crate) fn publish_presence_with_signals(
                 to_mode: next_mode,
                 from_ceiling: prior_ceiling.map(str::to_string),
                 to_ceiling: snap.mode.clone(),
-                reason: snap.budget_reason.clone(),
+                reason: override_reason.unwrap_or(&snap.budget_reason).into(),
                 idle_secs: snap.idle_secs,
             },
         );
@@ -908,6 +996,9 @@ fn status_summary(
     } else {
         String::new()
     };
+    if presence.is_some_and(|p| p.full_now) {
+        return format!("Farm now: Full (your override, until you step away){jobs_suffix}");
+    }
     let user_present = presence.is_some_and(|p| p.state == "active");
     let effective_mode = if eff.mode == "light" || user_present {
         "Light"
@@ -966,6 +1057,16 @@ fn build_menu_with_policy(
         disabled_item("status", status_summary(health, &eff, presence, now_ms)),
     ];
     menu.push(item("open-dashboard", "Open farmd dashboard", true));
+    if eff.mode != "paused" {
+        menu.push(item(
+            "mode-full-now",
+            &check(
+                presence.is_some_and(|p| p.full_now),
+                "Full now (until you step away)",
+            ),
+            false,
+        ));
+    }
     menu.push(item(
         "mode-full",
         &check(
@@ -1056,7 +1157,9 @@ fn format_tooltip(
         format!("{running} jobs")
     };
     let user_present = presence.is_some_and(|p| p.state == "active");
-    let effective = if eff.mode == "light" || user_present {
+    let effective = if presence.is_some_and(|p| p.full_now) {
+        "Full (your override, until you step away)"
+    } else if eff.mode == "light" || user_present {
         if user_present {
             "Light (you're active)"
         } else {
@@ -1184,6 +1287,8 @@ pub(crate) fn state_with_control_policy_and_presence(
         "red"
     } else if eff.mode == "paused" {
         "grey"
+    } else if presence.as_ref().is_some_and(|p| p.full_now) {
+        "green"
     } else if eff.mode == "light" || user_present || health.tray.icon == "degraded" {
         "amber"
     } else {
@@ -1458,6 +1563,7 @@ mod tests {
                 "header",
                 "status",
                 "open-dashboard",
+                "mode-full-now",
                 "mode-full",
                 "mode-light",
                 "pause-1h",
@@ -1653,6 +1759,75 @@ mod tests {
     }
 
     #[test]
+    fn full_now_keeps_away_policy_and_expires_before_next_presence_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-full-now-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let path = dir.join("control.json");
+        let policy = crate::policy::ModePolicy::default();
+        let present = MachinePresenceSignals {
+            idle_ms: Some(0),
+            ..Default::default()
+        };
+        let initial = 1000;
+        let mut ctrl = ControlState::from_mode("light", None, initial).unwrap();
+        assert!(ctrl.request_full_now(present, &policy, initial));
+        ctrl.save(&path).unwrap();
+        let active = publish_presence_with_signals(&path, &ctrl, present, initial).unwrap();
+        assert_eq!(active.effective_mode.as_deref(), Some("full"));
+        assert_eq!(active.mode, "light");
+        let observed = user_presence_from_snapshot(&active, &ctrl, &policy, initial);
+        let health =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap()
+                .health;
+        let tray = state_with_control_policy_and_presence(
+            &health,
+            &ctrl,
+            &policy,
+            None,
+            Some(observed),
+            initial,
+        );
+        assert_eq!(tray.color, "green");
+        assert!(tray
+            .tooltip
+            .contains("Full (your override, until you step away)"));
+        let away_at = initial + policy.away_threshold_ms();
+        let away = MachinePresenceSignals {
+            idle_ms: Some(policy.away_threshold_ms()),
+            ..Default::default()
+        };
+        let expired = publish_presence_with_signals(&path, &ctrl, away, away_at).unwrap();
+        assert_eq!(expired.effective_mode.as_deref(), Some("light"));
+        assert_eq!(expired.full_now_since_ms, None);
+        let persisted = ControlState::load(&path, away_at + 1);
+        assert_eq!(persisted.full_now_since_ms, None);
+        let back = publish_presence_with_signals(&path, &persisted, present, away_at + 1).unwrap();
+        assert_eq!(back.effective_mode.as_deref(), Some("light"));
+        let transitions = std::fs::read_to_string(dir.join("mode-transitions.jsonl")).unwrap();
+        assert!(transitions.contains("full-now-override-start"));
+        assert!(transitions.contains("full-now-override-clear"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn full_now_does_not_arm_offline_or_resume_a_pause() {
+        let policy = crate::policy::ModePolicy::default();
+        let mut ctrl = ControlState::default_full();
+        assert!(!ctrl.request_full_now(MachinePresenceSignals::default(), &policy, 1));
+        assert!(ctrl.apply_action("pause-forever", 2));
+        let input = MachinePresenceSignals {
+            idle_ms: Some(0),
+            ..Default::default()
+        };
+        assert!(!ctrl.request_full_now(input, &policy, 3));
+        assert_eq!(ctrl.mode, "paused");
+    }
+
+    #[test]
     fn mode_log_records_ceilings_even_when_effective_mode_stays_light() {
         let dir = std::env::temp_dir().join(format!(
             "farmd-transition-{}-{}",
@@ -1681,7 +1856,6 @@ mod tests {
         assert_eq!(rows[1]["to_mode"], "light");
         std::fs::remove_dir_all(dir).unwrap();
     }
-
     #[test]
     fn user_presence_and_top_level_pause_checkmarks() {
         let now = 1_797_798_000_000u64;
@@ -1717,13 +1891,11 @@ mod tests {
             .any(|m| m.id == "pause-4h" && m.label == "Pause farm for 4 hours"));
         assert!(paused.mode_label(now).starts_with("Paused"));
 
-        // Opening the menu on any OS refreshes the effective status row immediately to active/Light.
-        let mut idle_menu = build_menu(Some(&busy.health), &full, Some(true), Some(&idle), now);
-        refresh_presence_on_menu_open(&mut idle_menu, Some(900));
+        let idle_menu = build_menu(Some(&busy.health), &full, Some(true), Some(&idle), now);
         let status_row = idle_menu.iter().find(|m| m.id == "status").unwrap();
         assert_eq!(
             status_row.label,
-            "Farm now: Light (you're active, input 0 s ago) · 3 jobs"
+            "Farm now: Full (you're away 14 min) · 3 jobs"
         );
 
         // Machine-wide presence (Windows fast user switching): when another

@@ -237,15 +237,22 @@ if (typeof main.addEventListener === "function") {
       target.disabled = true;
       const pause = target.dataset.pause ? Number(target.dataset.pause) : null;
       try {
-        await fetch("/api/control", {
+        const response = await fetch("/api/control", {
           method: "POST",
           headers: {
             Authorization: "Bearer " + token,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ mode: target.dataset.mode, pause_minutes: pause }),
+          body: JSON.stringify({ mode: target.dataset.mode, pause_minutes: pause, full_now: target.dataset.modeNow === "1" }),
         });
         await refresh();
+        if (!response.ok && target.dataset.modeNow) {
+          const feedback = document.getElementById("control-status");
+          if (feedback) {
+            feedback.textContent = "Full now requires an active, unpaused desktop session.";
+            feedback.hidden = false;
+          }
+        }
       } finally {
         target.disabled = false;
       }

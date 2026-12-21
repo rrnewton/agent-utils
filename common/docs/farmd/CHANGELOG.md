@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.56.0] - 2026-12-20
+
+### Added
+
+- Temporarily use Full during the current desktop presence session from the tray, dashboard, or `farmd mode full --now`. The override clears when the user steps away and preserves the persistent away choice.
+
+### Fixed
+
+- Use the observed desktop presence in the tray menu when it opens. Opening the menu no longer forces a different status.
+
 ## [0.55.1] - 2026-12-20
 
 ### Fixed

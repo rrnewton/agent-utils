@@ -367,13 +367,8 @@ impl LinuxTray {
                 self.reply(m, "", &[])
             }
             (Some("com.canonical.dbusmenu"), Some("AboutToShow")) => {
-                crate::tray::refresh_presence_on_menu_open(
-                    &mut self.state.menu,
-                    probe_session_idle_ms(),
-                );
-                self.menu_revision = self.menu_revision.wrapping_add(1).max(1);
                 let mut b = Vec::new();
-                put_u32(&mut b, 1); // needUpdate = true
+                put_u32(&mut b, 0); // no state changed by opening the menu
                 self.reply(m, "b", &b)
             }
             (Some("com.canonical.dbusmenu"), Some("GetLayout")) => {

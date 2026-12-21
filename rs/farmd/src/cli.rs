@@ -237,7 +237,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json, and leaves one\n  result, log, and upload bundle. The box must declare data_tier.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmDataTier/FarmProfiles/FarmLabels\n  attributes, refusing a tierless or governed box by name.\nfarmd htcondor pool-templates --config POOL.json\n  Prints a standing pool from one inventory -- condor configs with\n  partitionable primary and backfill slots, absolute disk, fixed\n  ports outside the ephemeral range, START judging class,\n  classification, and a fresh capacity ad, COLLECTOR_REQUIREMENTS\n  binding each node token to its own names, units, tool shims, a\n  token script, and backend.json -- and installs nothing. POOL.json\n  is strict: {domain, operator_user, submitter, condor_image\n  (digest-pinned), farmd_binary, state_root, server {name, address,\n  port}, nodes [{name, address, port, worker_config, backfill true}],\n  ephemeral_ports null, token_lifetime_secs, upload_quota_bytes,\n  upload_quota_files, capacity_staleness_secs 120,\n  memory_quantum_mib 128, ignore_invalidate true}.\nfarmd htcondor pool-check --backend-config FILE\n  What the ads show per listed node: ready, not-ready with reasons\n  (no-ccb-address, no-partitionable-slot, no-data-tier), ambiguous,\n  or missing. Exits 1 unless every node is ready.\nfarmd htcondor launcher --config WORKER.json --node NODE --socket S\n             --execute-root DIR [--log FILE]\n  Host side of one execute node. The startd container sends a\n  scratch directory and nothing else; the launcher judges image\n  readiness before custody, reclaim, or declaration, bounds one\n  attempt per scratch, the worker's slots, and aggregate declared\n  CPU, memory, and disk, then runs the wrapper. A cold, stale, or\n  unprobed profile refuses by name; the Condor start still counts,\n  since no attempt-free retry exists yet. Podman work only.\nfarmd htcondor launch --socket S\n  The wrapper client inside the container.\nfarmd htcondor capacity-ad --config WORKER.json\n  The startd-cron capacity ad START judges: veto, envelope, and\n  when it was observed, beside the image readiness the host\n  launcher last swept (FarmReadyProfiles, FarmUnreadyProfiles\n  as name:code, FarmReadyObserved; always emitted, and each\n  profile carries its own probe date in the file, so one stale or\n  wedged store drops out alone while warm profiles keep matching.\n  A missing file matches nothing, while an ad too old to carry\n  these attributes keeps matching and the launcher gate plus the\n  wrapper preflight still refuse a cold digest). The launcher\n  probes each profile digest on the host, in parallel, since the\n  cron container sees no image store.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty and required;\n  queue names ambiguous_nodes and not_ready_nodes. Submit refuses\n  undecided classification. See common/docs/farmd/HTCONDOR.md.\n",
         "storage" => "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n",
-        "mode" => "farmd mode full|light|pause [1h|4h|forever]|resume [--control-file FILE]\n  Switch the machine's farm mode ceiling or pause timer from the CLI.\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full\n",
+        "mode" => "farmd mode full [--now] | light | pause [1h|4h|forever] | resume\n    [--control-file FILE] [--client-config FILE]\n  Set the farm's away mode or pause timer. Use full --now to allow Full\n  during the current presence session, until the away timeout elapses.\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full --now\n",
         "config" => "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n",
         "uninstall" => "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n",
         "machine-service" => "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n",
@@ -1611,6 +1611,17 @@ fn dashboard_provider_with_controls(
             d.mode_policy = control_path
                 .as_deref()
                 .map(crate::policy::ModePolicy::load_beside_control);
+            if let BackendChoice::MachineService { endpoint } = &choice {
+                if let Ok((current, policy, presence)) =
+                    crate::machine_service::client_fetch_state(endpoint)
+                {
+                    d.user_presence = Some(tray::user_presence_from_snapshot(
+                        &presence, &current, &policy, now,
+                    ));
+                    d.control = Some(current);
+                    d.mode_policy = Some(policy);
+                }
+            }
             if let Some(record_dir) = control_path.as_deref().and_then(Path::parent) {
                 d.last_update = crate::self_update::load_recent_update_record(record_dir, now)
                     .filter(|rec| rec.to_version == env!("CARGO_PKG_VERSION"));
@@ -1923,6 +1934,7 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         let action = match norm.as_str() {
             "open-dashboard" | "open farmd dashboard" => "open-dashboard",
             "mode-full" | "mode: full" | "full" => "mode-full",
+            "mode-full-now" | "full now" => "mode-full-now",
             "mode-light" | "mode: light" | "light" => "mode-light",
             "resume" | "resume farm jobs" => "resume",
             "pause-1h" | "pause for 1 hour" => "pause-1h",
@@ -2009,9 +2021,21 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                     let updated = crate::machine_service::client_send_control(ep, action)?;
                     println!("{}", json!({"invoked": action, "control": updated}));
                 } else {
-                    control.apply_action(action, now);
+                    let changed = if action == "mode-full-now" {
+                        let policy = control_path
+                            .as_deref()
+                            .map(crate::policy::ModePolicy::load_beside_control)
+                            .unwrap_or_default();
+                        control.request_full_now(tray::host().presence_signals(), &policy, now)
+                    } else {
+                        control.apply_action(action, now)
+                    };
+                    if !changed {
+                        return Err("full-now-requires-presence".into());
+                    }
                     if let Some(path) = &control_path {
                         control.save(path)?;
+                        let _ = tray::publish_presence_beside(path, &control, now);
                     }
                     println!("{}", json!({"invoked": action, "control": control}));
                 }
@@ -2196,39 +2220,58 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         let poll_ep = machine_endpoint.clone();
         let mut poll = move || {
             let now = now_ms();
-            let (cur, pol) = if let Some(ref ep) = poll_ep {
-                if let Ok((c, p, _)) = crate::machine_service::client_fetch_state(ep) {
+            let (cur, pol, presence) = if let Some(ref ep) = poll_ep {
+                if let Ok((c, p, snap)) = crate::machine_service::client_fetch_state(ep) {
                     *poll_ctrl.lock().unwrap() = c.clone();
-                    (c, p)
+                    let observed = tray::user_presence_from_snapshot(&snap, &c, &p, now);
+                    (c, p, observed)
                 } else {
-                    (
-                        poll_ctrl.lock().unwrap().effective(now),
-                        crate::policy::ModePolicy::default(),
-                    )
+                    let ctrl = poll_ctrl.lock().unwrap().effective(now);
+                    let pol = crate::policy::ModePolicy::default();
+                    let presence = tray::probe_user_presence_with_policy(&ctrl, &pol, now);
+                    (ctrl, pol, presence)
                 }
             } else if let Some(path) = &poll_path {
                 let loaded = tray::ControlState::load(path, now);
                 let pol = crate::policy::ModePolicy::load_beside_control(path);
                 *poll_ctrl.lock().unwrap() = loaded.clone();
-                let _ = tray::publish_presence_beside(path, &loaded, now);
-                (loaded, pol)
+                let snap = tray::publish_presence_beside(path, &loaded, now);
+                let observed = snap
+                    .as_ref()
+                    .map(|snap| tray::user_presence_from_snapshot(snap, &loaded, &pol, now))
+                    .unwrap_or_else(|| tray::probe_user_presence_with_policy(&loaded, &pol, now));
+                (loaded, pol, observed)
             } else {
-                (
-                    poll_ctrl.lock().unwrap().effective(now),
-                    crate::policy::ModePolicy::default(),
-                )
+                let ctrl = poll_ctrl.lock().unwrap().effective(now);
+                let pol = crate::policy::ModePolicy::default();
+                let observed = tray::probe_user_presence_with_policy(&ctrl, &pol, now);
+                (ctrl, pol, observed)
             };
             let auto = *poll_auto.lock().unwrap();
             match &source {
                 TraySource::Fixture(h) => Ok((
-                    tray::state_with_control_and_policy(h, &cur, &pol, auto, now),
+                    tray::state_with_control_policy_and_presence(
+                        h,
+                        &cur,
+                        &pol,
+                        auto,
+                        Some(presence),
+                        now,
+                    ),
                     dashboard::health_busy(h),
                 )),
                 TraySource::Live(live) => {
                     let (timeout, cfg, choice) = &**live;
                     fetch_tray_health(choice, cfg.as_ref(), *timeout).map(|h| {
                         (
-                            tray::state_with_control_and_policy(&h, &cur, &pol, auto, now),
+                            tray::state_with_control_policy_and_presence(
+                                &h,
+                                &cur,
+                                &pol,
+                                auto,
+                                Some(presence),
+                                now,
+                            ),
                             dashboard::health_busy(&h),
                         )
                     })
@@ -2267,7 +2310,16 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                 return false;
             }
             let mut guard = shared_ctrl.lock().unwrap();
-            if guard.apply_action(act, now) {
+            let changed = if act == "mode-full-now" {
+                let policy = control_path
+                    .as_deref()
+                    .map(crate::policy::ModePolicy::load_beside_control)
+                    .unwrap_or_default();
+                guard.request_full_now(tray::host().presence_signals(), &policy, now)
+            } else {
+                guard.apply_action(act, now)
+            };
+            if changed {
                 if let Some(path) = &control_path {
                     let _ = guard.save(path);
                     let _ = tray::publish_presence_beside(path, &guard, now);
@@ -2502,13 +2554,16 @@ fn installed_wsl_priority(
         .flatten()
 }
 
-/// `farmd mode full | light | pause [1h|4h|forever] | resume [--control-file FILE]`
+/// `farmd mode full [--now] | light | pause [1h|4h|forever] | resume [--control-file FILE]`
 fn mode_cli(rest: &[String]) -> Result<(), String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut flag_args: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
-        if rest[i].starts_with("--") {
+        if rest[i] == "--now" {
+            flag_args.push(rest[i].clone());
+            i += 1;
+        } else if rest[i].starts_with("--") {
             flag_args.push(rest[i].clone());
             if let Some(v) = rest.get(i + 1) {
                 flag_args.push(v.clone());
@@ -2519,13 +2574,27 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
             i += 1;
         }
     }
-    let o = parse_opts(&flag_args, &["control-file", "client-config"], &[])?;
+    let o = parse_opts(&flag_args, &["control-file", "client-config"], &["now"])?;
+    if o.flag("now") && positional.as_slice() != ["full"] {
+        return Err("--now applies to farmd mode full only".into());
+    }
     let control_path = resolve_default_control_path(&o);
     let now = now_ms();
+    let endpoint = control_path
+        .parent()
+        .map(machine_endpoint_path)
+        .filter(|path| path.is_file());
     if positional.is_empty() {
-        let cur = tray::ControlState::load(&control_path, now);
-        let pol = crate::policy::ModePolicy::load_beside_control(&control_path);
-        let pres = tray::probe_user_presence_with_policy(&cur, &pol, now);
+        let (cur, pol, pres) = if let Some(ref endpoint) = endpoint {
+            let (cur, pol, snap) = crate::machine_service::client_fetch_state(endpoint)?;
+            let pres = tray::user_presence_from_snapshot(&snap, &cur, &pol, now);
+            (cur, pol, pres)
+        } else {
+            let cur = tray::ControlState::load(&control_path, now);
+            let pol = crate::policy::ModePolicy::load_beside_control(&control_path);
+            let pres = tray::probe_user_presence_with_policy(&cur, &pol, now);
+            (cur, pol, pres)
+        };
         println!(
             "{}",
             json!({
@@ -2542,6 +2611,7 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
         positional.first().copied().unwrap_or(""),
         positional.get(1).copied(),
     ) {
+        ("full", None) if o.flag("now") => "mode-full-now",
         ("full", None) => "mode-full",
         ("resume", None) => "resume",
         ("light", None) => "mode-light",
@@ -2558,12 +2628,30 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
             ));
         }
     };
-    let mut control = tray::ControlState::load(&control_path, now);
-    control.apply_action(action, now);
-    control.save(&control_path)?;
-    let snap = tray::publish_presence_beside(&control_path, &control, now);
-    #[cfg(windows)]
-    let _ = crate::tray_windows::send_action_to_running_tray(action);
+    let (control, snap) = if let Some(ref endpoint) = endpoint {
+        let control = crate::machine_service::client_send_control(endpoint, action)?;
+        let snapshot = crate::machine_service::client_fetch_state(endpoint)
+            .ok()
+            .map(|(_, _, snapshot)| snapshot);
+        (control, snapshot)
+    } else {
+        let mut control = tray::ControlState::load(&control_path, now);
+        if action == "mode-full-now" {
+            let policy = crate::policy::ModePolicy::load_beside_control(&control_path);
+            if !control.request_full_now(tray::host().presence_signals(), &policy, now) {
+                return Err("full-now-requires-presence".into());
+            }
+        } else {
+            control.apply_action(action, now);
+        }
+        control.save(&control_path)?;
+        #[cfg(windows)]
+        if action != "mode-full-now" {
+            let _ = crate::tray_windows::send_action_to_running_tray(action);
+        }
+        let snapshot = tray::publish_presence_beside(&control_path, &control, now);
+        (control, snapshot)
+    };
     #[cfg(target_os = "linux")]
     {
         let pol = crate::policy::ModePolicy::load_beside_control(&control_path);

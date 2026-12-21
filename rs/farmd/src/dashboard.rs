@@ -101,6 +101,8 @@ pub(crate) struct Dashboard {
     pub(crate) control: Option<crate::tray::ControlState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mode_policy: Option<crate::policy::ModePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) user_presence: Option<crate::tray::UserPresence>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) job_rows: Vec<JobRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -410,6 +412,7 @@ pub(crate) fn build(
         server_target: None,
         control: None,
         mode_policy: None,
+        user_presence: None,
         job_rows: Vec::new(),
         jobs_worker: None,
         last_update: None,
@@ -888,6 +891,9 @@ fn control_buttons(
     let light_desc = crate::tray::light_limit_summary_for(policy);
     let mut out =
         String::from("<div class=\"ctrl-group\" role=\"group\" aria-label=\"Farm mode controls\">");
+    if eff.mode != "paused" {
+        out.push_str("<button type=\"button\" class=\"ctrl-btn\" data-mode=\"full\" data-mode-now=\"1\">Full now (until you step away)</button>");
+    }
     out.push_str("<span class=\"ctrl-label\">When you're away:</span>");
     out.push_str(&format!(
         "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"full\" title=\"Use Full while you are away; drops to Light while you are active\">Full</button>",
@@ -912,7 +918,7 @@ fn control_buttons(
             "<button type=\"button\" class=\"ctrl-btn\" data-mode=\"paused\" title=\"Pause farm jobs until you resume manually\">Pause</button>",
         );
     }
-    out.push_str("</div>");
+    out.push_str("<span role=\"status\" id=\"control-status\" hidden></span></div>");
     out
 }
 
@@ -925,14 +931,23 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         h.jobs.as_ref().map_or(0, |j| j.by_state.running)
     };
     let queued = h.jobs.as_ref().map_or(0, |j| j.by_state.queued);
-    let presence = if d.source == "live" {
-        Some(crate::tray::probe_user_presence(&eff, now))
-    } else {
-        None
-    };
+    let presence = d.user_presence.clone().or_else(|| {
+        (d.source == "live").then(|| {
+            crate::tray::probe_user_presence_with_policy(
+                &eff,
+                d.mode_policy
+                    .as_ref()
+                    .unwrap_or(&crate::policy::ModePolicy::default()),
+                now,
+            )
+        })
+    });
+    let full_now = presence.as_ref().is_some_and(|p| p.full_now);
     let user_present = presence.as_ref().is_some_and(|p| p.state == "active");
     let effective_pill = if eff.mode == "paused" {
         format!("Farm now: {}", eff.mode_label(now))
+    } else if full_now {
+        "Farm now: Full (your override, until you step away)".into()
     } else if eff.mode == "light" || user_present {
         "Farm now: Light".into()
     } else {
@@ -940,6 +955,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
     };
     let pill_class = match eff.mode.as_str() {
         "paused" => "pill grey",
+        _ if full_now => "pill green",
         "light" => "pill amber",
         _ if user_present => "pill amber",
         _ if running > 0 => "pill green",
@@ -2574,13 +2590,47 @@ pub(crate) fn serve_with_controls(
                     mode: String,
                     #[serde(default)]
                     pause_minutes: Option<u64>,
+                    #[serde(default)]
+                    full_now: bool,
                 }
                 let parsed: ControlReq = match serde_json::from_slice(&req.body) {
                     Ok(v) => v,
                     Err(_) => return error(400, "bad-request"),
                 };
                 let now = now_ms();
-                let next = if let Some(ref ep) = controls.machine_endpoint {
+                let next = if parsed.full_now {
+                    if parsed.mode != "full" || parsed.pause_minutes.is_some() {
+                        return error(400, "bad-full-now");
+                    }
+                    if let Some(ref ep) = controls.machine_endpoint {
+                        match crate::machine_service::client_send_control(ep, "mode-full-now") {
+                            Ok(v) => v,
+                            Err(_) => return error(409, "full-now-requires-presence"),
+                        }
+                    } else {
+                        let mut v = controls
+                            .control_path
+                            .as_deref()
+                            .map(|path| crate::tray::ControlState::load(path, now))
+                            .unwrap_or_else(|| controls.control.lock().unwrap().clone());
+                        let policy = controls
+                            .control_path
+                            .as_deref()
+                            .map(crate::policy::ModePolicy::load_beside_control)
+                            .unwrap_or_else(|| mem_policy.lock().unwrap().clone());
+                        if !v.request_full_now(crate::tray::host().presence_signals(), &policy, now)
+                        {
+                            return error(409, "full-now-requires-presence");
+                        }
+                        if let Some(path) = &controls.control_path {
+                            if v.save(path).is_err() {
+                                return error(500, "control-save-failed");
+                            }
+                            let _ = crate::tray::publish_presence_beside(path, &v, now);
+                        }
+                        v
+                    }
+                } else if let Some(ref ep) = controls.machine_endpoint {
                     match crate::machine_service::client_send_control_mode(
                         ep,
                         &parsed.mode,
@@ -2595,7 +2645,15 @@ pub(crate) fn serve_with_controls(
                         parsed.pause_minutes,
                         now,
                     ) {
-                        Ok(v) => {
+                        Ok(mut v) => {
+                            if matches!(parsed.mode.as_str(), "full" | "light") {
+                                v.full_now_since_ms = controls
+                                    .control_path
+                                    .as_deref()
+                                    .map(|path| crate::tray::ControlState::load(path, now))
+                                    .unwrap_or_else(|| controls.control.lock().unwrap().clone())
+                                    .full_now_since_ms;
+                            }
                             if let Some(path) = &controls.control_path {
                                 let _ = v.save(path);
                                 let _ = crate::tray::publish_presence_beside(path, &v, now);
