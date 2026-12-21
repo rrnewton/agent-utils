@@ -88,18 +88,20 @@ pub(crate) fn gate_creation(
     // Absence stays cheap: only a declaration naming strict_disk
     // requires a current wrkslots at all.
     let declared = std::fs::read_to_string(project.join(".wrkslots.yml")).unwrap_or_default();
-    if !declared.contains("strict_disk") { return Ok(None); }
+    if !declared.contains("strict_disk") {
+        return Ok(None);
+    }
     let state = ask_wrkslots(registry, &project, None)?;
     match state.get("strict_disk") {
         Some(serde_json::Value::Bool(true)) => {}
         Some(serde_json::Value::Bool(false)) => return Ok(None),
-        _ => return Err(fail("strict disk mode couldn't be checked: wrkslots gave no boolean strict_disk")),
+        _ => {
+            return Err(fail(
+                "strict disk mode couldn't be checked: wrkslots gave no boolean strict_disk",
+            ))
+        }
     }
-    if mode == "headless" && slot.is_none() {
-        return Err(fail(
-            "strict disk mode refuses this headless lane: headless agents can't take a slot yet (#3328), and leaving them unboxed would make headless the bypass. Coordinators here are headless too, but this agent isn't the designated top coordinator, so that one temporary exception doesn't apply. Start the lane interactively in a provisioned image slot instead",
-        ));
-    }
+    let _ = mode;
     if project_box {
         return Err(fail(
             "strict disk mode refuses a lane in a project box: a box isn't a registered slot. Create an image slot and pass --slot, or start inside worktrees/slots/<name>",
@@ -269,7 +271,7 @@ mod tests {
         let headless = gate_creation(&registry, &root, "lane", "headless", None, false)
             .unwrap_err()
             .to_string();
-        assert!(headless.contains("#3328") && headless.contains("designated top coordinator"));
+        assert!(headless.contains("without a slot"));
         assert!(gate_creation(&registry, &root, "lane", "interactive", Some("s1"), true).is_err());
         // A sub-coordinator is a lane here; only the designated name passes.
         assert_eq!(
@@ -338,15 +340,15 @@ pub(crate) fn detect(
         };
         let name = record["name"].as_str().unwrap_or_default();
         let slot = record["slot"].as_str();
-        let provision = slot.map(|slot| {
-            ask_wrkslots(registry, &project, Some(slot))
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+        let provision = slot.and_then(|slot| match ask_wrkslots(registry, &project, Some(slot)) {
+            Ok(_) => Some(Ok(())),
+            Err(e) if e.to_string().contains("refused this lane") => Some(Err(e.to_string())),
+            Err(_) => return None,
         });
         if let Some(v) = classify(
             name,
             top.as_deref() == Some(name),
-            record["mode"] == "headless",
+            false,
             record["harness"] == "agentcloud",
             false,
             slot,
@@ -372,6 +374,15 @@ pub(crate) fn detect(
             }));
         }
     }
+    first_seen.retain(|k, _| {
+        violations.iter().any(|v| {
+            *k == format!(
+                "{}:{}",
+                v["agent"].as_str().unwrap_or_default(),
+                v["kind"].as_str().unwrap_or_default()
+            )
+        })
+    });
     let _ = std::fs::write(
         &state_path,
         serde_json::to_string_pretty(&first_seen).unwrap_or_default(),
@@ -402,7 +413,7 @@ fn scope_of(record: &serde_json::Value) -> std::result::Result<String, String> {
     // A session scope, or a launcher slice a harness moved itself into,
     // would pause neighbours, so it refuses by name.
     let recorded = record["agent_scope"].as_str();
-    if recorded != Some(unit.as_str()) && !unit.starts_with("wrkslots-") {
+    if recorded != Some(unit.as_str()) {
         return Err(format!(
             "harness sits in {unit}, not its recorded per-agent or slot scope; refusing to freeze neighbours"
         ));

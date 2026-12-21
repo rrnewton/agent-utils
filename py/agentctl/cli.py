@@ -1555,7 +1555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _strict = next((d for d in (Path(args.cwd), *Path(args.cwd).parents)
                             if (d / ".wrkslots.yml").exists()), None)
             if _strict is not None and __import__("re").search(
-                    r"^strict_disk:\s*true\b", (_strict / ".wrkslots.yml").read_text(errors="ignore"), __import__("re").M):
+                    r"(?i)strict_disk[\"']?\s*:\s*true\b", (_strict / ".wrkslots.yml").read_text(errors="ignore"), __import__("re").M):
                 raise ValueError(
                     "this workspace declares strict_disk, which only the Rust edition "
                     "enforces; start the agent with the Rust agentctl rather than launching it unboxed")
