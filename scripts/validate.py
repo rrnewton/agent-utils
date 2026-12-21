@@ -555,6 +555,7 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
         "python.repository-infrastructure.validation-graph"),
     # The other two mypy invocations that read the shared config.
     "py/pyproject.toml": ("cross.check.mypy", "vibe-talk.check.scripts"),
+    "scripts/run_pytest_shard.py": ("cross.dagrun.cpu-footprint",),
     "vibe-talk/README.md": ("vibe-talk.test.unit",
         *(f"vibe-talk.test.page-{i}" for i in range(6))),
     "vibe-talk/vibe-talk.example.toml": ("vibe-talk.test.unit",),
