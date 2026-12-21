@@ -191,6 +191,11 @@ impl Summarizer for ClaudeSessionSummarizer {
         parse_thread_answer(&reply, request.sentence_chars)
     }
 
+    async fn complete_prompt(&self, system: &str, prompt: &str) -> Result<String, SummaryError> {
+        let combined = format!("{system}\n\n{prompt}");
+        self.complete(SummaryKind::SideAgent, &combined).await
+    }
+
     async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<Summary, SummaryError> {
         let text = self
             .complete(SummaryKind::Message, request.prompt())

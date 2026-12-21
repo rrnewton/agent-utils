@@ -738,49 +738,78 @@ async fn main() -> anyhow::Result<()> {
     // `#1027 vibe-talk-spark-summarizer` adds the gateway backend beside it, with its own line:
     // the Messages line must never describe a gateway deployment, or vice versa.
     if let Some(llm) = &config.summaries.llm {
-        match llm.backend {
-            vibe_talk::config::LlmBackend::MessagesApi => tracing::info!(
-                dialect = llm.dialect.as_str(),
-                model = %llm.model,
-                base_url = %llm.base_url,
-                max_tokens = llm.max_tokens,
-                requests_per_minute = llm.requests_per_minute,
-                burst = llm.burst,
-                client_identity = llm.client_identity_file.is_some(),
-                bearer_token = llm.bearer_token_file.is_some() || llm.bearer_token_command.is_some(),
-                "summaries and thread names come from one Messages API call apiece, with NO tools; the \
-                 text of the messages being summarised is sent to this model provider"
-            ),
-            vibe_talk::config::LlmBackend::ClaudeSession => tracing::info!(
-                backend = llm.backend.as_str(),
-                model = %llm.model,
-                program = %llm.claude_program,
-                pool_size = llm.pool_size,
-                "summaries and thread names come from a warm persistent Claude session, with NO tools"
-            ),
-            vibe_talk::config::LlmBackend::MuseExec => tracing::info!(
-                backend = llm.backend.as_str(),
-                model = %llm.model,
-                program = %llm.muse_program,
-                pool_size = llm.pool_size,
-                reasoning_effort = llm.reasoning_effort.as_str(),
-                timeout_secs = llm.timeout_secs,
-                "summaries and thread names come from one isolated Muse harness process \
-                 apiece, started through its launcher as a child of this service, with NO \
-                 tools; the launcher owns the gateway identity"
-            ),
-            vibe_talk::config::LlmBackend::MetaGateway => tracing::info!(
-                backend = llm.backend.as_str(),
-                model = %llm.model,
-                base_url = %llm.base_url,
-                max_tokens = llm.max_tokens,
-                reasoning_effort = llm.reasoning_effort.as_str(),
-                requests_per_minute = llm.requests_per_minute,
-                burst = llm.burst,
-                client_identity = llm.client_identity_file.is_some(),
-                "summaries and thread names come from one AI gateway call apiece, with NO tools; the \
-                 text of the messages being summarised is sent to this gateway"
-            ),
+        if !llm.backends.is_empty() {
+            let chain: Vec<String> = llm
+                .backends
+                .iter()
+                .map(|entry| format!("{}:{}", entry.backend.as_str(), entry.model))
+                .collect();
+            tracing::info!(
+                backends = %chain.join(" -> "),
+                fallback_cooldown_seconds = llm.fallback_cooldown_seconds,
+                "summaries, thread names, and Discuss run through an ordered multi-harness \
+                 failover chain; on quota/rate-limit exhaustion the server switches to the next \
+                 backend automatically"
+            );
+        } else {
+            match llm.backend {
+                vibe_talk::config::LlmBackend::MessagesApi => tracing::info!(
+                    dialect = llm.dialect.as_str(),
+                    model = %llm.model,
+                    base_url = %llm.base_url,
+                    max_tokens = llm.max_tokens,
+                    requests_per_minute = llm.requests_per_minute,
+                    burst = llm.burst,
+                    client_identity = llm.client_identity_file.is_some(),
+                    bearer_token = llm.bearer_token_file.is_some() || llm.bearer_token_command.is_some(),
+                    "summaries and thread names come from one Messages API call apiece, with NO tools; the \
+                     text of the messages being summarised is sent to this model provider"
+                ),
+                vibe_talk::config::LlmBackend::ClaudeSession => tracing::info!(
+                    backend = llm.backend.as_str(),
+                    model = %llm.model,
+                    program = %llm.claude_program,
+                    pool_size = llm.pool_size,
+                    "summaries and thread names come from a warm persistent Claude session, with NO tools"
+                ),
+                vibe_talk::config::LlmBackend::CodexSession => tracing::info!(
+                    backend = llm.backend.as_str(),
+                    model = %llm.model,
+                    program = %llm.codex_program,
+                    pool_size = llm.pool_size,
+                    "summaries and thread names come from a warm persistent Codex session, with NO tools"
+                ),
+                vibe_talk::config::LlmBackend::AgySession => tracing::info!(
+                    backend = llm.backend.as_str(),
+                    model = %llm.model,
+                    program = %llm.agy_program,
+                    pool_size = llm.pool_size,
+                    "summaries and thread names come from a warm persistent Antigravity session, with NO tools"
+                ),
+                vibe_talk::config::LlmBackend::MuseExec => tracing::info!(
+                    backend = llm.backend.as_str(),
+                    model = %llm.model,
+                    program = %llm.muse_program,
+                    pool_size = llm.pool_size,
+                    reasoning_effort = llm.reasoning_effort.as_str(),
+                    timeout_secs = llm.timeout_secs,
+                    "summaries and thread names come from one isolated Muse harness process \
+                     apiece, started through its launcher as a child of this service, with NO \
+                     tools; the launcher owns the gateway identity"
+                ),
+                vibe_talk::config::LlmBackend::MetaGateway => tracing::info!(
+                    backend = llm.backend.as_str(),
+                    model = %llm.model,
+                    base_url = %llm.base_url,
+                    max_tokens = llm.max_tokens,
+                    reasoning_effort = llm.reasoning_effort.as_str(),
+                    requests_per_minute = llm.requests_per_minute,
+                    burst = llm.burst,
+                    client_identity = llm.client_identity_file.is_some(),
+                    "summaries and thread names come from one AI gateway call apiece, with NO tools; the \
+                     text of the messages being summarised is sent to this gateway"
+                ),
+            }
         }
     }
     let summary_version =

@@ -3,7 +3,7 @@ members = ["."]
 
 [package]
 name = "vibe-talk"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -61,6 +61,7 @@ anyhow = "1"
 # `src/render.rs`: comrak writes the HTML, and ammonia decides what of it may exist.
 ammonia = "4"
 async-trait = "0.1"
+agent-usage = { version = "0.2.0", path = "../rs/agent-usage" }
 claude-stream-session = { version = "0.1.0", path = "../rs/claude-stream-session" }
 axum = { version = "0.8", default-features = false, features = [
     "http1",

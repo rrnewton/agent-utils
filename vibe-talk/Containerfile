@@ -34,6 +34,9 @@ WORKDIR /src
 # image are copied: a new path dependency needs an explicit COPY here or Cargo fails by name.
 # Cargo resolves these dependencies with vibe-talk/Cargo.lock, not the workspace's lockfile.
 COPY rs/Cargo.toml /rs/Cargo.toml
+COPY rs/build-stamp /rs/build-stamp
+COPY rs/agent-usage /rs/agent-usage
+COPY common/docs/agent-usage /common/docs/agent-usage
 COPY rs/claude-stream-session /rs/claude-stream-session
 COPY vibe-talk/Cargo.toml vibe-talk/Cargo.lock ./
 RUN mkdir -p src/bin \

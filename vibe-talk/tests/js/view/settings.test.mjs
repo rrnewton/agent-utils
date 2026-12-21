@@ -586,6 +586,14 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
     els["summarizer-health-detail"].children.map((c) => c.textContent),
     ["Summaries are off: no model configured", "Posting as fixture-bot, not you"],
   );
+  // All failover backends exhausted surfaces a clear paused state.
+  clientConfig.applySummarizerWarning(
+    "Summaries paused: all configured summarizer backends are out of tokens/quota (next reset in 10m)",
+  );
+  assert.deepEqual(
+    els["summarizer-health-detail"].children.map((c) => c.textContent),
+    ["Summaries paused: all backends out of tokens", "Posting as fixture-bot, not you"],
+  );
   clientConfig.applySummarizerWarning("");
   clientConfig.applyPostingIdentity({ username: "fixture-owner", standing: "owner" });
   assert.equal(els["summarizer-health-banner"].hidden, true, "posting as the owner raised a banner");
@@ -614,7 +622,7 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   // the hold (hidden at entry only for the shows: the first degraded, the
   // posting show, the blocked show, and the degraded show after its dismissal);
   // nothing else held.
-  assert.deepEqual(holds, [true, false, true, false, false, false, false, false, true, false, true]);
+  assert.deepEqual(holds, [true, false, true, false, false, false, false, false, false, true, false, true]);
   // `#2720`: the × dismisses the standing summaries failure (its class and kind
   // kept, not its words); the marker stands in its place and brings it back.
   // The posting line is not dismissible: with both standings up, dismissing

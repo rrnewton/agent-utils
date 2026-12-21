@@ -76,9 +76,12 @@
 //! site can forget. A summary is still third-party text when it comes back.
 
 pub mod agent;
+pub mod agy_session;
 pub mod claude_session;
+pub mod codex_session;
 pub mod counters;
 pub mod discuss;
+pub mod failover;
 pub mod fake;
 pub mod health;
 pub mod messages_api;
@@ -110,6 +113,61 @@ use crate::model::Message;
 /// Builds no connection and reads no credential, so a deployment whose key file is not in place
 /// yet, or whose `[elevenlabs]` section is empty, still starts. It fails per request instead,
 /// with [`SummaryError::NotConfigured`] naming the absent setting.
+fn single_summarizer_for(llm: crate::config::LlmConfig) -> Arc<dyn Summarizer> {
+    match llm.backend {
+        crate::config::LlmBackend::MessagesApi => {
+            Arc::new(messages_api::MessagesApiSummarizer::new(llm))
+        }
+        crate::config::LlmBackend::MetaGateway => {
+            Arc::new(meta_gateway::MetaGatewaySummarizer::new(llm))
+        }
+        crate::config::LlmBackend::ClaudeSession => {
+            Arc::new(claude_session::ClaudeSessionSummarizer::new(llm))
+        }
+        crate::config::LlmBackend::CodexSession => {
+            Arc::new(codex_session::CodexSessionSummarizer::new(llm))
+        }
+        crate::config::LlmBackend::AgySession => {
+            Arc::new(agy_session::AgySessionSummarizer::new(llm))
+        }
+        crate::config::LlmBackend::MuseExec => Arc::new(muse_exec::MuseExecSummarizer::new(llm)),
+    }
+}
+
+fn retune_for_catchup(mut llm: crate::config::LlmConfig) -> crate::config::LlmConfig {
+    llm.model = llm
+        .model_for(crate::config::SummaryKind::SideAgent)
+        .to_owned();
+    llm.max_tokens = llm.max_tokens.max(match llm.backend {
+        crate::config::LlmBackend::MetaGateway => CATCHUP_MAX_TOKENS_GATEWAY,
+        crate::config::LlmBackend::MessagesApi
+        | crate::config::LlmBackend::ClaudeSession
+        | crate::config::LlmBackend::CodexSession
+        | crate::config::LlmBackend::AgySession
+        | crate::config::LlmBackend::MuseExec => CATCHUP_MAX_TOKENS_MESSAGES,
+    });
+    llm.timeout_secs = llm.timeout_secs.max(match llm.backend {
+        crate::config::LlmBackend::MuseExec => CATCHUP_MUSE_TIMEOUT_SECS,
+        _ => CATCHUP_TIMEOUT_SECS,
+    });
+    if matches!(
+        llm.backend,
+        crate::config::LlmBackend::MetaGateway | crate::config::LlmBackend::MuseExec
+    ) {
+        // A window is not a sentence: the side agent reasons at medium even
+        // where summaries are configured faster.
+        llm.reasoning_effort = crate::config::ReasoningEffort::Medium;
+    }
+    llm
+}
+
+/// Build the summariser this server actually runs.
+///
+/// **The one construction point**, called by `main` and by the tests that have to reproduce what
+/// `main` built. `[summaries.llm]`, when present, selects one of the direct HTTP or harness
+/// summarisers (or an ordered [`failover::FailoverSummarizer`] when `[[summaries.llm.backends]]`
+/// is configured); otherwise it is the deployment's ElevenLabs agent, which fails per request,
+/// by name, when its credentials are absent.
 #[must_use]
 pub fn summarizer_for(
     elevenlabs: &ElevenLabsConfig,
@@ -117,20 +175,22 @@ pub fn summarizer_for(
     chats: Arc<dyn TextChatProvider>,
 ) -> Arc<dyn Summarizer> {
     if let Some(llm) = &summaries.llm {
-        return match llm.backend {
-            crate::config::LlmBackend::MessagesApi => {
-                Arc::new(messages_api::MessagesApiSummarizer::new(llm.clone()))
-            }
-            crate::config::LlmBackend::MetaGateway => {
-                Arc::new(meta_gateway::MetaGatewaySummarizer::new(llm.clone()))
-            }
-            crate::config::LlmBackend::ClaudeSession => {
-                Arc::new(claude_session::ClaudeSessionSummarizer::new(llm.clone()))
-            }
-            crate::config::LlmBackend::MuseExec => {
-                Arc::new(muse_exec::MuseExecSummarizer::new(llm.clone()))
-            }
-        };
+        if !llm.backends.is_empty() {
+            let entries = llm
+                .backends
+                .iter()
+                .map(|entry| failover::FailoverBackend {
+                    label: format!("{}:{}", entry.backend.as_str(), entry.model),
+                    provider: entry.backend.quota_provider(),
+                    summarizer: single_summarizer_for(entry.clone()),
+                })
+                .collect();
+            return Arc::new(failover::FailoverSummarizer::new(
+                entries,
+                std::time::Duration::from_secs(llm.fallback_cooldown_seconds),
+            ));
+        }
+        return single_summarizer_for(llm.clone());
     }
     Arc::new(agent::AgentSummarizer::new(
         chats,
@@ -166,41 +226,26 @@ pub const CATCHUP_MUSE_TIMEOUT_SECS: u64 = 180;
 /// ElevenLabs agent gets the endpoint's named refusal saying so.
 #[must_use]
 pub fn catchup_summarizer_for(summaries: &SummariesConfig) -> Option<Arc<dyn Summarizer>> {
-    let mut llm = summaries.llm.clone()?;
-    llm.model = llm
-        .model_for(crate::config::SummaryKind::SideAgent)
-        .to_owned();
-    llm.max_tokens = llm.max_tokens.max(match llm.backend {
-        crate::config::LlmBackend::MetaGateway => CATCHUP_MAX_TOKENS_GATEWAY,
-        crate::config::LlmBackend::MessagesApi => CATCHUP_MAX_TOKENS_MESSAGES,
-        crate::config::LlmBackend::ClaudeSession | crate::config::LlmBackend::MuseExec => {
-            CATCHUP_MAX_TOKENS_MESSAGES
-        }
-    });
-    llm.timeout_secs = llm.timeout_secs.max(match llm.backend {
-        crate::config::LlmBackend::MuseExec => CATCHUP_MUSE_TIMEOUT_SECS,
-        _ => CATCHUP_TIMEOUT_SECS,
-    });
-    if matches!(
-        llm.backend,
-        crate::config::LlmBackend::MetaGateway | crate::config::LlmBackend::MuseExec
-    ) {
-        // A window is not a sentence: the side agent reasons at medium even
-        // where summaries are configured faster.
-        llm.reasoning_effort = crate::config::ReasoningEffort::Medium;
+    let llm = summaries.llm.clone()?;
+    if !llm.backends.is_empty() {
+        let entries = llm
+            .backends
+            .iter()
+            .map(|entry| {
+                let tuned = retune_for_catchup(entry.clone());
+                failover::FailoverBackend {
+                    label: format!("{}:{}", tuned.backend.as_str(), tuned.model),
+                    provider: tuned.backend.quota_provider(),
+                    summarizer: single_summarizer_for(tuned),
+                }
+            })
+            .collect();
+        return Some(Arc::new(failover::FailoverSummarizer::new(
+            entries,
+            std::time::Duration::from_secs(llm.fallback_cooldown_seconds),
+        )));
     }
-    Some(match llm.backend {
-        crate::config::LlmBackend::MessagesApi => {
-            Arc::new(messages_api::MessagesApiSummarizer::new(llm))
-        }
-        crate::config::LlmBackend::MetaGateway => {
-            Arc::new(meta_gateway::MetaGatewaySummarizer::new(llm))
-        }
-        crate::config::LlmBackend::ClaudeSession => {
-            Arc::new(claude_session::ClaudeSessionSummarizer::new(llm))
-        }
-        crate::config::LlmBackend::MuseExec => Arc::new(muse_exec::MuseExecSummarizer::new(llm)),
-    })
+    Some(single_summarizer_for(retune_for_catchup(llm)))
 }
 
 /// The model the side agent built by [`catchup_summarizer_for`] asks, for the API answer.
@@ -605,7 +650,9 @@ pub fn policy_version_v2(prompt: &str, config: &SummariesConfig, backend: &str) 
                 llm.max_tokens,
                 llm.reasoning_effort.as_str()
             ),
-            crate::config::LlmBackend::ClaudeSession => format!(
+            crate::config::LlmBackend::ClaudeSession
+            | crate::config::LlmBackend::CodexSession
+            | crate::config::LlmBackend::AgySession => format!(
                 "{}|{}|{}",
                 llm.backend.as_str(),
                 llm.model,
@@ -778,7 +825,10 @@ mod tests {
             ca_bundle_file: None,
             extra_headers: std::collections::BTreeMap::new(),
             claude_program: "claude".to_owned(),
+            codex_program: "codex".to_owned(),
+            agy_program: "agy".to_owned(),
             muse_program: "muse".to_owned(),
+            backends: Vec::new(),
             pool_size: crate::config::DEFAULT_CLAUDE_POOL_SIZE,
             recycle_turns: crate::config::DEFAULT_CLAUDE_RECYCLE_TURNS,
             recycle_tokens: crate::config::DEFAULT_CLAUDE_RECYCLE_TOKENS,
