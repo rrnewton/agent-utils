@@ -217,11 +217,13 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
         tool=x["tool"]
         skipped=x.get("skipped",[])
         for s in skipped if isinstance(skipped,list) else [None]:
-            if not isinstance(s,dict) or s.get("kind") not in CROSS_KINDS: ok=False
+            if not isinstance(s,dict) or s.get("kind") not in CROSS_KINDS or not isinstance(s.get("label"),str): ok=False
             else: owed.add((tool,str(s.get("label")),str(s.get("kind"))))
         if x.get("verdict") in ("OK","PARTIAL"):
             labels=x.get("passed",[])
-            for label in labels if isinstance(labels,list) else []: passed.add((tool,str(label)))
+            for label in labels if isinstance(labels,list) else [None]:
+                if not isinstance(label,str): ok=False
+                else: passed.add((tool,label))
     if {(a,b) for a,b,_ in owed} & passed: ok=False
     return owed,passed,ok
 
