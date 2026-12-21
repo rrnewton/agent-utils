@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 use super::adapter::HarnessAdapter;
 use super::claude::{self, InputState, Signal, TurnFailure};
 
+/// Adapter for Antigravity's persistent print-mode stream.
 #[derive(Debug, Default)]
 pub struct AgyHarness {
     binding: Option<PathBuf>,
