@@ -6593,6 +6593,46 @@ mod tests {
             "the giveback wrote into a declared scratch"
         );
         assert!(!raced.join("started").exists());
+
+        // The same guard without a probe or a clock in it. A torn
+        // transfer refuses before admission even judges the job, so
+        // declaring the scratch first is the whole setup: the
+        // refusal answers duplicate and leaves the live result,
+        // while the undeclared control beside it writes its refusal. Without the control this could pass by writing
+        // nothing anywhere.
+        blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        let torn = |name: &str, id: &str| {
+            let scratch = root.join(name);
+            envelope(&scratch, id, 2, 1 << 30);
+            std::fs::write(scratch.join("farmd-job.json"), "{torn").unwrap();
+            scratch
+        };
+        let declared = torn("declared-torn", "job-000005");
+        std::fs::write(declared.join("farmd-result.json"), "live attempt\n").unwrap();
+        state
+            .lock()
+            .unwrap()
+            .insert(declared.canonicalize().unwrap(), Declared::default());
+        let (rc, _, why, _) = ask(&declared);
+        assert_eq!(rc, 97, "{why}");
+        assert!(why.starts_with("launcher-duplicate:"), "{why}");
+        assert_eq!(
+            std::fs::read_to_string(declared.join("farmd-result.json")).unwrap(),
+            "live attempt\n",
+            "a pre-declaration refusal wrote into a declared scratch"
+        );
+        let control = torn("undeclared-torn", "job-000006");
+        let (rc, _, why, _) = ask(&control);
+        // A torn transfer names no job, so the refusal is the log
+        // and the explicit nothing-spawned marker at 1.
+        assert_eq!(rc, 1, "{why}");
+        assert!(
+            std::fs::read_to_string(control.join("farmd-job.log"))
+                .unwrap()
+                .contains(&why),
+            "the control wrote nothing"
+        );
+        assert!(control.join("farmd-nothing-spawned").exists());
     }
 
     #[test]
