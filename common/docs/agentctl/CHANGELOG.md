@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-21
+
+### Added
+
+- Strict disk invariants gate created agents, with slotted headless lanes allowed now that slots exist for them.
+
 ## [0.47.7] - 2026-12-21
 
 ### Fixed
