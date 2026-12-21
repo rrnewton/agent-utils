@@ -122,30 +122,58 @@ pub(super) const WRKSLOTS_BIN_KEY: &str = "wrkslots_bin";
 /// happens to keep under the same name. Only an absolute UTF-8 path
 /// with no NUL counts, which is the only thing start writes.
 fn recorded_wrkslots(record: &AgentRecord) -> Result<Option<PathBuf>> {
-    let Some(value) = record
-        .extra
-        .get("headless")
-        .and_then(|spec| spec.get(WRKSLOTS_BIN_KEY))
-    else {
+    recorded_wrkslots_spec(&record.name, record.extra.get("headless"))
+}
+
+/// [`recorded_wrkslots`] on the raw wrapper spec, for restore, which
+/// reads slot fields from the record file before any manager stands.
+fn recorded_wrkslots_spec(name: &str, spec: Option<&Value>) -> Result<Option<PathBuf>> {
+    let Some(value) = spec.and_then(|spec| spec.get(WRKSLOTS_BIN_KEY)) else {
         return Ok(None);
     };
     let Some(value) = value.as_str() else {
         return Err(fail(format!(
-            "headless agent {:?} records a {WRKSLOTS_BIN_KEY} that isn't a string ({value}); \
-             refusing to guess its slot manager — fix the record or start the lane again",
-            record.name
+            "headless agent {name:?} records a {WRKSLOTS_BIN_KEY} that isn't a string ({value}); \
+             refusing to guess its slot manager — fix the record or start the lane again"
         )));
     };
     let path = PathBuf::from(value);
     if !path.is_absolute() || value.contains('\0') {
         return Err(fail(format!(
-            "headless agent {:?} records {WRKSLOTS_BIN_KEY} {value:?}, which isn't an \
+            "headless agent {name:?} records {WRKSLOTS_BIN_KEY} {value:?}, which isn't an \
              absolute path without a NUL; refusing to guess its slot manager — fix the \
-             record or start the lane again",
-            record.name
+             record or start the lane again"
         )));
     }
     Ok(Some(path))
+}
+
+/// The slot manager one record settles on (#3328 review): a headless
+/// lane takes a caller-named manager first — a nonempty
+/// `AGENTCTL_WRKSLOTS_BIN` settles the question even when it resolves
+/// to nothing — then the pin on its record, refusing a hand-edited
+/// pin rather than asking a manager that might keep a different slot
+/// under this name. Everything else takes `project`, which stays
+/// uncalled while the record answers, so a bare variable isn't warned
+/// about twice. Restore passes the registry-wide manager it already
+/// resolved as that fallback; a record-based command resolves the
+/// project itself. Either way the fallback is only a fallback, since
+/// a shell-only lane's pin may be the only manager there is.
+pub(crate) fn slot_manager_for_record(
+    name: &str,
+    headless: bool,
+    spec: Option<&Value>,
+    project: impl FnOnce() -> Option<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    if headless {
+        if std::env::var_os(WRKSLOTS_BIN_ENV).is_some_and(|value| !value.is_empty()) {
+            return Ok(wrkslots_executable());
+        }
+        if let Some(pinned) = recorded_wrkslots_spec(name, spec)? {
+            return Ok(Some(pinned));
+        }
+    }
+    Ok(project())
 }
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
@@ -215,7 +243,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// The slot manager a record-based command asks about `record`'s
     /// slot: a stop's judgement, the live-owner plan, `rebind-slot`,
-    /// and a slot recycle.
+    /// and a slot recycle. Restore's slot phase settles each record
+    /// through the same [`slot_manager_for_record`], with the
+    /// registry-wide manager it resolved as the fallback.
     ///
     /// A headless lane answers through its recorded pin, as its
     /// launches do (#3328 review): resolving the project instead
@@ -235,15 +265,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
     ) -> Result<Option<PathBuf>> {
-        if record.is_headless() {
-            if std::env::var_os(WRKSLOTS_BIN_ENV).is_some_and(|value| !value.is_empty()) {
-                return Ok(wrkslots_executable());
-            }
-            if let Some(pinned) = recorded_wrkslots(record)? {
-                return Ok(Some(pinned));
-            }
-        }
-        Ok(project_wrkslots(&self.registry))
+        slot_manager_for_record(
+            &record.name,
+            record.is_headless(),
+            record.extra.get("headless"),
+            || project_wrkslots(&self.registry),
+        )
     }
 
     /// Re-prove `record`'s slot through the slot manager, or `None` when

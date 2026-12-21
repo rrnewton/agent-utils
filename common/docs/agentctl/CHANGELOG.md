@@ -7,6 +7,38 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.4] - 2026-12-21
+
+### Fixed
+
+- Restore's slot phase asks each lane's own manager
+  (#3328 headless-slot-box, review fixes). Restore took one
+  registry-wide manager, and so did the watch, restore-teams and
+  the team driver behind it, so a lane whose record pinned the
+  only manager there is got no remount, no reboot hold and no
+  transfer. The revive itself already proved the slot through the
+  pin, but the hold exists for the window before that revive, when
+  cleanup can retire a dead lane's slot, and `slot_holds` was
+  simply empty there.
+- Records settle their managers one by one now, through the same
+  resolver a stop uses: a caller-named manager, then the pin, then
+  the registry's as a fallback alone. Remounts and Eden restarts
+  group by project and manager together, and a lane's bind evidence
+  is the check its own manager ran, so a mixed registry never
+  merges two managers' slots or answers one lane from another
+  manager's registry. `slot_images_by_project` carries one row per
+  check, naming its `wrkslots`, while `slot_images` keeps the
+  restore project's first row and a dry run still lists projects
+  alone. A hand-edited pin refuses its lane by name in every row
+  instead of falling through, and a lane that settled on nobody
+  says so in its hold row rather than vanishing from it.
+- The watch's slot-image duty reaches the pin too. Its cadence used
+  to be spelled by clearing the manager between passes, which made
+  "not this pass" and "the registry resolved none" the same value;
+  the cadence travels as itself now, several checks get findings of
+  their own so one project's failure can't silence another's, and a
+  lone check keeps the subject alerts have always keyed on.
+
 ## [0.47.3] - 2026-12-21
 
 ### Fixed
