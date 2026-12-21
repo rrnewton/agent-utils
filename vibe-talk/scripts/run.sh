@@ -255,6 +255,10 @@ OPTIONAL_VARS=(
     VIBE_TALK_APP_SHORT_NAME
     VIBE_TALK_SKIP_STARTUP_PROBE
     VIBE_TALK_STORAGE_PATH
+    VIBE_TALK_CONFIG_OVERLAY
+    AGY_CONFIG_DIR
+    CLAUDE_CONFIG_DIR
+    CODEX_HOME
     RUST_LOG
 )
 # Settings for this launcher itself (not for the server). They may be set in the same config file.
@@ -272,6 +276,8 @@ LAUNCHER_VARS=(
     VIBE_TALK_TUNNEL_CONFIG
     VIBE_TALK_ENGINE
     VIBE_TALK_DATA_DIR
+    VIBE_TALK_OVERLAY_HOST_FILE
+    VIBE_TALK_EXTRA_MOUNTS
 )
 
 CONFIG_FILE=""
@@ -1686,6 +1692,24 @@ fi
 CONTAINER_UID=10001
 CONTAINER_GID=10001
 mount_args=(-v "${DATA_DIR}:${CONTAINER_DATA_DIR}:Z")
+# Optional host config overlay file (mounted read-only at /etc/vibe-talk/overlay.toml).
+if [ -n "${VIBE_TALK_OVERLAY_HOST_FILE:-}" ]; then
+    [ -f "$VIBE_TALK_OVERLAY_HOST_FILE" ] || die "VIBE_TALK_OVERLAY_HOST_FILE does not exist: $VIBE_TALK_OVERLAY_HOST_FILE"
+    mount_args+=(-v "${VIBE_TALK_OVERLAY_HOST_FILE}:/etc/vibe-talk/overlay.toml:ro,Z")
+    if [ -z "${VIBE_TALK_CONFIG_OVERLAY:-}" ]; then
+        VIBE_TALK_CONFIG_OVERLAY="/etc/vibe-talk/overlay.toml"
+    fi
+fi
+# Optional semicolon-separated bind-mount specs (e.g. CLI binaries :ro,Z and individual
+# credential files :rw,Z for token refresh).
+if [ -n "${VIBE_TALK_EXTRA_MOUNTS:-}" ]; then
+    IFS=';' read -r -a _extra_mounts <<< "$VIBE_TALK_EXTRA_MOUNTS"
+    for _spec in "${_extra_mounts[@]}"; do
+        [ -n "$_spec" ] || continue
+        mount_args+=(-v "$_spec")
+    done
+    unset _extra_mounts _spec
+fi
 ROOTLESS="$("$ENGINE" info --format '{{.Host.Security.Rootless}}' 2>/dev/null || true)"
 if [ "$ROOTLESS" = "true" ]; then
     mount_args+=("--userns=keep-id:uid=${CONTAINER_UID},gid=${CONTAINER_GID}")
