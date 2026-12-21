@@ -2,34 +2,42 @@
 #
 # Copy this file to your host config directory (e.g. ~/.config/vibe-talk/summaries-overlay.toml),
 # reorder [[summaries.llm.backends]] to prefer whichever subscription currently has the most
-# headroom, and enable it in ~/.config/vibe-talk/env via `VIBE_TALK_OVERLAY_HOST_FILE` and
-# `VIBE_TALK_EXTRA_MOUNTS` (supported directly by `vibe-talk/scripts/run.sh`).
+# headroom, and enable it in ~/.config/vibe-talk/env via `VIBE_TALK_OVERLAY_HOST_FILE`,
+# `VIBE_TALK_CLAUDE_CONFIG_DIR`, `VIBE_TALK_CODEX_HOME`, and `VIBE_TALK_EXTRA_MOUNTS`
+# (supported directly by `vibe-talk/scripts/run.sh`).
 #
 # An overlay that defines `[summaries.llm]` replaces any `[summaries.llm]` section in the base
 # config whole.
 #
-# Container mount policy (least privilege + atomic token refresh):
+# Container mount policy (least privilege + rotating OAuth token safety):
 #   1. Overlay TOML: mounted `:ro,Z` at `/etc/vibe-talk/overlay.toml` automatically when
 #      `VIBE_TALK_OVERLAY_HOST_FILE` is set in `~/.config/vibe-talk/env`.
-#   2. CLI binaries: bind-mount ONLY the executables `:ro,Z` (read-only):
-#        $(command -v claude):/usr/local/bin/claude:ro,Z
-#        $(command -v codex):/usr/local/bin/codex:ro,Z
-#   3. Narrow dedicated credential directories (`:rw,Z`) — NEVER bind-mount whole `~/.claude` or
-#      `~/.codex` (which contain session histories and settings), and DO NOT single-file bind-mount
-#      `.credentials.json` or `auth.json` directly because OAuth token refresh uses atomic
-#      write-temp-then-rename (`rename(2)` returns `EBUSY` on a single-file bind mount).
-#      Instead, stage ONLY the credential file into a dedicated 0700 directory per harness:
+#   2. CLI binaries: bind-mount ONLY the resolved self-contained ELF executables `:ro,Z`
+#      (read-only). Resolve symlinks first and verify with `file` — wrapper scripts or
+#      Node/Python shims will NOT execute inside the `debian-slim` container image:
+#        CLAUDE_BIN=$(readlink -f "$(command -v claude)") && file "$CLAUDE_BIN"
+#        CODEX_BIN=$(readlink -f "$(command -v codex)") && file "$CODEX_BIN"
+#        # Mount as: ${CLAUDE_BIN}:/usr/local/bin/claude:ro,Z
+#        #           ${CODEX_BIN}:/usr/local/bin/codex:ro,Z
+#   3. Dedicated narrow credential directories (`:rw,Z`) with DEDICATED logins — NEVER bind-mount
+#      whole `~/.claude` or `~/.codex` (which contain session histories and settings), NEVER
+#      single-file bind-mount `.credentials.json` / `auth.json` (atomic write-temp-then-rename
+#      OAuth token refresh returns `EBUSY` on a single-file bind mount), and NEVER copy host
+#      `.credentials.json` or `auth.json` into the staged directories (copying forks rotating
+#      OAuth refresh tokens, breaking either summaries or the host login on the first refresh).
+#      Instead, create dedicated 0700 directories and run a dedicated login into each:
 #        install -d -m 0700 ~/.config/vibe-talk/creds/claude ~/.config/vibe-talk/creds/codex
-#        install -m 0600 ~/.claude/.credentials.json ~/.config/vibe-talk/creds/claude/.credentials.json
-#        install -m 0600 ~/.codex/auth.json ~/.config/vibe-talk/creds/codex/auth.json
-#      Then mount those two narrow directories `:rw,Z` and point `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
-#      at them inside the container.
+#        CLAUDE_CONFIG_DIR=~/.config/vibe-talk/creds/claude claude login
+#        CODEX_HOME=~/.config/vibe-talk/creds/codex codex login
+#      Then mount those two narrow directories `:rw,Z` and set the launcher-specific
+#      `VIBE_TALK_CLAUDE_CONFIG_DIR` / `VIBE_TALK_CODEX_HOME` variables (never ambient
+#      `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, which would be overridden by the caller's shell).
 #
 # Example `~/.config/vibe-talk/env` additions (consumed by `vibe-talk/scripts/run.sh`):
 #   VIBE_TALK_OVERLAY_HOST_FILE=/home/<user>/.config/vibe-talk/summaries-overlay.toml
-#   CLAUDE_CONFIG_DIR=/run/vibe-talk-creds/claude
-#   CODEX_HOME=/run/vibe-talk-creds/codex
-#   VIBE_TALK_EXTRA_MOUNTS="/usr/local/bin/claude:/usr/local/bin/claude:ro,Z;/usr/local/bin/codex:/usr/local/bin/codex:ro,Z;/home/<user>/.config/vibe-talk/creds/claude:/run/vibe-talk-creds/claude:rw,Z;/home/<user>/.config/vibe-talk/creds/codex:/run/vibe-talk-creds/codex:rw,Z"
+#   VIBE_TALK_CLAUDE_CONFIG_DIR=/run/vibe-talk-creds/claude
+#   VIBE_TALK_CODEX_HOME=/run/vibe-talk-creds/codex
+#   VIBE_TALK_EXTRA_MOUNTS="/path/to/real/claude-elf:/usr/local/bin/claude:ro,Z;/path/to/real/codex-elf:/usr/local/bin/codex:ro,Z;/home/<user>/.config/vibe-talk/creds/claude:/run/vibe-talk-creds/claude:rw,Z;/home/<user>/.config/vibe-talk/creds/codex:/run/vibe-talk-creds/codex:rw,Z"
 #
 # Verification after deploy:
 #   1. Startup logs should print:
@@ -42,7 +50,7 @@
 [summaries.llm]
 # Backoff used when a backend fails and no exhausted-meter reset timestamp is available from agent-usage.
 fallback_cooldown_seconds = 300
-# Client-side rate limit enforced across all warm-session turns.
+# Client-side rate limit inherited by each backend entry unless overridden per entry.
 requests_per_minute = 15
 burst = 3
 # Warm session pool settings inherited by each backend entry unless overridden per entry.

@@ -256,9 +256,6 @@ OPTIONAL_VARS=(
     VIBE_TALK_SKIP_STARTUP_PROBE
     VIBE_TALK_STORAGE_PATH
     VIBE_TALK_CONFIG_OVERLAY
-    AGY_CONFIG_DIR
-    CLAUDE_CONFIG_DIR
-    CODEX_HOME
     RUST_LOG
 )
 # Settings for this launcher itself (not for the server). They may be set in the same config file.
@@ -278,6 +275,8 @@ LAUNCHER_VARS=(
     VIBE_TALK_DATA_DIR
     VIBE_TALK_OVERLAY_HOST_FILE
     VIBE_TALK_EXTRA_MOUNTS
+    VIBE_TALK_CLAUDE_CONFIG_DIR
+    VIBE_TALK_CODEX_HOME
 )
 
 CONFIG_FILE=""
@@ -1700,8 +1699,8 @@ if [ -n "${VIBE_TALK_OVERLAY_HOST_FILE:-}" ]; then
         VIBE_TALK_CONFIG_OVERLAY="/etc/vibe-talk/overlay.toml"
     fi
 fi
-# Optional semicolon-separated bind-mount specs (e.g. CLI binaries :ro,Z and individual
-# credential files :rw,Z for token refresh).
+# Optional semicolon-separated bind-mount specs (e.g. resolved ELF CLI binaries :ro,Z and narrow
+# dedicated credential directories :rw,Z for atomic OAuth token refresh).
 if [ -n "${VIBE_TALK_EXTRA_MOUNTS:-}" ]; then
     IFS=';' read -r -a _extra_mounts <<< "$VIBE_TALK_EXTRA_MOUNTS"
     for _spec in "${_extra_mounts[@]}"; do
@@ -1750,6 +1749,16 @@ for var in "${REQUIRED_VARS[@]}" "${OPTIONAL_VARS[@]}"; do
     export "${var?}"
     run_args+=(-e "$var")
 done
+# Map launcher-specific container credential-dir vars into the CLI env vars inside the container
+# so ambient host CLAUDE_CONFIG_DIR / CODEX_HOME never override ~/.config/vibe-talk/env.
+if [ -n "${VIBE_TALK_CLAUDE_CONFIG_DIR:-}" ]; then
+    export CLAUDE_CONFIG_DIR="$VIBE_TALK_CLAUDE_CONFIG_DIR"
+    run_args+=(-e CLAUDE_CONFIG_DIR)
+fi
+if [ -n "${VIBE_TALK_CODEX_HOME:-}" ]; then
+    export CODEX_HOME="$VIBE_TALK_CODEX_HOME"
+    run_args+=(-e CODEX_HOME)
+fi
 run_args+=("$IMAGE_REF")
 
 step "Running $IMAGE_REF as '$CONTAINER_NAME' on ${HOST_ADDR}:${HOST_PORT} (detached, restart=$RESTART_POLICY)"
