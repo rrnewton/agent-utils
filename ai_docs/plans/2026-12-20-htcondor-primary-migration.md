@@ -27,8 +27,8 @@ What operators, workers, trays, dashboards, and submitters actually use from
 | **Worker registration & presence** | Worker `claim` heartbeat -> `workers/<id>.json` | **Implemented** (`condor_status` startd ads + `pool-check` + `STARTD_CRON` capacity ad) | Startd ClassAds (`FarmNode`, `FarmDataTier`, `FarmProfiles`, `FarmReadyProfiles`, `FarmVetoed`, `LastHeardFrom`) authenticated via per-node `IDTOKENS` (`ADVERTISE_STARTD, ADVERTISE_MASTER` only; explicit `DENY_READ`). |
 | **Desktop presence, GPU, & Full/Light/Pause budget** | Tray writes `presence.json` (`farmd/presence/v1`); worker scales advertised CPU/RAM/GPU (100% idle, 50% active/Light, 0% Paused) and sets `vetoed` | **Gap (partial)**: `capacity-ad` emits `FarmVetoed` + governor band, not yet tray `presence.json` budget/GPU | Extend `farmd htcondor capacity-ad` (`STARTD_CRON`, 15 s cadence) to read `presence.json` + GPU VRAM and publish `FarmMode`, `FarmPresence`, `FarmBudgetPercent`, `FarmBudgetReason`, `FarmTotalGPUMemoryBytes`, `FarmFreeGPUMemoryBytes`, `FarmVetoed`. Startd `START` / `SUSPEND` / `PREEMPT` expressions honor them directly (see Section 2). |
 | **Health, tray, & dashboard** (`health`, `worker-jobs`, `job-log`) | `server.rs` HTTP `/farm-api/v1/wire` -> `health` + `worker-jobs` + `get-log` | **Partial**: `HtCondorScheduler::health_snapshot` works locally via `--backend-config`; WAN HTTPS `/farm-api/v1/*` currently wraps only reference `server.rs` | Run a thin **coordinator API gateway** (same `/farm-api/v1/{challenge,redeem,wire,releases}` HTTPS contract + pinned Ed25519 key + client tokens) backed by `dyn Scheduler` (`HtCondorScheduler`), so Windows/Linux trays, dashboards, and `farmd1_` pairing codes work unchanged over WAN HTTPS! |
-| **Queue-starvation health (`#423`)** | Not yet implemented | Not yet implemented | Add `Scheduler::queue_health()` (`farmd status --queue-health`, JSON) reporting runnable queued slot-hours (excluding DAG-blocked/waiting nodes), running jobs, idle claimable slots, and online capacity. Implement on `HtCondorScheduler` first. |
-| **Inter-job dependencies (`#424`)** | Not implemented (deprecated on reference) | Not yet implemented | Add `Scheduler::submit_graph(manifest)` validating acyclicity at submit, lowering nodes to `.sub` files + edges to a `.dag` (`PARENT a CHILD b`, `RETRY`, `VARS`), submitting via `condor_submit_dag`, and reading DAGMan `.dagman.out` / `condor_q` for `waiting` vs `blocked (parent failed)` states. |
+| **Queue-starvation health (`#423`)** | Not yet implemented | **Implemented & proven live** (`farmd status --queue-health`, `farmd/queue-health/v1`) | Implemented on `HtCondorScheduler`: reports runnable queued slot-hours (excluding DAG-blocked/waiting nodes), running jobs, idle claimable slots, online capacity, and `OK`/`WARN`/`ALERT` grades. |
+| **Inter-job dependencies (`#424`)** | Not implemented (deprecated on reference) | **Implemented & proven live** (`farmd submit --graph`, `farmd status --graph`) | Validates acyclicity at submit, lowers nodes to `.sub` + edges to `.dag` (`PARENT a CHILD b`, `RETRY`, `VARS`), submits via `condor_submit_dag`, and reconciles active DAG node jobs live into `waiting` / `queued` / `running` / `succeeded` / `failed` / `blocked`. |
 | **Signed self-update (`releases`)** | `server.rs` serves signed `/farm-api/v1/releases` + wire `releases`; worker/tray verify Ed25519 + SHA-256 and swap atomically | **Needs HTCondor separation** (see Section 3) | Keep signed `/farm-api/v1/releases` on the coordinator API gateway for host `farmd` binaries (trays + host `farmd htcondor launcher`); keep HTCondor container images digest-pinned and upgraded separately. |
 
 ---
@@ -97,16 +97,25 @@ Under HTCondor there are two distinct artifacts on each execute host:
 ## 4. Phased Migration Plan & Test Pool Bring-Up
 
 1. **Step 1 — Inventory & Mapping (this document)**: complete.
-2. **Step 2 — Disposable Test Pool (no live farm changes)**:
-   - Stand up a two-container Podman HTCondor test pool using digest-pinned
-     `htcondor` (`26.1.0-el9`, `sha256:73f9350b698a73aa5a2fbed9a9410b2c9dcdab1adf8769d0a3908100e59cb2b9`)
-     with separate central-manager/schedd and startd containers, IDTOKENS
-     (keyless execute node), host `farmd htcondor launcher`, and `capacity-ad`
-     reading a fixture `presence.json`.
-   - Prove: (a) `farmd htcondor pool-check` green, (b) submit + collect a
-     sibling container job, (c) `FarmBudgetPercent` drops from 100% -> 50% -> 0%
-     as `presence.json` switches idle -> active -> paused, (d) `farmd health`
-     reports the exact same tray/dashboard states as the reference backend.
+2. **Step 2 — Disposable Test Pool (no live farm changes) — DONE (2026-12-20, `0.50.1` + `0.52.1`)**:
+   - Stood up a local loopback two-container Podman HTCondor 26.1.0 pool
+     (`srv1` + `ep1`, digest-pinned `htcondor` image, IDTOKENS keyless execute
+     node, host `farmd htcondor launcher` inside a `Delegate=yes` systemd user
+     scope, `capacity-ad` reading `presence.json`) from unmodified
+     `farmd htcondor pool-templates`.
+   - Verified live:
+     - `farmd htcondor pool-check` reached `{"ready": true}` in 4 s (`ep1`
+       `data_tier: internal`, `reasons: []`).
+     - 3-stage happy DAG (`p1` + `p2` -> `consumer` -> `eval`, `graph-000001`):
+       `p1`/`p2` ran in parallel while `consumer`/`eval` stayed `waiting`, then
+       `consumer` ran and succeeded, then `eval` ran and succeeded (`all succeeded`).
+     - Failed-parent DAG (`bad_parent` -> `blocked_child`, `graph-000002`):
+       `bad_parent` failed and `blocked_child` transitioned cleanly to `blocked`.
+     - `farmd status --queue-health` reported `grade: "ALERT"`,
+       `queued_blocked: 1`, `queued_runnable: 0`,
+       `reasons: ["only-blocked-jobs", "queued-below-alert-threshold"]`.
+   - All temporary pool state and containers torn down; HTCondor remains
+     strictly off the public internet until Section 5 passes.
 3. **Step 3 — Coordinator HTTPS Gateway over `dyn Scheduler` + Queue Health (`#423`)**:
    - Wire `/farm-api/v1/{challenge,redeem,wire,releases}` to `HtCondorScheduler`
      so existing Windows/Linux trays and dashboards connect seamlessly.

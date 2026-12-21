@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.52.1] - 2026-12-20
+
+### Fixed
+
+- Reconciled active DAG node jobs inside `HtCondorScheduler::graph_status` (`farmd status --graph`) by fetching `condor_q` ads for non-terminal graph nodes (adopting DAGMan-submitted clusters via `FarmdJobId`) before resolving node states (`#425 htcondor-primary-backend`, `#424 farmd-dagman-dependencies`). Proven end-to-end on a live local loopback HTCondor 26.1.0 + rootless Podman pool (3-stage happy DAG `p1+p2 -> consumer -> eval` all succeeded; failed-parent DAG reached `bad_parent=failed, blocked_child=blocked`; `status --queue-health` graded `ALERT` with `only-blocked-jobs`).
+
 ## [0.52.0] - 2026-12-20
 
 ### Added

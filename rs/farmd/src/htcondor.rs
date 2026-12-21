@@ -4045,7 +4045,26 @@ impl Scheduler for HtCondorScheduler {
             .into_iter()
             .find(|g| g.id == graph_id && g.submitter == self.cfg.submitter)
             .ok_or_else(|| format!("unknown-graph: {graph_id}"))?;
-        let records = self.records()?;
+        let node_job_ids: std::collections::BTreeSet<&str> =
+            g.nodes.iter().map(|n| n.job_id.as_str()).collect();
+        let snapshot = self.records()?;
+        let active: Vec<&Record> = snapshot
+            .iter()
+            .filter(|r| node_job_ids.contains(r.job.id.as_str()) && !r.job.terminal())
+            .collect();
+        let fetched = if active.is_empty() {
+            ScheddAds::default()
+        } else {
+            self.fetch_ads(&active)?
+        };
+        let _lock = self.lock()?;
+        let mut records = self.records()?;
+        for rec in &mut records {
+            if node_job_ids.contains(rec.job.id.as_str()) && !rec.job.terminal() {
+                let _ = self.reconcile(rec, &fetched)?;
+            }
+        }
+        drop(_lock);
         let job_states: BTreeMap<String, String> = records
             .into_iter()
             .map(|r| (r.job.id, r.job.state))
