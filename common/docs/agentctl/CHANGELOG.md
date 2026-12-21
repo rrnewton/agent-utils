@@ -7,6 +7,57 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-21
+
+### Changed
+
+- The commands a lane types all day keep the top level, and the rest
+  move under `agentctl adv` in five groups, with every old spelling kept
+  as a hidden alias so nothing that calls agentctl broke
+  (#3351 agentctl-cli-slice2).
+  Delivery evidence, naming internals, operations, recovery and chat
+  administration are the groups slice 1's help already taught, moved
+  rather than reclassified: the Rust top level goes from 87 visible
+  commands to 51 including `adv`, 30 chat verbs join the 37 top-level
+  ones, and `chat` keeps the reply loop — `reply`, `sent`, `thread` and
+  the reads around them — because the caller grep says those are everyday
+  verbs, whatever the plan's shorter list said. A family moves intact, so
+  bare `adv ops tabs --dry-run` is still the listing, `services` keeps its
+  own globals after `services`, and `chat alarm` keeps its positional
+  verbs. Python isn't a mirror and doesn't pretend to be: it moves 18
+  registered top-level commands and five chat verbs, its listings name
+  only what it registers, the four names it refuses by name without
+  registering (`pacing`, `tabs`, `services`, `team`) refuse identically
+  under `adv`, and the names it doesn't know gain no stubs. One tier
+  table per edition drives a prescan, the listings and prefix matching,
+  which is what makes the alias guarantee trivially true instead of
+  something to prove verb by verb; a table test holds the top level, the
+  groups and the chat split against each parser, so the next command
+  can't land in no tier.
+  Prefixes work inside `adv` and nowhere else, per level and with an exact
+  name always winning, since `watch`, `migrate`, `restore` and `grant`
+  all prefix siblings; an ambiguous prefix lists its candidates and exits
+  2 rather than guessing. An alias prints nothing extra on stdout, ever,
+  and its deprecation note reaches stderr only when stderr is a terminal.
+  Globals stand before `adv` or after the full verb, with an option in the
+  middle refused as a usage error rather than run from the wrong registry.
+  Output didn't change anywhere: defaults stay byte-identical, `--json`
+  schemas and exit codes keep their meanings, and an error document still
+  names the canonical verb. Rendered units, bridge prompts and printed
+  exact commands keep the old spelling for this cycle, because a unit
+  outlives a binary upgrade and a queued prompt may meet an older binary;
+  the readers of somebody else's command line learned both forms in the
+  same change instead — services discovery (a bridge's legacy `--state`
+  included), the lock holder's canonical verb, the lean hook's exact
+  full-name equivalents and no prefixes, and the cross guard, where a
+  miss would have been a hermeticity hole rather than a missing name.
+  Hidden protocol didn't move, `history` stayed with `tree` and `tail`
+  because a session lineage isn't delivery evidence, and the harness
+  verbs' help lines now name the harness or mode they apply to, with tests
+  pinning the wrong-harness refusals. Alias removal, sugar verbs, a
+  human-readable default, new Python stubs and any state or schema change
+  stay later decisions.
+
 ## [0.44.0] - 2026-12-21
 
 ### Added

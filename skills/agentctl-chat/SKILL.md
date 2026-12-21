@@ -5,14 +5,14 @@ description: Answer chat requests that the agentctl chat bridge types into your 
 
 # agentctl chat bridge: answering requests
 
-The bridge (`agentctl chat run`) types each chat message from an allowed sender
+The bridge (`agentctl adv chat run`) types each chat message from an allowed sender
 into the coordinator's pane as a request prompt, and sends your replies back to
 the chat thread. The original `allowed_senders` are permanent owners. Other
-senders need an unexpired grant created by `agentctl chat grant --bridge-state
+senders need an unexpired grant created by `agentctl adv chat grant --bridge-state
 DIR SENDER --for DURATION`; `--all-members` grants the channel's explicitly
 enumerated current members, and never future joiners. Every grant needs a
 lifetime such as `30m`, `12h` or `7d`, within the configurable maximum (30 days
-by default). `chat grants` lists active and expired grants and `chat revoke`
+by default). `adv chat grants` lists active and expired grants and `adv chat revoke`
 removes a temporary grant. A running bridge applies these changes without a
 restart; permanent owners remain allowed.
 
@@ -47,6 +47,15 @@ For the compiled bridge, use the installed command as the authority:
 - `agentctl chat sent ID`
 - `agentctl chat thread ID --last 20`
 - `agentctl chat userguide`
+
+That reply loop didn't move when chat administration went under
+`agentctl adv chat` in 0.45.0, so this skill mostly stands as it was. The
+bridge's own lifecycle and repairs are the `adv chat` verbs — grants,
+`health`, `open-thread`, the binding commands, `repoint` — and bare
+`agentctl adv chat` lists them; their old `chat <verb>` spellings remain
+hidden aliases, which is why a prompt or an alarm a bridge printed still
+works exactly as printed. Run printed commands as printed, and spell new
+ones in full, never as a prefix.
 
 ## When the prompt gives only the command
 
@@ -186,7 +195,7 @@ registry's lineage and managed-by data) plus your own notes for nicknames
 and ask the owner when two agents fit. Then run it yourself:
 
 ```sh
-agentctl chat open-thread --bridge-state <DIR> --agent <NAME> --text "<the owner's own words>"
+agentctl adv chat open-thread --bridge-state <DIR> --agent <NAME> --text "<the owner's own words>"
 ```
 
 It posts the owner's words as the root message in the bridge's channel,
@@ -198,7 +207,7 @@ with the `agentctl read NAME` and `agentctl chat thread` commands for
 catching up. An agent has at most one live direct thread, and an
 agent-run open never displaces one: if the agent already has an active
 binding the command refuses, posts nothing, and lists the binding with
-the exact `agentctl chat unbind` command (`agentctl chat bindings NAME`
+the exact `agentctl chat unbind` command (`agentctl adv chat bindings NAME`
 checks first). End a binding only if the user asked you to end it or
 move the conversation, then open again; otherwise tell the owner which
 thread already holds the agent. Only the owner's own paths (`!@NAME`, a
@@ -213,13 +222,13 @@ filling in the resolved name and their words: `!@NAME <text>`.
 When one existing thread's agent is missing, stopped, renamed,
 name-only, or ended, or the thread was never bound, do not edit a
 binding row by hand and do not open a replacement thread to work
-around it. Check `agentctl chat binding-health --bridge-state <DIR>`,
+around it. Check `agentctl adv chat binding-health --bridge-state <DIR>`,
 then dry-run the repair, then apply it, then check fresh binding
 health:
 
 ```sh
-agentctl --registry <REG> chat rebind-thread --bridge-state <DIR> --thread <THREAD> --agent <NAME> --dry-run
-agentctl --registry <REG> chat rebind-thread --bridge-state <DIR> --thread <THREAD> --agent <NAME>
+agentctl --registry <REG> adv chat rebind-thread --bridge-state <DIR> --thread <THREAD> --agent <NAME> --dry-run
+agentctl --registry <REG> adv chat rebind-thread --bridge-state <DIR> --thread <THREAD> --agent <NAME>
 ```
 
 The dry run writes, withdraws, wakes, and posts nothing, and its
@@ -240,7 +249,7 @@ provably, typed work stays delivered, and uncertain work stays
 uncertain and listed, never typed again or dropped. Exit 75 means the
 recorded operation is still pending; rerun the same arguments to join
 it rather than starting a different repair, and remember a rerun
-after completion is a new operation. Use `chat repoint` instead when
+after completion is a new operation. Use `adv chat repoint` instead when
 the bridge target or every unbound request must move. The command
 moves no tab.
 

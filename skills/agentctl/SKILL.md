@@ -54,10 +54,20 @@ agentctl finds the project's `.agentctl` by walking up from the working
 directory, and `-C DIR` before the command changes directory first, as
 `git -C` does, so you rarely spell `--registry` (keep spelling it where a
 wrong registry would be dangerous, and in units). `agentctl --help` groups
-the verbs by job. The core reads keep their default JSON, which scripts
+the daily verbs by job, and the rest sit under `agentctl adv` in five
+groups — `delivery` (receipts, prompts, requests), `session` (naming
+internals), `ops` (watchers, tabs, services, units), `recovery` (restore
+and the team driver) and `chat` (bridge administration; the reply loop,
+`chat reply`/`sent`/`thread`, stayed at the top). Bare `agentctl adv`
+lists the groups and a bare group lists only the verbs that edition
+registers, so ask it rather than guessing where a verb went. The old
+spellings are hidden aliases, quiet on stdout, which is why units,
+timers and printed exact commands still spell them the old way; you spell
+the full `adv` form, never a prefix, since prefixes inside `adv` are for
+a person at a terminal and the lean hook allows only exact full names.
+The core reads keep their default JSON, which scripts
 parse, and `--json` on `list`, `status`, `doctor`, `profiles`,
-`capabilities` or `read` asks for the versioned document instead; spell
-commands in full either way.
+`capabilities` or `read` asks for the versioned document instead.
 
 Use the installed command as the authority:
 
@@ -83,7 +93,7 @@ Use the installed command as the authority:
   blocking send that the harness can move to its background and leave counted as running after it
   has ended (#2045 agentctl-muse-phantom-background-send). Use the blocking form above when you
   need delivery proof in this turn. Its JSON names the recipient (`agent`, `pane`) and the
-  `receipt` command; `agentctl receipt NAME ID` later says delivered, pending, failed (with
+  `receipt` command (printed in the old spelling, as printed commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, failed (with
   `reached_pane`: `yes` never resend, `no` resend) or set aside, and the watcher tells you once if
   it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
   no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
@@ -137,11 +147,11 @@ Use the installed command as the authority:
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
   like, so `watch-agents` can tell activity from progress)
 - `agentctl read NAME --lines 500`
-- `agentctl prompts NAME` (reveal a collapsed question for inspection; never select or submit)
-- `agentctl answer NAME --option N` or `--text TEXT` (recognized forms only)
+- `agentctl adv delivery prompts NAME` (reveal a collapsed question for inspection; never select or submit)
+- `agentctl adv delivery answer NAME --option N` or `--text TEXT` (recognized forms only)
 - `agentctl move NAME`
-- `agentctl tabs enable` (turn tab gardening on for the registry: dry run first, keeper by
-  default, `--timer` fallback, verified before it reports success; `agentctl tabs check` proves
+- `agentctl adv ops tabs enable` (turn tab gardening on for the registry: dry run first, keeper by
+  default, `--timer` fallback, verified before it reports success; `agentctl adv ops tabs check` proves
   the tab invariants read-only, and `status`/`list` carry the `tab_hygiene` state — when they warn
   it is off, run `tabs enable`)
 - `agentctl userguide`

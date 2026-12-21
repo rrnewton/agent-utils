@@ -131,7 +131,7 @@ Differences from Herdr to know before relying on them:
 ### Rust subscription plugin discovery
 
 The Rust command inspects `~/.agentctl/plugins/` when `agentctl capabilities`,
-`chat init`, or `chat run` needs plugin inventory. Ordinary session-control
+`adv chat init`, or `adv chat run` needs plugin inventory. Ordinary session-control
 commands do not scan the plugin directory. This installation provides the
 protocol, safe discovery, process supervision, and durable subscription host;
 it does not provide a provider executable. Set `AGENTCTL_HOME` to an absolute
@@ -221,7 +221,7 @@ cannot self-authorize access to unrelated API keys. Provider credentials belong
 to an explicit host-controlled mechanism or to the provider's ambient user
 credential service.
 
-The Rust `chat run` host connects the returned process supervisor with explicit
+The Rust `adv chat run` host connects the returned process supervisor with explicit
 Hello, Start, Commit, Close, and shutdown-grace deadlines. Blocking protocol I/O
 runs on an owned worker. Before Hello begins, the host publishes the selected
 generation's complete shutdown budget. After Hello, it installs the separately
@@ -255,7 +255,7 @@ auto-reaper makes status ownership unsafe. The process
 group is a cleanup boundary for trusted same-user plugins, not security
 containment—a malicious plugin can escape it with `setsid`. Untrusted plugins
 need a launcher-owned sandbox or cgroup. The Rust CLI exposes this runtime as
-`chat init`, `chat status`, `chat inspect`, `chat tick`, `chat run`, and `chat close`; use
+`adv chat init`, `chat status`, `adv chat inspect`, `adv chat tick`, `adv chat run`, and `chat close`; use
 `chat quickstart` and `chat userguide` for its configuration and operations.
 
 Derive the service-manager stop interval from the manifest selected by that
@@ -328,13 +328,85 @@ session registry. Chat has a separate state directory: the polling edition
 names it with `--state`, while the subscription-plugin edition uses the
 unambiguous `--bridge-state`.
 
-`agentctl --help` groups the commands by job — work with an agent, look at
-what's happening, coordinate, delivery evidence, names and harnesses,
-operations, recovery, learn more — with a one-sentence summary read from the
-parser itself, and it lists only `-C`, `--help` and `--version`, because
-`--registry` and the other shared options live in each command's own help.
-Nothing moved: every verb keeps its name and place, and a command's help
-still carries its whole contract.
+`agentctl --help` groups the daily commands by job — work with an agent,
+look at what's happening, coordinate, names and harnesses, learn more —
+with a one-sentence summary read from the parser itself, and it lists only
+`-C`, `--help` and `--version`, because `--registry` and the other shared
+options live in each command's own help. The commands you reach for less
+often sit under `agentctl adv`, in five groups, so the top level stays the
+coordination surface a lane types all day:
+
+| Group | What it holds in the Rust edition |
+| --- | --- |
+| `adv delivery` | Delivery evidence: `failed`, `queue`, `receipt`, `prompts`, `answer`, `cancel`, `requests`, `pacing` |
+| `adv session` | Naming internals: `anchor`, `promote`, `bind-session`, `bind-profile`, `rebind-slot` |
+| `adv ops` | Operations: `watch`, `watch-agents`, `tabs`, `health`, `services`, `install-units`, `turnover`, `run-headless`, `shutdown`, `redact`, `kill-pid`, `migrate`, `migrate-layout`, `retire-stale-registration` |
+| `adv recovery` | Recovery: `restore`, `restore-teams`, `team`, `recovery`, `start-recovery`, `takeover`, `handback`, `handover`, `reset`, `repair` |
+| `adv chat` | Chat administration: `init`, `grant`, `grants`, `revoke`, `grant-limit`, the gap repairs, `repoint`, `health`, `latency`, `jam`, `inspect`, `stranded`, `settle`, `retire`, `late-blocks`, `held`, `alarm`, `publish`, `open-thread`, the binding commands, `tick`, `run`, `migrate-state`, `deregister`, `launch` |
+
+A family moves with its verbs intact, so `agentctl adv ops tabs --dry-run`
+is still the bare listing beside `tabs enable`, and `services` keeps its
+own `--root`, `--systemctl` and `--systemd-run` after `services` and before
+its verb. `chat` itself keeps the reply loop and the reads around it —
+`reply`, `sent`, `thread`, `status`, `history`, `context`, `close`, plus
+`help`, `quickstart` and `userguide` — because a guide you have to know
+`adv` to find isn't a guide. Bare `agentctl adv` lists the five groups, a
+bare group lists its verbs from the parser's own summaries, and `--help`
+says the same thing at each level.
+
+The Python edition isn't a mirror, so its `adv` lists only what it
+registers: `receipt`, `prompts` and `answer` under delivery; `anchor`,
+`promote`, `bind-session` and `bind-profile` under session; `watch`,
+`watch-agents`, `install-units`, `redact`, `kill-pid`, `migrate` and
+`migrate-layout` under ops; `restore`, `restore-teams`, `reset` and
+`repair` under recovery; and `launch`, `init`, `tick`, `run` and
+`deregister` under chat administration, beside a `chat` that keeps
+`status`, `history`, `context`, `reply`, `close` and the guides. Some of
+those summaries say the edition refuses the command, and they still do.
+The four names it refuses by name without registering — `pacing`, `tabs`,
+`services`, `team` — refuse the same way under `adv`, exit 2 with nothing
+on stdout, and no listing promises them; names it doesn't know at all gain
+nothing from the tiering.
+
+Inside `adv`, and nowhere else, a token may be the shortest unambiguous
+prefix of the group or the verb at its own level. An exact name always
+wins, so typing the whole word `watch` isn't punished by `watch-agents`
+sitting beside it; an ambiguous prefix lists its candidates and exits 2
+rather than guessing, and an unknown one names the group it searched.
+Prefixes are for a person at a terminal. Scripts, skills and this guide
+spell commands in full, and the top level and the old spellings never take
+a prefix at all.
+
+Every moved command keeps its old spelling as a hidden alias, so nothing
+broke on the day the tiers landed. An alias prints nothing extra on stdout,
+ever; the note naming the new spelling goes to stderr only when stderr is
+a terminal, because a caller capturing both streams didn't ask for it.
+Aliases stay for at least one release cycle past a clean grep of their
+callers, and this change removes none of them. Hidden protocol didn't move
+either — the hooks, the relay and runner modes, and the `ExecStop` helper
+keep the argv that rendered settings and units already spell.
+
+Globals keep their positions around the new words. `-C` stands only before
+the command, which now means before `adv`, and `--registry` and the other
+shared options work before `adv` or after the full verb; an option in the
+middle, between `adv`, its group and its verb, is a usage error rather
+than a command run from the wrong registry. Nothing about output changed:
+defaults stay byte-identical, `--json` documents keep their schemas, an
+`agentctl-error/v1` document still names the canonical verb rather than
+its tier, and exit codes keep their meanings.
+
+Two kinds of spelling in this guide stay old on purpose. Rendered and
+installed units keep the old form, because a unit outlives a binary
+upgrade and discovery reads its command line back to classify it, and the
+exact commands agentctl prints — a bridge prompt's reply and `sent`
+commands, the `receipt` field of a send, a `fix` or remedy field — keep it
+too, since a prompt sitting in a queue may be read by an older binary than
+the one that wrote it. The programs that read somebody else's command line
+learned both forms in the same change: services discovery classifies a
+hand-written `adv` unit beside the rendered old ones (the bridge's
+`--state` still means bridge state there), a lock report names the
+canonical verb for an `adv` holder, and the lean hook allows the exact
+full-name `adv` equivalents of what it already allowed, never a prefix.
 
 The core reads also answer `--json` with a versioned document, while their
 default output hasn't changed at all, since scripts parse it. `list --json`
@@ -416,8 +488,8 @@ Builds before layout 2 kept each agent at `REGISTRY/NAME/` and its locks at
 turnover locks have no old form, so they are always in `locks/`. Both editions still read
 that layout until 2026-11-26 (#593 registry-agents-subdir; its removal is
 tracked as #597 registry-old-layout-removal), and always create new agents in
-layout 2. `agentctl migrate-layout` reports what it would move;
-`agentctl migrate-layout --apply` moves every agent, one at a time, each by one
+layout 2. `agentctl adv ops migrate-layout` reports what it would move;
+`agentctl adv ops migrate-layout --apply` moves every agent, one at a time, each by one
 atomic rename while it holds that agent's old and new lifecycle locks and the
 registry's identity lock. Every command that changes an agent (`start`,
 `adopt`, `stop`, `send`, `rename`, `revive`, and the like) runs the same
@@ -1282,7 +1354,7 @@ Records written before launch specs existed keep the older rule: the recorded
 model, reasoning effort, literal policy arguments, cwd, pause state, and slot
 isolation are rebuilt, and a recorded profile must still match them. An adopted
 record without a spec is refused; while its harness still runs, capture one with
-`agentctl anchor NAME --replace`.
+`agentctl adv session anchor NAME --replace`.
 
 Once the replacement is verified, the complete old generation is archived,
 including its quarantine and terminal output. The stale pane and its
@@ -1437,7 +1509,7 @@ whole story.
 For a record that still ended as `launch_failed` while its harness runs:
 
 ```sh
-agentctl promote reviewer --expected-token TOKEN
+agentctl adv session promote reviewer --expected-token TOKEN
 ```
 
 For a root slot relay, which Herdr cannot see through, `promote` instead
@@ -1534,15 +1606,15 @@ writer's lock.
 ### Turn an agent over to a fresh session (Rust edition)
 
 A long-running agent's context fills up, or its harness gets into a state it
-cannot leave. `agentctl turnover` continues the same agent in a fresh harness
+cannot leave. `agentctl adv ops turnover` continues the same agent in a fresh harness
 session that starts from a handoff written by the old one:
 
 ```sh
-agentctl turnover reviewer                        # ask for a handoff, then switch
-agentctl turnover reviewer --handoff-timeout 1800 # give it 30 minutes to write
-agentctl turnover reviewer --no-ask               # wedged harness: a mechanical handoff
-agentctl turnover reviewer --handoff-file notes.md
-agentctl turnover reviewer --abort                # give up before the switch
+agentctl adv ops turnover reviewer                        # ask for a handoff, then switch
+agentctl adv ops turnover reviewer --handoff-timeout 1800 # give it 30 minutes to write
+agentctl adv ops turnover reviewer --no-ask               # wedged harness: a mechanical handoff
+agentctl adv ops turnover reviewer --handoff-file notes.md
+agentctl adv ops turnover reviewer --abort                # give up before the switch
 ```
 
 The agent is asked, through its queue, to write ONE self-contained handoff to
@@ -1596,12 +1668,12 @@ Headless agents only in this build.
 ### Restore a team after the host restarts (Rust edition)
 
 After a reboot every harness is gone, the Herdr server may not be running, and
-a chat bridge that started before Herdr may have given up. `agentctl restore`
+a chat bridge that started before Herdr may have given up. `agentctl adv recovery restore`
 brings a coordinator and its agents back in one idempotent command:
 
 ```sh
-agentctl --registry ~/project/.agentctl restore --dry-run
-agentctl --registry ~/project/.agentctl restore
+agentctl --registry ~/project/.agentctl adv recovery restore --dry-run
+agentctl --registry ~/project/.agentctl adv recovery restore
 ```
 
 In order, it:
@@ -1710,7 +1782,7 @@ coordinator gets the recovery notice instead, which lists the briefed and
 unbriefed lanes; the report records each brief under `resume_briefs`.
 Variables are written with double curly braces around the name (this guide
 cannot print that literally, so they are written `{name}` below; copy the
-exact suggested text from `agentctl restore --help`). The only variables
+exact suggested text from `agentctl adv recovery restore --help`). The only variables
 are `{boot_id}`, `{boot_time}` and `{finished_at}` (kernel boot and
 restore-finish Unix seconds), `{agent}`, `{coordinator}`, `{slot}`,
 `{slot_outcome}` (rebind done, or its refusal with the remedy), and
@@ -1731,7 +1803,7 @@ The report is `REPORT_DIR/BOOT_ID.json` (default
 `REGISTRY/restore/reports`). Reports recorded at the old locations
 (`REGISTRY/restore-reports`, `REGISTRY/agents/restore-reports`, and the
 shared state directory) are still read until 2027-02-12, and
-`agentctl restore --migrate-reports` moves them into the default location
+`agentctl adv recovery restore --migrate-reports` moves them into the default location
 (it only previews unless `--apply` is also given, and never overwrites a
 report already there). Run it only after every agentctl that touches the
 registry is at the build that moved reports (b73d2163) or later: an older
@@ -1769,7 +1841,7 @@ The watch settings (`duties`, `herdr_unit`, `timers`,
 `daily_turnover_source_max_age_seconds`) live in
 `REGISTRY/watch.json`, below; restore reads both files, because it starts
 `herdr_unit` and follows the tab duty. Keys still in `restore.json` keep
-working with a warning, and `agentctl restore --migrate-watch-settings`
+working with a warning, and `agentctl adv recovery restore --migrate-watch-settings`
 moves them.
 
 `early_units` is for a unit that must not wait for each serial revive, such
@@ -1800,7 +1872,7 @@ session-scoped crons and background shells did not survive; a run on the boot
 the agents were pinned on says "no restart detected" instead, so a
 coordinator does not rebuild crons that are still running.
 
-`agentctl install-units --dest ~/.config/systemd/user` writes the units that run
+`agentctl adv ops install-units --dest ~/.config/systemd/user` writes the units that run
 this at boot, rendering absolute paths for this executable (`--agentctl`), Herdr
 (`--herdr-bin`), and the registry: `herdr-server.service` (the Herdr server in a
 login shell, `KillMode=process` so a server restart keeps agents running),
@@ -1812,7 +1884,7 @@ It sets no start limit: a low burst in the bridge's own policy keeps a
 crash-looping bridge from re-sending replies, and ordering after the server is
 what fixes the boot race. Both bridge templates carry
 `RestartPreventExitStatus=78` (#3094 bridge-herdr-path), because a hand-made
-unit may carry no start limit at all: `chat run` exits 78 when the Herdr
+unit may carry no start limit at all: `adv chat run` exits 78 when the Herdr
 binary an interactive target needs is proved absent or not executable by
 this user, or when its configured target's record directory is absent under
 a registry that lists, a target renamed with an alias and later removed
@@ -1833,7 +1905,7 @@ after the server, with the absolute Herdr path the installer resolved (the
 user manager's `PATH` need not hold a home or team directory, and a bare name
 could also find a different client than the pinned server), so a bridge
 installed this way survives a reboot instead of vanishing with the
-`systemd-run` transient it replaces, and `agentctl services refresh` then
+`systemd-run` transient it replaces, and `agentctl adv ops services refresh` then
 updates it in place like any other unit file; the bridge's old transient must
 be stopped before the unit is enabled, so the two never serve one channel.
 Refresh and turnover preserve the effective command and invent no Herdr
@@ -1849,7 +1921,7 @@ the drop-in command still runs, or, where the drop-in only resets
 `ExecStart=`, the unit has no command at all and the warning says so.
 Migrate that one command instead: insert
 `--herdr-bin /absolute/path` after the registry in the drop-in, reload,
-restart, and check `systemctl --user cat` plus `chat health`. Do not remove
+restart, and check `systemctl --user cat` plus `adv chat health`. Do not remove
 the drop-in, because the base would lose the services link, the snapshot
 plugin home and any extra chat flags. A transient bridge changes only when
 it is recreated, and a hand-made unit needs the flag in its own command.
@@ -1917,13 +1989,13 @@ the ordinary conflict rule, so `--force` remains the recovery tool for a
 corrupted unit of unproven ownership. Keep `resume_agents_on_restore = false`
 in Herdr's configuration: Herdr knows each agent's kind and session, never its flags.
 
-`agentctl restore-teams` restores every team on the host in one idempotent
+`agentctl adv recovery restore-teams` restores every team on the host in one idempotent
 command, sequencing the per-registry restores above:
 
 ```sh
-agentctl restore-teams --config ~/.config/agentctl/teams.json
-agentctl restore-teams --registry ~/project/.agentctl
-agentctl restore-teams --config ~/.config/agentctl/teams.json --registry ~/project/.agentctl --dry-run
+agentctl adv recovery restore-teams --config ~/.config/agentctl/teams.json
+agentctl adv recovery restore-teams --registry ~/project/.agentctl
+agentctl adv recovery restore-teams --config ~/.config/agentctl/teams.json --registry ~/project/.agentctl --dry-run
 ```
 
 The registries are always named explicitly; there is no host-wide discovery,
@@ -1970,7 +2042,7 @@ exits 0 and waits for no certificate, restore lock, or Herdr interval: a
 registry whose restore is running is its error row and the rest still run,
 and each registry's readiness gate samples Herdr once (a down Herdr is
 not probed again for its viewers; planning against a live one queries it
-more). `agentctl install-units --teams-config
+more). `agentctl adv ops install-units --teams-config
 PATH` writes only `agent-restore-teams.service`, a oneshot after
 `herdr-server.service` that runs `restore-teams --config PATH --boot` with
 `SuccessExitStatus=74` and bounded `Restart=on-failure` retries for 75. The
@@ -1978,19 +2050,19 @@ certificate fetch itself stays a host step before this command: a thin host
 shim may refresh the certificate and then run `restore-teams`, but holds no
 restore logic of its own.
 
-`agentctl team verify` says whether a restored team really came back, for any
+`agentctl adv recovery team verify` says whether a restored team really came back, for any
 human or agent to run after an outage:
 
 ```sh
-agentctl --registry ~/project/.agentctl team verify
-agentctl --registry ~/project/.agentctl team verify --check-only
+agentctl --registry ~/project/.agentctl adv recovery team verify
+agentctl --registry ~/project/.agentctl adv recovery team verify --check-only
 ```
 
 It prints schema `agentctl-team-verify/v1` and exits 0 only when no check
 failed. The checks, each with subject, evidence, and fix: `desired-live`
 (every restore-desired agent live, no profile drift), `units-bridges` (each
 `restore.json` unit active; each bridge under `REGISTRY/bridges` passing
-`chat health` with its target present; a unit held by a turnover pin reports
+`adv chat health` with its target present; a unit held by a turnover pin reports
 `held` with the pin's reason, never unhealthy), `queued-not-archived`
 (status `queued_archived_undelivered` plus this boot's restore-report
 queued counts; anything archived undelivered fails),
@@ -2003,12 +2075,12 @@ the coordinator's queue). A check that cannot apply is `skipped` and says
 why; missing evidence fails. Apart from that one dialog dismiss it writes
 nothing. The team driver runs the same checks as its VERIFY state.
 
-`agentctl team manifest` prints the recovery facts as schema
+`agentctl adv recovery team manifest` prints the recovery facts as schema
 `agentctl-team-manifest/v1` for humans, the later `team act`, and the
 recovery shepherd (#1559 restore-recovery-agent-plan):
 
 ```sh
-agentctl --registry ~/project/.agentctl team manifest
+agentctl --registry ~/project/.agentctl adv recovery team manifest
 ```
 
 For each desired agent it projects only allowlisted status facts (harness,
@@ -2043,12 +2115,12 @@ come from the one verify snapshot; the raw-record facts behind
 `record_gaps` are read immediately after it, so on a live registry they
 can describe the instant just after the `agents[]` rows they sit beside.
 
-`agentctl team act` queues one allowlisted recovery action for that
+`agentctl adv recovery team act` queues one allowlisted recovery action for that
 driver — the only effect owner — and polls its persisted receipt:
 
 ```sh
-agentctl --registry ~/project/.agentctl team act --incident INCIDENT --request-id shepherd-1 revive lane
-agentctl --registry ~/project/.agentctl team act --incident INCIDENT --request-id check-1 declare-done
+agentctl --registry ~/project/.agentctl adv recovery team act --incident INCIDENT --request-id shepherd-1 revive lane
+agentctl --registry ~/project/.agentctl adv recovery team act --incident INCIDENT --request-id check-1 declare-done
 ```
 
 Actions are `facts`, `revive AGENT` (recorded session only; listed
@@ -2079,13 +2151,13 @@ command line itself. Its `expect_cmdline` match text stays in state and
 the request file, where a queued request needs it; the records kick,
 kick-all and restore-driver print omit it.
 
-`agentctl team kick` starts or reports that driver, and
-`agentctl team restore-driver` runs it in the foreground:
+`agentctl adv recovery team kick` starts or reports that driver, and
+`agentctl adv recovery team restore-driver` runs it in the foreground:
 
 ```sh
-agentctl --registry ~/project/.agentctl team kick
-agentctl team kick --all --config ~/.config/agentctl/teams.json
-agentctl --registry ~/project/.agentctl team restore-driver
+agentctl --registry ~/project/.agentctl adv recovery team kick
+agentctl adv recovery team kick --all --config ~/.config/agentctl/teams.json
+agentctl --registry ~/project/.agentctl adv recovery team restore-driver
 ```
 
 One driver per registry runs DETECT (desired agents and units), restore
@@ -2118,9 +2190,9 @@ process, or from the optional boot unit — no service manager is
 assumed, and the host PID namespace is required:
 
 ```sh
-agentctl --registry ~/project/.agentctl start-recovery
-agentctl --registry ~/project/.agentctl start-recovery --foreground
-agentctl --registry ~/project/.agentctl recovery status
+agentctl --registry ~/project/.agentctl adv recovery start-recovery
+agentctl --registry ~/project/.agentctl adv recovery start-recovery --foreground
+agentctl --registry ~/project/.agentctl adv recovery recovery status
 ```
 
 `start-recovery` claims one incident per restore epoch (a claim from
@@ -2140,8 +2212,8 @@ order, and no secrets belong in it). Configure and smoke-test them at
 install time:
 
 ```sh
-agentctl --registry ~/project/.agentctl recovery install --write-unit --unit-dest ~/.config/systemd/user
-agentctl --registry ~/project/.agentctl recovery smoke
+agentctl --registry ~/project/.agentctl adv recovery recovery install --write-unit --unit-dest ~/.config/systemd/user
+agentctl --registry ~/project/.agentctl adv recovery recovery smoke
 ```
 
 Pages on give-up, a wedged restore, or claim loss are delivered by
@@ -2177,7 +2249,7 @@ enabled profile plus one whole-chain run, recorded in
 or secret is recorded). Judgement runs only on a current all-pass
 smoke record for the file; deterministic recovery never waits on it.
 
-`agentctl watch` runs as a service and, every `--interval` seconds (default 60),
+`agentctl adv ops watch` runs as a service and, every `--interval` seconds (default 60),
 checks and repairs:
 
 | check | repair |
@@ -2311,7 +2383,7 @@ is not probed for that warning.
 }
 ```
 
-`agentctl restore --migrate-watch-settings` is the supported move for keys
+`agentctl adv recovery restore --migrate-watch-settings` is the supported move for keys
 still in `restore.json`, and it restores nothing. It previews the keys it
 would move and the identical copies it would drop, and changes nothing,
 unless `--apply` is also given, as `--migrate-reports` does. Both files and
@@ -2337,17 +2409,17 @@ runs this.
 
 ### Refresh long-running services onto a compiled build (Rust edition)
 
-A chat bridge (`chat run`), the agent watcher (`watch-agents`), and a headless
+A chat bridge (`adv chat run`), the agent watcher (`watch-agents`), and a headless
 wrapper (`run-headless`) run for days as systemd user units, load their binary
 once, and start helpers that must match it, so they run a fixed, compiled
-binary rather than a source checkout. `agentctl services` builds such binaries
+binary rather than a source checkout. `agentctl adv ops services` builds such binaries
 and moves the services onto them:
 
 ```sh
-agentctl --registry ~/project/.agentctl services list
-agentctl services build --from ~/project/tools-checkout
-agentctl --registry ~/project/.agentctl services refresh --dry-run
-agentctl --registry ~/project/.agentctl services refresh
+agentctl --registry ~/project/.agentctl adv ops services list
+agentctl adv ops services build --from ~/project/tools-checkout
+agentctl --registry ~/project/.agentctl adv ops services refresh --dry-run
+agentctl --registry ~/project/.agentctl adv ops services refresh
 ```
 
 `list` shows each unit whose agentctl command uses this registry: its binary
@@ -2359,7 +2431,7 @@ service at a time: it backs up the unit, writes rollback commands, restarts the
 service on the snapshot with every other argument and variable unchanged,
 checks its health, and rolls it back if the check fails. Neither `refresh` nor
 `turnover` runs a user-manager daemon-reload unless `--allow-reload`: a unit
-file whose move needs one is skipped and named. `agentctl services
+file whose move needs one is skipped and named. `agentctl adv ops services
 userguide` documents the whole flow.
 
 ### The coordinator, the control tree, and the direct-report cap
@@ -3008,14 +3080,14 @@ it is killed after 5 minutes, and agent-teams runs one pump at a time).
 
 ### Watch agents for finishes, prompts, stalls, and silence (Rust edition)
 
-`agentctl watch` keeps the coordinator's environment alive. `agentctl
-watch-agents` keeps an eye on the agents themselves, so a child that finished
+`agentctl adv ops watch` keeps the coordinator's environment alive. `agentctl
+adv ops watch-agents` keeps an eye on the agents themselves, so a child that finished
 is handed back in its manager's next digest, and one that sits at a harness
 approval prompt for hours is found in minutes:
 
 ```sh
-agentctl watch-agents --coordinator coordinator --once --check-only
-agentctl watch-agents --coordinator coordinator
+agentctl adv ops watch-agents --coordinator coordinator --once --check-only
+agentctl adv ops watch-agents --coordinator coordinator
 ```
 
 `--coordinator` defaults to the registry's designated coordinator, else the
@@ -3065,7 +3137,7 @@ another way or end with `BLOCKED:`; its manager (else the coordinator) gets one
 `FYI` line; nobody is asked anything, and the owner alarm for hook
 confirmations and the coordinator's blocked page wait while a refusal is
 pending. A prompt this refusal does not accept (a folder trust dialog, which
-only a caller may answer through `agentctl answer` since #3088, a question, a
+only a caller may answer through `agentctl adv delivery answer` since #3088, a question, a
 Muse peer dialog, a Codex screen, an unknown harness) is never answered by the watcher: the `approval-prompt`
 notice reports it as before. Two failed refusals of the same prompt hand it back
 to that notice. `permission_prompts: "report"` on a profile or at the top level
@@ -3109,7 +3181,7 @@ A headless agent's viewer tab can be named on its record with
 `agentctl tail --follow` or `agentctl console` run inside Herdr records its
 own tab that way (#1225 workspace-goal-reconciler, Phase 1). A console
 defers silently when a viewer pass already holds the agent's viewer lock,
-because that pass owns the decision. The `agentctl watch` tab hygiene
+because that pass owns the decision. The `agentctl adv ops watch` tab hygiene
 then ranks that tab with the agent — a designated coordinator's or bridge
 target's viewer first, a lane's viewer as that lane — instead of last as an
 unmanaged tab. The name is a tab only: no pane id is read or changed, and a
@@ -3118,7 +3190,7 @@ record with no viewer tab behaves as before.
 Turn tab gardening on with one command:
 
 ```sh
-agentctl --registry ~/project/.agentctl tabs enable
+agentctl --registry ~/project/.agentctl adv ops tabs enable
 ```
 
 Keeper by default, timer fallback, pin to opt out. Enable needs a
@@ -3126,7 +3198,7 @@ verified claim in the own workspace, so on a fresh registry register the
 coordinator (or another agent) first and enable immediately after; with
 no registered agent the own workspace cannot resolve and enable refuses
 naming that. The keeper is the
-`agentctl watch` daemon (unit `agent-watch.service`) with its `tab_hygiene`
+`agentctl adv ops watch` daemon (unit `agent-watch.service`) with its `tab_hygiene`
 duty on, installed by `install-units`; `tabs enable` prints the listing dry
 run first, refuses changing nothing when the dry run is not safe to act on
 (an unresolved own workspace, an incomplete records census, a proposed close
@@ -3139,10 +3211,10 @@ the units installed and exits nonzero. A registry that runs no watch uses
 one first pass; exactly one runner gardens a registry, so enabling one while
 the other is active refuses. Re-running `tabs enable` on an enabled registry
 prints the dry run and the current state and changes nothing. The opt-out is
-`agentctl tabs disable --reason TEXT`: it writes `REGISTRY/tab-hygiene.pin`
+`agentctl adv ops tabs disable --reason TEXT`: it writes `REGISTRY/tab-hygiene.pin`
 (the trimmed contents are the reason; an empty reason is refused), sets the
 duty off, and disables the timer when it is the runner, while the keeper
-keeps its other duties and honours the pin. `agentctl tabs check` proves the
+keeps its other duties and honours the pin. `agentctl adv ops tabs check` proves the
 tab invariants read-only — runner alive, coordinator first, canonical order,
 no stray bare shells or orphan tabs, no dead viewer — with one evidence row
 per violation, held rows under a pin, unproven rows when cleanliness cannot
@@ -3166,7 +3238,7 @@ loop), with the `tab_hygiene` duty on:
 
 ```sh
 while :; do
-  agentctl --registry ~/project/.agentctl watch --interval 60
+  agentctl --registry ~/project/.agentctl adv ops watch --interval 60
   sleep 5
 done
 ```
@@ -3215,8 +3287,8 @@ agentctl-headless-viewer-heal):
   because not every check passed. `--check-only`, a `tab_hygiene` duty
   off, and a pin all report a dead viewer report-only and type nothing;
   check-only never alerts, while a duty-off or pinned dead viewer
-  alerts through the ordinary hourly dedupe. `agentctl restore` heals
-  viewers at boot too, and `agentctl repair NAME` recreates one running
+  alerts through the ordinary hourly dedupe. `agentctl adv recovery restore` heals
+  viewers at boot too, and `agentctl adv recovery repair NAME` recreates one running
   headless agent's proven-dead viewer at once, printing `live`,
   `recreated`, `no-viewer`, or `unproven` with the reason. A standalone
   timer pass gains no viewer duty: in a timer-only registry it leaves a
@@ -3235,9 +3307,9 @@ cannot type a console twice once every wrapper runs a build that
 takes it; a wrapper still running an older build does not. A recheck
 that proves nothing is unproven, never failed. A `dead-viewer` row in
 `tabs check` names those remedies: one keeper pass with
-`agentctl watch --once` (first deleting a pin or enabling the
+`agentctl adv ops watch --once` (first deleting a pin or enabling the
 `tab_hygiene` duty when either makes that pass report-only), and, for
-a recorded viewer, `agentctl repair NAME` at once.
+a recorded viewer, `agentctl adv recovery repair NAME` at once.
 
 Tab hygiene acts only inside the registry's own workspace (#2807): the
 `workspace` label of the project's `.agentctl/profiles.json`, resolved to
@@ -3253,7 +3325,7 @@ moved or closed, and no pane there gets an idle-shell proof or a screen
 read (listing reads such as tab and pane lists are metadata only); a duplicate
 of one of the registry's agents there (its name as the tab label and a
 related directory) is reported under `outside_findings`, and `agentctl
-watch` sends the coordinator one notice the first time it sees each one.
+adv ops watch` sends the coordinator one notice the first time it sees each one.
 
 A pass closes nothing while its census is incomplete: an unreadable record
 or registered-name list, the probe budget running out, the workspace and
@@ -3277,7 +3349,7 @@ duplicate shells follows the same rules and the `tab_hygiene` duty, and
 `tab_hygiene` and `close_bare_shells` are on.
 
 Tab hygiene also runs without a watch daemon (#1971
-agentctl-tabs-scheduled-hygiene). `agentctl tabs` lists every managed tab
+agentctl-tabs-scheduled-hygiene). `agentctl adv ops tabs` lists every managed tab
 with its owner, foreground process, idle time and verdict; `--dry-run`
 names what a pass would do and takes no action. A dry run judges every
 grace as elapsed, so a grace-driven close is a preview, never an apply
@@ -3322,7 +3394,7 @@ stale `tail` viewer is exempt from automatic close-and-replace in
 the watch, in `restore`, and in the wrapper's periodic ensure —
 health reports a `stale-tail-protected` finding and `tabs check` a
 held row of that name, so neither alerts nor moves an exit, and only
-a deliberate turnover (`agentctl repair NAME`) replaces it. A
+a deliberate turnover (`agentctl adv recovery repair NAME`) replaces it. A
 missing or proven-dead protected viewer still heals, in place or
 afresh, never by closing its tab. The one close carve-out is
 restore's proven-dead replacement (#2882): a protected recorded tab
@@ -3358,9 +3430,9 @@ evidence stays one. To schedule it
 for a registry, opt in per team:
 
 ```
-agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --tab-hygiene
+agentctl --registry ~/project/.agentctl adv ops install-units --dest ~/.config/systemd/user --tab-hygiene
 systemctl --user daemon-reload
-agentctl --registry ~/project/.agentctl tabs --dry-run   # preview first
+agentctl --registry ~/project/.agentctl adv ops tabs --dry-run   # preview first
 ```
 
 The pair is named per registry, and the `install-units` output's
@@ -3453,7 +3525,7 @@ No notice is sent about the scroll itself, so a view left scrolled up hides a
 real stall until someone scrolls it down. Approval
 prompts are still reported, since they are drawn at the bottom. When every watched agent is unreachable at once the terminal
 server is the problem, and the pass says so instead of calling every harness
-dead; repairing that is `agentctl watch`'s job.
+dead; repairing that is `agentctl adv ops watch`'s job.
 
 A notice about an agent goes to the nearest agent up its `managed_by` chain that
 can take one (registered here, running, not paused, and reachable), so a
@@ -3500,7 +3572,7 @@ log marks each stop with `SIGTERM received; stopping`, written by the signal
 handler itself, and `watch-agents stopped N.Ns after the termination request`.
 Run by systemd as a service's main process, it also logs the unit's other
 processes when it stops and ends any still in the unit's cgroup before it
-exits, as `chat run` does: the cgroup is rescanned at every step, subcgroups
+exits, as `adv chat run` does: the cgroup is rescanned at every step, subcgroups
 included, so a helper forked during a grace is ended too; SIGTERM, then a
 clean unmount of any FUSE daemon's mount, then SIGKILL, each step bounded
 (a 2 s budget a step on a clean stop, the unmount tool included), and any
@@ -3564,14 +3636,14 @@ submitting work at the bound, busy or never-tried work at the later
 of 10 minutes and twice it, all threads, uncertain and settled work
 never. An attributable state that cannot be read alerts as
 could-not-check. Target truth is record state, exactly as binding
-health states it, live alias included; `chat health` may say DOWN
+health states it, live alias included; `adv chat health` may say DOWN
 sooner because it probes panes, and the watcher does not copy it. No
 pane, cloud, Herdr, or provider probe is added for pane, headless,
 cloud, unknown-harness, or future targets. Not-running with no old
 work, a stopped runner with a standing target, a dead pane, no
 harness, a stalled owner loop, a full request store, provider gaps,
 reply backlog, and binding anomalies are not covered as themselves:
-each stays quiet by design or surfaces as old work, in `chat health`,
+each stays quiet by design or surfaces as old work, in `adv chat health`,
 or in `watch`. On a partial or unavailable registry an unfound target
 is could-not-check with no notice, and old work still alerts.
 
@@ -3592,7 +3664,7 @@ unread queue copy under the exact id it was sent with; recovery
 withdraws it and sends none. A cloud notice is journaled, so no
 reminder withdraws it, and a recipient proved gone never silences
 the reminder that follows it.
-`chat alarm ack --bridge-down` silences speech, not truth: the row
+`adv chat alarm ack --bridge-down` silences speech, not truth: the row
 still says down and the pass still fails. A queue notice for the same
 target covers old-work notices that pass; the in-bridge owner warning
 never suppresses the watcher.
@@ -3608,10 +3680,10 @@ in `REGISTRY/settings.json`, reread every pass, is the fast one, and
 `"bridge_alerts_opt_out"` lists bridge ids or `bridges/` entry names.
 An unusable value leaves the check on with `config_error: true`.
 Keep the escapes apart: an acknowledgement is for speech, an opt-out
-word switches off this watcher check, and `chat deregister` is
+word switches off this watcher check, and `adv chat deregister` is
 lifecycle. A stale opt-out never greens an incomplete or unreadable
 deregistration journal while a claim stands, and it may be reported
-unknown once the archive is complete. Plain `chat alarm` reports
+unknown once the archive is complete. Plain `adv chat alarm` reports
 `episode_state` as `present`, `absent`, or `unreadable`; none of those
 answers says that no requests or messages are held.
 Episodes live in `bridge-alerts.json` beside the watcher state; with
@@ -3631,7 +3703,7 @@ then edits the heading so it starts with `ANSWERED` or `LANDED`, or adds
 request written while the coordinator is busy can wait for hours. Three things
 read these requests:
 
-- `agentctl watch-agents` owes a routine digest line for each new request
+- `agentctl adv ops watch-agents` owes a routine digest line for each new request
   (#3014), routed to the agent's manager. With an episode notice due or
   pending for that agent, the request is part of that agent's one digest
   line; with none, it is a routine line for that manager, not a page to the
@@ -3667,7 +3739,7 @@ read these requests:
   scan says `incomplete:` and names each agent that could not be read,
   never a plain `0 waiting`, and its JSON is `{"requests": [...],
   "errors": [...]}`; the send itself still delivers.
-- `agentctl requests` prints the list's first line and then one line per
+- `agentctl adv delivery requests` prints the list's first line and then one line per
   request (agent, age, status file and line, heading); `--json` prints it as
   one document. A partial scan keeps the known requests and failed-queue
   rows, names each unknown agent in an `incomplete:` first line and an
@@ -3947,7 +4019,7 @@ safety refusal. Those conditions require coordinator attention.
 
 For an opted-in Codex recipient, the watcher can also follow an observed native
 session change within the same pinned Codex process lifetime. Run `agentctl
-anchor NAME` after verifying the pane. A changed or unpinned process, terminal,
+adv session anchor NAME` after verifying the pane. A changed or unpinned process, terminal,
 workspace, directory, duplicate conversation, or explicitly asserted session
 refuses automatic rebinding. Foreground helper children are accepted only when
 the pinned group leader is the native Codex executable; launchers are refused.
@@ -4111,7 +4183,7 @@ exhausted owner budget only reminds through the watcher digest.
 
 Each judgement appends a body-free row to
 `pacing-telemetry/<UTC day>.jsonl` in the watcher state directory,
-pruned after 90 days, and `agentctl pacing [--days N] [--state-dir
+pruned after 90 days, and `agentctl adv delivery pacing [--days N] [--state-dir
 DIR]` reads those rows back. One held message is judged again on
 every drain, so the report groups rows by registered recipient and
 message id before it counts anything, then joins each held message
@@ -4199,8 +4271,8 @@ operate through that row. Inspect its raw `agent.json`, compute `sha256sum`,
 and preview metadata retirement:
 
 ```sh
-agentctl retire-stale-registration worker --expected-token TOKEN --expected-record-sha256 SHA256 --dry-run
-agentctl retire-stale-registration worker --expected-token TOKEN --expected-record-sha256 SHA256
+agentctl adv ops retire-stale-registration worker --expected-token TOKEN --expected-record-sha256 SHA256 --dry-run
+agentctl adv ops retire-stale-registration worker --expected-token TOKEN --expected-record-sha256 SHA256
 agentctl adopt worker --pane LIVE_PANE --workspace project --cwd /work/project --harness codex --session OBSERVED_SESSION
 ```
 
@@ -4266,7 +4338,7 @@ a way to guess or overwrite native identity.
 
 If `pane get` reports no native session, omit `--session`; the adopted queue
 stays bound to the exact pane. A separately recovered ID can later enable native
-goal inspection with `agentctl bind-session NAME ID`. That explicit fallback
+goal inspection with `agentctl adv session bind-session NAME ID`. That explicit fallback
 does not rewrite the queue target and is refused if another registered record or
 live pane already reports the same harness-local ID.
 
@@ -4507,7 +4579,7 @@ receipt with `agentctl status NAME --message ID`. A send naming an existing
 send that does not end delivered prints the same `receipt`, and the running
 `watch-agents` tells a registered sender once about each of its prompts filed
 failed, with the same `reached_pane` answer; a filing later transcript proof
-reclassifies delivered is told to its sender once as arrived. It is not parked: the running `agentctl watch`
+reclassifies delivered is told to its sender once as arrived. It is not parked: the running `agentctl adv ops watch`
 types it on its next pass (every `--interval`, 60 seconds by default) — at
 once for an idle agent, at the next tool boundary for a working Muse or
 Claude Code agent — and any later send or `agentctl drain` types it too. A
@@ -4546,7 +4618,7 @@ escalated by `watch-agents`, once per hold, at watcher lock rank.
 
 A chat-bridge prompt that stays pending wedges every sender behind it, so it
 never waits without bound (#1372 chat-stale-prompt-wedges-inbox). The bridge
-(`chat run --stale-prompt-cap`, 10 minutes by default) retries a prompt aged
+(`adv chat run --stale-prompt-cap`, 10 minutes by default) retries a prompt aged
 past the cap with the same read-before-typing checks as
 `--deliver-while-working` — empty composer, verified submission, Claude Code
 queuing it behind the current turn — and if it still cannot be typed the
@@ -4567,7 +4639,7 @@ after every restore.
 
 A chat-bridge prompt that stays pending wedges every sender behind it, so it
 never waits without bound (#1372 chat-stale-prompt-wedges-inbox). The bridge
-(`chat run --stale-prompt-cap`, 10 minutes by default) retries a prompt aged
+(`adv chat run --stale-prompt-cap`, 10 minutes by default) retries a prompt aged
 past the cap with the same read-before-typing checks as
 `--deliver-while-working` — empty composer, verified submission, Claude Code
 queuing it behind the current turn — and if it still cannot be typed the
@@ -4698,9 +4770,9 @@ it with the queue), and for an agent behind a slot relay.
 To inspect a question without selecting or submitting an answer:
 
 ```sh
-agentctl prompts reviewer
-agentctl answer reviewer --option 2
-agentctl answer reviewer --text 'Use the existing approach'
+agentctl adv delivery prompts reviewer
+agentctl adv delivery answer reviewer --option 2
+agentctl adv delivery answer reviewer --text 'Use the existing approach'
 ```
 
 `prompts` prints JSON with `state` and, when recognizable, the question's text,
@@ -4728,7 +4800,7 @@ agentctl never trusts a folder on its own, no watcher or launch chooses
 `Yes, I trust this folder` for you, and a dialog it does not recognise exactly
 is refused with nothing typed. A native launch that timed out on that dialog
 says so in its error, with these commands filled in; no brief was delivered,
-so recover the record (`agentctl promote NAME` when its proofs hold) before
+so recover the record (`agentctl adv session promote NAME` when its proofs hold) before
 sending one, and answer in the pane itself when the record's recipient proofs
 do not hold, as after a timeout that left the pane unnamed. Other pickers are
 not answered by these commands, and a hook confirmation is owner-only. Hidden options, multiple questions,
@@ -4817,7 +4889,7 @@ superseded prompts to the same `cancelled/`, created on first use):
 
 ```sh
 agentctl send worker 'Hold the release' --message-id hold-1 --ttl 3600
-agentctl cancel worker hold-1 --reason lifted
+agentctl adv delivery cancel worker hold-1 --reason lifted
 agentctl drain worker --deadline 40 --lock-timeout 10 --max-items 1
 ```
 
@@ -4920,7 +4992,7 @@ verification finish first, bounded by the delivery's own timeouts, so a
 deadline cannot leave a prompt half-typed and filed possibly submitted.
 
 Every send ends in a definite state its sender can read (#2874
-agentctl-send-pending-no-recipient). `agentctl receipt NAME ID` (Python:
+agentctl-send-pending-no-recipient). `agentctl adv delivery receipt NAME ID` (Python:
 `agentctl status NAME --message ID`) says delivered (with the pane, the `proof` that decided it — `harness_transcript`, `native_goal`, `screen` or `lifecycle`, #3160 delivered-transcript-proof and #3180 codex-goal-pending-retype — its evidence words, and `transcript: proved` only for the first kind), pending
 (with its deadline and transmission details such as the recorded recipient
 generation), held, inflight, failed (with `reached_pane`: `yes`, `no`, or
@@ -5324,7 +5396,7 @@ harness remains usable directly in Herdr.
 ```sh
 agentctl doctor
 agentctl doctor --repair-labels
-agentctl anchor reviewer
+agentctl adv session anchor reviewer
 agentctl rename reviewer release-reviewer
 ```
 
@@ -5398,7 +5470,7 @@ Without that capability the window between the last check and Herdr's write
 remains, and only the check afterwards detects a replacement. A program exiting
 inside the same terminal is outside Herdr's knowledge in either case.
 
-Records written before anchors existed refuse input until `agentctl anchor NAME`
+Records written before anchors existed refuse input until `agentctl adv session anchor NAME`
 pins the terminal and harness process now in the pane. Run it only after
 looking at the pane and confirming it is that agent. A record whose anchor no
 longer matches needs `--replace`, for the same reason.
@@ -5497,7 +5569,7 @@ tick.
 ```sh
 agentctl goal reviewer 'Complete the cancellation review'
 agentctl goal reviewer
-agentctl bind-session reviewer NATIVE_SESSION_ID
+agentctl adv session bind-session reviewer NATIVE_SESSION_ID
 ```
 
 Submission, confirmed delivery, native goal state, and completion are four
@@ -5518,9 +5590,9 @@ different things:
   it rather than waiting out its budget, ordinary prompts behind it
   deliver in their own order, and `agentctl status` names the
   `head_of_line_block` while the watcher reports a stale held slash once.
-  A dialog or any other refusal still stops the drain, and `agentctl prompts` names it
+  A dialog or any other refusal still stops the drain, and `agentctl adv delivery prompts` names it
   at the widths panes draw it, wrapped option descriptions included, so
-  `agentctl answer --option 1|2` can choose either option.
+  `agentctl adv delivery answer --option 1|2` can choose either option.
 - **Confirmed delivery.** `delivery: delivered` in the `goal` result (and
   `goal_delivery` in `status`) proves only that the goal prompt was confirmed
   in the exact pane, apart from the `native_goal` case above, where Codex
@@ -5767,7 +5839,7 @@ turn. What the agent does is written to a typed event log that any number of
 agentctl start coordinator --mode headless --harness claude --cwd ~/work/project \
   --model claude-opus-5-5 --harness-arg=--settings=$HOME/.local/etc/coordinator-settings.json \
   --no-launch
-agentctl install-units --headless coordinator --dest ~/.config/systemd/user
+agentctl adv ops install-units --headless coordinator --dest ~/.config/systemd/user
 systemctl --user daemon-reload && systemctl --user enable --now agentctl-headless-coordinator.service
 agentctl tail coordinator --follow          # in a Herdr tab: the view of the agent
 agentctl console coordinator                # the same view, plus an owner input line
@@ -5832,7 +5904,7 @@ would ask a human waits for the owner's answer (**Approvals** below) instead of
 being denied. `run-headless --no-approvals`, or `--permission-prompts none` among
 the harness arguments, denies such calls at once, logged as `permission.denied`.
 
-**The wrapper** (`agentctl run-headless NAME`) holds `REGISTRY/agents/NAME/headless.lock`,
+**The wrapper** (`agentctl adv ops run-headless NAME`) holds `REGISTRY/agents/NAME/headless.lock`,
 so one agent never has two harness processes. It starts Claude Code with
 `--resume SESSION` when Claude Code has a transcript for the session and with
 `--session-id SESSION` otherwise, and is the **only drainer** of the agent's
@@ -6003,7 +6075,7 @@ approval or say what it needs; a bridge posts nothing for it. To ask the owner
 instead, set `approval_timeout_s` (10 to 86400) on the agent's profile or at the top
 of `.agentctl/profiles.json`, or pass `run-headless --approval-timeout SECONDS`,
 which wins; the wrapper then holds the call until the owner answers or the timeout
-passes, which denies it. A `chat run` bridge serving the agent follows
+passes, which denies it. An `adv chat run` bridge serving the agent follows
 the event log and, once a prompt has waited 5 s, posts `[agentctl chat bridge] NOTICE: _AGENT wants to run: TOOL
 (reason: ...) - reply approve ID or deny ID_` with the call in a code block to its
 channel, then the outcome. A reason the harness made up from the model's own
@@ -6080,14 +6152,14 @@ recorded in `lifecycle.started`.
 }
 ```
 
-**Taking over.** `agentctl takeover NAME` moves the conversation to an
+**Taking over.** `agentctl adv recovery takeover NAME` moves the conversation to an
 interactive Claude Code in a new Herdr tab (`--workspace ID`, default the
 caller's): it marks the record taken over, holds the wrapper's deliveries and
 waits for the running turn to end (`--wait`, default 600 s; `--interrupt` ends it
 instead), stops the wrapper, and runs `claude --resume SESSION` in the agent's
 working directory with the wrapper's `CLAUDE_CONFIG_DIR` and the record's
 harness arguments minus `--permission-prompts`. The interactive session sees the
-headless turns. `agentctl handback NAME` ends it (SIGTERM, then SIGKILL after
+headless turns. `agentctl adv recovery handback NAME` ends it (SIGTERM, then SIGKILL after
 half of `--wait`), closes the tab, and starts the wrapper again (with
 `systemctl --user start` when the wrapper ran under its unit, else detached),
 which resumes the session and so sees the interactive turns.
@@ -6245,7 +6317,11 @@ The hook passes short read-only commands:
   `lanes`), and `send --to-manager`;
 - `agent-teams send` and `reply`.
 
-Pipes, `&&`, `;` and redirection to `/dev/null` are fine. Everything
+Two allowed reads moved under `adv`, and they pass in their exact
+full-name form beside the old one (`agentctl adv delivery requests`,
+`agentctl adv chat health`), and in no
+other: a prefix doesn't belong in a hook, and `adv` as a whole isn't
+allowed just because two of its verbs are. Pipes, `&&`, `;` and redirection to `/dev/null` are fine. Everything
 else is refused with a reason that names the hands lane, including
 command substitution, writes, network commands, installers and `chat
 reply --file`. A lean coordinator replies to chat between the
@@ -6456,7 +6532,7 @@ agent. The polling edition also supports explicit file replies with `reply_mode:
 Retained terminal history is bounded, so capture failures remain visible for
 inspection. The bridge does not supervise the coordinator's process.
 
-In the Python edition, for an operator-created Herdr tab, `agentctl chat launch --config chat.json`
+In the Python edition, for an operator-created Herdr tab, `agentctl adv chat launch --config chat.json`
 provides the supervised exception to that separate-process model: it discovers
 the current pane and workspace, runs the native coordinator there, and owns a
 bridge child for exactly that coordinator's lifetime. The inherited
@@ -6478,9 +6554,9 @@ failures. The Chat user guide documents the adapter protocol.
 
 The Rust edition instead consumes an installed subscription plugin through its
 event-driven protocol. It uses an independently configured, bounded one-shot
-NDJSON helper for optional reactions and replies. `chat init` validates the
-plugin, named Herdr target, helper, and authority before creating state; `chat
-run` owns the provider and Herdr subscriptions; `chat tick` performs one bounded
+NDJSON helper for optional reactions and replies. `adv chat init` validates the
+plugin, named Herdr target, helper, and authority before creating state; `adv chat
+run` owns the provider and Herdr subscriptions; `adv chat tick` performs one bounded
 recovery pass; `chat status` is read-only; and `chat close` retires one exact
 reply route. Its dedicated `chat userguide` documents the schemas and service
 manager limits. A protocol-v1 provider Gap is journaled without advancing or

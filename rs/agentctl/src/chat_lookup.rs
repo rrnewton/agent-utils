@@ -1831,7 +1831,8 @@ the end of your turn instead.\n\n\
 What reached the chat:            agentctl chat sent {id}\n\
 Earlier messages in the thread:   agentctl chat thread {id}\n\
 This page for one request:        agentctl chat help {id}\n\
-Every chat subcommand:            agentctl chat --help\n\n\
+Chat commands:                    agentctl chat --help\n\
+Bridge administration:            agentctl adv chat\n\n\
 These find the bridge that serves you by caller lookup; when that fails, add --bridge-state DIR \
 (and --request KEY to `chat reply`). The whole protocol: agentctl chat userguide\n"
     ));

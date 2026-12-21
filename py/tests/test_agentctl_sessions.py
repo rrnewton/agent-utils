@@ -2979,14 +2979,21 @@ def _visible_commands(root: object) -> tuple[object, list[str]]:
 
 
 def test_the_grouped_top_level_is_the_parser_exactly() -> None:
-    # The table holds names and headings and the parser holds everything
-    # else, so the two have to agree exactly: every visible command once,
-    # nothing hidden, and no name the parser doesn't register. This is
-    # what keeps the next command from landing in no group.
+    # The tables hold names and headings and the parser holds everything
+    # else, so they have to agree exactly: the top level lists 39 of the
+    # 57 registered commands plus adv, the 18 moved ones sit in the adv
+    # table, and no command is in both places or neither. This is what
+    # keeps the next command from landing in no tier.
     _commands, visible = _visible_commands(cli.parser())
     grouped = [name for _heading, names in cli._HELP_GROUPS for name in names]
-    assert sorted(grouped) == sorted(visible)
-    assert len(grouped) == len(set(grouped)) == 57
+    moved = [name for group in cli._ADV_GROUPS if group.name != "chat"
+             for name in group.commands if name not in group.refused]
+    assert grouped[-1] == "adv" and "adv" not in visible
+    assert sorted(grouped[:-1] + moved) == sorted(visible)
+    assert len(grouped) == len(set(grouped)) == 40
+    assert len(moved) == len(set(moved)) == 18
+    assert len(visible) == 57
+    assert not set(grouped) & set(moved)
 
 
 def test_top_level_help_groups_commands_and_names_only_its_own_options() -> None:
@@ -2994,8 +3001,7 @@ def test_top_level_help_groups_commands_and_names_only_its_own_options() -> None
     headings = [heading for heading, _names in cli._HELP_GROUPS]
     assert headings == [
         "Work with an agent", "Look at what's happening", "Coordinate",
-        "Delivery evidence", "Names and harnesses", "Operations", "Recovery",
-        "Learn more"]
+        "Names and harnesses", "Learn more"]
     # Read the listing back the way a person does, so the headings, their
     # order and who's under each one are all pinned by the same assertion.
     rendered: list[tuple[str, list[str]]] = []
@@ -3502,3 +3508,581 @@ def test_a_broken_pipe_under_json_is_not_a_traceback(
         captured = capsys.readouterr()
         assert code == 2, arguments
         assert captured.err.endswith(f"agentctl: {os.strerror(errno.EPIPE)}\n"), arguments
+
+
+# adv, the advanced tier (#3351 agentctl-cli-slice2). One table drives
+# the prescan, the listings, the prefixes and the alias notes, and the
+# verbs stay registered where they always were, so an old spelling
+# reaches exactly the parser it reached before.
+
+
+def _run_cli(
+    capsys: pytest.CaptureFixture[str], arguments: list[str],
+) -> tuple[int, str, str]:
+    """One main() call however it ends: a return, or argparse's exit."""
+    try:
+        code = cli.main(arguments)
+    except SystemExit as stopped:
+        assert isinstance(stopped.code, int)
+        code = stopped.code
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _listed(text: str) -> list[str]:
+    return [line.split()[0] for line in text.splitlines() if re.match(r"  \S", line)]
+
+
+def _chat_listed(text: str) -> list[str]:
+    section = text.split("\ncommands:\n", 1)[1].split("\nExamples:", 1)[0]
+    return [line.split()[0] for line in section.splitlines()
+            if re.match(r"    \S", line)]
+
+
+def test_the_tier_table_is_the_parsers_exactly() -> None:
+    from agentctl import chat as chat_module
+
+    # The table itself, exact: a recount at this base found 57 top-level
+    # commands, 18 of which move, plus four names refused by name.
+    assert [(group.name, group.heading, group.commands, group.refused)
+            for group in cli._ADV_GROUPS] == [
+        ("delivery", "Delivery evidence",
+         ("receipt", "prompts", "answer", "pacing"), ("pacing",)),
+        ("session", "Naming internals",
+         ("anchor", "promote", "bind-session", "bind-profile"), ()),
+        ("ops", "Operations",
+         ("watch", "watch-agents", "tabs", "services", "install-units", "redact",
+          "kill-pid", "migrate", "migrate-layout"), ("tabs", "services")),
+        ("recovery", "Recovery",
+         ("restore", "restore-teams", "team", "reset", "repair"), ("team",)),
+        ("chat", "Chat administration",
+         ("launch", "init", "tick", "run", "deregister"), ()),
+    ]
+    _commands, registered = _visible_commands(cli.parser())
+    top = [name for _heading, names in cli._HELP_GROUPS for name in names]
+    routable = [name for group in cli._ADV_GROUPS if group.name != "chat"
+                for name in group.commands]
+    refused = [name for group in cli._ADV_GROUPS for name in group.refused]
+    # Three sets over the top parser: listed, moved and refused by name
+    # partition what main() can place, and a verb in two places fails.
+    assert len(top + routable) == len(set(top + routable))
+    assert sorted((set(top) - {"adv"}) | (set(routable) - set(refused))) == sorted(registered)
+    assert sorted(refused) == ["pacing", "services", "tabs", "team"]
+    assert not set(refused) & set(registered)
+    assert set(refused) <= set(cli._RUST_ONLY)
+    # idle is the fifth refused name and it stays at the top, unlisted
+    # because it isn't registered, but in no adv group either.
+    assert "idle" in cli._RUST_ONLY and "idle" not in routable + top + registered
+    # The 25 names this edition doesn't know at all gain nothing here: a
+    # tiering slice isn't where a parity decision gets made.
+    unknown = {
+        "approvals", "approve", "cancel", "codex-goal", "compact", "console",
+        "deny", "failed", "handback", "handover", "health", "history", "inbox",
+        "interrupt", "queue", "rebind-slot", "recovery", "requests",
+        "retire-stale-registration", "run-headless", "shutdown", "start-recovery",
+        "tail", "takeover", "turnover",
+    }
+    assert len(unknown) == 25
+    chat_adv = list(cli._ADV_GROUPS[-1].commands)
+    assert not unknown & (set(registered) | set(top) | set(routable)
+                          | set(chat_adv) | set(cli._RUST_ONLY))
+
+    # The chat split, against the chat parser itself and its descriptions.
+    chat_parser = chat_module._cli_parser()
+    _chat_commands, chat_registered = _visible_commands(chat_parser)
+    hidden = cast("tuple[str, ...]", getattr(chat_parser, "_hidden_commands"))
+    assert list(hidden) == chat_adv
+    assert sorted(chat_registered) == sorted(chat_module.COMMAND_DESCRIPTIONS)
+    kept = [name for name in chat_registered if name not in hidden]
+    assert kept == ["status", "history", "context", "reply", "close",
+                    "quickstart", "userguide"]
+    assert len(kept + chat_adv) == len(set(kept + chat_adv)) == len(chat_registered)
+    assert _chat_listed(chat_parser.format_help()) == kept
+    # herdr-chat has no adv, so the legacy listing keeps every verb.
+    legacy = chat_module._cli_parser(prog="herdr-chat", default_state=Path(".herdr-chat"))
+    assert getattr(legacy, "_hidden_commands") == ()
+    assert _chat_listed(legacy.format_help()) == chat_registered
+    assert "herdr-chat launch" in legacy.format_help()
+
+
+def test_adv_listings_and_every_help_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+
+    code, listing, err = _run_cli(capsys, ["adv"])
+    assert (code, err) == (0, "")
+    assert listing.startswith(
+        "Advanced commands\n\nUsage: agentctl adv <GROUP> <COMMAND> [OPTIONS]\n")
+    assert _listed(listing) == [group.name for group in cli._ADV_GROUPS]
+    collapsed = " ".join(listing.split())
+    for phrase in ("Prefixes work only inside adv", "an exact name always wins",
+                   "old spellings remain hidden aliases",
+                   "scripts should spell commands in full"):
+        assert phrase in collapsed
+    for form in (["adv", "-h"], ["adv", "--help"]):
+        assert _run_cli(capsys, form) == (0, listing, "")
+
+    summaries = cli._command_summaries(cli.parser())
+    for group in cli._ADV_GROUPS:
+        code, text, err = _run_cli(capsys, ["adv", group.name])
+        assert (code, err) == (0, "")
+        assert text.startswith(
+            f"agentctl adv {group.name}: {group.heading}\n\n"
+            f"Usage: agentctl adv {group.name} <COMMAND> [OPTIONS]\n")
+        # Only what this edition registers: promising tabs and then
+        # refusing it would overstate the surface.
+        assert _listed(text) == [name for name in group.commands
+                                 if name not in group.refused]
+        for form in (["adv", group.name, "-h"], ["adv", group.name, "--help"]):
+            assert _run_cli(capsys, form) == (0, text, "")
+        if group.name != "chat":
+            for name in _listed(text):
+                assert summaries[name] in " ".join(text.split())
+    # A bare group prefix lists the group it names.
+    assert _run_cli(capsys, ["adv", "r"]) == _run_cli(capsys, ["adv", "recovery"])
+    _code, chat_listing, _err = _run_cli(capsys, ["adv", "chat"])
+    assert "Launch a coordinator in this Herdr pane" in " ".join(chat_listing.split())
+
+    # A verb's help is the same help however it's spelled, and --registry
+    # still appears in it. The usage line may name the alias; it works.
+    for adv_form, alias in (
+        (["adv", "ops", "watch", "--help"], ["watch", "--help"]),
+        (["adv", "ops", "migrate-layout", "--help"], ["migrate-layout", "--help"]),
+        (["adv", "chat", "run", "--help"], ["chat", "run", "--help"]),
+    ):
+        code, text, err = _run_cli(capsys, adv_form)
+        assert (code, err) == (0, "")
+        assert (code, text, err) == _run_cli(capsys, alias)
+    assert "--registry" in _run_cli(capsys, ["adv", "ops", "watch", "--help"])[1]
+    run_help = _run_cli(capsys, ["adv", "chat", "run", "--help"])[1]
+    assert "--state" in run_help and "Example: agentctl adv chat run" in run_help
+
+    # Chat's own help keeps the reply loop and the guides, teaches the
+    # adv form in its examples, and points at the group.
+    code, chat_help, err = _run_cli(capsys, ["chat", "--help"])
+    assert (code, err) == (0, "")
+    assert _chat_listed(chat_help) == ["status", "history", "context", "reply",
+                                       "close", "quickstart", "userguide"]
+    assert "Chat administration lives under 'agentctl adv chat'" in chat_help
+    for verb in ("launch", "init", "run"):
+        assert f"agentctl adv chat {verb}" in chat_help
+        assert f"agentctl chat {verb}" not in chat_help
+    assert _run_cli(capsys, ["chat"]) == (0, chat_help, "")
+    quickstart = _run_cli(capsys, ["chat", "quickstart"])[1]
+    assert "agentctl adv chat launch" in quickstart
+    assert "agentctl chat launch" not in quickstart
+
+    # The top level lists 39 plus adv, under Learn more.
+    top_help = cli.parser().format_help()
+    learn = top_help.split("\nLearn more:\n", 1)[1].split("\nOptions:", 1)[0]
+    assert _listed(learn) == ["quickstart", "userguide", "adv"]
+    assert cli._ADV_SUMMARY in " ".join(top_help.split())
+    # Python has no help command, and adv doesn't invent one.
+    code, out, err = _run_cli(capsys, ["help", "adv"])
+    assert (code, out) == (2, "") and "invalid choice: 'help'" in err
+
+
+def test_prefixes_work_only_inside_adv_and_an_exact_name_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+
+    # watch, migrate and restore all prefix a sibling, so the person who
+    # typed the whole word gets that word (grant is the other edition's).
+    for arguments, canonical in (
+        (["adv", "ops", "watch"], ["watch"]),
+        (["adv", "ops", "migrate", "worker", "--backend", "herdr"],
+         ["migrate", "worker", "--backend", "herdr"]),
+        (["adv", "recovery", "restore"], ["restore"]),
+        (["adv", "o", "watch-"], ["watch-agents"]),
+        (["adv", "d", "a", "worker", "--option", "2"],
+         ["answer", "worker", "--option", "2"]),
+        (["adv", "c", "t"], ["chat", "tick"]),
+        (["--registry", "reg", "adv", "s", "bind-s", "w", "ID"],
+         ["--registry", "reg", "bind-session", "w", "ID"]),
+    ):
+        assert cli._apply_adv_tier(list(arguments), 2 if arguments[0].startswith("--") else 0) == (
+            canonical, 2 if arguments[0].startswith("--") else 0)
+    # And through main(), where the exact name meets its own refusal
+    # instead of an ambiguity error.
+    code, out, err = _run_cli(capsys, ["adv", "ops", "watch"])
+    assert (code, out) == (2, "") and "watch is implemented only" in err
+
+    # An ambiguous prefix in each group lists its candidates in table
+    # order and exits 2 rather than guessing. Chat's verbs all start
+    # with different letters, so only the empty token is ambiguous
+    # there; the five groups are the same way.
+    for arguments, message in (
+        (["adv", "delivery", "p"],
+         "agentctl: ambiguous adv prefix 'p' in 'adv delivery': prompts, pacing\n"),
+        (["adv", "session", "b"],
+         "agentctl: ambiguous adv prefix 'b' in 'adv session': "
+         "bind-session, bind-profile\n"),
+        (["adv", "ops", "w"],
+         "agentctl: ambiguous adv prefix 'w' in 'adv ops': watch, watch-agents\n"),
+        (["adv", "rec", "res"],
+         "agentctl: ambiguous adv prefix 'res' in 'adv recovery': "
+         "restore, restore-teams, reset\n"),
+        (["adv", "chat", ""],
+         "agentctl: ambiguous adv prefix '' in 'adv chat': "
+         "launch, init, tick, run, deregister\n"),
+        (["adv", ""],
+         "agentctl: ambiguous adv prefix '' in 'adv': "
+         "delivery, session, ops, recovery, chat\n"),
+        (["adv", "bogus"],
+         "agentctl: unknown adv group 'bogus' "
+         "(groups: delivery, session, ops, recovery, chat)\n"),
+        (["adv", "recovery", "bogus"],
+         "agentctl: unknown adv command 'bogus' in 'adv recovery' "
+         "(run 'agentctl adv recovery' to list its commands)\n"),
+        (["adv", "delivery", "failed"],
+         "agentctl: unknown adv command 'failed' in 'adv delivery' "
+         "(run 'agentctl adv delivery' to list its commands)\n"),
+        (["adv", "ops", "idle"],
+         "agentctl: unknown adv command 'idle' in 'adv ops' "
+         "(run 'agentctl adv ops' to list its commands)\n"),
+        (["adv", "chat", "status"],
+         "agentctl: unknown adv command 'status' in 'adv chat' "
+         "(run 'agentctl adv chat' to list its commands)\n"),
+        # A single dash isn't an option, so it's an unknown name at
+        # whichever level it stands, as the other edition has it.
+        (["adv", "-"],
+         "agentctl: unknown adv group '-' "
+         "(groups: delivery, session, ops, recovery, chat)\n"),
+        (["adv", "ops", "-"],
+         "agentctl: unknown adv command '-' in 'adv ops' "
+         "(run 'agentctl adv ops' to list its commands)\n"),
+    ):
+        assert _run_cli(capsys, arguments) == (2, "", message), arguments
+
+    # Top-level and old-alias spellings never take prefixes.
+    for arguments in (["wat"], ["watch-a"], ["mig"], ["chat", "la"], ["ad"]):
+        code, out, err = _run_cli(capsys, arguments)
+        assert (code, out) == (2, ""), arguments
+        assert "invalid choice" in err
+
+
+@pytest.mark.parametrize("group,verb,prefix", (
+    ("delivery", "pacing", "pac"),
+    ("ops", "tabs", "t"),
+    ("ops", "services", "s"),
+    ("recovery", "team", "t"),
+))
+def test_a_name_refused_by_name_refuses_identically_under_adv(
+    group: str, verb: str, prefix: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+    # Routable, exact and by prefix, but never listed -- and the refusal
+    # is the existing one, word for word, with exit 2 and no stdout.
+    old = _run_cli(capsys, [verb])
+    assert old[0] == 2 and old[1] == ""
+    assert f"agentctl: {verb} is implemented only by the Rust edition" in old[2]
+    assert _run_cli(capsys, ["adv", group, verb]) == old
+    assert _run_cli(capsys, ["adv", group, prefix]) == old
+    assert verb not in _listed(_run_cli(capsys, ["adv", group])[1])
+    # A terminal hears the same refusal and no alias note. Saying the
+    # old spelling still works, right before refusing it, would be
+    # both wrong and a difference from the adv form; pipes alone
+    # can't see that, which is how it slipped through once.
+    terminal = _pty_stderr([verb])
+    assert terminal == (old[0], old[2])
+    assert _pty_stderr(["adv", group, verb]) == terminal
+    assert capsys.readouterr().out == ""
+    # idle stays at the top and keeps the same refusal there.
+    code, out, err = _run_cli(capsys, ["idle"])
+    assert (code, out) == (2, "") and "idle is implemented only" in err
+
+
+def test_a_moved_verb_from_each_group_answers_the_same_both_ways(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    registry = str(project / ".agentctl")
+    for adv_form, alias in (
+        (["adv", "delivery", "receipt", "w", "id"], ["receipt", "w", "id"]),
+        (["adv", "delivery", "prompts", "ghost"], ["prompts", "ghost"]),
+        (["adv", "session", "anchor", "ghost"], ["anchor", "ghost"]),
+        (["adv", "ops", "migrate-layout"], ["migrate-layout"]),
+        (["adv", "recovery", "reset", "ghost"], ["reset", "ghost"]),
+        (["adv", "recovery", "restore"], ["restore"]),
+        (["adv", "chat", "deregister", "--bridge", "x"],
+         ["chat", "deregister", "--bridge", "x"]),
+    ):
+        assert _run_cli(capsys, ["--registry", registry, *adv_form]) == _run_cli(
+            capsys, ["--registry", registry, *alias]), adv_form
+
+    # No moved verb in this edition takes --json (the core reads all
+    # stayed at the top), so migrate-layout is the nearest case: an
+    # alias invocation's stdout still parses as exactly one document,
+    # with nothing on stderr.
+    assert not cli._JSON_COMMANDS & {
+        name for group in cli._ADV_GROUPS for name in group.commands}
+    code, out, err = _run_cli(capsys, ["--registry", registry, "migrate-layout"])
+    assert (code, err) == (0, "")
+    assert cast("dict[str, object]", _pretty(out))["registry"] == registry
+
+
+def _pty_stderr(arguments: list[str]) -> tuple[int, str]:
+    """One main() call with stderr on a real terminal, stdout left alone."""
+    import pty
+
+    master, slave = pty.openpty()
+    stream = os.fdopen(slave, "w")
+    previous = sys.stderr
+    sys.stderr = stream
+    try:
+        try:
+            code = cli.main(arguments)
+        except SystemExit as stopped:
+            assert isinstance(stopped.code, int)
+            code = stopped.code
+    finally:
+        sys.stderr = previous
+        stream.close()
+    chunks = []
+    try:
+        while chunk := os.read(master, 65536):
+            chunks.append(chunk)
+    except OSError:
+        pass  # the slave closed; a pty master can report that as EIO
+    os.close(master)
+    return code, b"".join(chunks).decode().replace("\r\n", "\n")
+
+
+def test_the_alias_note_reaches_a_terminal_and_never_a_pipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    registry = str(project / ".agentctl")
+
+    # A pipe hears nothing extra, on either stream.
+    code, out, err = _run_cli(capsys, ["watch"])
+    assert (code, out) == (2, "") and "note:" not in err
+    code, out, err = _run_cli(capsys, ["chat", "deregister", "--bridge", "x"])
+    assert (code, out) == (2, "") and "note:" not in err
+
+    # A terminal gets one line on stderr, and the command still does
+    # exactly what it did. Globals before the command, and the chat
+    # parser's own --state between chat and its verb, don't hide it.
+    for arguments, note in (
+        (["--registry", registry, "migrate-layout"],
+         "agentctl: note: 'agentctl migrate-layout' is now "
+         "'agentctl adv ops migrate-layout'; the old spelling still works\n"),
+        (["--registry", registry, "--show-tokens", "migrate-layout"],
+         "agentctl: note: 'agentctl migrate-layout' is now "
+         "'agentctl adv ops migrate-layout'; the old spelling still works\n"),
+        (["chat", "launch", "--help"],
+         "agentctl: note: 'agentctl chat launch' is now "
+         "'agentctl adv chat launch'; the old spelling still works\n"),
+        (["chat", "--state", str(tmp_path / "bridge"), "launch", "--help"],
+         "agentctl: note: 'agentctl chat launch' is now "
+         "'agentctl adv chat launch'; the old spelling still works\n"),
+        (["chat", f"--state={tmp_path / 'bridge'}", "launch", "--help"],
+         "agentctl: note: 'agentctl chat launch' is now "
+         "'agentctl adv chat launch'; the old spelling still works\n"),
+    ):
+        code, err = _pty_stderr(arguments)
+        assert code == 0, arguments
+        assert err == note, arguments
+        assert capsys.readouterr().out != ""
+
+    # A registered Rust-only verb refuses on a terminal exactly as it
+    # does under adv, every one of them: saying the old spelling still
+    # works right before the refusal would be wrong in the same way it
+    # was for a name this edition doesn't register. Its help page does
+    # answer, so that form keeps the note.
+    for group in cli._ADV_GROUPS:
+        for verb in group.commands:
+            if group.name == "chat" or verb in group.refused or verb not in cli._RUST_ONLY:
+                continue
+            terminal = _pty_stderr([verb])
+            assert terminal[0] == 2 and "note:" not in terminal[1], verb
+            assert _pty_stderr(["adv", group.name, verb]) == terminal, verb
+            assert capsys.readouterr().out == ""
+    for arguments, canonical in (
+        (["--registry", registry, "--show-tokens", "restore"],
+         ["--registry", registry, "--show-tokens", "adv", "recovery", "restore"]),
+        (["chat", "deregister", "--bridge", "x"], ["adv", "chat", "deregister"]),
+        (["chat", "--state", str(tmp_path / "bridge"), "deregister"],
+         ["adv", "chat", "deregister"]),
+        (["chat", f"--state={tmp_path / 'bridge'}", "deregister"],
+         ["adv", "chat", "deregister"]),
+    ):
+        terminal = _pty_stderr(arguments)
+        assert terminal[0] == 2 and "note:" not in terminal[1], arguments
+        assert _pty_stderr(canonical) == terminal, arguments
+        assert capsys.readouterr().out == ""
+    for arguments, note in (
+        (["watch", "--help"], "'agentctl watch' is now 'agentctl adv ops watch'"),
+        (["chat", "deregister", "--help"],
+         "'agentctl chat deregister' is now 'agentctl adv chat deregister'"),
+    ):
+        code, err = _pty_stderr(arguments)
+        assert code == 0 and note in err, arguments
+        assert capsys.readouterr().out != ""
+
+    # The canonical spelling, a verb that stayed put, and a line the scan
+    # can't place all stay quiet even on a terminal.
+    for arguments in (
+        ["adv", "ops", "watch"],
+        ["adv", "chat", "deregister"],
+        ["idle"],
+        ["--bogus", "watch"],
+        ["chat", "--bogus", "launch"],
+        ["chat", "--help"],
+        ["--help", "watch"],
+        ["--", "watch", "--help"],
+    ):
+        _code, err = _pty_stderr(arguments)
+        assert "note:" not in err, arguments
+        capsys.readouterr()
+
+
+def test_globals_stand_before_adv_or_after_the_full_verb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, elsewhere = _chdir_project(tmp_path, monkeypatch)
+    registry = str(project / ".agentctl")
+
+    before = _run_cli(capsys, ["--registry", registry, "adv", "ops", "migrate-layout"])
+    after = _run_cli(capsys, ["adv", "ops", "migrate-layout", "--registry", registry])
+    assert before == after and before[0] == 0
+    assert json.loads(before[1])["registry"] == registry
+    assert _run_cli(capsys, [
+        "--show-tokens", "adv", "ops", "migrate-layout", "--registry", registry,
+        "--herdr-bin", "custom-herdr"]) == before
+    # -C stands only before the command, which now means before adv.
+    monkeypatch.chdir(elsewhere)
+    code, out, _err = _run_cli(capsys, ["-C", str(project), "adv", "ops", "migrate-layout"])
+    assert code == 0 and json.loads(out)["registry"] == registry
+    monkeypatch.chdir(elsewhere)
+
+    # The middle is a usage error naming the level reached, rather than
+    # a run from the wrong registry.
+    for arguments, message in (
+        (["adv", "--registry", registry, "ops", "watch"],
+         "agentctl: unexpected '--registry' inside 'adv'; global options go "
+         "before 'adv' or after the full command\n"),
+        (["adv", "ops", "--registry", registry, "watch"],
+         "agentctl: unexpected '--registry' inside 'adv ops'; global options go "
+         "before 'adv' or after the full command\n"),
+        (["adv", f"--registry={registry}", "ops"],
+         f"agentctl: unexpected '--registry={registry}' inside 'adv'; global "
+         "options go before 'adv' or after the full command\n"),
+        (["adv", "-C", str(project), "ops"],
+         "agentctl: unexpected '-C' inside 'adv'; global options go "
+         "before 'adv' or after the full command\n"),
+        (["adv", "ops", "--version"],
+         "agentctl: unexpected '--version' inside 'adv ops'; global options go "
+         "before 'adv' or after the full command\n"),
+        (["adv", "--show-tokens", "ops"],
+         "agentctl: unexpected '--show-tokens' inside 'adv'; global options go "
+         "before 'adv' or after the full command\n"),
+    ):
+        assert _run_cli(capsys, arguments) == (2, "", message), arguments
+
+
+def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, elsewhere = _chdir_project(tmp_path, monkeypatch)
+
+    # Text after -- is text, however it's spelled.
+    code, out, err = _run_cli(capsys, [
+        "--registry", str(project / ".agentctl"), "send", "ghost", "--", "adv"])
+    assert (code, out) == (75, "") and "unknown agent 'ghost'" in err
+    # A value that spells adv is still the value, in both spellings.
+    for arguments in (["--registry=adv", "capabilities"],
+                      ["--registry", "adv", "capabilities"]):
+        code, out, _err = _run_cli(capsys, arguments)
+        assert code == 0 and json.loads(out)["registry"] == "adv"
+    # -C adv names a directory.
+    (elsewhere / "adv" / ".agentctl").mkdir(parents=True, mode=0o700)
+    code, out, _err = _run_cli(capsys, ["-C", "adv", "capabilities"])
+    assert code == 0
+    assert json.loads(out)["registry"] == str(elsewhere / "adv" / ".agentctl")
+    monkeypatch.chdir(elsewhere)
+
+    # Help, --version and --userguide before the command word leave the
+    # parser in charge, exactly as the -C scan already had it.
+    code, top, _err = _run_cli(capsys, ["--help", "adv", "ops", "watch"])
+    assert code == 0 and top == cli.parser().format_help()
+    code, out, _err = _run_cli(capsys, ["--version", "adv"])
+    assert code == 0 and out.startswith("agentctl ")
+    # --userguide isn't an argparse action, so the parser goes on to
+    # judge the word after it and adv is its invalid choice. The point
+    # is only that the prescan didn't claim the line first.
+    code, out, err = _run_cli(capsys, ["--userguide", "adv"])
+    assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
+    # A -- in command position ends the scan, so the parser answers for
+    # what follows: a registered command still runs, and adv, which the
+    # parser doesn't register, is its invalid choice.
+    code, out, _err = _run_cli(capsys, ["--", "list", "--json",
+                                       "--registry", str(project / ".agentctl")])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    code, out, err = _run_cli(capsys, ["--", "adv", "ops", "watch"])
+    assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
+
+
+def test_adv_chat_keeps_bridge_state_and_the_herdr_bin_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agentctl import chat as chat_module
+
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    seen: list[tuple[list[str], Path]] = []
+
+    def chat_main(argv: object = None, *, prog: str = "agentctl chat",
+                  default_state: Path = Path(".agentctl/.chat")) -> int:
+        seen.append((list(cast("list[str]", argv)), default_state))
+        return 7
+
+    monkeypatch.setattr(chat_module, "run_cli", chat_main)
+    # --state collides: the registry alias before adv, bridge state in
+    # the tail. The tail is untouched, so the bridge keeps its own.
+    bridge = tmp_path / "bridge"
+    code, out, err = _run_cli(capsys, [
+        "--registry", str(project / ".agentctl"), "adv", "chat", "run",
+        "--state", str(bridge), "--interval", "10"])
+    assert (code, out, err) == (7, "", "")
+    assert seen == [(["run", "--state", str(bridge), "--interval", "10"],
+                     project / ".agentctl" / ".chat")]
+    # A prefixed spelling canonicalises to the same line, and -C still
+    # runs first.
+    seen.clear()
+    code, _out, _err = _run_cli(capsys, ["-C", str(project), "adv", "c", "t"])
+    assert code == 7
+    assert seen == [(["tick"], project / ".agentctl" / ".chat")]
+
+    # --herdr-bin before adv chat meets the same refusal chat always had.
+    monkeypatch.chdir(_elsewhere)
+    for arguments in (["--herdr-bin", "custom-herdr", "adv", "chat", "run"],
+                      ["--herdr-bin", "custom-herdr", "chat", "run"]):
+        code, out, err = _run_cli(capsys, arguments)
+        assert (code, out) == (2, ""), arguments
+        assert "--herdr-bin applies to session commands" in err
+
+
+def test_harness_verbs_name_their_harness_or_mode_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+    summaries = cli._command_summaries(cli.parser())
+    # codex-goal and compact aren't registered in this edition at all,
+    # so these three are the whole harness-specific surface here.
+    _commands, registered = _visible_commands(cli.parser())
+    assert "codex-goal" not in registered and "compact" not in registered
+    assert summaries["goal"] == (
+        "Inspect or set an interactive agent's goal (native /goal and native "
+        "state for Codex; a plain goal instruction for other harnesses).")
+    assert "headless or interactive" in summaries["set-effort"]
+    assert "validated against its harness" in summaries["set-effort"]
+    assert "interactive Muse pane only" in summaries["set-model"]
+    # Nothing half-works: goal's other-harness form is a plain instruction
+    # by design, and the other two are stubs that refuse every agent.
+    for arguments in (["set-effort", "ghost", "high"], ["set-model", "ghost", "m"]):
+        code, out, err = _run_cli(capsys, arguments)
+        assert (code, out) == (2, ""), arguments
+        assert "implemented only by the Rust edition" in err

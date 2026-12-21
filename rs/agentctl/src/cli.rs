@@ -377,12 +377,12 @@ enum Commands {
         after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when Claude Code has a transcript for it,\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit."
     )]
     RunHeadless(RunHeadless),
-    /// Record a new reasoning effort for a live agent (#1216 agentctl-effort-option): headless agents apply it from the next wrapper launch, TUI agents at a safe point or on restart --resume; a mid-turn agent is never interrupted without --urgent
+    /// Record a new reasoning effort for a Claude Code, Muse, Codex, agy or Pi agent, headless or in a terminal (#1216 agentctl-effort-option). Another harness, or a level that harness doesn't take, is refused by name; headless agents apply it from the next wrapper launch, terminal agents at a safe point or on restart --resume, and a mid-turn agent is never interrupted without --urgent
     #[command(
-        after_help = "Examples:\n  agentctl set-effort coordinator high\n  agentctl set-effort coordinator medium --urgent\n\nThe level is validated against the agent's harness (Claude Code: low, medium, high, xhigh, max; Muse: none, minimal, low, medium, high, xhigh, max, ultra; Codex: minimal, low, medium, high, xhigh, max, ultra) and recorded in the agent record at once, overriding its profile. Headless agents apply it when their wrapper next launches (restart the unit or the wrapper to apply now); TUI agents apply it at a safe point through the harness control where one exists, otherwise on restart --resume. Without --urgent a mid-turn agent is left alone and the change is reported as recorded, not yet effective. Prints {name, effort, previous_effort, applies}."
+        after_help = "Examples:\n  agentctl set-effort coordinator high\n  agentctl set-effort coordinator medium --urgent\n\nThe level is validated against the agent's harness (Claude Code: low, medium, high, xhigh, max; Muse: none, minimal, low, medium, high, xhigh, max, ultra; Codex: minimal, low, medium, high, xhigh, max, ultra; agy: low, medium, high, xhigh; Pi: none, minimal, low, medium, high, xhigh, max) and recorded in the agent record at once, overriding its profile. Headless agents apply it when their wrapper next launches (restart the unit or the wrapper to apply now); TUI agents apply it at a safe point through the harness control where one exists, otherwise on restart --resume. Without --urgent a mid-turn agent is left alone and the change is reported as recorded, not yet effective. Prints {name, effort, previous_effort, applies}."
     )]
     SetEffort(SetEffort),
-    /// Record a per-agent model override, or change an idle Muse pane live (#1396 agentctl-console-effort-model, #2988 agentctl-live-model-change): plain form wins on relaunch; --live proves the pane switch before recording it
+    /// Record a model override for a Claude Code, Muse, Codex, agy or Pi agent, headless or in a terminal; --live changes an idle Muse pane now. The plain form (#1396 agentctl-console-effort-model, #2988 agentctl-live-model-change) wins on relaunch and an agentcloud session refuses it; --live is a local interactive Muse pane only, and it proves the switch before recording it
     #[command(
         after_help = "Examples:\n  agentctl set-model coordinator claude-sonnet-4-5\n  agentctl set-model worker model-second --live\n\nPlain form validates the model shape and records an override for relaunch (status effective_args then carries it, launch values redacted without --show-argv, and the relaunch clears the stale resolved model before capture, #2838); AgentCloud refuses, because recording and restart do not patch its cloud session. --live supports a local interactive Muse pane only. It needs a verified idle pane, empty editor, and empty agentctl and Muse queues; it pastes /model MODEL once, presses Enter once, and records the override and resolved model only after Muse's strict answer and footer prove the switch. Uncertain input updates no metadata and is never retried automatically. Muse may also save a catalogued model as the user's saved default. Claude Code and Codex have no proved direct form here, so --live refuses them and names restart. Prints {name, model, previous_model, applies}, plus {effective_model, live, evidence} with --live."
     )]
@@ -461,7 +461,7 @@ enum Commands {
         after_help = "Example: agentctl wait reviewer --timeout 60\n\nFor an agentcloud agent this is `agentcloudctl wait --until settle`: success means the current or\nlast run completed (or none has run); a failed or interrupted run exits 75 with a redirect."
     )]
     Wait(Wait),
-    /// Inspect a goal or set an ongoing objective (native /goal for Codex)
+    /// Inspect or set an interactive agent's goal: a native /goal for Codex, an ordinary prompt carrying the objective for every other harness. A headless or agentcloud agent is refused by name
     #[command(
         after_help = "Examples:\n  agentctl goal reviewer\n  agentctl goal reviewer 'Complete the review and report blockers'\n  agentctl goal reviewer --file goal.txt --deadline 120\n\nSetting a goal is bounded like a send: the wait for the agent's lock, the queue and pane locks,\nand readiness all end by --deadline (default: send_deadline_seconds in the registry's\nsettings.json, else 600 s), with exit 75 and the goal's prompt left pending. A stop or archive\nof the agent waits for that lock too, so it proceeds once the goal is typed or gives up.\nSIGTERM, SIGINT and SIGHUP end the command at once, and a Herdr command it was running ends\nwith it."
     )]
@@ -512,7 +512,7 @@ enum Commands {
     /// Serve MCP stdio access to the same named sessions and operations as this CLI
     #[command(after_help = "Example: agentctl mcp")]
     Mcp,
-    /// Initialize, inspect, recover, or run a durable chat bridge
+    /// Reply to chat requests and read what reached the chat; bridge administration lives in `agentctl adv chat`
     #[command(
         after_help = "Example: agentctl chat status --bridge-state ~/.local/state/agentctl/chat"
     )]
@@ -1854,7 +1854,7 @@ fn answer_prompt<A: crate::subagents::ManagedApi + ?Sized>(
 struct SetEffort {
     #[command(flatten)]
     agent: Named,
-    /// New reasoning effort level, validated against the agent's harness (Claude Code: low, medium, high, xhigh, max; Muse: none, minimal, low, medium, high, xhigh, max, ultra; Codex: minimal, low, medium, high, xhigh, max, ultra)
+    /// New reasoning effort level, validated against the agent's harness (Claude Code: low, medium, high, xhigh, max; Muse: none, minimal, low, medium, high, xhigh, max, ultra; Codex: minimal, low, medium, high, xhigh, max, ultra; agy: low, medium, high, xhigh; Pi: none, minimal, low, medium, high, xhigh, max)
     #[arg(value_name = "LEVEL")]
     level: String,
     /// Allow the change to take effect even while the agent is mid-turn (the running turn itself is never killed; the new level applies from the next turn or launch)
@@ -3168,22 +3168,22 @@ enum ChatCommand {
         after_help = "Example:\n  agentctl --registry ~/project/.agentctl chat status --bridge-state ~/.local/state/agentctl/chat\n\nBesides the bridge's own records, delivery_alarm.agent_lock says who holds the bridged agent's\nlifecycle lock in --registry (from /proc/locks) and which senders are waiting for it, longest first,\nand each stalled request that has not reached the agent's queue gets waiting_on, one sentence\nnaming the holder and the waiters. Every managed send holds that lock until its delivery is\nconfirmed, so a request can wait behind other agents' messages; the bridge's own sends wait at\nurgent rank, ahead of watcher waiters and ordinary waiters in either edition once\nregistered on every gate of its set, across a layout migration too (a waiter that\ndeferred 300 s tries anyway, and older or plain flock users stay outside). Each waiter names its rank.\nPass the registry the bridge runs with."
     )]
     Status(ChatState),
-    /// Grant explicit senders temporary permission to message the bridge
+    /// Grant explicit senders temporary permission to message the bridge; a running bridge picks the change up without a restart
     #[command(
         after_help = "Examples:\n  agentctl chat grant --bridge-state DIR U0GUEST001 --for 12h --note 'project discussion'\n  agentctl chat grant --bridge-state DIR member@example.org --for 7d\n  agentctl chat grant --bridge-state DIR --all-members --for 30m\n\nEvery grant needs a positive duration. The default configurable maximum is 30 days.\nNames need an outbound helper supporting resolve_sender; raw provider IDs work without it.\n--all-members enumerates every configured channel now, lists each saved ID, and never grants\na wildcard or future members. A running bridge refreshes its sender list after the current\nprovider item or heartbeat; expiry and revocation are checked again for each batch."
     )]
     Grant(ChatGrant),
-    /// List permanent owners and active or expired grants, with time remaining
+    /// List permanent owners and active or expired grants, with time remaining, read-only
     #[command(
         after_help = "Example: agentctl chat grants --bridge-state DIR\n\nRead-only; never contacts Herdr or the provider. Expired grants stay listed until revoked or\nrenewed. Times in --json are Unix milliseconds and remaining_seconds is zero when expired."
     )]
     Grants(ChatGrants),
-    /// Revoke temporary sender grants; permanent owners cannot be removed
+    /// Revoke temporary sender grants, which a running bridge applies to new messages at once; permanent owners cannot be removed
     #[command(
         after_help = "Example: agentctl chat revoke --bridge-state DIR U0GUEST001\n\nUse provider IDs or names resolved by the configured helper. Revocation applies to new\nmessages immediately at admission, including on an already open provider subscription."
     )]
     Revoke(ChatRevoke),
-    /// Change max_grant_seconds in the existing bridge config without re-initializing it
+    /// Change max_grant_seconds in the existing bridge config without re-initializing it: future grants only, and the service doesn't need to restart
     #[command(
         after_help = "Example: agentctl chat grant-limit --bridge-state DIR --for 30d\n\nThe default maximum is 30 days. This sets the limit for future grants and renewals; already\nissued grants keep their recorded expiry. The service does not need to restart."
     )]
@@ -3195,7 +3195,7 @@ enum ChatCommand {
         after_help = "Example: agentctl chat retry-boundary-gap --bridge-state /home/me/chat-state --expected-gap-sha256 <SHA256> --expected-checkpoint-sha256 <SHA256> --expected-configuration-sha256 <SHA256> --keep-cursor <CURSOR> --evidence-file /home/me/private/evidence.json --evidence-sha256 <SHA256>\n\nThis preserves the cursor and unresolved gap. Recovery requires a newer exact provider commit; changed message payloads or a replacement checkpoint are refused."
     )]
     RetryBoundaryGap(ChatRetryGap),
-    /// Accept a provider checkpoint in place of a saved boundary whose messages are all stored
+    /// Accept a provider checkpoint in place of a saved boundary whose messages are all stored; the bridge must be stopped
     #[command(
         after_help = "Example: agentctl chat accept-checkpoint-boundary --bridge-state /home/me/chat-state --keep-cursor <CURSOR> --expected-checkpoint-sha256 <SHA256> --expected-configuration-sha256 <SHA256>\n\nUse it when `chat status` reports a boundary_mismatch whose offered batch is a checkpoint only: the provider can resume at the saved inclusive cursor only as a checkpoint, while the saved boundary there also carried messages. The command refuses unless the service is stopped, the pins match, the cursor is the current one, no gap is unresolved, the boundary's provider commit is confirmed, and every saved boundary message is a stored request that is acknowledged and was delivered or replied to (or a retired request). It writes one audit under boundary-acceptances/ and removes boundary-mismatch.json; start the service afterwards. The cursor never moves backwards or skips: the provider's checkpoint at this cursor is admitted once and delivery resumes after it."
     )]
@@ -3217,8 +3217,9 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat latency --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat latency --bridge-state DIR --since 2h\n  agentctl chat latency --bridge-state DIR --since 2026-10-29T12:00:00Z --json\n\nStages, for each request the bridge retains: posted (the provider's message time) -> admitted\n(stored as a request); admitted -> acknowledged (the first reaction confirmed added); admitted ->\ndelivered (the prompt verified typed, or a headless model started it: when the second reaction is\nqueued); delivered -> first reply sent; and posted -> first reply sent. Ingestion is labelled per\npath (#1313): a terminal target's ingestion is admitted -> delivered (typed), while a headless\ntarget's splits as admitted -> accepted (its queue accepted the prompt) and accepted -> turn\nstart (the queue wait, as accepted -> delivered); records from before accepted was recorded,\nand terminal requests, leave those two stages out, never zero. Chat providers such as\nSlack record no time on a reaction, so these come from the bridge's records; a request that has\nnot reached a stage is left out of that stage. The table gives the count, p50, p90, p99 and max\nin seconds (nearest rank), then the newest --last requests. --json prints one document (schema\nagentctl-chat-latency/v1) with every request and times in Unix milliseconds. Read-only; never\ncontacts Herdr or the provider.\n\nStamps (#897): at delivery each request records what it was delivered to: target agent, launch\nprofile, harness, model, effort, adapter, role and protocol, from the agent record, its profile in\nprofiles.json (whose optional role and protocol keys say what the record cannot) and the registry's\ncoordinator designation; a value no source gives is `unknown`. Where the target's transcript is\nfollowed, the first reply is split into thinking (delivered -> first tool call) and tools (first\ntool call -> first reply); elsewhere the split is unavailable. --by groups the folded day summaries\nby any of profile (model, effort and adapter), model, effort, adapter, harness, launch-profile,\nrole, protocol and coordinator, comma-separated. Jams: the bridge records a jam window in\nlatency-jams.jsonl when errors said a delivery was blocked (a stranded paste or draft, the pane's\nlock, a held or paused queue, a refusal retried, a target down) for 5 minutes or more, never for an\nagent that was only busy; `chat jam` records one by hand. --exclude-jams leaves out requests\nadmitted inside one (for --by, those folded as jammed). The service writes last week's export to\nlatency-exports/<ISO week>.json and prunes latency stats, stamped rows (latency-records/) and\njams after 90 days; request records are never pruned by it. --export writes last week's export now."
     )]
     Latency(ChatLatency),
-    /// Record a period in which the bridge could not deliver (a jam), so `chat latency
-    /// --exclude-jams` leaves out the requests admitted in it
+    /// Record a period in which the bridge could not deliver (a jam) for latency reports
+    /// only, without touching delivery, so `chat latency --exclude-jams` leaves out the
+    /// requests admitted in it
     #[command(
         after_help = "Examples:\n  agentctl chat jam --bridge-state DIR --start 2026-11-03T20:06:00-05:00 --end 2026-11-04T10:21:00-05:00 --cause composer-blocked --note \"stranded composer, #825\"\n  agentctl chat jam --bridge-state DIR --start 45m --cause bridge-restart\n\nThe window is appended to latency-jams.jsonl in the bridge state (source `operator`) beside the\nwindows the bridge records itself. Requests folded into day summaries before the window was\nrecorded keep their summary; the request listing and the stamped rows read windows when asked.\nWindows are pruned after 90 days. Prints the window as JSON."
     )]
@@ -3231,7 +3232,7 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat stranded --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat stranded --bridge NAME --all --json\n\nA request is stranded when its prompt still waits to be typed (pending or submitting, and not\nsettled), it was admitted --older-than ago or longer (default 30m), and its last attempt does not\nsay it waits only because its agent is busy. Each one is listed with its key, reply id and message\nnumber, thread, phase and age, and the agent it is for: a bound thread's agent with its generation\ntoken, or the bridge's own target. Then come what the registry says about that agent (same;\nrenamed to NEW; revived as NEW; name-reused, by another generation; gone; ambiguous; journal-wait,\nfor an incomplete rename or revive; or untracked, when no generation was recorded), the entries for\nits prompt in the registered and archived queues that may hold it, its last delivery error, and\nthe start of the message. --all also lists the waiting requests that are not stranded, and the\nuncertain ones not settled.\n\nIt only reads. It does not open the bridge state the way the bridge does, uses no agent lock or\nalias lookup, takes no lock, and reads request records field by field. So it works on another\nteam's bridge state, written by another agentctl build, while that bridge runs; the listing is a\nsnapshot that may be a moment out of date. Agents are looked up in --registry (the nearest\n.agentctl when absent); for a state under REGISTRY/bridges/NAME given with another registry, it\nsays which registry to pass. --json prints one document (schema agentctl-chat-stranded/v1).\nA record it cannot judge makes the listing INCOMPLETE, named in its first lines: one it cannot\nread (or larger than 8 MiB), one with a phase it does not know, or a waiting one with no\nadmission time; so does a --registry that does not exist. Text taken from records and the\nregistry is printed on one line, with control and direction characters written as \\u{hex}.\nExit status: 0 when nothing is stranded, 3 when something is, 1 when the requests cannot be\nlisted or the listing is incomplete, 2 for a usage error."
     )]
     Stranded(ChatStranded),
-    /// Settle one delivery_uncertain request as delivered or abandoned, with a durable record
+    /// Settle one delivery_uncertain request as delivered or abandoned, with a durable record; the bridge must be stopped
     #[command(
         after_help = "Example: agentctl chat settle R7 --bridge-state DIR --as delivered --reason \"the prompt is on the agent's screen\"\n\nKEY is the request key or its reply alias (as printed in the request prompt). The bridge must be stopped. A settled request is final: health and status stop counting it as uncertain, and the settlement (who, when, why) stays on the request for `chat inspect`."
     )]
@@ -3265,7 +3266,7 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat late-blocks\n  agentctl chat late-blocks 007\n\nRead-only: lists each late continuation block (written before the bridge last started, under a continuation number, for a thread that already holds a reply) with its agent, request, assigned and printed reply IDs, written time, and text. The target's transcript and each bound agent's are read, each scoped to its own requests. Nothing is posted or changed."
     )]
     LateBlocks(ChatSent),
-    /// List the replies a restarted bridge holds back as stale, or send or drop one
+    /// List the replies a restarted bridge holds back as stale, or release or drop one and wake the running bridge to act on it
     #[command(
         after_help = "Examples:\n  agentctl chat held\n  agentctl chat held --bridge-state ~/.local/state/agentctl/chat --send <KEY>/2\n  agentctl chat held --drop <KEY>/2\n\n`chat run` no longer holds a reply back for its age: a late one goes out with a late tag (#2420), and\nreplies an older build held (#781) are released when it starts. Without --send or --drop this\nlists them, oldest first: each as KEY/ORDINAL, when it was captured, why it is held, and its first 300\ncharacters; --json prints one document (schema agentctl-chat-held/v1) with each reply's whole text.\n--send KEY/ORDINAL takes the hold off, so the service sends the reply as it is; --drop KEY/ORDINAL\nmarks it never to be sent, so the request's later replies go out. To change a held reply, drop it and\nsend the new text with `chat reply`. Either prints one JSON object (reply, outcome released or\ndropped, service_woken) and wakes a service running on the state, as `chat reply` does. Without\n--bridge-state or --bridge it finds the bridge as `chat reply` does. Exit status: 0 on success; 1\nwhen the state cannot be read or written or KEY/ORDINAL names no held reply; 2 for a usage error."
     )]
@@ -3293,7 +3294,7 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat bindings museli-lt\n  agentctl chat bindings museli-lt --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat bindings museli-lt --all --json\n\nLists the agent's active bindings, oldest first: thread, agent, when the binding opened (UTC), who opened it (`not recorded` for bindings written before openers were recorded), the bridge state directory, and the binding state. --all adds ended bindings with their ended reasons. With --bridge-state DIR or --bridge NAME it covers that one bridge; without either it covers every bridge registered for discovery in the registry, so an agent can check everywhere before it binds anywhere. Damaged, crowded or conflicting discovery evidence, a registered bridge discovery cannot inspect, and any bridge holding a deregistration journal (a complete archive a claim still names included) are named unchecked (#3049, #3085). --json prints one document (schema agentctl-chat-bindings/v1) with the same fields, times also as Unix milliseconds, and generation tokens redacted unless --show-tokens is given. A bridge whose bindings cannot be read fails the command naming its path. Read-only; never contacts Herdr or the provider. Exit status: 0 on success (including no bindings); 1 when a bindings file cannot be read or no bridge is registered for discovery; 2 for a usage error."
     )]
     Bindings(ChatBindings),
-    /// End one thread's chat binding (#2839 agentctl-bind-guard)
+    /// End one thread's chat binding, so later messages there go to the coordinator, and post a notice saying so (#2839 agentctl-bind-guard)
     #[command(
         after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat --thread spaces/example/threads/abc\n  agentctl chat unbind --bridge-state DIR --thread THREAD --reason \"the user asked to move this conversation\"\n\nEnds the one active binding naming --thread: the binding's state becomes ended durably, the reason records who ended it (cli-end:owner-terminal, cli-end:agent:NAME or cli-end:unproved-caller, plus --reason words when given), and one [agentctl chat bridge] notice posts in the thread saying later messages there go to the coordinator. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, agent, ended, reason and notice_posted (whether the notice was posted at once rather than left for the running service).\n\nEnd a binding only if the user has asked you to end it. `agentctl chat open-thread` refuses while the agent has an active binding and prints this command for each one; run it when the user asked for the rebind, then open the new thread. Check bindings first with `agentctl chat bindings NAME`. Exit status: 0 when the binding ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
     )]
@@ -3340,7 +3341,7 @@ enum ChatCommand {
     )]
     Context(ChatContext),
     /// Move a bridge's state directory into the registry, REGISTRY/bridges/NAME, leaving a link
-    /// at the old path (a dry run unless --apply)
+    /// at the old path (a dry run unless --apply; the bridge must be stopped)
     #[command(
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat migrate-state --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat migrate-state --bridge-state ~/.local/state/agentctl/chat --name coord --apply\n\nBridge state lives with the project it serves (#707 chat-prompt-anatomy), like .git: one\ndirectory per bridge under REGISTRY/bridges/. This moves an existing state there with one\nno-replace rename and leaves an absolute canonical link at the old path, so a relative\nregistry, a systemd unit, a services snapshot, an older prompt's command and --bridge-state\nOLD keep working unchanged (chat commands follow a link\nthe current user owns); --bridge NAME names the new place directly. NAME defaults to the agent\nthe bridge targets.\n\nWithout --apply it prints the plan, creates nothing, and proves the same private real\nbridges/, target, filesystem and stopped runner the move will (#3049). It is refused while a\n`chat run` holds the state (stop the service first; an applied move holds the runner lock\nthrough the index update), when REGISTRY/bridges/NAME exists, when the registry does not\nexist, or when the move would cross filesystems (the refusal gives the copy steps). After the\nmove the per-user bridge index names the new place, or the report says it is off; an index\nfailure exits 1 and says where the state stands.\nUpgrade every agentctl that reads the registry (watchers, the team bin, a shared PATH build)\nfirst: a build without `bridges` among the registry's reserved names would list REGISTRY/bridges\nas an agent with no record.\n\nPrints one JSON object (schema agentctl-chat-migrate-state/v1): state, target, agent,\napplied, steps and next, or refused with the reason, a partial move's standing place, or\nalready_migrated for an inspected bridge under a valid name, by link or in place. Exit\nstatus: 0 for a proved plan, a move, or one already made; 1 when refused or partial."
     )]
@@ -4506,13 +4507,20 @@ fn command_json(value: &str) -> Result<GoalCommand, String> {
     Ok(GoalCommand(command))
 }
 
-/// The parser the real command line uses: clap's own tree, with the grouped
-/// root listing [`crate::cli_help`] renders from it. Every subcommand keeps
-/// clap's generated help, so this differs from `Cli::command()` at the top
-/// level only.
+/// The parser the real command line uses: clap's own tree, with the
+/// listings [`crate::cli_help`] renders from it at the root and in
+/// `chat`, the two places the tier filtered. Every other subcommand
+/// keeps clap's generated help, so a moved verb's own page is what
+/// it always was, usage line included.
 fn cli_command() -> clap::Command {
     let mut command = Cli::command();
     command.build();
+    if let Some(chat) = command.find_subcommand_mut("chat") {
+        let template = crate::cli_help::chat_help_template(chat);
+        // In place, rather than `mut_subcommand`, which would move
+        // chat to the end of clap's own order for no reason.
+        *chat = std::mem::replace(chat, clap::Command::new("chat")).help_template(template);
+    }
     let template = crate::cli_help::root_help_template(&command);
     command.help_template(template)
 }
@@ -4520,6 +4528,23 @@ fn cli_command() -> clap::Command {
 fn parse_cli(arguments: &[OsString]) -> Result<Cli, clap::Error> {
     let matches = cli_command().try_get_matches_from(arguments.iter().cloned())?;
     Cli::from_arg_matches(&matches)
+}
+
+/// Hold the globals before an `adv` listing to the real parser, with
+/// no command after them. The tier scan only places those globals;
+/// it doesn't judge their values, so printing the listing directly
+/// would quietly accept `--term-backend bogus adv` and anything else
+/// clap refuses about a global on its own. Nothing that would answer
+/// for the whole line can stand here — the scan passes it through
+/// when help, version or `--userguide` comes before the command, and
+/// an unknown option or a missing value ends the scan the same way —
+/// and the command is optional, so a sound prefix parses cleanly and
+/// the listing follows.
+fn validate_listing_globals(globals: &[OsString]) -> Result<(), clap::Error> {
+    let arguments: Vec<OsString> = std::iter::once(OsString::from("agentctl"))
+        .chain(globals.iter().cloned())
+        .collect();
+    parse_cli(&arguments).map(|_| ())
 }
 
 /// Apply every `-C` in order, each relative to the one before it, as git
@@ -4551,16 +4576,6 @@ fn apply_chdirs(directories: &[PathBuf]) -> Result<(), String> {
 fn chdir_prefix(arguments: &[OsString]) -> (Vec<OsString>, Vec<PathBuf>) {
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-    // Whether the parser would read this token as an option rather than
-    // a value. There's no negative-number option here, so `-1` is a
-    // value the other edition accepts, and it's a directory this scan
-    // has to accept too.
-    fn option_like(value: &[u8]) -> bool {
-        let negative = value.first() == Some(&b'-')
-            && (value.get(1).is_some_and(u8::is_ascii_digit)
-                || (value.get(1) == Some(&b'.') && value.get(2).is_some_and(u8::is_ascii_digit)));
-        value.len() > 1 && value[0] == b'-' && !negative
-    }
     let value_options: Vec<&str> = GLOBAL_VALUE_OPTIONS
         .iter()
         .copied()
@@ -4578,7 +4593,7 @@ fn chdir_prefix(arguments: &[OsString]) -> (Vec<OsString>, Vec<PathBuf>) {
                 .any(|option| option.as_bytes() == token)
         {
             match arguments.get(index + 1) {
-                Some(value) if !option_like(value.as_os_str().as_bytes()) => {
+                Some(value) if !crate::cli_tier::option_like(value.as_os_str().as_bytes()) => {
                     if chdir {
                         directories.push(PathBuf::from(value));
                     } else {
@@ -4776,8 +4791,17 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
         eprintln!("agentctl: {message}");
         return 2;
     }
+    // The refusal lists first, because a name only the other edition
+    // implements isn't in this parser and so can't be in the tier
+    // table either; that scan looks inside `adv` itself. Then the
+    // tier, and only the command word: an `adv` command becomes the
+    // verb the parser already owns, a bare group lists itself, and an
+    // old spelling passes through exactly as written. Everything
+    // after it only ever sees a canonical line, `help adv ...`
+    // included. A listing still honours `-C` above, as quickstart
+    // does, and its globals meet the real parser before it prints.
     let arguments: Vec<OsString> = std::iter::once(OsString::from("agentctl"))
-        .chain(raw_arguments)
+        .chain(raw_arguments.iter().cloned())
         .collect();
     if let Some(command) = python_only_command(&arguments) {
         eprintln!(
@@ -4786,6 +4810,39 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
         );
         return 2;
     }
+    let raw_arguments = match crate::cli_tier::scan(&raw_arguments) {
+        crate::cli_tier::Scan::Pass(note) => {
+            if let Some(note) =
+                crate::cli_tier::note_to_print(note.as_deref(), io::stderr().is_terminal())
+            {
+                eprintln!("{note}");
+            }
+            raw_arguments
+        }
+        crate::cli_tier::Scan::Rewrite(line) => line,
+        crate::cli_tier::Scan::Listing { group, globals } => {
+            if let Err(error) = validate_listing_globals(&globals) {
+                let code = error.exit_code();
+                let _ = error.print();
+                return code;
+            }
+            let listing = crate::cli_help::adv_listing(&cli_command(), group);
+            return match write_text(&listing) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("agentctl: {error}");
+                    1
+                }
+            };
+        }
+        crate::cli_tier::Scan::Error(message) => {
+            eprintln!("{message}");
+            return 2;
+        }
+    };
+    let arguments: Vec<OsString> = std::iter::once(OsString::from("agentctl"))
+        .chain(raw_arguments)
+        .collect();
     let mut args = match parse_cli(&arguments) {
         Ok(args) => args,
         Err(error) => {
@@ -5006,7 +5063,7 @@ const PYTHON_ONLY_CHAT_COMMANDS: [&str; 0] = [];
 // Options before a command whose value is the following argument. `-C` is
 // the odd one: it isn't global, so the scan takes `--chdir` and every short
 // spelling only at the top level, where clap takes them.
-const GLOBAL_VALUE_OPTIONS: [&str; 11] = [
+pub(crate) const GLOBAL_VALUE_OPTIONS: [&str; 11] = [
     "--chdir",
     "--registry",
     "--state",
@@ -5041,12 +5098,9 @@ fn python_only_command_in(
         while index < arguments.len() {
             let token = arguments[index].to_str()?;
             if token == "--" {
-                // Clap reads the next word in the (sub)command position.
-                index += 1;
-                return arguments
-                    .get(index)
-                    .and_then(|word| word.to_str())
-                    .map(|word| (word, index));
+                // Clap refuses a double dash where a command would
+                // go, so the whole line is its, as in the tier scan.
+                return None;
             }
             if top_level && token == "-C" {
                 index += 2;
@@ -5083,15 +5137,47 @@ fn python_only_command_in(
         None
     }
 
+    // An `adv` line, judged where `adv` stands. The group may be a
+    // prefix, as the tier allows, but the verb is exact: a name these
+    // lists carry isn't in the parser, so no table can say which
+    // prefixes it owns, and an options-in-the-middle shape resolves
+    // no group here and reaches the tier's own error.
+    fn adv_command(
+        arguments: &[OsString],
+        index: usize,
+        commands: &[&str],
+        chat_commands: &[&str],
+    ) -> Option<String> {
+        let tier = crate::cli_tier::resolved_group(arguments.get(index + 1)?.to_str()?)?;
+        let verb = arguments.get(index + 2)?.to_str()?;
+        if tier.name == "chat" {
+            chat_commands
+                .contains(&verb)
+                .then(|| format!("chat {verb}"))
+        } else {
+            commands.contains(&verb).then(|| verb.to_owned())
+        }
+    }
+
     let (command, index) = next_command(arguments, 1, true)?;
+    if command == "adv" {
+        return adv_command(arguments, index, commands, chat_commands);
+    }
     if command == "help" {
-        // `agentctl help <command>`: the word after `help` names the command.
-        let (target, target_index) = next_command(arguments, index + 1, false)?;
+        // `agentctl help <command>`: the word immediately after
+        // `help` names the command, and the next one its subcommand,
+        // because clap reads every remaining token as a name rather
+        // than skipping globals to find one.
+        let target_index = index + 1;
+        let target = arguments.get(target_index)?.to_str()?;
+        if target == "adv" {
+            return adv_command(arguments, target_index, commands, chat_commands);
+        }
         if commands.contains(&target) {
             return Some(target.to_owned());
         }
         if target == "chat" {
-            let (subcommand, _) = next_command(arguments, target_index + 1, false)?;
+            let subcommand = arguments.get(target_index + 1)?.to_str()?;
             if chat_commands.contains(&subcommand) {
                 return Some(format!("chat {subcommand}"));
             }
@@ -5124,6 +5210,9 @@ fn partial_stop_context(
         .ignore_errors(true)
         .try_get_matches_from(arguments.iter().cloned())
         .ok()?;
+    // `stop` stayed at the top, and the line here is the canonical
+    // one the tier prescan left, so no `adv` form of anything can
+    // reach this reader.
     if matches.subcommand_name() != Some("stop") {
         return None;
     }
@@ -14059,6 +14148,9 @@ mod tests {
             .map(clap::Command::get_name)
             .filter(|name| *name != "help")
             .collect();
+        // `adv` is the prescan's, not the parser's, and the report
+        // allowlists it beside the real subcommands.
+        subcommands.push("adv");
         subcommands.sort_unstable();
         assert_eq!(subcommands, crate::lock_wait::SUBCOMMANDS);
         let (mut values, mut flags) = (Vec::new(), Vec::new());
@@ -14092,40 +14184,83 @@ mod tests {
         assert_eq!(flags, crate::lock_wait::TOP_LEVEL_FLAG_OPTIONS);
     }
 
-    #[test]
-    fn the_grouped_top_level_matches_the_real_parser() {
-        // The table holds names and headings only, and this is what keeps
-        // the next command from silently landing under no heading: every
-        // visible command appears once, no hidden command appears, and no
-        // name in the table is missing from the parser.
-        let mut command = cli_command();
-        command.build();
-        let visible: Vec<String> = command
+    fn subcommand_names(command: &clap::Command, path: &[&str]) -> Vec<String> {
+        let mut current = command;
+        for name in path {
+            current = current
+                .find_subcommand(name)
+                .unwrap_or_else(|| panic!("{path:?}"));
+        }
+        let mut names: Vec<String> = current
             .get_subcommands()
-            .filter(|subcommand| !subcommand.is_hide_set())
             .map(|subcommand| subcommand.get_name().to_owned())
             .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn the_three_tier_sets_match_the_real_parser() {
+        // The tables hold names only, and this is what keeps the next
+        // command from silently landing in no tier, or in two: the
+        // top level, the `adv` groups and the chat split together are
+        // exactly the visible parser, hidden protocol in none of
+        // them and no name in a table missing from the parser.
+        let mut command = cli_command();
+        command.build();
+        let visible = |command: &clap::Command| -> Vec<String> {
+            command
+                .get_subcommands()
+                .filter(|subcommand| !subcommand.is_hide_set())
+                .map(|subcommand| subcommand.get_name().to_owned())
+                .collect()
+        };
+        let set = |names: &[&str]| -> std::collections::BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
         let grouped: Vec<&str> = crate::cli_help::GROUPS
             .iter()
             .flat_map(|(_, names)| names.iter().copied())
             .collect();
+        let moved: Vec<&str> = crate::cli_tier::TIERS
+            .iter()
+            .filter(|tier| tier.name != "chat")
+            .flat_map(|tier| tier.verbs.iter().copied())
+            .collect();
+        // Fifty commands stayed, `adv` and clap's `help` beside them,
+        // and thirty-seven moved.
+        assert_eq!(grouped.len(), 52, "{grouped:?}");
+        assert_eq!(moved.len(), 37, "{moved:?}");
+        let mut top = grouped.clone();
+        top.retain(|name| *name != "adv");
+        top.extend(&moved);
         assert_eq!(
-            grouped.len(),
-            grouped
-                .iter()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            "a command stands under two headings"
+            top.len(),
+            set(&top).len(),
+            "a command stands in two tiers: {top:?}"
         );
+        let parser = visible(&command);
         assert_eq!(
-            grouped
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>(),
-            visible
-                .iter()
-                .map(String::as_str)
-                .collect::<std::collections::BTreeSet<_>>()
+            set(&top),
+            set(&parser.iter().map(String::as_str).collect::<Vec<_>>())
+        );
+        // Chat splits the same way, and its hidden stop helper is in
+        // neither half.
+        let chat = command.find_subcommand("chat").expect("chat");
+        let administration = crate::cli_tier::group("chat").expect("chat group").verbs;
+        assert_eq!(crate::cli_tier::CHAT_TOP.len(), 10);
+        assert_eq!(administration.len(), 30);
+        let mut chat_names: Vec<&str> = crate::cli_tier::CHAT_TOP.to_vec();
+        chat_names.extend(administration);
+        assert_eq!(
+            chat_names.len(),
+            set(&chat_names).len(),
+            "a chat verb stands in two tiers: {chat_names:?}"
+        );
+        let parser = visible(chat);
+        assert_eq!(
+            set(&chat_names),
+            set(&parser.iter().map(String::as_str).collect::<Vec<_>>())
         );
         let hidden: Vec<String> = command
             .get_subcommands()
@@ -14133,11 +14268,71 @@ mod tests {
             .map(|subcommand| subcommand.get_name().to_owned())
             .collect();
         assert_eq!(hidden.len(), 4, "{hidden:?}");
-        for name in &hidden {
+        for name in hidden
+            .iter()
+            .map(String::as_str)
+            .chain(["graceful-stop-main"])
+        {
             assert!(
-                !grouped.contains(&name.as_str()),
-                "{name} is a hidden protocol command"
+                !top.contains(&name) && !chat_names.contains(&name),
+                "{name} is hidden protocol and doesn't move"
             );
+        }
+        // A family moves with its verbs intact, including the ones a
+        // subcommand walk can't see whole: bare `tabs` beside its
+        // verbs, `team act` two levels down, and `alarm`, whose four
+        // verbs are one positional the parse tests exercise.
+        for (path, expected) in [
+            (vec!["failed"], vec!["ack", "help", "list"]),
+            (vec!["queue"], vec!["help", "retire"]),
+            (vec!["tabs"], vec!["check", "disable", "enable", "help"]),
+            (
+                vec!["services"],
+                vec![
+                    "build",
+                    "help",
+                    "list",
+                    "prune",
+                    "refresh",
+                    "team-pin",
+                    "transients",
+                    "turnover",
+                    "turnover-notify",
+                    "userguide",
+                ],
+            ),
+            (
+                vec!["team"],
+                vec![
+                    "act",
+                    "help",
+                    "kick",
+                    "manifest",
+                    "restore-driver",
+                    "shepherd",
+                    "verify",
+                ],
+            ),
+            (
+                vec!["team", "act"],
+                vec![
+                    "declare-done",
+                    "drain",
+                    "escalate",
+                    "facts",
+                    "help",
+                    "kill-pid",
+                    "reset-unit",
+                    "revive",
+                    "start-unit",
+                ],
+            ),
+            (vec!["recovery"], vec!["help", "install", "smoke", "status"]),
+            (vec!["alias"], vec!["help", "list", "rm"]),
+            (vec!["skill"], vec!["help", "install"]),
+            (vec!["codex-goal"], vec!["clear", "get", "help", "set"]),
+        ] {
+            assert_eq!(subcommand_names(&command, &path), expected, "{path:?}");
         }
 
         let help = command.render_long_help().to_string();
@@ -14145,6 +14340,12 @@ mod tests {
             assert!(
                 !help.contains(name.as_str()),
                 "root help names {name}:\n{help}"
+            );
+        }
+        for name in &moved {
+            assert!(
+                !help.contains(&format!("\n  {name} ")),
+                "root help still lists {name}:\n{help}"
             );
         }
         // Headings in order, with the commands a reader expects under them.
@@ -14155,18 +14356,40 @@ mod tests {
                 .unwrap_or_else(|| panic!("root help lacks {heading:?} in order:\n{help}"));
             at += found + 1;
         }
+        for gone in ["\nDelivery evidence:\n", "\nOperations:\n", "\nRecovery:\n"] {
+            assert!(!help.contains(gone), "root help kept {gone:?}:\n{help}");
+        }
         let learn = help.find("\nLearn more:\n").expect("learn more");
-        for name in ["quickstart", "userguide", "help"] {
+        for name in ["quickstart", "userguide", "adv", "help"] {
             assert!(
                 help[learn..].contains(&format!("\n  {name} ")),
                 "{name} isn't under Learn more:\n{help}"
             );
         }
-        // Summaries come from the parser, so the listing says what the
-        // command's own help opens with, shortened rather than rewritten.
+        // The column is as wide as the names shown — `capabilities`,
+        // not `retire-stale-registration` — and summaries come from
+        // the parser, shortened rather than rewritten.
+        assert!(help.contains("\n  capabilities  "), "{help}");
+        assert!(help.contains("\n  list          "), "{help}");
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flat.contains("start Launch an interactive agent"), "{flat}");
-        assert!(flat.contains("list List"), "{flat}");
+        assert!(
+            flat.contains(
+                "adv Advanced commands in five groups: delivery, session, ops, recovery and chat administration."
+            ),
+            "{flat}"
+        );
+        // Harness verbs name their harness or mode in the sentence
+        // this listing takes.
+        for needle in [
+            "goal Inspect or set an interactive agent's goal: a native /goal for Codex",
+            "codex-goal Read, set, or clear a native Codex goal",
+            "compact Queue /compact for a headless agent",
+            "set-effort Record a new reasoning effort for a Claude Code, Muse, Codex, agy or Pi agent, headless or in a terminal",
+            "set-model Record a model override for a Claude Code, Muse, Codex, agy or Pi agent, headless or in a terminal; --live changes an idle Muse pane now.",
+        ] {
+            assert!(flat.contains(needle), "the listing lacks {needle:?}: {flat}");
+        }
         // The rendered part wraps at the page width. Clap's own about and
         // examples aren't wrapped here at all, as they weren't before.
         let rendered = &help[help.find("\nOptions:\n").expect("options")..];
@@ -14212,15 +14435,109 @@ mod tests {
     }
 
     #[test]
+    fn adv_and_chat_listings_come_from_the_parser() {
+        let mut command = cli_command();
+        command.build();
+        let listing = crate::cli_help::adv_listing(&command, None);
+        assert!(
+            listing.starts_with(
+                "Advanced commands\n\nUsage: agentctl adv <GROUP> <COMMAND> [OPTIONS]\n"
+            ),
+            "{listing}"
+        );
+        let flat = listing.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "Prefixes work only inside adv",
+            "an exact name always wins",
+            "keeps its old spelling as a hidden alias",
+            "Scripts and skills should spell commands in full",
+        ] {
+            assert!(flat.contains(needle), "adv lacks {needle:?}: {flat}");
+        }
+        for tier in crate::cli_tier::TIERS {
+            assert!(
+                listing.contains(&format!("\n  {} ", tier.name)),
+                "adv doesn't list {}:\n{listing}",
+                tier.name
+            );
+            let group = crate::cli_help::adv_listing(&command, Some(tier.name));
+            assert!(
+                group.starts_with(&format!(
+                    "agentctl adv {}: {}\n\nUsage: agentctl adv {} <COMMAND> [OPTIONS]\n",
+                    tier.name, tier.heading, tier.name
+                )),
+                "{group}"
+            );
+            for verb in tier.verbs {
+                assert!(
+                    group.contains(&format!("\n  {verb} ")),
+                    "adv {} doesn't list {verb}:\n{group}",
+                    tier.name
+                );
+            }
+            for line in group.lines() {
+                assert!(
+                    line.chars().count() <= 100,
+                    "a line runs past the page: {line:?}"
+                );
+            }
+        }
+        // Chat administration says what an incident verb does to a
+        // live bridge, in the summary itself.
+        let chat = crate::cli_help::adv_listing(&command, Some("chat"));
+        let flat = chat.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in [
+            "without touching delivery",
+            "read-only, so it is safe on any team's bridge state",
+            "settle Settle one delivery_uncertain request as delivered or abandoned, with a durable record; the bridge must be stopped",
+            "wake the running bridge",
+            "the bridge must be stopped",
+        ] {
+            assert!(flat.contains(needle), "adv chat lacks {needle:?}: {flat}");
+        }
+        assert!(!chat.contains("graceful-stop-main"), "{chat}");
+
+        // `chat --help` keeps the reply loop, points at the
+        // administration, and still documents the globals in full.
+        let words: Vec<OsString> = ["agentctl", "chat", "--help"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        let help = parse_cli(&words).err().expect("help").to_string();
+        for verb in crate::cli_tier::CHAT_TOP {
+            assert!(
+                help.contains(&format!("\n  {verb} ")),
+                "chat help doesn't list {verb}:\n{help}"
+            );
+        }
+        for verb in crate::cli_tier::group("chat").expect("chat").verbs {
+            assert!(
+                !help.contains(&format!("\n  {verb} ")),
+                "chat help still lists {verb}:\n{help}"
+            );
+        }
+        assert!(!help.contains("graceful-stop-main"), "{help}");
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("lives in `agentctl adv chat`"), "{flat}");
+        for needle in ["--registry", "--show-tokens", "Options:"] {
+            assert!(help.contains(needle), "chat help lacks {needle}:\n{help}");
+        }
+    }
+
+    #[test]
     fn grouped_root_help_leaves_every_other_help_to_clap() {
-        // A subcommand's help is clap's, byte for byte what the plain parser
-        // prints, globals included. Only the top level changed.
+        // A subcommand's help is clap's, byte for byte what the plain
+        // parser prints, globals included — a moved verb's included,
+        // since the prescan canonicalises to it. Only the root and
+        // chat listings changed, and chat's own test covers that one.
         for arguments in [
             vec!["agentctl", "status", "--help"],
             vec!["agentctl", "send", "--help"],
-            vec!["agentctl", "chat", "--help"],
             vec!["agentctl", "help", "chat", "run"],
             vec!["agentctl", "list", "--help"],
+            vec!["agentctl", "watch", "--help"],
+            vec!["agentctl", "chat", "health", "--help"],
+            vec!["agentctl", "services", "list", "--help"],
         ] {
             let words: Vec<OsString> = arguments.iter().map(OsString::from).collect();
             let grouped = parse_cli(&words).err().expect("help").to_string();
@@ -14240,8 +14557,8 @@ mod tests {
                 "status help lacks {needle}:\n{status}"
             );
         }
-        // `chat help ID` is a real command, and the root template doesn't
-        // get in its way.
+        // `chat help ID` is a real command, and neither template gets
+        // in its way.
         let words: Vec<OsString> = ["agentctl", "chat", "help", "007"]
             .iter()
             .map(OsString::from)
@@ -14260,7 +14577,7 @@ mod tests {
             assert_eq!(error.exit_code(), 0, "{flag}");
             let text = error.to_string();
             assert!(text.contains("Work with an agent:"), "{flag}:\n{text}");
-            assert!(text.contains("Recovery:"), "{flag}:\n{text}");
+            assert!(text.contains("\n  adv "), "{flag}:\n{text}");
         }
     }
 
@@ -14344,6 +14661,55 @@ mod tests {
             (&["agentctl", "chat", "--chdir", "dir", "chatonly"], None),
             (&["agentctl", "chat", "--chdir=dir", "chatonly"], None),
             (&["agentctl", "help", "-C", "dir", "pyonly"], None),
+            // The tier doesn't hide one either, although a name these
+            // lists carry can't be in the tier table: the group may be
+            // a prefix, the verb stays exact, and a global in the
+            // middle resolves no group, so the tier errors itself.
+            (&["agentctl", "adv", "ops", "pyonly"], Some("pyonly")),
+            (&["agentctl", "adv", "o", "pyonly"], Some("pyonly")),
+            (
+                &["agentctl", "adv", "chat", "chatonly"],
+                Some("chat chatonly"),
+            ),
+            (
+                &["agentctl", "help", "adv", "ops", "pyonly"],
+                Some("pyonly"),
+            ),
+            (
+                &["agentctl", "--registry", "/r", "adv", "chat", "chatonly"],
+                Some("chat chatonly"),
+            ),
+            (&["agentctl", "adv", "chat", "pyonly"], None),
+            (&["agentctl", "adv", "ops", "chatonly"], None),
+            (&["agentctl", "adv", "ops", "pyo"], None),
+            (
+                &["agentctl", "adv", "--registry", "/r", "ops", "pyonly"],
+                None,
+            ),
+            (&["agentctl", "adv", "ops", "watch"], None),
+            // A double dash where a command would go, and a global
+            // after `help`, are clap's errors to make; this scan
+            // intercepts neither, exactly as the tier scan doesn't.
+            (&["agentctl", "--", "pyonly"], None),
+            (&["agentctl", "--", "adv", "ops", "pyonly"], None),
+            (&["agentctl", "chat", "--", "chatonly"], None),
+            (&["agentctl", "help", "--registry", "/r", "pyonly"], None),
+            (
+                &[
+                    "agentctl",
+                    "help",
+                    "--registry",
+                    "/r",
+                    "adv",
+                    "ops",
+                    "pyonly",
+                ],
+                None,
+            ),
+            (
+                &["agentctl", "help", "chat", "--registry", "/r", "chatonly"],
+                None,
+            ),
         ];
         for (argv, expected) in cases {
             let arguments: Vec<OsString> = argv.iter().map(OsString::from).collect();
@@ -14353,6 +14719,241 @@ mod tests {
                 "{argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn canonical_adv_lines_parse_with_their_families_intact() {
+        // The prescan's whole promise, at the parser: what it leaves
+        // is a line clap already owned, irregularities included.
+        let parse = |arguments: &[&str]| {
+            let words: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            let line = match crate::cli_tier::scan(&words) {
+                crate::cli_tier::Scan::Rewrite(line) => line,
+                other => panic!("{arguments:?} did not rewrite: {other:?}"),
+            };
+            let mut full = vec![OsString::from("agentctl")];
+            full.extend(line);
+            parse_cli(&full).unwrap_or_else(|error| panic!("{arguments:?}: {error}"))
+        };
+        match parse(&["adv", "ops", "tabs", "--dry-run"]).command {
+            Some(Commands::Tabs(value)) => {
+                assert!(value.command.is_none(), "bare tabs is the listing");
+                assert!(value.dry_run);
+            }
+            _ => panic!("expected bare tabs"),
+        }
+        match parse(&["adv", "ops", "tabs", "check", "--json"]).command {
+            Some(Commands::Tabs(value)) => {
+                assert!(matches!(value.command, Some(TabsCommand::Check(_))));
+            }
+            _ => panic!("expected tabs check"),
+        }
+        // Services' own globals stay legal after services and before
+        // its verb, and after the verb too, because clap owns them.
+        for arguments in [
+            vec![
+                "adv",
+                "ops",
+                "services",
+                "--root",
+                "/root",
+                "--systemctl",
+                "/bin/s",
+                "--systemd-run",
+                "/bin/r",
+                "list",
+            ],
+            vec!["adv", "ops", "services", "list", "--root", "/root"],
+        ] {
+            match parse(&arguments).command {
+                Some(Commands::Services(value)) => {
+                    assert_eq!(value.root.as_deref(), Some(Path::new("/root")));
+                    assert!(matches!(value.command, ServicesCommand::List(_)));
+                }
+                _ => panic!("expected services: {arguments:?}"),
+            }
+        }
+        // The repeatable local registry, with no discovery to fill it:
+        // a bare line still holds only the global default the filter
+        // helper drops.
+        match parse(&[
+            "adv",
+            "recovery",
+            "restore-teams",
+            "--registry",
+            "/a",
+            "--registry",
+            "/b",
+        ])
+        .command
+        {
+            Some(Commands::RestoreTeams(value)) => {
+                assert_eq!(value.registry, [PathBuf::from("/a"), PathBuf::from("/b")]);
+            }
+            _ => panic!("expected restore-teams"),
+        }
+        match parse(&["adv", "recovery", "restore-teams"]).command {
+            Some(Commands::RestoreTeams(value)) => {
+                assert!(restore_teams_filters(&value.registry)
+                    .unwrap_or_else(|_| panic!("filters"))
+                    .is_empty());
+            }
+            _ => panic!("expected restore-teams"),
+        }
+        match parse(&[
+            "adv",
+            "recovery",
+            "team",
+            "act",
+            "--incident",
+            "0123abcd4567",
+            "--request-id",
+            "r1",
+            "revive",
+            "lane",
+        ])
+        .command
+        {
+            Some(Commands::Team(value)) => match value.command {
+                TeamCommand::Act(act) => {
+                    assert!(matches!(act.action, TeamActAction::Revive { .. }));
+                }
+                _ => panic!("expected team act"),
+            },
+            _ => panic!("expected team"),
+        }
+        // Alarm's verbs are one positional, and `chat help ID` never
+        // went through the tier at all.
+        for (word, expected) in [
+            ("status", AlarmVerb::Status),
+            ("ack", AlarmVerb::Ack),
+            ("clear", AlarmVerb::Clear),
+        ] {
+            match parse(&["adv", "chat", "alarm", word]).command {
+                Some(Commands::Chat(Chat {
+                    command: ChatCommand::Alarm(value),
+                })) => assert_eq!(value.action, expected),
+                _ => panic!("expected chat alarm {word}"),
+            }
+        }
+        // Snooze is the one alarm verb with a positional of its own,
+        // and the duration is required exactly there.
+        match parse(&["adv", "chat", "alarm", "snooze", "2h"]).command {
+            Some(Commands::Chat(Chat {
+                command: ChatCommand::Alarm(value),
+            })) => {
+                assert_eq!(value.action, AlarmVerb::Snooze);
+                assert_eq!(value.duration.as_deref(), Some("2h"));
+            }
+            _ => panic!("expected chat alarm snooze"),
+        }
+        // Globals after the full verb, and a `--` tail that spells
+        // the tier as prompt text.
+        let parsed = parse(&["adv", "ops", "watch", "--once", "--registry", "/r"]);
+        assert_eq!(parsed.registry, PathBuf::from("/r"));
+        let words: Vec<OsString> = ["agentctl", "send", "lane", "--", "adv ops watch"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert!(matches!(
+            parse_cli(&words).expect("send").command,
+            Some(Commands::Send(_))
+        ));
+
+        // The families that stayed at the top, beside the moved
+        // ones: the scan doesn't touch them at all, note included,
+        // and their own verbs and globals still parse as clap has
+        // them. The inbox command's variants are its module's own,
+        // so reaching it is the whole claim here.
+        let top = |arguments: &[&str]| {
+            let words: Vec<OsString> = arguments.iter().map(OsString::from).collect();
+            assert_eq!(
+                crate::cli_tier::scan(&words),
+                crate::cli_tier::Scan::Pass(None),
+                "{arguments:?}"
+            );
+            let mut full = vec![OsString::from("agentctl")];
+            full.extend(words);
+            parse_cli(&full).unwrap_or_else(|error| panic!("{arguments:?}: {error}"))
+        };
+        assert!(matches!(
+            top(&["inbox", "list", "--to", "coord"]).command,
+            Some(Commands::Inbox(_))
+        ));
+        assert!(matches!(
+            top(&[
+                "inbox",
+                "post",
+                "--to",
+                "coord",
+                "--from",
+                "lane",
+                "--kind",
+                "idle",
+                "--text",
+                "done",
+                "--registry",
+                "/r",
+            ])
+            .command,
+            Some(Commands::Inbox(_))
+        ));
+        match top(&["coordinator", "set", "lane"]).command {
+            Some(Commands::Coordinator(value)) => {
+                assert!(matches!(value.command, CoordinatorCommand::Set(_)));
+            }
+            _ => panic!("expected coordinator set"),
+        }
+        match top(&["coordinator", "show"]).command {
+            Some(Commands::Coordinator(value)) => {
+                assert!(matches!(value.command, CoordinatorCommand::Show));
+            }
+            _ => panic!("expected coordinator show"),
+        }
+        match top(&["org", "move", "--root", "lane", "--dry-run"]).command {
+            Some(Commands::Org(value)) => match value.command {
+                OrgCommand::Move(moved) => {
+                    assert_eq!(moved.root.as_deref(), Some("lane"));
+                    assert!(moved.dry_run);
+                }
+                _ => panic!("expected org move"),
+            },
+            _ => panic!("expected org"),
+        }
+        match top(&["org", "speaker", "list"]).command {
+            Some(Commands::Org(value)) => match value.command {
+                OrgCommand::Speaker(speaker) => {
+                    assert!(matches!(speaker.command, OrgSpeakerCommand::List));
+                }
+                _ => panic!("expected org speaker"),
+            },
+            _ => panic!("expected org"),
+        }
+    }
+
+    #[test]
+    fn a_listing_still_meets_the_real_parser_for_its_globals() {
+        let validate = |arguments: &[&str]| {
+            validate_listing_globals(&arguments.iter().map(OsString::from).collect::<Vec<_>>())
+        };
+        // Sound prefixes, the empty one included, since the command
+        // is optional and `-C` has already been stripped by here.
+        for arguments in [
+            vec![],
+            vec!["--registry", "/r"],
+            vec!["--show-tokens", "--term-backend", "tmux", "--tmux-socket=s"],
+        ] {
+            assert!(validate(&arguments).is_ok(), "{arguments:?}");
+        }
+        // The value parser is the parser's own, so a listing can't
+        // accept what every command refuses. The binary test shows
+        // the whole line, `help adv` included.
+        let error = validate(&["--term-backend", "bogus"]).expect_err("a bogus backend");
+        assert_eq!(error.exit_code(), 2);
+        assert!(
+            error.to_string().contains("unknown terminal backend"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -16078,6 +16679,28 @@ mod tests {
             "the fence table and the chat subcommands disagree; \
              give every chat command a class row here, and a fence, \
              read-only, or exempt row in chat_deregister_cli.rs"
+        );
+        // The tier split is the same set, so a verb can't be fenced
+        // and listed nowhere, or listed in both halves: what stayed
+        // in `chat --help`, what moved under `adv chat`, and the one
+        // hidden stop helper that did neither.
+        let mut tiered: Vec<&str> = crate::cli_tier::CHAT_TOP.to_vec();
+        tiered.extend(crate::cli_tier::group("chat").expect("chat").verbs);
+        tiered.push("graceful-stop-main");
+        assert_eq!(
+            tiered.len(),
+            tiered
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            "a chat verb stands in two tiers: {tiered:?}"
+        );
+        assert_eq!(
+            tiered
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            tabled,
+            "the fence table and the chat tier split disagree"
         );
     }
 

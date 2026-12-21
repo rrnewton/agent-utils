@@ -8,6 +8,13 @@ watcher): `early_units` in `restore.json` start right after the Herdr wait, befo
 and `units` start after the agents. The [`team-restore` skill](../../../skills/team-restore/SKILL.md) holds the same protocol
 for an agent to follow.
 
+Recovery lives under `agentctl adv recovery` since 0.45.0, with `kill-pid`, `install-units`
+and `shutdown` under `adv ops` and bridge health under `adv chat`; the commands below spell
+those forms in full. The old spellings remain hidden aliases, with nothing extra on stdout, so
+a script or a runbook that spells `agentctl restore` still works, and the boot unit's own
+`ExecStart` keeps the old form on purpose, since a unit outlives the binary it was installed
+with. Bare `agentctl adv recovery` lists the group when you want the whole menu.
+
 Every command below takes the registry as `--registry R`. Run them from the host's own PID
 namespace (the `team` commands refuse inside a team's namespace), with the Rust edition of
 `agentctl` (`common/bin/agentctl` from a checkout runs it by default). The installed `--help` is the
@@ -41,7 +48,7 @@ moves state the other is reading. Before you change anything:
 
 ```sh
 agentctl --registry "$R" list                         # what should run, and what is live
-agentctl --registry "$R" team manifest > manifest.json
+agentctl --registry "$R" adv recovery team manifest > manifest.json
 systemctl --user list-units 'agent*' --all            # note anything in "activating (auto-restart)"
 ```
 
@@ -54,7 +61,7 @@ record tokens or launch arguments, so it is safe to share.
 ## 2. Dry run
 
 ```sh
-agentctl --registry "$R" restore --dry-run > restore-dry.json
+agentctl --registry "$R" adv recovery restore --dry-run > restore-dry.json
 ```
 
 Read it before running anything:
@@ -78,18 +85,18 @@ Read it before running anything:
 ## 3. Run it
 
 ```sh
-agentctl --registry "$R" restore [--force] > restore.json; echo "exit $?"
+agentctl --registry "$R" adv recovery restore [--force] > restore.json; echo "exit $?"
 ```
 
 It can take minutes, so run it under `nohup` or with a long timeout. Exit 0 means done. 74 means
 done except the lanes named in `refused_lanes`. 75 means incomplete: rerun it, and it resumes.
 The report is also saved as `R/restore/reports/<boot-id>.json`. For several teams on one host, use
-`agentctl restore-teams --config teams.json` (dry-run it first) instead of one `restore` per team.
+`agentctl adv recovery restore-teams --config teams.json` (dry-run it first) instead of one `restore` per team.
 
 Or, instead of steps 2 and 3, let the deterministic team driver run the whole recovery:
 
 ```sh
-agentctl --registry "$R" team kick > kick.json; echo "exit $?"
+agentctl --registry "$R" adv recovery team kick > kick.json; echo "exit $?"
 ```
 
 The driver detects what is missing, restores, verifies, hands the remaining checklist to the lead
@@ -106,10 +113,10 @@ session. The actions are `facts`, `revive`, `start-unit`, `reset-unit`, `drain`,
 
 ```sh
 I=$(jq -r .state.incident kick.json)                  # the incident id (12 hex) from a kick report
-agentctl --registry "$R" team act --incident "$I" --request-id r1-check --dry-run revive lane1
-agentctl --registry "$R" team act --incident "$I" --request-id r1 revive lane1
-agentctl --registry "$R" team act --incident "$I" --request-id r2 reset-unit agent-watch.service  # a restore.json unit
-agentctl --registry "$R" team act --incident "$I" --request-id r3 declare-done
+agentctl --registry "$R" adv recovery team act --incident "$I" --request-id r1-check --dry-run revive lane1
+agentctl --registry "$R" adv recovery team act --incident "$I" --request-id r1 revive lane1
+agentctl --registry "$R" adv recovery team act --incident "$I" --request-id r2 reset-unit agent-watch.service  # a restore.json unit
+agentctl --registry "$R" adv recovery team act --incident "$I" --request-id r3 declare-done
 ```
 
 - `--request-id` is an idempotence key: the same id with the same fields returns the recorded
@@ -137,7 +144,7 @@ Give it the manifest, never raw records. Exit 69 means every harness failed.
 ## 5. Verify: it isn't done until this passes
 
 ```sh
-agentctl --registry "$R" team verify > verify.json; echo "exit $?"
+agentctl --registry "$R" adv recovery team verify > verify.json; echo "exit $?"
 ```
 
 `team verify` exits 0 only when no check failed: `desired-live` (every desired agent live with its
@@ -148,7 +155,7 @@ notice). A check reported as held or skipped is not a pass. Then check the parts
 proves:
 
 - Each agent that should run at a raised reasoning effort shows it in its status bar.
-- `agentctl --registry "$R" chat health --bridge NAME` says OK for each bridge.
+- `agentctl --registry "$R" adv chat health --bridge NAME` says OK for each bridge.
 - The lead answers a message, and has told its lanes to re-check work that was running when the
   outage hit.
 
@@ -158,14 +165,14 @@ proves:
 |---|---|
 | Bridge restart-loops on `agent_not_found` | Its target agent isn't in Herdr. Restore that agent. The bridge recovers on its next restart. |
 | Pane and owner alarm "the chat provider reported a gap" | Nothing to repair: since #2440 the bridge commits a provider gap at its far side, keeps running, and the rescan admits the gap's messages from the last 24 h of history (`chat status` shows `gap_reconcile`). Read the channel by hand only for the part of the window the alarm says cannot be backfilled. |
-| Bridge stops on "unrecoverable stream gap" (a host from before #2440, or a gap mixed with other events) | It was down longer than the event stream keeps events. A current host reconnects past an older host's provider gap by itself. Otherwise stop the unit, move its state directory aside (`bridge.old-gap-<date>`), run `agentctl chat init --config OLD/bridge.json --from OLD`, then read the channel by hand for messages the gap swallowed. |
+| Bridge stops on "unrecoverable stream gap" (a host from before #2440, or a gap mixed with other events) | It was down longer than the event stream keeps events. A current host reconnects past an older host's provider gap by itself. Otherwise stop the unit, move its state directory aside (`bridge.old-gap-<date>`), run `agentctl adv chat init --config OLD/bridge.json --from OLD`, then read the channel by hand for messages the gap swallowed. |
 | Revive refuses "record has no native conversation ID" | The session was never recorded. Before the next outage, run `agentctl --registry "$R" doctor --repair-native-sessions` while lanes are live. |
 | Revive refuses "death unverifiable" or "pane/cwd changed" | `agentctl stop NAME`, then `agentctl start NAME --profile P --resume SESSION`. |
 | A lane came back at a lower effort | `agentctl restart NAME --when-idle` relaunches it from its profile on the same session, at an idle turn boundary. |
 
 ## Killing one stuck process
 
-Use `agentctl --registry "$R" kill-pid PID --expect-cmdline TEXT --expect-start TICKS`, never a raw
+Use `agentctl --registry "$R" adv ops kill-pid PID --expect-cmdline TEXT --expect-start TICKS`, never a raw
 signal, from the host PID namespace. In a descendant namespace it refuses `pid-namespace`, because
 the user manager's main PIDs name host processes there; run it on the host or queue the team
 driver's `kill-pid` action with `team act`. A thread refuses as `not-a-process`, however owned its
@@ -193,7 +200,7 @@ read: a pidfd proves the same process, not the same role, so the guard is not at
   list goes stale and parks lanes at the next outage.
 - Don't delete restore reports (partial ones included), bridge state or archived inboxes. Move
   them aside.
-- Don't kill processes with a raw `kill`, `pkill` or `killall`. Use `agentctl kill-pid PID
+- Don't kill processes with a raw `kill`, `pkill` or `killall`. Use `agentctl adv ops kill-pid PID
   --expect-cmdline TEXT --expect-start TICKS`, and never signal the user manager
   (`systemd --user`): that stops every team on the host.
 - Don't raise the boot unit's timeout to fit a big team. Restore resumes from its partial report,
@@ -210,7 +217,7 @@ Send these to whoever maintains your agent-utils install:
 - `journalctl --user -b -u agent-restore.service` (plus `agent-restore-teams.service`,
   `agentctl-team@*` and your bridge units), and `systemctl --user list-units 'agent*' --all`.
 - `agentctl --registry "$R" doctor`, `agentctl --registry "$R" list`, `herdr agent list`, and
-  `agentctl chat health --bridge NAME --json` for each bridge.
+  `agentctl adv chat health --bridge NAME --json` for each bridge.
 
 The manifest prints no token values at all; `list` and `status` print
 token markers (`sha256:<12 hex>`), not token values, and leave out launch
@@ -220,10 +227,10 @@ argument values. Don't send raw
 
 ## Before the next outage
 
-- Install the boot units: `agentctl --registry "$R" install-units --dest ~/.config/systemd/user`
+- Install the boot units: `agentctl --registry "$R" adv ops install-units --dest ~/.config/systemd/user`
   writes `herdr-server.service`, `agent-restore.service` and `agent-watch.service`. For several teams,
   add `--teams-config teams.json`. It never enables anything: run the `systemctl` commands it prints.
-- Before a planned reboot, `agentctl --registry "$R" shutdown` exits every agent at an idle turn
+- Before a planned reboot, `agentctl --registry "$R" adv ops shutdown` exits every agent at an idle turn
   boundary and records sessions and panes for restore. Run it from a plain shell, not from an
   agent it would exit.
 - Keep `restore.json` without an `agents` key, and record missing native sessions with

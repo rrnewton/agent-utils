@@ -5677,10 +5677,81 @@ def _launch_here_gated(
     return result
 
 
-def run_cli(argv: Sequence[str] | None = None, *, prog: str = "agentctl chat",
-         default_state: Path = Path(".agentctl/.chat")) -> int:
-    """Initialize, inspect, run, or reply through a coordinator bridge."""
-    parser = argparse.ArgumentParser(
+#: What each chat verb does, in registration order. The parser builds
+#: itself from this and `agentctl adv chat` lists its summaries from it,
+#: so the two can't drift.
+COMMAND_DESCRIPTIONS: dict[str, str] = {
+    "launch": "Launch a coordinator in this Herdr pane and bridge it to Chat for its lifetime.",
+    "init": "Create private bridge state from configuration and check the pinned target.",
+    "tick": "Poll one page, ACK accepted messages, deliver ready prompts, and inspect retained tagged replies once.",
+    "run": "Stream Chat events when event_command is configured, otherwise poll; deliver prompts, ACKs, and tagged replies.",
+    "status": "Print saved target, request phases, ACK attempts, and retry errors as JSON; no network or harness access.",
+    "history": "Explicitly read all retained reply bodies for one request; cost is linear in its history.",
+    "context": "Read a page of messages before a saved request in its thread; no live harness or state changes required.",
+    "reply": "Durably queue one final answer from a UTF-8 file for the bridge to post in its originating thread.",
+    "close": "Stop reply capture for one request without deleting its durable request or reply history.",
+    "deregister": "Refused in the Python edition: use the Rust agentctl adv chat deregister.",
+    "quickstart": "Print the shortest setup path and an example configuration.",
+    "userguide": "Print the complete setup, authentication, adapter, and recovery guide.",
+}
+
+
+class _ChatParser(argparse.ArgumentParser):
+    """The chat root, whose help can leave moved verbs registered but unlisted.
+
+    argparse has no hidden subcommand: ``help=SUPPRESS`` on a subparser
+    prints the suppression marker beside the name instead of dropping
+    the row. Filtering the choices actions for the render, and putting
+    them back after, keeps the parser itself whole. Children share this
+    class, so the marker is an instance attribute only the root carries.
+    """
+
+    _hidden_commands: tuple[str, ...] = ()
+
+    def format_help(self) -> str:
+        if not self._hidden_commands:
+            return super().format_help()
+        commands = next(
+            action for action in self._actions
+            if isinstance(action, argparse._SubParsersAction)
+        )
+        choices = commands._choices_actions
+        commands._choices_actions = [
+            choice for choice in choices if choice.dest not in self._hidden_commands
+        ]
+        try:
+            return super().format_help()
+        finally:
+            commands._choices_actions = choices
+
+
+def _cli_parser(*, prog: str = "agentctl chat",
+         default_state: Path = Path(".agentctl/.chat")) -> argparse.ArgumentParser:
+    """The chat parser, tiered for agentctl and whole for herdr-chat.
+
+    Under agentctl the bridge's administration lives under
+    `agentctl adv chat` (#3351 agentctl-cli-slice2), so this help lists
+    the reply loop and the guides and points at the group for the rest.
+    The verbs themselves stay registered exactly as they were, which is
+    what keeps the old spellings working as hidden aliases and lets the
+    prescan canonicalise `adv chat <verb>` straight onto them. The tier
+    table in cli.py is the one place that says which verbs moved, so it's
+    read from there -- lazily, because cli imports this module lazily
+    too. herdr-chat has no `adv`, and this slice doesn't touch the legacy
+    command, so its listing keeps every verb.
+    """
+    moved: tuple[str, ...] = ()
+    if prog == "agentctl chat":
+        from agentctl.cli import _ADV_GROUPS
+
+        moved = next(group.commands for group in _ADV_GROUPS if group.name == "chat")
+    admin = "agentctl adv chat" if moved else prog
+    pointer = (
+        "\nChat administration lives under 'agentctl adv chat'; run that to list it.\n"
+        "The old 'agentctl chat COMMAND' spellings still work as hidden aliases.\n"
+        if moved else ""
+    )
+    parser = _ChatParser(
         prog=prog,
         description=(
             "Message a Codex or Claude coordinator in Herdr from one Google Chat space.\n"
@@ -5688,48 +5759,38 @@ def run_cli(argv: Sequence[str] | None = None, *, prog: str = "agentctl chat",
             "(default: 🤖). Bracketed final replies are harvested from terminal output and sent durably."
         ),
     epilog=f"""Examples:
-  {prog} launch --config chat.json --model gpt-6-astra
-  {prog} init --config chat.json
-  {prog} run --interval 10
+  {admin} launch --config chat.json --model gpt-6-astra
+  {admin} init --config chat.json
+  {admin} run --interval 10
   {prog} status
   {prog} history --request "$REQUEST_KEY"
   {prog} context --request "$REQUEST_KEY" --limit 10
   {prog} reply --request "$REQUEST_KEY" --file answer.txt
-
+{pointer}
 Use '{prog} quickstart' for setup, '{prog} userguide' for the full guide,
 and '{prog} COMMAND --help' for command-specific options.
 """,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
+    parser._hidden_commands = moved
     parser.add_argument("--version", action="version", version=f"{prog} {__version__}",
                         help="print the installed version and exit")
     parser.add_argument("--userguide", action="store_true", help="print the complete guide and exit (alias for userguide)")
     parser.add_argument("--state", type=Path, default=default_state, metavar="DIR",
                         help=f"private bridge state directory (default: {default_state}); also accepted after the command")
     commands = parser.add_subparsers(dest="command", title="commands", metavar="COMMAND")
-    descriptions = {
-        "launch": "Launch a coordinator in this Herdr pane and bridge it to Chat for its lifetime.",
-        "init": "Create private bridge state from configuration and check the pinned target.",
-        "tick": "Poll one page, ACK accepted messages, deliver ready prompts, and inspect retained tagged replies once.",
-        "run": "Stream Chat events when event_command is configured, otherwise poll; deliver prompts, ACKs, and tagged replies.",
-        "status": "Print saved target, request phases, ACK attempts, and retry errors as JSON; no network or harness access.",
-        "history": "Explicitly read all retained reply bodies for one request; cost is linear in its history.",
-        "context": "Read a page of messages before a saved request in its thread; no live harness or state changes required.",
-        "reply": "Durably queue one final answer from a UTF-8 file for the bridge to post in its originating thread.",
-        "close": "Stop reply capture for one request without deleting its durable request or reply history.",
-        "deregister": "Refused in the Python edition: use the Rust agentctl chat deregister.",
-        "quickstart": "Print the shortest setup path and an example configuration.",
-        "userguide": "Print the complete setup, authentication, adapter, and recovery guide.",
-    }
     subparsers: dict[str, argparse.ArgumentParser] = {}
     examples = {"launch": "--config chat.json --model gpt-6-astra", "init": "--config chat.json", "tick": "", "run": "--interval 10", "status": "", "history": '--request "$REQUEST_KEY"',
                 "reply": '--request "$REQUEST_KEY" --file answer.txt', "quickstart": "", "userguide": "",
                 "context": '--request "$REQUEST_KEY" --limit 10', "close": '--request "$REQUEST_KEY"',
                 "deregister": "--bridge NAME"}
-    for name, description in descriptions.items():
-        command = commands.add_parser(name, help=description, description=description,
-            epilog=f"Example: {prog} {name} {examples[name]}".rstrip(), allow_abbrev=False)
+    for name, description in COMMAND_DESCRIPTIONS.items():
+        command = commands.add_parser(
+            name, help=description,
+            description=description,
+            epilog=f"Example: {admin if name in moved else prog} {name} {examples[name]}".rstrip(),
+            allow_abbrev=False)
         if name not in ("quickstart", "userguide"):
             command.add_argument("--state", type=Path, default=argparse.SUPPRESS, metavar="DIR",
                                  help=f"private bridge state directory (default: {default_state})")
@@ -5799,6 +5860,14 @@ and '{prog} COMMAND --help' for command-specific options.
         subparsers["deregister"].add_argument(
             flag, action="store_true",
             help="Rust edition only; this edition refuses deregister")
+    return parser
+
+
+def run_cli(argv: Sequence[str] | None = None, *, prog: str = "agentctl chat",
+         default_state: Path = Path(".agentctl/.chat")) -> int:
+    """Initialize, inspect, run, or reply through a coordinator bridge."""
+    parser = _cli_parser(prog=prog, default_state=default_state)
+    admin = "agentctl adv chat" if prog == "agentctl chat" else prog
     args = parser.parse_args(argv)
     if args.command == "deregister":
         print(f"{prog}: chat deregister is Rust-only; use the Rust agentctl "
@@ -5824,7 +5893,7 @@ and '{prog} COMMAND --help' for command-specific options.
    }}
    Make it private with: chmod 600 chat.json
 4. From that shell tab, run one command:
-   {prog} launch --config chat.json --model gpt-6-astra
+   {admin} launch --config chat.json --model gpt-6-astra
    It discovers and pins the current pane, runs the coordinator there, and owns
    the bridge for the coordinator's lifetime. Its subagents default to the same
    Herdr workspace.
@@ -5855,7 +5924,7 @@ for a per-request command. The built-in REST transport needs neither.
 
 While `launch` is active, inspect delivery and reaction retry errors from another
 pane with '{prog} status'. For service-managed deployments, use the separate
-'{prog} init' and '{prog} run'
+'{admin} init' and '{admin} run'
 commands. See '{prog} userguide' for exact scopes, lifecycle, and adapter protocols.""")
         return 0
     if args.command is None:

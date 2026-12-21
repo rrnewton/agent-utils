@@ -1385,6 +1385,104 @@ fn discovery_resolves_a_units_paths_where_its_chdir_lands() {
 }
 
 #[test]
+fn discovery_finds_hand_written_adv_units_beside_rendered_ones() {
+    // Agentctl renders the old spellings and keeps doing so, but a
+    // person copying the new help into a unit of their own shouldn't
+    // lose that service from turnover or a filtered listing. The
+    // parsed subcommand is the canonical one either way, and the
+    // unit's own arguments stay as written.
+    let temporary = temporary("adv-units");
+    let base = temporary.0.clone();
+    let registry = base.join("team/.agentctl");
+    fs::create_dir_all(&registry).unwrap();
+    let fake = Fake::new(base.join("drop-ins"));
+    for (name, exec) in [
+        (
+            "rendered-watch.service",
+            format!(
+                "/state/bin/agentctl-old --registry {} watch-agents --state-dir /state/watch",
+                registry.display()
+            ),
+        ),
+        (
+            "adv-watch.service",
+            format!(
+                "/state/bin/agentctl-old --registry {} adv ops watch-agents \
+                 --state-dir /state/watch-two",
+                registry.display()
+            ),
+        ),
+        (
+            "adv-bridge.service",
+            format!(
+                "/state/bin/agentctl-old --registry {} adv chat run --state /state/bridge",
+                registry.display()
+            ),
+        ),
+        (
+            "adv-restore.service",
+            format!(
+                "/state/bin/agentctl-old adv recovery restore-teams \
+                 --registry {} --registry {}",
+                registry.display(),
+                base.join("other/.agentctl").display()
+            ),
+        ),
+    ] {
+        fake.add_unit_file(
+            name,
+            &format!(
+                "[Service]\nExecStart={exec}\nWorkingDirectory={}\n",
+                base.display()
+            ),
+        );
+    }
+
+    let (services, unreadable) = discover(&fake, &Tables, &registry).unwrap();
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    let units: Vec<&str> = services
+        .iter()
+        .map(|service| service.unit.as_str())
+        .collect();
+    assert_eq!(
+        units,
+        [
+            "adv-bridge.service",
+            "adv-watch.service",
+            "rendered-watch.service"
+        ]
+    );
+    let bridge = &services[0];
+    assert_eq!(bridge.kind, Kind::Bridge);
+    assert_eq!(bridge.subcommand, ["chat", "run"]);
+    // The legacy `--state` is the bridge state, not another registry.
+    assert_eq!(bridge.bridge_state, Some(PathBuf::from("/state/bridge")));
+    assert_eq!(bridge.registry, registry);
+    assert!(
+        bridge.args.iter().any(|word| word == "adv"),
+        "the unit's own spelling was rewritten: {:?}",
+        bridge.args
+    );
+    assert_eq!(services[1].kind, Kind::Watcher);
+    assert_eq!(services[1].subcommand, ["watch-agents"]);
+    assert_eq!(
+        services[1].state_dir,
+        Some(PathBuf::from("/state/watch-two"))
+    );
+    assert_eq!(services[2].subcommand, ["watch-agents"]);
+
+    let (all, _) = discover_all(&fake, &Tables).unwrap();
+    let restore = all
+        .iter()
+        .find(|service| service.unit == "adv-restore.service")
+        .expect("adv restore-teams discovered");
+    assert_eq!(restore.kind, Kind::Restore);
+    assert_eq!(restore.subcommand, ["restore-teams"]);
+    let teams = restore.restore_teams.as_ref().expect("its teams");
+    assert_eq!(teams.filters, [registry, base.join("other/.agentctl")]);
+}
+
+#[test]
 fn discovery_resolves_the_registry_the_way_the_command_does() {
     // Folding the `-C` chain into a base only answers where a unit
     // runs. Which registry it runs against is the real command's

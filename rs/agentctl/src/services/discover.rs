@@ -733,8 +733,16 @@ struct Reading {
 }
 
 /// Read agentctl arguments with the real option tables, so the value of an option is never
-/// taken for the subcommand.
+/// taken for the subcommand. Rendered units keep the old spellings, and a unit somebody
+/// wrote by hand may use the canonical `adv` form, prefixes included, so the tier table
+/// canonicalises the line before the option tables see it; the unit's own spelling stays
+/// in [`Service::args`], and `adv chat run --state DIR` keeps meaning bridge state because
+/// it arrives here as `chat run`. A listing or a usage error ran no service.
 fn read_arguments(args: &[String], tables: &dyn OptionTables) -> Reading {
+    let Some(args) = crate::cli_tier::canonical_arguments(args) else {
+        return Reading::default();
+    };
+    let args = &args;
     let mut reading = Reading::default();
     let mut path: Vec<String> = Vec::new();
     let mut positionals: Vec<String> = Vec::new();
@@ -1040,6 +1048,69 @@ mod tests {
         );
         assert_eq!(spelled.path, ["watch-agents"]);
         assert!(spelled.configs.is_empty());
+    }
+
+    #[test]
+    fn a_hand_written_adv_unit_classifies_beside_the_rendered_form() {
+        // Rendered units keep the old spellings, and the reading of
+        // each must agree with a unit somebody wrote in the canonical
+        // form — option tables, legacy `--state` and all — or turnover
+        // would drop a live service from a filtered listing.
+        for (rendered, canonical) in [
+            (
+                "--registry /r watch-agents --state-dir /w --stall-minutes 60",
+                "--registry /r adv ops watch-agents --state-dir /w --stall-minutes 60",
+            ),
+            (
+                "--registry /r chat run --bridge-state /s --offer-reply-command",
+                "--registry /r adv chat run --bridge-state /s --offer-reply-command",
+            ),
+            // The legacy bridge state keeps its meaning under `adv`;
+            // before the command `--state` is still the registry.
+            (
+                "--registry /r chat run --state /s",
+                "--registry /r adv chat run --state /s",
+            ),
+            ("chat run --state=/s2", "adv chat run --state=/s2"),
+            ("--state /r watch-agents", "--state /r adv ops watch-agents"),
+            (
+                "restore-teams --config /teams.json --registry /a --registry=/b",
+                "adv recovery restore-teams --config /teams.json --registry /a --registry=/b",
+            ),
+            (
+                "-C /team restore --boot",
+                "-C /team adv recovery restore --boot",
+            ),
+            ("--registry /r watch", "--registry /r adv ops watch"),
+            (
+                "--registry /r run-headless coordinator",
+                "--registry /r adv ops run-headless coordinator",
+            ),
+            // A prefix a person typed runs the same service.
+            ("--registry /r watch-agents", "--registry /r adv o watch-a"),
+        ] {
+            assert_eq!(
+                read_arguments(&words(canonical), &Tables),
+                read_arguments(&words(rendered), &Tables),
+                "{canonical}"
+            );
+            assert!(
+                read_arguments(&words(canonical), &Tables).kind.is_some(),
+                "{canonical}"
+            );
+        }
+        // A listing, a usage error and a value spelling the tier ran
+        // no service, and none of them may invent one.
+        for text in [
+            "adv",
+            "adv ops",
+            "adv ops w",
+            "adv --registry /r ops watch-agents",
+            "--registry adv send coordinator hello",
+            "adv delivery receipt lane m1",
+        ] {
+            assert_eq!(read_arguments(&words(text), &Tables).kind, None, "{text}");
+        }
     }
 
     #[test]

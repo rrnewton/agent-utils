@@ -1177,6 +1177,14 @@ STORED_GOAL_COMMAND_KEYS = frozenset(("goal_command", "native_command"))
 # Commands that ignore `--herdr-bin`: the Python `agentctl chat` builds a default HerdrClient,
 # which runs the installed Herdr, so naming the fixture cannot redirect it.
 HERDR_BIN_IGNORED_COMMANDS = frozenset(("chat",))
+# The `adv` groups (#3351 agentctl-cli-slice2), in listing order. The guard resolves a group
+# the way the editions do — an exact name wins, else a unique prefix, and the five start with
+# different letters — but it deliberately keeps no table of chat verbs: any verb-shaped token
+# under the chat group is chat to the guard, whether it's a full name, a prefix, an ambiguous
+# prefix, or a name neither edition has yet. A verb table would be one new chat command away
+# from a hole, and this guard may refuse an invocation that would not have run anything.
+_ADV_GROUPS = ("delivery", "session", "ops", "recovery", "chat")
+_HELP_FLAGS = ("--help", "-h")
 
 
 def _prefix_chdirs(arguments: Sequence[str]) -> list[str]:
@@ -1438,18 +1446,71 @@ def host_cli_refusal(root: Path, arguments: Sequence[str]) -> tuple[str, str] | 
     return None if reason is None else ("herdr", reason)
 
 
-def herdr_refusal(root: Path, arguments: Sequence[str]) -> str | None:
-    """Say why an invocation would run the installed Herdr by default, or None if it would not.
+def _adv_group(token: str) -> str | None:
+    """The group a token names inside `adv`, or None when it names none of the five."""
+    if not token:
+        return None
+    if token in _ADV_GROUPS:
+        return token
+    candidates = [group for group in _ADV_GROUPS if group.startswith(token)]
+    return candidates[0] if len(candidates) == 1 else None
 
-    Call it through `host_cli_refusal`, which first refuses every `--herdr-bin` that names
-    something outside the case directory. Tokens after the first `--` may be positional text, so
-    a `--herdr-bin` there never admits an invocation, and a help flag there asks for nothing. The
-    command is the first token after the global options (_GLOBAL_VALUE_OPTIONS, spaced or `=`);
-    the Rust edition accepts more of them than the Python one, so `--from-session=ID chat` is a
-    Chat command to it.
+
+def _could_be_chat(tokens: Sequence[str]) -> bool:
+    """Whether a token could be the chat group, spelled in full or as a prefix."""
+    return any(token and "chat".startswith(token) for token in tokens)
+
+
+def _adv_shape(arguments: Sequence[str], index: int, options_end: int) -> str:
+    """Classify an `adv` in command position as "free", "chat", or "command".
+
+    "free" is only a proven listing or help page, with every token that proves it before the
+    first `--`: a bare `adv`, a bare group (`adv r` lists recovery), help at either level, and a
+    verb with a help flag immediately after it (`adv chat run --help` prints the verb's help in
+    both editions, as `chat run --help` does). A help flag after `--` asks for nothing, so
+    `-- adv chat run --help` stays chat. "chat" is anything that could reach the chat commands,
+    which ignore `--herdr-bin`: a verb-shaped token under the chat group however it's spelled
+    (`adv chat run`, `adv c r`, an ambiguous prefix, a verb that doesn't exist yet — the guard
+    keeps no verb table, for the reason _ADV_GROUPS gives), an option inside the chat group, and
+    a shape the guard can't place at all (an option inside `adv`, an unknown group) when a later
+    token could be the chat group. Everything else is "command", an ordinary command that must
+    name the fixture: a moved verb in the other groups, an unknown group or verb, a middle
+    global the editions refuse, and a listing after `--`.
+    """
+    if index + 1 >= len(arguments):
+        return "free" if index < options_end else "command"
+    group_token = arguments[index + 1]
+    if group_token in _HELP_FLAGS:
+        return "free" if index + 1 < options_end else "command"
+    if group_token.startswith("-"):
+        # An option inside `adv` (--registry, --, ...) is a usage error in both editions, but
+        # the guard doesn't trust that with the host's Herdr: where the group would start is
+        # unknown, because the option may or may not take the next token as its value.
+        return "chat" if _could_be_chat(arguments[index + 2:]) else "command"
+    group = _adv_group(group_token)
+    if group is None:
+        return "chat" if _could_be_chat(arguments[index + 2:]) else "command"
+    if index + 2 >= len(arguments):
+        return "free" if index + 1 < options_end else "command"
+    verb = arguments[index + 2]
+    if verb in _HELP_FLAGS:
+        return "free" if index + 2 < options_end else "command"
+    if verb.startswith("-"):
+        return "chat" if group == "chat" else "command"
+    if index + 3 < options_end and arguments[index + 3] in _HELP_FLAGS:
+        return "free"
+    return "chat" if group == "chat" else "command"
+
+
+def _command_index(arguments: Sequence[str]) -> int:
+    """Where the command stands: the first token after the globals and any root `--`.
+
+    The one command-finding scan, shared by the guard and by the differential's own helpers,
+    so a word that only stands where a command could be — `start` as an agent's name under
+    `adv`, `adv` as a registry value — isn't read as the command by either of them. A token
+    the scan can't place ends it, which is where an unrecognized option lands.
     """
     options_end = arguments.index("--") if "--" in arguments else len(arguments)
-    named = _option_values(arguments[:options_end], "--herdr-bin")
     index = 0
     while index < len(arguments):
         if index == options_end:
@@ -1466,23 +1527,65 @@ def herdr_refusal(root: Path, arguments: Sequence[str]) -> str | None:
             index += 1  # attached -Cproj; -C=DIR already matched the `=` branch above
         else:
             break
+    return index
+
+
+def herdr_refusal(root: Path, arguments: Sequence[str]) -> str | None:
+    """Say why an invocation would run the installed Herdr by default, or None if it would not.
+
+    Call it through `host_cli_refusal`, which first refuses every `--herdr-bin` that names
+    something outside the case directory. Tokens after the first `--` may be positional text, so
+    a `--herdr-bin` there never admits an invocation, and a help flag there asks for nothing. The
+    command is the first token after the global options (_GLOBAL_VALUE_OPTIONS, spaced or `=`);
+    the Rust edition accepts more of them than the Python one, so `--from-session=ID chat` is a
+    Chat command to it. An `adv` there is unwrapped by `_adv_shape` (#3351 agentctl-cli-slice2),
+    because `adv chat run` is the same Chat command with a longer name, and so is any prefix of
+    it. The herdr-agent editions share this guard and have no `adv` at all, which costs them
+    nothing: a listing shape they'd only refuse as an invalid command runs, and a chat shape is
+    refused for them too, rather than trusted to stay invalid.
+    """
+    options_end = arguments.index("--") if "--" in arguments else len(arguments)
+    named = _option_values(arguments[:options_end], "--herdr-bin")
+    index = _command_index(arguments)
     if index >= len(arguments):
         return None
     if index < options_end and arguments[index] in HERDR_FREE_COMMANDS:
         return None
     if index < options_end and arguments[index].startswith("-"):
         # An option that is not a global of either agentctl edition, so where the command starts
-        # is unknown: a command that ignores --herdr-bin may follow it.
-        for later in arguments[index + 1:]:
-            if later in HERDR_BIN_IGNORED_COMMANDS:
+        # is unknown: a command that ignores --herdr-bin may follow it, spelled as `chat` or
+        # hidden under an `adv` whose group is only a prefix (`--bogus adv c r`). A herdr-agent
+        # option such as --pane lands here too, since the guard's globals are agentctl's.
+        for later_index in range(index + 1, len(arguments)):
+            later = arguments[later_index]
+            if later in HERDR_BIN_IGNORED_COMMANDS or (
+                later == "adv" and _adv_shape(arguments, later_index, options_end) == "chat"
+            ):
                 return (
                     f"{later!r} follows the unrecognized option {arguments[index]!r}, so it may "
                     "be the command, which ignores --herdr-bin and runs the Herdr installed on "
                     "this host"
                 )
-    if index + 1 < options_end and arguments[index + 1] in ("--help", "-h"):
+    if arguments[index] == "adv":
+        shape = _adv_shape(arguments, index, options_end)
+        if shape == "free":
+            return None
+        if shape == "chat":
+            return (
+                f"{list(arguments[index:index + 3])!r} may reach 'chat', which ignores "
+                "--herdr-bin and runs the Herdr installed on this host"
+            )
+        # An ordinary moved verb, or a shape the editions refuse: it faces the fixture rule
+        # below exactly as its old spelling does.
+    if index + 1 < options_end and arguments[index + 1] in _HELP_FLAGS:
         return None
     if arguments[index] in HERDR_BIN_IGNORED_COMMANDS:
+        # `chat run --help` prints the verb's help and exits, in both editions, so it's the
+        # one chat shape besides `chat --help` the guard admits. The verb itself isn't checked
+        # against a table: an unknown one is a usage error, also before any client exists.
+        if (index + 2 < options_end and not arguments[index + 1].startswith("-")
+                and arguments[index + 2] in _HELP_FLAGS):
+            return None
         return f"{arguments[index]!r} ignores --herdr-bin and runs the Herdr installed on this host"
     if named:
         return None

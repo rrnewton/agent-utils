@@ -12,6 +12,7 @@ import textwrap
 from collections.abc import Mapping, Sequence
 from importlib.resources import files
 from pathlib import Path
+from typing import NamedTuple
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -158,13 +159,15 @@ def _print_json_error(args: argparse.Namespace, message: str, exit_code: int) ->
     print(f"agentctl: {message}", file=sys.stderr)
 
 
-#: How the top level groups its commands. Names and headings only: every
-#: summary comes from the parser, so the listing can't drift from the help
-#: a command prints for itself. The headings and their order match the
-#: other edition's, over the commands this one registers; its Rust-only
-#: stubs stay where they'd belong. A test holds this table against the
-#: parser exactly, which is what keeps the next command from landing in
-#: no group.
+#: How the top level groups the commands it still lists. Names and
+#: headings only: every summary but ``adv``'s comes from the parser, so
+#: the listing can't drift from the help a command prints for itself.
+#: ``adv`` isn't a parser subcommand at all -- the prescan below
+#: canonicalises it -- so its line stands beside the table. The headings
+#: and their order match the other edition's, over the commands this one
+#: registers. A test holds this table, the ``adv`` table and the chat
+#: split against the parsers exactly, which is what keeps the next
+#: command from landing in no tier.
 _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("Work with an agent", (
         "start", "send", "replace", "stop", "attach", "adopt", "revive", "restart",
@@ -177,17 +180,72 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "chat", "hold", "profiles", "coordinator", "manage", "delegate", "org",
         "purpose", "set", "progress",
     )),
-    ("Delivery evidence", ("receipt", "prompts", "answer")),
     ("Names and harnesses", (
-        "rename", "alias", "anchor", "promote", "move", "goal", "set-effort",
-        "set-model", "bind-session", "bind-profile", "attach-self", "skill", "mcp",
+        "rename", "alias", "move", "goal", "set-effort", "set-model",
+        "attach-self", "skill", "mcp",
     )),
-    ("Operations", (
-        "watch", "watch-agents", "install-units", "redact", "kill-pid", "migrate",
-        "migrate-layout",
-    )),
-    ("Recovery", ("restore", "restore-teams", "reset", "repair")),
-    ("Learn more", ("quickstart", "userguide")),
+    ("Learn more", ("quickstart", "userguide", "adv")),
+)
+
+_ADV_SUMMARY = (
+    "Advanced commands in five groups: delivery, session, ops, recovery "
+    "and chat administration."
+)
+
+
+class _AdvGroup(NamedTuple):
+    name: str
+    heading: str
+    summary: str
+    #: Every name the group routes, in table order -- the order an
+    #: ambiguous prefix lists its candidates in.
+    commands: tuple[str, ...]
+    #: The routable names this edition doesn't register. Canonicalising
+    #: one feeds the refusal by name in main(), so it refuses under
+    #: ``adv`` exactly as it does at the top; a listing never promises it.
+    refused: tuple[str, ...] = ()
+
+
+#: The one tier table (#3351 agentctl-cli-slice2). The prescan, the
+#: ``adv`` listings, prefix matching, the hidden-alias notes and the
+#: chat help filter all read it, so none of them can disagree about
+#: where a verb lives. This edition isn't a mirror of the other one, so
+#: the table is shorter: it moves only what these parsers register,
+#: plus the four names refused by name without registering (``idle``,
+#: the fifth, stays at the top), and the names this edition doesn't
+#: know at all gain nothing. ``chat`` routes to the chat parser's own
+#: verbs; every other group routes to top-level commands.
+_ADV_GROUPS: tuple[_AdvGroup, ...] = (
+    _AdvGroup(
+        "delivery", "Delivery evidence",
+        "Delivery evidence: where a sent prompt ended, and the questions blocking one.",
+        ("receipt", "prompts", "answer", "pacing"),
+        ("pacing",),
+    ),
+    _AdvGroup(
+        "session", "Naming internals",
+        "Naming internals: the pins and bindings behind an agent's recorded identity.",
+        ("anchor", "promote", "bind-session", "bind-profile"),
+    ),
+    _AdvGroup(
+        "ops", "Operations",
+        "Operations: watchers, units, redaction, and process and registry maintenance.",
+        ("watch", "watch-agents", "tabs", "services", "install-units", "redact",
+         "kill-pid", "migrate", "migrate-layout"),
+        ("tabs", "services"),
+    ),
+    _AdvGroup(
+        "recovery", "Recovery",
+        "Recovery: bringing teams and headless workers back.",
+        ("restore", "restore-teams", "team", "reset", "repair"),
+        ("team",),
+    ),
+    _AdvGroup(
+        "chat", "Chat administration",
+        "Chat administration: the bridge's own lifecycle, beside the reply loop "
+        "under 'agentctl chat'.",
+        ("launch", "init", "tick", "run", "deregister"),
+    ),
 )
 
 _HELP_WIDTH = 100
@@ -222,6 +280,19 @@ def _help_entry(label: str, text: str) -> str:
     ))
 
 
+def _command_summaries(root: argparse.ArgumentParser) -> dict[str, str]:
+    """Each registered command's one-line summary, from the parser itself."""
+    commands = next(
+        action for action in root._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    return {
+        choice.dest: _help_summary(choice.help or "")
+        for choice in commands._choices_actions
+        if choice.help != argparse.SUPPRESS
+    }
+
+
 class _AgentctlParser(StopRecoveryParser):
     """The root parser, whose help groups the commands it actually parses.
 
@@ -246,15 +317,7 @@ class _AgentctlParser(StopRecoveryParser):
     def format_help(self) -> str:
         if not self._agentctl_root:
             return super().format_help()
-        commands = next(
-            action for action in self._actions
-            if isinstance(action, argparse._SubParsersAction)
-        )
-        summaries = {
-            choice.dest: _help_summary(choice.help or "")
-            for choice in commands._choices_actions
-            if choice.help != argparse.SUPPRESS
-        }
+        summaries = {**_command_summaries(self), "adv": _ADV_SUMMARY}
         options = {
             action.dest: action for action in self._actions if action.option_strings
         }
@@ -276,7 +339,8 @@ class _AgentctlParser(StopRecoveryParser):
         lines += ["", *textwrap.wrap(
             "--registry and the other options every command shares are documented in each "
             "command's help (agentctl list --help, for example), and they work before or "
-            "after the command. Without --registry or $AGENTCTL_REGISTRY, agentctl looks "
+            "after the command -- before 'adv' or after the full command, for an advanced "
+            "one. Without --registry or $AGENTCTL_REGISTRY, agentctl looks "
             "for .agentctl in the working directory and each directory above it, stopping "
             "before your home directory, so a command inside a project finds that "
             "project's registry.",
@@ -690,16 +754,18 @@ def parser() -> argparse.ArgumentParser:
     revive.add_argument("--startup-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="replacement harness startup deadline, greater than 0 and at most 300 seconds (default: 30)")
 
-    set_effort = command("set-effort", "Record a new reasoning effort for a live agent "
-        "(the Rust edition only; this edition refuses it).",
+    set_effort = command("set-effort", "Record a new reasoning effort for a live headless or "
+        "interactive agent, validated against its harness (the Rust edition only; this "
+        "edition refuses it).",
         "agentctl set-effort coordinator high", named=True)
     set_effort.add_argument("level", metavar="LEVEL",
         help="new reasoning effort level, validated against the agent's harness")
     set_effort.add_argument("--urgent", action="store_true",
         help="allow the change while the agent is mid-turn (the running turn is never killed)")
 
-    set_model = command("set-model", "Record a per-agent model override, or change an idle "
-        "Muse pane live (the Rust edition only; this edition refuses it).",
+    set_model = command("set-model", "Record a per-agent model override for relaunch, or "
+        "with --live change an idle local interactive Muse pane only (the Rust edition "
+        "only; this edition refuses it).",
         "agentctl set-model worker model-second --live", named=True)
     set_model.add_argument("model", metavar="MODEL",
         help="new model name, validated against the agent's harness")
@@ -877,7 +943,8 @@ def parser() -> argparse.ArgumentParser:
          "that record class by name."),
     ):
         command(name, purpose, f"agentctl {name} reviewer", named=True)
-    goal = command("goal", "Inspect a native interactive goal when supported, or submit a goal instruction.",
+    goal = command("goal", "Inspect or set an interactive agent's goal (native /goal and "
+        "native state for Codex; a plain goal instruction for other harnesses).",
         "agentctl goal reviewer 'Finish reviewing cancellation behavior'", named=True)
     _message(goal)
     _delivery(goal)
@@ -1089,6 +1156,196 @@ def _apply_chdir_prefix(arguments: list[str]) -> tuple[list[str], int]:
     return cleaned + rest, len(cleaned) if routable else len(cleaned) + len(rest)
 
 
+def _adv_listing() -> str:
+    lines = [
+        "Advanced commands",
+        "",
+        "Usage: agentctl adv <GROUP> <COMMAND> [OPTIONS]",
+        "",
+    ]
+    lines += [_help_entry(group.name, group.summary) for group in _ADV_GROUPS]
+    lines += ["", *textwrap.wrap(
+        "Prefixes work only inside adv: a token may be the shortest unambiguous "
+        "prefix at its own level, and an exact name always wins over a longer name it "
+        "prefixes. The old spellings remain hidden aliases, so nothing that spells a "
+        "moved command the old way breaks; scripts should spell commands in full. "
+        "Run 'agentctl adv GROUP' to list a group's commands.",
+        width=_HELP_WIDTH,
+    )]
+    return "\n".join(lines) + "\n"
+
+
+def _adv_group_listing(group: _AdvGroup) -> str:
+    """One group's registered verbs, with the parser's own summaries.
+
+    A name refused by name isn't listed: a listing that promised it and
+    then refused it would overstate what this edition registers. Chat's
+    summaries come from the chat parser's descriptions, imported here
+    rather than at the top so the ordinary help never loads the bridge.
+    """
+    if group.name == "chat":
+        from agentctl.chat import COMMAND_DESCRIPTIONS
+
+        summaries = {
+            name: _help_summary(text) for name, text in COMMAND_DESCRIPTIONS.items()
+        }
+    else:
+        summaries = _command_summaries(parser())
+    lines = [
+        f"agentctl adv {group.name}: {group.heading}",
+        "",
+        f"Usage: agentctl adv {group.name} <COMMAND> [OPTIONS]",
+        "",
+    ]
+    lines += [
+        _help_entry(name, summaries[name])
+        for name in group.commands if name not in group.refused
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _adv_error(message: str) -> int:
+    print(f"agentctl: {message}", file=sys.stderr)
+    return 2
+
+
+def _resolve_adv_prefix(token: str, names: Sequence[str]) -> tuple[str | None, tuple[str, ...]]:
+    """An exact name, else a unique prefix, else the candidates in table order."""
+    if token in names:
+        return token, (token,)
+    candidates = tuple(name for name in names if name.startswith(token))
+    return (candidates[0] if len(candidates) == 1 else None), candidates
+
+
+def _note_hidden_alias(old: str, new: str) -> None:
+    # A terminal only, and stderr only: a caller that captures both
+    # streams would break on a note it never asked for, and stdout stays
+    # byte for byte what the command has always printed.
+    if sys.stderr.isatty():
+        print(f"agentctl: note: 'agentctl {old}' is now 'agentctl {new}'; "
+              "the old spelling still works", file=sys.stderr)
+
+
+def _note_alias(arguments: list[str], command_index: int) -> None:
+    """Note an old spelling the scan can place, and nothing else.
+
+    The command word is already past -C and the globals, so a value or a
+    tail word can't fire this. Between ``chat`` and its verb the chat
+    parser allows its own ``--state`` (bridge state, not the registry
+    alias), so the scan skips that one option; help, --version,
+    --userguide, an unknown option or a missing value leaves the line to
+    the parser, which answers for itself.
+    """
+    command = arguments[command_index]
+    for group in _ADV_GROUPS:
+        # A refusal gets no note, on a terminal or a pipe: the old
+        # spelling doesn't still work here, and the refusal has to read
+        # exactly as it does under adv. That covers a name this edition
+        # doesn't register and a registered Rust-only verb alike, judged
+        # by the same help-flag test main() refuses with, so `watch
+        # --help` still earns the note for a page that does answer.
+        if group.name != "chat" and command in group.commands and command not in group.refused:
+            if (command in _RUST_ONLY
+                    and not {"-h", "--help"} & set(arguments[command_index + 1:])):
+                return
+            _note_hidden_alias(command, f"adv {group.name} {command}")
+            return
+    if command != "chat":
+        return
+    index = command_index + 1
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--state":
+            if index + 1 >= len(arguments) or _option_like(arguments[index + 1]):
+                return
+            index += 2
+            continue
+        if argument.startswith("--state="):
+            index += 1
+            continue
+        break
+    if index >= len(arguments):
+        return
+    verb = arguments[index]
+    chat = next(group for group in _ADV_GROUPS if group.name == "chat")
+    # deregister is the chat parser's one Rust-only refusal, so it
+    # follows the top-level rule above rather than promising an old
+    # spelling this edition is about to refuse.
+    if verb in chat.commands and not (
+            verb == "deregister"
+            and not {"-h", "--help"} & set(arguments[index + 1:])):
+        _note_hidden_alias(f"chat {verb}", f"adv chat {verb}")
+
+
+def _apply_adv_tier(
+    arguments: list[str], command_index: int,
+) -> tuple[list[str], int] | int:
+    """Canonicalise ``adv <group> <verb>`` after -C, or answer for it.
+
+    ``adv`` isn't a parser subcommand, because one parser per edition is
+    what makes the alias guarantee trivially true: a moved verb reaches
+    exactly the parser that always owned it, with its tail untouched, so
+    ``adv chat run --state DIR`` keeps bridge state and a name refused by
+    name meets the same refusal. An int is a listing or a usage error the
+    prescan already printed; anything else is the line main() goes on
+    with. A word the -C scan couldn't place points the index past the
+    end or at that word, so help, --version, --userguide, an unknown
+    option and a ``--`` in command position all stay the parser's, and
+    ``--`` or a value spelling ``adv`` in the tail never transforms
+    because the scan never looks there.
+
+    Globals work before ``adv`` (the -C scan skipped them) and after the
+    full verb (the tail is untouched). An option in the middle is a
+    usage error rather than a guess, since running from the wrong
+    registry would be worse than refusing. Prefixes work only here, at
+    each level on its own, with an exact name winning.
+    """
+    if command_index >= len(arguments):
+        return arguments, command_index
+    if arguments[command_index] != "adv":
+        _note_alias(arguments, command_index)
+        return arguments, command_index
+    index = command_index + 1
+    if index >= len(arguments) or arguments[index] in ("-h", "--help"):
+        sys.stdout.write(_adv_listing())
+        return 0
+    token = arguments[index]
+    # A single dash isn't an option in either edition, so it falls
+    # through to the unknown-group error, as it does in Rust.
+    if token.startswith("-") and token != "-":
+        return _adv_error(
+            f"unexpected '{token}' inside 'adv'; global options go before 'adv' "
+            "or after the full command")
+    name, candidates = _resolve_adv_prefix(token, [group.name for group in _ADV_GROUPS])
+    if name is None:
+        if candidates:
+            return _adv_error(
+                f"ambiguous adv prefix '{token}' in 'adv': {', '.join(candidates)}")
+        groups = ", ".join(group.name for group in _ADV_GROUPS)
+        return _adv_error(f"unknown adv group '{token}' (groups: {groups})")
+    group = next(item for item in _ADV_GROUPS if item.name == name)
+    index += 1
+    if index >= len(arguments) or arguments[index] in ("-h", "--help"):
+        sys.stdout.write(_adv_group_listing(group))
+        return 0
+    token = arguments[index]
+    if token.startswith("-") and token != "-":
+        return _adv_error(
+            f"unexpected '{token}' inside 'adv {group.name}'; global options go "
+            "before 'adv' or after the full command")
+    verb, candidates = _resolve_adv_prefix(token, group.commands)
+    if verb is None:
+        if candidates:
+            return _adv_error(
+                f"ambiguous adv prefix '{token}' in 'adv {group.name}': "
+                f"{', '.join(candidates)}")
+        return _adv_error(
+            f"unknown adv command '{token}' in 'adv {group.name}' "
+            f"(run 'agentctl adv {group.name}' to list its commands)")
+    canonical = ["chat", verb] if group.name == "chat" else [verb]
+    return arguments[:command_index] + canonical + arguments[index + 1:], command_index
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the unified interface with explicit outcome exit statuses."""
     if os.environ.pop("AGENTCTL_RELAY_HOST", None):
@@ -1101,6 +1358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except _ChdirFailure as exc:
         print(f"agentctl: {exc}", file=sys.stderr)
         return 2
+    routed = _apply_adv_tier(arguments, command_index)
+    if isinstance(routed, int):
+        return routed
+    arguments, command_index = routed
     if command_index < len(arguments) and arguments[command_index] == "chat":
         settings = argparse.ArgumentParser(prog="agentctl", add_help=False, allow_abbrev=False)
         _common(settings)

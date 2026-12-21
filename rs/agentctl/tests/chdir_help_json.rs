@@ -1,5 +1,5 @@
-//! `-C`, the grouped top level and the `--json` core reads, through the real
-//! binary.
+//! `-C`, the grouped top level, the `adv` tier and the `--json` core
+//! reads, through the real binary.
 //!
 //! The fixture is a scratch project with one registered lane, a stand-in
 //! `herdr` that answers the reads and nothing else, and a scratch home, so
@@ -79,14 +79,22 @@ impl Scratch {
     }
 
     fn register(&self, name: &str) {
+        self.register_as(name, "claude", "herdr", "interactive");
+    }
+
+    fn register_as(&self, name: &str, harness: &str, adapter: &str, mode: &str) {
+        let directory = self.root.join("project/.agentctl/agents").join(name);
+        fs::create_dir_all(&directory).expect("agent directory");
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("agent directory mode");
         let record = json!({
             "schema": 1,
             "name": name,
             "token": "00000000000000000000000000000002",
-            "harness": "claude",
-            "adapter": "herdr",
+            "harness": harness,
+            "adapter": adapter,
             "backend": "herdr",
-            "mode": "interactive",
+            "mode": mode,
             "cwd": self.root.join("project"),
             "created_at": 1_793_806_065.0,
             "lifecycle": "running",
@@ -131,6 +139,12 @@ impl Scratch {
     }
 
     fn run_with_env(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+        self.command(arguments, environment)
+            .output()
+            .expect("run agentctl")
+    }
+
+    fn command(&self, arguments: &[&str], environment: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_agentctl"));
         command
             .current_dir(&self.root)
@@ -142,11 +156,17 @@ impl Scratch {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
             )
+            // No ambient bridge, as the chat tests have it: a chat
+            // command here names no state directory, and `chat alarm
+            // ack` is a mutation, so discovery must find nothing at
+            // all rather than a bridge on the developer's machine.
+            .env("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
             .args(arguments)
             .stdin(Stdio::null());
         for name in [
             "AGENTCTL_REGISTRY",
             "AGENTCTL_AGENT",
+            "AGENTCTL_CHAT_BRIDGE",
             "AGENTCTL_TERM_BACKEND",
             "AGENTCTL_COORDINATOR_INDEX_DIR",
             "AGENTCTL_WRKSLOTS_BIN",
@@ -161,7 +181,7 @@ impl Scratch {
         for (name, value) in environment {
             command.env(name, value);
         }
-        command.output().expect("run agentctl")
+        command
     }
 }
 
@@ -363,14 +383,22 @@ fn bare_agentctl_is_the_grouped_help() {
         "Work with an agent:",
         "Look at what's happening:",
         "Coordinate:",
-        "Delivery evidence:",
         "Names and harnesses:",
-        "Operations:",
-        "Recovery:",
         "Learn more:",
     ] {
         assert!(page.contains(heading), "no {heading:?}:\n{page}");
     }
+    // What moved under `adv` left the page whole, headings included.
+    for gone in ["\nDelivery evidence:\n", "\nOperations:\n", "\nRecovery:\n"] {
+        assert!(!page.contains(gone), "the top level kept {gone:?}:\n{page}");
+    }
+    for name in ["watch-agents", "restore-teams", "anchor", "receipt"] {
+        assert!(
+            !page.contains(&format!("\n  {name} ")),
+            "the top level still lists {name}:\n{page}"
+        );
+    }
+    assert!(page.contains("\n  adv "), "{page}");
     assert!(!page.contains("lean-hook"), "{page}");
     // A subcommand still documents the globals the top level points at.
     let status = scratch.run(&["status", "--help"]);
@@ -769,5 +797,590 @@ fn read_json_masks_a_token_in_plain_terminal_text() {
         text(&shown.stdout).contains(token),
         "{}",
         text(&shown.stdout)
+    );
+}
+
+#[test]
+fn adv_lists_itself_and_every_help_form_answers() {
+    let scratch = Scratch::new("adv-help");
+    // The top level's prose carries the middle exception, so nobody has
+    // to earn the usage error to learn where a global may stand.
+    let top = scratch.run(&["--help"]);
+    assert_eq!(code(&top), 0, "{}", text(&top.stderr));
+    let collapsed = text(&top.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        collapsed.contains(
+            "they work before the command as well as after it -- before 'adv' or \
+             after the full command, for an advanced one"
+        ),
+        "{collapsed}"
+    );
+    let listing = scratch.run(&["adv"]);
+    assert_eq!(code(&listing), 0, "{}", text(&listing.stderr));
+    assert!(listing.stderr.is_empty(), "{}", text(&listing.stderr));
+    let page = text(&listing.stdout);
+    assert!(
+        page.starts_with("Advanced commands\n\nUsage: agentctl adv <GROUP> <COMMAND> [OPTIONS]\n"),
+        "{page}"
+    );
+    for group in ["delivery", "session", "ops", "recovery", "chat"] {
+        assert!(
+            page.contains(&format!("\n  {group} ")),
+            "no {group}:\n{page}"
+        );
+    }
+    // Every form a person might type, and the listings agree however
+    // they're asked for.
+    for arguments in [
+        vec!["adv", "--help"],
+        vec!["adv", "-h"],
+        vec!["help", "adv"],
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 0, "{arguments:?}");
+        assert!(output.stderr.is_empty(), "{arguments:?}");
+        assert_eq!(output.stdout, listing.stdout, "{arguments:?}");
+    }
+    for (group, heading, sample) in [
+        ("delivery", "Delivery evidence", "receipt"),
+        ("session", "Naming internals", "rebind-slot"),
+        ("ops", "Operations", "watch-agents"),
+        ("recovery", "Recovery", "restore-teams"),
+        ("chat", "Chat administration", "health"),
+    ] {
+        let bare = scratch.run(&["adv", group]);
+        assert_eq!(code(&bare), 0, "{group}: {}", text(&bare.stderr));
+        assert!(bare.stderr.is_empty(), "{group}");
+        let page = text(&bare.stdout);
+        assert!(
+            page.starts_with(&format!(
+                "agentctl adv {group}: {heading}\n\nUsage: agentctl adv {group} <COMMAND> [OPTIONS]\n"
+            )),
+            "{page}"
+        );
+        assert!(page.contains(&format!("\n  {sample} ")), "{page}");
+        for arguments in [
+            vec!["adv", group, "--help"],
+            vec!["adv", group, "-h"],
+            vec!["help", "adv", group],
+        ] {
+            let output = scratch.run(&arguments);
+            assert_eq!(code(&output), 0, "{arguments:?}");
+            assert_eq!(output.stdout, bare.stdout, "{arguments:?}");
+        }
+    }
+    assert_eq!(
+        scratch.run(&["adv", "r"]).stdout,
+        scratch.run(&["adv", "recovery"]).stdout,
+        "a group prefix lists the group"
+    );
+    // A verb's page is clap's, the same page by every spelling, and
+    // `--registry` is still documented in it.
+    let watch = scratch.run(&["watch", "--help"]);
+    assert_eq!(code(&watch), 0);
+    assert!(text(&watch.stdout).contains("--registry"));
+    assert_eq!(
+        scratch.run(&["adv", "ops", "watch", "--help"]).stdout,
+        watch.stdout
+    );
+    assert_eq!(
+        scratch.run(&["help", "adv", "ops", "watch"]).stdout,
+        scratch.run(&["help", "watch"]).stdout
+    );
+    assert_eq!(
+        scratch
+            .run(&["help", "adv", "recovery", "team", "act"])
+            .stdout,
+        scratch.run(&["help", "team", "act"]).stdout
+    );
+    assert_eq!(
+        scratch.run(&["adv", "chat", "health", "--help"]).stdout,
+        scratch.run(&["chat", "health", "--help"]).stdout
+    );
+    // `chat help` is still a real command, and its page points at the
+    // administration rather than promising every verb.
+    let page = scratch.run(&["chat", "help"]);
+    assert_eq!(code(&page), 0, "{}", text(&page.stderr));
+    assert!(
+        text(&page.stdout).contains("agentctl adv chat"),
+        "{}",
+        text(&page.stdout)
+    );
+    let missing = scratch.run(&["chat", "help", "007"]);
+    assert_eq!(code(&missing), 0, "{}", text(&missing.stderr));
+    assert!(
+        text(&missing.stdout).contains("007"),
+        "{}",
+        text(&missing.stdout)
+    );
+
+    // Prefixes never guess, in any group, and the top level refuses
+    // one as it always did.
+    for (arguments, expected) in [
+        (
+            vec!["adv", "delivery", "r"],
+            "agentctl: ambiguous adv prefix 'r' in 'adv delivery': receipt, requests\n",
+        ),
+        (
+            vec!["adv", "session", "b"],
+            "agentctl: ambiguous adv prefix 'b' in 'adv session': bind-session, bind-profile\n",
+        ),
+        (
+            vec!["adv", "ops", "w"],
+            "agentctl: ambiguous adv prefix 'w' in 'adv ops': watch, watch-agents\n",
+        ),
+        (
+            vec!["adv", "rec", "res"],
+            "agentctl: ambiguous adv prefix 'res' in 'adv recovery': restore, restore-teams, reset\n",
+        ),
+        (
+            vec!["adv", "chat", "gra"],
+            "agentctl: ambiguous adv prefix 'gra' in 'adv chat': grant, grants, grant-limit\n",
+        ),
+        (
+            vec!["adv", "bogus"],
+            "agentctl: unknown adv group 'bogus' (groups: delivery, session, ops, recovery, chat)\n",
+        ),
+        (
+            vec!["adv", "ops", "bogus"],
+            "agentctl: unknown adv command 'bogus' in 'adv ops' (run 'agentctl adv ops' to list its commands)\n",
+        ),
+        (
+            vec!["adv", "--registry", "/r", "ops", "watch"],
+            "agentctl: unexpected '--registry' inside 'adv'; global options go before 'adv' or after the full command\n",
+        ),
+        (
+            vec!["adv", "ops", "--registry", "/r", "watch"],
+            "agentctl: unexpected '--registry' inside 'adv ops'; global options go before 'adv' or after the full command\n",
+        ),
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 2, "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}: {}", text(&output.stdout));
+        assert_eq!(text(&output.stderr), expected, "{arguments:?}");
+    }
+    for arguments in [vec!["wat"], vec!["watch-a"], vec!["chat", "hea"]] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 2, "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(
+            text(&output.stderr).contains("unrecognized subcommand"),
+            "{arguments:?}: {}",
+            text(&output.stderr)
+        );
+    }
+    // An exact name typed whole isn't punished for its siblings.
+    for arguments in [
+        vec!["adv", "ops", "watch", "--help"],
+        vec!["adv", "ops", "migrate", "--help"],
+        vec!["adv", "recovery", "restore", "--help"],
+        vec!["adv", "chat", "grant", "--help"],
+        vec!["adv", "chat", "retire", "--help"],
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 0, "{arguments:?}: {}", text(&output.stderr));
+    }
+}
+
+#[test]
+fn adv_and_the_old_spelling_run_identically_in_a_pipe() {
+    let scratch = Scratch::new("adv-run");
+    scratch.configure_requests();
+    // One command per group, both ways, whole output compared: the
+    // alias adds nothing anywhere a caller captures, which is the
+    // promise every existing script depends on.
+    for (old, canonical) in [
+        (
+            vec!["-C", "project", "receipt", "lane", "m1", "--json"],
+            vec![
+                "-C", "project", "adv", "delivery", "receipt", "lane", "m1", "--json",
+            ],
+        ),
+        (
+            vec!["-C", "project", "requests", "--json"],
+            vec!["-C", "project", "adv", "delivery", "requests", "--json"],
+        ),
+        (
+            vec!["-C", "project", "anchor", "ghost"],
+            vec!["-C", "project", "adv", "session", "anchor", "ghost"],
+        ),
+        (
+            vec!["-C", "project", "health"],
+            vec!["-C", "project", "adv", "ops", "health"],
+        ),
+        (
+            vec!["-C", "project", "restore-teams"],
+            vec!["-C", "project", "adv", "recovery", "restore-teams"],
+        ),
+        (
+            vec!["-C", "project", "chat", "alarm", "ack"],
+            vec!["-C", "project", "adv", "chat", "alarm", "ack"],
+        ),
+        (
+            vec!["-C", "project", "tabs", "--help"],
+            vec!["-C", "project", "adv", "ops", "tabs", "--help"],
+        ),
+    ] {
+        let before = scratch.run(&old);
+        let after = scratch.run(&canonical);
+        assert_eq!(code(&after), code(&before), "{canonical:?}");
+        assert_eq!(after.stdout, before.stdout, "{canonical:?}");
+        assert_eq!(after.stderr, before.stderr, "{canonical:?}");
+        assert!(
+            !text(&before.stderr).contains("old spelling"),
+            "a pipe got the terminal note: {old:?}"
+        );
+    }
+    // Bare restore-teams is still a usage error rather than discovery
+    // of the project it stands in.
+    let output = scratch.run(&["-C", "project", "adv", "recovery", "restore-teams"]);
+    assert_eq!(code(&output), 2, "{}", text(&output.stdout));
+    assert!(
+        text(&output.stderr).contains("no host-wide discovery"),
+        "{}",
+        text(&output.stderr)
+    );
+
+    // A `--json` alias is one document, and the error document names
+    // the canonical verb rather than the tier it was reached through.
+    for arguments in [
+        vec!["-C", "project", "receipt", "ghost", "m1", "--json"],
+        vec![
+            "-C", "project", "adv", "delivery", "receipt", "ghost", "m1", "--json",
+        ],
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 75, "{arguments:?}");
+        let value = document(&output, "receipt error");
+        assert_eq!(value["schema"], "agentctl-error/v1", "{arguments:?}");
+        assert_eq!(value["command"], "receipt", "{arguments:?}");
+        assert!(
+            !text(&output.stderr).contains("old spelling"),
+            "{arguments:?}: {}",
+            text(&output.stderr)
+        );
+    }
+
+    // Globals before `adv` and after the full verb, and a directory
+    // and a value that spell the tier.
+    let registry = scratch.registry();
+    let expected = scratch.run(&["-C", "project", "receipt", "lane", "m1", "--json"]);
+    for arguments in [
+        vec![
+            "--registry",
+            &registry,
+            "adv",
+            "delivery",
+            "receipt",
+            "lane",
+            "m1",
+            "--json",
+        ],
+        vec![
+            "adv",
+            "delivery",
+            "receipt",
+            "lane",
+            "m1",
+            "--json",
+            "--registry",
+            &registry,
+        ],
+        vec!["-C", "project", "adv", "d", "rece", "lane", "m1", "--json"],
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(
+            code(&output),
+            code(&expected),
+            "{arguments:?}: {}",
+            text(&output.stderr)
+        );
+        assert_eq!(output.stdout, expected.stdout, "{arguments:?}");
+    }
+    fs::create_dir_all(scratch.root.join("adv/.agentctl/agents")).expect("adv directory");
+    for directory in ["adv/.agentctl", "adv/.agentctl/agents"] {
+        fs::set_permissions(
+            scratch.root.join(directory),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("mode");
+    }
+    let listed = scratch.run(&["-C", "adv", "list", "--json", "--no-probe"]);
+    assert_eq!(code(&listed), 0, "{}", text(&listed.stderr));
+    assert_eq!(
+        document(&listed, "list in adv")["registry"],
+        format!("{}/adv/.agentctl", scratch.root.display())
+    );
+    let valued = scratch.run(&[
+        "--registry",
+        "adv/.agentctl",
+        "list",
+        "--json",
+        "--no-probe",
+    ]);
+    assert_eq!(code(&valued), 0, "{}", text(&valued.stderr));
+    // Prompt text spelling the tier is a prompt. The send itself may
+    // not deliver against the stand-in, but nothing may read it as a
+    // command on the way.
+    let sent = scratch.run(&[
+        "-C",
+        "project",
+        "send",
+        "lane",
+        "--queue-only",
+        "--",
+        "adv ops watch",
+    ]);
+    assert!(
+        !text(&sent.stderr).contains("unknown adv"),
+        "{}",
+        text(&sent.stderr)
+    );
+}
+
+#[test]
+fn a_double_dash_a_help_global_and_a_listing_still_meet_clap() {
+    let scratch = Scratch::new("adv-clap");
+    // Clap refuses a double dash where a command would go, and the
+    // prescan doesn't rescue any spelling from that: dropping the
+    // marker for a rewrite once ran `-- adv ops watch` while
+    // `-- watch` kept clap's error, with a note on top. A global
+    // after `help` is a name to clap, so it isn't skipped either.
+    // The exact sentences are clap's own; what this pins is the exit
+    // status, the empty standard output and whose error it is.
+    for arguments in [
+        vec!["--", "adv", "ops", "watch"],
+        vec!["--", "adv"],
+        vec!["--", "help", "adv", "ops"],
+        vec!["--", "watch"],
+        vec![
+            "-C", "project", "--", "adv", "delivery", "receipt", "lane", "m1",
+        ],
+        vec!["chat", "--", "health"],
+        vec!["help", "--", "adv", "ops"],
+        vec!["help", "--registry", "/r", "adv", "ops"],
+        vec!["help", "--registry", "/r", "adv", "ops", "watch"],
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 2, "{arguments:?}: {}", text(&output.stdout));
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert!(!output.stderr.is_empty(), "{arguments:?}");
+        assert!(
+            !text(&output.stderr).contains("unknown adv")
+                && !text(&output.stderr).contains("old spelling"),
+            "{arguments:?}: {}",
+            text(&output.stderr)
+        );
+    }
+
+    // A listing isn't a way past global validation. The scan only
+    // places those globals, so the real parser judges them first,
+    // for a help target exactly as for `adv` itself.
+    for arguments in [
+        vec!["--term-backend", "bogus", "adv"],
+        vec!["--term-backend", "bogus", "adv", "ops"],
+        vec!["--term-backend", "bogus", "adv", "ops", "--help"],
+        vec!["--term-backend", "bogus", "help", "adv"],
+        vec!["--term-backend", "bogus", "help", "adv", "ops"],
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 2, "{arguments:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "{arguments:?}: {}",
+            text(&output.stdout)
+        );
+        assert!(
+            text(&output.stderr).contains("unknown terminal backend"),
+            "{arguments:?}: {}",
+            text(&output.stderr)
+        );
+    }
+    // Sound globals change nothing about the listing itself.
+    assert_eq!(
+        scratch.run(&["--registry", "/r", "adv"]).stdout,
+        scratch.run(&["adv"]).stdout
+    );
+    assert_eq!(
+        scratch
+            .run(&["--registry", "/r", "help", "adv", "ops"])
+            .stdout,
+        scratch.run(&["adv", "ops"]).stdout
+    );
+    assert_eq!(code(&scratch.run(&["--term-backend", "tmux", "adv"])), 0);
+}
+
+/// Standard error as a terminal sees it, through a real pty, with
+/// standard output still a pipe a caller could parse. The console
+/// test's launcher is far more than this needs: nothing here reads a
+/// controlling terminal or an ancestry, so the child just inherits
+/// the slave as its standard error. It drains that terminal before
+/// reading the piped output, which holds only while every command
+/// run through it prints well under a pipe buffer there — today's
+/// documents and help pages do, and a command that didn't would
+/// need both streams drained together instead.
+#[cfg(target_os = "linux")]
+fn run_with_terminal_stderr(scratch: &Scratch, arguments: &[&str]) -> (Output, String) {
+    use std::io::Read as _;
+    use std::os::unix::io::FromRawFd as _;
+
+    let (mut master_fd, mut slave_fd) = (-1, -1);
+    // SAFETY: openpty fills both descriptors or fails, and the null
+    // name, termios and winsize are its documented defaults.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, 0, "openpty failed");
+    // SAFETY: fcntl only marks the two descriptors close-on-exec, as
+    // the console test's launcher does, so a child spawned by a
+    // parallel test can't inherit the slave and hold this terminal
+    // open past the agentctl that owns it; the spawn duplicates the
+    // slave as standard error without the flag.
+    unsafe {
+        libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+    }
+    // SAFETY: both descriptors are this test's, and each is owned by
+    // exactly one File from here on.
+    let mut master = unsafe { fs::File::from_raw_fd(master_fd) };
+    let slave = unsafe { fs::File::from_raw_fd(slave_fd) };
+    let mut command = scratch.command(arguments, &[]);
+    command.stdout(Stdio::piped()).stderr(Stdio::from(slave));
+    let child = command.spawn().expect("run agentctl on a pty");
+    drop(command);
+    // The slave moved into the command, so the master answers end of
+    // file once the child is gone. Linux reports that as EIO rather
+    // than a clean zero, which is the end of the same stream.
+    let mut terminal = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match master.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => terminal.extend_from_slice(&chunk[..count]),
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+            Err(error) => panic!("read the pty: {error}"),
+        }
+    }
+    let output = child.wait_with_output().expect("wait for agentctl");
+    (output, text(&terminal))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_old_spelling_warns_a_terminal_and_no_one_else() {
+    let scratch = Scratch::new("adv-terminal");
+    let (output, terminal) = run_with_terminal_stderr(
+        &scratch,
+        &["-C", "project", "receipt", "lane", "m1", "--json"],
+    );
+    assert_eq!(code(&output), 1, "{terminal}");
+    assert!(
+        terminal.contains(
+            "agentctl: note: 'agentctl receipt' is now 'agentctl adv delivery receipt'; \
+             the old spelling still works"
+        ),
+        "{terminal}"
+    );
+    // Standard output kept its contract even here.
+    assert_eq!(
+        document(&output, "terminal receipt")["schema"],
+        "agentctl-receipt/v1"
+    );
+    let (output, terminal) =
+        run_with_terminal_stderr(&scratch, &["-C", "project", "chat", "alarm", "ack"]);
+    assert_ne!(code(&output), 0, "{terminal}");
+    assert!(
+        terminal.contains("'agentctl chat alarm' is now 'agentctl adv chat alarm'"),
+        "{terminal}"
+    );
+    // The canonical spelling, a command that stayed, a help target
+    // and a line clap refuses are all silent on the same terminal.
+    for arguments in [
+        vec![
+            "-C", "project", "adv", "delivery", "receipt", "lane", "m1", "--json",
+        ],
+        vec!["-C", "project", "list", "--json", "--no-probe"],
+        vec!["help", "watch"],
+        vec!["chat", "help", "health"],
+        vec!["--", "watch"],
+        vec!["chat", "--", "health"],
+    ] {
+        let (_, terminal) = run_with_terminal_stderr(&scratch, &arguments);
+        assert!(
+            !terminal.contains("old spelling"),
+            "{arguments:?}: {terminal}"
+        );
+    }
+}
+
+#[test]
+fn harness_verbs_refuse_the_wrong_harness_by_name() {
+    // The audit slice 2 owed: each of these already refused rather
+    // than half-working, and the tests now pin what it found. The
+    // listing sentence names the harness; this is the run agreeing.
+    let scratch = Scratch::new("harness-verbs");
+    scratch.register_as("headless", "claude", "harness-wrapper", "headless");
+    scratch.register_as("unknown", "unknown", "herdr", "interactive");
+    for (arguments, needle) in [
+        // The interactive Claude Code lane, against the two verbs
+        // whose limits it crosses.
+        (vec!["-C", "project", "compact", "lane"], "is not headless"),
+        (
+            vec!["-C", "project", "set-effort", "lane", "ultra"],
+            "is not supported for harness \"claude\"",
+        ),
+        (
+            vec!["-C", "project", "set-model", "lane", "some-model", "--live"],
+            "runs claude",
+        ),
+        // A goal needs a pane, and an unrecognised harness takes
+        // neither structured setting.
+        (
+            vec!["-C", "project", "goal", "headless", "finish it"],
+            "is a headless agent",
+        ),
+        (
+            vec!["-C", "project", "set-effort", "unknown", "high"],
+            "reasoning effort is not supported for harness \"unknown\"",
+        ),
+        (
+            vec!["-C", "project", "set-model", "unknown", "some-model"],
+            "model is not supported for harness \"unknown\"",
+        ),
+    ] {
+        let output = scratch.run(&arguments);
+        assert_ne!(code(&output), 0, "{arguments:?}: {}", text(&output.stdout));
+        assert!(
+            text(&output.stderr).contains(needle),
+            "{arguments:?}: {}",
+            text(&output.stderr)
+        );
+    }
+    // Nothing was recorded by a refusal.
+    let record = fs::read_to_string(
+        scratch
+            .root
+            .join("project/.agentctl/agents/lane/agent.json"),
+    )
+    .expect("lane record");
+    assert!(!record.contains("ultra"), "{record}");
+    assert!(!record.contains("some-model"), "{record}");
+    // `codex-goal` names no agent at all, so its refusal is about the
+    // registry options that don't apply to it.
+    let output = scratch.run(&["--registry", "/r", "codex-goal", "get", "thread"]);
+    assert_eq!(code(&output), 2, "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("do not apply to codex-goal"),
+        "{}",
+        text(&output.stderr)
     );
 }
