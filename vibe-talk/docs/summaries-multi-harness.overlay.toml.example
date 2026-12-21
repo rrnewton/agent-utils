@@ -27,7 +27,7 @@
 #      OAuth refresh tokens, breaking either summaries or the host login on the first refresh).
 #      Instead, create dedicated 0700 directories and run a dedicated login into each:
 #        install -d -m 0700 ~/.config/vibe-talk/creds/claude ~/.config/vibe-talk/creds/codex
-#        CLAUDE_CONFIG_DIR=~/.config/vibe-talk/creds/claude claude login
+#        CLAUDE_CONFIG_DIR=~/.config/vibe-talk/creds/claude claude auth login
 #        CODEX_HOME=~/.config/vibe-talk/creds/codex codex login
 #      Then mount those two narrow directories `:rw,Z` and set the launcher-specific
 #      `VIBE_TALK_CLAUDE_CONFIG_DIR` / `VIBE_TALK_CODEX_HOME` variables (never ambient
