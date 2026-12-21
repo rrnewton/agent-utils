@@ -1469,7 +1469,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         cwd: &Path,
-        options: HeadlessStart,
+        mut options: HeadlessStart,
     ) -> Result<Value> {
         let brief = options.brief.clone();
         let result = self.start_headless_inner(agent_name, cwd, options);
@@ -1480,7 +1480,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         cwd: &Path,
-        options: HeadlessStart,
+        mut options: HeadlessStart,
     ) -> Result<Value> {
         name(agent_name)?;
         // #2590: a brief's sender is refused before any record or queue
