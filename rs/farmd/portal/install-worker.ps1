@@ -40,6 +40,18 @@ if ($WorkerName -notmatch '^[a-z0-9][a-z0-9-]{1,31}$') {
 if ($ServerKey -notmatch '^[0-9a-f]{64}$') {
     throw '-ServerKey must be 64 lowercase hex characters.'
 }
+if ($Distro -notmatch '^[A-Za-z0-9._-]{1,64}$') {
+    throw "Invalid -Distro '$Distro' (expected 1-64 alphanumeric, dot, underscore, or hyphen characters)."
+}
+if ($LinuxUser -notmatch '^[a-z_][a-z0-9_-]{0,31}$') {
+    throw "Invalid -LinuxUser '$LinuxUser' (expected POSIX username)."
+}
+if ($SshHost -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$') {
+    throw "Invalid -SshHost '$SshHost'."
+}
+if ($SshUser -notmatch '^[A-Za-z0-9._-]{1,64}$') {
+    throw "Invalid -SshUser '$SshUser'."
+}
 
 function Convert-SecretToBytes {
     param([Security.SecureString] $Value)
@@ -209,7 +221,30 @@ Send-WslSecretFile -Destination $tokenPath -Bytes $tokenBytes
 
 Send-WslSecretFile -Destination "$cfgDir/worker-server-key" -Bytes ([Text.Encoding]::UTF8.GetBytes("$ServerKey`n"))
 if (-not [string]::IsNullOrWhiteSpace($SshKnownHostsLine)) {
+    if (-not [string]::IsNullOrWhiteSpace($SshFingerprint)) {
+        $fpCheck = Invoke-WslCommand -Command @(
+            'bash', '-c',
+            'f=$(mktemp); trap "rm -f \"$f\"" EXIT; cat > "$f"; ssh-keygen -lf "$f" | awk "{print \$2}" | head -n1'
+        ) -InputBytes ([Text.Encoding]::UTF8.GetBytes("$SshKnownHostsLine`n"))
+        if ($fpCheck.ExitCode -ne 0 -or $fpCheck.Stdout.Trim() -ne $SshFingerprint.Trim()) {
+            throw "SSH host key fingerprint mismatch (expected '$SshFingerprint', got '$($fpCheck.Stdout.Trim())')."
+        }
+    }
     Send-WslSecretFile -Destination $knownHostsPath -Bytes ([Text.Encoding]::UTF8.GetBytes("$SshKnownHostsLine`n"))
+} elseif (-not [string]::IsNullOrWhiteSpace($SshFingerprint)) {
+    $scan = Invoke-WslCommand -Command @('ssh-keyscan', '-t', 'ed25519', '--', $SshHost)
+    $scannedLine = ($scan.Stdout -split "`n" | Where-Object { $_.Trim() -ne '' -and -not $_.TrimStart().StartsWith('#') } | Select-Object -First 1)
+    if ($scan.ExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($scannedLine)) {
+        throw "Failed to scan SSH host key for '$SshHost' while -SshFingerprint was required."
+    }
+    $fpCheck = Invoke-WslCommand -Command @(
+        'bash', '-c',
+        'f=$(mktemp); trap "rm -f \"$f\"" EXIT; cat > "$f"; ssh-keygen -lf "$f" | awk "{print \$2}" | head -n1'
+    ) -InputBytes ([Text.Encoding]::UTF8.GetBytes("$scannedLine`n"))
+    if ($fpCheck.ExitCode -ne 0 -or $fpCheck.Stdout.Trim() -ne $SshFingerprint.Trim()) {
+        throw "Scanned SSH host fingerprint mismatch (expected '$SshFingerprint', got '$($fpCheck.Stdout.Trim())')."
+    }
+    Send-WslSecretFile -Destination $knownHostsPath -Bytes ([Text.Encoding]::UTF8.GetBytes("$scannedLine`n"))
 }
 if (-not [string]::IsNullOrWhiteSpace($SshKeyFile) -and (Test-Path -LiteralPath $SshKeyFile)) {
     $keyBytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $SshKeyFile).ProviderPath)

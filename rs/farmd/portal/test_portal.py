@@ -217,7 +217,7 @@ class PortalEnv:
 @pytest.fixture()
 def portal_env(tmp_path: Path) -> Iterator[PortalEnv]:
     allowlist_path = tmp_path / "allowlist.txt"
-    allowlist_path.write_text("# starter allowlist\nalice\nbob\n", encoding="utf-8")
+    allowlist_path.write_text("# starter allowlist\nalice@example.com\nbob@example.com\n", encoding="utf-8")
     priv_key, jwks_path = _make_rsa_jwks(tmp_path)
     fake_farmd = _make_fake_farmd(tmp_path)
     state_dir = tmp_path / "farmd-state"
@@ -269,7 +269,7 @@ def portal_env(tmp_path: Path) -> Iterator[PortalEnv]:
 
 def test_auth_refuses_to_start_without_mode(tmp_path: Path) -> None:
     allowlist_path = tmp_path / "allowlist.txt"
-    allowlist_path.write_text("alice\n", encoding="utf-8")
+    allowlist_path.write_text("alice@example.com\n", encoding="utf-8")
     allowlist = portal_auth.Allowlist.from_file(allowlist_path)
     with pytest.raises(portal_auth.AuthConfigError, match="Refusing to start"):
         portal_auth.PortalAuthenticator(allowlist=allowlist)
@@ -296,6 +296,17 @@ def test_auth_rejects_empty_allowlist(tmp_path: Path) -> None:
         portal_auth.Allowlist.from_file(empty)
 
 
+def test_allowlist_rejects_bare_username_without_allowed_domains(tmp_path: Path) -> None:
+    bare = tmp_path / "bare.txt"
+    bare.write_text("alice\n", encoding="utf-8")
+    with pytest.raises(portal_auth.AuthConfigError, match="bare username"):
+        portal_auth.Allowlist.from_file(bare)
+
+    scoped = portal_auth.Allowlist.from_file(bare, allowed_domains=frozenset({"example.com"}))
+    assert scoped.is_allowed("alice@example.com")
+    assert not scoped.is_allowed("alice@attacker.test")
+
+
 @pytest.mark.parametrize(
     "jwks_text",
     ['[1, 2]', '"text"', '{"keys": "abc"}', '{"keys": null}', '{"keys": ["x"]}'],
@@ -304,7 +315,7 @@ def test_malformed_jwks_never_authenticates(tmp_path: Path, jwks_text: str) -> N
     # A JWKS document that is not an object of key objects must fail closed
     # rather than yield a key, however well-formed the token itself is.
     allowlist_path = tmp_path / "allowlist.txt"
-    allowlist_path.write_text("bob\n", encoding="utf-8")
+    allowlist_path.write_text("bob@example.com\n", encoding="utf-8")
     priv_key, jwks_path = _make_rsa_jwks(tmp_path)
     jwks_path.write_text(jwks_text, encoding="utf-8")
     authenticator = portal_auth.PortalAuthenticator(
@@ -321,7 +332,7 @@ def test_malformed_jwks_never_authenticates(tmp_path: Path, jwks_text: str) -> N
 
 def test_jwks_without_keys_is_an_unknown_signing_key(tmp_path: Path) -> None:
     allowlist_path = tmp_path / "allowlist.txt"
-    allowlist_path.write_text("bob\n", encoding="utf-8")
+    allowlist_path.write_text("bob@example.com\n", encoding="utf-8")
     priv_key, jwks_path = _make_rsa_jwks(tmp_path)
     jwks_path.write_text("{}", encoding="utf-8")
     authenticator = portal_auth.PortalAuthenticator(

@@ -287,7 +287,11 @@ printf '%s\n' "${SERVER_KEY}" > "${SERVER_KEY_FILE}"
 chmod 600 "${SERVER_KEY_FILE}"
 
 if [[ -n "${SSH_KNOWN_HOSTS_LINE}" ]]; then
-    if [[ -n "${SSH_FINGERPRINT}" ]] && command -v ssh-keygen >/dev/null 2>&1; then
+    if [[ -n "${SSH_FINGERPRINT}" ]]; then
+        if ! command -v ssh-keygen >/dev/null 2>&1; then
+            echo "ERROR: ssh-keygen is required to verify --ssh-fingerprint." >&2
+            exit 1
+        fi
         kh_tmp=$(mktemp)
         printf '%s\n' "${SSH_KNOWN_HOSTS_LINE}" > "${kh_tmp}"
         actual_fp=$(ssh-keygen -lf "${kh_tmp}" | awk '{print $2}' | head -n1)
@@ -299,20 +303,26 @@ if [[ -n "${SSH_KNOWN_HOSTS_LINE}" ]]; then
     fi
     printf '%s\n' "${SSH_KNOWN_HOSTS_LINE}" > "${KNOWN_HOSTS_FILE}"
     chmod 644 "${KNOWN_HOSTS_FILE}"
-elif [[ -n "${SSH_FINGERPRINT}" ]] && command -v ssh-keyscan >/dev/null 2>&1 && command -v ssh-keygen >/dev/null 2>&1; then
-    scanned=$(ssh-keyscan -t ed25519 "${SSH_HOST}" 2>/dev/null | head -n1 || true)
-    if [[ -n "${scanned}" ]]; then
-        kh_tmp=$(mktemp)
-        printf '%s\n' "${scanned}" > "${kh_tmp}"
-        actual_fp=$(ssh-keygen -lf "${kh_tmp}" | awk '{print $2}' | head -n1)
-        rm -f "${kh_tmp}"
-        if [[ "${actual_fp}" != "${SSH_FINGERPRINT}" ]]; then
-            echo "ERROR: Scanned SSH host fingerprint mismatch (expected ${SSH_FINGERPRINT}, got ${actual_fp})." >&2
-            exit 1
-        fi
-        printf '%s\n' "${scanned}" > "${KNOWN_HOSTS_FILE}"
-        chmod 644 "${KNOWN_HOSTS_FILE}"
+elif [[ -n "${SSH_FINGERPRINT}" ]]; then
+    if ! command -v ssh-keyscan >/dev/null 2>&1 || ! command -v ssh-keygen >/dev/null 2>&1; then
+        echo "ERROR: ssh-keyscan and ssh-keygen are required to pin --ssh-fingerprint." >&2
+        exit 1
     fi
+    scanned=$(ssh-keyscan -t ed25519 -- "${SSH_HOST}" 2>/dev/null | head -n1 || true)
+    if [[ -z "${scanned}" ]]; then
+        echo "ERROR: Failed to scan SSH host key for ${SSH_HOST}; refusing to proceed without pinned host key." >&2
+        exit 1
+    fi
+    kh_tmp=$(mktemp)
+    printf '%s\n' "${scanned}" > "${kh_tmp}"
+    actual_fp=$(ssh-keygen -lf "${kh_tmp}" | awk '{print $2}' | head -n1)
+    rm -f "${kh_tmp}"
+    if [[ "${actual_fp}" != "${SSH_FINGERPRINT}" ]]; then
+        echo "ERROR: Scanned SSH host fingerprint mismatch (expected ${SSH_FINGERPRINT}, got ${actual_fp})." >&2
+        exit 1
+    fi
+    printf '%s\n' "${scanned}" > "${KNOWN_HOSTS_FILE}"
+    chmod 644 "${KNOWN_HOSTS_FILE}"
 fi
 
 # 5. Write polite idle-priority worker config if not already present

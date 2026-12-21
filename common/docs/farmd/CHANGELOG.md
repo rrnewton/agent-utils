@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.52.3] - 2026-12-20
+
+### Security
+
+- Closed five additional items from `#426 farmd-security-medium-low`:
+  - **MED-3**: Validated `ssh_tunnel` fields in `install::validate_client` (rejecting leading `-`, whitespace, and control chars), passed `--` before `tunnel.target` in `spawn_ssh_tunnel`, removed silent `StrictHostKeyChecking=accept-new` TOFU fallback in favor of strict host-key checking, enforced `-SshFingerprint` verification in `portal/install-worker.ps1`, and failed closed in `portal/install-worker.sh` when host-key pinning fails.
+  - **MED-7**: Validated Windows launcher paths via `install::batch_path()` and generated Startup stubs via `install::tray_stub()` in `toggle_autostart()`; validated `$Distro`, `$LinuxUser`, `$SshHost`, and `$SshUser` against strict allowlist regexes in `portal/install-worker.ps1`.
+  - **MED-8 (portal allowlist)**: Required full `local@domain` email entries in `portal/auth.py` `Allowlist.from_file()` (refusing bare usernames unless explicit `allowed_domains` are provided).
+  - **LOW-4**: Switched `worker.json` and `known_hosts` writes in `cli.rs` to atomic mode-`0600` / owner-only writes.
+  - **LOW-5**: Shortened dashboard one-time handoff code TTL from 60 s to 15 s.
+
 ## [0.52.2] - 2026-12-20
 
 ### Security

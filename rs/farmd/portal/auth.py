@@ -112,20 +112,27 @@ class AuthConfigError(ValueError):
 class Allowlist:
     """Approved users loaded from a newline-delimited allowlist file.
 
-    Entries are case-insensitive:
-    - Full email (`user@example.com`) matches that exact email.
-    - Bare username (`alice`, `bob`) matches `<username>@*` (the local part
-      before `@`), matching Cloudflare Access identity emails regardless of domain.
+    Entries are case-insensitive full email addresses (`user@example.com`).
+    Bare usernames are rejected unless explicit `allowed_domains` are supplied
+    (MED-8 fail-closed: never match `<user>@*` across arbitrary domains).
     Empty allowlists fail closed (deny everyone).
     """
 
     emails: frozenset[str]
-    usernames: frozenset[str]
+    usernames: frozenset[str] = frozenset()
+    allowed_domains: frozenset[str] = frozenset()
 
     @classmethod
-    def from_file(cls, path: Path, *, allow_empty: bool = False) -> "Allowlist":
+    def from_file(
+        cls,
+        path: Path,
+        *,
+        allow_empty: bool = False,
+        allowed_domains: Optional[frozenset[str]] = None,
+    ) -> "Allowlist":
         if not path.is_file():
             raise AuthConfigError(f"allowlist file does not exist: {path}")
+        domains = frozenset(d.strip().lower() for d in (allowed_domains or frozenset()) if d.strip())
         emails: set[str] = set()
         usernames: set[str] = set()
         for raw_line in path.read_text(encoding="utf-8").splitlines():
@@ -133,17 +140,29 @@ class Allowlist:
             if not line:
                 continue
             if "@" in line:
+                local, domain = line.split("@", 1)
+                if not local or not domain or "@" in domain:
+                    raise AuthConfigError(f"malformed email in allowlist {path}: {line!r}")
                 emails.add(line)
             else:
+                if not domains:
+                    raise AuthConfigError(
+                        f"bare username {line!r} in allowlist {path} refused without explicit allowed_domains; use full local@domain"
+                    )
                 usernames.add(line)
         if not allow_empty and not emails and not usernames:
             raise AuthConfigError(f"allowlist file is empty (fail-closed): {path}")
-        return cls(emails=frozenset(emails), usernames=frozenset(usernames))
+        return cls(
+            emails=frozenset(emails),
+            usernames=frozenset(usernames),
+            allowed_domains=domains,
+        )
 
     def union(self, other: "Allowlist") -> "Allowlist":
         return Allowlist(
             emails=self.emails | other.emails,
             usernames=self.usernames | other.usernames,
+            allowed_domains=self.allowed_domains | other.allowed_domains,
         )
 
     def is_allowed(self, email: str) -> bool:
@@ -152,8 +171,10 @@ class Allowlist:
             return False
         if normalized in self.emails:
             return True
-        local_part = normalized.split("@", 1)[0]
-        return local_part in self.usernames
+        if not self.usernames or not self.allowed_domains:
+            return False
+        local_part, domain = normalized.split("@", 1)
+        return local_part in self.usernames and domain in self.allowed_domains
 
 
 class _JwksCache:

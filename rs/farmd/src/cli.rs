@@ -1713,14 +1713,11 @@ fn toggle_autostart(launcher_dir: Option<&Path>) -> bool {
     #[cfg(windows)]
     {
         let launcher = dir.join("farmd-tray.cmd");
-        if launcher.is_file() {
+        if launcher.is_file() && install::batch_path(&launcher, "tray-launcher").is_ok() {
             if let Some(parent) = stub.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let body = format!(
-                "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\"\r\n",
-                launcher.display()
-            );
+            let body = install::tray_stub(&launcher);
             return std::fs::write(&stub, body).is_ok();
         }
         false
@@ -3055,9 +3052,9 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                                 "release_keys": request.client.release_keys,
                                 "profiles": {}
                             });
-                            let _ = std::fs::write(
+                            let _ = atomic_write(
                                 &primary,
-                                serde_json::to_vec_pretty(&default_cfg).unwrap(),
+                                &serde_json::to_vec_pretty(&default_cfg).unwrap(),
                             );
                             primary
                         }
@@ -3071,9 +3068,9 @@ fn install_cli(rest: &[String]) -> Result<(), String> {
                                     "release_keys".into(),
                                     json!(request.client.release_keys),
                                 );
-                                let _ = std::fs::write(
+                                let _ = atomic_write(
                                     &worker_cfg,
-                                    serde_json::to_vec_pretty(&v).unwrap(),
+                                    &serde_json::to_vec_pretty(&v).unwrap(),
                                 );
                             }
                         }
@@ -3403,11 +3400,23 @@ fn spawn_ssh_tunnel(
     local_addr: &str,
     tunnel: &install::SshTunnel,
 ) -> Result<std::process::Child, String> {
+    if tunnel.target.is_empty()
+        || tunnel.target.starts_with('-')
+        || tunnel
+            .target
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("bad-ssh-tunnel: invalid ssh_tunnel.target".into());
+    }
     let remote = tunnel
         .remote_forward
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("/run/farmd/farmd.sock");
+    if remote.starts_with('-') || remote.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("bad-ssh-tunnel: invalid ssh_tunnel.remote_forward".into());
+    }
     let forward = format!("{local_addr}:{remote}");
     #[cfg(windows)]
     let mut cmd = std::process::Command::new(crate::win32::system32_openssh_exe("ssh.exe"));
@@ -3426,24 +3435,24 @@ fn spawn_ssh_tunnel(
         "ServerAliveCountMax=3",
         "-o",
         "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=yes",
     ]);
     if let Some(kh) = &tunnel.known_hosts_file {
-        if kh.is_file() {
-            cmd.args(["-o", "StrictHostKeyChecking=yes"]);
-            cmd.arg("-o")
-                .arg(format!("UserKnownHostsFile={}", kh.display()));
-        } else {
-            cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
-            cmd.arg("-o")
-                .arg(format!("UserKnownHostsFile={}", kh.display()));
+        if !kh.is_file() {
+            return Err(format!(
+                "missing-known-hosts: pinned SSH host key file {} does not exist (TOFU disabled)",
+                kh.display()
+            ));
         }
-    } else {
-        cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+        cmd.arg("-o")
+            .arg(format!("UserKnownHostsFile={}", kh.display()));
     }
     cmd.arg("-i")
         .arg(&tunnel.identity_file)
         .arg("-L")
         .arg(&forward)
+        .arg("--")
         .arg(&tunnel.target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -4990,7 +4999,13 @@ fn install_gui(
                                 if let Some(parent) = kh_path.parent() {
                                     let _ = std::fs::create_dir_all(parent);
                                 }
-                                let _ = std::fs::write(kh_path, format!("{kh_line}\n"));
+                                #[cfg(not(windows))]
+                                let _ = atomic_write(kh_path, format!("{kh_line}\n").as_bytes());
+                                #[cfg(windows)]
+                                let _ = crate::win32::write_owner_only_file(
+                                    kh_path,
+                                    format!("{kh_line}\n").as_bytes(),
+                                );
                             }
                             let mark = session.clone();
                             let applied = install::run_progress(

@@ -393,6 +393,37 @@ pub(crate) fn validate_client(client: &Client) -> Result<(), String> {
     if let Some(w) = &client.worker_config {
         absolute(w, "worker_config")?;
     }
+    if let Some(tunnel) = &client.ssh_tunnel {
+        if tunnel.target.is_empty()
+            || tunnel.target.len() > 255
+            || tunnel.target.starts_with('-')
+            || tunnel
+                .target
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(
+                "bad-install-request: ssh_tunnel.target must not be empty, start with '-', or contain whitespace/control characters"
+                    .into(),
+            );
+        }
+        absolute(&tunnel.identity_file, "ssh_tunnel.identity_file")?;
+        if let Some(kh) = &tunnel.known_hosts_file {
+            absolute(kh, "ssh_tunnel.known_hosts_file")?;
+        }
+        if let Some(rf) = &tunnel.remote_forward {
+            if rf.is_empty()
+                || rf.len() > 255
+                || rf.starts_with('-')
+                || rf.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(
+                    "bad-install-request: ssh_tunnel.remote_forward must not start with '-' or contain whitespace/control characters"
+                        .into(),
+                );
+            }
+        }
+    }
     if client.release_keys.len() > 16 || client.release_keys.iter().any(|k| !sha256_id(k)) {
         return Err(
             "bad-install-request: release_keys entries must be 64 lowercase hex characters".into(),
@@ -561,7 +592,7 @@ fn tray_launcher(binary: &Path, client: &Path) -> Vec<u8> {
 /// bytes are a complete test of whether autostart is enabled, and
 /// an edit to the stub reads as not enabled rather than as close enough.
 #[cfg(any(windows, test))]
-fn tray_stub(launcher: &Path) -> Vec<u8> {
+pub(crate) fn tray_stub(launcher: &Path) -> Vec<u8> {
     format!(
         "@echo off\r\nchcp 65001 >nul\r\ncall \"{}\"\r\n",
         launcher.display()
@@ -1472,6 +1503,38 @@ mod tests {
         let mut missing_both = c;
         missing_both.machine_service_endpoint = None;
         assert!(validate_client(&missing_both).is_err());
+    }
+
+    #[test]
+    fn ssh_tunnel_validation_refuses_option_injection_and_whitespace() {
+        let base_client = |target: &str| Client {
+            server: Some("127.0.0.1:7411".into()),
+            server_key: Some("a".repeat(64)),
+            token_file: Some(if cfg!(windows) {
+                PathBuf::from(r"C:\farmd\client.token")
+            } else {
+                PathBuf::from("/tmp/client.token")
+            }),
+            backend_config: None,
+            worker_config: None,
+            ssh_tunnel: Some(SshTunnel {
+                target: target.into(),
+                identity_file: if cfg!(windows) {
+                    PathBuf::from(r"C:\farmd\id_ed25519")
+                } else {
+                    PathBuf::from("/tmp/id_ed25519")
+                },
+                known_hosts_file: None,
+                remote_forward: Some("/run/farmd/farmd.sock".into()),
+            }),
+            auto_update: true,
+            release_keys: Vec::new(),
+            machine_service_endpoint: None,
+            install_scope: None,
+        };
+        assert!(validate_client(&base_client("farmd@farm.example.com")).is_ok());
+        assert!(validate_client(&base_client("-oProxyCommand=evil")).is_err());
+        assert!(validate_client(&base_client("farmd@host -L1:2")).is_err());
     }
 
     #[cfg(not(windows))]

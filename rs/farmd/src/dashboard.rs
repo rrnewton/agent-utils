@@ -2140,7 +2140,7 @@ pub(crate) fn serve_with_controls(
     let token = mint_token()?;
     let codes = Arc::new(std::sync::Mutex::new(vec![(
         mint_token()?,
-        std::time::Instant::now() + Duration::from_secs(60),
+        std::time::Instant::now() + Duration::from_secs(15),
     )]));
     let max_body = 4 * 1024;
     serve_loopback_with_body(addr, "dashboard", max_body, move |bound| {
@@ -2179,7 +2179,7 @@ pub(crate) fn serve_with_controls(
                         if held.len() >= 16 {
                             held.remove(0);
                         }
-                        held.push((fresh.clone(), now + Duration::from_secs(60)));
+                        held.push((fresh.clone(), now + Duration::from_secs(15)));
                     }
                     println!(
                         "{}",
