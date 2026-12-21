@@ -374,7 +374,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover: a lost request is repaired under its recorded identifier, a cancelled or\nfailed one is named with its remedies, and --no-ask or --handoff-file in the asking phase cancels\nthat request and writes a different handoff number. One turnover per agent runs at a time (a\nkept old name resolves first), state the journal cannot prove, a paused or drifted record, and a\nchanged handoff are refused with the journal intact, and the turnover mark stands until the\nhandoff prompt does. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
     )]
     Turnover(Turnover),
-    /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code stream-json, Muse serve, or Pi RPC) that is the only drainer of the agent's queue; normally run by a systemd user unit
+    /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code or Antigravity stream-json, Muse serve, or Pi RPC) that is the only drainer of the agent's queue; normally run by a systemd user unit
     #[command(
         after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when Claude Code has a transcript for it,\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit. A slotted lane's wrapper refuses to run inside a mount view (a coordinator box or a slot box) before it writes anything or asks the slot manager, since nothing can leave a user namespace from inside it and a cgroup lane would keep the caller's view with every slot writable; run it under its systemd user unit, which the refusal names. Profile environment entries refuse every headless relaunch by name, slotted or not, because the wrapper would set them on the whole child it spawns, slot manager included; the profile file itself is the one start recorded as configuration_root, never a file in the lane's slot, and a slotted lane started before its v2-slot stamp takes that stamp here, before anything spawns."
     )]
@@ -12314,11 +12314,11 @@ mod tests {
         ));
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for name in ["claude", "muse", "pi"] {
+        for name in ["claude", "muse", "pi", "agy"] {
             std::fs::write(bin.join(name), "").unwrap();
         }
         let path = bin.display().to_string();
-        for harness in ["claude", "muse", "pi"] {
+        for harness in ["claude", "muse", "pi", "agy"] {
             assert_eq!(
                 headless_unit_binary(Some(harness), Some(&path), &root),
                 Some(bin.join(harness)),

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::claude::{self, Signal};
-use super::{muse, pi};
+use super::{agy, muse, pi};
 
 /// What a harness transcript proves about one queued input (#2668).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -57,6 +57,35 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
 
     /// What `agentctl capabilities` reports for this harness.
     fn capabilities(&self) -> Value;
+
+    /// Attach wrapper-local state after the wrapper has acquired its lock.
+    fn for_run(
+        &self,
+        _directory: &Path,
+        _session: &str,
+    ) -> std::io::Result<Option<Arc<dyn HarnessAdapter>>> {
+        Ok(None)
+    }
+
+    /// Antigravity assigns a native conversation separate from the wrapper ID.
+    fn launch_session(&self, session: &str, resume: bool) -> std::io::Result<(String, bool)> {
+        Ok((session.to_owned(), resume))
+    }
+
+    /// Persist or verify the native conversation before delivering an input.
+    fn record_init_session(&self, _session: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    /// Admit a single input per turn, without batching or mid-turn input.
+    fn serial_turns(&self) -> bool {
+        false
+    }
+
+    /// Whether this protocol implements an interrupt command.
+    fn supports_interrupt(&self) -> bool {
+        true
+    }
 
     /// The harness executable the wrapper runs when none is named.
     fn default_binary(&self) -> &'static str;
@@ -281,6 +310,7 @@ pub fn adapters() -> Vec<Arc<dyn HarnessAdapter>> {
         Arc::new(claude::ClaudeHarness),
         Arc::new(muse::MuseHarness::serve()),
         Arc::new(pi::PiHarness::default()),
+        Arc::new(agy::AgyHarness::default()),
     ]
 }
 
@@ -320,7 +350,7 @@ mod tests {
 
     #[test]
     fn the_registry_names_match_the_adapters() {
-        assert_eq!(harness_names(), ["claude", "muse", "pi"]);
+        assert_eq!(harness_names(), ["claude", "muse", "pi", "agy"]);
         assert!(adapter_for("claude").is_some());
         assert!(adapter_for("muse").is_some());
         assert!(adapter_for("pi").is_some());

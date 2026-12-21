@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-21
+
+### Added
+
+- Run Antigravity over a supervised headless stream and bind its native conversation before delivering queued input.
+
 ## [0.47.7] - 2026-12-21
 
 ### Fixed
