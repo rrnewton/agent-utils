@@ -15,8 +15,8 @@
 //! matching, and a CLI test holds it to the real parser, so a new
 //! command fails that test until somebody decides which tier it
 //! belongs to. Internal readers of somebody else's command line —
-//! the lock report, services discovery — canonicalise through this
-//! same table rather than keeping a second copy of it. The lean hook
+//! the lock report, services discovery, a headless unit a relaunch
+//! would preserve — canonicalise through this same table rather than keeping a second copy of it. The lean hook
 //! deliberately doesn't: prefixes don't belong in a security hook,
 //! so it names the two exact `adv` forms it allows.
 
@@ -488,8 +488,9 @@ pub(crate) fn scan(arguments: &[OsString]) -> Scan {
 }
 
 /// One line somebody else's argv carries, canonicalised for a reader
-/// that classifies it rather than running it: the lock report and
-/// services discovery. `None` for a listing or a usage error, because
+/// that classifies it rather than running it: the lock report,
+/// services discovery, and the proof of a headless unit a relaunch
+/// would preserve. `None` for a listing or a usage error, because
 /// neither ran a command, and a prefixed spelling either comes back
 /// whole or names nothing — an unproved token is never echoed.
 pub(crate) fn canonical_arguments(arguments: &[String]) -> Option<Vec<String>> {

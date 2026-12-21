@@ -7,6 +7,22 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.2] - 2026-12-21
+
+### Fixed
+
+- A headless relaunch proves a unit somebody wrote by hand under
+  `adv` (#3328 headless-slot-box beside #3351 agentctl-cli-slice2).
+  Services discovery already classified `adv ops run-headless`,
+  prefixes included, as the lane's wrapper, but the preserved-unit
+  proof new with the slot work matched only the rendered old form, so
+  a revive from a timer would have erased that unit's environment,
+  harness pin and recognised words instead of keeping them. The proof
+  now canonicalises through the same tier table, and nothing else
+  loosened: a listing, a usage error, another verb or lane, a global
+  in the middle and every hand-written order stay unproven, and the
+  render still writes the old spelling for this cycle.
+
 ## [0.47.1] - 2026-12-21
 
 ### Fixed

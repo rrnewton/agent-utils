@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "agentctl"
-version = "0.47.1"
+version = "0.47.2"
 dependencies = [
  "agent-harness",
  "agent-queue",

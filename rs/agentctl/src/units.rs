@@ -354,10 +354,14 @@ fn preserved_headless_tail(words: &[String]) -> Option<(Option<PathBuf>, Vec<Str
 /// so a symlinked spelling still counts and another registry's unit
 /// never does. On top of that the command has to run exactly
 /// `run-headless NAME`, with no systemd prefix and an absolute
-/// program. A `sh -c` wrapper, a hand-written order, another lane's
-/// command or an unreadable environment is unproven rather than
-/// guessed at. Drop-ins aren't read at all, which is what leaves them
-/// untouched however this comes out.
+/// program. The tier table canonicalises the words first, as services
+/// discovery does, because a unit somebody wrote by hand may spell the
+/// verb `adv ops run-headless` (prefixes included) where a rendered
+/// one keeps the old form; a listing or a usage error ran no wrapper,
+/// so neither proves anything. A `sh -c` wrapper, a hand-written
+/// order, another lane's command or an unreadable environment is
+/// unproven rather than guessed at. Drop-ins aren't read at all,
+/// which is what leaves them untouched however this comes out.
 /// A proved unit's environment, harness pin, and recognised tail.
 type PreservedHeadlessUnit = (Vec<(String, String)>, Option<PathBuf>, Vec<String>);
 
@@ -380,19 +384,20 @@ fn preserved_headless_unit(
     if !command.prefix.is_empty() || !Path::new(command.argv.first()?).is_absolute() {
         return None;
     }
-    let word = |at: usize| command.argv.get(at).map(String::as_str);
-    let tail = match word(1) {
-        Some("--registry") if word(3) == Some("run-headless") && word(4) == Some(name) => 5,
+    let words = crate::cli_tier::canonical_arguments(command.argv.get(1..)?)?;
+    let word = |at: usize| words.get(at).map(String::as_str);
+    let tail = match word(0) {
+        Some("--registry") if word(2) == Some("run-headless") && word(3) == Some(name) => 4,
         Some(token)
             if token.starts_with("--registry=")
-                && word(2) == Some("run-headless")
-                && word(3) == Some(name) =>
+                && word(1) == Some("run-headless")
+                && word(2) == Some(name) =>
         {
-            4
+            3
         }
         _ => return None,
     };
-    let (claude, arguments) = preserved_headless_tail(command.argv.get(tail..)?)?;
+    let (claude, arguments) = preserved_headless_tail(words.get(tail..)?)?;
     // One computed value doesn't poison the rest: a `PATH=%h/bin` the
     // operator wrote by hand is dropped, and the caller's PATH then
     // fills the hole below.
@@ -2649,6 +2654,35 @@ mod tests {
         assert_eq!(again.claude, unit.claude);
         assert_eq!(again.arguments, unit.arguments);
 
+        // A unit somebody wrote by hand may spell the verb under
+        // `adv`, prefixes included (#3351 agentctl-cli-slice2), and
+        // services discovery already classifies it as this lane's
+        // wrapper. The relaunch has to prove the same unit, or a
+        // timer erases exactly what the proof exists to keep. The
+        // render still writes the old form, as `contents` above
+        // shows.
+        for spelling in [
+            "--registry /home/owner/project/.agentctl adv ops run-headless",
+            "--registry /home/owner/project/.agentctl adv o run-h",
+            "--registry=/home/owner/project/.agentctl adv ops run-headless",
+        ] {
+            let handwritten = PROVED_HEADLESS.replace(
+                "--registry /home/owner/project/.agentctl run-headless",
+                spelling,
+            );
+            assert_ne!(handwritten, PROVED_HEADLESS, "{spelling}");
+            let kept = headless_unit_for_launch(
+                LaunchOrigin::Relaunch,
+                Some(&handwritten),
+                registry,
+                "coordinator",
+                vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
+            );
+            assert_eq!(kept.environment, unit.environment, "{spelling}");
+            assert_eq!(kept.claude, unit.claude, "{spelling}");
+            assert_eq!(kept.arguments, unit.arguments, "{spelling}");
+        }
+
         // A manager this caller named explicitly is the one line that
         // does render, since it outranks the record on purpose.
         let explicit = headless_unit_for_launch(
@@ -2755,6 +2789,14 @@ mod tests {
             command("/bin/sh -c 'exec /old/agentctl --registry /home/owner/project/.agentctl run-headless coordinator'"),
             command(&format!("-{ours}")),
             command("agentctl --registry /home/owner/project/.agentctl run-headless coordinator"),
+            // Under `adv`: another verb, another lane, a listing, a
+            // usage error, and a global in the middle. Canonicalising
+            // proves the hand-written wrapper and nothing wider.
+            command("/old/agentctl --registry /home/owner/project/.agentctl adv ops watch-agents"),
+            command("/old/agentctl --registry /home/owner/project/.agentctl adv ops run-headless other"),
+            command("/old/agentctl --registry /home/owner/project/.agentctl adv ops"),
+            command("/old/agentctl --registry /home/owner/project/.agentctl adv ops bogus coordinator"),
+            command("/old/agentctl --registry /home/owner/project/.agentctl adv --show-tokens ops run-headless coordinator"),
             // Tails nobody here can account for.
             command(&format!("{ours} --future-flag x")),
             command(&format!("{ours} --effort high --reasoning-effort low")),
