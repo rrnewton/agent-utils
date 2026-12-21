@@ -1548,6 +1548,7 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         turn_started: None,
         running_turn: None,
         current: None,
+        unsettled_turn: None,
         started_inputs: HashMap::new(),
         tools: HashMap::new(),
         approvals: Vec::new(),
@@ -1568,6 +1569,7 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         restarts: Vec::new(),
         restart_at: None,
         restart_notice: false,
+        unpersisted_session: false,
         pending_relaunch: None,
         relaunching: false,
         idle_since: Instant::now(),
@@ -6590,8 +6592,10 @@ fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
 
 /// A stand-in for the Codex exec relay (`#1233 headless-codex`): no init
 /// until the first turn mints the thread, then the relay's lines for one
-/// exec a turn. It records its argv, so the test can see that the wrapper
-/// launched a pending relay.
+/// exec a turn. `SLOW` holds a started turn on a release file,
+/// `STARTSLOW` holds it before it starts, `FAILSTART` then fails it
+/// unstarted, and `DEAF` never acknowledges at all. It records its
+/// argv, so the test can see that the wrapper launched a pending relay.
 const FAKE_CODEX_RELAY: &str = r#"
 import json, os, sys, time
 with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
@@ -6600,6 +6604,10 @@ thread = os.environ.get("FAKE_CODEX_THREAD", "01a29a1c-a248-7ab1-aa49-1c3f61e5db
 def out(value):
     sys.stdout.write(json.dumps(value) + "\n")
     sys.stdout.flush()
+def wait_release():
+    release = os.path.join(os.path.dirname(os.environ["FAKE_CODEX_LOG"]), "release")
+    while not os.path.exists(release):
+        time.sleep(0.01)
 for line in sys.stdin:
     instruction = json.loads(line)
     if instruction.get("relay") == "interrupt":
@@ -6609,13 +6617,20 @@ for line in sys.stdin:
     if instruction.get("relay") != "turn":
         continue
     turn = instruction["id"]
+    if "DEAF" in instruction["text"]:
+        while True:
+            time.sleep(0.01)
     out({"codex_relay": "queued", "id": turn})
+    if "STARTSLOW" in instruction["text"] or "FAILSTART" in instruction["text"]:
+        wait_release()
+    if "FAILSTART" in instruction["text"]:
+        out({"codex_relay": "completed", "id": turn, "terminal": "failed",
+             "duration_ms": 5, "usage": {}, "reason": "the exec gave up starting"})
+        continue
     out({"codex_relay": "init", "session": thread, "model": "model-a"})
     out({"codex_relay": "started", "id": turn})
-    if "SLOW" in instruction["text"]:
-        release = os.path.join(os.path.dirname(os.environ["FAKE_CODEX_LOG"]), "release")
-        while not os.path.exists(release):
-            time.sleep(0.01)
+    if "SLOW" in instruction["text"] and "STARTSLOW" not in instruction["text"]:
+        wait_release()
     out({"codex_relay": "tool_started", "id": turn + "-i1", "tool": "Bash",
          "summary": "cargo test", "command": "cargo test"})
     out({"codex_relay": "tool_completed", "id": turn + "-i1", "ok": True,
@@ -6907,6 +6922,117 @@ fn a_busy_codex_lane_keeps_urgent_work_in_the_durable_queue() {
                 .is_some_and(|text| text.contains("cancel me"))
         }),
         "the cancelled item never reached the harness"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn the_ack_deadline_does_not_reopen_mid_turn_delivery() {
+    // #1233 review: the deadline files a still-starting exec's input
+    // failed while `busy` is false and `current` empties, which used
+    // to reopen the gate and hand the next input to a relay that
+    // already had a turn running. Urgent work stays the queue's
+    // until that turn's result, so its tombstone still cancels it.
+    let (mut fixture, _thread) = codex_fixture("codex-unsettled");
+    // Generous: the held exec meets any deadline, while the turn
+    // behind it must start inside the same one on a hot host.
+    fixture.config.ack_deadline = Duration::from_secs(2);
+    let handle = fixture.start();
+    fixture.enqueue("m1", "STARTSLOW turn", json!({}));
+    fixture.wait("the deadline filed it", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue(
+        "m2",
+        "cancel me",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    // A status round trip runs after the wake's delivery scan, so
+    // the pending state below is the scan's verdict, not a race.
+    let status = fixture.request("status");
+    assert!(
+        status["unsettled_turn"]
+            .as_str()
+            .is_some_and(|turn| !turn.is_empty()),
+        "{status}"
+    );
+    assert_eq!(status["busy"], false, "{status}");
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Pending));
+    queue::cancel(&fixture.queue(), "m2", "test tombstone").unwrap();
+    fixture.enqueue("m3", "after the turn", json!({}));
+    fs::write(fixture.root.join("release"), "").unwrap();
+    fixture.wait("the later turn processed", || {
+        fixture.state("m3") == Some(queue::MessageState::Processed)
+    });
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Cancelled));
+    assert!(
+        !fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cancel me"))
+        }),
+        "the cancelled item never reached the harness"
+    );
+    assert_eq!(fixture.request("status")["unsettled_turn"], Value::Null);
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_unsettled_turn_that_fails_before_starting_reopens_delivery() {
+    // The other shape of the same window: the exec never starts, so
+    // its result arrives while the wrapper is idle with nothing
+    // current. That result is real rather than stale — it's what
+    // releases the queue — and it files nothing a second time.
+    let (mut fixture, _thread) = codex_fixture("codex-unsettled-fails");
+    fixture.config.ack_deadline = Duration::from_secs(2);
+    let handle = fixture.start();
+    fixture.enqueue("m1", "FAILSTART turn", json!({}));
+    fixture.wait("the deadline filed it", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue("m2", "after the failure", json!({}));
+    let status = fixture.request("status");
+    assert!(status["unsettled_turn"].is_string(), "{status}");
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Pending));
+    fs::write(fixture.root.join("release"), "").unwrap();
+    fixture.wait("the later turn processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    assert!(
+        fixture.has_event("turn.completed", |data| data["before_start"] == true),
+        "the failed start was logged: {:?}",
+        fixture.kinds()
+    );
+    assert!(
+        !fixture.has_event("error", |data| data["class"] == "stale_turn_completion"),
+        "the unsettled result wasn't stale"
+    );
+    assert_eq!(fixture.state("m1"), Some(queue::MessageState::Failed));
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_relay_that_never_acknowledges_is_ended_by_the_deadline() {
+    // No queued line means no turn anybody proved, so there's no
+    // result to hold delivery for: the harness ends, restarts clean,
+    // and the next input runs there.
+    let (mut fixture, _thread) = codex_fixture("codex-deaf");
+    // The fresh relay is a new interpreter, so its first turn gets
+    // real startup room inside the same deadline.
+    fixture.config.ack_deadline = Duration::from_secs(5);
+    let handle = fixture.start();
+    fixture.enqueue("m1", "DEAF turn", json!({}));
+    fixture.wait("the deadline filed it", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue("m2", "on the fresh relay", json!({}));
+    fixture.wait("the later turn processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    assert!(
+        relay_argv(&fixture).len() >= 2,
+        "a fresh relay launched: {:?}",
+        relay_argv(&fixture)
     );
     fixture.stop(handle);
 }
