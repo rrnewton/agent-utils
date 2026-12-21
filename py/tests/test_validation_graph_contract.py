@@ -1511,7 +1511,7 @@ def test_all_cross_filter_judges_the_diffs_it_is_handed() -> None:
         ["rs/Cargo.lock", "cross/dagrun/cli.py"], diffs=diffs)
     assert beside is not None and "farmd" in beside
     assert validate.cross_filter_for_all(
-        ["rs/Cargo.lock", "examples/demo.py"], diffs=diffs)[0] is None
+        ["rs/Cargo.lock", "rs/Cargo.toml"], diffs=diffs)[0] is None
     # The harness reaches wrkviz here too, and a current lock that can't
     # prove its dependents keeps everything instead of filtering on the
     # manifest's components.
@@ -3630,15 +3630,25 @@ def test_node_scripts_run_every_consumer(
 def test_every_cap_plans_every_holder(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Derived, because deleting one duplicate cap declaration would
-    otherwise strand its holders without a red test."""
+    """Derived from the loader's include closure, because deleting one
+    duplicate declaration would otherwise strand holders silently, and a
+    stray unincluded fragment shouldn't make a real failure green."""
     import yaml
+    from dagrun import io as dag_io
 
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
-    sources = sorted((REPO_ROOT / "validation").glob("*.dag.yaml")) + [
-        REPO_ROOT / "vibe-talk/tests.dag.yaml",
-        *sorted((REPO_ROOT / "vibe-talk/tests/dag.d").glob("*.yaml"))]
+    root = REPO_ROOT / "validation.dag.yaml"
+    sources, pending = [], [root]
+    while pending:
+        source = pending.pop()
+        if source in sources:
+            continue
+        sources.append(source)
+        document = yaml.safe_load(source.read_text()) or {}
+        for raw, _ns, _after in dag_io._include_entries(document, str(source)):
+            pending += dag_io._include_files(
+                dag_io._resolve_include_path(raw, source, REPO_ROOT), raw, source)
     declarers: dict[str, list[str]] = {}
     for source in sources:
         document = yaml.safe_load(source.read_text()) or {}
@@ -3649,36 +3659,64 @@ def test_every_cap_plans_every_holder(
     for resource, paths in sorted(declarers.items()):
         monkeypatch.setattr(validate, "changed_paths", lambda _b, p=paths: list(p))
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
-        assert validate.main(["--base", "pinned", "--list"]) == 0
+        assert validate.main(["--base", "pinned", "--list", "--include-disabled"]) == 0
         chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
                   if "  STEP  " in line}
         holders = {t for t, s in steps.items()
-                   if validate._step_resources(s).get(resource)
-                   and "disabled-optin" not in (s.get("labels") or [])}
-        assert holders <= chosen, (resource, sorted(holders - chosen))
+                   if validate._step_resources(s).get(resource)}
+        assert holders and holders <= chosen, (resource, sorted(holders - chosen))
 
 
 def test_makefile_observers_are_an_inventory() -> None:
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
-    assert {t for t, s in steps.items()
-            if re.search(r"\bmake\b", str(s.get("cmd")))} == {
-        "repository.check.entrypoints", "repository.check.python-types",
-        "repository.check.test-suite-selector", "vibe-talk.check.contract",
-        "vibe-talk.check.scripts"}
-    readers = {p.relative_to(REPO_ROOT).as_posix()
-               for root in ("py", "rs", "scripts", "cross")
-               for p in (REPO_ROOT / root).rglob("*")
-               if p.suffix in {".py", ".rs"} and "__pycache__" not in p.parts
-               and 'REPO_ROOT / "Makefile"' in p.read_text(errors="ignore")}
-    assert readers == {"py/tests/test_cross_skip_accounting.py",
-                       "py/tests/test_packaging_infrastructure.py",
-                       "py/tests/test_validation_graph_contract.py"}
-    workflow = _workflow("cross-dagrun.yml")
-    for name, job in workflow["jobs"].items():  # type: ignore[attr-defined]
-        if any(re.search(r"(?m)^\s*make ", run) for run in _runs(job)):
-            assert "python" in str(job.get("if", "")), name
-
+    # Exact commands: a wrapped or retargeted make breaks this rather
+    # than narrowing silently.
+    assert {t: str(s.get("cmd")) for t, s in steps.items()
+            if re.search(r"\b(?:g?make|MAKE)\b", str(s.get("cmd")))} == {
+        "repository.check.entrypoints": "make check-deps",
+        "repository.check.python-types": "make mypy",
+        "repository.check.test-suite-selector": "make check-test-suite-selector",
+        "vibe-talk.check.contract":
+            "cd vibe-talk && ../scripts/with-node22 make contract-check typecheck",
+        "vibe-talk.check.scripts": "cd vibe-talk && make scripts-check"}
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=REPO_ROOT, capture_output=True, text=True,
+        check=True).stdout.splitlines()
+    mentioning = {name for name in tracked
+                  if name.rsplit(".", 1)[-1] in {"py", "rs", "sh", "mjs", "js"}
+                  or "/" in name and "." not in name.rsplit("/", 1)[-1]}
+    mentioning = {name for name in mentioning
+                  if (REPO_ROOT / name).is_file()
+                  and "Makefile" in (REPO_ROOT / name).read_text(errors="ignore")}
+    assert mentioning == {
+        "py/tests/test_cross_skip_accounting.py",
+        "py/tests/test_packaging_infrastructure.py",
+        "py/tests/test_timeline_pipeline.py",  # generated archive Makefile
+        "py/tests/test_validation_graph_contract.py",
+        "rs/wrkviz/src/build_render.rs", "rs/wrkviz/src/multi_team.rs",
+        "rs/wrkviz/src/transcript_export.rs",  # archive, not the root file
+        "py/tests/test_pid_namespace_init.py", "rs/wrkslotsd/src/tests.rs",
+        "py/wrkviz/render.py", "py/wrkviz/multi_team.py",
+        "py/wrkviz/transcript_export.py",
+        "scripts/validate.py"}
+    # Every workflow run that mentions make, with its job and step gates.
+    found = []
+    for path in sorted((REPO_ROOT / ".github").rglob("*.yml")) + \
+            sorted((REPO_ROOT / ".github").rglob("*.yaml")):
+        import yaml
+        document = yaml.safe_load(path.read_text()) or {}
+        for job_name, job in (document.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if re.search(r"\b(?:g?make|MAKE)\b", str(step.get("run", ""))):
+                    found.append((path.name, job_name, str(job.get("if", "")),
+                                  str(step.get("if", "")), str(step["run"]).strip()))
+    assert found == [
+        ("cross-dagrun.yml", "python-minimum",
+         "needs.plan.outputs.python == 'true'", "", "make check-deps"),
+        ("cross-dagrun.yml", "python-minimum",
+         "needs.plan.outputs.python == 'true'", "", "make check-python-packages"),
+        ("vibe-talk.yml", "container", "", "", "make -C vibe-talk container-smoke")]
 
 def test_vibe_makefile_runs_its_targets_not_the_suite(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -3735,3 +3773,17 @@ def test_vibe_prose_doesnt_buy_the_browser_suite(
     for path in ("vibe-talk/prompts/voice-agent-system.txt",
                  "vibe-talk/src/config.rs"):
         assert "vibe-talk" in validate.selection_for([path])[0]
+
+
+def test_examples_run_dagrun_not_every_differential(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    monkeypatch.setattr(validate, "changed_paths",
+                        lambda _b: ["examples/02-diamond.yaml"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert {"examples.run.python", "examples.run.rust"} <= chosen
+    assert not any(tag.startswith("cross.agentctl.") for tag in chosen)
