@@ -864,6 +864,8 @@ a different mechanism; see
 commands and profiles omit structured effort because those turn runners
 cannot set it. The CLI still requires declared effort for interactive launches
 and Muse headless launches.
+The Antigravity turn runner reads the print command's JSON response to
+capture a new conversation ID and checks it on every resumed turn.
 
 ### Transcript reading
 

@@ -532,6 +532,10 @@ def test_agy_auth_log_classifies_turn_and_status(
     assert "human re-login required" in lib.last_message_path(name).read_text()
 
 
+def _agy_success(session: str | None, response: str = "PILOT-READY\n") -> str:
+    return json.dumps({"status": "SUCCESS", "conversation_id": session, "response": response})
+
+
 def test_agy_success_stays_rc_zero_and_idle(
     fake_runner_state: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -543,14 +547,60 @@ def test_agy_success_stays_rc_zero_and_idle(
         monkeypatch,
         name,
         rec,
-        log_text=NORMAL_AGY_LOG,
-        stdout_text="PILOT-READY\n",
+        log_text=AUTH_ERROR_LOG,
+        stdout_text=_agy_success(rec.session_id),
     )
 
     transcript = lib.transcript_path(name).read_text()
     assert "===TURN-DONE 0 rc=0 " in transcript
     assert lib.read_registry()[name].status == "idle"
     assert lib.last_message_path(name).read_text() == "PILOT-READY\n"
+
+
+def test_agy_binds_new_session_from_json_without_log_marker(
+    fake_runner_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "fresh"
+    _install_agy_agent(fake_runner_state, name)
+    lib.reset_agent_context(name)
+    rec = lib.read_registry()[name]
+    session = "11111111-2222-4333-8444-555555555555"
+
+    _run_fake_agy_turn(monkeypatch, name, rec, log_text="", stdout_text=_agy_success(session))
+
+    refreshed = lib.read_registry()[name]
+    assert refreshed.session_id == session
+    assert refreshed.status == "idle"
+
+
+def test_agy_refuses_a_result_for_another_session(
+    fake_runner_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "mismatch"
+    rec = _install_agy_agent(fake_runner_state, name)
+
+    _run_fake_agy_turn(
+        monkeypatch, name, rec, log_text="",
+        stdout_text=_agy_success("11111111-2222-4333-8444-555555555555"),
+    )
+
+    refreshed = lib.read_registry()[name]
+    assert refreshed.session_id == rec.session_id
+    assert refreshed.status == "error"
+    assert "rc=invalid_result" in lib.transcript_path(name).read_text()
+    assert lib.last_message_path(name).read_text() == ""
+
+
+def test_agy_signal_exit_is_not_classified_as_auth_error(
+    fake_runner_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "signalled"
+    rec = _install_agy_agent(fake_runner_state, name)
+
+    _run_fake_agy_turn(monkeypatch, name, rec, log_text=AUTH_ERROR_LOG, returncode=-9)
+
+    assert lib.read_registry()[name].status == "error"
+    assert "rc=signal_9" in lib.transcript_path(name).read_text()
 
 
 def test_headless_completion_advances_last_turn_at(
@@ -570,7 +620,7 @@ def test_headless_completion_advances_last_turn_at(
         name,
         rec,
         log_text=NORMAL_AGY_LOG,
-        stdout_text="PILOT-READY\n",
+        stdout_text=_agy_success(rec.session_id),
     )
 
     refreshed = lib.read_registry()[name]

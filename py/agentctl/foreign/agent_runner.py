@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import Iterator, Optional
+from uuid import UUID
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -43,7 +44,6 @@ _STOP_REQUESTED = False
 # After the harness leader exits, how long its leftovers may keep the output
 # pipes open before the watchdog sweeps them (the leader is not yet reaped).
 _LEFTOVER_GRACE_S = 1.0
-_AGY_SESSION_RE = re.compile(r"Stream completed for ([0-9a-fA-F-]{36})")
 _AGY_RESOLVED_MODEL_RE = re.compile(
     r'Propagating selected model override to backend: label="([^"]+)"'
 )
@@ -327,6 +327,8 @@ def _build_agy_argv(rec: lib.AgentRecord, msg: lib.Message, log_path: Path) -> l
         rec.cwd,
         "--log-file",
         str(log_path),
+        "--output-format",
+        "json",
         "--print-timeout",
         f"{lib.TURN_TIMEOUT_S}s",
         "--print",
@@ -403,11 +405,25 @@ def _is_muse_workspace_epilogue(
     )
 
 
-def _capture_agy_session_id(log_path: Path) -> Optional[str]:
-    if not log_path.exists():
+def _agy_print_result(stdout_text: str) -> tuple[str, str] | None:
+    """Read one successful Antigravity print-mode JSON result."""
+    try:
+        result = json.loads(stdout_text)
+    except (ValueError, RecursionError):
         return None
-    matches = _AGY_SESSION_RE.findall(log_path.read_text(errors="replace"))
-    return matches[-1].lower() if matches else None
+    if not isinstance(result, dict) or result.get("status") != "SUCCESS":
+        return None
+    session = result.get("conversation_id")
+    response = result.get("response")
+    if not isinstance(session, str) or not isinstance(response, str):
+        return None
+    try:
+        canonical = str(UUID(session))
+    except ValueError:
+        return None
+    if canonical != session.lower():
+        return None
+    return canonical, response
 
 
 def _agy_model_note(requested: Optional[str], log_path: Path, seq: int) -> str:
@@ -604,22 +620,27 @@ def _run_agy_turn(name: str, rec: lib.AgentRecord, msg: lib.Message) -> None:
         stdout_text, stderr_text = proc.communicate()
     rc = proc.returncode
 
-    captured_session: Optional[str] = None
-    nosession = False
-    if not resume:
-        captured_session = _capture_agy_session_id(turn_log)
-        if captured_session is None:
-            nosession = True
-        else:
-            _record_session_id(name, captured_session)
-
-    raw_rc_label = "timeout" if timed_out.is_set() else str(rc)
-    if nosession:
-        raw_rc_label = "nosession"
+    result = _agy_print_result(stdout_text) if rc == 0 and not timed_out.is_set() else None
+    session_matches = result is not None and (
+        not resume or result[0] == rec.session_id
+    )
     turn_log_text, turn_log_warning = _read_agy_turn_log(turn_log)
-    outcome = _classify_agy_outcome(raw_rc_label, stdout_text, stderr_text, turn_log_text)
-
-    last_message = stdout_text
+    if result is not None and session_matches:
+        if not resume:
+            _record_session_id(name, result[0])
+        outcome = _AgyOutcome(rc_label="0", status="idle")
+        last_message = result[1]
+    else:
+        if timed_out.is_set():
+            outcome = _AgyOutcome(rc_label="timeout", status="error")
+        elif rc < 0:
+            outcome = _AgyOutcome(rc_label=f"signal_{-rc}", status="error")
+        elif result is not None:
+            outcome = _AgyOutcome(rc_label="invalid_result", status="error")
+        else:
+            raw_rc_label = "invalid_result" if rc == 0 else str(rc)
+            outcome = _classify_agy_outcome(raw_rc_label, "", stderr_text, turn_log_text)
+        last_message = ""
     if not last_message.strip() and outcome.message_if_empty:
         last_message = outcome.message_if_empty
     lib.last_message_path(name).write_text(last_message)
@@ -631,11 +652,11 @@ def _run_agy_turn(name: str, rec: lib.AgentRecord, msg: lib.Message) -> None:
     _append(name, _agy_model_note(requested_model, turn_log, msg.seq))
     if turn_log_warning is not None:
         _append(name, turn_log_warning)
-    if nosession:
+    if outcome.rc_label == "invalid_result":
         _append(
             name,
             f"===AGY SESSION ERROR seq={msg.seq} log={turn_log} "
-            "missing 'Stream completed for <uuid>'; refusing to continue without session_id===",
+            "missing or mismatched print-mode result; refusing to accept this turn===",
         )
     _append(name, f"===TURN {msg.seq} OUTPUT===\n{last_message.strip()}")
     if stderr_text.strip():
