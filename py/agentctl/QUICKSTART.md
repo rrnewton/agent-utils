@@ -55,10 +55,26 @@ while keeping their terminals available for direct inspection.
    ```
 
    Those defaults are the JSON scripts have always parsed. When you want a
-   versioned document instead, `agentctl list --json`, `status --json`,
-   `doctor --json`, `profiles --json`, `capabilities --json` and
+   versioned document instead, `agentctl list --json`, `status NAME
+   --json`, `doctor --json`, `profiles --json`, `capabilities --json` and
    `read --json` each carry a schema, and a failure under `--json` answers
    with one error document beside the message on stderr.
+
+   Bare `agentctl status`, with no name, is the project glance instead. It
+   summarises the rows `list` probes as short human text — the registry,
+   the counts by `agent_status`, and one compact line per agent — and `status
+   --json` prints the same glance as `agentctl-project-status/v1`. A queue
+   the probe didn't prove reads `queue=unknown`, never zero, and the
+   command exits 1 only for an unreadable record. Reach for `list` or
+   `status NAME` when you need the full records behind a line.
+
+   When something looks wrong, `agentctl doctor` compares every record
+   with what runs it, and each finding carries its next step. A `fixes`
+   entry holds the exact command to copy where one honestly exists, with
+   this registry pinned in front of it. Where no command can fix a finding
+   — two names claiming one pane, say — the entry's `command` is `null`
+   and its note says why, so you don't go hunting for a repair that isn't
+   there.
 
    If a running record's harness was killed, preview recovery and resume its
    recorded conversation in a fresh tab. The old queue and quarantine are
@@ -178,8 +194,11 @@ while keeping their terminals available for direct inspection.
 
    Send is for the same task, or warmth that clearly helps. New work gets
    fresh context instead, either from a fresh harness-prefixed lane or by
-   replacing a finished one, which ends its session and starts a fresh one
-   in the same pane and slot with your brief first:
+   replacing a finished one, which ends its session and relaunches the lane
+   in its slot with your brief as the new session's first prompt. A launch
+   carrying profile environment always gets a fresh tab, which is the
+   normal case, so the slot and working directory survive rather than the
+   pane:
 
    ```sh
    agentctl replace reviewer --file brief.md

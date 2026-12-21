@@ -7277,6 +7277,12 @@ fn doctor_lists_a_native_session_recorded_under_two_names() {
     let duplicates = report["native_session_duplicates"].as_array().unwrap();
     assert_eq!(duplicates.len(), 1, "{report}");
     assert_eq!(duplicates[0]["session"], "thread");
+    assert_eq!(duplicates[0]["finding"], "native-session-duplicate");
+    assert_eq!(duplicates[0]["command"], Value::Null);
+    assert!(duplicates[0]["note"]
+        .as_str()
+        .unwrap()
+        .contains("more than one name"));
     let bindings = duplicates[0]["bindings"].as_array().unwrap();
     let names: Vec<&str> = bindings
         .iter()
