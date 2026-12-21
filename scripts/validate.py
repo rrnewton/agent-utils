@@ -35,7 +35,7 @@ Two safety properties, both tested in `--self-test`:
   brought each back de-timed, with load proof, after the owner disabled the real-time-sensitive
   versions on 2026-11-10, reply 346). They carry only their component's label, so one tool's
   cross edit doesn't buy another tool's differential; a shared input — the differential runner
-  itself, a workspace manifest, examples — plans the whole cross fragment (#3241). No step
+  itself or a workspace manifest — plans the whole cross fragment (#3241). No step
   carries `gate-exclusive` today. The label and `--cross-differentials` stay for a future step
   that needs isolation, and the flags force the cross fragment into a selected plan.
 * **Real-time-sensitive steps labelled `disabled-optin` are disabled by default** (same
@@ -320,7 +320,9 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("common/docs/", frozenset({DOCS})),
     ("common/README.md", frozenset()),
     ("skills/agentctl/", frozenset({DOCS})),
-    ("examples/", frozenset({CROSS})),
+    # Dagrun owns the examples, and its component steps include both
+    # example runs; the cross group only added unrelated differentials.
+    ("examples/", frozenset()),
     # The log fetcher and its shell wrapper. Type-checked by `make check` (mypy walks the repo)
     # and covered by `py/tests/test_agent_log_archive_fetcher.py`, so it owes the workspace
     # group -- and nothing else: it ships in no distribution and has no cross-language twin.
@@ -1381,7 +1383,7 @@ def _cross_shared_trigger(
 
     A trigger from another tool's files under `cross/` isn't shared, so
     that tool's component steps are all it buys. A trigger from outside `cross/` — workspace
-    manifests, shared launchers, examples — can change every paired
+    manifests and shared launchers — can change every paired
     implementation at once, as can the shared differential runner itself. A
     diff the selector proved narrow (#3054) isn't shared by definition: the
     components it can reach are named, and their own cross nodes carry their
@@ -3533,7 +3535,7 @@ def self_test() -> int:
         (["cross/dagrun/cli.py", "rs/Cargo.toml"], True),
         (["cross/differential.py"], True),
         (["rs/Cargo.toml"], True),
-        (["examples/demo.py"], True),
+        (["examples/demo.py"], False),
     ):
         shared_selected, _, _, _ = selection_for(shared_paths, manifest=manifest)
         if _cross_shared_trigger(shared_paths, shared_selected) != want_shared:
