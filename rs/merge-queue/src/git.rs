@@ -1236,6 +1236,8 @@ pub(crate) mod testrepo {
     /// Initialise a repository with one commit on `main`.
     pub fn init(dir: &Path) -> Git {
         git(dir, &["init", "-q", "-b", "main"]);
+        git(dir, &["config", "user.email", "tests@example.invalid"]);
+        git(dir, &["config", "user.name", "Tests"]);
         write(dir, "README", "base\n");
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-q", "-m", "base"]);
