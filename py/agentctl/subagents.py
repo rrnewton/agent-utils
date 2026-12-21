@@ -1744,6 +1744,7 @@ def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
             plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
         if (journal.get("schema") != "agentctl-chat-deregistration/v1"
+                or not isinstance(stage, str)
                 or stage not in ("planned", "queues_done", "renamed",
                                  "claims_removed", "complete")
                 or not _deregistration_hex(journal.get("deregistration_id"), 32)
