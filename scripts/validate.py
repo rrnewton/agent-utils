@@ -3210,6 +3210,7 @@ EVIDENCE_PLAN_SCHEMA = "agent-utils-validate-plan/v1"
 EVIDENCE_RECORDS_SCHEMA = "agent-utils-validate-records/v1"
 EVIDENCE_CROSS_DIR = "cross-coverage"
 EVIDENCE_TIMING_DIR = "case-timings"
+_EVIDENCE_HEAD: str | None = None
 
 
 def _evidence_dir(raw: str) -> Path:
@@ -3414,7 +3415,7 @@ def _write_evidence_records(
     to scrape the transcript to learn what was missing."""
     _write_json_atomic(root / "records.json", {
         "schema": EVIDENCE_RECORDS_SCHEMA,
-        "commit": subprocess.run(("git","rev-parse","HEAD"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip() or None,
+        "commit": _EVIDENCE_HEAD,
         "dirty": _dirty_or_none(),
         "verdict": verdict,
         "exit_code": exit_code,
@@ -4599,6 +4600,7 @@ def _main(argv: list[str] | None, run_root: Path | None, json_stream: TextIO | N
             parser.error("--evidence-dir and --self-test cannot be combined")
         try:
             evidence = _evidence_dir(args.evidence_dir)
+            globals()["_EVIDENCE_HEAD"] = subprocess.run(("git","rev-parse","HEAD"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip() or None
         except (OSError, ValueError) as error:
             print(f"validate: {error}", file=sys.stderr)
             return 2
