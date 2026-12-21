@@ -2150,7 +2150,7 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
             )
         bad = (not isinstance(value.get("tool"),str) or not value["tool"] or value.get("verdict") not in ("OK","PARTIAL","FAILED","INCOMPLETE")
             or ("passed" in value and (not isinstance(value["passed"],list) or any(not isinstance(x,str) for x in value["passed"])))
-            or any(not isinstance(x,dict) or not isinstance(x.get("label"),str) or x.get("kind") not in CROSS_SKIP_KINDS for x in skipped))
+            or any(not isinstance(x,dict) or not isinstance(x.get("label"),str) or x.get("kind") not in CROSS_SKIP_KINDS or ("allowed" in x and x["allowed"] is not True) for x in skipped))
         if bad:
             unreadable += 1; lines.append(f"  malformed cross coverage record {where}: {value!r}")
         elif value.get("verdict") in ("OK","PARTIAL"):
