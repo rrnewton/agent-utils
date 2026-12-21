@@ -63,6 +63,7 @@ jobs:
           # Hygiene builds the pinned issue reader from ext/minibeads (#3241);
           # without the submodule the hygiene shard can't pass as checked out.
           submodules: true
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -119,6 +120,8 @@ jobs:
       # floating mypy once turned nights red on untouched files.
       - name: install the tooling the contract runs on
         run: python -m pip install --upgrade -c validation/python-tools.txt setuptools mypy playwright pytest pyyaml types-PyYAML websockets
+      - name: fetch locked Rust dependencies
+        run: cargo fetch --locked --manifest-path rs/Cargo.toml
 
       # No contract-tools install here: vibe-talk.setup.contract-tools brings
       # the pinned tools and stamps the pin, so an unstamped workflow npm ci
