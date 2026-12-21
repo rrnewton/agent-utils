@@ -1233,11 +1233,10 @@ def test_a_slotted_wrapper_record_refuses_before_any_slot_judgement(
     })
     path.write_text(json.dumps(document))
     before = path.read_bytes()
-    for act in (
-        lambda: manager.status("worker"),
-        lambda: manager.stop("worker"),
-        lambda: manager.revive("worker"),
-    ):
-        with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
-            act()
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.status("worker")
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.stop("worker")
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.revive("worker")
     assert path.read_bytes() == before
