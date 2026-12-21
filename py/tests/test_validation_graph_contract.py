@@ -2503,7 +2503,7 @@ def test_hosted_validation_checks_out_the_pinned_issue_reader_and_pins_mypy() ->
     — including a push that changed only issue files. Mypy floated the
     same way: the hosted install took a release that reports errors in
     untouched files where the version lanes gate with is clean."""
-    # Sameness is the point (#3248): both jobs read the one constraints
+    # Sameness is the point (#3251): both jobs read the one constraints
     # file, so there isn't a one-sided bump left to make.
     assert "mypy==" in (REPO_ROOT / "validation/python-tools.txt").read_text()
     for name, job_name in (("cross-dagrun.yml", "validate"),
@@ -3188,7 +3188,7 @@ def test_every_cargo_step_runs_locked() -> None:
 
 
 def test_python_tooling_is_pinned_in_one_place() -> None:
-    """#3248: workflows named versions inline, twice, while the rest
+    """#3251: workflows named versions inline, twice, while the rest
     floated. One constraints file answers for CI and a local run, and
     every package a lane requests has to be in it — a constraints flag
     beside an unpinned ruff wouldn't prove anything."""

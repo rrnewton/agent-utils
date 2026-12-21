@@ -45,7 +45,7 @@ edited without one moving.
 | `timeline-package` | `py/tests/js/browser/package.json` | Pins `@playwright/test` exactly, with no lockfile |
 | `contract-package` | `vibe-talk/contract/package.json` | The contract tools |
 | `contract-lock` | `vibe-talk/contract/package-lock.json` | What `npm ci` will actually fetch |
-| `python-tools` | `validation/python-tools.txt` | The tooling versions the tree names (#3248, schema v2) |
+| `python-tools` | `validation/python-tools.txt` | The tooling versions the tree names (#3251, schema v2) |
 | `node` | Version and both archive hashes from `scripts/provision-node22` | The script is the pin; the archive decides |
 | `chromium-npm` | Revision the npm Playwright names | A browser build, not a package version |
 | `chromium-python` | Revision the pinned Python Playwright names | The tree names that version now |
@@ -59,7 +59,7 @@ two different trees one pin set by accident.
 **Compilers belong to the image; Python packages no longer do.** There's no
 rust-toolchain file, and `rust-version = "1.85"` is a floor rather than a
 pin, so the compiler a job gets is whatever the image carries. Python
-packages used to work the same way, but #3248 gave the tree a constraints
+packages used to work the same way, but #3251 gave the tree a constraints
 file naming exact versions, transitive ones included, and schema v2 hashes
 it. A provisioner therefore installs from that file rather than trusting
 whatever the image happened to carry, while the interpreter itself stays an
