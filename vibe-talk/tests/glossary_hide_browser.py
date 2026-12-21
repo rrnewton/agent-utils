@@ -98,6 +98,13 @@ def glossary_walk(desk: Desk, api: GlossaryApi) -> None:
                f"blank space stands under the definition: {found}")
     desk.check(pop["right"] <= desk.width + 1, f"the popup leaves the screen: {found}")
     desk.shot("1-glossary-hide")
+    # Drawn isn't enough on its own: the press has to close the popup and
+    # unwrap the term, leaving no row or blank room where either stood.
+    page.locator("#glossary-popover-hide").click()
+    desk.wait_for("() => document.getElementById('glossary-popover').hidden"
+                  " && !document.querySelector('#discord-log .glossary-term')",
+                  "Hide didn't hide the term")
+    desk.shot("2-glossary-hidden")
     desk.notes.append(f"Hide beside Glossary at {hide['height']:.0f}px, popup "
                       f"{pop['bottom'] - pop['top']:.0f}px ending at its words")
 
