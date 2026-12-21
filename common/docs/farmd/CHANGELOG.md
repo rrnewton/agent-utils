@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.59.4] - 2026-12-20
+
+### Fixed
+
+- The pool refusal table counts thirteen cases. Readiness and manifest each added a veto-path case to the same eleven-case array, and the union kept the old cast, so the test code didn't compile.
+
+
 ## [0.59.3] - 2026-12-20
 
 ### Fixed
