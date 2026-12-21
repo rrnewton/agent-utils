@@ -907,6 +907,10 @@ pub enum LlmBackend {
     MetaGateway,
     /// A warm persistent Claude Code session per pool slot. `#1331 claude-session-summarizer`.
     ClaudeSession,
+    /// A warm persistent Codex (`codex app-server`) session per pool slot.
+    CodexSession,
+    /// A warm persistent Antigravity (`agy`) stream-json session per pool slot.
+    AgySession,
     /// One isolated `muse exec` harness process per call, bounded by a pool.
     /// `#2964 vibe-talk-summariser-gateway-403`.
     MuseExec,
@@ -920,7 +924,21 @@ impl LlmBackend {
             Self::MessagesApi => "messages_api",
             Self::MetaGateway => "meta_gateway",
             Self::ClaudeSession => "claude_session",
+            Self::CodexSession => "codex_session",
+            Self::AgySession => "agy_session",
             Self::MuseExec => "muse_exec",
+        }
+    }
+
+    /// The `agent-usage` provider name for quota-reset reading, when this backend uses a
+    /// subscription harness CLI.
+    #[must_use]
+    pub fn quota_provider(self) -> Option<&'static str> {
+        match self {
+            Self::ClaudeSession => Some("claude"),
+            Self::CodexSession => Some("codex"),
+            Self::AgySession => Some("agy"),
+            Self::MessagesApi | Self::MetaGateway | Self::MuseExec => None,
         }
     }
 }
@@ -1160,9 +1178,16 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
     /// The `claude` program for the `claude_session` backend. `#1331 claude-session-summarizer`.
     pub claude_program: String,
+    /// The `codex` program for the `codex_session` backend.
+    pub codex_program: String,
+    /// The `agy` program for the `agy_session` backend.
+    pub agy_program: String,
     /// The `muse` launcher for the `muse_exec` backend, never a binary it starts.
     /// `#2964 vibe-talk-summariser-gateway-403`.
     pub muse_program: String,
+    /// Ordered failover backends (`[[summaries.llm.backends]]`). When non-empty, requests try
+    /// each backend in order and fail over when one hits a quota / rate-limit wall.
+    pub backends: Vec<LlmConfig>,
     /// Harness processes at once: warm `claude_session` sessions (1-2), or isolated
     /// `muse_exec` calls in flight (1-4).
     pub pool_size: u32,
@@ -1241,6 +1266,10 @@ pub const DEFAULT_CATCHUP_WARMUP_MAX_CHARS: usize = 6_000;
 pub const DEFAULT_LLM_MODEL: &str = "claude-haiku-4-5";
 /// The model the `claude_session` backend asks when none is named. `#1331`.
 pub const DEFAULT_CLAUDE_SESSION_MODEL: &str = "claude-haiku-5-5";
+/// Default cheapest model for the `codex_session` backend.
+pub const DEFAULT_CODEX_SESSION_MODEL: &str = "gpt-5.4-mini";
+/// Default cheapest model for the `agy_session` backend.
+pub const DEFAULT_AGY_SESSION_MODEL: &str = "gemini-4-hydrogen-low";
 /// Warm sessions the `claude_session` backend keeps when unnamed. `#1331`.
 pub const DEFAULT_CLAUDE_POOL_SIZE: u32 = 1;
 /// Turns one warm session serves before recycling when unnamed. `#1331`.
@@ -2393,7 +2422,10 @@ struct FileLlm {
     extra_headers: Option<BTreeMap<String, String>>,
     models: Option<FileKindModels>,
     claude_program: Option<String>,
+    codex_program: Option<String>,
+    agy_program: Option<String>,
     muse_program: Option<String>,
+    backends: Option<Vec<FileLlm>>,
     pool_size: Option<u32>,
     recycle_turns: Option<u64>,
     recycle_tokens: Option<u64>,
@@ -3898,10 +3930,58 @@ const SECRET_HEADER_FRAGMENTS: &[&str] = &[
 
 /// Resolve `[summaries.llm]`. `#233 llm-summarizer`.
 fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
+    llm_config_inner(file, false)
+}
+
+fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigError> {
     let invalid = |field: &str, detail: String| ConfigError::Invalid {
         field: format!("summaries.llm.{field}"),
         detail,
     };
+    if let Some(entries) = file.backends {
+        if is_nested {
+            return Err(invalid(
+                "backends",
+                "nested [[summaries.llm.backends]] entries are not allowed".to_owned(),
+            ));
+        }
+        if entries.is_empty() {
+            return Err(invalid(
+                "backends",
+                "must contain at least one backend entry when present".to_owned(),
+            ));
+        }
+        let parent_cooldown = file
+            .fallback_cooldown_seconds
+            .unwrap_or(DEFAULT_FALLBACK_COOLDOWN_SECONDS);
+        let parent_timeout = file.timeout_secs;
+        let parent_pool_size = file.pool_size;
+        let parent_recycle_turns = file.recycle_turns;
+        let parent_recycle_tokens = file.recycle_tokens;
+        let mut resolved = Vec::with_capacity(entries.len());
+        for mut entry in entries {
+            if entry.fallback_cooldown_seconds.is_none() {
+                entry.fallback_cooldown_seconds = Some(parent_cooldown);
+            }
+            if entry.timeout_secs.is_none() {
+                entry.timeout_secs = parent_timeout;
+            }
+            if entry.pool_size.is_none() {
+                entry.pool_size = parent_pool_size;
+            }
+            if entry.recycle_turns.is_none() {
+                entry.recycle_turns = parent_recycle_turns;
+            }
+            if entry.recycle_tokens.is_none() {
+                entry.recycle_tokens = parent_recycle_tokens;
+            }
+            resolved.push(llm_config_inner(entry, true)?);
+        }
+        let mut primary = resolved[0].clone();
+        primary.fallback_cooldown_seconds = parent_cooldown;
+        primary.backends = resolved;
+        return Ok(primary);
+    }
     for (written, field, instead) in [
         (file.api_key.is_some(), "api_key", "api_key_file"),
         (
@@ -3960,6 +4040,8 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
             ));
         }
         None if backend == LlmBackend::ClaudeSession => DEFAULT_CLAUDE_SESSION_MODEL.to_owned(),
+        None if backend == LlmBackend::CodexSession => DEFAULT_CODEX_SESSION_MODEL.to_owned(),
+        None if backend == LlmBackend::AgySession => DEFAULT_AGY_SESSION_MODEL.to_owned(),
         None => DEFAULT_LLM_MODEL.to_owned(),
     };
     // Each of these is spliced into a URL path on the Vertex dialect, so each is held to the
@@ -4082,7 +4164,13 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
                     .to_owned(),
             ));
         }
-    } else if !matches!(backend, LlmBackend::ClaudeSession | LlmBackend::MuseExec) {
+    } else if !matches!(
+        backend,
+        LlmBackend::ClaudeSession
+            | LlmBackend::CodexSession
+            | LlmBackend::AgySession
+            | LlmBackend::MuseExec
+    ) {
         match dialect {
             LlmDialect::Anthropic => {
                 for (field, set) in [
@@ -4184,9 +4272,49 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
                 &[
                     ("reasoning_effort", file.reasoning_effort.is_some()),
                     ("muse_program", file.muse_program.is_some()),
+                    ("codex_program", file.codex_program.is_some()),
+                    ("agy_program", file.agy_program.is_some()),
                 ],
                 "is not a claude_session setting; the session backend takes effort \
                  and claude_program"
+                    .to_owned(),
+            )?;
+        }
+        LlmBackend::CodexSession => {
+            refuse(
+                &http_keys,
+                "is an HTTP-backend setting and this section says backend = \
+                 \"codex_session\"; the session backend starts a local codex app-server process"
+                    .to_owned(),
+            )?;
+            refuse(
+                &[
+                    ("reasoning_effort", file.reasoning_effort.is_some()),
+                    ("claude_program", file.claude_program.is_some()),
+                    ("agy_program", file.agy_program.is_some()),
+                    ("muse_program", file.muse_program.is_some()),
+                ],
+                "is not a codex_session setting; the session backend takes effort \
+                 and codex_program"
+                    .to_owned(),
+            )?;
+        }
+        LlmBackend::AgySession => {
+            refuse(
+                &http_keys,
+                "is an HTTP-backend setting and this section says backend = \
+                 \"agy_session\"; the session backend starts a local agy process"
+                    .to_owned(),
+            )?;
+            refuse(
+                &[
+                    ("reasoning_effort", file.reasoning_effort.is_some()),
+                    ("claude_program", file.claude_program.is_some()),
+                    ("codex_program", file.codex_program.is_some()),
+                    ("muse_program", file.muse_program.is_some()),
+                ],
+                "is not an agy_session setting; the session backend takes effort \
+                 and agy_program"
                     .to_owned(),
             )?;
         }
@@ -4236,6 +4364,8 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
         }
     }
     let claude_program = text(file.claude_program).unwrap_or_else(|| "claude".to_owned());
+    let codex_program = text(file.codex_program).unwrap_or_else(|| "codex".to_owned());
+    let agy_program = text(file.agy_program).unwrap_or_else(|| "agy".to_owned());
     let muse_program = text(file.muse_program).unwrap_or_else(|| "muse".to_owned());
     let pool_size = file.pool_size.unwrap_or(match backend {
         LlmBackend::MuseExec => DEFAULT_MUSE_POOL_SIZE,
@@ -4347,7 +4477,10 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
     let max_tokens = file.max_tokens.unwrap_or(match backend {
         LlmBackend::MessagesApi => DEFAULT_LLM_MAX_TOKENS,
         LlmBackend::MetaGateway => DEFAULT_META_GATEWAY_MAX_TOKENS,
-        LlmBackend::ClaudeSession | LlmBackend::MuseExec => DEFAULT_LLM_MAX_TOKENS,
+        LlmBackend::ClaudeSession
+        | LlmBackend::CodexSession
+        | LlmBackend::AgySession
+        | LlmBackend::MuseExec => DEFAULT_LLM_MAX_TOKENS,
     });
     if !(1..=4096).contains(&max_tokens) {
         return Err(invalid(
@@ -4402,7 +4535,10 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
         ca_bundle_file,
         extra_headers,
         claude_program,
+        codex_program,
+        agy_program,
         muse_program,
+        backends: Vec::new(),
         pool_size,
         recycle_turns,
         recycle_tokens,

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.0 — 2026-12-21
+
+Add warm Codex (`codex_session`, default `gpt-5.4-mini`) and warm Antigravity (`agy_session`, default `gemini-4-hydrogen-low`) summarizer backends beside `claude_session` (which now also serves Discuss), and add ordered multi-harness failover (`[[summaries.llm.backends]]`) that marks quota/rate-limited backends exhausted until their reset time (via `agent-usage`) or backoff and surfaces an all-exhausted notice in the UI.
+
 ## 0.12.1 — 2026-12-21
 
 Surface unconfigured summarizers loudly instead of silently disabling thread summaries and Discuss: startup logs warn when `[summaries.llm]` is absent, `/healthz` reports explicit summarizer capability fields, and the UI health banner shows "Summaries are off: no model configured". Automatic thread summarization now also queues due threads from flat and main timeline views.
