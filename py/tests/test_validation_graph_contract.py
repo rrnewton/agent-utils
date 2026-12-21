@@ -3878,3 +3878,19 @@ def test_every_graph_script_runs_its_consumers(
                   if "  STEP  " in line}
         consumers = {t for t, s in steps.items() if path in str(s.get("cmd"))}
         assert consumers <= chosen, (path, sorted(consumers - chosen))
+
+
+def test_imported_script_modules_run_their_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    for path, wrapper in (("scripts/private_tmp.py", "with-private-tmp"),
+                          ("scripts/build_stamped.py", "case_timings.py")):
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list", "--include-disabled"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        consumers = {t for t, s in steps.items() if wrapper in str(s.get("cmd"))}
+        assert consumers and consumers <= chosen, (path, sorted(consumers - chosen))
