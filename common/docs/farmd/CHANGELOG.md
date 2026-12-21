@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.60.10] - 2026-12-21
+
+### Fixed
+
+- The Windows all-users service counts input, fullscreen and GPU signals only from active console and Remote Desktop sessions. A switched-away tray can no longer keep the farm in Light. Missing idle evidence keeps the mode conservative.
+- Require explicit opt-in for WSL VM priority changes so installing the all-users presence service does not change host priority.
+
 ## [0.60.9] - 2026-12-21
 
 ### Fixed

@@ -60,6 +60,7 @@ pub(crate) struct SessionPresenceReport {
 #[derive(Default)]
 pub(crate) struct PresenceAggregator {
     sessions: BTreeMap<u32, SessionPresenceReport>,
+    active_sessions: Option<fn() -> Option<Vec<u32>>>,
 }
 
 impl PresenceAggregator {
@@ -74,40 +75,41 @@ impl PresenceAggregator {
             .retain(|_, r| now_ms.saturating_sub(r.reported_ms) <= SESSION_STALE_MS);
     }
 
-    /// Combine all fresh session reports into one machine-wide signal:
-    /// - Minimum `idle_ms` across all sessions (activity in ANY session counts).
-    /// - Logical OR of `other_user_at_console` and `fullscreen_app_active`.
-    /// - Maximum `non_farm_gpu_3d_percent` across all sessions.
-    pub(crate) fn aggregate(&mut self, now_ms: u64) -> MachinePresenceSignals {
+    /// Count only reports from active sessions. A missing idle report cannot
+    /// establish that everyone is away.
+    fn aggregate(&mut self, now_ms: u64) -> (MachinePresenceSignals, usize) {
         self.prune(now_ms);
-        if self.sessions.is_empty() {
-            return MachinePresenceSignals::default();
-        }
+        let active = match self.active_sessions {
+            Some(check) => check(),
+            None => Some(self.sessions.keys().copied().collect()),
+        };
+        let Some(active) = active else {
+            return (MachinePresenceSignals::default(), 0);
+        };
+        self.sessions.retain(|id, _| active.contains(id));
         let mut min_idle: Option<u64> = None;
-        let mut other_user = false;
+        let mut idle_reports = 0;
         let mut fullscreen = false;
         let mut max_gpu: Option<u32> = None;
-        for r in self.sessions.values() {
+        for r in active.iter().filter_map(|id| self.sessions.get(id)) {
             if let Some(ms) = r.idle_ms {
+                idle_reports += 1;
                 min_idle = Some(min_idle.map_or(ms, |cur| cur.min(ms)));
             }
-            other_user |= r.other_user_at_console;
             fullscreen |= r.fullscreen_app_active;
             if let Some(pct) = r.non_farm_gpu_3d_percent {
                 max_gpu = Some(max_gpu.map_or(pct, |cur| cur.max(pct)));
             }
         }
-        MachinePresenceSignals {
-            idle_ms: min_idle,
-            other_user_at_console: other_user,
-            fullscreen_app_active: fullscreen,
-            non_farm_gpu_3d_percent: max_gpu,
-        }
-    }
-
-    pub(crate) fn active_session_count(&mut self, now_ms: u64) -> usize {
-        self.prune(now_ms);
-        self.sessions.len()
+        (
+            MachinePresenceSignals {
+                idle_ms: min_idle.filter(|_| idle_reports == active.len()),
+                other_user_at_console: false,
+                fullscreen_app_active: fullscreen,
+                non_farm_gpu_3d_percent: max_gpu,
+            },
+            active.len(),
+        )
     }
 }
 
@@ -325,7 +327,7 @@ impl WslVmPriorityMonitor {
         let now = now_ms();
         let control = ControlState::load(control_path, now);
         let policy = crate::policy::ModePolicy::load_beside_control(control_path);
-        let signals = aggregator.lock().unwrap().aggregate(now);
+        let (signals, _) = aggregator.lock().unwrap().aggregate(now);
         let presence = crate::tray::presence_snapshot_for_signals(signals, &control, &policy, now);
         let mode = presence.effective_mode.as_deref().unwrap_or("light");
         let target = WslPriorityTarget::for_mode(mode);
@@ -479,6 +481,24 @@ struct CachedHealth {
     health: crate::health::Health,
 }
 
+pub(crate) struct BridgePresence {
+    manage_wsl_priority: bool,
+    aggregator: PresenceAggregator,
+}
+
+impl BridgePresence {
+    pub(crate) fn machine(manage_wsl_priority: bool) -> Self {
+        Self {
+            manage_wsl_priority,
+            aggregator: PresenceAggregator {
+                #[cfg(windows)]
+                active_sessions: Some(crate::win32::active_interactive_sessions),
+                ..Default::default()
+            },
+        }
+    }
+}
+
 /// Run the authenticated loopback bridge server until `stop` becomes true.
 /// Writes `endpoint_path` atomically once bound so per-session trays discover
 /// the bound port and bearer token immediately.
@@ -489,7 +509,7 @@ pub(crate) fn serve_bridge(
     fetcher: HealthFetcher,
     jobs: JobsFetcher,
     stop: Arc<AtomicBool>,
-    _manage_wsl_priority: bool,
+    presence: BridgePresence,
 ) -> Result<(), String> {
     let addr = crate::dashboard::loopback(listen)?;
     let listener = TcpListener::bind(addr).map_err(|e| format!("bind {addr}: {e}"))?;
@@ -520,7 +540,8 @@ pub(crate) fn serve_bridge(
             .map_err(|e| format!("rename {}: {e}", endpoint_path.display()))?;
     }
 
-    let aggregator = Arc::new(Mutex::new(PresenceAggregator::default()));
+    let aggregator = Arc::new(Mutex::new(presence.aggregator));
+    let _manage_wsl_priority = presence.manage_wsl_priority;
     let wsl_priority = Arc::new(Mutex::new(None::<WslVmPriorityStatus>));
     let priority_for_client = wsl_priority.clone();
     #[cfg(windows)]
@@ -610,9 +631,7 @@ pub(crate) fn serve_bridge(
                     let now = now_ms();
                     let ctrl = ControlState::load(&control_path, now);
                     let pol = crate::policy::ModePolicy::load_beside_control(&control_path);
-                    let mut agg = aggregator.lock().unwrap();
-                    let signals = agg.aggregate(now);
-                    let sessions = agg.active_session_count(now);
+                    let (signals, sessions) = aggregator.lock().unwrap().aggregate(now);
                     let snap =
                         crate::tray::presence_snapshot_for_signals(signals, &ctrl, &pol, now);
                     Response {
@@ -635,7 +654,7 @@ pub(crate) fn serve_bridge(
                         Err(_) => return error(400, "bad-request"),
                     };
                     let now = now_ms();
-                    let signals = {
+                    let (signals, _) = {
                         let mut agg = aggregator.lock().unwrap();
                         agg.record(report, now);
                         agg.aggregate(now)
@@ -676,7 +695,7 @@ pub(crate) fn serve_bridge(
                     let mut ctrl = ControlState::load(&control_path, now);
                     if let Some(ref act) = parsed.action {
                         if act == "mode-full-now" {
-                            let signals = aggregator.lock().unwrap().aggregate(now);
+                            let (signals, _) = aggregator.lock().unwrap().aggregate(now);
                             let policy =
                                 crate::policy::ModePolicy::load_beside_control(&control_path);
                             if !ctrl.request_full_now(signals, &policy, now) {
@@ -706,7 +725,7 @@ pub(crate) fn serve_bridge(
                             set_cookie: None,
                         };
                     }
-                    let signals = aggregator.lock().unwrap().aggregate(now);
+                    let (signals, _) = aggregator.lock().unwrap().aggregate(now);
                     let snap = crate::tray::publish_presence_with_signals(
                         &control_path,
                         &ctrl,
@@ -886,7 +905,7 @@ mod tests {
             },
             now,
         );
-        let combined = agg.aggregate(now + 1_000);
+        let (combined, _) = agg.aggregate(now + 1_000);
         assert_eq!(combined.idle_ms, Some(3_000));
         assert_eq!(combined.non_farm_gpu_3d_percent, Some(42));
         assert!(combined.gpu_3d_active());
@@ -903,9 +922,45 @@ mod tests {
             },
             now + 20_000,
         );
-        let after = agg.aggregate(now + 20_000);
+        let (after, _) = agg.aggregate(now + 20_000);
         assert_eq!(after.idle_ms, Some(20 * 60_000));
         assert!(!after.secondary_active());
+    }
+
+    #[test]
+    fn disconnected_session_cannot_keep_active_sessions_in_light() {
+        let now = now_ms();
+        let mut agg = PresenceAggregator {
+            active_sessions: Some(|| Some(vec![9, 12])),
+            ..Default::default()
+        };
+        let report = |session_id, idle_ms, disconnected: bool| SessionPresenceReport {
+            session_id,
+            idle_ms: Some(idle_ms),
+            other_user_at_console: disconnected,
+            fullscreen_app_active: disconnected,
+            non_farm_gpu_3d_percent: disconnected.then_some(100),
+            reported_ms: now,
+        };
+        agg.record(report(6, 0, true), now);
+        agg.record(report(9, 650_000, false), now);
+        let (unknown, _) = agg.aggregate(now);
+        assert_eq!(unknown.idle_ms, None);
+        assert!(!unknown.secondary_active());
+
+        agg.record(report(12, 620_000, false), now);
+        let (away, count) = agg.aggregate(now);
+        assert_eq!(count, 2);
+        assert_eq!(away.idle_ms, Some(620_000));
+        assert!(!away.secondary_active());
+
+        agg.record(report(12, 3_000, false), now);
+        let (present, _) = agg.aggregate(now);
+        assert_eq!(present.idle_ms, Some(3_000));
+
+        agg.active_sessions = Some(|| None);
+        let (unavailable, _) = agg.aggregate(now);
+        assert_eq!(unavailable.idle_ms, None);
     }
 
     #[test]
@@ -933,7 +988,13 @@ mod tests {
                 fetcher,
                 Arc::new(|| (Vec::new(), None)),
                 stop_bg,
-                false,
+                BridgePresence {
+                    manage_wsl_priority: false,
+                    aggregator: PresenceAggregator {
+                        active_sessions: Some(|| Some(vec![2])),
+                        ..Default::default()
+                    },
+                },
             )
             .unwrap();
         });

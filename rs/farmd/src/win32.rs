@@ -634,6 +634,53 @@ pub(crate) fn run_windows_service_main(
         .unwrap_or(Ok(()))
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct WtsSessionInfo {
+    id: u32,
+    station_name: *mut u16,
+    state: i32,
+}
+
+#[cfg(windows)]
+#[link(name = "wtsapi32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WTSEnumerateSessionsW(
+        server: *mut c_void,
+        reserved: u32,
+        version: u32,
+        sessions: *mut *mut WtsSessionInfo,
+        count: *mut u32,
+    ) -> i32;
+    fn WTSFreeMemory(memory: *mut c_void);
+}
+
+/// Enumerate active interactive console and Remote Desktop sessions.
+#[cfg(windows)]
+pub(crate) fn active_interactive_sessions() -> Option<Vec<u32>> {
+    const WTS_ACTIVE: i32 = 0;
+    let mut sessions = std::ptr::null_mut();
+    let mut count = 0;
+    // SAFETY: The null server selects this host. The out-pointers are
+    // valid and Windows owns the returned buffer until WTSFreeMemory.
+    if unsafe { WTSEnumerateSessionsW(std::ptr::null_mut(), 0, 1, &mut sessions, &mut count) } == 0
+    {
+        return None;
+    }
+    if sessions.is_null() {
+        return (count == 0).then(Vec::new);
+    }
+    let active = unsafe {
+        std::slice::from_raw_parts(sessions, count as usize)
+            .iter()
+            .filter(|session| session.id != 0 && session.state == WTS_ACTIVE)
+            .map(|session| session.id)
+            .collect()
+    };
+    unsafe { WTSFreeMemory(sessions.cast()) };
+    Some(active)
+}
+
 /// Whether another Windows user account currently owns the active physical
 /// console session (fast user switching), so the farm stays in Light mode
 /// instead of ramping to Full while this session is disconnected.

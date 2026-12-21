@@ -240,7 +240,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "mode" => "farmd mode full [--now] | light | pause [1h|4h|forever] | resume\n    [--control-file FILE] [--client-config FILE]\n  Set the farm's away mode or pause timer. Use full --now to allow Full\n  during the current presence session (until you're away 10 min by default).\n  Updates control.json and presence.json (triggering live farm.slice/GPU\n  changes within seconds) and signals the running tray if present.\n  Examples:\n    farmd mode light\n    farmd mode pause 1h\n    farmd mode full --now\n",
         "config" => "farmd config get [KEY] [--control-file FILE]\nfarmd config set KEY VALUE [--control-file FILE]\n  Read or update presence timeout, down-shift grace, per-mode CPU/RAM/GPU\n  caps (applied live to farm.slice and GPU jobs), and .wslconfig limits.\n  Keys: away_after_mins, downshift_grace_secs, gpu_duty_cycle_ms,\n  full.cpus, full.memory_gb, full.gpu_memory_gb, full.gpu_compute_percent,\n  light.cpus, light.memory_gb, light.gpu_memory_gb, light.gpu_compute_percent,\n  wsl.processors, wsl.memory_gb, wsl.priority (read-only, all-users service).\n  Examples:\n    farmd config get\n    farmd config set away_after_mins 10\n    farmd config set light.gpu_compute_percent 0\n    farmd config set wsl.processors 14\n",
         "uninstall" => "farmd uninstall [--scope user|machine] [--prefix DIR] [--config-dir DIR] [--units-dir DIR]\n  Stop the farmd tray (and machine service when --scope machine) and remove\n  installed farmd files, config, and autostart entries. Prints JSON listing\n  every path removed.\n",
-        "machine-service" => "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n",
+        "machine-service" => "farmd machine-service --client-config FILE [--endpoint-file FILE] [--listen 127.0.0.1:0] [--foreground] [--manage-wsl-priority]\n  Run the machine-wide client bridge service for an all-users Windows install.\n  Owns the admin/SYSTEM-only farm credential (client.token), serves an\n  authenticated loopback bridge to each signed-in user's tray and dashboard,\n  and aggregates presence signals across all active interactive sessions.\n  --manage-wsl-priority opts the elevated SCM service into WSL VM priority\n  changes. The standard install leaves this off.\n",
         "accept-cache" => "farmd accept-cache --journal FILE --slot DIR --store DIR\n  The accepting half of a wrkslots cache custody transfer, and the\n  proof that transfer deletes on. It reads the journal strictly (at\n  most 64 KiB, the v1 shape, a 64-hex hash, state staged or\n  accepted), checks the journal against the slot and store you\n  pinned here, and re-hashes both the current slot and\n  STORE/objects/<sha256> before it accepts anything. Proving the\n  destination alone wouldn't do, because a stale journal over a\n  recreated slot still has its old destination hashing correctly;\n  that case refuses as cache-custody-stale-journal, and a\n  destination that doesn't match refuses as cache-not-proved. The\n  journal, slot and store can't overlap, symlinks hash as symlinks\n  and never get followed, and unreadable or special files refuse\n  instead of vanishing. On success it prints the\n  farmd/cache-custody-acceptance/v1 JSON carrying exactly the hash,\n  bytes, slot and store it proved; exit 1 is every refusal, on\n  stderr. Acceptance serves nothing: no job mounts the tree and\n  nothing claims it's warm. Example:\n    farmd accept-cache --journal custody.json --slot /srv/slots/a/cache \\\n      --store /srv/cache-custody\n  See farmd userguide, Cache custody.\n",
         _ => return None,
     })
@@ -2411,7 +2411,7 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
     let o = parse_opts(
         rest,
         &["client-config", "endpoint-file", "listen"],
-        &["foreground"],
+        &["foreground", "manage-wsl-priority"],
     )?;
     let default_cfg =
         machine_service_config_path(Path::new(&machine_install_defaults().config_dir));
@@ -2518,6 +2518,7 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
         let ctrl_c = control_path.clone();
         let ep_c = endpoint_path.clone();
         let f_c = fetcher.clone();
+        let manage_wsl_priority = o.flag("manage-wsl-priority");
         return crate::win32::run_windows_service_main(
             crate::machine_service::WINDOWS_SERVICE_NAME,
             move |stop| {
@@ -2528,7 +2529,9 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
                     f_c,
                     jobs,
                     stop,
-                    crate::win32::is_process_elevated(),
+                    crate::machine_service::BridgePresence::machine(
+                        manage_wsl_priority && crate::win32::is_process_elevated(),
+                    ),
                 )
             },
         );
@@ -2541,7 +2544,7 @@ fn machine_service_cli(rest: &[String]) -> Result<(), String> {
         fetcher,
         jobs,
         stop,
-        false,
+        crate::machine_service::BridgePresence::machine(false),
     )
 }
 
