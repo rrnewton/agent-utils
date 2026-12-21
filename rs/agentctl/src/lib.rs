@@ -88,6 +88,8 @@ pub(crate) mod unit_cleanup;
 pub mod units;
 pub mod unknown_harness;
 pub mod work_state;
+#[path = "../../wrkslotsd/src/yamlconfig.rs"]
+pub(crate) mod yamlconfig;
 
 /// Reference for the canonical command and its supported adapters.
 pub const USER_GUIDE: &str = include_str!("embedded_userguide.md");

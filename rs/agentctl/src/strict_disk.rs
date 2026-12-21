@@ -98,16 +98,12 @@ pub(crate) fn gate_creation(
     // requires a current wrkslots at all.
     let declared = std::fs::read_to_string(project.join(".wrkslots.yml"))
         .map_err(|e| fail(format!("strict disk mode couldn't be checked: {e}")))?;
-    let top_level = declared.lines().any(|line| {
-        let line = line.trim_end();
-        !line.starts_with([' ', '\t', '#'])
-            && line
-                .trim_start_matches(['"', '\''])
-                .starts_with("strict_disk")
-    }) || (declared.trim_start().starts_with('{')
-        && declared.contains("strict_disk"));
-    if !top_level {
-        return Ok(None);
+    let (document, _) = crate::yamlconfig::load_document(&declared)
+        .map_err(|e| fail(format!("strict disk mode couldn't be checked: {e}")))?;
+    match document.get("strict_disk") {
+        None | Some(serde_json::Value::Bool(false)) => return Ok(None),
+        Some(serde_json::Value::Bool(true)) => {}
+        _ => return Err(fail("strict_disk isn't a boolean")),
     }
     let state = ask_wrkslots_check(registry, &project, None, true)?;
     match state.get("strict_disk") {
