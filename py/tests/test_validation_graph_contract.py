@@ -3406,14 +3406,17 @@ def test_node22_runtime_skip_names_the_graphs_setup_steps(
     namespaces both setup steps, so an offline host got a red gate."""
     validate = _validate_module()
     steps, whole = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
-    setup = {t for t in whole if t.endswith(".setup.node22")}
-    assert setup >= {"timeline.setup.node22", "vibe-talk.setup.node22"}
-    assert all("provision-node22" in str(steps[t]["cmd"]) for t in setup)
+    # Every step that provisions Node, farmd's inline one included.
+    setup = {t for t in whole if "provision-node22" in str(steps[t]["cmd"])}
+    assert setup >= {"timeline.setup.node22", "vibe-talk.setup.node22",
+                     "rust.farmd.dashboard-js"}
 
     def fake(provision_rc: int, node: str) -> object:
         def run(command: list[str], **kw: object) -> object:
             if "provision-node22" in command[0]:
-                assert kw["timeout"] == 2400 and isinstance(kw["env"], dict)
+                assert kw["timeout"] == max(
+                    int(str(steps[t]["timeout"])) for t in setup)
+                assert isinstance(kw["env"], dict)
                 return validate.subprocess.CompletedProcess(
                     command, provision_rc, "", "download failed" if provision_rc else "")
             return validate.subprocess.CompletedProcess(command, 0, node, "")
@@ -3459,12 +3462,53 @@ def test_run_emits_node_skips_with_the_graph_environment(
         return validate.subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(validate.subprocess, "run", fake)
-    tags = ["timeline.setup.node22", "vibe-talk.setup.node22"]
     assert validate.run(frozenset(), frozenset(), all_contract=False,
                         host={"AGENT_UTILS_NODE_DIST_URL": "https://mirror.invalid/dist"},
-                        gate_exclusive_phases=(tags, [])) == 0
-    provision = next(kw for c, kw in seen if "provision-node22" in c[0])
-    assert provision["env"]["AGENT_UTILS_NODE_DIST_URL"] == "https://mirror.invalid/dist"  # type: ignore[index]
-    dagrun = next(c for c, _kw in seen if c[0].endswith("dagrun"))
-    skips = [dagrun[i + 1] for i, x in enumerate(dagrun) if x == "--skip"]
-    assert {s.split("=", 1)[0] for s in skips} == set(tags)
+                        gate_exclusive_phases=(["timeline.setup.node22"],
+                                               ["rust.farmd.dashboard-js"])) == 0
+    provisions = [kw for c, kw in seen if "provision-node22" in c[0]]
+    assert len(provisions) == 1  # both phases share the attempt
+    assert provisions[0]["env"]["AGENT_UTILS_NODE_DIST_URL"] == "https://mirror.invalid/dist"  # type: ignore[index]
+    commands = [c for c, _kw in seen if any(x.endswith("dagrun") for x in c)]
+    assert len(commands) == 2
+    for command, tag in zip(commands, ("timeline.setup.node22",
+                                       "rust.farmd.dashboard-js"), strict=True):
+        skips = [command[i + 1] for i, x in enumerate(command) if x == "--skip"]
+        assert {s.split("=", 1)[0] for s in skips} == {tag}
+
+
+def test_the_chat_skill_runs_the_rust_test_that_reads_it(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2762: hygiene reads every skill, and one Rust test reads this one
+    at runtime, so that file names the test rather than a whole lane."""
+    assert "skills/agentctl-chat/SKILL.md" in (
+        REPO_ROOT / "rs/agentctl/src/cli.rs").read_text()
+    validate = _validate_module()
+    monkeypatch.setattr(validate, "changed_paths",
+                        lambda _b: ["skills/agentctl-chat/SKILL.md"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert "rust.agentctl.test" in chosen
+    assert not any(tag.startswith("vibe-talk.") for tag in chosen)
+
+
+def test_rust_only_runs_its_check_not_everything(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    for path in ("validation/rust-only/smoke.sh",
+                 "validation/rust-only/fixtures/dag.json",
+                 "validation/rust-only/Containerfile"):
+        groups, _b, _c, _cb = validate.selection_for([path])
+        assert set(groups) == {"hygiene", "rust"}, path
+    monkeypatch.setattr(validate, "changed_paths",
+                        lambda _b: ["validation/rust-only/smoke.sh"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert "rust.rust-only.check" in chosen
+    assert not any(tag.startswith("vibe-talk.") for tag in chosen)
