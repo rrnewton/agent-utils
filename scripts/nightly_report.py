@@ -204,12 +204,19 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
     owed=set(); passed=set(); ok=True
     files=records.get("files")
     inventory={str(x.get("path")):x for x in files if isinstance(x,dict)} if isinstance(files,list) else {}
-    for path in sorted((root/"cross-coverage").glob("*.json")) if (root/"cross-coverage").is_dir() else []:
-        rel=path.relative_to(root).as_posix(); item=inventory.get(rel)
+    listed={k for k in inventory if k.startswith("cross-coverage/")}
+    disk={p.relative_to(root).as_posix() for p in (root/"cross-coverage").glob("*.json")} if (root/"cross-coverage").is_dir() else set()
+    if listed != disk: ok=False
+    for rel in sorted(listed & disk):
+        path=root/rel
+        item=inventory.get(rel)
         if not isinstance(item,dict) or item.get("sha256")!=hashlib.sha256(path.read_bytes()).hexdigest(): ok=False; continue
-        x=_read_json(path); tool=str(x.get("tool"))
+        try: x=json.loads(path.read_text())
+        except Exception: ok=False; continue
+        if not isinstance(x,dict) or not isinstance(x.get("tool"),str): ok=False; continue
+        tool=x["tool"]
         skipped=x.get("skipped",[])
-        for s in skipped if isinstance(skipped,list) else []:
+        for s in skipped if isinstance(skipped,list) else [None]:
             if not isinstance(s,dict) or s.get("kind") not in CROSS_KINDS: ok=False
             else: owed.add((tool,str(s.get("label")),str(s.get("kind"))))
         if x.get("verdict") in ("OK","PARTIAL"):
