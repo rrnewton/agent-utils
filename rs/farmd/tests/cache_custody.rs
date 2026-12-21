@@ -154,7 +154,7 @@ fn acceptance_proves_the_shared_vector_and_help_names_it() {
         ok && stdout.contains("cache-custody-stale-journal"),
         "{stdout}"
     );
-    let (ok, stdout, _) = run(&["--help"]);
+    let (ok, stdout, _) = run(&["adv"]);
     assert!(ok && stdout.contains("accept-cache"), "{stdout}");
     let _ = fs::remove_dir_all(&dir);
 }

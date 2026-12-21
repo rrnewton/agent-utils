@@ -31,42 +31,92 @@ socket itself, and Windows declares its few Win32 calls in the tree,
 so neither adapter brought a dependency with it.
 
 Platforms, plainly. The farm is Linux, and Windows gets the client
-only (#3105 farmd-tray-dashboard): `ping`, `submit`, `status`,
-`queue`, `cancel`, `hold`, `release`, `reorder`, `wait`, `collect`, `health`, `dashboard`, `tray`,
-`install`, and the embedded guides and help. There's no Windows
+only (#3105 farmd-tray-dashboard): the job verbs (`submit`, `status`,
+`queue`, `cancel`, `hold`, `release`, `reorder`, `wait`, `collect`),
+`health`, `dashboard`, `mode`, `config`, `install`, `uninstall`,
+`machine-service`, the embedded guides and help, and an `adv` that
+runs `ping` and `tray` and nothing else. There's no Windows
 worker and no Windows server, and those modules aren't built into
-that binary at all; `serve`, `worker`, `doctor`, `token`, `identity`,
-`governor`, `storage`, `accept-cache`, `htcondor`, `unit-templates`,
-and the hidden
-helpers refuse as `windows-client-only:`, as do an HTCondor
+that binary at all; the usage and the `adv` listing name the farm's
+own commands as absent beneath the ones that run, and calling one —
+`serve`, `worker`, `token`, `identity`, `governor`, `storage`,
+`accept-cache`, `htcondor` or `unit-templates` — refuses as
+`windows-client-only:` under either spelling. `doctor` stayed at the
+top level and the hidden helpers never moved, so those refuse the same
+way by their own names and aren't `adv` commands at all. Their help stays reachable behind that refusal, which
+prints first, because the machine that watches a farm still needs to
+read about it. An HTCondor
 `--backend-config`, a worker `--config`, and either config named in
-`client.json`. The client speaks only the reference wire over numeric
+`client.json` refuse the same way. The client speaks only the reference wire over numeric
 loopback TCP, so a farm anywhere else is an SSH forward in practice,
 and a `unix:` server refuses as `unix-socket-unsupported:` — the
 prefix matters, since health maps it to a red tray rather than a
 generic error. This doesn't add TLS, and forwarded loopback carries
-every limit the `identity` bullet below names, without the
+every limit the `adv identity` bullet below names, without the
 Unix-socket answer a shared Linux machine has. Where the rest of this
 guide describes a server, a worker, HTCondor, or a local governor,
 it's describing Linux unless it says otherwise.
 
 ## Commands and defaults
 
-`farmd --help` groups the commands this build carries by who they're for —
-submitting work, running a machine, operating a farm, and learning more —
-so a person joining a machine doesn't have to sort the token verbs out of
-the job verbs first. Nothing is tiered away behind the grouping: every
-command keeps its name at the top level, and the Windows client lists only
-a client's commands while the farm's own still refuse by name. One command
-table drives both platforms' usage, the client-only refusals, the
-subcommand lists in usage errors, and which commands have help, so those
-surfaces can't name different sets. `farmd help <command>` has each
-command's exact options.
+`farmd --help` groups the top level by who it's for — submitting work,
+running a machine, and learning more — and the top level is the two
+first days: the job verbs including `hold`, `release` and `reorder`,
+beside `install`, `uninstall`, `health`, `dashboard`, `doctor`,
+`mode`, `config`, `machine-service`, the guides and `adv`. The
+operator surface lives flat under `farmd adv <command>`, with no
+groups to guess at: `serve`, `worker`, `token`, `unit-templates`,
+`storage`, `governor`, `tray`, `ping`, `identity`, `accept-cache`
+and `htcondor`. Tray is there because the installer and the launcher
+are what start it, while the machine's owner uses the icon, the
+dashboard and `mode`; what's left on the command line is inspection
+and debugging. Bare `farmd adv`, `farmd adv --help` and
+`farmd help adv` all print the same listing. One command table drives
+both platforms' usage and `adv` listing, the client-only refusals,
+the subcommand lists in usage errors, and which commands have help,
+so those surfaces can't name different sets, and an unknown command
+answers in one line — what you typed, and where the listings are —
+rather than carrying the whole usage inside its error.
+
+Every moved command keeps its old top-level spelling as a hidden
+alias, because rendered units, the portal, installers and other
+programs name binaries they didn't upgrade. The alias is byte-quiet:
+stdout never changes, a pipe or a captured stream sees exactly what
+it saw before, and a note naming the `adv` spelling goes to stderr
+only when stderr is a terminal. That's deliberate for this cycle in
+everything farmd renders or prints, too. Units, portal commands,
+installer-written launchers and templates keep the old spelling,
+since they outlive a binary upgrade or a downgrade, and the guides
+keep that spelling wherever they show machine argv — the HTCondor
+wrapper's `exec` line, unit examples, a cron line — while a command
+a person types moves to `adv`. Seeing both isn't drift; it's the
+cycle working as intended.
+
+Inside `adv`, and nowhere else, the shortest unambiguous prefix
+works, so `farmd adv tok` is `token` and `farmd help adv tok` prints
+its help. An exact name always wins over a longer sibling it
+prefixes, an ambiguous prefix lists its candidates and exits 1
+rather than guessing, and neither the top level nor a subcommand
+prefixes at all, which means `farmd adv token mi` doesn't run
+anything. Prefixes are a typing aid, so scripts, units and skills
+always spell commands in full, and these guides never show a prefix
+as if it were a name.
+
+HTCondor splits where its audience does. `farmd adv htcondor` teaches
+`attrs`, `pool-templates` and `pool-check`, the three an operator
+runs. `wrapper`, `launcher`, `launch` and `capacity-ad` are protocol
+that other programs start, so they stay off that listing, running one
+under `adv` refuses it by name, and their old argv hasn't moved at
+all — `farmd htcondor wrapper ...` in a startd config is correct, not
+stale. The command's help still documents the whole surface, since
+an operator is who installs the protocol.
 
 Help stands in command position only. `farmd --help`, `farmd <command>
 --help` with the flag immediately after the command or after a known
-subcommand (so `farmd token mint --help` works, and `-h` serves in either
-place), and `farmd help <command>` print documentation. Anywhere else the
+subcommand or alias (so `farmd adv token mint --help` and
+`farmd mode paused --help` work, and `-h` serves in either
+place), `farmd help <command>`, and `farmd help adv <command>` print
+documentation. Anywhere else the
 flag belongs to the command that's already parsing: `--label --help`
 submits a job labelled `--help`, and a `--help` late in the line, where an
 option belongs, refuses as an unknown option instead of printing help over
@@ -75,8 +125,10 @@ would have taken doesn't work; ask for the command's help on its own.
 
 ### `--json`, before the command
 
-`--json` is global, and it stands only before the command:
-`farmd --json status --job ID ...`, never after it. What it mostly buys is
+`--json` is global, and it stands only before the command, which now
+means before `adv` where there's one:
+`farmd --json status --job ID ...` and `farmd --json adv token list
+...`, never after either word. What it mostly buys is
 a failure you don't have to parse prose for. Under `--json`, a usage error
 or a runtime failure prints exactly one JSON document on stdout —
 
@@ -85,18 +137,21 @@ or a runtime failure prints exactly one JSON document on stdout —
 ```
 
 — with the same message still on stderr. `command` names the command that
-failed, and it's `null` where there wasn't one, as with a bare
-`farmd --json`. Exit codes don't change: an error is 1, `health` keeps 0,
+failed by its canonical bare name once the command word resolves, so
+an operator command reads `"token"` whether the caller spelled the
+`adv` form, a prefix, or the old alias, and it's `null` where there
+wasn't one, as with a bare `farmd --json`. Exit codes don't change: an error is 1, `health` keeps 0,
 2 and 3 for its verdicts with a usage error still 1, and the HTCondor
 wrapper's retry bit isn't part of this at all. Without `--json`, errors
 stay where they were, on stderr alone.
 
 Success output changes only where it was text. A command that already
-printed JSON — the job verbs, `health`, `token mint-pairing`, and their
+printed JSON — the job verbs, `health`, `adv token mint-pairing`, and their
 kin — prints the same document byte for byte, so `--json` is something you
 add for the error form rather than a second shape to learn. `--version`
-answers `farmd/version/v1`, and `identity`, `token list`, `token revoke`,
-`token bind-worker-view`, `doctor` and `storage audit` answer one
+answers `farmd/version/v1`, and `adv identity`, `adv token list`,
+`adv token revoke`, `adv token bind-worker-view`, `doctor` and
+`adv storage audit` answer one
 versioned document each (`farmd/identity/v1`, `token-list/v1`,
 `token-revoke/v1`, `token-bind-worker-view/v1`, `doctor/v1`,
 `storage-audit/v1`), carrying what their text carried. One document means one, including where farmd prints and
@@ -108,22 +163,25 @@ than a second document trailing the first.
 Some commands haven't got a JSON form, and each one refuses `--json` before
 it does anything, with the refusal itself as the `farmd/error/v1` document:
 
-- **Documents** — `quickstart`, `userguide`, `help`, and `--json --help`
-  with them. Prose is the answer, and wrapping it in a string would help
-  nobody.
-- **Things that run until they're stopped** — `serve`, `worker`,
-  `dashboard`, `tray` and `machine-service`. There's no one answer to
+- **Documents** — `quickstart`, `userguide`, `help`, `--json --help`,
+  and a bare `farmd --json adv`, whose listing is prose like the rest.
+  The commands under `adv` answer `--json` exactly as they did at the
+  top level, so the flag isn't lost by the move. Prose is the answer,
+  and wrapping it in a string would help nobody.
+- **Things that run until they're stopped** — `adv serve`, `adv worker`,
+  `dashboard`, `adv tray` and `machine-service`. There's no one answer to
   print at the end, and `health` is the bounded JSON read of the state
   they hold; the tray's own `--once` and `--stream` keep the output they
   already had, without the global flag.
-- **Another system's documents** — `unit-templates`, which prints systemd
-  units, and `htcondor`, whose surface is mostly class advertisements,
+- **Another system's documents** — `adv unit-templates`, which prints
+  systemd units, and `adv htcondor`, whose surface is mostly class
+  advertisements,
   pool templates, and a wrapper and launcher that other programs start.
 - **The installer wizard** — `install gui`, `--yes` included. It serves
   a page and can print more than one line, one of which may carry a
   single-use installer URL, so there's no one document to promise.
   `install plan`, `apply` and `status` already answer JSON.
-- **A secret shown once** — `token mint`. A minted token prints in plain
+- **A secret shown once** — `adv token mint`. A minted token prints in plain
   form to the one file you're putting it in, and it doesn't acquire a
   second machine-readable copy of itself here. The refusal lands before
   the mint, so a refused call mints nothing and leaves the ID free.
@@ -134,7 +192,40 @@ A refusal isn't a partial run. Nothing is minted or started, and nothing
 prints beyond the one error document, so a script can try `--json` and
 read the answer instead of guessing which commands take it.
 
-- `token mint --state DIR --id ID --role submitter|worker|admin` prints a
+### Mode aliases, and the environment variables you may set
+
+`farmd mode` stays at the top level, and its pause aliases are in the
+command table now rather than living only in a match arm, which is
+why help works after them. `paused` is `pause forever`, `pause-1h`
+is `pause 1h`, and `pause-4h` is `pause 4h`. A duration after
+`pause` also reads `indefinite` beside `forever`, `60m` or `60`
+beside `1h`, and `240m` or `240` beside `4h`; bare `pause` is
+indefinite, and `full [--now]`, `light` and `resume` haven't
+changed. The help and these guides teach the canonical spellings,
+because an alias a script depends on is an alias nobody can retire.
+
+Two `FARMD_*` variables are yours to set, and each is named in the
+help of the commands that read it. `FARMD_UPDATE_CHECK_SECS` is the
+self-update check interval in seconds, 10800 (three hours) by
+default, with a value that isn't a positive number falling back to
+that default; the worker, the tray and `machine-service` read it
+where auto-update is on. `FARMD_WSLCONFIG` names the `.wslconfig`
+file on Linux, where `farmd config` would otherwise search a
+readable Windows profile and might find none, or find the wrong one.
+Two operator switches keep the treatment they already had:
+`FARMD_SCOPED_GPU_DUTY=1` opts a delegated Linux host worker into
+cgroup-only GPU duty cycle — freeze and thaw only worker-owned job
+cgroups, with a pause error or a failed or timed-out job disabling
+the limiter, persisting the reason and withdrawing the advertised
+fractional compute cap — and `FARMD_GOVERNED_CONDOR_PROOF=disposable`
+is the gate for the disposable HTCondor placement proof in
+HTCONDOR.md, not evidence and not a way to lift a refusal. Every
+other `FARMD_*` name is an internal seam — a scope, leaf, custody or
+spawn-risk channel between farmd processes, values farmd injects
+into jobs, compile-time source stamps, or a test seam — so setting
+one by hand is unsupported, and none of them appears in help.
+
+- `adv token mint --state DIR --id ID --role submitter|worker|admin` prints a
   256-bit token once and stores only its SHA-256 in `DIR/tokens/<id>.json`.
   Clients read tokens from a private `--token-file`, never argv. On
   Linux private means mode 600, and a wider mode refuses as
@@ -161,10 +252,10 @@ read the answer instead of guessing which commands take it.
   Those paths are the Linux layout; a Windows token wants the same
   treatment somewhere local and unsynced under the profile, with its
   DACL doing the work the mode does here.
-  `token revoke --state DIR --id ID` revokes a token (records reload per
+  `adv token revoke --state DIR --id ID` revokes a token (records reload per
   transaction). Refusals name themselves: `missing-token`,
   `bad-token`, `wrong-role`, `not-your-job`.
-- `identity --state DIR` prints the server's Ed25519 public key, creating
+- `adv identity --state DIR` prints the server's Ed25519 public key, creating
   the mode-600 private identity on first use. Every client pins it with
   `--server-key HEX` (required): each connection opens with a fresh client
   nonce the server signs, verified before any token or command is sent, so
@@ -182,7 +273,7 @@ read the answer instead of guessing which commands take it.
   can still deny service at the tunnel endpoint and use the signing
   oracle. If remote users can reach the origin, tunnel use waits for SSH
   forced-command stdio or TLS, which is also the durable fix.
-- `serve --state DIR` listens on `127.0.0.1:7411` by default.
+- `adv serve --state DIR` listens on `127.0.0.1:7411` by default.
   `--listen` also accepts a numeric loopback address or `unix:/abs/path`;
   any other address refuses, a non-loopback one as `non-loopback-listen`.
   Options, with defaults:
@@ -208,7 +299,7 @@ read the answer instead of guessing which commands take it.
   mode 0700 and a wider existing one refuses as `state-permissions`. Port 0 picks a free port; one JSON
   line naming the address is printed. A corrupt live record refuses start
   by name, and one flock keeps a second server off the same state.
-- `worker --config FILE` takes strict JSON (unknown fields refuse):
+- `adv worker --config FILE` takes strict JSON (unknown fields refuse):
   `state_dir`, `slots`, `cpus`, `memory_bytes`, `disk_bytes`, `labels`,
   `veto_file`, `allowed_submitters` (empty means any authenticated
   submitter), `poll_ms` (500), `renew_ms`
@@ -271,7 +362,7 @@ read the answer instead of guessing which commands take it.
   there is no compiler-cache line (farmd has no store in version 1)
   and no environment line (doctor's environment is not the unit's).
   Bare `doctor` is unchanged.
-- `storage audit [--state DIR] [--config FILE]` sizes whichever roles
+- `adv storage audit [--state DIR] [--config FILE]` sizes whichever roles
   are named, at least one, in bounded read-only walks: reference-server
   jobs, workers, tokens, blobs, logs, and staging, with blob inputs,
   outputs, both, and unreferenced split from the job records that pass
@@ -299,7 +390,8 @@ read the answer instead of guessing which commands take it.
   there, so a coordinator's `logs/` can't read as its total. The audit
   never walks a Podman store and never reads token, identity, or
   credential content, though a token kept inside `state_dir` can appear by
-  name like any other entry. The server bulk quota is a `serve` argument
+  name like any other entry. The server bulk quota is an `adv serve`
+  argument
   rather than state, so the audit doesn't guess it, and findings never
   fail it.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
@@ -359,7 +451,7 @@ read the answer instead of guessing which commands take it.
 - `dashboard [--listen 127.0.0.1:0] [--config FILE]` serves a read-only
   loopback page from one health snapshot, behind a per-process token in the
   printed URL; `--fixture FILE` replays a saved snapshot under a banner.
-  A bare `tray` runs the tray — StatusNotifierItem on Linux, the
+  A bare `adv tray` runs the tray — StatusNotifierItem on Linux, the
   notification area on Windows — red when the backend doesn't answer,
   while `--once` prints the typed state and `--stream` polls it as JSON
   lines. `install plan|apply|status|gui --request FILE|-` installs the
@@ -372,7 +464,7 @@ read the answer instead of guessing which commands take it.
   all; a worker acts only on its current fenced attempt.
 
 A farm administrator can associate a desktop client with its worker using
-`farmd token bind-worker-view --state DIR --id CLIENT --worker WORKER`.
+`farmd adv token bind-worker-view --state DIR --id CLIENT --worker WORKER`.
 A registered client can then see the labels, profiles, CPU allocations and
 progress of running jobs on its associated worker. The grant covers job
 metadata. Access to job logs and artifacts still follows the job credential.
@@ -1426,7 +1518,7 @@ never (fails closed at the floor), and TTY atime can be polluted by
 automation. `file` (JSON `{"state":"present|idle|absent","idle_secs":N}`,
 stale past `probe_max_age_secs`, default 10) and `command` (argv, no
 shell, bounded) probes are the escape for X11/Wayland/editor helpers;
-`/dev/input` is not used. `farmd governor probe|status --config FILE`
+`/dev/input` is not used. `farmd adv governor probe|status --config FILE`
 shows one observation or the published `governor.json` with staleness.
 
 Enforcement is a delegated cgroup v2 scope (`systemd-run --user --scope
@@ -1620,14 +1712,20 @@ own socket, the path itself locked and probed so a live server is never
 clobbered and only a refused connect unlinks a stale socket, connect
 under the caller's deadline, a regular file refused). SSH stream-local forwarding of that socket exposes no loopback
 port another local user could squat or relay, which is the shared-box
-trial shape; see OPERATIONS.md. `ping` proves connectivity for any role
-without claiming, `token list|revoke` operate under the transaction lock
-(revocation does not stop a running attempt — drain first), and
-`unit-templates` prints systemd user units without installing anything;
-its token default is `%h/.local/state/farmd/credentials/worker.token`
+trial shape; see OPERATIONS.md. `adv ping` proves connectivity for any
+role without claiming, `adv token list|revoke` operate under the
+transaction lock (revocation does not stop a running attempt — drain
+first), and `adv unit-templates` prints systemd user units without
+installing anything; its token default is
+`%h/.local/state/farmd/credentials/worker.token`
 (the non-secret config stays `%h/.config/farmd/worker.json`), and the
 start limits sit in `[Unit]`, where systemd reads them — 10 starts in
-60 s for server and worker, none for the tunnel. Installed units do
+60 s for server and worker, none for the tunnel. The printed units
+still spell `farmd serve` and `farmd worker` for this cycle, on
+purpose, because an installed unit outlives the binary it was
+rendered against and the hidden alias is what carries it; don't
+"fix" one by hand and then wonder what a downgrade does with it.
+Installed units do
 not update themselves; re-render and `systemctl --user daemon-reload`.
 Claim errors back off to 30 s with one log line per streak.
 
@@ -1840,7 +1938,7 @@ it's also how you look at a snapshot somebody sent you. The replay forces its
 source to `fixture` whatever the file claims, reads at most 4 MiB, and refuses
 collections or strings past what a snapshot can carry.
 
-`farmd tray --once` prints the typed `farmd/tray/v1` state one snapshot
+`farmd adv tray --once` prints the typed `farmd/tray/v1` state one snapshot
 draws: the icon word, a colour, health's own summary as the tooltip, and a
 menu whose default entry is "Open dashboard", beside "Refresh" and "Quit
 tray". Red means the backend didn't answer. Degraded is amber, because
@@ -1850,7 +1948,7 @@ URL or a token, and nothing in it mutates the farm — quitting the tray stops
 no worker. It takes health's options, `--config` included on Linux for the local
 governor, and probes no storage tier, since a tray state shows none and a hung
 mount shouldn't delay a red tray. Exit is 0 whenever a state prints, red
-included; a script reads the colour from the JSON. `tray --stream
+included; a script reads the colour from the JSON. `adv tray --stream
 [--polls N]` prints one JSON line per real health poll — the snapshot
 and the state drawn from it, so a click can't open a story the icon
 didn't tell — with the five-second floor and backoff inside farmd
@@ -1859,7 +1957,7 @@ not a dead stream, and a fixture polls without waiting. A platform
 with neither adapter still refuses by name rather than starting and
 drawing nothing.
 
-Without `--once` or `--stream`, `farmd tray` polls and draws the whole
+Without `--once` or `--stream`, `farmd adv tray` polls and draws the whole
 state every time rather than a diff, because a tray that missed a
 transition should still be right. Actions happen at click time while
 the floor governs fetches, which is why "Refresh" can't make a fetch
@@ -2060,7 +2158,11 @@ Autostart on Linux is a `farmd-tray.service` user unit in
 `units_dir` plus its link under `graphical-session.target.wants`.
 The unit is `PartOf` the graphical session, restarts on failure with
 start limits where systemd reads them, and runs `tray
---client-config` against the installed binary and config. Windows
+--client-config` against the installed binary and config. That old
+spelling is machine argv and it stays for this cycle, in the unit and
+in the Windows launcher alike, since installer-written files outlive
+a downgrade while the hidden alias carries them either way; a person
+starting a tray by hand types `farmd adv tray`. Windows
 has two ordinary files standing where the unit and link stood: a
 managed `farmd-tray.cmd` launcher in the config directory, and a
 Startup stub of the same name in `units_dir` that does nothing but
@@ -2169,9 +2271,11 @@ workers and named in its always-present `ambiguous_nodes`; that is a
 filter, not authentication, and it never blocks a submit: while any
 listed node is ambiguous the static fit refusal is suspended, so a job
 that fits nowhere queues rather than refusing by name.
-`farmd htcondor attrs --config WORKER.json --node NODE` prints startd
+`farmd adv htcondor attrs --config WORKER.json --node NODE` prints startd
 attributes; `farmd htcondor wrapper` is the execute box's
-`USER_JOB_WRAPPER`, ignoring the transferred executable and running
+`USER_JOB_WRAPPER` — protocol, so the spelling hasn't moved and
+running it under `adv` refuses — ignoring the transferred executable
+and running
 only a locally configured profile. Outputs arrive as one quarantined
 upload through schedd transfer and are verified before CAS promotion;
 no execute box writes the store.
@@ -2185,7 +2289,7 @@ job's `Requirements`, the classification in the startd's `START`, and
 the wrapper rechecks both. A reference worker with no tier takes only
 undecided work, so either change alone fails closed.
 
-`farmd htcondor pool-templates --config POOL.json` prints a standing
+`farmd adv htcondor pool-templates --config POOL.json` prints a standing
 pool from one inventory and installs nothing: partitionable primary
 and backfill slots with absolute disk, fixed shared ports outside the
 ephemeral range, classic CCB, one scoped token per node with
@@ -2195,8 +2299,11 @@ config. The host launcher bounds one attempt per scratch, the slots
 in flight, and aggregate declared CPU, memory, and disk, and it runs
 Podman work only, and a slow thread in it publishes each profile's
 hermetic manifest claim, or the reason it has none, for the capacity
-cron to advertise; nothing matches on a claim yet.
-`farmd htcondor pool-check --backend-config FILE`
+cron to advertise; nothing matches on a claim yet. Everything the
+templates render keeps the old spelling for this cycle, and the
+wrapper, launcher and cron ad inside them are protocol that doesn't
+move at all.
+`farmd adv htcondor pool-check --backend-config FILE`
 then says what the ads actually show — ready, not-ready with reasons,
 ambiguous, or missing — because a node whose shared port never bound
 still advertises, without an address; `queue` names those nodes in
@@ -2220,7 +2327,7 @@ reference farm running through every step, is in
 ai_docs/plans/2026-12-16-farm-ci-htcondor-replan.md.
 ## Cache custody
 
-`farmd accept-cache --journal FILE --slot DIR --store DIR` proves one
+`farmd adv accept-cache --journal FILE --slot DIR --store DIR` proves one
 wrkslots cache custody transfer, and it's the proof that transfer
 deletes on. The command reads the journal strictly, checks it against
 the slot and explicit custody store you pinned, and re-hashes both
@@ -2231,7 +2338,9 @@ destination hashing correctly; that refuses as
 refuses as `cache-not-proved`. The tree identity carries raw path
 bytes, kinds, modes, modification times, lengths, contents and
 symlink targets, with unreadable and special files refusing instead
-of vanishing, and Python and farmd pin it to one shared vector.
+of vanishing, and Python and farmd pin it to one shared vector. The
+wrkslots caller runs an operator-named binary and keeps spelling the
+old top-level form this cycle, which the byte-quiet alias carries.
 
 Acceptance doesn't serve anything. The custody core isn't wired to
 slot reclaim or to a live compiler-cache store, no job mounts the
