@@ -108,9 +108,15 @@ _COMMON_DOC_TERMS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unrelated project", re.compile(r"\b(?:DeepScry|Hermit)\b", re.IGNORECASE)),
     ("source-tree docs path", re.compile(r"common/docs/", re.IGNORECASE)),
     ("source-tree script", re.compile(r"scripts/embed_userguides\.py", re.IGNORECASE)),
+    # scripts/git-hooks and scripts/setup-hooks.sh don't exist in this tree:
+    # they're paths inside the user's own repository, which the guides that
+    # document those defaults have to name. See check_python_packages.py.
     (
         "source-tree path",
-        re.compile(r"(?:^|[ (`])(?:py|rs|scripts|cross)/", re.IGNORECASE | re.MULTILINE),
+        re.compile(
+            r"(?:^|[ (`])(?:py/|rs/|cross/|scripts/(?!(?:setup-hooks\.sh|git-hooks)(?![\w-])))",
+            re.IGNORECASE | re.MULTILINE,
+        ),
     ),
     ("unexpanded template syntax", re.compile(r"\{\{|\}\}")),
     (
