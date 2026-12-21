@@ -50,7 +50,9 @@ document lists come from `common/docs/` and the package trees. A Python
 helper under a skill already selects the Python lane, whose label includes
 package-contract.
 
-Hygiene's repository-wide name scan is the check that really reads skill
-prose, and it runs on every change. Adding package-contract to every skill
+Hygiene's repository-wide name scan reads every skill's prose, and one
+Rust test reads `skills/agentctl-chat/SKILL.md` at runtime. That file now
+names `rust.agentctl.test` exactly, which is the causal version of the
+coverage this issue wanted. Adding package-contract to every skill
 would make a local plan run a check the change can't affect, then make the
 gate run that same check twice, so selection stays causal instead.
