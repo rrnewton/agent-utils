@@ -1629,6 +1629,7 @@ def test_each_verdict_leaves_a_record_naming_the_node_that_ran_it(
             {"label": "boxed", "kind": "boxing", "reason": "no box", "allowed": True},
             {"label": "pinned", "kind": "hard-cpuset", "reason": "refused", "allowed": False},
         ],
+        "passed": ["ran"],
     }
 
 
@@ -1688,7 +1689,8 @@ def test_validate_summarises_only_records_that_skipped(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    lines, skipped, unreadable, missing, by_kind, measured, obligations, passed = validate.cross_coverage_report(
+    (lines, skipped, unreadable, missing, by_kind, measured, obligations, passed,
+     recorded, problems) = validate.cross_coverage_report(
         tmp_path,
         [
             "cross.tick-hub.differential",
@@ -1701,14 +1703,21 @@ def test_validate_summarises_only_records_that_skipped(tmp_path: Path) -> None:
     assert measured == ()
     assert by_kind == (("boxing", 1), ("delegated-live-scope", 2), ("malformed", 1))
     assert unreadable == 3  # truncated, wrong shape, mixed malformed
-    assert missing == []
-    assert len(lines) == 5
+    # A malformed record satisfies no node and carries no labels, so the
+    # valid partial's obligations are the only ones that travel.
+    assert missing == ["cross.dagrun.differential"]
+    assert obligations == (("cpuset-alloc", "run:signal-status", "delegated-live-scope"),
+                           ("cpuset-alloc", "interop:py-then-rs", "delegated-live-scope"))
+    assert passed == () and problems == ()
+    assert recorded == ("cross.dagrun.cpuset-differential", "cross.tick-hub.differential")
+    assert len(lines) == 6
     assert lines[0] == (
         "  cross.dagrun.cpuset-differential (cpuset-alloc, PARTIAL): 53 check(s) ran; 2 skipped "
         "[delegated-live-scope 2]: run:signal-status, interop:py-then-rs"
     )
     assert lines[1].startswith("  unreadable cross coverage record truncated.json:")
-    assert lines[2] == "  malformed cross coverage record wrong-shape.json: []"
+    assert lines[2] == "  malformed cross coverage record wrong-shape.json: not an object"
+    assert lines[3] == "  malformed cross coverage record zz-mixed.json: bad skipped"
     assert lines[4] == (
         "  cross.dagrun.differential (dagrun, PARTIAL): 17 check(s) ran; 2 skipped "
         "[boxing 1, malformed 1]: profile-timeseries, 'not-a-dict'"
@@ -2781,3 +2790,29 @@ def test_missing_executable_gets_a_scratch_ledger(
         isinstance(env, dict) and "cpuset-cross-" in str(env.get("DAGRUN_CORE_LEDGER"))
         for env in popens
     ), popens
+
+
+def test_cross_constants_match_the_producers() -> None:
+    """The reader's kinds, tools and verdicts can't drift from differential."""
+    import ast
+    validate = _validate()
+    def literal(path: Path, name: str) -> object:
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                    and node.target.id == name and node.value is not None:
+                return ast.literal_eval(node.value) if name != "SKIP_KINDS" else {
+                    key.value for key in node.value.keys if isinstance(key, ast.Constant)}  # type: ignore[attr-defined]
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                return ast.literal_eval(node.value)
+        raise AssertionError(name)
+    cross = REPO_ROOT / "cross"
+    kinds = literal(cross / "differential.py", "SKIP_KINDS") | literal(cross / "herdr_differential.py", "SKIP_KINDS")  # type: ignore[operator]
+    assert validate.CROSS_SKIP_KINDS == kinds
+    assert validate.CROSS_TOOLS == literal(cross / "differential.py", "DIFFERENTIAL_TOOLS")
+    assert validate.CROSS_VERDICTS == literal(cross / "differential.py", "COVERAGE_VERDICTS")
+    # A list kind is malformed evidence, never a validate traceback.
+    assert validate._cross_record_problem(
+        {"tool": "dagrun", "verdict": "PARTIAL",
+         "skipped": [{"label": "box", "kind": ["boxing"]}]},
+        bound=False, planned=None, expected_tools=None) == "kind"
