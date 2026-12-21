@@ -246,6 +246,10 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # Two graph steps invoke its targets (see PATH_STEPS); the focused
     # workflow triggers on the whole directory and runs container-smoke.
     ("vibe-talk/Makefile", frozenset()),
+    # No graph step builds the image. The focused workflow triggers on
+    # the directory, builds it and runs container-smoke, so the suite
+    # wasn't proving a Containerfile edit locally either.
+    ("vibe-talk/Containerfile", frozenset()),
     ("vibe-talk/", frozenset({VIBE_TALK})),
     # The root container-context filter exists only for the vibe-talk image build.
     (".dockerignore", frozenset({VIBE_TALK})),
