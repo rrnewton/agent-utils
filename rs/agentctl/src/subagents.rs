@@ -74,6 +74,7 @@ pub(crate) use control::{
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};
+pub(crate) use headless::slot_manager_for_record;
 pub use headless::{
     headless_refusal, HeadlessApprovals, HeadlessStart, TakeoverOptions, TurnoverOptions,
 };

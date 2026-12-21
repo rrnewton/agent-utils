@@ -10,6 +10,7 @@ use crate::headless::adapter::HarnessAdapter as _;
 use crate::headless::{self as hl, claude, control as hcontrol, events, wrapper};
 
 mod slot;
+pub(crate) use slot::slot_manager_for_record;
 mod takeover;
 mod turnover;
 pub use takeover::TakeoverOptions;

@@ -10,9 +10,11 @@
 //! 2. Replay this epoch's recorded report when it already says the restore completed. The
 //!    epoch is the kernel boot plus the user manager's identity (#1405), so a user-manager
 //!    restart in the same boot runs a real restore instead of replaying the old report.
-//! 3. Run the slot manager once per wrkslots project (`wrkslots image status` in the
-//!    restore project and in every distinct project recorded by a slotted agent), which
-//!    remounts every image-backed slot before any agent starts in one.
+//! 3. Run each lane's slot manager once per wrkslots project it covers (`wrkslots image
+//!    status` in the restore project and in every distinct project recorded by a slotted
+//!    agent, through the manager that agent's record settled on), which remounts every
+//!    image-backed slot before any agent starts in one. The Eden restart, the reboot
+//!    hold, the bind check, the transfer and the hold's release ask that same manager.
 //! 4. Wait for the Herdr server to answer. A dry run's readiness gate samples it once and
 //!    never waits for the configured interval, as it already does for the certificate;
 //!    planning against a live Herdr queries it more, but a down one is not probed again.
@@ -1793,7 +1795,10 @@ pub struct RestoreOptions {
     pub dry_run: bool,
     /// Startup deadline for each revived harness.
     pub startup_timeout: Duration,
-    /// The slot manager, when the project configures one (see `profiles.json` `wrkslots`).
+    /// The registry-wide slot manager, when the project configures one
+    /// (see `profiles.json` `wrkslots`). A fallback only: each lane's
+    /// record settles its own manager first (#3328 review), so `None`
+    /// here doesn't mean no lane has one.
     pub wrkslots: Option<PathBuf>,
     /// The Herdr binary whose `--version` the version pin checks.
     pub herdr_bin: PathBuf,
@@ -2624,10 +2629,63 @@ fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
+/// The slot manager one record settled on (#3328 review), as
+/// `slot_manager_for_record` answers it. A registry-wide option
+/// couldn't say this: a lane whose record pins the only manager
+/// there is got no remount, no reboot hold and no transfer, while
+/// a hand-edited pin has to refuse that lane alone rather than
+/// fail the restore or fall through to somebody else's manager.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SlotManager {
+    Found(PathBuf),
+    Missing,
+    Refused(String),
+}
+
+impl SlotManager {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            SlotManager::Found(path) => Some(path),
+            SlotManager::Missing | SlotManager::Refused(_) => None,
+        }
+    }
+
+    /// What makes two settlements the same manager for grouping: a
+    /// found manager by its canonical path, so a pin spelled
+    /// through a symlink doesn't remount a project its registry
+    /// manager already remounted, while each refused pin stays its
+    /// own, since its reason names its lane.
+    fn key(&self) -> String {
+        match self {
+            SlotManager::Found(path) => {
+                format!("found:{}", canonical_project(path).display())
+            }
+            SlotManager::Missing => "missing".to_owned(),
+            SlotManager::Refused(reason) => format!("refused:{reason}"),
+        }
+    }
+}
+
+/// One `wrkslots image status` check: the project and manager it
+/// ran for, beside the report row it earned. A project can carry
+/// several, one per manager its lanes settled on, and a lane's
+/// bind evidence is the check its own manager ran.
+struct SlotImageCheck {
+    project: PathBuf,
+    manager: SlotManager,
+    row: Value,
+}
+
 /// `wrkslots image status`: every wrkslots command remounts unmounted image slots on load.
-fn remount_slot_images(host: &dyn Host, wrkslots: Option<&Path>, project: &Path) -> Value {
-    let Some(wrkslots) = wrkslots else {
-        return json!({"action": "skipped", "reason": "no wrkslots configured (PATH is never consulted)"});
+fn remount_slot_images(host: &dyn Host, manager: &SlotManager, project: &Path) -> Value {
+    let wrkslots = match manager {
+        SlotManager::Found(wrkslots) => wrkslots,
+        SlotManager::Missing => {
+            return json!({"action": "skipped", "reason": "no wrkslots configured (PATH is never consulted)", "project": project, "wrkslots": Value::Null});
+        }
+        SlotManager::Refused(reason) => {
+            return json!({"action": "failed", "project": project, "wrkslots": Value::Null, "status": Value::Null, "slots": [], "mounted": [], "warnings": [], "detail": reason});
+        }
     };
     let argv = vec![
         wrkslots.display().to_string(),
@@ -2660,6 +2718,7 @@ fn remount_slot_images(host: &dyn Host, wrkslots: Option<&Path>, project: &Path)
         "action": if outcome.status == Some(0) && warnings.is_empty() { "ran" } else { "failed" },
         "command": argv,
         "project": project,
+        "wrkslots": wrkslots,
         "status": outcome.status,
         "image_backed": image_backed,
         "slots": if outcome.status == Some(0) { image_slot_entries(&outcome.stdout) } else { Vec::new() },
@@ -2694,14 +2753,69 @@ fn slot_image_projects(boxed: &[SlotAgent], restore_project: &Path) -> Vec<PathB
     projects
 }
 
-/// The `slot_images_by_project` row for one project: the remount row
-/// fields plus its `project` (the remount row already carries it).
-fn project_image_row<'a>(by_project: &'a [Value], project: &Path) -> Option<&'a Value> {
-    let wanted = canonical_project(project);
-    by_project.iter().find(|row| {
-        row["project"]
-            .as_str()
-            .is_some_and(|recorded| canonical_project(Path::new(recorded)) == wanted)
+/// Remount every covered project through every manager its lanes
+/// settled on (#2089, #3328 review), in report order: the restore
+/// project first, then the other recorded projects sorted. The
+/// registry-wide manager leads the restore project when there is
+/// one, because that project is remounted whether or not a lane
+/// records it, and a lane that settled on that same manager shares
+/// its check. A shell-only lane's pin is simply another manager
+/// here — the only one, when the registry resolved none — so its
+/// project remounts through the pin instead of reading skipped
+/// beside a slot nobody mounted. One check's failure never blocks
+/// the others.
+fn slot_image_checks(
+    host: &dyn Host,
+    boxed: &[SlotAgent],
+    restore_project: &Path,
+    registry_manager: Option<&Path>,
+) -> Vec<SlotImageCheck> {
+    let mut checks = Vec::new();
+    for (index, project) in slot_image_projects(boxed, restore_project)
+        .into_iter()
+        .enumerate()
+    {
+        let mut managers: Vec<SlotManager> = Vec::new();
+        if let Some(manager) = registry_manager.filter(|_| index == 0) {
+            managers.push(SlotManager::Found(manager.to_path_buf()));
+        }
+        for agent in boxed
+            .iter()
+            .filter(|agent| canonical_project(&agent.project) == canonical_project(&project))
+        {
+            if !managers
+                .iter()
+                .any(|manager| manager.key() == agent.manager.key())
+            {
+                managers.push(agent.manager.clone());
+            }
+        }
+        if managers.is_empty() {
+            managers.push(SlotManager::Missing);
+        }
+        for manager in managers {
+            let row = remount_slot_images(host, &manager, &project);
+            checks.push(SlotImageCheck {
+                project: project.clone(),
+                manager,
+                row,
+            });
+        }
+    }
+    checks
+}
+
+/// The image check `agent`'s own manager ran for its project, when
+/// one did. Matching the project alone would hand a shell-only lane
+/// the registry manager's evidence about a slot registry it may
+/// not even keep.
+fn agent_image_check<'a>(
+    checks: &'a [SlotImageCheck],
+    agent: &SlotAgent,
+) -> Option<&'a SlotImageCheck> {
+    checks.iter().find(|check| {
+        canonical_project(&check.project) == canonical_project(&agent.project)
+            && check.manager.key() == agent.manager.key()
     })
 }
 
@@ -2840,11 +2954,16 @@ fn parse_eden_rows(stdout: &str) -> (Vec<Value>, bool) {
 
 /// Restart the per-slot Eden daemons of this registry's own slotted agents
 /// (#1977, #2089): one `wrkslots eden restart-slot-daemons` run per
-/// covered project, naming every Eden slot of that project at once, with
-/// that project as the verb's root and working directory. The covered
-/// projects are the per-project image rows (`slot_images_by_project`:
-/// the restore project plus every distinct project recorded by a
-/// slotted agent). Launching wrkslots loads every active record, so a
+/// covered project and manager, naming every Eden slot that pair
+/// covers at once, with that project as the verb's root and working
+/// directory. The covered pairs are the image checks
+/// (`slot_images_by_project`: the restore project plus every distinct
+/// project recorded by a slotted agent, one check per manager its
+/// lanes settled on). A slot is its name, its project and its
+/// manager together here, so two projects keeping a slot under one
+/// name, or one project whose lanes pinned different managers,
+/// never merge into a run only one of them asked for. Launching
+/// wrkslots loads every active record, so a
 /// run per slot — git slots included — was pure cost before the slot
 /// holds on every boot. Slots restore can prove non-Eden itself never
 /// reach the verb: when the slot directory is derivable (see
@@ -2854,12 +2973,12 @@ fn parse_eden_rows(stdout: &str) -> (Vec<Value>, bool) {
 /// produces no invocation at all. A slot whose directory cannot be
 /// derived is passed to the verb, which classifies it. Because this verb
 /// starts processes, a slot recorded under no covered project gets a
-/// `refused` row without any invocation, and a slot whose project's
-/// image row did not run (its status call failed) is refused without an
-/// invocation for that project, while other projects restart normally.
-/// The wrkslots binary is the one already resolved for `image status`
-/// (`RestoreOptions::wrkslots`). The outer timeout scales with the
-/// slots in each run (`EDEN_PER_SLOT_TIMEOUT_SECONDS` each; the verb
+/// `refused` row without any invocation, and a slot whose own image
+/// check did not run (its status call failed) is refused without an
+/// invocation for that pair, while the others restart normally.
+/// The wrkslots binary is the one each lane settled on, its record's
+/// pin included, as the check that covers it already resolved it. The
+/// outer timeout scales with the slots in each run (`EDEN_PER_SLOT_TIMEOUT_SECONDS` each; the verb
 /// caps every call inside). Every other failure — no binary configured,
 /// a failed or unparsable verb run, an Eden slot the verb did not
 /// report — degrades to a per-slot `refused` row here and never fails
@@ -2869,59 +2988,49 @@ fn parse_eden_rows(stdout: &str) -> (Vec<Value>, bool) {
 /// `skipped` git slot is never counted as an Eden refusal.
 fn restart_eden_daemons(
     host: &dyn Host,
-    wrkslots: Option<&Path>,
     boxed: &[SlotAgent],
-    images_by_project: &[Value],
+    covered: &[SlotImageCheck],
 ) -> Vec<Value> {
     if boxed.is_empty() {
         return Vec::new();
     }
-    // Covered projects in report order, each with its image row.
-    let covered: Vec<(PathBuf, &Value)> = images_by_project
-        .iter()
-        .filter_map(|row| {
-            row["project"]
-                .as_str()
-                .map(|project| (PathBuf::from(project), row))
+    // A slot as one manager keeps it in one project. The name alone
+    // doesn't identify it once lanes can pin different managers.
+    type EdenSlot = (String, PathBuf, String);
+    let cover_for = |agent: &SlotAgent| -> Option<usize> {
+        covered.iter().position(|check| {
+            canonical_project(&check.project) == canonical_project(&agent.project)
+                && check.manager.key() == agent.manager.key()
         })
-        .collect();
-    let cover_for = |project: &Path| -> Option<&(PathBuf, &Value)> {
-        let wanted = canonical_project(project);
-        covered
-            .iter()
-            .find(|(recorded, _)| canonical_project(recorded) == wanted)
     };
-    let mut slot_agents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut slot_records: BTreeMap<String, Vec<&SlotAgent>> = BTreeMap::new();
-    let mut slot_project: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut slot_agents: BTreeMap<EdenSlot, Vec<String>> = BTreeMap::new();
+    let mut slot_records: BTreeMap<EdenSlot, Vec<&SlotAgent>> = BTreeMap::new();
     for agent in boxed {
+        let slot = (
+            agent.slot.clone(),
+            canonical_project(&agent.project),
+            agent.manager.key(),
+        );
         slot_agents
-            .entry(agent.slot.clone())
+            .entry(slot.clone())
             .or_default()
             .push(agent.name.clone());
-        slot_records
-            .entry(agent.slot.clone())
-            .or_default()
-            .push(agent);
-        slot_project
-            .entry(agent.slot.clone())
-            .or_insert_with(|| agent.project.clone());
+        slot_records.entry(slot).or_default().push(agent);
     }
     // The project each slot is settled or invoked under (its covered
     // project's recorded path, or its own recorded project when refused
     // as foreign), for the rows assembled below.
-    let mut slot_row_project: BTreeMap<String, PathBuf> = BTreeMap::new();
-    let mut settled: BTreeMap<String, Value> = BTreeMap::new();
-    let mut verb_slots: Vec<(PathBuf, Vec<String>)> = covered
-        .iter()
-        .map(|(project, _)| (project.clone(), Vec::new()))
-        .collect();
-    for (slot, agents) in &slot_agents {
-        let recorded_project = &slot_project[slot];
-        let Some((row_project, images)) = cover_for(recorded_project) else {
-            slot_row_project.insert(slot.clone(), recorded_project.clone());
+    let mut slot_row_project: BTreeMap<EdenSlot, PathBuf> = BTreeMap::new();
+    let mut settled: BTreeMap<EdenSlot, Value> = BTreeMap::new();
+    let mut verb_slots: Vec<Vec<EdenSlot>> = covered.iter().map(|_| Vec::new()).collect();
+    for (key, agents) in &slot_agents {
+        let slot = &key.0;
+        let record = slot_records[key][0];
+        let recorded_project = &record.project;
+        let Some(check) = cover_for(record) else {
+            slot_row_project.insert(key.clone(), recorded_project.clone());
             settled.insert(
-                slot.clone(),
+                key.clone(),
                 json!({
                     "slot": slot,
                     "agents": agents,
@@ -2935,14 +3044,15 @@ fn restart_eden_daemons(
             );
             continue;
         };
-        let row_project = (*row_project).clone();
-        slot_row_project.insert(slot.clone(), row_project.clone());
+        let row_project = covered[check].project.clone();
+        let images = &covered[check].row;
+        slot_row_project.insert(key.clone(), row_project.clone());
         let project_canonical = canonical_project(&row_project);
-        let has_state = eden_slot_dir(slot, &slot_records[slot], images, &project_canonical)
+        let has_state = eden_slot_dir(slot, &slot_records[key], images, &project_canonical)
             .map(|directory| directory.join(".eden-state").symlink_metadata().is_ok());
         if has_state == Some(false) {
             settled.insert(
-                slot.clone(),
+                key.clone(),
                 json!({
                     "slot": slot,
                     "checkout": null,
@@ -2956,22 +3066,28 @@ fn restart_eden_daemons(
             );
             continue;
         }
-        if wrkslots.is_none() {
+        if record.manager.path().is_none() {
+            let reason = match &record.manager {
+                SlotManager::Refused(reason) => {
+                    format!("{reason}; the slot's Eden daemon was not restarted")
+                }
+                _ => "no wrkslots configured (PATH is never consulted); the slot's Eden daemon was not restarted".to_owned(),
+            };
             settled.insert(
-                slot.clone(),
+                key.clone(),
                 json!({
                     "slot": slot,
                     "agents": agents,
                     "project": row_project,
                     "status": "refused",
-                    "reason": "no wrkslots configured (PATH is never consulted); the slot's Eden daemon was not restarted",
+                    "reason": reason,
                 }),
             );
             continue;
         }
         if images["action"].as_str() != Some("ran") {
             settled.insert(
-                slot.clone(),
+                key.clone(),
                 json!({
                     "slot": slot,
                     "agents": agents,
@@ -2986,28 +3102,32 @@ fn restart_eden_daemons(
             );
             continue;
         }
-        if let Some((_, slots)) = verb_slots
-            .iter_mut()
-            .find(|(project, _)| *project == row_project)
-        {
-            slots.push(slot.clone());
-        }
+        verb_slots[check].push(key.clone());
     }
-    let mut verb_rows: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    let mut verb_outcomes: BTreeMap<String, (Option<i32>, String)> = BTreeMap::new();
-    for (project, slots) in &verb_slots {
+    let mut verb_rows: BTreeMap<EdenSlot, Vec<Value>> = BTreeMap::new();
+    let mut verb_outcomes: BTreeMap<EdenSlot, (Option<i32>, String)> = BTreeMap::new();
+    let mut extra_rows: Vec<Value> = Vec::new();
+    for (check, slots) in covered.iter().zip(&verb_slots) {
         if slots.is_empty() {
             continue;
         }
-        let wrkslots = wrkslots.expect("verb slots imply a wrkslots binary");
+        let project = &check.project;
+        let wrkslots = check
+            .manager
+            .path()
+            .expect("verb slots imply a wrkslots binary");
         eprintln!(
             "agentctl restore: restarting Eden daemons for slots {}",
-            slots.join(", ")
+            slots
+                .iter()
+                .map(|slot| slot.0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         );
         let mut argv = wrkslots_argv(wrkslots, project, &["eden", "restart-slot-daemons"]);
         for slot in slots {
             argv.push("--slot".to_owned());
-            argv.push(slot.clone());
+            argv.push(slot.0.clone());
         }
         argv.push("--format".to_owned());
         argv.push("json".to_owned());
@@ -3040,30 +3160,37 @@ fn restart_eden_daemons(
         }
         for mut row in reported {
             let row_slot = row["slot"].as_str().unwrap_or_default().to_owned();
-            if let Some(agents) = slot_agents.get(&row_slot) {
-                row["agents"] = json!(agents);
-            }
             row["project"] = json!(project);
-            verb_rows.entry(row_slot).or_default().push(row);
+            // The verb names slots alone, and this run asked one
+            // manager about one project, so the run itself is what
+            // says which slot a row belongs to.
+            match slots.iter().find(|slot| slot.0 == row_slot) {
+                Some(key) => {
+                    row["agents"] = json!(slot_agents[key]);
+                    verb_rows.entry(key.clone()).or_default().push(row);
+                }
+                None => extra_rows.push(row),
+            }
         }
         for slot in slots {
             verb_outcomes.insert(slot.clone(), (outcome.status, outcome.stderr.clone()));
         }
     }
     let mut rows: Vec<Value> = Vec::new();
-    for (slot, agents) in &slot_agents {
-        if let Some(row) = settled.remove(slot) {
+    for (key, agents) in &slot_agents {
+        let slot = &key.0;
+        if let Some(row) = settled.remove(key) {
             rows.push(row);
             continue;
         }
         let row_project = slot_row_project
-            .get(slot)
+            .get(key)
             .cloned()
-            .unwrap_or_else(|| slot_project[slot].clone());
-        match verb_rows.remove(slot) {
+            .unwrap_or_else(|| slot_records[key][0].project.clone());
+        match verb_rows.remove(key) {
             Some(mut mine) if !mine.is_empty() => rows.append(&mut mine),
             _ => {
-                let detail = match verb_outcomes.get(slot) {
+                let detail = match verb_outcomes.get(key) {
                     Some((Some(status), stderr)) => {
                         format!("exit {status}: {}", first_error_lines(stderr))
                     }
@@ -3084,9 +3211,7 @@ fn restart_eden_daemons(
             }
         }
     }
-    for (_, mut extra) in verb_rows {
-        rows.append(&mut extra);
-    }
+    rows.append(&mut extra_rows);
     rows
 }
 
@@ -3202,6 +3327,11 @@ fn describe_slot_images(images: &Value) -> String {
         Some("skipped") => format!(
             "slot images not checked: {}",
             images["reason"].as_str().unwrap_or("no reason recorded")
+        ),
+        // A refused pin ran nothing, so no command stands to blame.
+        Some("failed") if images["command"].is_null() => format!(
+            "slot images in {project} were not checked or remounted: {}",
+            images["detail"].as_str().unwrap_or("no reason recorded")
         ),
         Some("ran") => {
             if !mounted.is_empty() {
@@ -4260,6 +4390,12 @@ struct SlotAgent {
     /// be asked whether the lane is there before Herdr is up, and a
     /// transfer has to wait for a harness the socket doesn't name yet.
     headless: bool,
+    /// The manager this record settled on (#3328 review): a caller
+    /// naming one, then the record's own pin, then the registry-wide
+    /// fallback. Every slot call for this lane asks it, so a lane
+    /// whose pin is the only manager there is still remounts, holds
+    /// and transfers.
+    manager: SlotManager,
 }
 
 /// The hold restore places on a dead agent's slot until the agent is back and owns it again.
@@ -4267,7 +4403,16 @@ fn reboot_hold_reason(name: &str) -> String {
     format!("reboot: agent {name} waits for agentctl restore")
 }
 
-fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec<SlotAgent> {
+/// The desired slotted lanes, each with the manager its own record
+/// settles on. `registry_manager` is only the fallback a record
+/// reaches when neither the caller nor its pin names one, exactly
+/// as a stop resolves it (#3328 review).
+fn slot_agents(
+    registry: &Path,
+    names: &[String],
+    config: &RestoreConfig,
+    registry_manager: Option<&Path>,
+) -> Vec<SlotAgent> {
     names
         .iter()
         .filter(|name| !config.exclude.contains(name))
@@ -4303,6 +4448,21 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
             } else {
                 recorded
             };
+            let headless = record["adapter"] == crate::headless::ADAPTER;
+            // The wrapper spec sits at the record's top level on
+            // disk, where the typed record's flattened extra reads
+            // it from. A refused pin rides along on the lane instead
+            // of dropping it here, so its rows can name the reason.
+            let manager = match crate::subagents::slot_manager_for_record(
+                name,
+                headless,
+                record.get("headless"),
+                || registry_manager.map(Path::to_path_buf),
+            ) {
+                Ok(Some(manager)) => SlotManager::Found(manager),
+                Ok(None) => SlotManager::Missing,
+                Err(error) => SlotManager::Refused(error.to_string()),
+            };
             Some(SlotAgent {
                 name: name.clone(),
                 slot: record["slot"].as_str()?.to_owned(),
@@ -4310,7 +4470,8 @@ fn slot_agents(registry: &Path, names: &[String], config: &RestoreConfig) -> Vec
                 cwd: record["cwd"].as_str().map(PathBuf::from),
                 slot_path: record["slot_path"].as_str().map(PathBuf::from),
                 running: lifecycle == "running",
-                headless: record["adapter"] == crate::headless::ADAPTER,
+                headless,
+                manager,
             })
         })
         .collect()
@@ -4741,14 +4902,13 @@ fn lane_revived(row: &Value) -> bool {
     )
 }
 
-/// Record the slot-owner outcome on a revived lane's row (#1130): transfer
-/// through the configured slot manager only, and say so when none is
-/// configured instead of staying silent.
+/// Record the slot-owner outcome on a revived lane's row (#1130):
+/// transfer through the manager the lane's own record settled on,
+/// and say so when it settled on none instead of staying silent.
 fn record_slot_owner<A: ManagedApi + ?Sized>(
     row: &mut Value,
     manager: &ManagedAgents<'_, A>,
     host: &dyn Host,
-    wrkslots: Option<&Path>,
     boxed: &[SlotAgent],
     boot_id: &str,
     startup_timeout: Duration,
@@ -4762,12 +4922,20 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
     let Some(agent) = boxed.iter().find(|agent| agent.name == name) else {
         return;
     };
-    row["slot_owner"] = match wrkslots {
-        Some(wrkslots) => transfer_slot(manager, host, wrkslots, agent, boot_id, startup_timeout),
-        None => json!({
+    row["slot_owner"] = match &agent.manager {
+        SlotManager::Found(wrkslots) => {
+            transfer_slot(manager, host, wrkslots, agent, boot_id, startup_timeout)
+        }
+        SlotManager::Missing => json!({
             "action": "skipped",
             "slot": agent.slot,
-            "reason": "no wrkslots configured; the slot owner was not transferred",
+            "reason": "no wrkslots configured or pinned on the record; the slot owner was not transferred",
+            "remedy": format!("agentctl rebind-slot {}", agent.name),
+        }),
+        SlotManager::Refused(reason) => json!({
+            "action": "refused",
+            "slot": agent.slot,
+            "reason": format!("{reason}; the slot owner was not transferred"),
             "remedy": format!("agentctl rebind-slot {}", agent.name),
         }),
     };
@@ -4806,7 +4974,6 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
     row: &mut Value,
     manager: &ManagedAgents<'_, A>,
     host: &dyn Host,
-    wrkslots: Option<&Path>,
     boxed: &[SlotAgent],
 ) {
     let Some(name) = row["name"].as_str() else {
@@ -4826,13 +4993,24 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
     let Some(agent) = boxed.iter().find(|agent| agent.name == name) else {
         return;
     };
-    let Some(wrkslots) = wrkslots else {
-        row["slot_hold"] = json!({
-            "action": "skipped",
-            "slot": agent.slot,
-            "reason": "no wrkslots configured; a reboot hold on the slot was not checked",
-        });
-        return;
+    let wrkslots = match &agent.manager {
+        SlotManager::Found(wrkslots) => wrkslots,
+        SlotManager::Missing => {
+            row["slot_hold"] = json!({
+                "action": "skipped",
+                "slot": agent.slot,
+                "reason": "no wrkslots configured or pinned on the record; a reboot hold on the slot was not checked",
+            });
+            return;
+        }
+        SlotManager::Refused(reason) => {
+            row["slot_hold"] = json!({
+                "action": "failed",
+                "slot": agent.slot,
+                "reason": format!("{reason}; a reboot hold on the slot was not checked"),
+            });
+            return;
+        }
     };
     let harness = manager.live_harness_pid(&agent.name);
     row["slot_hold"] = match slot_row(host, wrkslots, &agent.project, &agent.slot) {
@@ -4908,11 +5086,35 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
     };
 }
 
+/// The bind check one lane is owed before its revive, or `None`
+/// when none is: a dry run, a lane with no slot, and a lane that
+/// settled on no manager at all, which restore has always left to
+/// the revive's own judgement. A refused pin isn't that last case,
+/// since its failed check refuses the lane by name here rather than
+/// waving it into a slot nobody proved.
+fn slot_bind_check(
+    host: &dyn Host,
+    boxed: &[SlotAgent],
+    name: &str,
+    checks: &[SlotImageCheck],
+    dry_run: bool,
+) -> Option<std::result::Result<Value, String>> {
+    let agent = boxed.iter().find(|agent| agent.name == name)?;
+    (!dry_run && agent.manager != SlotManager::Missing).then(|| {
+        verify_slot_bind(
+            host,
+            agent,
+            agent_image_check(checks, agent).map(|check| &check.row),
+        )
+    })
+}
+
 /// Verify, before a revive, that an image-backed slot's bind is actually
 /// mounted at the location the lane will start in (#1130 D3, #2089).
 ///
-/// The evidence is the `wrkslots image status` run for the agent's own
-/// recorded project plus one `findmnt` on the mounted location. A missing
+/// The evidence is the `wrkslots image status` run the agent's own
+/// manager made for its recorded project, plus one `findmnt` on the
+/// mounted location. A missing
 /// project row, or a project row whose status call failed, refuses the
 /// lane: its bind was never checked, so it must not be waved through. A
 /// slot the project's (successful) image status does not list is not
@@ -5937,15 +6139,23 @@ pub fn restore<A: ManagedApi + ?Sized>(
     write_progress(&report);
     let project = registry.parent().unwrap_or(registry);
     // Read-only, so it is computed before the remount (#2089): the
-    // remount must cover every project a desired slotted agent records.
-    let boxed = slot_agents(registry, &names, config);
+    // remount must cover every project a desired slotted agent records,
+    // through the manager that agent's own record settled on. The
+    // registry-wide option is only the fallback a record reaches
+    // when neither the caller nor its pin names one (#3328 review),
+    // so restore, restore-teams, the team driver and the watch all
+    // reach a shell-only pin the same way a stop does.
+    let boxed = slot_agents(registry, &names, config, options.wrkslots.as_deref());
     let projects = slot_image_projects(&boxed, project);
     // `slot_images` keeps its exact single-project shape (the restore
-    // project's row, first in `projects`); `slot_images_by_project` is
-    // the additive per-project form, one row per project in the same
-    // order. One project's failure never blocks the others or restore.
-    let (slot_images, images_by_project): (Value, Vec<Value>) = if options.dry_run {
-        (
+    // project's first check); `slot_images_by_project` is the additive
+    // form, one row per project and manager in the same order, each
+    // naming its `wrkslots`. One check's failure never blocks the
+    // others or restore. A dry run still lists projects alone, since
+    // nothing ran for any manager to have earned a row.
+    let (slot_images, images_by_project, image_checks): (Value, Vec<Value>, Vec<SlotImageCheck>) =
+        if options.dry_run {
+            (
             json!({"action": "skipped", "reason": "dry run"}),
             projects
                 .iter()
@@ -5953,43 +6163,34 @@ pub fn restore<A: ManagedApi + ?Sized>(
                     |project| json!({"action": "skipped", "reason": "dry run", "project": project}),
                 )
                 .collect(),
+            Vec::new(),
         )
-    } else {
-        let rows: Vec<Value> = projects
-            .iter()
-            .map(|project| {
-                let mut row = remount_slot_images(host, options.wrkslots.as_deref(), project);
-                row["project"] = json!(project);
-                row
-            })
-            .collect();
-        (
+        } else {
+            let checks = slot_image_checks(host, &boxed, project, options.wrkslots.as_deref());
+            let rows: Vec<Value> = checks.iter().map(|check| check.row.clone()).collect();
+            (
             rows.first().cloned().unwrap_or_else(
                 || json!({"action": "skipped", "reason": "no wrkslots configured (PATH is never consulted)"}),
             ),
             rows,
+            checks,
         )
-    };
+        };
     report["slot_images"] = slot_images;
     report["slot_images_by_project"] = json!(images_by_project);
     // After a restart, a running agent boxed to a slot is usually dead: hold its slot so no
     // cleanup can retire it before the agent is revived and owns it again.
     // #1977, #2089: restart the covered projects' slots' Eden daemons
     // after the image remount and before the holds, one verb run per
-    // project. Like the holds below, the step runs only when a restart
-    // was detected: on an ordinary same-boot run a stopped daemon was
+    // project and manager. Like the holds below, the step runs only
+    // when a restart was detected: on an ordinary same-boot run a stopped daemon was
     // stopped on purpose and must not come back. A refused daemon is a
     // report row (`eden_refused` counts them across projects), never a
     // failed restore.
     let eden_rows = if options.dry_run || report["restart_detected"] != true {
         Vec::new()
     } else {
-        restart_eden_daemons(
-            host,
-            options.wrkslots.as_deref(),
-            &boxed,
-            &images_by_project,
-        )
+        restart_eden_daemons(host, &boxed, &image_checks)
     };
     report["eden_refused"] = json!(eden_rows
         .iter()
@@ -6023,35 +6224,57 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // harness in a slot that didn't mount is exactly what cleanup
     // must not retire. The harness comes first, since a dead lane
     // shouldn't pay for a bind check the lane loop repeats anyway.
-    report["slot_holds"] = match options.wrkslots.as_deref() {
-        Some(wrkslots) if report["restart_detected"] == true && !options.dry_run => json!(boxed
+    // Each lane is held through its own manager (#3328 review). The
+    // hold exists precisely for the window before the revive, when
+    // cleanup can retire a dead lane's slot, so a shell-only pin
+    // being the only manager there is can't leave `slot_holds` empty
+    // while the revive later proves the slot through that same pin.
+    // A lane that settled on nobody says so in its row instead.
+    report["slot_holds"] = if report["restart_detected"] == true && !options.dry_run {
+        json!(boxed
             .iter()
             .filter(|agent| agent.running)
-            .map(|agent| {
-                let back = manager.live_harness_pid(&agent.name).filter(|pid| {
-                    verify_slot_bind(
-                        host,
-                        agent,
-                        project_image_row(&images_by_project, &agent.project),
-                    )
-                    .is_ok()
-                        && slot_row(host, wrkslots, &agent.project, &agent.slot)
-                            .is_ok_and(|row| slot_owned_by(&row, *pid))
-                });
-                match back {
-                    Some(pid) => json!({
-                        "slot": agent.slot,
-                        "agent": agent.name,
-                        "action": "not-held",
-                        "owner_pid": pid,
-                        "detail": "the live harness already owns its verified slot, so a \
-                                   reboot hold would only strand there",
-                    }),
-                    None => hold_slot(host, wrkslots, agent),
+            .map(|agent| match &agent.manager {
+                SlotManager::Found(wrkslots) => {
+                    let back = manager.live_harness_pid(&agent.name).filter(|pid| {
+                        verify_slot_bind(
+                            host,
+                            agent,
+                            agent_image_check(&image_checks, agent)
+                                .map(|check| &check.row),
+                        )
+                        .is_ok()
+                            && slot_row(host, wrkslots, &agent.project, &agent.slot)
+                                .is_ok_and(|row| slot_owned_by(&row, *pid))
+                    });
+                    match back {
+                        Some(pid) => json!({
+                            "slot": agent.slot,
+                            "agent": agent.name,
+                            "action": "not-held",
+                            "owner_pid": pid,
+                            "detail": "the live harness already owns its verified slot, so a \
+                                       reboot hold would only strand there",
+                        }),
+                        None => hold_slot(host, wrkslots, agent),
+                    }
                 }
+                SlotManager::Missing => json!({
+                    "slot": agent.slot,
+                    "agent": agent.name,
+                    "action": "skipped",
+                    "detail": "no wrkslots configured or pinned on the record; the slot was not held",
+                }),
+                SlotManager::Refused(reason) => json!({
+                    "slot": agent.slot,
+                    "agent": agent.name,
+                    "action": "failed",
+                    "detail": format!("{reason}; the slot was not held"),
+                }),
             })
-            .collect::<Vec<_>>()),
-        _ => json!([]),
+            .collect::<Vec<_>>())
+    } else {
+        json!([])
     };
     // The certificate comes first (#742, #1137): without a usable one every
     // harness refuses to start, so wait bounded for it, then name the exact
@@ -6133,16 +6356,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
         {
             // #1130 D3: a slotted coordinator gets the same bind check and
             // slot-owner transfer as every other lane.
-            let bind = match boxed.iter().find(|agent| agent.name == name) {
-                Some(agent) if options.wrkslots.is_some() && !options.dry_run => {
-                    Some(verify_slot_bind(
-                        host,
-                        agent,
-                        project_image_row(&images_by_project, &agent.project),
-                    ))
-                }
-                _ => None,
-            };
+            let bind = slot_bind_check(host, &boxed, name, &image_checks, options.dry_run);
             let mut row = if !names.iter().any(|known| known == name) {
                 json!({"name": name, "action": "refused", "reason": "the coordinator is not registered"})
             } else if let Some(Err(reason)) = &bind {
@@ -6157,19 +6371,12 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 &mut row,
                 &manager,
                 host,
-                options.wrkslots.as_deref(),
                 &boxed,
                 &boot_id,
                 options.startup_timeout,
             );
             if !options.dry_run {
-                release_reboot_hold(
-                    &mut row,
-                    &manager,
-                    host,
-                    options.wrkslots.as_deref(),
-                    &boxed,
-                );
+                release_reboot_hold(&mut row, &manager, host, &boxed);
             }
             coordinator_ok = matches!(
                 row["action"].as_str(),
@@ -6263,16 +6470,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
             // A headless lane keeps the whole order (#3328) — remount,
             // Eden restart, this proof, then the wrapper launch — even
             // though `run-headless` asks the slot manager again itself.
-            let bind = match boxed.iter().find(|agent| agent.name == *name) {
-                Some(agent) if options.wrkslots.is_some() && !options.dry_run => {
-                    Some(verify_slot_bind(
-                        host,
-                        agent,
-                        project_image_row(&images_by_project, &agent.project),
-                    ))
-                }
-                _ => None,
-            };
+            let bind = slot_bind_check(host, &boxed, name, &image_checks, options.dry_run);
             if let Some(Err(reason)) = &bind {
                 let mut row = json!({
                     "name": name,
@@ -6282,13 +6480,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 });
                 // A lane that came back on its own has no bind coming,
                 // so refusing it here mustn't strand the hold (#3328).
-                release_reboot_hold(
-                    &mut row,
-                    &manager,
-                    host,
-                    options.wrkslots.as_deref(),
-                    &boxed,
-                );
+                release_reboot_hold(&mut row, &manager, host, &boxed);
                 agents.push(row);
                 report["agents"] = json!(agents.clone());
                 write_progress(&report);
@@ -6313,13 +6505,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                     // This run may have held the slot before it knew the
                     // lane was back, and a carried row meets no transfer
                     // to drop it (#3328).
-                    release_reboot_hold(
-                        &mut row,
-                        &manager,
-                        host,
-                        options.wrkslots.as_deref(),
-                        &boxed,
-                    );
+                    release_reboot_hold(&mut row, &manager, host, &boxed);
                     agents.push(row);
                     report["agents"] = json!(agents.clone());
                     write_progress(&report);
@@ -6336,19 +6522,12 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 &mut row,
                 &manager,
                 host,
-                options.wrkslots.as_deref(),
                 &boxed,
                 &boot_id,
                 options.startup_timeout,
             );
             if !options.dry_run {
-                release_reboot_hold(
-                    &mut row,
-                    &manager,
-                    host,
-                    options.wrkslots.as_deref(),
-                    &boxed,
-                );
+                release_reboot_hold(&mut row, &manager, host, &boxed);
             }
             agents.push(row);
             report["agents"] = json!(agents.clone());
@@ -7163,7 +7342,9 @@ pub struct WatchOptions {
     pub once: bool,
     /// Report only: start, restart, reset, and remount nothing.
     pub check_only: bool,
-    /// The slot manager, when the project configures one.
+    /// The registry-wide slot manager, when the project configures
+    /// one. A fallback only, as restore's is: the watch's slot-image
+    /// duty reaches each lane's pin first.
     pub wrkslots: Option<PathBuf>,
     /// Where `health.json` is written (default `$XDG_STATE_HOME/agentctl/watch`).
     pub state_dir: Option<PathBuf>,
@@ -8316,6 +8497,37 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
     timer_stopped_noted: &mut std::collections::BTreeSet<String>,
     pin_noted: &mut BTreeMap<String, String>,
 ) -> Vec<Value> {
+    watch_pass(
+        client,
+        registry,
+        host,
+        config,
+        options,
+        true,
+        timer_repaired_at,
+        timer_stopped_noted,
+        pin_noted,
+    )
+}
+
+/// One watch pass, with the slot-image duty's cadence said outright.
+/// The loop used to clear `options.wrkslots` on the passes between,
+/// which made "not this pass" and "the registry resolved no manager"
+/// the same `None` — and a lane's pin can be the only manager there
+/// is (#3328 review), so that spelling hid exactly the lanes the
+/// duty exists to remount.
+#[allow(clippy::too_many_arguments)]
+fn watch_pass<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    host: &dyn Host,
+    config: &RestoreConfig,
+    options: &WatchOptions,
+    check_slot_images: bool,
+    timer_repaired_at: &mut BTreeMap<String, f64>,
+    timer_stopped_noted: &mut std::collections::BTreeSet<String>,
+    pin_noted: &mut BTreeMap<String, String>,
+) -> Vec<Value> {
     let mut findings = Vec::new();
     let duties = &config.duties;
     // `herdr_up` is still probed when the herdr duty is off: queue_drain and
@@ -8831,16 +9043,54 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
     // Any wrkslots command remounts, so a check-only pass leaves slot images alone.
     if !duties.slot_images {
         findings.push(skipped("slot_images"));
-    } else if let Some(wrkslots) = options.wrkslots.as_deref().filter(|_| !options.check_only) {
-        let images = remount_slot_images(host, Some(wrkslots), project);
-        let ok = images["action"] == "ran";
-        findings.push(finding(
-            "slot-images",
-            "wrkslots",
-            ok,
-            describe_slot_images(&images),
-            images,
-        ));
+    } else if check_slot_images && !options.check_only {
+        // The same checks restore runs (#3328 review): the restore
+        // project, plus every project a desired lane records, each
+        // through the manager that lane settled on. A shell-only
+        // pin is reachable here even when the registry resolved no
+        // manager at all, which is when an unmounted slot would
+        // otherwise wait for the next restore. A check nobody could
+        // run for want of any manager stays silent, as a registry
+        // with no manager always has; a refused pin is a finding,
+        // because a lane stands behind it.
+        let boxed = slot_agents(
+            registry,
+            &registered_names(registry).unwrap_or_default(),
+            config,
+            options.wrkslots.as_deref(),
+        );
+        let checks: Vec<SlotImageCheck> =
+            slot_image_checks(host, &boxed, project, options.wrkslots.as_deref())
+                .into_iter()
+                .filter(|check| check.manager != SlotManager::Missing)
+                .collect();
+        let alone = checks.len() == 1;
+        for check in checks {
+            // One check keeps the subject alerts have always keyed
+            // on; several name their own, or one project's failure
+            // would silence another's for the hour.
+            let subject = if alone {
+                "wrkslots".to_owned()
+            } else {
+                match &check.manager {
+                    SlotManager::Found(manager) => {
+                        format!("{} in {}", manager.display(), check.project.display())
+                    }
+                    SlotManager::Refused(reason) => {
+                        format!("refused pin in {}: {reason}", check.project.display())
+                    }
+                    SlotManager::Missing => unreachable!("missing checks were filtered out"),
+                }
+            };
+            let ok = check.row["action"] == "ran";
+            findings.push(finding(
+                "slot-images",
+                &subject,
+                ok,
+                describe_slot_images(&check.row),
+                check.row,
+            ));
+        }
     }
     if !duties.restore_check {
         findings.push(skipped("restore_check"));
@@ -11835,18 +12085,18 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
     loop {
         progress.begin(host.now());
         // Every wrkslots command loads the whole slot registry, so slot images are checked on
-        // the first pass and then every tenth.
-        let pass_options = WatchOptions {
-            wrkslots: options.wrkslots.clone().filter(|_| pass % 10 == 0),
-            ..options.clone()
-        };
+        // the first pass and then every tenth. The cadence travels as
+        // itself rather than as a cleared manager, since a lane's pin
+        // may be the only manager there is.
+        let check_slot_images = pass % 10 == 0;
         pass += 1;
-        let mut findings = watch_once(
+        let mut findings = watch_pass(
             client,
             registry,
             host,
             config,
-            &pass_options,
+            options,
+            check_slot_images,
             &mut timer_repaired_at,
             &mut timer_stopped_noted,
             &mut pin_noted,
@@ -11860,7 +12110,7 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
         // restore is reported beside it, never a reason to leave the
         // recreated layout unreconciled, and anything it cannot
         // process is named in the health file.
-        let unprocessed_workspaces = if pass_options.check_only {
+        let unprocessed_workspaces = if options.check_only {
             // The viewer report runs even when no repair may happen
             // (#2791); check-only itself never alerts, below.
             findings.extend(viewer_report(client, registry, config, socket, seams));
@@ -14245,6 +14495,7 @@ mod tests {
             slot_path: None,
             running: true,
             headless: false,
+            manager: SlotManager::Found(PathBuf::from("/opt/wrkslots")),
         };
         let missing = verify_slot_bind(&host, &agent, None).unwrap_err();
         assert!(
@@ -14308,7 +14559,12 @@ mod tests {
         )
         .unwrap();
         let config = RestoreConfig::load(&registry).unwrap();
-        let agents = slot_agents(&registry, &["worker".to_owned()], &config);
+        let agents = slot_agents(
+            &registry,
+            &["worker".to_owned()],
+            &config,
+            Some(Path::new("/opt/wrkslots")),
+        );
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].project, project, "the heal found the root");
         assert_eq!(agents[0].slot_path.as_deref(), Some(slot.as_path()));
@@ -14332,15 +14588,12 @@ mod tests {
         let host = BusyOnceHost {
             status_calls: RefCell::new(0),
         };
-        let covered = vec![json!({
-            "action": "ran", "project": project, "slots": [], "warnings": [],
-        })];
-        let rows = restart_eden_daemons(
-            &host,
-            Some(Path::new("/opt/wrkslots")),
-            std::slice::from_ref(&stale),
-            &covered,
-        );
+        let covered = vec![SlotImageCheck {
+            project: project.clone(),
+            manager: SlotManager::Found(PathBuf::from("/opt/wrkslots")),
+            row: json!({"action": "ran", "project": project, "slots": [], "warnings": []}),
+        }];
+        let rows = restart_eden_daemons(&host, std::slice::from_ref(&stale), &covered);
         assert_eq!(rows.len(), 1);
         assert_ne!(rows[0]["status"], "skipped", "{rows:?}");
 
@@ -14374,11 +14627,14 @@ mod tests {
             slot_path: None,
             running: true,
             headless: false,
+            manager: SlotManager::Found(PathBuf::from("/opt/wrkslots")),
         };
-        let covered =
-            vec![json!({"action": "ran", "project": "/projects/a", "slots": [], "warnings": []})];
-        let rows =
-            restart_eden_daemons(&host, Some(Path::new("/opt/wrkslots")), &[agent], &covered);
+        let covered = vec![SlotImageCheck {
+            project: PathBuf::from("/projects/a"),
+            manager: SlotManager::Found(PathBuf::from("/opt/wrkslots")),
+            row: json!({"action": "ran", "project": "/projects/a", "slots": [], "warnings": []}),
+        }];
+        let rows = restart_eden_daemons(&host, &[agent], &covered);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["status"], "refused");
         assert!(

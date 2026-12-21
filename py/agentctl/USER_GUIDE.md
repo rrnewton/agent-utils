@@ -1688,9 +1688,17 @@ In order, it:
    (`--force` runs it again) — the epoch is the kernel boot plus the user
    manager's identity, so a user-manager restart in the same boot runs a real
    restore instead of replaying the earlier epoch's report;
-3. runs `wrkslots image status` once, before any agent starts, because every
-   wrkslots command remounts image-backed slots; a mount failure is only a
-   warning with exit status 0, so the report records the warning lines. After a
+3. runs `wrkslots image status` once per project and manager, before any agent
+   starts, because every wrkslots command remounts image-backed slots. Records
+   settle their managers one by one — a caller-named manager, then the pin on
+   the record, then the registry's — so a lane started from a shell-only
+   `AGENTCTL_WRKSLOTS_BIN` remounts through its pin even when that pin is the
+   only manager there is, and a mixed registry asks each lane's own. The Eden
+   restart, reboot hold, bind check, transfer and hold release all ask that
+   same manager, and so does the watch's slot-image duty. A mount failure is
+   only a warning with exit status 0, so the report records the warning lines,
+   with one `slot_images_by_project` row per check, naming its `wrkslots`.
+   After a
    detected restart it also runs `wrkslots hold SLOT --reason "reboot: agent NAME
    waits for agentctl restore"` for the slot of every running agent that
    isn't proved back in it, so no cleanup can retire one while its agent
@@ -5362,10 +5370,12 @@ restore or Herdr pane may have none of that environment later; a
 configured or team manager stays unpinned, so the project can still
 move it. Later launches prefer a manager the caller named, then that
 recorded one, then the configuration, and so do a stop's slot
-judgement, a live plan's ownership read, a slot recycle and
-`agentctl rebind-slot NAME` itself — the remedy a failed bind prints
-has to reach the same manager, or a shell-only lane could never be
-rebound. Takeover puts the manager that proved the slot into its
+judgement, a live plan's ownership read, a slot recycle,
+`agentctl rebind-slot NAME` itself, and restore's whole slot phase.
+The remedy a failed bind prints has to reach the same manager, or a
+shell-only lane could never be rebound, and the reboot hold has to
+reach it for a stronger reason still: the hold exists for the window
+before the revive, when cleanup can retire a dead lane's slot. Takeover puts the manager that proved the slot into its
 pane's environment. The unit gets the
 same treatment in reverse: a fresh start rewrites it whole, while a
 revive, turnover or handback keeps a proved unit's environment,

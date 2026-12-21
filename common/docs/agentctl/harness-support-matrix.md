@@ -2024,7 +2024,12 @@ running its harness unboxed, and a lane started before the stamp takes
 it at its first write under a current build. A shell-only slot
 manager is recorded on the lane (a configured one isn't) and every
 record-based command asks it — launches, a stop, a live plan, a slot
-recycle and the `rebind-slot` remedy alike — while takeover
+recycle, the `rebind-slot` remedy, and restore's whole slot phase
+alike, from the remount and Eden restart through the reboot hold,
+bind check and transfer to the hold's release, with the watch's
+slot-image duty behind them. Records settle their managers one by
+one there, so a pin that's the only manager in the registry works,
+and a mixed registry asks each lane's own. Takeover
 carries the proved manager into its pane, and a relaunch keeps a
 proved unit's environment and harness pin instead of taking a timer's
 stripped environment, while a fresh start still rewrites the unit
