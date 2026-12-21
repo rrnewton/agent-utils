@@ -358,11 +358,14 @@ fn preserved_headless_tail(words: &[String]) -> Option<(Option<PathBuf>, Vec<Str
 /// command or an unreadable environment is unproven rather than
 /// guessed at. Drop-ins aren't read at all, which is what leaves them
 /// untouched however this comes out.
+/// A proved unit's environment, harness pin, and recognised tail.
+type PreservedHeadlessUnit = (Vec<(String, String)>, Option<PathBuf>, Vec<String>);
+
 fn preserved_headless_unit(
     contents: &str,
     registry: &Path,
     name: &str,
-) -> Option<(Vec<(String, String)>, Option<PathBuf>, Vec<String>)> {
+) -> Option<PreservedHeadlessUnit> {
     if crate::services::discover::registry_identity(&direct_registry(contents)?)
         != crate::services::discover::registry_identity(registry)
     {
