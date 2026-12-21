@@ -1718,13 +1718,13 @@ fn collector_requirements(cfg: &PoolConfig) -> String {
     let domain = &cfg.domain;
     let dotted = domain.replace('.', "[.]");
     let server_name = cfg.server.name.replace('.', "[.]");
+    // Scope the collector's internal undefined-identity self-ad strictly to
+    // the pool's own collector name (`farmd-pool@<host>`) or server name so
+    // unauthenticated startd ads can never bypass identity checks (HIGH-8).
+    let undefined_self = format!(
+        "(TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@.*|{server_name}[.]{dotted}(@.*)?)$\", TARGET.Name))"
+    );
     let mut clauses = vec![
-        // Scope the collector's internal undefined-identity self-ad strictly to
-        // the pool's own collector name (`farmd-pool@<host>`) or server name so
-        // unauthenticated startd ads can never bypass identity checks (HIGH-8).
-        format!(
-            "(TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@.*|{server_name}[.]{dotted}(@.*)?)$\", TARGET.Name))"
-        ),
         "(TARGET.AuthenticatedIdentity == \"condor@family\")".to_string(),
         format!("(TARGET.AuthenticatedIdentity == \"condor@{domain}\")"),
     ];
@@ -1746,7 +1746,16 @@ fn collector_requirements(cfg: &PoolConfig) -> String {
             n.name, n.name
         ));
     }
-    clauses.join(" || ")
+    // Comparisons against an undefined identity poison the whole
+    // expression to undefined, and only true admitting an ad is daemon
+    // behaviour the expression shouldn't have to assume. The defined
+    // guard makes a spoofed undefined ad false in the expression itself.
+    // `is defined` isn't that guard: the evaluator reads it as meta-
+    // equality against an absent attribute, so it answers backwards.
+    format!(
+        "{undefined_self} || (TARGET.AuthenticatedIdentity isnt undefined && ({}))",
+        clauses.join(" || ")
+    )
 }
 
 fn bracket(address: &str) -> String {
@@ -3965,7 +3974,7 @@ mod tests {
         for want in [
             // Identity plus name, no MyType, and the family and
             // server-scoped undefined clause the collector needs for its own ads.
-            "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@.*|server1[.]pool[.]invalid(@.*)?)$\", TARGET.Name)) || (TARGET.AuthenticatedIdentity == \"condor@family\")",
+            "COLLECTOR_REQUIREMENTS = (TARGET.AuthenticatedIdentity is undefined && regexp(\"^(farmd-pool@.*|server1[.]pool[.]invalid(@.*)?)$\", TARGET.Name)) || (TARGET.AuthenticatedIdentity isnt undefined && ((TARGET.AuthenticatedIdentity == \"condor@family\")",
             "regexp(\"^(slot[0-9]+(_[0-9]+)?@)?ep1[.]pool[.]invalid(@.*)?$\", TARGET.Name)",
             "IGNORE_INVALIDATE = True",
             "ALLOW_ADVERTISE_STARTD = ep1@pool.invalid ep1-bg@pool.invalid ep2@pool.invalid ep2-bg@pool.invalid\n",
