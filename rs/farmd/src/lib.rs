@@ -30,7 +30,6 @@
 //! a worker without a governor block admits from its config, veto file,
 //! and accounting alone.
 
-/// Command-line interface.
 #[cfg(not(windows))]
 mod accounting;
 /// Cache custody acceptance: prove the slot and the destination.
@@ -39,6 +38,7 @@ pub(crate) mod cache_custody;
 /// Checkout-plus-target custody: one exclusive lease over the pair.
 #[cfg(not(windows))]
 pub mod checkout_target_lease;
+/// Command-line interface.
 pub mod cli;
 /// Per-job CPU width: thread caps by default, opt-in CPU sets.
 #[cfg(not(windows))]

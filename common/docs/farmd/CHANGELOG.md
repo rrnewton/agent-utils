@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.63.1] - 2026-12-21
+
+### Fixed
+
+- Bound reads of optional GPU usage receipts, omit empty groups from memory-loss reports, and prune crash-left accounting files.
+
 ## [0.63.0] - 2026-12-21
 
 ### Added

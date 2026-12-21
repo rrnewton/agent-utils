@@ -3520,6 +3520,19 @@ fn read_payload_gpu_usage(work: &Path) -> Option<PayloadGpuUsage> {
     .then_some(usage)
 }
 
+fn collect_gpu_usage(work: &Path, timeout: Duration) -> Option<PayloadGpuUsage> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let work = work.to_path_buf();
+    // Opening even a nonblocking file can hang inside a FUSE mount.
+    // Keep optional GPU telemetry separate from the artifacts already read.
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tx.send(read_payload_gpu_usage(&work));
+        })
+        .ok()?;
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
 fn gpu_oom_in_log(path: &Path) -> Option<bool> {
     let mut file = std::fs::File::open(path).ok()?;
     let size = file.metadata().ok()?.len();
@@ -4644,6 +4657,7 @@ fn execute(
         }
     }
     let mut missing = vec![];
+    let mut gpu = None;
     if outcome == "evicted" {
         missing = job.spec.outputs.clone();
     }
@@ -4666,6 +4680,9 @@ fn execute(
             missing: mut missed,
             notes,
         }) => {
+            if job_is_gpu && outcome != "evicted" {
+                gpu = collect_gpu_usage(&work, Duration::from_secs(1));
+            }
             artifact_bytes = Some(0);
             missing.append(&mut missed);
             for note in notes {
@@ -4702,7 +4719,6 @@ fn execute(
         disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} failed", job.id));
     }
     let reason = named(&reason_with_setup(&reason, &setup.borrow()));
-    let gpu = job_is_gpu.then(|| read_payload_gpu_usage(&work)).flatten();
     let memory_failure = if payload_failed && cgroup_oom {
         Some(crate::accounting::ExitCause::CgroupOom)
     } else if payload_failed
