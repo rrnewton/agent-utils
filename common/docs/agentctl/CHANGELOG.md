@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.48.1] - 2026-12-21
+
+### Fixed
+
+- Terminate Antigravity headless input messages with a newline so the harness can read them.
+
 ## [0.48.0] - 2026-12-21
 
 ### Added
