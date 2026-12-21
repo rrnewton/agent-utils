@@ -313,6 +313,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("common/docs/change-classifier/", frozenset({DOCS, RUST})),
     ("rs/dirsize/", frozenset({RUST})),
     ("rs/farmd/", frozenset({RUST})),
+    ("rs/runner-upgrade/", frozenset({RUST})),
     ("common/docs/farmd/", frozenset({DOCS, RUST})),
     ("common/docs/dirsize/", frozenset({DOCS, RUST})),
     ("common/docs/merge-queue/", frozenset({DOCS, RUST})),
@@ -3770,6 +3771,12 @@ def self_test() -> int:
         {DOCS, RUST},
         "farmd compiles its guides into the binary, so a guide edit re-tests the crate",
         {"farmd"},
+    )
+    expect(
+        ["rs/runner-upgrade/src/lib.rs"],
+        {RUST},
+        "the dark runner-upgrade library selects the Rust gate and its own crate tests, not everything",
+        {"runner-upgrade"},
     )
     expect(
         ["rs/bin/dirsize"],

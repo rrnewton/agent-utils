@@ -509,6 +509,13 @@
         "py/tests/test_run_agent_prompt.py"
       ]
     },
+    "runner-upgrade": {
+      "source_prefixes": [
+        "rs/runner-upgrade/"
+      ],
+      "reverse_dependencies": [],
+      "test_files": []
+    },
     "tick-hub": {
       "source_prefixes": [
         "common/bin/tick-hub",

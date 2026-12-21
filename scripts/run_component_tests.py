@@ -91,6 +91,7 @@ EXPECTED_COMPONENTS = frozenset(
         "repository-infrastructure",
         "agent-scratch",
         "run-agent-prompt",
+        "runner-upgrade",
         "tick-hub",
         "validation-adapters",
         "wrkslots",
@@ -99,7 +100,7 @@ EXPECTED_COMPONENTS = frozenset(
 )
 
 RUST_ONLY_COMPONENTS = frozenset(
-    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "farmd", "gh-paced", "merge-queue", "planner"}
+    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "farmd", "gh-paced", "merge-queue", "planner", "runner-upgrade"}
 )
 
 
