@@ -134,7 +134,8 @@ def test_nearby_cargo_shapes_cannot_hide_crates() -> None:
     assert validate._cargo_test_packages("repository.check.new", "scripts/run-rust-tests.sh", "cargo-test") == ([], True)
     plan: dict[str, object] = {"needs": {"rs_workspace": False, "browser": False}, "all_contract": False, "phases": {"main": ["x"], "gate_exclusive": []}, "groups": [], "graph": {"x": {"packages": [], "unnamed_crates": True}}}
     d = ci_plan.decide(plan); assert d["rust"] == "true" and len(json.loads(d["msrv_shards"])) == 6
-    for graph in ({}, {"x": {"packages": []}}, {"x": {"packages": [], "unnamed_crates": "true"}}):
+    graphs: list[dict[str, object]] = [{}, {"x": {"packages": []}}, {"x": {"packages": [], "unnamed_crates": "true"}}]
+    for graph in graphs:
         with pytest.raises(SystemExit): ci_plan.decide({**plan, "graph": graph})
 
 
