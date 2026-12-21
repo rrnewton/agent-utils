@@ -933,3 +933,81 @@ def test_herdr_group_skips_compose_with_an_honest_proof(tmp_path: Path) -> None:
     report.same("e2e/run", outcome, outcome, allowed=frozenset({0}))
     assert [label for label, ok in report.results if ok] == [
         "reap/empty", "sweep/empty", "e2e/run"]
+
+
+def test_herdr_producer_record_reads_bound(tmp_path: Path,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """build_report -> compare_herdr_run -> bound reader, distinct labels."""
+    import importlib.util
+    import validate
+    cross = Path(__file__).resolve().parents[2] / "cross"
+    sys.path.insert(0, str(cross))
+    spec = importlib.util.spec_from_file_location("differential_seam", cross / "differential.py")
+    assert spec is not None and spec.loader is not None
+    differential = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = differential
+    spec.loader.exec_module(differential)
+    import herdr_differential as herdr
+    groups = {"_reap": "reap", "_sweep_idle": "sweep", "_status": "status",
+               "_unsafe_paths": "unsafe-paths", "_end_to_end": "e2e"}
+    functions = ["_prepare_account_shim", "_bootstrap", "_policy", "_cli_grammar", "_agents",
+                 "_config_success", "_config_malformed", "_os_errors", "_non_utf8", "_locales",
+                 "_output_failures", "_dry_run", "_spool", "_net_doctor", "_init", "_upgrades",
+                 "_documentation", "_deleted_cwd", "_child_processes", "_sigchld_handed_over",
+                 "_blocked_signals_not_handed_over", "_held_pipe", "_signals_and_limits",
+                 "_unsafe_json", "_exec_format", "_launchers"]
+    for name in functions:
+        monkeypatch.setattr(herdr, name, lambda _h, _r: None)
+    for name, group in groups.items():
+        monkeypatch.setattr(herdr, name,
+                            lambda _h, r, _g=group: r.require(f"{_g}/member", True, "x"))
+    monkeypatch.setattr(differential, "build_herdr_run_report",
+                        lambda py, rs: herdr.build_report(py, rs, launchers=False))
+    coverage, timings = tmp_path / "cross", tmp_path / "timing"
+    coverage.mkdir(); timings.mkdir()
+    monkeypatch.setenv("AGENT_UTILS_CROSS_COVERAGE_DIR", str(coverage))
+    monkeypatch.setenv("AGENT_UTILS_CASE_TIMING_DIR", str(timings))
+    monkeypatch.setenv("DAGRUN_OUTER_RUN", "cross.a")
+    assert differential.compare_herdr_run(["true"], ["true"]) == 0
+    record = json.loads(next(coverage.glob("*.json")).read_text())
+    assert record["checks"] == 10 and len(record["passed"]) == 10
+    assert {f"{g}/all" for g in groups.values()} <= set(record["passed"])
+    cov = validate.cross_coverage_report(
+        coverage, ["cross.a"], bound=True, planned=frozenset({"cross.a"}),
+        expected_tools={"cross.a": ["herdr-run"]})
+    assert cov.unreadable == 0 and cov.missing == []
+    timing = json.loads(next(timings.glob("*.json")).read_text())
+    assert all(case["duration_s"] is None for case in timing["cases"])
+    assert not any(case["case_id"].endswith("/all") for case in timing["cases"])
+    # TAP ok lines without a plan, inventoried before summaries.
+    lane = _lane(tmp_path, "tap-ok", "pass", [_record("OK", [], ["box"])], timing=False,
+                 timing_files={"case-timings/node-x.b.tap": b"ok 1 - case\n"})
+    assert not nightly_report.report([lane], None, SHA)["measured"]
+
+
+def test_validate_failed_run_prints_problems_and_red_timing(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    import validate
+    monkeypatch.setattr(validate.slot_root, "slot_root_problem", lambda *_a, **_k: None)  # type: ignore[attr-defined]
+    monkeypatch.setattr(validate, "record_local_validate", lambda *_a, **_k: None)
+    monkeypatch.setattr(validate, "host_env", lambda _e: {})
+    monkeypatch.setattr(validate, "selected_timing_gates", lambda *_a, **_k: ["x.b"])
+    monkeypatch.setattr(validate, "selected_cross_nodes",
+                        lambda *_a, **_k: ["cross.dagrun.differential"])
+    def fake(*_args: object, **kw: object) -> int:
+        coverage, timings = kw["coverage_dir"], kw["timing_dir"]
+        assert isinstance(coverage, Path) and isinstance(timings, Path)
+        for index in range(2):
+            (coverage / f"x{index}.json").write_text(json.dumps(
+                _record("OK", [], ["box"], node="cross.dagrun.differential")))
+        (timings / "node-x.b.tap").write_text("1..0\n")
+        failed_out = kw["failed_out"]
+        assert isinstance(failed_out, list)
+        failed_out.append([{"tag": "x.b"}])
+        return 1
+    monkeypatch.setattr(validate, "run", fake)
+    assert validate.main(["--all"]) == 1
+    out = capsys.readouterr().out
+    assert "duplicate tool record" in out
+    assert "has no cases" not in out  # red gate: producer passed failed gates

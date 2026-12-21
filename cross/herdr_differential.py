@@ -152,6 +152,7 @@ class Report:
     skipped: list[tuple[str, str, str]] = field(default_factory=list)
     #: (label, passed) per check, so coverage can name what really passed.
     results: list[tuple[str, bool]] = field(default_factory=list)
+    groups: list[str] = field(default_factory=list)
 
     def skip(self, label: str, kind: str, reason: str) -> None:
         """Record a check that did not run. It is not counted in ``checks``."""
@@ -5247,7 +5248,8 @@ def build_report(
         if members and all(members) and not any(
                 label.startswith(f"{group}/") for label, _k, _r in report.skipped):
             # The name the group skip owes, earned only by the whole group.
-            report.results.append((f"{group}/all", True))
+            report.groups.append(f"{group}/all")
+            report.checks += 1
     report.notes.append(
         "the live Herdr protocol is compared end to end (e2e/*) against one fake Herdr that a "
         "preloaded account-home shim puts where production looks, without any executable "
