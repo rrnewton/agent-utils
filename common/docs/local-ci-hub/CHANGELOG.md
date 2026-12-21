@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.2] - 2026-12-20
+
+### Fixed
+
+- The Python edition starts on Python 3.10 without its declared
+  `tomli` dependency, so `--help`, `--version` and the user guide
+  work in an environment that installed the distribution alone —
+  exactly the environment the hosted wheel contract builds, and
+  the one that died on a module-scope import (#2895
+  hosted-recovery-gate). The TOML reader now loads where a file
+  is actually read. The local-only defaults need no reader at
+  all, a present config without one refuses as a config error
+  naming the install that repairs it, and a host-limits or gate file keeps its old behaviour. A present
+  defer or gate-slots file that can't be read now defers deletions
+  in both editions, and the gate-slots fallback gets the same
+  protection because nothing can prove it holds no defer keys.
+  The sweep is stricter than scripts/gate.py here, since deletions
+  deserve the stronger guard.
+
 ## [0.3.1] - 2026-12-16
 
 ### Changed

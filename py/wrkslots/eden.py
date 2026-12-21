@@ -21,11 +21,6 @@ import stat
 import subprocess
 import sys
 import time
-
-if sys.version_info >= (3, 11):
-    import tomllib
-else:  # Python 3.10: the tomli package provides the same API
-    import tomli as tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1617,6 +1612,20 @@ def _buck_resource_control_off(text: str, source: str) -> bool:
     still refuses to start.
     """
 
+    # The TOML reader loads here, not at module scope, so the
+    # command starts on Python 3.10 even where its declared
+    # tomli dependency is absent.
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:  # Python 3.10: the tomli package provides the same API
+        try:
+            import tomli as tomllib
+        except ModuleNotFoundError as exc:
+            raise EdenError(
+                "reading buck settings on Python 3.10 requires tomli, but "
+                "that package is not installed; repair this installation "
+                "with: python3 -m pip install 'tomli>=2'"
+            ) from exc
     try:
         parsed = tomllib.loads(text)
     except tomllib.TOMLDecodeError as exc:
