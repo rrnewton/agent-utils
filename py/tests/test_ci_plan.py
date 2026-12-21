@@ -267,4 +267,9 @@ def test_graph_jobs_have_history_and_locked_deps() -> None:
         checkout = next(s for s in job["steps"] if s.get("uses") == "actions/checkout@v5")
         assert checkout["with"]["fetch-depth"] == 0
     for job in (ci["validate"], nightly["contract"]):
-        assert any(s.get("run") == "cargo fetch --locked --manifest-path rs/Cargo.toml" for s in job["steps"])
+        checkout = next(s for s in job["steps"] if s.get("uses") == "actions/checkout@v5")
+        assert checkout["with"]["submodules"] is True
+        [fetch] = [s for s in job["steps"] if s.get("run") == "cargo fetch --locked --manifest-path rs/Cargo.toml"]
+        assert "if" not in fetch and "continue-on-error" not in fetch
+        graph = next(s for s in job["steps"] if "scripts/validate.py" in str(s.get("run", "")))
+        assert job["steps"].index(fetch) < job["steps"].index(graph)
