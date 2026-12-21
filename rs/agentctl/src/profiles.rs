@@ -43,7 +43,8 @@ pub(crate) struct LaunchProfile {
     /// `true` records the agent as pinned (a persistent lane) at `start` (#917 chat-bang-commands).
     pub(crate) pinned: Option<bool>,
     /// `true` boxes the agent to its wrkslots slot at `start` (#1205 lane-write-sandbox):
-    /// the slot is derived from `--cwd` inside `worktrees/slots/<name>`, and a `root`
+    /// the slot is derived from the canonicalised `--cwd`, so a directory below
+    /// `worktrees/slots/<name>` and the default `.` after `-C` both name it, and a `root`
     /// project isolation is coerced to `userns` for harnesses with no root relay.
     /// Default off: no profile boxes unless it opts in.
     pub(crate) write_sandbox: bool,
@@ -313,7 +314,7 @@ struct Document {
     required_env: Option<Value>,
     #[serde(default)]
     muse_hooks_trust: Option<Value>,
-    /// #2421 agentctl-asks-never-block registry defaults; see [`permission_policy`].
+    /// #2421 agentctl-asks-never-block registry defaults; see `permission_policy_at`.
     #[serde(default)]
     permission_prompts: Option<Value>,
     #[serde(default)]
@@ -460,7 +461,7 @@ struct RawProfile {
     command_guard: Option<Value>,
     #[serde(default)]
     muse_hooks_trust: Option<Value>,
-    /// #2421 agentctl-asks-never-block, per profile; see [`permission_policy`].
+    /// #2421 agentctl-asks-never-block, per profile; see `permission_policy_at`.
     #[serde(default)]
     permission_prompts: Option<Value>,
     #[serde(default)]
@@ -1891,12 +1892,24 @@ fn hooks_trust_setting(value: Option<&Value>, label: &str) -> Result<Option<Stri
 /// top-level registry default, then the built-in "decline" (Continue
 /// without trusting). "trust" (Trust all and continue) comes back only
 /// when a setting explicitly says so; an invalid value refuses here.
+#[cfg(test)]
 pub(crate) fn hooks_trust_policy(
     cwd: &Path,
     registry: &Path,
     profile_name: Option<&str>,
 ) -> Result<(String, String), AgentError> {
     let root = configuration_root(cwd, registry, true)?;
+    hooks_trust_policy_at(&root, profile_name)
+}
+
+/// The hooks-trust answer at a root the caller already proved (#3328
+/// review): a headless record names its configuration root, and a file
+/// deleted there means no setting, never a fresh search that could
+/// land in a directory the lane writes.
+pub(crate) fn hooks_trust_policy_at(
+    root: &Path,
+    profile_name: Option<&str>,
+) -> Result<(String, String), AgentError> {
     let raw = registry_policy(&root.join(".agentctl"))?;
     if let Some(object) = raw {
         if let Some(name) = profile_name {
@@ -2014,12 +2027,22 @@ fn deny_after_setting(value: Option<&Value>, label: &str) -> Result<Option<u64>,
 /// `approval_timeout_s`, the agent's profile in profiles.json wins, then the
 /// file's top-level registry default, then the built-in default (deny,
 /// 60 s, 0 = deny at once). An invalid value refuses here.
+#[cfg(test)]
 pub(crate) fn permission_policy(
     cwd: &Path,
     registry: &Path,
     profile_name: Option<&str>,
 ) -> Result<PermissionPolicy, AgentError> {
     let root = configuration_root(cwd, registry, true)?;
+    permission_policy_at(&root, profile_name)
+}
+
+/// The permission policy at a root the caller already proved (#3328
+/// review), on the same terms as [`hooks_trust_policy_at`].
+pub(crate) fn permission_policy_at(
+    root: &Path,
+    profile_name: Option<&str>,
+) -> Result<PermissionPolicy, AgentError> {
     let raw = registry_policy(&root.join(".agentctl"))?;
     let mut policy = PermissionPolicy::default();
     // A record naming a profile the file no longer has (or no file at all)
@@ -2100,41 +2123,10 @@ pub(crate) fn configuration_root(
     registry: &Path,
     absent_ok: bool,
 ) -> Result<PathBuf, AgentError> {
-    let root = fs::canonicalize(cwd).map_err(|error| {
-        fail(format!(
-            "cwd is not a directory: {}: {error}",
-            cwd.display()
-        ))
-    })?;
-    let mut candidates = vec![root.clone()];
-    if registry.file_name().and_then(|name| name.to_str()) == Some(".agentctl") {
-        let registry = std::path::absolute(registry).map_err(|error| {
-            fail(format!(
-                "cannot resolve agent registry {}: {error}",
-                registry.display()
-            ))
-        })?;
-        if let Some(parent) = registry.parent() {
-            let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-            if parent != root {
-                candidates.push(parent);
-            }
-        }
-    }
+    let candidates = configuration_candidates(cwd, registry)?;
     for candidate in &candidates {
-        if candidate.join(SHARED_PROFILE_PATH).exists() {
+        if configuration_present(candidate)? {
             return Ok(candidate.clone());
-        }
-        let path = candidate.join(PROFILE_PATH);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => return Ok(candidate.clone()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(fail(format!(
-                    "cannot inspect profile config {}: {error}",
-                    path.display()
-                )))
-            }
         }
     }
     if candidates.len() > 1 && !absent_ok {
@@ -2144,7 +2136,77 @@ pub(crate) fn configuration_root(
             candidates[1].join(PROFILE_PATH).display()
         )));
     }
-    Ok(root)
+    Ok(candidates[0].clone())
+}
+
+/// The configuration root for `cwd` when a profile file actually stands
+/// in one of its candidates, and `None` when none does (#3328 review).
+/// A headless start that names no profile records this rather than a
+/// guess, so a file that appears later in the project's root still
+/// governs the lane, while a file already there pins the lane to it.
+pub(crate) fn configuration_root_if_present(
+    cwd: &Path,
+    registry: &Path,
+) -> Result<Option<PathBuf>, AgentError> {
+    for candidate in configuration_candidates(cwd, registry)? {
+        if configuration_present(&candidate)? {
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
+}
+
+/// A conventional registry's project — the parent of a registry
+/// directory named `.agentctl` — when it has one.
+pub(crate) fn conventional_registry_project(
+    registry: &Path,
+) -> Result<Option<PathBuf>, AgentError> {
+    if registry.file_name().and_then(|name| name.to_str()) != Some(".agentctl") {
+        return Ok(None);
+    }
+    let registry = std::path::absolute(registry).map_err(|error| {
+        fail(format!(
+            "cannot resolve agent registry {}: {error}",
+            registry.display()
+        ))
+    })?;
+    Ok(registry
+        .parent()
+        .map(|parent| fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf())))
+}
+
+/// The directories whose profile file could govern a start in `cwd`,
+/// `cwd` first.
+fn configuration_candidates(cwd: &Path, registry: &Path) -> Result<Vec<PathBuf>, AgentError> {
+    let root = fs::canonicalize(cwd).map_err(|error| {
+        fail(format!(
+            "cwd is not a directory: {}: {error}",
+            cwd.display()
+        ))
+    })?;
+    let mut candidates = vec![root.clone()];
+    if let Some(parent) = conventional_registry_project(registry)? {
+        if parent != root {
+            candidates.push(parent);
+        }
+    }
+    Ok(candidates)
+}
+
+/// Whether `candidate` holds a profile file, shared or private.
+fn configuration_present(candidate: &Path) -> Result<bool, AgentError> {
+    if candidate.join(SHARED_PROFILE_PATH).exists() {
+        return Ok(true);
+    }
+    let path = candidate.join(PROFILE_PATH);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(fail(format!(
+            "cannot inspect profile config {}: {error}",
+            path.display()
+        ))),
+    }
 }
 
 /// Read the workspace policy belonging to a conventional project registry.
@@ -2701,6 +2763,16 @@ pub(crate) fn required_env_for_launch(
     profile_name: Option<&str>,
 ) -> Result<RequiredEnvContext, AgentError> {
     let root = configuration_root(cwd, registry, true)?;
+    required_env_at(&root, profile_name)
+}
+
+/// [`required_env_for_launch`] at a root the caller already proved
+/// (#3328 review), on the same terms as [`hooks_trust_policy_at`]: no
+/// file there means no requirements, never another directory's file.
+pub(crate) fn required_env_at(
+    root: &Path,
+    profile_name: Option<&str>,
+) -> Result<RequiredEnvContext, AgentError> {
     if !root.join(PROFILE_PATH).exists() {
         return Ok((BTreeMap::new(), None, Vec::new()));
     }
@@ -2709,7 +2781,7 @@ pub(crate) fn required_env_for_launch(
         return Ok((BTreeMap::new(), None, Vec::new()));
     };
     let registry_required = registry_required_env(object.get("required_env"))?;
-    let profiles = load_profiles(&root, true)
+    let profiles = load_profiles(root, true)
         .map(|(_, map)| map)
         .unwrap_or_default();
     let selected = profile_name.and_then(|name| profiles.get(name).cloned());

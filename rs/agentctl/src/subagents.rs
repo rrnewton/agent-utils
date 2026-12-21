@@ -3127,6 +3127,15 @@ struct AgentRecord {
     /// Owner-configured launch profile, when selected.
     #[serde(default)]
     profile: Option<String>,
+    /// The directory whose profile file governs this headless lane,
+    /// settled at start before a slot could move its working directory
+    /// (#3328 review). Every later record-based read goes back to this
+    /// root, because the lane writes its slot and a profile file planted
+    /// there must never decide masks, environment or timeouts. Absent
+    /// on pane lanes, on records written before the field, and on a
+    /// headless start that found no profile file to pin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configuration_root: Option<String>,
     /// Slot boxing policy, when this launch used a wrkslots slot.
     #[serde(default)]
     slot: Option<String>,
@@ -3252,6 +3261,29 @@ struct DeadAdoptionSnapshot {
     content: Vec<u8>,
     record_identity: (u64, u64),
     directory_identity: (u64, u64),
+}
+
+/// A dead-record stop whose exact-byte and death guards all stood,
+/// with the archive it will publish into. The retirement and a
+/// handover's preflight ask the same guards, so a stop that can't
+/// run refuses before the designation moves (#3328 review).
+struct DeadRecordStop<'a> {
+    expected_token: &'a str,
+    expected_hash: &'a str,
+    initial: DeadAdoptionSnapshot,
+    destination: PathBuf,
+}
+
+/// The legacy-adoption form, which also captures the dead pane's
+/// output between its two shell proofs.
+struct LegacyAdoptionStop<'a> {
+    expected_token: &'a str,
+    expected_hash: &'a str,
+    initial: LegacyRecordSnapshot,
+    current: LegacyRecordSnapshot,
+    before: DeadPaneProof,
+    text: String,
+    destination: PathBuf,
 }
 
 #[derive(Debug)]
@@ -3801,13 +3833,17 @@ impl AgentRecord {
                 .slot_isolation
                 .as_deref()
                 .is_some_and(|value| !SLOT_ISOLATIONS.contains(&value))
-            || [&self.slot_path, &self.slot_checkout_alias]
-                .iter()
-                .any(|held| {
-                    held.as_deref().is_some_and(|value| {
-                        !valid_metadata_text(value) || !Path::new(value).is_absolute()
-                    })
+            || [
+                &self.slot_path,
+                &self.slot_checkout_alias,
+                &self.configuration_root,
+            ]
+            .iter()
+            .any(|held| {
+                held.as_deref().is_some_and(|value| {
+                    !valid_metadata_text(value) || !Path::new(value).is_absolute()
                 })
+            })
             || self.reasoning_effort.as_deref().is_some_and(|value| {
                 !matches!(
                     value,
@@ -8883,7 +8919,9 @@ pub struct SlotLaunch {
     pub isolation: Option<String>,
     /// Explicit wrkslots project root; `None` searches upward from the agent cwd.
     pub project: Option<PathBuf>,
-    /// Explicit wrkslots executable; `None` uses `AGENTCTL_WRKSLOTS_BIN`, else `PATH`.
+    /// Explicit wrkslots executable, as a path with a slash in it; `None`
+    /// uses `AGENTCTL_WRKSLOTS_BIN`, then the project's configured one.
+    /// PATH is never consulted.
     pub executable: Option<PathBuf>,
     /// A coordinator box (`agentctl start --project-box`) instead of a slot's box: `slot` is
     /// then the box name, and the registry and every slot are writable inside it.
@@ -8898,6 +8936,15 @@ pub struct SlotLaunch {
     /// An Eden slot's checkout alias (#3195): an existing empty host directory
     /// the box binds the checkout at, and where the agent then works.
     pub checkout_alias: Option<PathBuf>,
+    /// The slot directory a `write_sandbox` derivation read out of the
+    /// working directory, canonicalised. Only that derivation sets it,
+    /// and the resolver then requires the
+    /// slot manager to name this very directory, so a `slots/<name>`
+    /// planted inside a checkout can't box a lane to whatever slot of
+    /// that name the project happens to hold. An explicit `--slot` names
+    /// a slot and leaves it `None`, since the caller asked for that slot
+    /// wherever the manager keeps it.
+    pub derived_slot_path: Option<PathBuf>,
 }
 
 /// What the slot manager reported for one launch (#3195).
@@ -8981,14 +9028,50 @@ fn alias_below_tmp(alias: &Path) -> bool {
     resolved.starts_with(fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp")))
 }
 
-/// The slot a `--cwd` inside a flat slot directory names: the directory itself
-/// when its parent is named `slots` (`<project>/worktrees/slots/<name>`).
-pub(crate) fn slot_from_cwd(cwd: &Path) -> Option<String> {
-    let parent = cwd.parent()?.file_name()?.to_str()?;
-    if parent != "slots" {
+/// The slot a working directory sits in, as its name and its directory:
+/// the nearest ancestor whose parent is named `slots`, so
+/// `<project>/worktrees/slots/<name>` names `<name>` from the slot
+/// itself and from anything below it.
+///
+/// The directory is canonicalised first, and that one step is what makes
+/// the spellings agree. `-C .../slots/lane1` with the default `--cwd .`
+/// arrives here as `.`, `-C .../slots --cwd lane1` as `lane1`, and a
+/// slot subdirectory as itself; reading any of them lexically refused a
+/// launch that was standing in the slot it asked to be boxed to, even
+/// though `-C` promises that `--cwd .` agrees about where the command
+/// runs. Canonicalising also settles links in both directions, since a
+/// link into a slot lands in the slot and a link out of one doesn't
+/// keep the slot's name. A directory that isn't there names no slot, and
+/// neither does `slots` itself.
+///
+/// The name still comes from the `slots` convention rather than from the
+/// slot manager, so a project whose `worktrees_dir` doesn't end in
+/// `slots` derives nothing and its profile launch refuses as before;
+/// `--slot` is the route there. Because a convention can be imitated
+/// inside a checkout, the directory rides along beside the name and
+/// [`resolve_slot_launch`] checks it against the manager's own answer.
+pub(crate) fn slot_from_cwd(cwd: &Path) -> Option<(String, PathBuf)> {
+    let canonical = fs::canonicalize(cwd).ok()?;
+    if !canonical.is_dir() {
         return None;
     }
-    cwd.file_name()?.to_str().map(str::to_owned)
+    for directory in canonical.ancestors() {
+        let Some(parent) = directory.parent() else {
+            continue;
+        };
+        if parent
+            .file_name()
+            .is_none_or(|name| name != std::ffi::OsStr::new("slots"))
+        {
+            continue;
+        }
+        // The nearest `slots` decides, whatever its child's name is: a
+        // name that isn't UTF-8 names no slot agentctl can ask for, and
+        // climbing past it would box the lane to an outer slot instead.
+        let name = directory.file_name()?.to_str()?;
+        return Some((name.to_owned(), directory.to_path_buf()));
+    }
+    None
 }
 
 /// The isolation a boxed launch may use, given the effective isolation the slot
@@ -9103,10 +9186,65 @@ pub(crate) fn project_wrkslots(registry: &Path) -> Option<PathBuf> {
         .or_else(wrkslots_executable)
 }
 
-fn wrkslots_executable() -> Option<PathBuf> {
-    std::env::var_os(WRKSLOTS_BIN_ENV)
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+/// Whether `value` is a bare command name, which is the one spelling an
+/// exec looks up on PATH. The slash decides it, exactly as it does for
+/// the exec itself, so `wrkslots/` and `./wrkslots` are paths while `.`
+/// and `wrkslots` aren't.
+fn bare_command_name(value: &Path) -> bool {
+    !value.as_os_str().to_string_lossy().contains('/')
+}
+
+/// The slot manager an `AGENTCTL_WRKSLOTS_BIN` value names, from `cwd`.
+///
+/// PATH is never consulted (#742), so a bare name resolves to nothing
+/// and says why, rather than running whatever PATH happened to hold.
+/// It doesn't become `cwd`/name either: a lane can plant an executable
+/// in the directory a coordinator stands in, and quietly promoting that
+/// file to the slot manager is worse than the lookup it replaces. A
+/// relative path with a slash in it is made absolute from `cwd` here,
+/// in this process, because the slot manager runs with its own working
+/// directory set to the project — `-C /A` with `./bin/wrkslots` and a
+/// project at `/B` used to run `/B/bin/wrkslots`, or nothing at all.
+fn wrkslots_bin_value(value: &Path, cwd: &Path) -> Option<PathBuf> {
+    if bare_command_name(value) {
+        eprintln!(
+            "agentctl: warning: ignoring {WRKSLOTS_BIN_ENV}={value:?}: a bare name would be \
+             looked up on PATH, and PATH is never consulted for the slot manager; give a path \
+             with a slash in it, such as ./bin/wrkslots or an absolute path"
+        );
+        return None;
+    }
+    Some(crate::units::absolute_from(cwd, value))
+}
+
+/// The slot manager `AGENTCTL_WRKSLOTS_BIN` names, judged from where
+/// this command stands — which is where `-C` left it, since the change
+/// happens before anything resolves a path.
+pub(crate) fn wrkslots_executable() -> Option<PathBuf> {
+    let value = PathBuf::from(std::env::var_os(WRKSLOTS_BIN_ENV).filter(|v| !v.is_empty())?);
+    if value.is_absolute() || bare_command_name(&value) {
+        // Neither spelling needs a directory, so a working directory
+        // that was deleted under this process still gets its answer.
+        return wrkslots_bin_value(&value, Path::new("/"));
+    }
+    wrkslots_bin_value(&value, &std::env::current_dir().ok()?)
+}
+
+/// A slot manager a caller named itself, under the rule the variable
+/// gets: a bare name refuses by name rather than consulting PATH or
+/// falling through to a configured manager nobody asked for, and a
+/// relative path is judged from where this command stands, since the
+/// manager itself runs in the project directory. `None` when the path
+/// is relative and the working directory can't be read.
+fn explicit_wrkslots(value: &Path) -> Result<Option<PathBuf>> {
+    if bare_command_name(value) {
+        return Err(fail(format!(
+            "wrkslots executable {value:?} is a bare name, and PATH is never consulted for \
+             the slot manager; give a path with a slash in it, such as ./bin/wrkslots or an \
+             absolute path"
+        )));
+    }
+    Ok(crate::units::absolute_from_current_dir(value))
 }
 
 // Whether this `slot-blockers` call met a wrkslots too old for it (#3004).
@@ -9212,11 +9350,14 @@ pub(crate) fn slot_shell_command_request(
             return Err(fail("--box-writable must be worktrees or project"));
         }
     }
-    let executable = launch
-        .executable
-        .clone()
-        .or_else(wrkslots_executable)
-        .ok_or_else(|| {
+    // Judged here as well as in the resolver, because revive asks the
+    // slot manager directly and a test seam can name one too: no route
+    // hands an exec a bare name or a path relative to the project.
+    let executable = match launch.executable.as_deref() {
+        Some(executable) => explicit_wrkslots(executable)?,
+        None => wrkslots_executable(),
+    }
+    .ok_or_else(|| {
             fail(if launch.project_box {
                 "--project-box needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, \"wrkslots\" in the project's .agentctl/profiles.json, or the team folder's bin/wrkslots (PATH is never consulted)"
             } else {
@@ -9505,7 +9646,11 @@ pub(crate) fn slot_shell_command_request(
 /// Muse's runtime works there. Claude Code doesn't: its native binary
 /// performs the seteuid step a user namespace refuses, so userns refuses
 /// for it however it was reached, and cgroup — a real slot, owner, limits
-/// and build cache, with no file-system view — is its headless form.
+/// and build cache, with no file-system view — is its headless form. Pi
+/// is cgroup-only too, for a different reason: the box doesn't share
+/// `~/.pi`, so its sessions would sit read-only or in a private home
+/// layer the wrapper outside the box can't read, and resume and
+/// delivery recovery both read those sessions.
 pub(crate) fn resolve_headless_box_isolation(
     harness: &str,
     effective: &str,
@@ -9520,10 +9665,19 @@ pub(crate) fn resolve_headless_box_isolation(
              the slot, its limits and its build cache with no file-system view",
         ));
     }
+    if effective == "userns" && harness == "pi" {
+        return Err(fail(
+            "a headless Pi lane can't run under userns slot isolation (#3328): the box \
+             doesn't share ~/.pi, so Pi's sessions would be read-only or land in a private \
+             home layer the wrapper outside the box can't read, and resume and delivery \
+             recovery both read those sessions. Use --slot-isolation cgroup, which gives it \
+             the slot, its limits and its build cache with no file-system view",
+        ));
+    }
     if effective != "root" {
         return Ok(effective.to_owned());
     }
-    if write_sandbox && !explicit_root && harness != "claude" {
+    if write_sandbox && !explicit_root && harness == "muse" {
         return Ok("userns".to_owned());
     }
     Err(fail(format!(
@@ -9533,6 +9687,9 @@ pub(crate) fn resolve_headless_box_isolation(
          {}",
         if harness == "claude" {
             "Claude Code can't enter a user namespace either, so use --slot-isolation cgroup"
+        } else if harness == "pi" {
+            "Pi needs ~/.pi shared for its sessions, which a user namespace doesn't do, so \
+             use --slot-isolation cgroup"
         } else {
             "Use --slot-isolation userns for the confined view, or cgroup for limits only"
         }
@@ -9583,9 +9740,19 @@ pub(crate) fn resolve_slot_launch(
         ))
     })?;
     let mut launch = launch.clone();
-    if launch.executable.is_none() {
-        launch.executable = revive::configured_wrkslots(registry)?;
-    }
+    // The launch the caller gets back carries the manager as an
+    // absolute path, since later steps bind a slot owner and spawn a
+    // boxed harness through it from other directories.
+    launch.executable = match launch.executable.clone() {
+        Some(executable) => Some(explicit_wrkslots(&executable)?.ok_or_else(|| {
+            fail(format!(
+                "wrkslots executable {} is relative and the working directory can't be read, \
+                 so it can't be judged from where this command stands",
+                executable.display()
+            ))
+        })?),
+        None => revive::configured_wrkslots(registry)?,
+    };
     if launch.project_box && launch.box_cwd.is_none() {
         // A coordinator box starts where the agent was asked to work.
         launch.box_cwd = Some(cwd.to_path_buf());
@@ -9643,6 +9810,30 @@ pub(crate) fn resolve_slot_launch(
     // host while the checkout behind it is gone.
     let slot_cwd = existing_slot_directory(&shell.cwd, "the slot's landing directory", "")?;
     let slot_path = existing_slot_directory(&shell.slot_path, "slot directory", "")?;
+    // A derived slot has to be the directory it was derived from. The
+    // derivation reads a name out of the `slots` convention, and a
+    // checkout can imitate that convention inside itself, so without
+    // this check a working directory below `slots/lane1/slots/other`
+    // would box the lane to the project's real `other` — a slot nobody
+    // was standing in. Both sides are canonicalised, which is what lets
+    // a slot reached through a link still match. An explicit `--slot`
+    // carries no derived directory and isn't judged this way.
+    if let Some(derived) = launch
+        .derived_slot_path
+        .as_deref()
+        .filter(|derived| *derived != slot_path.as_path())
+    {
+        return Err(fail(format!(
+            "the working directory sits in {}, which reads as slot {:?}, but the slot \
+             manager keeps that slot at {}; a write_sandbox profile boxes a lane only to \
+             the slot it's standing in, so pass --slot {:?} if that slot is the one you \
+             mean",
+            derived.display(),
+            launch.slot,
+            slot_path.display(),
+            launch.slot
+        )));
+    }
     if let Some(checkout) = shell.eden_checkout.as_deref() {
         existing_slot_directory(
             checkout,
@@ -10696,7 +10887,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         mode: &str,
     ) -> Result<()> {
         let root = crate::profiles::configuration_root(cwd, &self.registry, false)?;
-        let (path, profiles) = crate::profiles::load_profiles(&root, false)?;
+        self.validate_attach_profile_at(&root, profile_name, harness, mode)
+    }
+
+    /// [`Self::validate_attach_profile`] at a root the caller already
+    /// proved (#3328 review): binding a profile to a headless record
+    /// reads the record's own root, never a file in its slot.
+    fn validate_attach_profile_at(
+        &self,
+        root: &Path,
+        profile_name: &str,
+        harness: &str,
+        mode: &str,
+    ) -> Result<()> {
+        let (path, profiles) = crate::profiles::load_profiles(root, false)?;
         let profile = profiles.get(profile_name).ok_or_else(|| {
             fail(format!(
                 "launch profile {profile_name:?} is not defined in {}",
@@ -11711,10 +11915,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     fn save(&self, record: &AgentRecord) -> Result<()> {
         // The v2-set stamp follows the override on every spec build
         // (#2558): one place, so revive, refresh, anchor and restart
-        // cannot lose it.
+        // cannot lose it. A slotted headless lane still carrying the
+        // unslotted wrapper schema takes its stamp here too (#3328
+        // review), so a lane started before the stamp stops being
+        // readable by a build that would run it unboxed at its first
+        // write under a current one, whatever path writes it.
         let stamped;
-        let record = if record.launch_spec.is_some() {
+        let record = if record.launch_spec.is_some() || headless::headless_spec_needs_stamp(record)
+        {
             let mut clone = record.clone();
+            headless::stamp_headless_spec(&mut clone);
             if let Some(spec) = clone
                 .launch_spec
                 .as_mut()
@@ -15846,6 +16056,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             former_names: Vec::new(),
             native_session,
             profile: options.profile.clone(),
+            configuration_root: None,
             slot: options
                 .slot
                 .as_ref()
@@ -16244,7 +16455,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             return Err(fail(format!("{agent_name} has no recorded slot to rebind")));
         };
         let wrkslots = project_wrkslots(&self.registry).ok_or_else(|| {
-            fail("no wrkslots found (PATH, AGENTCTL_WRKSLOTS_BIN, or profiles.json)")
+            fail("no wrkslots found (AGENTCTL_WRKSLOTS_BIN, profiles.json \"wrkslots\", or the team folder's bin/wrkslots; PATH is never consulted)")
         })?;
         let project = PathBuf::from(project);
         match self
@@ -16622,6 +16833,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .as_deref()
                 .map(|value| NativeSession::new(&options.harness, value, "observed")),
             profile: options.profile.clone(),
+            configuration_root: None,
             slot: None,
             slot_project: None,
             slot_isolation: None,
@@ -16867,11 +17079,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // (#1932): resolved from profiles.json (profile, then registry
         // default, then built-in decline); logged, never persisted.
         let hooks_policy = if record.harness == "muse" {
-            Some(crate::profiles::hooks_trust_policy(
-                std::path::Path::new(&record.cwd),
-                &self.registry,
-                record.profile.as_deref(),
-            )?)
+            Some(self.hooks_trust_policy_for(record)?)
         } else {
             None
         };
@@ -17516,11 +17724,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // outright. Revive already refuses both before it gets here.
         let profile = match (include_settings, record.profile.as_deref()) {
             (true, Some(name)) => {
-                let root = crate::profiles::configuration_root(
-                    Path::new(&record.cwd),
-                    &self.registry,
-                    false,
-                )?;
+                let root = self.configuration_root_for_record(record, false)?;
                 let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
                 Some(profiles.get(name).cloned().ok_or_else(|| {
                     fail(format!(
@@ -17656,11 +17860,62 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         Ok(arguments)
     }
 
+    /// The directory whose profile file governs `record`, for every
+    /// read a record drives (#3328 review).
+    ///
+    /// A headless start records the root it settled before a slot could
+    /// move the lane, and that root comes back here as it stands: a
+    /// file deleted there is the caller's to judge, never a reason to
+    /// search again, because the search starts in the lane's working
+    /// directory and a slotted lane writes that directory. A slotted
+    /// headless record written before the field existed reads the
+    /// registry's project instead — the file its start would have
+    /// pinned in the ordinary case — and never its slot. Everything
+    /// else, panes included, keeps the search it always had, so a pane
+    /// lane working in another project still finds that project's
+    /// profiles. `absent_ok` belongs to that search alone.
+    pub(super) fn configuration_root_for_record(
+        &self,
+        record: &AgentRecord,
+        absent_ok: bool,
+    ) -> Result<PathBuf> {
+        if let Some(root) = record.configuration_root.as_deref() {
+            return Ok(PathBuf::from(root));
+        }
+        if record.is_headless() && record.slot.as_deref().is_some_and(|slot| !slot.is_empty()) {
+            return Ok(
+                crate::profiles::conventional_registry_project(&self.registry)?
+                    .unwrap_or_else(|| self.registry.clone()),
+            );
+        }
+        crate::profiles::configuration_root(Path::new(&record.cwd), &self.registry, absent_ok)
+    }
+
+    /// [`Self::configuration_root_for_record`] for a caller outside this
+    /// module that holds only a name: `None` when no record stands, so
+    /// the caller keeps whatever it did for a missing lane.
+    pub(crate) fn configuration_root_for_agent(
+        &self,
+        agent_name: &str,
+        absent_ok: bool,
+    ) -> Result<Option<PathBuf>> {
+        match self.load(agent_name) {
+            Ok(record) => Ok(Some(
+                self.configuration_root_for_record(&record, absent_ok)?,
+            )),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// The hooks-trust answer for `record`, read at its own root.
+    pub(super) fn hooks_trust_policy_for(&self, record: &AgentRecord) -> Result<(String, String)> {
+        let root = self.configuration_root_for_record(record, true)?;
+        crate::profiles::hooks_trust_policy_at(&root, record.profile.as_deref())
+    }
+
     fn profile_for_record(&self, record: &AgentRecord) -> Option<crate::profiles::LaunchProfile> {
         let profile_name = record.profile.as_deref()?;
-        let root =
-            crate::profiles::configuration_root(Path::new(&record.cwd), &self.registry, false)
-                .ok()?;
+        let root = self.configuration_root_for_record(record, false).ok()?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false).ok()?;
         profiles.get(profile_name).cloned()
     }
@@ -20247,11 +20502,7 @@ its drain would also type, so it was not queued",
         if !crate::client::muse_hooks_trust_dialog(&screen) {
             return Ok(None);
         }
-        let (decision, source) = crate::profiles::hooks_trust_policy(
-            std::path::Path::new(&record.cwd),
-            &self.registry,
-            record.profile.as_deref(),
-        )?;
+        let (decision, source) = self.hooks_trust_policy_for(&record)?;
         let Some(count) = self.client.answer_hooks_trust_dialog(&pane_id, &decision)? else {
             return Err(fail(format!(
                 "agent {agent_name}'s hooks dialog changed before it could be answered; nothing was confirmed"
@@ -20451,11 +20702,7 @@ its drain would also type, so it was not queued",
         // The relaunch answers Muse's plugin-hooks trust dialog per
         // policy, as a start does (#1932).
         let hooks_policy = if record.harness == "muse" {
-            Some(crate::profiles::hooks_trust_policy(
-                std::path::Path::new(&record.cwd),
-                &self.registry,
-                record.profile.as_deref(),
-            )?)
+            Some(self.hooks_trust_policy_for(&record)?)
         } else {
             None
         };
@@ -22995,11 +23242,8 @@ its drain would also type, so it was not queued",
         agent_name: &str,
     ) -> Result<crate::profiles::PermissionPolicy> {
         let record = self.load(agent_name)?;
-        let mut policy = crate::profiles::permission_policy(
-            std::path::Path::new(&record.cwd),
-            &self.registry,
-            record.profile.as_deref(),
-        )?;
+        let root = self.configuration_root_for_record(&record, true)?;
+        let mut policy = crate::profiles::permission_policy_at(&root, record.profile.as_deref())?;
         // A pane agentctl never types into can only be reported: the
         // watcher then pages as before rather than wait on a refusal.
         let unrefusable = if record.is_foreign() {
@@ -23325,9 +23569,10 @@ its drain would also type, so it was not queued",
                 token_marker(&record.token)
             )));
         }
-        let cwd = fs::canonicalize(&record.cwd)
+        fs::canonicalize(&record.cwd)
             .map_err(|_| fail("recorded starting directory is unavailable"))?;
-        self.validate_attach_profile(&cwd, profile_name, &record.harness, &record.mode)?;
+        let root = self.configuration_root_for_record(&record, false)?;
+        self.validate_attach_profile_at(&root, profile_name, &record.harness, &record.mode)?;
         if record.profile.as_deref() == Some(profile_name) {
             return self.status_record(&record);
         }
@@ -24580,13 +24825,16 @@ its drain would also type, so it was not queued",
         self.recover_legacy_adoption_locked_with(record, pinned, options, || {})
     }
 
-    fn recover_legacy_adoption_locked_with(
+    /// Every guard legacy adoption recovery makes before it publishes
+    /// anything: the exact token and record bytes, the record class,
+    /// the dead pane's shell proof on both sides of its output
+    /// capture, and a free archive destination.
+    fn legacy_adoption_stop_guards<'a>(
         &self,
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
-        options: &StopOptions,
-        after_output_preparation: impl FnOnce(),
-    ) -> Result<Value> {
+        options: &'a StopOptions,
+    ) -> Result<LegacyAdoptionStop<'a>> {
         let expected_token = options.expected_token.as_deref().ok_or_else(|| {
             fail("legacy adoption recovery requires --expected-token and --expected-record-sha256")
         })?;
@@ -24630,6 +24878,35 @@ its drain would also type, so it was not queued",
             )));
         }
         let (_archive, destination) = self.archive_destination(current)?;
+        Ok(LegacyAdoptionStop {
+            expected_token,
+            expected_hash,
+            initial,
+            current: current_snapshot,
+            before,
+            text,
+            destination,
+        })
+    }
+
+    fn recover_legacy_adoption_locked_with(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        options: &StopOptions,
+        after_output_preparation: impl FnOnce(),
+    ) -> Result<Value> {
+        let LegacyAdoptionStop {
+            expected_token,
+            expected_hash,
+            initial,
+            current: current_snapshot,
+            before,
+            text,
+            destination,
+        } = self.legacy_adoption_stop_guards(record, pinned, options)?;
+        let record = &initial.record;
+        let current = &current_snapshot.record;
         let captured = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|error| fail(error.to_string()))?
@@ -25064,6 +25341,137 @@ its drain would also type, so it was not queued",
         }))
     }
 
+    /// The exact-byte half both dead retirements share: the assertions
+    /// are present, the digest is well formed, and the pinned record
+    /// is still the one the caller loaded, byte for byte.
+    fn dead_record_snapshot<'a>(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        queue: &RetirementQueue,
+        options: &'a StopOptions,
+        requires: &str,
+        changed: &str,
+    ) -> Result<(&'a str, &'a str, DeadAdoptionSnapshot)> {
+        let expected_token = options
+            .expected_token
+            .as_deref()
+            .ok_or_else(|| fail(requires.to_owned()))?;
+        let expected_hash = options
+            .expected_record_sha256
+            .as_deref()
+            .ok_or_else(|| fail(requires.to_owned()))?;
+        if !stop_advice::valid_record_digest(expected_hash) {
+            return Err(fail(
+                "expected-record-sha256 must be exactly 64 lowercase hexadecimal characters",
+            ));
+        }
+        let initial = self.dead_adoption_snapshot(pinned, expected_token)?;
+        if &initial.record != record
+            || format!("{:x}", Sha256::digest(&initial.content)) != expected_hash
+        {
+            return Err(fail(changed.to_owned()));
+        }
+        self.verify_retirement_queue(pinned, queue)?;
+        Ok((expected_token, expected_hash, initial))
+    }
+
+    /// Every guard dead adoption retirement makes before it publishes:
+    /// the exact bytes, the pinned harness proved dead, and a free
+    /// archive destination.
+    fn dead_adoption_stop_guards<'a>(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        queue: &RetirementQueue,
+        options: &'a StopOptions,
+    ) -> Result<DeadRecordStop<'a>> {
+        let (expected_token, expected_hash, initial) = self.dead_record_snapshot(
+            record,
+            pinned,
+            queue,
+            options,
+            "dead adoption retirement requires --expected-token and --expected-record-sha256",
+            "adopted record changed before dead adoption retirement",
+        )?;
+        self.require_dead_adoption(&initial.record)?;
+        let (_, destination) = self.archive_destination(&initial.record)?;
+        Ok(DeadRecordStop {
+            expected_token,
+            expected_hash,
+            initial,
+            destination,
+        })
+    }
+
+    /// The native form: Herdr's own lookup, or the previous-boot
+    /// proof with no live session holder, says the agent is gone.
+    fn dead_native_stop_guards<'a>(
+        &self,
+        record: &AgentRecord,
+        pinned: &PinnedAgentDirectory,
+        queue: &RetirementQueue,
+        options: &'a StopOptions,
+        recovery: &mut RecoveryAction,
+    ) -> Result<DeadRecordStop<'a>> {
+        let (expected_token, expected_hash, initial) = self.dead_record_snapshot(
+            record,
+            pinned,
+            queue,
+            options,
+            "dead native retirement requires --expected-token and --expected-record-sha256",
+            "native record changed before dead native retirement",
+        )?;
+        self.require_dead_native(&initial.record, expected_hash, options.keep_slot, recovery)?;
+        let (_, destination) = self.archive_destination(&initial.record)?;
+        Ok(DeadRecordStop {
+            expected_token,
+            expected_hash,
+            initial,
+            destination,
+        })
+    }
+
+    /// The dead-record path `options` selects, judged whole, or
+    /// `false` when it selects none. A handover's preflight runs this
+    /// where the stop would, after the slot plan, so a wrong digest or
+    /// a harness that isn't dead refuses while the old coordinator is
+    /// still designated. The stop re-proves everything at publication,
+    /// which is the answer that counts.
+    pub(super) fn dead_record_stop_preflight(
+        &self,
+        agent_name: &str,
+        record: &AgentRecord,
+        options: &StopOptions,
+    ) -> Result<bool> {
+        if options.retire_dead_adoption || options.retire_dead_native {
+            let pinned = self.pinned_agent_directory(agent_name)?;
+            let queue = self.retirement_queue_locks(&pinned)?;
+            if options.retire_dead_adoption {
+                self.dead_adoption_stop_guards(record, &pinned, &queue, options)?;
+            } else {
+                let mut recovery = RecoveryAction::Doctor;
+                self.dead_native_stop_guards(record, &pinned, &queue, options, &mut recovery)?;
+            }
+            // Publication refuses a pending rename or move too; the
+            // move was judged before the slot plan, and the rename is
+            // cheap to ask about here rather than after a designation.
+            self.refuse_pending_rename(&[&record.name])?;
+            return Ok(true);
+        }
+        if options.recover_legacy_adoption {
+            let pane_id = record
+                .pane_id
+                .as_deref()
+                .ok_or_else(|| fail("legacy adopted record has no pane identity"))?;
+            let _pane_lock = self.pane_lock(pane_id)?;
+            let pinned = self.pinned_agent_directory(agent_name)?;
+            self.legacy_adoption_stop_guards(record, &pinned, options)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn retire_dead_adoption_locked(
         &self,
         record: &AgentRecord,
@@ -25082,29 +25490,13 @@ its drain would also type, so it was not queued",
         options: &StopOptions,
         after_initial_proof: impl FnOnce(),
     ) -> Result<Value> {
-        let expected_token = options.expected_token.as_deref().ok_or_else(|| {
-            fail("dead adoption retirement requires --expected-token and --expected-record-sha256")
-        })?;
-        let expected_hash = options.expected_record_sha256.as_deref().ok_or_else(|| {
-            fail("dead adoption retirement requires --expected-token and --expected-record-sha256")
-        })?;
-        if !stop_advice::valid_record_digest(expected_hash) {
-            return Err(fail(
-                "expected-record-sha256 must be exactly 64 lowercase hexadecimal characters",
-            ));
-        }
-        let initial = self.dead_adoption_snapshot(pinned, expected_token)?;
-        if &initial.record != record
-            || format!("{:x}", Sha256::digest(&initial.content)) != expected_hash
-        {
-            return Err(fail(
-                "adopted record changed before dead adoption retirement",
-            ));
-        }
-        self.verify_retirement_queue(pinned, queue)?;
-        self.require_dead_adoption(&initial.record)?;
+        let DeadRecordStop {
+            expected_token,
+            expected_hash,
+            initial,
+            destination,
+        } = self.dead_adoption_stop_guards(record, pinned, queue, options)?;
         after_initial_proof();
-        let (_, destination) = self.archive_destination(&initial.record)?;
         let mut published = false;
         self.publish_pinned_directory_with_preflight(
             pinned,
@@ -25164,26 +25556,12 @@ its drain would also type, so it was not queued",
         options: &StopOptions,
         recovery: &mut RecoveryAction,
     ) -> Result<Value> {
-        let expected_token = options.expected_token.as_deref().ok_or_else(|| {
-            fail("dead native retirement requires --expected-token and --expected-record-sha256")
-        })?;
-        let expected_hash = options.expected_record_sha256.as_deref().ok_or_else(|| {
-            fail("dead native retirement requires --expected-token and --expected-record-sha256")
-        })?;
-        if !stop_advice::valid_record_digest(expected_hash) {
-            return Err(fail(
-                "expected-record-sha256 must be exactly 64 lowercase hexadecimal characters",
-            ));
-        }
-        let initial = self.dead_adoption_snapshot(pinned, expected_token)?;
-        if &initial.record != record
-            || format!("{:x}", Sha256::digest(&initial.content)) != expected_hash
-        {
-            return Err(fail("native record changed before dead native retirement"));
-        }
-        self.verify_retirement_queue(pinned, queue)?;
-        self.require_dead_native(&initial.record, expected_hash, options.keep_slot, recovery)?;
-        let (_, destination) = self.archive_destination(&initial.record)?;
+        let DeadRecordStop {
+            expected_token,
+            expected_hash,
+            initial,
+            destination,
+        } = self.dead_native_stop_guards(record, pinned, queue, options, recovery)?;
         let mut published = false;
         self.publish_pinned_directory_with_preflight(
             pinned,
@@ -25475,7 +25853,7 @@ its drain would also type, so it was not queued",
                 record.slot_path.as_deref().unwrap_or(&record.cwd),
             ))
         });
-        let executable = project_wrkslots(&self.registry);
+        let executable = self.slot_stop_wrkslots(record)?;
         let (Some(executable), Some(project)) = (executable, project) else {
             return Err(fail(format!(
                 "refusing to stop {:?}: it holds wrkslots slot {slot:?} but the slot's \
@@ -25866,15 +26244,10 @@ its drain would also type, so it was not queued",
             })
     }
 
-    fn stop_with_options_inner(
-        &self,
-        agent_name: &str,
-        options: &StopOptions,
-        recovery: &mut RecoveryAction,
-    ) -> Result<Value> {
-        let _lock = self.lock(agent_name)?;
-        self.abandon_dead_revive_for_stop(agent_name)?;
-        let mut record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
+    /// The option conflicts every stop route shares, judged against
+    /// the record the caller loaded. A handover's preflight asks the
+    /// same ones, so the two can't drift (#3328 review).
+    pub(super) fn stop_option_guards(record: &AgentRecord, options: &StopOptions) -> Result<()> {
         if options.recover_legacy_adoption && options.retire_dead_adoption {
             return Err(fail(
                 "--retire-dead-adoption and --recover-legacy-adoption are mutually exclusive",
@@ -25892,6 +26265,37 @@ its drain would also type, so it was not queued",
                 "--keep-slot applies only to interactive herdr or tmux records and headless wrapper records, whose stop the slot gate covers (#3328); a turn-runner or agentcloud stop never consults wrkslots, so there is no slot judgement to set aside",
             ));
         }
+        Ok(())
+    }
+
+    /// The generation assertion a stop carries, when it carries one.
+    pub(super) fn check_stop_token(
+        agent_name: &str,
+        record: &AgentRecord,
+        options: &StopOptions,
+    ) -> Result<()> {
+        if options
+            .expected_token
+            .as_deref()
+            .is_some_and(|expected| !token_matches(expected, &record.token))
+        {
+            return Err(fail(format!(
+                "agent {agent_name:?} was replaced before this operation"
+            )));
+        }
+        Ok(())
+    }
+
+    fn stop_with_options_inner(
+        &self,
+        agent_name: &str,
+        options: &StopOptions,
+        recovery: &mut RecoveryAction,
+    ) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        self.abandon_dead_revive_for_stop(agent_name)?;
+        let mut record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
+        Self::stop_option_guards(&record, options)?;
         if record.adapter == turn_runner::ADAPTER {
             return self.retire_turn_runner(record, options, recovery);
         }
@@ -25910,15 +26314,7 @@ its drain would also type, so it was not queued",
                 return Err(fail("--skip-cloud-halt applies only to agentcloud agents"));
             }
         }
-        if options
-            .expected_token
-            .as_deref()
-            .is_some_and(|expected| !token_matches(expected, &record.token))
-        {
-            return Err(fail(format!(
-                "agent {agent_name:?} was replaced before this operation"
-            )));
-        }
+        Self::check_stop_token(agent_name, &record, options)?;
         let supplemental =
             !options.recover_legacy_adoption && Self::dead_adoption_anchor(&record).is_ok();
         // A sessionless ordinary stop claims a session (#2731), so it
@@ -29493,6 +29889,9 @@ pub(crate) mod tests {
                     "--project-root {project} --wait-lock 30 transfer-owner s1 --agent slot-agent \
                      --owner-pid 4242 --expected-generation 3"
                 ),
+                // The hold is judged on a fresh row, never the one the
+                // transfer may have spent minutes behind (#3328 review).
+                format!("--project-root {project} --wait-lock 30 status --slot s1 --format json"),
             ]
         );
         // The shell-command call is still the one argv-root records.
@@ -29513,7 +29912,11 @@ pub(crate) mod tests {
         // #1342: the slot's recorded purpose comes from the same status row.
         assert_eq!(status["purpose"], "the slot purpose", "{status}");
         let calls = owner_calls(&fixture, "ok");
-        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(
+            calls.len(),
+            3,
+            "status, transfer, fresh hold read: {calls:?}"
+        );
         assert!(calls[1].ends_with(&format!(
             "transfer-owner s1 --agent slot-agent --owner-pid {pid} --expected-generation 3"
         )));
@@ -29569,8 +29972,8 @@ pub(crate) mod tests {
         assert!(status.get("slot_owner_owed").is_none(), "{status}");
         assert_eq!(
             owner_calls(&fixture, "root").len(),
-            3,
-            "status, refusal, retry"
+            4,
+            "status, refusal, retry, fresh hold read"
         );
     }
 
@@ -30777,12 +31180,80 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
     #[test]
     fn write_sandbox_slot_is_derived_from_cwd_and_only_a_non_relay_root_coerces() {
         // #1205 lane-write-sandbox: the opt-in profile flag boxes Muse too.
+        // The directory is canonicalised before it's read, so these are
+        // real directories: a lexical read refused the default --cwd .
+        // after -C into a slot, --cwd lane1 from slots, and every
+        // directory below a slot, while -C promised they'd all agree.
+        // The real-binary test in chdir_help_json.rs covers those
+        // relative spellings themselves, since a unit test can't move
+        // the process directory out from under its neighbours.
+        let fixture = Fixture::new();
+        let project = fixture.root.join("project");
+        let slots = project.join("worktrees/slots");
+        let lane = slots.join("lane1");
+        let deeper = lane.join("sub/deeper");
+        let inner = lane.join("slots/other");
+        let outside = fixture.root.join("outside");
+        for directory in [
+            deeper.clone(),
+            inner.join("sub"),
+            slots.join("slots"),
+            project.join("trees/lane1"),
+            outside.clone(),
+        ] {
+            fs::create_dir_all(&directory).unwrap();
+        }
+        std::os::unix::fs::symlink(&deeper, fixture.root.join("link-in")).unwrap();
+        std::os::unix::fs::symlink(&lane, fixture.root.join("link-to-slot")).unwrap();
+        std::os::unix::fs::symlink(&outside, lane.join("link-out")).unwrap();
+        let canonical_lane = fs::canonicalize(&lane).unwrap();
+        let derived = Some(("lane1".to_owned(), canonical_lane));
+        let trailing = format!("{}/", lane.display());
+        for cwd in [
+            lane.clone(),
+            PathBuf::from(trailing),
+            lane.join("."),
+            slots.join("lane1/."),
+            lane.join("sub"),
+            deeper.clone(),
+            lane.join("sub/../sub/deeper"),
+            fixture.root.join("link-in"),
+            fixture.root.join("link-to-slot"),
+            // The inner `slots` directory itself still sits in lane1.
+            lane.join("slots"),
+        ] {
+            assert_eq!(slot_from_cwd(&cwd), derived, "{}", cwd.display());
+        }
+        // A slot can be called `slots`, and the nearest `slots` decides
+        // below one: an imitation inside a checkout reads as the slot it
+        // imitates, which is exactly what the resolver's check is for.
         assert_eq!(
-            slot_from_cwd(Path::new("/p/worktrees/slots/sandbox")).as_deref(),
-            Some("sandbox")
+            slot_from_cwd(&slots.join("slots")),
+            Some((
+                "slots".to_owned(),
+                fs::canonicalize(slots.join("slots")).unwrap()
+            ))
         );
-        assert_eq!(slot_from_cwd(Path::new("/p/worktrees/sandbox")), None);
-        assert_eq!(slot_from_cwd(Path::new("/p")), None);
+        assert_eq!(
+            slot_from_cwd(&inner.join("sub")),
+            Some(("other".to_owned(), fs::canonicalize(&inner).unwrap()))
+        );
+        for cwd in [
+            slots.clone(),
+            project.clone(),
+            // A worktrees_dir that doesn't end in `slots` derives
+            // nothing, since the name comes from the convention.
+            project.join("trees/lane1"),
+            outside.clone(),
+            // A link out of a slot doesn't keep the slot's name.
+            lane.join("link-out"),
+            lane.join("missing"),
+            fixture.root.join("missing/slots/lane1"),
+        ] {
+            assert_eq!(slot_from_cwd(&cwd), None, "{}", cwd.display());
+        }
+        fs::write(lane.join("a-file"), "").unwrap();
+        assert_eq!(slot_from_cwd(&lane.join("a-file")), None);
         // Muse is a relay harness (#1583): root stays root for it too.
         assert_eq!(
             resolve_box_isolation("muse", "root", false, true).unwrap(),
@@ -30812,6 +31283,117 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         );
         assert!(resolve_box_isolation("agy", "root", true, true).is_err());
         assert!(resolve_box_isolation("agy", "root", false, false).is_err());
+    }
+
+    #[test]
+    fn a_derived_slot_must_be_the_slot_the_manager_keeps_there() {
+        // A checkout can imitate the `slots` convention inside itself,
+        // and a name alone would box the lane to the project's real slot
+        // of that name — one nobody was standing in.
+        let fixture = Fixture::new();
+        let project = fixture.root.join("project");
+        let real = project.join("worktrees/slots/other");
+        let inner = project.join("worktrees/slots/lane1/slots/other");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        fs::create_dir_all(inner.join("sub")).unwrap();
+        let executable = fake_wrkslots(&fixture.root, &real, "ok");
+        let launch = |derived_slot_path| SlotLaunch {
+            slot: "other".to_owned(),
+            project: Some(project.clone()),
+            executable: Some(executable.clone()),
+            write_sandbox: true,
+            derived_slot_path,
+            ..SlotLaunch::default()
+        };
+        let registry = fixture.root.join("registry");
+        let (slot, directory) = slot_from_cwd(&inner.join("sub")).unwrap();
+        assert_eq!(slot, "other");
+        let error = resolve_slot_launch(
+            &registry,
+            &launch(Some(directory)),
+            &inner.join("sub"),
+            "codex",
+            false,
+        )
+        .err()
+        .expect("an imitated slot directory refused");
+        let error = error.to_string();
+        assert!(
+            error.contains("boxes a lane only to the slot it's standing in"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&fs::canonicalize(&inner).unwrap().display().to_string()),
+            "{error}"
+        );
+        assert!(
+            error.contains(&fs::canonicalize(&real).unwrap().display().to_string()),
+            "{error}"
+        );
+        assert!(error.contains("--slot"), "{error}");
+
+        // The directory the manager does keep there resolves, from below
+        // it as much as from the slot itself.
+        let (_, directory) = slot_from_cwd(&real.join("sub")).unwrap();
+        let resolved = resolve_slot_launch(
+            &registry,
+            &launch(Some(directory)),
+            &real.join("sub"),
+            "codex",
+            false,
+        )
+        .unwrap();
+        assert_eq!(resolved.slot_path, fs::canonicalize(&real).unwrap());
+
+        // An explicit --slot names a slot rather than a directory, so
+        // the same working directory launches into it.
+        let resolved =
+            resolve_slot_launch(&registry, &launch(None), &inner.join("sub"), "codex", false)
+                .unwrap();
+        assert_eq!(resolved.slot_path, fs::canonicalize(&real).unwrap());
+        assert_eq!(resolved.cwd, fs::canonicalize(&real).unwrap());
+    }
+
+    #[test]
+    fn a_slot_manager_is_never_looked_up_on_path_and_a_relative_one_stays_put() {
+        let cwd = Path::new("/A");
+        // The manager runs in the project directory, so a relative path
+        // judged there ran /B/bin/wrkslots for a command standing in /A.
+        assert_eq!(
+            wrkslots_bin_value(Path::new("./bin/wrkslots"), cwd),
+            Some(PathBuf::from("/A/bin/wrkslots"))
+        );
+        assert_eq!(
+            wrkslots_bin_value(Path::new("../bin/../bin/wrkslots"), cwd),
+            Some(PathBuf::from("/A/../bin/../bin/wrkslots"))
+        );
+        assert_eq!(
+            wrkslots_bin_value(Path::new("/opt/bin/wrkslots"), cwd),
+            Some(PathBuf::from("/opt/bin/wrkslots"))
+        );
+        // A trailing slash makes it a path, exactly as it does for an exec.
+        assert_eq!(
+            wrkslots_bin_value(Path::new("wrkslots/"), cwd),
+            Some(PathBuf::from("/A/wrkslots"))
+        );
+        // A bare name resolves to nothing: PATH isn't consulted, and the
+        // file a lane planted in the current directory isn't promoted to
+        // the slot manager either.
+        for bare in ["wrkslots", ".", ".."] {
+            assert_eq!(wrkslots_bin_value(Path::new(bare), cwd), None, "{bare}");
+        }
+        // A caller that names the manager itself gets the same rule, as a
+        // refusal rather than a warning, so nothing falls through to a
+        // configured manager it didn't ask for.
+        let error = explicit_wrkslots(Path::new("wrkslots")).unwrap_err();
+        assert!(
+            error.to_string().contains("PATH is never consulted"),
+            "{error}"
+        );
+        assert_eq!(
+            explicit_wrkslots(Path::new("/opt/./bin/wrkslots")).unwrap(),
+            Some(PathBuf::from("/opt/bin/wrkslots"))
+        );
     }
 
     #[test]
@@ -32913,6 +33495,112 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         let removed = calls.find("remove slot-a").unwrap();
         assert!(judged < removed, "{calls}");
         assert!(calls.contains("--expected-generation 7"), "{calls}");
+    }
+
+    #[test]
+    fn a_live_orphan_harness_refuses_every_headless_stop() {
+        // #3328 review. Keep-slot consults no wrkslots, so nothing
+        // counted an orphan's processes: a wrapper killed outright
+        // left its harness writing the session, and the stop archived
+        // the only record naming it. Handover and emergency turnover
+        // choose keep-slot on their own, which made this the ordinary
+        // path rather than an exotic one.
+        for slotted in [true, false] {
+            let fixture = if slotted {
+                keep_slot_fixture(&blocked_json(&["live-processes", "dirty-checkout"]))
+            } else {
+                let fixture = Fixture::new();
+                fixture.start(None);
+                fixture
+            };
+            make_headless_worker(&fixture);
+            let manager = fixture.manager();
+            let directory = fixture.root.join("registry/agents/worker");
+            let mut orphan = std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .spawn()
+                .unwrap();
+            let pid = orphan.id();
+            crate::headless::wrapper::record_harness_file(&directory, pid);
+            let options = if slotted {
+                keep_options()
+            } else {
+                StopOptions::default()
+            };
+            // No wrapper answers, so a handover's preflight can read
+            // the same file before it designates anything.
+            let preflight = manager
+                .stop_preflight("worker", &options)
+                .unwrap_err()
+                .to_string();
+            let error = manager
+                .stop_with_options("worker", options.clone())
+                .unwrap_err()
+                .to_string();
+            let lifecycle = manager.load("worker").unwrap().lifecycle;
+            let calls = if slotted {
+                fake_calls(&fixture)
+            } else {
+                String::new()
+            };
+            orphan.kill().unwrap();
+            orphan.wait().unwrap();
+            for refusal in [&preflight, &error] {
+                assert!(
+                    refusal.contains(&format!("pid {pid}"))
+                        && refusal.contains("still running without its wrapper"),
+                    "{slotted}: {refusal}"
+                );
+            }
+            assert_eq!(lifecycle, "running", "{slotted}: the record was archived");
+            assert_eq!(calls, "", "{slotted}: a kept stop consulted wrkslots");
+            // The same command, once the orphan is gone.
+            let stopped = manager.stop_with_options("worker", options).unwrap();
+            assert!(
+                PathBuf::from(stopped["archive"].as_str().unwrap())
+                    .join("agent.json")
+                    .is_file(),
+                "{slotted}: {stopped}"
+            );
+            if slotted {
+                assert_eq!(stopped["slot_kept"]["awaiting"], "coordinator", "{stopped}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_headless_stop_judges_the_slot_through_its_recorded_manager() {
+        // #3328 review: the launches all answer through the record's
+        // pin, while the stop resolved the project — so a lane started
+        // with a shell-only AGENTCTL_WRKSLOTS_BIN was judged by
+        // whatever the stopping shell could find, or by nobody.
+        let fixture = slot_wrkslots_fixture(
+            "printf '%s' '{\"slot\":\"slot-a\",\"generation\":7,\
+             \"removable\":true,\"blockers\":[]}'\n",
+        );
+        make_headless_worker(&fixture);
+        let manager = fixture.manager();
+        let pinned = fixture.root.join("pinned-wrkslots");
+        fs::copy(fixture.root.join("bin/wrkslots"), &pinned).unwrap();
+        // The project's own manager would refuse the judgement, so a
+        // stop that lands can only have asked the pinned one. The copy
+        // keeps the fake's log path, which is how the call shows up.
+        fs::write(
+            fixture.root.join("bin/wrkslots"),
+            "#!/bin/sh\necho 'the project manager was asked' >&2\nexit 3\n",
+        )
+        .unwrap();
+        let mut record = manager.load("worker").unwrap();
+        record.extra.get_mut("headless").unwrap()["wrkslots_bin"] =
+            json!(pinned.display().to_string());
+        manager.save(&record).unwrap();
+        let stopped = manager.stop("worker").unwrap();
+        assert_eq!(
+            stopped["slot_removal"],
+            json!({"slot": "slot-a", "removed": true}),
+            "{stopped}"
+        );
+        assert!(fake_calls(&fixture).contains("slot-blockers slot-a"));
     }
 
     #[test]

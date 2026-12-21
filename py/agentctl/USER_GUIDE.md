@@ -1348,9 +1348,8 @@ shows the full vector; the record and the revive replay always keep it exact.
 - A spec whose program is not the harness itself (for example `node cli.js`)
   blocks revival, because Herdr launches the harness by kind.
 - Without a project workspace setting, the replacement returns to the workspace
-  the spec names. The slot manager comes from `AGENTCTL_WRKSLOTS_BIN`, then the
-  `wrkslots` key of the project's `.agentctl/profiles.json` (an absolute path),
-  then `wrkslots` on PATH.
+  the spec names. The slot manager is resolved the way "Boxing an agent to
+  a wrkslots slot" describes, from where the command stands.
 
 Records written before launch specs existed keep the older rule: the recorded
 model, reasoning effort, literal policy arguments, cwd, pause state, and slot
@@ -1693,8 +1692,12 @@ In order, it:
    wrkslots command remounts image-backed slots; a mount failure is only a
    warning with exit status 0, so the report records the warning lines. After a
    detected restart it also runs `wrkslots hold SLOT --reason "reboot: agent NAME
-   waits for agentctl restore"` for the slot of every running agent, so no
-   cleanup can retire it while the agent is down;
+   waits for agentctl restore"` for the slot of every running agent that
+   isn't proved back in it, so no cleanup can retire one while its agent
+   is down. Back takes all three halves: a live harness, the slot's bind
+   verified, and a fresh status row naming that harness as the owner. A
+   headless wrapper waiting out a restart backoff names no harness, so
+   its slot is held however promptly the wrapper answers;
 4. when `certificate_file` is configured, waits bounded for a usable user
    certificate there (`certificate_wait_seconds`, default
    `herdr_wait_seconds`): a parseable, unexpired PEM certificate. Still
@@ -1731,9 +1734,18 @@ In order, it:
    revive. For each revived, revived-fresh, or promoted agent boxed to a
    slot it runs `wrkslots transfer-owner` with the new harness's process ID
    (accepted because that harness runs inside the slot's box) and then
-   releases its own reboot hold; a refused transfer leaves the lane up, is
-   recorded with the remedy (`agentctl rebind-slot NAME`), and counts
-   toward exit 74; a slot whose agent stays down keeps the hold. A Claude Code agent (the coordinator included) whose
+   releases its own reboot hold, judged on a row read again after the
+   transfer, since the attempts behind it can run for minutes and an
+   operator's hold may have replaced restore's meanwhile; a refused
+   transfer leaves the lane up, is recorded with the remedy (`agentctl
+   rebind-slot NAME`), and counts toward exit 74. A lane that came back
+   without a transfer — resumed, skipped as alive, or refused at the
+   bind check — loses a standing reboot hold only when its live harness
+   is the slot's owner, missing bind mount or not. Anything else reads
+   `slot_hold: kept` with both process IDs: a wrapper naming no harness
+   binds the one it spawns next, which drops the hold, while a live
+   harness somebody else's row doesn't name needs `agentctl rebind-slot
+   NAME`. A hold with another reason is never touched. A Claude Code agent (the coordinator included) whose
    conversation cannot be resumed, because its transcript is in none of the
    configuration directories that exist (`$CLAUDE_CONFIG_DIR`, `~/.claude`),
    does not block the restore: it is revived fresh, as `revive --fresh` does.
@@ -3061,10 +3073,15 @@ declaration naming no registry (`agent-teams init --coordinator-self`),
 NEW's harness, so NEW may send for the team; any other pin is reported under
 `team_declarations`), get `agent-teams check` green, drain the old
 coordinator's queue, then retire it with `agentctl stop OLD --handover-to
-NEW` (whether OLD can stop is judged first, so a stop that can't run leaves
-the designation where it was; once it can, the designation moves and stays
-on NEW even if the stop then fails: a failed stop may already have
-closed OLD's pane, and NEW is live either way).
+NEW` (the whole stop is judged first, with every option it takes — a wrong
+`--expected-token` or record digest, a blocked wrapper, a live orphan
+harness, a runtime that isn't dead, an archive already standing — on the
+dead-record paths too, so a stop that can't run leaves the designation
+where it was, and the generation that was judged is pinned into the stop
+that follows. What races the stop either way stays with it, a live pane's
+identity and queued input among them; once the stop can run, the
+designation moves and stays on NEW even if the stop then fails: a failed
+stop may already have closed OLD's pane, and NEW is live either way).
 Stopping the live designated coordinator without `--handover-to` is refused;
 an explicit `--force-coordinator` overrides with a warning, and a coordinator
 whose harness is gone, or the dead-record retirement and recovery paths
@@ -5054,9 +5071,9 @@ agentctl start implementer --harness codex --cwd /work/project --slot slot07 \
 ```
 
 `--slot SLOT` runs the agent inside a wrkslots slot's box (see the wrkslots user guide). agentctl asks
-`wrkslots shell-command SLOT --format json` for an exec-only command line (from
-`AGENTCTL_WRKSLOTS_BIN`, else `wrkslots` on `PATH`, run in `--slot-project DIR`
-or `--cwd`), runs it in the new pane, and waits until the pane's own shell PID
+the slot manager for an exec-only command line with
+`wrkslots shell-command SLOT --format json`, run in `--slot-project DIR`
+or `--cwd`, runs it in the new pane, and waits until the pane's own shell PID
 is once more the sole foreground process, is a shell, and sits in a wrkslots
 slice. Only then does it start the harness. A headless lane takes a slot too,
 boxing only its harness child; that form has its own subsection below. The agent's recorded working
@@ -5066,6 +5083,37 @@ image: per-slot limits, and a file-system view in which only the slot, its
 checkouts — the Git directories they commit into, or an Eden checkout at its
 mount and any alias — the project's blessed outputs, and the shared harness
 state are writable.
+
+The slot manager comes from `AGENTCTL_WRKSLOTS_BIN`, then the `wrkslots` key
+of the project's `.agentctl/profiles.json`, which has to be absolute. After
+that the editions part company: the Rust edition takes the team folder's
+`bin/wrkslots` and never consults `PATH`, while the Python edition looks
+`wrkslots` up there. Whichever one answers, agentctl settles the path in its
+own process before it starts anything, because the manager runs with its
+working directory set to the project. A relative `AGENTCTL_WRKSLOTS_BIN` such
+as `./bin/wrkslots` therefore means what it meant to the shell that set it,
+after any `-C`, rather than naming the project's copy; a `..` in it stays,
+and a symlink isn't resolved, since the engine resolvers these tools ship
+dispatch on the name they were invoked under. A bare name with no slash in it
+is the one spelling an exec looks up on `PATH`, so the Rust edition ignores
+one with a warning rather than falling through to a manager nobody
+asked for, so a launch that needs one refuses by name, while the Python edition looks it up itself and carries the
+absolute answer. A headless unit takes the same treatment: `PATH`, the Claude
+config directory and the resolved slot manager all go in absolute, since the
+user manager doesn't run where the installing shell stood.
+
+A launch profile can also opt in with `"write_sandbox": true` in the Rust
+edition, and then agentctl boxes the lane to the slot its working directory
+sits in. The directory is canonicalised before it's read, so the default
+`--cwd .` after `-C` into a slot, `-C .../slots --cwd lane1`, a directory
+below the slot and a link into it all name the same slot, while a link out of
+one doesn't keep its name. The name still comes from the `slots` convention,
+so a project whose `worktrees_dir` doesn't end in `slots` derives nothing and
+needs an explicit `--slot`. Because a checkout can imitate that convention
+inside itself, agentctl also makes the slot manager agree: a derived launch
+refuses unless the manager keeps that slot at the very directory the name was
+read from. An explicit `--slot` names a slot rather than a directory, so it
+isn't judged that way.
 
 An **Eden slot** works in its checkout, not its slot directory (#3195
 agentctl-eden-slot-launch). Wrkslots names the mount and the landing
@@ -5248,10 +5296,11 @@ Isolation differs by harness, honestly:
   the seteuid step a user namespace refuses, so userns refuses by name at
   start rather than dying on every spawn, and a project that configures
   cgroup — the common case on a busy host — loses nothing.
-- **Pi** follows the policy Muse does, but nobody has run it live in a
-  user namespace yet, and its launcher touches credential paths a confined
-  view may not share. Treat userns Pi as unproven and cgroup as the form
-  that works.
+- **Pi** gets cgroup only. Userns refuses by name however it was reached,
+  because the box doesn't share `~/.pi`: Pi's sessions would be read-only
+  or land in a private home layer the wrapper outside the box can't read,
+  and resume and delivery recovery both read those sessions. Nobody has
+  run Pi live in a slot yet, so even cgroup is unproven live.
 - **Root** refuses for every headless lane. Sudo would stay the wrapper's
   child with the harness below a monitor, and the wrapper's identity pin,
   process-group stop, previous-harness guard and session-writer scan all
@@ -5259,12 +5308,14 @@ Isolation differs by harness, honestly:
   relay, which finds the program below sudo; the wrapper hasn't learned
   that trick, and running a lane its guards can't see would be worse than
   refusing one. A profile's opt-in `write_sandbox` whose project config
-  says root still coerces to userns where the harness can enter one, so
-  the profile that only asked for a sandbox gets one.
+  says root still coerces to userns for Muse, the one headless harness
+  that can use one, so the profile that only asked for a sandbox gets
+  one.
 
 A profile's `write_sandbox` works headless exactly as it does for panes:
-it derives the slot from `--cwd` and refuses a working directory outside
-`worktrees/slots/<name>`, instead of launching unboxed in a project root.
+it derives the slot from the canonicalised `--cwd`, subdirectory and `-C`
+spellings included, and refuses a working directory that isn't in a slot the
+manager keeps there, instead of launching unboxed in a project root.
 `--project-box` doesn't apply, and now it refuses by name rather than
 being dropped silently, since a coordinator box leaves every slot and the
 registry writable — the opposite of what boxing a headless harness is
@@ -5274,6 +5325,73 @@ session gets the lane's boundary rather than the host's, and
 `agentctl stop` judges the slot's blockers before it asks the wrapper to
 stop, removing the slot after archival unless `--keep-slot` says to leave
 it for a coordinator decision.
+
+The lane doesn't get a say in any of this. Start settles which profile
+file governs it before the slot moves it anywhere, records that
+directory as `configuration_root`, and refuses a file that stands
+inside the slot or its landing directory, where the lane itself writes.
+Every later read goes back to the recorded root — masks, required
+variables, approval timeouts, hooks trust, `agentctl set`, revive,
+turnover and the console alike — so a `.agentctl/profiles.json` planted
+in the checkout changes nothing, and a file deleted at the recorded
+root doesn't send the search into the slot either. A slotted lane
+started before the field existed reads the registry's project instead.
+Start and restart therefore read one file, which they didn't always do,
+because start looked where the caller stood and the wrapper looked in
+the slot.
+
+Profile environment doesn't reach a headless harness at all.
+`run-headless` refuses a profile carrying `env` entries by name, on an
+unslotted lane just as on a slotted one, since `--mode headless`
+legitimately starts an interactive profile and a profile can gain
+entries after the lane started. The wrapper would otherwise set them on
+the whole child it spawns, and for a slotted lane that child is the slot
+manager standing outside the box, so `LD_PRELOAD` there isn't the
+lane's environment. The Muse ultra gate agentctl synthesizes isn't
+profile environment and stays, and the wrapper sets `AGENTCTL_AGENT`
+last, so a profile can't rename the lane or unset its name.
+
+A relaunch doesn't depend on the shell that happened to ask for it.
+Start records a slot manager only when the shell supplied it, through
+`AGENTCTL_WRKSLOTS_BIN` or an explicit executable, because a timer,
+restore or Herdr pane may have none of that environment later; a
+configured or team manager stays unpinned, so the project can still
+move it. Later launches prefer a manager the caller named, then that
+recorded one, then the configuration, and takeover puts the manager
+that proved the slot into its pane's environment. The unit gets the
+same treatment in reverse: a fresh start rewrites it whole, while a
+revive, turnover or handback keeps a proved unit's environment,
+harness pin and recognised `run-headless` words, renders the current
+agentctl binary and template around them, and never touches a
+drop-in. An old slot-manager line is the exception — unless the caller
+named one, the record and the configuration decide again. Launches
+also hold the lane's lifecycle lock from their judgement until the
+wrapper holds `headless.lock`, so two revives can't both judge a lane
+dead and have the slower one restart a wrapper the faster one
+started, and a stop can't replace the generation underneath either.
+
+Where the wrapper stands matters as much as what it reads. A wrapper or
+a takeover holder run by hand inside a mount view — a coordinator box
+or another lane's slot box — refuses before it writes anything or asks
+the slot manager, as a detached launch already did. Nothing can leave a
+user namespace from inside it, and wrkslots only refuses userns spawns
+from there, so a cgroup lane would quietly keep the caller's view with
+every slot writable. Run it under its systemd user unit instead, which
+starts outside the box; the refusal names the unit. Proving a slot from
+a coordinator box stays allowed, because revive, turnover and takeover
+all do exactly that before handing the launch to the unit, and a cgroup
+caller built no view to refuse.
+
+Older binaries need one plain warning. A slotted lane now carries
+`agentctl-headless/v2-slot` where an unslotted one keeps v1, so a build
+from before headless slots refuses it as having no valid session —
+that's the wording you'll see, and it means the binary is too old, not
+that the session is gone. A lane started before the stamp still carries
+v1, though, and an old binary can run that one unboxed until a current
+build writes its record once. `run-headless` makes that write itself
+before spawning anything, but you shouldn't rely on it during a
+rollback: refresh the units to a current agentctl first, and only then
+start or restart slotted lanes.
 
 Two limits are worth stating plainly. The scope the user manager creates
 for the box sits outside the wrapper unit's cgroup, so systemd's
@@ -6276,7 +6394,12 @@ live record pins as its harness is never signalled. `stop` of a headless agent
 signals nothing itself: it asks the wrapper to stop and waits, and refuses when
 that would end the process running the command, such as the agent's own
 harness, or a caller that runs the session while an older wrapper still sweeps
-the whole host. The tab's holder process keeps
+the whole host. Once it holds the wrapper's lock it also refuses, naming the
+process, while a harness a previous wrapper started is still running:
+archiving beside one would leave a live writer that no record names, and
+`--keep-slot` consults no wrkslots that might have counted it. Stop that
+process first, then rerun the stop. A pane lane has no equivalent file to
+ask, so a harness that outlived its pane isn't refused this way. The tab's holder process keeps
 `headless.lock`, runs the interactive harness in its own process group with the
 terminal, and when it exits ends whatever is left of that session before it
 records `lifecycle.released` and releases the lock. Handback refuses while a

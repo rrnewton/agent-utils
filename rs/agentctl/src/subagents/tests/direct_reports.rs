@@ -2377,15 +2377,20 @@ fn direct_report_stop_handover_and_as_coordinator_rewire_the_old_reports() {
     managed(&fixture, "lane", "coord-old");
     let manager = fixture.manager();
     manager.coordinator_set("coord-old").unwrap();
+    let mut options = StopOptions::default();
     let handed = crate::cli::guard_designated_coordinator_stop(
         &manager,
         "coord-old",
         Some("coord-new"),
         false,
-        false,
-        false,
+        &mut options,
     );
     assert!(matches!(handed, Ok(true)));
+    assert_eq!(
+        options.expected_token.as_deref(),
+        Some("coord-old-generation"),
+        "the guard pinned the generation it judged"
+    );
     assert_eq!(
         document(&fixture, "lane")["managed_by"],
         edge(&fixture, "coord-new")

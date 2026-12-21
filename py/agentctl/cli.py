@@ -478,7 +478,9 @@ def parser() -> argparse.ArgumentParser:
              "and a validate slot refuses by name with the routes that stand, because a lane bound to "
              "one couldn't finish its lifecycle. Root isolation refuses an Eden slot, and a "
              "missing or dead mount refuses before a record or a tab. Needs a wrkslots "
-             "executable: AGENTCTL_WRKSLOTS_BIN, profiles.json \"wrkslots\", or wrkslots on PATH")
+             "executable: AGENTCTL_WRKSLOTS_BIN, profiles.json \"wrkslots\", or wrkslots on PATH; "
+             "agentctl settles the path from where the command stands, after any -C, because the "
+             "manager itself runs in the project directory")
     start.add_argument("--slot-isolation", choices=("userns", "cgroup", "root"), default=None,
         help="with --slot: userns = limits plus the file-system view in a user namespace; root = the "
              "same view built through sudo -n, for harness launchers that need a setuid step (claude, "

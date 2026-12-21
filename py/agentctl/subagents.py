@@ -632,7 +632,12 @@ def _headless_session(record: AgentRecord) -> str | None:
     if record.adapter != "harness-wrapper":
         return None
     headless = record._unknown.get("headless")
-    if not isinstance(headless, dict) or headless.get("schema") != "agentctl-headless/v1":
+    # Both wrapper schemas (#3328 review): a slotted lane carries
+    # v2-slot so a Rust build without headless slots refuses it, and
+    # the census still has to see its session here, or this edition
+    # could hand that session to another lane.
+    if not isinstance(headless, dict) or headless.get("schema") not in (
+            "agentctl-headless/v1", "agentctl-headless/v2-slot"):
         return None
     session = headless.get("session")
     if not isinstance(session, str) or re.fullmatch(
@@ -640,6 +645,25 @@ def _headless_session(record: AgentRecord) -> str | None:
             r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", session) is None:
         return None
     return session
+
+
+def _configuration_root_for_record(
+        record: AgentRecord, registry: Path, *, absent_ok: bool = False) -> Path:
+    """The directory whose profile file governs ``record`` (#3328 review),
+    as the Rust edition settles it. A headless start records the root it
+    chose before a slot could move the lane, and that root comes back
+    here as it stands; a slotted wrapper record written before the field
+    reads the registry's project, never its slot. Everything else keeps
+    the ordinary search, so a pane in another project still finds that
+    project's profiles. This edition drives no wrapper, but its status
+    shouldn't report masks or arguments from a file in a lane's slot
+    either."""
+    if record.configuration_root is not None:
+        return Path(record.configuration_root)
+    if record.adapter == "harness-wrapper" and record.slot:
+        resolved = registry.expanduser().resolve()
+        return resolved.parent if resolved.name == ".agentctl" else registry
+    return configuration_root(record.cwd, registry, absent_ok=absent_ok)
 
 
 def _clear_headless_session(record: AgentRecord) -> None:
@@ -2338,6 +2362,10 @@ class AgentRecord:
     #: A reported or explicitly selected native conversation; never a routing anchor.
     native_session: dict[str, str] | None = None
     profile: str | None = None
+    #: The directory whose profile file governs a headless lane, settled
+    #: at its Rust start before a slot could move it (#3328 review).
+    #: This edition only carries and validates it; it drives no wrapper.
+    configuration_root: str | None = None
     reasoning_effort: str | None = None
     #: Effective owner-declared off-limits paths at the last launch (#2163).
     masked_paths: list[str] = field(default_factory=list)
@@ -2479,6 +2507,8 @@ class AgentRecord:
             document.pop("args_override", None)
         if document.get("user_args") is None:
             document.pop("user_args", None)
+        if document.get("configuration_root") is None:
+            document.pop("configuration_root", None)
         document.update(self._unknown)
         return document
 
@@ -2636,7 +2666,7 @@ class AgentRecord:
         for key in ("name", "token", "harness", "cwd", "lifecycle"):
             if not isinstance(document.get(key), str) or not document[key]:
                 raise AgentDeliveryError(f"invalid agent record field {key}: {shown}")
-        for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation", "slot_path", "slot_checkout_alias"):
+        for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation", "slot_path", "slot_checkout_alias", "configuration_root"):
             if document.get(key) is not None and not isinstance(document[key], str):
                 raise AgentDeliveryError(f"invalid agent record field {key}: {shown}")
         created = document.get("created_at")
@@ -2777,7 +2807,7 @@ class AgentRecord:
             raise AgentDeliveryError(f"invalid slot project in {shown}")
         if document.get("slot_isolation") not in (None, "userns", "cgroup", "root"):
             raise AgentDeliveryError(f"invalid slot isolation in {shown}")
-        for key in ("slot_path", "slot_checkout_alias"):
+        for key in ("slot_path", "slot_checkout_alias", "configuration_root"):
             held = document.get(key)
             if held is not None and (not isinstance(held, str) or not Path(held).is_absolute() or "\0" in held):
                 raise AgentDeliveryError(f"invalid {key} in {shown}")
@@ -7622,7 +7652,7 @@ class ManagedAgents:
         if record.profile is None:
             return None
         try:
-            _path, profiles = load_profiles(record.cwd)
+            _path, profiles = load_profiles(_configuration_root_for_record(record, self.registry))
             profile = profiles.get(record.profile)
             if profile is None:
                 return None
@@ -9055,7 +9085,7 @@ class ManagedAgents:
             # As the Rust edition's profile lookup: a profile file that
             # does not load means no profile, never a failed status.
             try:
-                _path, available = load_profiles(configuration_root(record.cwd, self.registry))
+                _path, available = load_profiles(_configuration_root_for_record(record, self.registry))
                 profile = available.get(record.profile)
             except (AgentDeliveryError, OSError, ValueError):
                 profile = None
@@ -9174,7 +9204,7 @@ class ManagedAgents:
         if record.profile is not None:
             try:
                 from agentctl import profiles as _profiles_mod
-                _root = _profiles_mod.configuration_root(record.cwd, self.registry)
+                _root = _configuration_root_for_record(record, self.registry)
                 _path, _available = _profiles_mod.load_profiles(_root)
                 if record.profile in _available:
                     declared_masks = list(_available[record.profile].masked_paths)
@@ -14494,11 +14524,47 @@ def discovered_slot_project(slot_dir: str | Path) -> str | None:
     return None
 
 
+def _absolute_from_cwd(value: str) -> str:
+    """``value`` judged from where this command stands, lexically.
+
+    ``Path.cwd() / value`` keeps a ``..`` the kernel would climb through
+    a link, where ``os.path.abspath`` folds it away and names another
+    directory. It also leaves a symlink standing, which matters more:
+    the engine resolvers these tools ship dispatch on the name they were
+    invoked under, so resolving one would run the resolver under its own
+    name instead of the tool's.
+    """
+    return value if Path(value).is_absolute() else str(Path.cwd() / value)
+
+
 def wrkslots_executable(registry: str | Path | None = None) -> str | None:
     """The slot manager: ``AGENTCTL_WRKSLOTS_BIN``, then the project's configured
-    ``wrkslots``, then ``wrkslots`` on PATH."""
+    ``wrkslots``, then ``wrkslots`` on PATH.
+
+    Whatever names it is settled here, in this process, because the
+    manager runs with its own working directory set to the project. A
+    relative path handed over as written would name the project's copy
+    rather than the one ``-C`` left this command beside, and a bare name
+    would be looked up on a PATH whose relative entries mean something
+    else there. This edition does consult PATH, unlike the Rust one, so
+    a bare name goes through ``shutil.which`` first and the answer is
+    made absolute like the rest.
+
+    A variable that names nothing usable still blocks the fallbacks, as
+    it always did: a caller who asked for one slot manager shouldn't
+    quietly get another.
+    """
     configured = None if registry is None else wrkslots_for_registry(registry)
-    return os.environ.get("AGENTCTL_WRKSLOTS_BIN") or configured or shutil.which("wrkslots")
+    explicit = os.environ.get("AGENTCTL_WRKSLOTS_BIN")
+    if explicit:
+        if "/" not in explicit:
+            found = shutil.which(explicit)
+            return None if found is None else _absolute_from_cwd(found)
+        return _absolute_from_cwd(explicit)
+    if configured:
+        return configured
+    found = shutil.which("wrkslots")
+    return None if found is None else _absolute_from_cwd(found)
 
 
 def _wrkslots_slot_blockers_skew(returncode: int, stderr: str) -> bool:

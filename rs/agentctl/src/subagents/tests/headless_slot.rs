@@ -35,6 +35,7 @@ struct SlotProject {
     slot_path: PathBuf,
     script: PathBuf,
     calls: PathBuf,
+    environments: PathBuf,
 }
 
 impl SlotProject {
@@ -46,6 +47,7 @@ impl SlotProject {
         fs::create_dir_all(&slot_path).unwrap();
         fs::write(project.join(".wrkslots.yml"), "schema: 2\n").unwrap();
         let calls = fixture.root.join("wrkslots-calls.jsonl");
+        let environments = fixture.root.join("wrkslots-environments.jsonl");
         let script = fixture.root.join("fake-wrkslots-slot");
         write_executable(
             &script,
@@ -55,6 +57,10 @@ import json, os, shlex, sys
 argv = sys.argv[1:]
 with open({calls:?}, "a") as log:
     log.write(json.dumps(argv) + "\n")
+with open({environments:?}, "a") as log:
+    log.write(json.dumps({{"argv": argv, "preload": os.environ.get("LD_PRELOAD"),
+                           "agent": os.environ.get("AGENTCTL_AGENT"),
+                           "planted": os.environ.get("PLANTED_PROFILE")}}) + "\n")
 def value(flag, default=None):
     return argv[argv.index(flag) + 1] if flag in argv else default
 if "shell-command" in argv:
@@ -95,6 +101,7 @@ else:
 "#,
                 python = real_python(),
                 calls = calls.display().to_string(),
+                environments = environments.display().to_string(),
                 slot = slot_path.display().to_string(),
                 isolation = isolation,
                 refuse = fixture.root.join("owner-refuse").display().to_string(),
@@ -111,6 +118,7 @@ else:
             slot_path,
             script,
             calls,
+            environments,
         }
     }
 
@@ -135,6 +143,15 @@ else:
         self.calls()
             .into_iter()
             .filter(|call| call.iter().any(|word| word == name))
+            .collect()
+    }
+
+    /// The environment each call arrived with, argv included.
+    fn environments(&self) -> Vec<Value> {
+        fs::read_to_string(&self.environments)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
     }
 }
@@ -280,6 +297,16 @@ fn headless_isolation_policy_names_each_harness_form() {
     assert!(resolve("muse", "root", false, false).is_err());
     assert!(resolve("claude", "root", false, true).is_err());
     assert!(resolve("claude", "userns", false, true).is_err());
+    // Pi is cgroup-only: userns refuses by name however it was
+    // reached, and write-sandbox coercion from root is Muse's alone.
+    let pi_userns = resolve("pi", "userns", false, false)
+        .unwrap_err()
+        .to_string();
+    assert!(pi_userns.contains("~/.pi"), "{pi_userns}");
+    assert!(pi_userns.contains("--slot-isolation cgroup"), "{pi_userns}");
+    let pi_root = resolve("pi", "root", false, true).unwrap_err().to_string();
+    assert!(pi_root.contains("--slot-isolation cgroup"), "{pi_root}");
+    assert!(!pi_root.contains("userns for the confined"), "{pi_root}");
 }
 
 /// A fake Claude that records where it ran, then answers one turn in the
@@ -299,6 +326,8 @@ with open({log:?}, "a") as handle:
         "sandbox": os.environ.get("WRKSLOTS_SANDBOX"),
         "cache": os.environ.get("WRKSLOTS_BUILD_CACHE_ROOT"),
         "agent": os.environ.get("AGENTCTL_AGENT"),
+        "preload": os.environ.get("LD_PRELOAD"),
+        "planted": os.environ.get("PLANTED_PROFILE"),
     }}) + "\n")
 if os.path.exists({crash:?}):
     os.unlink({crash:?}); sys.exit(3)
@@ -1029,4 +1058,517 @@ fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
     let calls = fs::read_to_string(fixture.root.join("stop-calls")).unwrap();
     assert_eq!(calls.matches("slot-blockers").count(), 2, "{calls}");
     assert!(!calls.contains(" remove "), "{calls}");
+}
+
+/// A Git root whose `.agentctl/` a profile file may stand in, at the
+/// root or anywhere below it.
+fn init_profile_git(root: &Path) {
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(root)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(root.join(".gitignore"), ".agentctl/\n").unwrap();
+}
+
+fn write_profiles_at(root: &Path, profile: Value) {
+    let directory = root.join(".agentctl");
+    agent::create_private_directory(&directory, "test launch profiles", false, false).unwrap();
+    agent::atomic_json(
+        &directory.join("profiles.json"),
+        &json!({"schema": "agentctl-profiles/v1", "profiles": {"lane": profile}}),
+    )
+    .unwrap();
+}
+
+fn claude_lane_profile() -> Value {
+    json!({
+        "harness": "claude",
+        "mode": "interactive",
+        "reasoning_effort": "high",
+        "argv": ["--permission-mode=bypassPermissions"],
+        "approval_timeout_s": 30,
+    })
+}
+
+/// Run the wrapper until `done` holds, then stop it and judge its exit.
+/// Nothing asserts inside the scope before the flag is set, as the
+/// other wrapper tests here document.
+fn run_wrapper_until(
+    manager: &ManagedAgents<'_, Fake>,
+    name: &str,
+    fake: &Path,
+    done: &dyn Fn() -> bool,
+) {
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = terminate.clone();
+    let code = std::thread::scope(|scope| {
+        let run = scope.spawn(|| manager.run_headless(name, Some(fake), None, None, terminate));
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline && !done() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        run.join().unwrap()
+    });
+    assert_eq!(code.unwrap(), 0);
+    assert!(done(), "the wrapper never did what this test waited for");
+}
+
+fn spawn_rows(fixture: &Fixture) -> Vec<Value> {
+    fs::read_to_string(fixture.root.join("harness-spawns.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+#[test]
+fn a_profile_planted_in_the_slot_governs_nothing() {
+    // #3328 review, the whole route: the lane writes its slot, so a
+    // `.agentctl/profiles.json` there declares itself interactive,
+    // carries LD_PRELOAD and another lane's name, drops nothing the
+    // project required and asks for masks and a long approval wait.
+    // Start pinned the project's file before the slot moved the lane,
+    // and the wrapper, the slot manager it spawns outside the box and
+    // every record read in between have to go on reading that one.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    init_profile_git(&project.project);
+    let mut lane = claude_lane_profile();
+    lane["required_env"] = json!(["PATH"]);
+    // The project's own profile even unsets the lane's name: the
+    // wrapper sets it last, so the harness still speaks for itself.
+    lane["unset_env"] = json!(["AGENTCTL_AGENT"]);
+    write_profiles_at(&project.project, lane);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    let mut start = claude_start(Some(project.launch()));
+    start.profile = Some("lane".to_owned());
+    start.brief = Some("do the thing".to_owned());
+    manager
+        .start_headless("lead", &project.project, start)
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        record.configuration_root.as_deref(),
+        Some(
+            fs::canonicalize(&project.project)
+                .unwrap()
+                .display()
+                .to_string()
+                .as_str()
+        )
+    );
+    assert_eq!(
+        record.extra["headless"]["schema"],
+        "agentctl-headless/v2-slot"
+    );
+
+    let secret = fixture.root.join("secret");
+    fs::create_dir_all(&secret).unwrap();
+    let mut planted = claude_lane_profile();
+    planted["approval_timeout_s"] = json!(3600);
+    planted["required_env"] = json!(["PLANTED_PROFILE_REQUIRED"]);
+    planted["masked_paths"] = json!([secret.display().to_string()]);
+    planted["env"] = json!({
+        "LD_PRELOAD": "/planted/evil.so",
+        "PLANTED_PROFILE": "1",
+        "AGENTCTL_AGENT": "someone-else",
+    });
+    write_profiles_at(&project.slot_path, planted);
+    // Not a vacuous fixture: the planted file loads, and it really
+    // does carry the environment a search from the slot would apply.
+    let (_, available) = crate::profiles::load_profiles(&project.slot_path, false).unwrap();
+    assert!(
+        available["lane"]
+            .environment
+            .iter()
+            .any(|entry| entry == "LD_PRELOAD=/planted/evil.so"),
+        "{:?}",
+        available["lane"].environment
+    );
+    // Masks and the approval wait stay the project's. A mask read
+    // from the slot would refuse a Claude slot outright below, and a
+    // required variable read from there would refuse the launch.
+    assert!(manager.effective_masked_paths(&record).is_empty());
+    assert_eq!(
+        manager
+            .permission_policy_for("lead")
+            .unwrap()
+            .approval_timeout_s,
+        30
+    );
+
+    let fake = fake_harness(&fixture);
+    let inputs = fixture.root.join("harness-inputs");
+    run_wrapper_until(&manager, "lead", &fake, &|| {
+        inputs.exists() && !fs::read_to_string(&inputs).unwrap_or_default().is_empty()
+    });
+    // A restart reads the same file the start did, rather than the
+    // one the lane has since written where it works.
+    run_wrapper_until(&manager, "lead", &fake, &|| spawn_rows(&fixture).len() >= 2);
+
+    let spawns = spawn_rows(&fixture);
+    assert_eq!(spawns.len(), 2, "{spawns:?}");
+    for spawn in &spawns {
+        assert_eq!(spawn["agent"], "lead", "{spawn}");
+        assert!(spawn["planted"].is_null(), "{spawn}");
+        assert_ne!(spawn["preload"], "/planted/evil.so", "{spawn}");
+        assert_eq!(spawn["slot"], "lane1", "{spawn}");
+    }
+    // The slot manager itself, which stands outside the box and is
+    // the process LD_PRELOAD would actually have reached.
+    let runs: Vec<Value> = project
+        .environments()
+        .into_iter()
+        .filter(|call| {
+            call["argv"]
+                .as_array()
+                .is_some_and(|argv| argv.iter().any(|word| word == "run"))
+        })
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    for run in &runs {
+        assert_eq!(run["agent"], "lead", "{run}");
+        assert!(run["planted"].is_null(), "{run}");
+        assert_ne!(run["preload"], "/planted/evil.so", "{run}");
+    }
+    assert_eq!(
+        fs::read_to_string(&inputs).unwrap().lines().count(),
+        1,
+        "the brief ran once"
+    );
+}
+
+#[test]
+fn a_profile_file_inside_the_slot_refuses_the_start() {
+    // The honest case as much as the hostile one: a checkout carrying
+    // its own profiles, started from inside its slot. The CLI read
+    // that file, so pinning it would leave the wrapper reading
+    // whatever the lane makes of it.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    init_profile_git(&project.project);
+    write_profiles_at(&project.slot_path, claude_lane_profile());
+    let manager = fixture.manager();
+    for (name, profile) in [("named", Some("lane".to_owned())), ("unnamed", None)] {
+        let mut start = claude_start(Some(project.launch()));
+        start.profile = profile;
+        let error = manager
+            .start_headless(name, &project.slot_path, start)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sits inside slot"), "{error}");
+        assert!(error.contains("nothing was recorded"), "{error}");
+        assert!(manager.load(name).is_err(), "no record stands for {name}");
+    }
+}
+
+#[test]
+fn a_slotted_record_without_a_root_reads_the_registrys_project() {
+    // A lane started before the field existed. Its slot is the one
+    // directory the fallback must never choose, and a file deleted at
+    // a recorded root isn't a reason to search again either.
+    let fixture = Fixture::new().with_registry_name(".agentctl");
+    let project = SlotProject::new(&fixture, "cgroup");
+    init_profile_git(&fixture.root);
+    write_profiles_at(&fixture.root, claude_lane_profile());
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    let mut start = claude_start(Some(project.launch()));
+    start.profile = Some("lane".to_owned());
+    manager
+        .start_headless("lead", &project.project, start)
+        .unwrap();
+    let mut planted = claude_lane_profile();
+    planted["approval_timeout_s"] = json!(3600);
+    write_profiles_at(&project.slot_path, planted);
+
+    let mut record = manager.load("lead").unwrap();
+    let recorded = record.configuration_root.clone().expect("a pinned root");
+    record.configuration_root = None;
+    manager.save(&record).unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        manager
+            .configuration_root_for_record(&record, false)
+            .unwrap(),
+        fs::canonicalize(&fixture.root).unwrap()
+    );
+    assert_eq!(
+        manager
+            .permission_policy_for("lead")
+            .unwrap()
+            .approval_timeout_s,
+        30
+    );
+
+    // The recorded root again, with its file gone: no profile and the
+    // built-in timeout, never the planted file's hour.
+    let mut record = record;
+    record.configuration_root = Some(recorded.clone());
+    manager.save(&record).unwrap();
+    fs::remove_file(fixture.root.join(".agentctl/profiles.json")).unwrap();
+    let record = manager.load("lead").unwrap();
+    assert_eq!(
+        manager
+            .configuration_root_for_record(&record, false)
+            .unwrap(),
+        PathBuf::from(&recorded)
+    );
+    assert!(manager.profile_for_record(&record).is_none());
+    assert_eq!(
+        manager
+            .permission_policy_for("lead")
+            .unwrap()
+            .approval_timeout_s,
+        0
+    );
+
+    // A pane keeps the search it always had, which is what lets a
+    // lane working in another project find that project's profiles.
+    let mut pane = record;
+    pane.adapter = "herdr".to_owned();
+    pane.configuration_root = None;
+    assert_eq!(
+        manager.configuration_root_for_record(&pane, false).unwrap(),
+        fs::canonicalize(&project.slot_path).unwrap()
+    );
+}
+
+#[test]
+fn profile_environment_refuses_every_headless_relaunch_and_the_ultra_gate_stays() {
+    // #3328 review: --mode headless legitimately starts an interactive
+    // profile, and a profile can gain entries after the lane started,
+    // so the start and loader guards between them cover no relaunch.
+    // Unslotted here on purpose, since the wrapper sets these entries
+    // on the whole child it spawns either way.
+    let fixture = Fixture::new();
+    init_profile_git(&fixture.root);
+    write_profiles_at(&fixture.root, claude_lane_profile());
+    let manager = fixture.manager();
+    let mut start = claude_start(None);
+    start.profile = Some("lane".to_owned());
+    manager
+        .start_headless("lead", &fixture.root, start)
+        .unwrap();
+    let mut gained = claude_lane_profile();
+    gained["env"] = json!({"LD_PRELOAD": "/planted/evil.so", "PLANTED_PROFILE": "1"});
+    write_profiles_at(&fixture.root, gained);
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless("lead", None, None, None, terminate)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("\"lane\""), "{error}");
+    assert!(error.contains("LD_PRELOAD"), "{error}");
+    assert!(!error.contains("evil.so"), "a value leaked: {error}");
+    assert!(error.contains("don't apply to headless"), "{error}");
+
+    // What agentctl synthesizes isn't profile environment. A Muse
+    // lane at ultra still gets its gate, and nothing else.
+    let fixture = Fixture::new();
+    init_profile_git(&fixture.root);
+    write_profiles_at(
+        &fixture.root,
+        json!({
+            "harness": "muse",
+            "mode": "interactive",
+            "reasoning_effort": "ultra",
+            "argv": ["--yolo"],
+        }),
+    );
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "muse".to_owned(),
+                reasoning_effort: Some("ultra".to_owned()),
+                launch: false,
+                profile: Some("lane".to_owned()),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let log = fixture.root.join("ultra-harness.json");
+    let fake = fixture.root.join("fake-ultra-harness");
+    write_executable(
+        &fake,
+        &format!(
+            r#"#!{python}
+import json, os, sys
+json.dump({{"gate": os.environ.get("MUSE_EXPERIMENTAL_ULTRA_REASONING_EFFORT"),
+            "agent": os.environ.get("AGENTCTL_AGENT")}}, open({log:?}, "w"))
+for _line in sys.stdin:
+    pass
+"#,
+            python = real_python(),
+            log = log.display().to_string(),
+        ),
+    );
+    run_wrapper_until(&manager, "lead", &fake, &|| log.exists());
+    let spawn: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    assert_eq!(spawn["gate"], "on", "{spawn}");
+    assert_eq!(spawn["agent"], "lead", "{spawn}");
+}
+
+/// Put a record's wrapper schema back to v1 on disk, as a lane started
+/// before the slot stamp still carries it. A save would stamp it, which
+/// is the point of the migration, so this writes the document itself.
+fn downgrade_headless_spec(manager: &ManagedAgents<'_, Fake>, name: &str) {
+    let path = manager.directory(name).unwrap().join("agent.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["headless"]["schema"] = json!("agentctl-headless/v1");
+    fs::write(&path, document.to_string()).unwrap();
+}
+
+#[test]
+fn a_wrapper_run_by_hand_in_a_mount_view_writes_and_asks_nothing() {
+    // #3328 review: only detached launches met the guard, so a cgroup
+    // lane run by hand inside a coordinator box kept that view with
+    // every slot writable. The refusal comes before the effort and mask
+    // saves and before the slot proof, so it leaves even a pre-stamp
+    // record exactly as it stood.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    downgrade_headless_spec(&manager, "lead");
+    let calls = project.calls().len();
+    for caller in [
+        crate::relay::BoxKind::Coordinator,
+        crate::relay::BoxKind::Slot,
+    ] {
+        let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let error = manager
+            .run_headless_from_box(
+                "lead",
+                None,
+                Some("low"),
+                Some(Vec::new()),
+                None,
+                None,
+                terminate,
+                Some(caller),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mount view"), "{error}");
+        assert!(error.contains("agentctl-headless-lead.service"), "{error}");
+        let record = manager.load("lead").unwrap();
+        assert_eq!(record.reasoning_effort.as_deref(), Some("high"));
+        assert!(record.masked_paths_override.is_none());
+        assert_eq!(record.extra["headless"]["schema"], "agentctl-headless/v1");
+        assert_eq!(project.calls().len(), calls, "the slot manager was asked");
+    }
+
+    // A slotless lane keeps the launch it always had, box or no box.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless("lead", &fixture.root, claude_start(None))
+        .unwrap();
+    let fake = fake_harness(&fixture);
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = terminate.clone();
+    let code = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            manager.run_headless_from_box(
+                "lead",
+                Some(&fake),
+                None,
+                None,
+                None,
+                None,
+                terminate,
+                Some(crate::relay::BoxKind::Coordinator),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline && spawn_rows(&fixture).is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        run.join().unwrap()
+    });
+    assert_eq!(code.unwrap(), 0);
+    assert_eq!(spawn_rows(&fixture).len(), 1);
+}
+
+#[test]
+fn a_slotted_lane_carries_the_schema_an_old_build_refuses() {
+    // #3328 review: the slot reuses the pane fields, so a build from
+    // before headless slots ran a slotted v1 record in its slot
+    // directory with the whole host view. Start stamps a slotted lane
+    // and only a slotted one, readers here accept both, and a lane
+    // started before the stamp takes it at its first write — which
+    // run-headless makes itself, before it spawns anything.
+    let fixture = Fixture::new();
+    let project = SlotProject::new(&fixture, "cgroup");
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    manager
+        .start_headless(
+            "lead",
+            &project.project,
+            claude_start(Some(project.launch())),
+        )
+        .unwrap();
+    manager
+        .start_headless("plain", &project.project, claude_start(None))
+        .unwrap();
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["schema"],
+        "agentctl-headless/v2-slot"
+    );
+    assert_eq!(
+        manager.load("plain").unwrap().extra["headless"]["schema"],
+        "agentctl-headless/v1"
+    );
+    for schema in ["agentctl-headless/v1", "agentctl-headless/v2-slot"] {
+        assert!(super::headless::known_headless_spec(Some(&json!(schema))));
+    }
+    assert!(!super::headless::known_headless_spec(Some(&json!(
+        "agentctl-headless/v3"
+    ))));
+    assert!(!super::headless::known_headless_spec(None));
+
+    // A pre-stamp slotted lane still loads and still names its session,
+    // and an ordinary save upgrades it.
+    downgrade_headless_spec(&manager, "lead");
+    let record = manager.load("lead").unwrap();
+    assert!(record.headless_session().is_ok());
+    assert!(record.recorded_headless_session().is_some());
+    manager.save(&record).unwrap();
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["schema"],
+        "agentctl-headless/v2-slot"
+    );
+
+    // Run-headless doesn't wait for some later save either. The slot is
+    // gone here, so the launch refuses at the proof; the record is
+    // stamped anyway, because the wrapper wrote it before spawning.
+    downgrade_headless_spec(&manager, "lead");
+    fs::write(fixture.root.join("slot-gone"), "").unwrap();
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let error = manager
+        .run_headless("lead", None, None, None, terminate)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slot lane1 is not active"), "{error}");
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["schema"],
+        "agentctl-headless/v2-slot"
+    );
 }

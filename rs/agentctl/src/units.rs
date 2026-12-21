@@ -70,6 +70,107 @@ fn unit_path(label: &str, path: &Path) -> Result<String> {
     Ok(text.replace('%', "%%"))
 }
 
+/// `path` made absolute from `cwd`, with `.` dropped and nothing else
+/// folded.
+///
+/// A `..` stays, because the kernel doesn't fold it lexically either:
+/// through `link -> /elsewhere/sub`, `link/../bin/tool` is
+/// `/elsewhere/bin/tool`, and popping the link would name a tool the
+/// caller never pointed at. The path is never canonicalised for the
+/// same reason, and for a sharper one: the engine resolvers these tools
+/// ship dispatch on the name they were invoked under, so resolving a
+/// symlink here would run the resolver under its own name instead of
+/// the tool's. `cwd` is a parameter rather than the process directory,
+/// so a test can name one without moving every other test with it.
+pub(crate) fn absolute_from(cwd: &Path, path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+/// [`absolute_from`] the directory this process stands in, or `None`
+/// when `path` is relative and that directory can't be read (it was
+/// deleted under the process). An absolute path needs no directory,
+/// so it still answers there.
+pub(crate) fn absolute_from_current_dir(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        // `cwd` goes unused for an absolute path.
+        return Some(absolute_from(Path::new("/"), path));
+    }
+    std::env::current_dir()
+        .ok()
+        .map(|cwd| absolute_from(&cwd, path))
+}
+
+/// A `PATH` value with every entry made absolute from `cwd`.
+///
+/// A unit doesn't run where the installing shell stood, and neither
+/// does a child agentctl starts in a project directory, so a relative
+/// entry copied verbatim names a different directory there — or
+/// nothing at all. An empty entry means the current directory, as it
+/// does to the shell that wrote it, so it becomes `cwd` itself rather
+/// than travelling as a hole the reader fills in.
+pub(crate) fn absolute_path_value(cwd: &Path, value: &str) -> String {
+    value
+        .split(':')
+        .map(|entry| absolute_from(cwd, Path::new(entry)).display().to_string())
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// The environment a headless unit takes from the shell that installs
+/// or relaunches it, with every path in it made absolute from `cwd`.
+///
+/// `wrkslots` is the slot manager as agentctl resolved it, never the
+/// raw `AGENTCTL_WRKSLOTS_BIN`: the variable may hold a path relative
+/// to where this command stands (after any `-C`), and a bare name
+/// resolves to nothing at all, since PATH is never consulted for the
+/// slot manager. Copying either verbatim would box a detached lane
+/// and refuse the same lane under its unit, or quietly run whatever
+/// the unit's PATH found. An empty value writes no line, because an
+/// empty path made absolute is `cwd`, which is not what an unset
+/// variable means.
+pub(crate) fn headless_unit_environment(
+    cwd: &Path,
+    path: Option<&str>,
+    claude_config: Option<&str>,
+    wrkslots: Option<&Path>,
+) -> Vec<(String, String)> {
+    let mut environment = Vec::new();
+    if let Some(path) = path.filter(|path| !path.is_empty()) {
+        environment.push(("PATH".to_owned(), absolute_path_value(cwd, path)));
+    }
+    if let Some(config) = claude_config.filter(|config| !config.is_empty()) {
+        environment.push((
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            absolute_from(cwd, Path::new(config)).display().to_string(),
+        ));
+    }
+    // A unit line is text, so a slot manager whose path isn't UTF-8
+    // can't ride along; the variable read this replaces dropped it too.
+    if let Some(wrkslots) = wrkslots
+        .and_then(Path::to_str)
+        .filter(|path| !path.is_empty())
+    {
+        environment.push(("AGENTCTL_WRKSLOTS_BIN".to_owned(), wrkslots.to_owned()));
+    }
+    environment
+}
+
 /// The files `install` writes, rendered, as `(relative path, contents)`.
 pub fn rendered(options: &InstallOptions) -> Result<Vec<(PathBuf, String)>> {
     let agentctl = unit_path("agentctl", &options.agentctl)?;
@@ -134,6 +235,241 @@ pub struct HeadlessUnit {
     pub claude: Option<PathBuf>,
     /// `(name, value)` pairs written as `Environment=` lines, such as PATH.
     pub environment: Vec<(String, String)>,
+    /// Recognised `run-headless` words a relaunch preserved from the
+    /// proved unit, in their written form apart from unit escaping.
+    pub arguments: Vec<String>,
+}
+
+/// Whether a headless launch may keep what a standing unit says
+/// (#3328 review).
+///
+/// A fresh start never may: the name isn't the lane, and a stale unit
+/// that pinned Claude Code must not pin the Muse lane somebody starts
+/// under that name next. A relaunch is the opposite case, because the
+/// caller is often a timer or restore, whose stripped environment
+/// knows less about the lane than the unit its start wrote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LaunchOrigin {
+    /// `start`, which just made the record and rewrites the unit whole.
+    Fresh,
+    /// A revive, turnover or handback of a record that already stands.
+    Relaunch,
+}
+
+/// Undo the `%%` and `$$` escaping a rendered unit carries.
+///
+/// `UnitText::environment` and `ExecCommand::parse` only unquote, so
+/// rendering their words as they stand would double both escapes on
+/// every relaunch. A lone `%` is a systemd specifier and a lone `$` a
+/// variable reference, and agentctl resolves neither here: the caller
+/// drops the one unproven environment value, or gives up on a tail it
+/// can't account for, rather than rendering a guess.
+fn unescape_unit_value(value: &str) -> Option<String> {
+    let mut text = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if matches!(character, '%' | '$') && characters.next() != Some(character) {
+            return None;
+        }
+        text.push(character);
+    }
+    Some(text)
+}
+
+/// The harness pin and recognised tail of a proved `run-headless`
+/// command, or `None` when the tail isn't clean.
+///
+/// Only the flags `run-headless` takes count, each singleton once,
+/// with `--masked-paths` repeatable as the CLI has it. An unknown
+/// flag, a missing or empty value, a computed value, or a harness pin
+/// the template can't render makes the whole unit unproven, since
+/// dropping one word from a command nobody here understands could
+/// change what the rest of it means.
+fn preserved_headless_tail(words: &[String]) -> Option<(Option<PathBuf>, Vec<String>)> {
+    let mut claude = None;
+    let mut arguments = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < words.len() {
+        let word = &words[at];
+        let (flag, inline) = match word.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (word.as_str(), None),
+        };
+        match flag {
+            "--no-approvals" | "--approval-shared-cgroup" if inline.is_none() => {
+                arguments.push(flag.to_owned());
+                at += 1;
+            }
+            "--claude-bin"
+            | "--effort"
+            | "--reasoning-effort"
+            | "--masked-paths"
+            | "--tool-preview-lines"
+            | "--approval-timeout" => {
+                // `--effort` and its alias set the same thing, so the
+                // pair of them is as unclean as either one twice.
+                let singleton = if flag == "--reasoning-effort" {
+                    "--effort"
+                } else {
+                    flag
+                };
+                if flag != "--masked-paths" {
+                    if seen.contains(&singleton) {
+                        return None;
+                    }
+                    seen.push(singleton);
+                }
+                let (value, consumed) = match inline {
+                    Some(value) => (value, 1),
+                    None => (words.get(at + 1)?.as_str(), 2),
+                };
+                let value = unescape_unit_value(value)?;
+                if value.is_empty() || value.chars().any(char::is_control) {
+                    return None;
+                }
+                if flag == "--claude-bin" {
+                    let path = PathBuf::from(&value);
+                    unit_path("claude", &path).ok()?;
+                    claude = Some(path);
+                } else if inline.is_some() {
+                    arguments.push(format!("{flag}={value}"));
+                } else {
+                    arguments.push(flag.to_owned());
+                    arguments.push(value);
+                }
+                at += consumed;
+            }
+            _ => return None,
+        }
+    }
+    Some((claude, arguments))
+}
+
+/// What a standing base unit proves for `name` in `registry`: its
+/// effective environment, harness pin and recognised tail.
+///
+/// [`direct_registry`] proves the registry and the one direct
+/// `ExecStart`, under the same identity comparison the writer makes,
+/// so a symlinked spelling still counts and another registry's unit
+/// never does. On top of that the command has to run exactly
+/// `run-headless NAME`, with no systemd prefix and an absolute
+/// program. A `sh -c` wrapper, a hand-written order, another lane's
+/// command or an unreadable environment is unproven rather than
+/// guessed at. Drop-ins aren't read at all, which is what leaves them
+/// untouched however this comes out.
+fn preserved_headless_unit(
+    contents: &str,
+    registry: &Path,
+    name: &str,
+) -> Option<(Vec<(String, String)>, Option<PathBuf>, Vec<String>)> {
+    if crate::services::discover::registry_identity(&direct_registry(contents)?)
+        != crate::services::discover::registry_identity(registry)
+    {
+        return None;
+    }
+    let parsed = crate::services::unit::UnitText::parse(contents);
+    let commands = parsed.effective("Service", "ExecStart");
+    let [command] = commands.as_slice() else {
+        return None;
+    };
+    let command = crate::services::unit::ExecCommand::parse(command).ok()?;
+    if !command.prefix.is_empty() || !Path::new(command.argv.first()?).is_absolute() {
+        return None;
+    }
+    let word = |at: usize| command.argv.get(at).map(String::as_str);
+    let tail = match word(1) {
+        Some("--registry") if word(3) == Some("run-headless") && word(4) == Some(name) => 5,
+        Some(token)
+            if token.starts_with("--registry=")
+                && word(2) == Some("run-headless")
+                && word(3) == Some(name) =>
+        {
+            4
+        }
+        _ => return None,
+    };
+    let (claude, arguments) = preserved_headless_tail(command.argv.get(tail..)?)?;
+    // One computed value doesn't poison the rest: a `PATH=%h/bin` the
+    // operator wrote by hand is dropped, and the caller's PATH then
+    // fills the hole below.
+    let environment = parsed
+        .environment()
+        .ok()?
+        .into_iter()
+        .filter_map(|(key, value)| unescape_unit_value(&value).map(|value| (key, value)))
+        .collect();
+    Some((environment, claude, arguments))
+}
+
+/// The headless unit a launch writes, from `caller` (what
+/// [`headless_unit_environment`] took from this process) and, on a
+/// relaunch, from the proved base unit at `existing` (#3328 review).
+///
+/// Relaunches used to force-write the caller's environment with no
+/// harness pin, so a revive from a timer erased the `PATH` a start
+/// had carried in, along with any manual `--claude-bin`. A proved
+/// unit now keeps every environment pair it holds, its pin and its
+/// recognised `run-headless` words; the agentctl binary, the registry
+/// and the template still come from the current build, which is why
+/// this merges into a render rather than leaving the file alone. The
+/// caller fills `PATH` and `CLAUDE_CONFIG_DIR` only where the unit
+/// hasn't got a nonempty one.
+///
+/// `AGENTCTL_WRKSLOTS_BIN` is the one exception, because a stale copy
+/// in the unit would outrank the record and the project's config,
+/// which are where the slot manager is supposed to be decided. A
+/// manager this caller named explicitly renders; otherwise the line
+/// goes, and `run-headless` resolves the recorded pin or the
+/// configuration for itself. An unproven unit renders fresh, and the
+/// writer still refuses one that names another registry, so a fresh
+/// render here can never become a takeover of somebody else's unit.
+pub(crate) fn headless_unit_for_launch(
+    origin: LaunchOrigin,
+    existing: Option<&str>,
+    registry: &Path,
+    name: &str,
+    caller: Vec<(String, String)>,
+) -> HeadlessUnit {
+    let fresh = |caller: Vec<(String, String)>| HeadlessUnit {
+        claude: None,
+        environment: caller,
+        arguments: Vec::new(),
+    };
+    if origin == LaunchOrigin::Fresh {
+        return fresh(caller);
+    }
+    let Some((mut environment, claude, arguments)) =
+        existing.and_then(|contents| preserved_headless_unit(contents, registry, name))
+    else {
+        return fresh(caller);
+    };
+    environment.retain(|(key, _)| key != "AGENTCTL_WRKSLOTS_BIN");
+    for key in ["PATH", "CLAUDE_CONFIG_DIR"] {
+        if environment
+            .iter()
+            .any(|(held, value)| held == key && !value.is_empty())
+        {
+            continue;
+        }
+        if let Some((_, value)) = caller
+            .iter()
+            .find(|(held, value)| held == key && !value.is_empty())
+        {
+            environment.retain(|(held, _)| held != key);
+            environment.push((key.to_owned(), value.clone()));
+        }
+    }
+    environment.extend(
+        caller
+            .into_iter()
+            .filter(|(key, _)| key == "AGENTCTL_WRKSLOTS_BIN"),
+    );
+    HeadlessUnit {
+        claude,
+        environment,
+        arguments,
+    }
 }
 
 /// One `Environment=` line, quoted for systemd, or `None` for a value it cannot carry.
@@ -196,13 +532,26 @@ pub fn rendered_headless(
         .iter()
         .filter_map(|(key, value)| environment_line(key, value))
         .collect();
+    // Preserved words go back quoted, with the escapes the reader took
+    // out put back in, so a masked path holding a space, a `%` or a
+    // `$` reads to systemd exactly as it did before the relaunch.
+    let arguments: String = unit
+        .arguments
+        .iter()
+        .map(|word| {
+            format!(
+                " {}",
+                crate::services::unit::quote_word(&word.replace('%', "%%").replace('$', "$$"))
+            )
+        })
+        .collect();
     Ok((
         PathBuf::from(format!("agentctl-headless-{name}.service")),
         HEADLESS
             .replace("@AGENTCTL@", &agentctl)
             .replace("@REGISTRY@", &registry)
             .replace("@ENVIRONMENT@", &environment)
-            .replace("@CLAUDE_BIN@", &claude)
+            .replace("@CLAUDE_BIN@", &format!("{claude}{arguments}"))
             .replace("@NAME@", name)
             .replace("[Unit]", &format!("{claude_note}[Unit]")),
     ))
@@ -1267,6 +1616,7 @@ mod tests {
         let unit = HeadlessUnit {
             claude: Some(launcher.clone()),
             environment: Vec::new(),
+            arguments: Vec::new(),
         };
         let (_, contents) = rendered_headless(&options(&dest), "coordinator", &unit).unwrap();
         // The launcher stays in ExecStart so its env setup runs; the real
@@ -1292,6 +1642,7 @@ mod tests {
                 ("BAD".to_owned(), "a\"b".to_owned()),
                 ("PCT".to_owned(), "50%$x".to_owned()),
             ],
+            arguments: Vec::new(),
         };
         let (name, contents) = rendered_headless(&options(&dest), "coordinator", &unit).unwrap();
         assert_eq!(name, PathBuf::from("agentctl-headless-coordinator.service"));
@@ -1319,6 +1670,70 @@ mod tests {
         assert_eq!(report["written"].as_array().unwrap().len(), 1);
         assert!(!dest.join("agent-watch.service").exists());
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn paths_are_made_absolute_lexically_and_units_carry_no_relative_one() {
+        let cwd = Path::new("/work/project");
+        // `.` goes and `..` stays: the kernel follows a link before it
+        // climbs, so folding one would name a directory nobody pointed
+        // at. Nothing is canonicalised either, which is what keeps a
+        // tool symlink dispatching under the tool's own name.
+        assert_eq!(
+            absolute_from(cwd, Path::new("./bin/../bin/wrkslots")),
+            PathBuf::from("/work/project/bin/../bin/wrkslots")
+        );
+        assert_eq!(
+            absolute_from(cwd, Path::new("/opt/./bin/../bin/wrkslots")),
+            PathBuf::from("/opt/bin/../bin/wrkslots")
+        );
+        assert_eq!(absolute_from(cwd, Path::new(".")), PathBuf::from(cwd));
+        assert_eq!(absolute_from(cwd, Path::new("")), PathBuf::from(cwd));
+        assert_eq!(absolute_from(cwd, Path::new("/")), PathBuf::from("/"));
+        // A PATH entry that's relative, or empty, means what it meant
+        // to the shell that wrote it, wherever the unit then runs.
+        assert_eq!(
+            absolute_path_value(cwd, "bin:/usr/bin::./tools/../bin:"),
+            "/work/project/bin:/usr/bin:/work/project:/work/project/tools/../bin:/work/project"
+        );
+        assert_eq!(absolute_path_value(cwd, "/usr/bin:/bin"), "/usr/bin:/bin");
+
+        // The unit environment both copy sites write: PATH and the
+        // Claude config made absolute, the slot manager as agentctl
+        // resolved it, and no line at all for a value that wasn't set.
+        assert_eq!(
+            headless_unit_environment(
+                cwd,
+                Some("bin:/usr/bin"),
+                Some(".claude"),
+                Some(Path::new("/work/project/bin/../bin/wrkslots")),
+            ),
+            vec![
+                ("PATH".to_owned(), "/work/project/bin:/usr/bin".to_owned()),
+                (
+                    "CLAUDE_CONFIG_DIR".to_owned(),
+                    "/work/project/.claude".to_owned()
+                ),
+                (
+                    "AGENTCTL_WRKSLOTS_BIN".to_owned(),
+                    "/work/project/bin/../bin/wrkslots".to_owned()
+                ),
+            ]
+        );
+        // A bare AGENTCTL_WRKSLOTS_BIN resolves to nothing, so the unit
+        // carries no slot manager rather than a name its PATH would
+        // fill in. An empty value isn't the current directory either.
+        assert_eq!(
+            headless_unit_environment(cwd, Some(""), Some(""), None),
+            Vec::new()
+        );
+        assert_eq!(
+            headless_unit_environment(cwd, None, Some("/home/owner/.claude"), None),
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                "/home/owner/.claude".to_owned()
+            )]
+        );
     }
 
     #[test]
@@ -2146,6 +2561,227 @@ mod tests {
         let again = install_restore_teams(&options(&dest), &config).unwrap();
         assert_eq!(again["unchanged"].as_array().unwrap().len(), 1);
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// A proved base unit as a start and then an operator left it: a
+    /// good `PATH`, a manual variable and pin, escaped values, one
+    /// computed value, a stale slot manager and a recognised tail.
+    const PROVED_HEADLESS: &str = "[Unit]\nDescription=agentctl headless agent coordinator\n\n[Service]\nType=simple\nEnvironment=\"PATH=/home/owner/bin:/usr/bin\"\nEnvironment=\"CLAUDE_CONFIG_DIR=/home/owner/.claude-work\"\nEnvironment=\"FOO=manual\"\nEnvironment=\"PCT=50%%$$x\"\nEnvironment=\"COMPUTED=%h/bin\"\nEnvironment=\"AGENTCTL_WRKSLOTS_BIN=/old/wrkslots\"\nExecStart=/old/agentctl --registry /home/owner/project/.agentctl run-headless coordinator --claude-bin /home/owner/bin/claude \"--effort\" \"high\" --masked-paths \"/a/50%%$$x\" --masked-paths=/b --tool-preview-lines 3 --approval-timeout=600 --no-approvals --approval-shared-cgroup\nRestart=on-failure\n";
+
+    #[test]
+    fn a_relaunch_keeps_a_proved_unit_and_a_fresh_start_rewrites_it() {
+        // #3328 review: a revive from a timer force-wrote its stripped
+        // environment with no harness pin, erasing what the start and
+        // the operator had put there.
+        let dest = scratch("headless-relaunch");
+        let registry = Path::new("/home/owner/project/.agentctl");
+        let timer = vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())];
+        let unit = headless_unit_for_launch(
+            LaunchOrigin::Relaunch,
+            Some(PROVED_HEADLESS),
+            registry,
+            "coordinator",
+            timer,
+        );
+        assert_eq!(
+            unit.environment,
+            vec![
+                ("PATH".to_owned(), "/home/owner/bin:/usr/bin".to_owned()),
+                (
+                    "CLAUDE_CONFIG_DIR".to_owned(),
+                    "/home/owner/.claude-work".to_owned()
+                ),
+                ("FOO".to_owned(), "manual".to_owned()),
+                ("PCT".to_owned(), "50%$x".to_owned()),
+            ],
+            "every proved pair stays, the computed one and the stale manager go"
+        );
+        assert_eq!(
+            unit.claude.as_deref(),
+            Some(Path::new("/home/owner/bin/claude"))
+        );
+        assert_eq!(
+            unit.arguments,
+            vec![
+                "--effort",
+                "high",
+                "--masked-paths",
+                "/a/50%$x",
+                "--masked-paths=/b",
+                "--tool-preview-lines",
+                "3",
+                "--approval-timeout=600",
+                "--no-approvals",
+                "--approval-shared-cgroup",
+            ]
+        );
+        // The current build still renders the binary, the registry and
+        // the template, and the escapes round-trip instead of doubling
+        // on every relaunch.
+        let (_, contents) = rendered_headless(&options(&dest), "coordinator", &unit).unwrap();
+        assert!(
+            contents.contains(
+                "ExecStart=/opt/agentctl/bin/agentctl --registry /home/owner/project/.agentctl run-headless coordinator --claude-bin /home/owner/bin/claude \"--effort\" \"high\" \"--masked-paths\" \"/a/50%%$$x\""
+            ),
+            "{contents}"
+        );
+        assert!(
+            contents.contains("Environment=\"PCT=50%%$$x\"\n"),
+            "{contents}"
+        );
+        assert!(
+            !contents.contains("%%%%") && !contents.contains("$$$$"),
+            "{contents}"
+        );
+        assert!(!contents.contains("/old/"), "{contents}");
+        assert!(!contents.contains("AGENTCTL_WRKSLOTS_BIN"), "{contents}");
+        let again = headless_unit_for_launch(
+            LaunchOrigin::Relaunch,
+            Some(&contents),
+            registry,
+            "coordinator",
+            Vec::new(),
+        );
+        assert_eq!(again.environment, unit.environment);
+        assert_eq!(again.claude, unit.claude);
+        assert_eq!(again.arguments, unit.arguments);
+
+        // A manager this caller named explicitly is the one line that
+        // does render, since it outranks the record on purpose.
+        let explicit = headless_unit_for_launch(
+            LaunchOrigin::Relaunch,
+            Some(PROVED_HEADLESS),
+            registry,
+            "coordinator",
+            vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                (
+                    "AGENTCTL_WRKSLOTS_BIN".to_owned(),
+                    "/work/bin/wrkslots".to_owned(),
+                ),
+            ],
+        );
+        assert_eq!(
+            explicit.environment.last(),
+            Some(&(
+                "AGENTCTL_WRKSLOTS_BIN".to_owned(),
+                "/work/bin/wrkslots".to_owned()
+            ))
+        );
+
+        // The caller fills only what the unit hasn't got, an empty
+        // value included.
+        let bare = "[Service]\nEnvironment=\"PATH=\"\nEnvironment=\"FOO=manual\"\nExecStart=/old/agentctl --registry=/home/owner/project/.agentctl run-headless coordinator\n";
+        let filled = headless_unit_for_launch(
+            LaunchOrigin::Relaunch,
+            Some(bare),
+            registry,
+            "coordinator",
+            vec![
+                ("PATH".to_owned(), "/caller/bin".to_owned()),
+                ("CLAUDE_CONFIG_DIR".to_owned(), "/caller/.claude".to_owned()),
+            ],
+        );
+        assert_eq!(
+            filled.environment,
+            vec![
+                ("FOO".to_owned(), "manual".to_owned()),
+                ("PATH".to_owned(), "/caller/bin".to_owned()),
+                ("CLAUDE_CONFIG_DIR".to_owned(), "/caller/.claude".to_owned()),
+            ]
+        );
+
+        // A fresh start under the same name keeps none of it: the name
+        // isn't the lane, and a stale Claude unit must not pin the
+        // Muse lane started next.
+        let caller = vec![("PATH".to_owned(), "/caller/bin".to_owned())];
+        let fresh = headless_unit_for_launch(
+            LaunchOrigin::Fresh,
+            Some(PROVED_HEADLESS),
+            registry,
+            "coordinator",
+            caller.clone(),
+        );
+        assert_eq!(fresh.environment, caller);
+        assert_eq!(fresh.claude, None);
+        assert!(fresh.arguments.is_empty());
+
+        // Drop-ins aren't read and aren't touched, whatever the base
+        // render does.
+        let mut chosen = options(&dest);
+        chosen.force = true;
+        let drop_in = dest
+            .join("agentctl-headless-coordinator.service.d")
+            .join("10-manual.conf");
+        fs::create_dir_all(drop_in.parent().unwrap()).unwrap();
+        fs::write(&drop_in, "[Service]\nEnvironment=\"KEEP=me\"\n").unwrap();
+        fs::write(
+            dest.join("agentctl-headless-coordinator.service"),
+            PROVED_HEADLESS,
+        )
+        .unwrap();
+        write_files(
+            &chosen,
+            &[rendered_headless(&chosen, "coordinator", &unit).unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&drop_in).unwrap(),
+            "[Service]\nEnvironment=\"KEEP=me\"\n"
+        );
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn an_unproven_headless_unit_renders_fresh_on_a_relaunch() {
+        // #3328 review: only this registry's one direct
+        // `run-headless NAME` command, with a clean recognised tail,
+        // may carry anything across. The writer still refuses another
+        // registry's unit outright, which its own test covers.
+        let registry = Path::new("/home/owner/project/.agentctl");
+        let caller = vec![("PATH".to_owned(), "/caller/bin".to_owned())];
+        let command =
+            |exec: &str| format!("[Service]\nEnvironment=\"FOO=manual\"\nExecStart={exec}\n");
+        let ours =
+            "/old/agentctl --registry /home/owner/project/.agentctl run-headless coordinator";
+        for existing in [
+            // Another registry, another lane, a wrapper, a prefix and
+            // a relative program.
+            command("/old/agentctl --registry /home/owner/other/.agentctl run-headless coordinator --claude-bin /bin/claude"),
+            command("/old/agentctl --registry /home/owner/project/.agentctl run-headless other"),
+            command("/bin/sh -c 'exec /old/agentctl --registry /home/owner/project/.agentctl run-headless coordinator'"),
+            command(&format!("-{ours}")),
+            command("agentctl --registry /home/owner/project/.agentctl run-headless coordinator"),
+            // Tails nobody here can account for.
+            command(&format!("{ours} --future-flag x")),
+            command(&format!("{ours} --effort high --reasoning-effort low")),
+            command(&format!("{ours} --effort")),
+            command(&format!("{ours} --masked-paths $HOME/secret")),
+            command(&format!("{ours} --claude-bin relative/claude")),
+            // Several commands, and an environment that won't parse.
+            format!("{}\nExecStart={ours}\n", command(ours)),
+            format!("[Service]\nEnvironment=\"BROKEN\"\nExecStart={ours}\n"),
+        ] {
+            let unit = headless_unit_for_launch(
+                LaunchOrigin::Relaunch,
+                Some(&existing),
+                registry,
+                "coordinator",
+                caller.clone(),
+            );
+            assert_eq!(unit.environment, caller, "{existing}");
+            assert_eq!(unit.claude, None, "{existing}");
+            assert!(unit.arguments.is_empty(), "{existing}");
+        }
+        // No unit at all is the ordinary first relaunch.
+        let unit = headless_unit_for_launch(
+            LaunchOrigin::Relaunch,
+            None,
+            registry,
+            "coordinator",
+            caller.clone(),
+        );
+        assert_eq!(unit.environment, caller);
     }
 
     #[test]

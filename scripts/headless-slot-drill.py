@@ -11,7 +11,13 @@ one more message, and stops the lane keeping its slot.
 Nothing live is touched beyond the lane's own unit. The project, the
 registry and the build-cache base are fresh under --root, Herdr points
 at a dead binary so no viewer tab can appear, and the unit name carries
-this process's pid. The lane does share the owner's Muse home, since
+this process's pid -- which isn't proof by itself, since pids get
+reused, so the drill refuses to start beside an existing unit of that
+name and its cleanup disables only a unit whose ExecStart names this
+drill's registry and lane. The write probes likewise have to prove
+something: every refused path exists before the lane starts, and a
+refusal counts only as EROFS, never as whatever errno a missing
+directory happens to give. The lane does share the owner's Muse home, since
 an isolated home would hold no credentials to answer with, and it runs
 under Muse's approval bypass — which is why its prompts stay a fixed
 probe script and a fixed echo, and why cleanup must prove the lane
@@ -30,13 +36,15 @@ printed JSON is the evidence worth pasting into the issue.
 """
 
 import argparse
+import errno
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 PROBE = r'''import json, os
@@ -69,9 +77,9 @@ result = {
         "control": try_write(project + "/worktrees/drill-stray"),
         "registry": try_write(os.environ["DRILL_REGISTRY"] + "/drill-stray"),
         "home_top": try_write(os.path.expanduser("~/.headless-slot-drill-top")),
-        "home_existing": try_write(os.path.expanduser("~/work/.headless-slot-drill")),
+        "home_existing": try_write(os.environ["DRILL_HOME_EXISTING"] + "/.headless-slot-drill"),
         "build_cache": try_write(cache + "/drill-probe-written"),
-        "sibling_cache": try_write(os.path.dirname(cache) + "/lane2/drill-probe-written"),
+        "sibling_cache": try_write(os.environ["DRILL_SIBLING_CACHE"] + "/drill-probe-written"),
         "handoffs": try_write(os.environ["DRILL_HANDOFFS"] + "/drill-probe-written"),
         "tmp": try_write("/tmp/.headless-slot-drill"),
     },
@@ -80,6 +88,159 @@ with open(slot + "/probe.json", "w") as handle:
     json.dump(result, handle, indent=1)
 print(json.dumps(result))
 '''
+
+#: Probe writes the box must allow, and the ones it must refuse with EROFS.
+WRITABLE_WRITES = ("slot", "output", "build_cache", "handoffs")
+REFUSED_WRITES = (
+    "sibling", "primary", "control", "registry", "home_existing", "sibling_cache",
+)
+#: Existing top-level home directories whose own entry the box binds
+#: read-only. Fixed names rather than a scan: a scan could land on a
+#: directory the default view shares, keeps private or masks, and a
+#: name that's simply absent on this host must never stand in for a
+#: refusal, which is how the probe used to pass on ENOENT.
+HOME_CANDIDATES = ("work", ".config", ".local", "bin", "Documents", "src")
+HOME_PROBE = ".headless-slot-drill"
+
+
+def probe_write_failures(writes: Mapping[str, object]) -> list[str]:
+    """Why a probe's writes don't prove the box, if they don't.
+
+    A refused write counts only as EROFS. Any other errno says
+    something else went wrong -- a directory that doesn't exist, a
+    permission the host would have refused anyway -- and accepting it
+    let the drill pass without proving a read-only view at all.
+    """
+
+    failures = [
+        f"{name}: {writes.get(name)!r}, wanted 'yes'"
+        for name in WRITABLE_WRITES
+        if writes.get(name) != "yes"
+    ]
+    failures += [
+        f"{name}: {writes.get(name)!r}, wanted 'no:{errno.EROFS}' (EROFS)"
+        for name in REFUSED_WRITES
+        if writes.get(name) != f"no:{errno.EROFS}"
+    ]
+    return failures
+
+
+def choose_existing_home_dir(home: Path) -> Path | None:
+    """An existing real directory in `home` for the read-only probe, or None.
+
+    The probe file must be absent too: a leftover from an earlier run
+    would make the host-side check accuse this run of writing it.
+    """
+
+    for name in HOME_CANDIDATES:
+        candidate = home / name
+        if (
+            candidate.is_dir()
+            and not candidate.is_symlink()
+            and not os.path.lexists(candidate / HOME_PROBE)
+        ):
+            return candidate
+    return None
+
+
+def systemd_user_dir(environ: Mapping[str, str]) -> Path:
+    """Where agentctl writes the lane's unit.
+
+    Only an absolute XDG_CONFIG_HOME names a config directory, as the
+    XDG specification has it; a relative or empty one is ignored
+    rather than turned into a directory below wherever this ran.
+    """
+
+    config = environ.get("XDG_CONFIG_HOME", "")
+    if config and Path(config).is_absolute():
+        return Path(config) / "systemd" / "user"
+    return Path(environ.get("HOME") or str(Path.home())) / ".config" / "systemd" / "user"
+
+
+def unit_load_state(unit: str, environ: Mapping[str, str]) -> str | None:
+    """The user manager's LoadState for `unit`, or None when it didn't answer.
+
+    `show` exits 0 and prints the property even for a unit that
+    doesn't exist, so a failure, a timeout or a missing property
+    says nothing about the unit and must never read as absence.
+    """
+
+    try:
+        done = subprocess.run(
+            ["systemctl", "--user", "show", unit, "--property=LoadState"],
+            capture_output=True, text=True, timeout=30, env=dict(environ),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if done.returncode != 0:
+        return None
+    for line in done.stdout.splitlines():
+        if line.startswith("LoadState="):
+            return line.removeprefix("LoadState=").strip()
+    return None
+
+
+def existing_unit_reason(unit_path: Path, unit: str, environ: Mapping[str, str]) -> str | None:
+    """Why a unit of this name already stands, or None when none does.
+
+    A dangling symlink counts, since agentctl would write through or
+    beside it, and so does a unit the manager knows without a file
+    here (a transient one, or a file in another config directory).
+    """
+
+    if os.path.lexists(unit_path):
+        return f"the unit file {unit_path} already exists"
+    state = unit_load_state(unit, environ)
+    if state != "not-found":
+        return (
+            f"systemctl --user show {unit} says LoadState={state or 'unknown'}, "
+            "not not-found"
+        )
+    return None
+
+
+def unit_is_ours(unit_path: Path, registry: Path, lane: str) -> bool:
+    """Whether the unit file provably runs this drill's lane.
+
+    Only the direct shape agentctl renders for a headless lane counts:
+    one ExecStart in [Service], whose words are an absolute agentctl,
+    --registry, this drill's registry with % doubled as systemd
+    needs it, run-headless and this lane, with nothing after it (this
+    route renders no --claude-bin). Anything else is unproven rather
+    than guessed at -- a symlink, a reset or a second ExecStart, a
+    wrapper, a prefix, quotes, another registry that merely starts
+    with this one -- because cleanup disables and deletes what this
+    approves, and the unit name alone proved nothing once pids are
+    reused.
+    """
+
+    if not registry.is_absolute() or unit_path.is_symlink() or not unit_path.is_file():
+        return False
+    try:
+        text = unit_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    commands: list[str] = []
+    section = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        key, separator, value = line.partition("=")
+        if separator and key.strip() == "ExecStart":
+            if section != "Service":
+                return False
+            commands.append(value.strip())
+    if len(commands) != 1:
+        return False
+    words = commands[0].split()
+    expected = [
+        "--registry", str(registry).replace("%", "%%"), "run-headless", lane,
+    ]
+    return len(words) == 5 and Path(words[0]).is_absolute() and words[1:] == expected
 
 
 def main() -> int:
@@ -92,7 +253,11 @@ def main() -> int:
                         help="a model known live on this host")
     parser.add_argument("--clean", action="store_true", help="remove the root afterwards")
     args = parser.parse_args()
-    root = Path(args.root)
+    # Absolute before anything derives from it: the registry in the
+    # unit's ExecStart, the paths the probe is handed and the cleanup
+    # proof all have to name the same directory, and agentctl refuses
+    # a relative registry in a unit anyway.
+    root = Path(args.root).absolute()
     if root.exists() and any(root.iterdir()):
         print(f"refusing a root that is not empty: {root}", file=sys.stderr)
         return 2
@@ -107,8 +272,34 @@ def main() -> int:
     for name in list(env):
         if name.startswith("WRKSLOTS_") or name in ("CARGO_TARGET_DIR", "AGENTCTL_AGENT"):
             env.pop(name)
+    # A relative XDG_CONFIG_HOME names no config directory, and the
+    # lane shouldn't be handed one either: the drill, agentctl and the
+    # manager all have to look for the unit in the same place.
+    if env.get("XDG_CONFIG_HOME") and not Path(env["XDG_CONFIG_HOME"]).is_absolute():
+        env.pop("XDG_CONFIG_HOME")
     wrkslots = root / "bin" / "wrkslots"
-    evidence: dict[str, object] = {"lane": lane, "root": str(root), "unit": unit}
+    unit_path = systemd_user_dir(env) / unit
+    # Before the project, the registry or any slot: a unit of this
+    # name that already stands is somebody else's (the name carries
+    # only a pid), and starting would have agentctl rewrite or
+    # restart it while the cleanup later claimed it as this drill's.
+    standing = existing_unit_reason(unit_path, unit, env)
+    if standing is not None:
+        print(f"refusing to drill beside an existing unit: {standing}", file=sys.stderr)
+        return 2
+    home_existing = choose_existing_home_dir(Path(env.get("HOME") or str(Path.home())))
+    if home_existing is None:
+        print(
+            "refusing to drill without an existing home directory to probe: "
+            f"none of {', '.join(HOME_CANDIDATES)} is a real directory in $HOME "
+            f"without a {HOME_PROBE} in it",
+            file=sys.stderr,
+        )
+        return 2
+    evidence: dict[str, object] = {
+        "lane": lane, "root": str(root), "unit": unit,
+        "unit_path": str(unit_path), "home_existing": str(home_existing),
+    }
 
     def run(*command: str, expect: int = 0, timeout: float = 300.0) -> tuple[int, object]:
         done = subprocess.run(
@@ -148,13 +339,14 @@ def main() -> int:
         wrapper = obj(status().get("wrapper"))
         return wrapper.get("ok") is True and not wrapper.get("busy")
 
-    def slot_row() -> dict[str, object]:
+    def slot_row(slot: str = "lane1") -> dict[str, object]:
         done = shell([str(wrkslots), "--project-root", str(project),
-                      "status", "--slot", "lane1", "--format", "json"])
+                      "status", "--slot", slot, "--format", "json"])
         active = obj(json.loads(done.stdout)).get("active", [])
         return obj(active[0]) if isinstance(active, list) and active else {}
 
     started = False
+    cleanup_failed = False
     failure: BaseException | None = None
     try:
         # --- a disposable wrkslots project with two slots ---
@@ -206,14 +398,27 @@ cli._write_config(path, config)
                    "--coordinator-pid", str(os.getpid()), "--repo", "src=src",
                    "--branch", f"src={slot}/drill"])
         registry.mkdir(mode=0o700, parents=True)
+        # The sibling's cache, as wrkslots itself reports it and then
+        # created here: deriving a neighbouring name from lane1's root
+        # inside the box guessed at a directory nobody had made, so
+        # that probe passed on ENOENT without proving anything.
+        caches = {slot: slot_row(slot).get("build_cache_root")
+                  for slot in ("lane1", "lane2")}
+        sibling_cache = caches["lane2"]
+        assert isinstance(sibling_cache, str) and sibling_cache, caches
+        assert sibling_cache != caches["lane1"], caches
+        Path(sibling_cache).mkdir(parents=True, exist_ok=True)
+        evidence["sibling_cache"] = sibling_cache
         (project / "worktrees/slots/lane1/probe.py").write_text(PROBE)
         probe_env = {
             "DRILL_PROJECT": str(project),
             "DRILL_REGISTRY": str(registry),
             "DRILL_HANDOFFS": str(registry / ".lineage" / lane / "handoffs"),
+            "DRILL_HOME_EXISTING": str(home_existing),
+            "DRILL_SIBLING_CACHE": sibling_cache,
         }
         probe_command = " ".join(
-            [*(f"{name}={value}" for name, value in probe_env.items()),
+            [*(shlex.quote(f"{name}={value}") for name, value in probe_env.items()),
              "python3", "probe.py"])
 
         # --- one real headless turn inside the box ---
@@ -238,11 +443,7 @@ cli._write_config(path, config)
         assert probe["cwd"] == str(project / "worktrees/slots/lane1"), probe
         assert probe["cargo_isdir"], probe
         assert str(root / "cachebase") in probe["cache"], probe
-        for name in ("slot", "output", "build_cache", "handoffs"):
-            assert writes[name] == "yes", (name, writes)
-        for name in ("sibling", "primary", "control", "registry",
-                     "home_existing", "sibling_cache"):
-            assert writes[name].startswith("no:"), (name, writes)
+        assert not probe_write_failures(writes), probe_write_failures(writes)
         # The private home layer and the tmpfs may accept their writes;
         # what matters is that the host never sees them.
         host_sees = {
@@ -251,7 +452,8 @@ cli._write_config(path, config)
             "primary": (project / "src/drill-probe-written").exists(),
             "registry_stray": (registry / "drill-stray").exists(),
             "home_top": (Path.home() / ".headless-slot-drill-top").exists(),
-            "home_existing": (Path.home() / "work/.headless-slot-drill").exists(),
+            "home_existing": (home_existing / HOME_PROBE).exists(),
+            "sibling_cache": (Path(sibling_cache) / "drill-probe-written").exists(),
             "tmp": Path("/tmp/.headless-slot-drill").exists(),
             "cargo": Path(probe["cargo"]).is_dir(),
             "cache_probe": (Path(probe["cache"]) / "drill-probe-written").exists(),
@@ -264,7 +466,7 @@ cli._write_config(path, config)
         evidence["host_sees"] = host_sees
         assert host_sees["slot_probe"] and host_sees["handoffs_probe"], host_sees
         for name in ("sibling", "primary", "registry_stray", "home_top",
-                     "home_existing", "tmp"):
+                     "home_existing", "sibling_cache", "tmp"):
             assert not host_sees[name], (name, host_sees)
         # The harness in the box is the slot's owner, not the wrapper.
         owner = obj(row.get("owner")).get("pid")
@@ -273,6 +475,7 @@ cli._write_config(path, config)
         session = obj(first.get("headless")).get("session")
 
         # --- the unit restart: same session, same slot, owner rebound ---
+        assert unit_is_ours(unit_path, registry, lane), unit_path
         shell(["systemctl", "--user", "restart", unit], timeout=180)
         wait("the wrapper after the unit restart", idle, timeout=300)
         second = status()
@@ -305,8 +508,10 @@ cli._write_config(path, config)
         probe_two = json.loads((project / "worktrees/slots/lane1/probe.json").read_text())
         evidence["probe_after_restart"] = probe_two
         assert probe_two["slot"] == "lane1" and probe_two["cwd"] == probe["cwd"], probe_two
-        assert probe_two["writes"]["slot"] == "yes", probe_two
-        assert probe_two["writes"]["sibling"].startswith("no:"), probe_two
+        # The whole set again, EROFS included: the restarted harness
+        # has to land in the same view, not merely in a writable slot.
+        assert not probe_write_failures(probe_two["writes"]), \
+            probe_write_failures(probe_two["writes"])
         _, evidence["receipt"] = run("receipt", lane, "drill-3328-two")
         # Exactly once, counted in the wrapper's own event log: one
         # queued input and one started input for the message, across a
@@ -337,19 +542,47 @@ cli._write_config(path, config)
             capture_output=True, text=True, timeout=300, env=env)
         print(f"stop --keep-slot exit {stopped.returncode}: "
               f"{stopped.stdout[-1000:]} {stopped.stderr[-500:]}", file=sys.stderr)
-        subprocess.run(["systemctl", "--user", "disable", "--now", unit],
-                       capture_output=True, text=True, timeout=120, env=env)
-        unit_path = Path.home() / ".config/systemd/user" / unit
-        if stopped.returncode == 0 and unit_path.exists():
-            unit_path.unlink()
-            subprocess.run(["systemctl", "--user", "daemon-reload"],
-                           capture_output=True, timeout=120, env=env)
+        # The name isn't the proof, here least of all: this disables
+        # and deletes a live unit, so only a file whose ExecStart was
+        # still naming this drill's registry and lane when it was
+        # read gets either. A unit that stands unproven is left
+        # exactly as it was, and the drill says so and fails rather
+        # than cleaning the root out from under it.
+        if unit_is_ours(unit_path, registry, lane):
+            disabled = subprocess.run(
+                ["systemctl", "--user", "disable", "--now", unit],
+                capture_output=True, text=True, timeout=120, env=env)
+            if disabled.returncode != 0:
+                cleanup_failed = True
+                print(f"leaving {unit_path}: systemctl disable exited "
+                      f"{disabled.returncode}: {disabled.stderr[-500:]}",
+                      file=sys.stderr)
+            elif stopped.returncode == 0 and unit_is_ours(unit_path, registry, lane):
+                unit_path.unlink()
+                subprocess.run(["systemctl", "--user", "daemon-reload"],
+                               capture_output=True, timeout=120, env=env)
+            elif stopped.returncode == 0:
+                cleanup_failed = True
+                print(f"leaving {unit_path}: it stopped naming this drill's "
+                      "registry and lane before it could be removed", file=sys.stderr)
+        else:
+            standing = existing_unit_reason(unit_path, unit, env)
+            if standing is not None:
+                cleanup_failed = True
+                print(f"leaving {unit} untouched: {standing}, and its ExecStart "
+                      "doesn't prove it runs this drill's registry and lane",
+                      file=sys.stderr)
         if stopped.returncode != 0:
             print(f"leaving {root} and {unit}: the lane didn't prove it stopped",
                   file=sys.stderr)
             return 1
+        if cleanup_failed:
+            print(f"leaving {root}: the unit wasn't proved this drill's to remove",
+                  file=sys.stderr)
     if failure is not None:
         raise failure
+    if cleanup_failed:
+        return 1
     if args.clean:
         shutil.rmtree(root)
     return 0

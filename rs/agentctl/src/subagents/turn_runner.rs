@@ -965,16 +965,29 @@ pub(super) fn unavailable(message: String) -> AgentError {
     AgentError::Client(AdapterError::unavailable(message))
 }
 
+/// A turn-runner stop whose guards all stood. The runtime lock stands
+/// for as long as this does, so the liveness beside it can't stale.
+pub(super) struct TurnRunnerStop {
+    pinned: PinnedAgentDirectory,
+    initial: ManagedRecordSnapshot,
+    runtime_lock: Option<File>,
+    evidence: Evidence,
+    home: String,
+    destination: PathBuf,
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
-    /// Archive a turn-runner record whose runner is provably dead. A live or unprovable runner
-    /// refuses with exit status 69 and doctor advice; a dead one without `--expected-token`
-    /// refuses with the generation-bound retry. Runs under the caller's name lock.
-    pub(super) fn retire_turn_runner(
+    /// Every guard a turn-runner stop makes before it writes: the
+    /// flags that don't apply, the generation, the pinned record, the
+    /// runtime proved dead under its own lock, the token a dead runner
+    /// requires, and a free archive. A handover's preflight asks these
+    /// and drops the result (#3328 review).
+    pub(super) fn turn_runner_stop_guards(
         &self,
-        record: AgentRecord,
+        record: &AgentRecord,
         options: &StopOptions,
         recovery: &mut RecoveryAction,
-    ) -> Result<Value> {
+    ) -> Result<TurnRunnerStop> {
         let name = record.name.clone();
         if options.retire_dead_adoption {
             return Err(fail(
@@ -994,18 +1007,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if options.skip_cloud_halt {
             return Err(fail("--skip-cloud-halt applies only to agentcloud agents"));
         }
-        if options
-            .expected_token
-            .as_deref()
-            .is_some_and(|expected| !super::token_matches(expected, &record.token))
-        {
-            return Err(fail(format!(
-                "agent {name:?} was replaced before this operation"
-            )));
-        }
+        Self::check_stop_token(&name, record, options)?;
         let pinned = self.pinned_agent_directory(&name)?;
         let initial = self.managed_record_snapshot(&pinned, &record.token)?;
-        if initial.record != record {
+        if &initial.record != record {
             return Err(fail(format!("agent {name:?} record changed before stop")));
         }
         let (runtime_lock, liveness) = inspect_runtime(&initial.record, &proc_root());
@@ -1036,6 +1041,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )));
         }
         let (_archive, destination) = self.archive_destination(&initial.record)?;
+        Ok(TurnRunnerStop {
+            pinned,
+            initial,
+            runtime_lock,
+            evidence,
+            home,
+            destination,
+        })
+    }
+
+    /// Archive a turn-runner record whose runner is provably dead. A live or unprovable runner
+    /// refuses with exit status 69 and doctor advice; a dead one without `--expected-token`
+    /// refuses with the generation-bound retry. Runs under the caller's name lock.
+    pub(super) fn retire_turn_runner(
+        &self,
+        record: AgentRecord,
+        options: &StopOptions,
+        recovery: &mut RecoveryAction,
+    ) -> Result<Value> {
+        let name = record.name.clone();
+        let TurnRunnerStop {
+            pinned,
+            initial,
+            runtime_lock,
+            evidence,
+            home,
+            destination,
+        } = self.turn_runner_stop_guards(&record, options, recovery)?;
         let current = self.managed_record_snapshot(&pinned, &record.token)?;
         if !current.same_generation(&initial) {
             return Err(fail(format!(
