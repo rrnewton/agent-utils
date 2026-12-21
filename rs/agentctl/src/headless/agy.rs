@@ -212,7 +212,10 @@ impl HarnessAdapter for AgyHarness {
             uuid: uuid.to_owned(),
             started: false,
         });
-        json!({"event": "user", "message": {"role": "user", "content": prompt}}).to_string()
+        let mut line =
+            json!({"event": "user", "message": {"role": "user", "content": prompt}}).to_string();
+        line.push('\n');
+        line
     }
 
     fn parse(&self, line: &Value) -> Vec<Signal> {
