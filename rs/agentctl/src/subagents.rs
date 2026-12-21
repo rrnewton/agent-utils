@@ -44,6 +44,7 @@ mod cloud;
 pub(crate) use cloud::pane_views_session;
 mod control;
 mod direct_reports;
+mod doctor_fixes;
 mod headless;
 mod idle_rows;
 mod launch_spec;
@@ -14331,20 +14332,43 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ) -> Result<Value> {
         let mut rows = Vec::new();
         let mut registry_findings = Vec::new();
-        let journals = match self.rename_journals() {
-            Ok(journals) => journals,
+        // An unreadable journal directory isn't an empty one
+        // (#3354 review): the report still lists no journals, but
+        // the repairs can't claim none is standing and doctor
+        // withholds every printed command until it can read them.
+        let (journals, journals_known) = match self.rename_journals() {
+            Ok(journals) => (journals, true),
             Err(error) => {
                 registry_findings.push(json!({
                     "finding": "rename-journal-unreadable",
                     "detail": error.to_string(),
                 }));
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         let journal_names: BTreeSet<&str> = journals
             .iter()
             .flat_map(|journal| [journal.old.as_str(), journal.new.as_str()])
             .collect();
+        // #3354 agentctl-cli-slice3: the facts a printed fix needs.
+        // The context pins this registry and the Herdr this client
+        // probes through, as stop recovery does, and the mapping
+        // adds doctor's own --term-backend=herdr after it; a client
+        // with no Herdr binary prints no exact command rather than a
+        // bare one.
+        let fix_journals = journals
+            .iter()
+            .map(|journal| doctor_fixes::Journal {
+                old: journal.old.clone(),
+                new: journal.new.clone(),
+                adapter: journal.adapter.clone(),
+                bindings_action: journal.bindings_action.clone(),
+            })
+            .collect::<Vec<_>>();
+        let printed_context = self
+            .client
+            .herdr_bin()
+            .map(|herdr_bin| StopContext::new(&self.registry, &herdr_bin));
         // #3136: a team a bridge serves links the chat skill where
         // its agents look for skills. Discovery proves the bridge,
         // the same pool a chat command finds one through, so an
@@ -14357,6 +14381,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     &self.chat_skill_user_directories(),
                 ));
             }
+        }
+        for entry in &mut registry_findings {
+            doctor_fixes::stamp_entry(entry);
         }
         let mut records = Vec::new();
         if self.registry.exists() {
@@ -14385,33 +14412,64 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 {
                     continue;
                 }
-                match self.read_record_for_scan(&agent_name) {
-                    Ok(Some(record)) => records.push(record),
-                    // A rename journal explains a missing record better than an orphan does.
-                    Ok(None) if !journal_names.contains(agent_name.as_str()) => {
-                        rows.push(json!({
-                            "name": agent_name,
-                            "findings": ["record-absent"],
-                            "detail": "the agent directory holds no agent.json (a delivery \
-                                       addressed to an archived or never-started agent leaves \
-                                       just its queue); no agent drains it, and start refuses \
-                                       this name while the directory exists",
-                        }));
+                let unreadable = match self.read_record_for_scan(&agent_name) {
+                    Ok(Some(record)) => {
+                        records.push(record);
+                        None
                     }
-                    Ok(None) => rows.push(json!({
-                        "name": agent_name,
-                        "findings": ["rename-incomplete"],
-                        "detail": "the agent directory holds no agent.json",
-                    })),
-                    Err(error) => rows.push(json!({
-                        "name": agent_name,
-                        "findings": [if journal_names.contains(agent_name.as_str()) {
+                    // A rename journal explains a missing record better than an orphan does.
+                    Ok(None) if !journal_names.contains(agent_name.as_str()) => Some((
+                        "record-absent",
+                        "the agent directory holds no agent.json (a delivery addressed to an \
+                         archived or never-started agent leaves just its queue); no agent \
+                         drains it, and start refuses this name while the directory exists"
+                            .to_owned(),
+                    )),
+                    Ok(None) => Some((
+                        "rename-incomplete",
+                        "the agent directory holds no agent.json".to_owned(),
+                    )),
+                    Err(error) => Some((
+                        if journal_names.contains(agent_name.as_str()) {
                             "rename-incomplete"
                         } else {
                             "record-unreadable"
-                        }],
-                        "detail": error.to_string(),
-                    })),
+                        },
+                        error.to_string(),
+                    )),
+                };
+                if let Some((finding, detail)) = unreadable {
+                    // No record stands to read facts from, so a journal
+                    // naming the row contributes only its adapter: a
+                    // tmux rename earns no bare command either.
+                    let findings = [finding];
+                    let fixes = doctor_fixes::record_fixes(
+                        &doctor_fixes::Row {
+                            name: &agent_name,
+                            adapter: fix_journals
+                                .iter()
+                                .find(|journal| {
+                                    journal.old == agent_name || journal.new == agent_name
+                                })
+                                .map(|journal| journal.adapter.as_str()),
+                            harness: None,
+                            lifecycle: None,
+                            paused: false,
+                            owned_native: false,
+                            findings: &findings,
+                            repaired: None,
+                            repair_labels,
+                            repair_native_sessions,
+                        },
+                        journals_known.then_some(fix_journals.as_slice()),
+                        printed_context.as_ref(),
+                    );
+                    rows.push(json!({
+                        "name": agent_name,
+                        "findings": findings,
+                        "fixes": fixes,
+                        "detail": detail,
+                    }));
                 }
             }
         }
@@ -14485,7 +14543,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 *claims.entry(key).or_default() += 1;
             }
         }
-        let shared_terminals = self.shared_terminal_findings(&records);
+        let mut shared_terminals = self.shared_terminal_findings(&records);
+        // Stamped here rather than in the shared finder, because a
+        // single agent's status carries the same entries and its
+        // document doesn't move.
+        for entry in &mut shared_terminals {
+            doctor_fixes::stamp_entry(entry);
+        }
         let census: Vec<Pane> = panes.values().cloned().collect();
         for (index, record) in records.iter().enumerate() {
             if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
@@ -14566,6 +14630,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .iter()
                     .all(|finding| matches!(*finding, "label-mismatch" | "herdr-name-mismatch"))
                 && record.is_owned_native()
+                && journals_known
                 && journals.is_empty()
             {
                 row["repaired"] = json!(self.repair_presentation(&record.name)?);
@@ -14578,6 +14643,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         "native-session-missing" | "native-session-ambiguous"
                     )
                 })
+                && journals_known
                 && journals.is_empty()
             {
                 if let Some(value) = self.repair_native_session(&record.name)? {
@@ -14585,6 +14651,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     row["repaired"] = json!(true);
                 }
             }
+            // Fixes come last, after the repairs this run made, so a
+            // row it already repaired doesn't print the same command
+            // back at the operator.
+            let repaired = row["repaired"].as_bool();
+            row["fixes"] = json!(doctor_fixes::record_fixes(
+                &doctor_fixes::Row {
+                    name: &record.name,
+                    adapter: Some(&record.adapter),
+                    harness: Some(&record.harness),
+                    lifecycle: Some(&record.lifecycle),
+                    paused: record.paused,
+                    owned_native: record.is_owned_native(),
+                    findings: &findings,
+                    repaired,
+                    repair_labels,
+                    repair_native_sessions,
+                },
+                journals_known.then_some(fix_journals.as_slice()),
+                printed_context.as_ref(),
+            ));
             rows.push(row);
         }
         let registered: BTreeSet<&str> =
@@ -14613,7 +14699,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // #2124: a native session recorded under two names broke review
         // independence; name every such id, live or archived, with each
         // binding's time (`created_at`) and source.
-        let native_session_duplicates = self.native_session_duplicates(&records);
+        for entry in &mut workspace_findings {
+            doctor_fixes::stamp_entry(entry);
+        }
+        let mut native_session_duplicates = self.native_session_duplicates(&records);
+        for entry in &mut native_session_duplicates {
+            doctor_fixes::stamp_entry(entry);
+        }
         let clean = native_session_duplicates.is_empty()
             && registry_findings.is_empty()
             && rows.iter().all(|row| {
@@ -15552,6 +15644,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
             });
             duplicates.push(json!({
+                "finding": "native-session-duplicate",
                 "agent": agent,
                 "session": session,
                 "bindings": rows,

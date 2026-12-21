@@ -216,8 +216,12 @@ tmux for their transcript view.
 
 `agentctl` has no dependency on the `herdr-run` shell executor. Both call Herdr
 through their own adapters. The compatibility names `herdr-agent`,
-`herdr-subagents`, and `herdr-chat` belong to the Python agent-control package.
-Start new integrations with `agentctl`.
+`herdr-subagents`, and `herdr-chat` aren't drop-in aliases for it, though:
+each one still owns its own state — the unregistered-pane queue, the
+turn-runner registry, and the Python-only Google Chat transport — and each
+one's `--help` says so. Start new integrations with `agentctl`, whose bare
+`agentctl status` glances at a whole project and whose `doctor` pairs each
+finding with the command that fixes it, or says that none does.
 See [public related work](common/docs/agentctl/RELATED_WORK.md) for comparisons
 with other session-control and chat approaches.
 

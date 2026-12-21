@@ -1256,7 +1256,9 @@ it only reports records without a profile (owner rule 257).
 - **Unknown TUI, headless, cloud, tmux, relay and adopted foreign panes**:
   none, refused by name; headless work that should continue under a handoff
   is `turnover`.
-  The Python edition refuses `replace`, because it has no same-pane reuse.
+  The Python edition refuses `replace`; it has no replace at all, and the
+  Rust one isn't a same-pane promise either, since profile environment
+  normally forces a fresh tab and the slot is what survives.
 
 ### Effort control
 

@@ -53,6 +53,14 @@ fn doctor_names_a_dead_wrapper_not_a_missing_pane() {
     let manager = headless_lead(&fixture);
     let row = doctor_row(&manager);
     assert_eq!(row["findings"], json!(["wrapper-not-running"]), "{row}");
+    assert_eq!(
+        row["fixes"][0]["command"],
+        format!(
+            "agentctl --registry={} --herdr-bin=herdr --term-backend=herdr revive lead",
+            fixture.root.join("registry").display()
+        ),
+        "{row}"
+    );
     assert!(row["headless"]["session"].is_string(), "{row}");
     assert_eq!(row["headless"]["queue_state"]["pending"], 0);
     // Herdr being down changes nothing: a headless-only registry

@@ -47,6 +47,11 @@ The documentation is installed with the command and works offline:
 - `agentctl skill install` installs this interface's bundled skill for Codex,
   Claude, and Muse without overwriting divergent content. Muse uses its native
   managed skill installer; an identical managed copy is not reinstalled.
+- `agentctl status` with no name glances at the whole project, with counts
+  and one compact line per agent, human text by default and a versioned
+  document under `--json`. `agentctl status NAME` still prints one
+  agent's full record. `agentctl doctor` pairs each finding with the exact
+  command that fixes it, or says plainly that no command does.
 - `agentctl COMMAND --help` describes that command's arguments and examples.
 - `agentctl adv` lists the less frequent commands in five groups (delivery
   evidence, naming internals, operations, recovery, chat administration),

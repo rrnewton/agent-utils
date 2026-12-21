@@ -656,7 +656,6 @@ fn nonzero_documents_keep_themselves_and_failures_get_one() {
     assert_eq!(code(&plain), 75);
     assert!(plain.stdout.is_empty(), "{}", text(&plain.stdout));
     for arguments in [
-        vec!["-C", "project", "status", "--json"],
         vec!["-C", "project", "list", "--json", "--bogus"],
         vec!["--json", "list"],
     ] {
@@ -1495,4 +1494,133 @@ fn chdir_into_a_slot_boxes_a_write_sandbox_lane_to_it() {
             "{arguments:?}: {started}"
         );
     }
+}
+
+#[test]
+fn bare_status_is_the_project_glance() {
+    // #3354 agentctl-cli-slice3: no caller can be parsing an
+    // invocation that used to be a usage error, so bare `status`
+    // answers in short human text and keeps the versioned document
+    // for --json. `status NAME` is held whole by the test above.
+    let scratch = Scratch::new("glance");
+
+    // An empty registry is an answer, not a failure.
+    let empty = scratch.run(&["--registry", "other", "status"]);
+    assert_eq!(code(&empty), 0, "{}", text(&empty.stderr));
+    assert_eq!(
+        text(&empty.stdout),
+        format!(
+            "registry: {}\nagents: 0\n",
+            scratch.root.join("other").display()
+        )
+    );
+    let empty = scratch.run(&["--registry", "other", "status", "--json"]);
+    assert_eq!(code(&empty), 0, "{}", text(&empty.stderr));
+    let empty = document(&empty, "empty glance");
+    assert_eq!(empty["schema"], "agentctl-project-status/v1");
+    assert_eq!(empty["counts"], json!({"total": 0, "by_agent_status": {}}));
+    assert_eq!(empty["agents"], json!([]));
+    assert!(empty["tab_hygiene"].is_object(), "{empty}");
+
+    // The probed lane, in both modes. The human lines are the ones
+    // the Python edition asserts for its own lane.
+    let glance = scratch.run(&["-C", "project", "status", "--json"]);
+    assert_eq!(code(&glance), 0, "{}", text(&glance.stderr));
+    let glance = document(&glance, "glance");
+    assert_eq!(glance["schema"], "agentctl-project-status/v1");
+    assert_eq!(glance["registry"], scratch.registry());
+    assert_eq!(
+        glance["counts"],
+        json!({"total": 1, "by_agent_status": {"idle": 1}}),
+        "{glance}"
+    );
+    assert_eq!(
+        glance["agents"][0],
+        json!({
+            "name": "lane", "agent_status": "idle", "lifecycle": "running",
+            "harness": "claude", "adapter": "herdr", "slot": null,
+            "queue": {"pending": 0, "inflight": 0, "failed": 0},
+            "record_error": false,
+        }),
+        "{glance}"
+    );
+    let human = scratch.run(&["-C", "project", "status"]);
+    assert_eq!(code(&human), 0, "{}", text(&human.stderr));
+    assert_eq!(
+        text(&human.stdout),
+        format!(
+            "registry: {}\nagents: 1 (idle 1)\nlane idle lifecycle=running harness=claude adapter=herdr queue=pending:0,inflight:0,failed:0\n",
+            scratch.registry()
+        )
+    );
+    // Tab hygiene warns on standard error, once, and only when off.
+    let warnings = text(&human.stderr).matches("tab hygiene is off").count();
+    assert_eq!(
+        warnings,
+        usize::from(glance["tab_hygiene"]["state"] == "off"),
+        "{}",
+        text(&human.stderr)
+    );
+
+    // An unreadable record keeps its row and the exit code `list`
+    // gives it, in both modes.
+    scratch.break_a_record();
+    for arguments in [
+        vec!["-C", "project", "status"],
+        vec!["-C", "project", "status", "--json"],
+        vec!["-C", "project", "list", "--json"],
+    ] {
+        assert_eq!(code(&scratch.run(&arguments)), 1, "{arguments:?}");
+    }
+    let glance = document(
+        &scratch.run(&["-C", "project", "status", "--json"]),
+        "glance",
+    );
+    let broken = glance["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|agent| agent["name"] == "broken")
+        .expect("broken row");
+    assert_eq!(broken["record_error"], true);
+    assert_eq!(broken["queue"], Value::Null);
+    assert_eq!(glance["counts"]["total"], 2, "{glance}");
+
+    // The flags that name one agent's launch spec or one queued
+    // prompt refuse without a name, in words and in JSON.
+    for (arguments, message) in [
+        (
+            vec!["status", "--message", "m1"],
+            "status --message requires NAME",
+        ),
+        (
+            vec!["status", "--show-argv"],
+            "status --show-argv requires NAME",
+        ),
+    ] {
+        let output = scratch.run(&arguments);
+        assert_eq!(code(&output), 2, "{arguments:?}");
+        assert!(output.stdout.is_empty(), "{arguments:?}");
+        assert_eq!(text(&output.stderr), format!("agentctl: {message}\n"));
+        let mut with_json = arguments.clone();
+        with_json.push("--json");
+        let output = scratch.run(&with_json);
+        assert_eq!(code(&output), 2, "{with_json:?}");
+        let value = document(&output, "usage document");
+        assert_eq!(value["schema"], "agentctl-error/v1");
+        assert_eq!(value["command"], "status");
+        assert_eq!(value["error"], message);
+    }
+
+    let help = scratch.run(&["status", "--help"]);
+    assert_eq!(code(&help), 0);
+    // Flattened, as the neighbours have it: clap chooses the wrap
+    // points, and a phrase split across lines is still the help.
+    let help = text(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help.contains("status [NAME]"), "{help}");
+    assert!(help.contains("agentctl-project-status/v1"), "{help}");
+    assert!(help.contains("project glance"), "{help}");
 }
