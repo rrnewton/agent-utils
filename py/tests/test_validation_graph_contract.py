@@ -3866,9 +3866,9 @@ def test_every_graph_script_runs_its_consumers(
 ) -> None:
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
-    paths = sorted({m for s in steps.values()
-                    for m in re.findall(r"(?:scripts|cross)/[\w./-]+", str(s.get("cmd")))
-                    if (REPO_ROOT / m).exists()})
+    paths = sorted({m.removeprefix("../") for s in steps.values()
+                    for m in re.findall(r"[\w./-]+", str(s.get("cmd")))
+                    if "/" in m and (REPO_ROOT / m.removeprefix("../")).is_file()})
     assert len(paths) > 30
     for path in paths:
         monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
