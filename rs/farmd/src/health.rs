@@ -1115,16 +1115,24 @@ fn finish(h: &mut Health) -> i32 {
         }
     } else {
         let (j, w) = (h.jobs.as_ref().unwrap(), h.workers.as_ref().unwrap());
-        let (queued, running) = (j.by_state.queued, j.by_state.running);
+        let queued = j.by_state.queued;
+        // Submitter-scoped job rows can be empty while fresh workers report
+        // running work. The summary can include that count without widening
+        // the returned job rows or per-state counters.
+        let running = j.by_state.running.max(w.running_reported);
         let busy = queued.saturating_add(running) > 0;
-        let mut summary = if busy {
-            format!(
-                "farmd: {running} running, {queued} queued, {}/{} workers fresh",
-                w.fresh, w.total
-            )
-        } else {
-            format!("farmd: idle, {}/{} workers fresh", w.fresh, w.total)
+        let activity = match (queued, running) {
+            (0, 0) => "idle".into(),
+            (0, 1) => "running 1 job".into(),
+            (0, n) => format!("running {n} jobs"),
+            (n, 0) => format!("{n} queued"),
+            (n, 1) => format!("running 1 job, {n} queued"),
+            (n, m) => format!("running {m} jobs, {n} queued"),
         };
+        let mut summary = format!(
+            "farmd: {activity}, {} of {} workers online",
+            w.fresh, w.total
+        );
         if let Some(p) = severity("degraded") {
             summary.push_str(&format!("; {}", p.code));
         }

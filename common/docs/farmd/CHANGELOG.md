@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.6] - 2026-12-20
+
+### Fixed
+
+- Use the same worker-aware connection summary in the installer GUI and CLI, including work reported by fresh workers.
+- Give fleet allocation meters accessible names and accept a credentialed client config in `farmd queue`.
+
 ## [0.54.5] - 2026-12-20
 
 ### Fixed

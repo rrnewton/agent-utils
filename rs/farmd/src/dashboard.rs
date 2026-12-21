@@ -1137,7 +1137,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             let machine = if dw.id.is_empty() {
                 "This machine".to_string()
             } else {
-                format!("This machine (<code>{}</code>)", esc(&dw.id))
+                format!("This machine ({})", esc(&dw.id))
             };
             let alloc_label = if dw.id.is_empty() {
                 "This machine — job CPUs allocated".to_string()
@@ -1179,7 +1179,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
              {}<div class=\"metric-sub\">{} total configured · {breakdown}{farm_above_offer}</div></div>",
             cores_decimal(alloc_cpu_milli),
             cores_decimal(offered_cpu_milli),
-            bar(alloc_cpu_milli, offered_cpu_milli),
+            labeled_bar(alloc_cpu_milli, offered_cpu_milli, Some("Farm job CPUs allocated")),
             cores(c.cpu_millicores),
         ));
         metrics.push_str(&format!(
@@ -1189,7 +1189,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
              {}<div class=\"metric-sub\">Sum reserved by running job containers across the farm · {} total configured</div></div>",
             bytes(alloc_mem),
             bytes(offered_mem),
-            bar(alloc_mem, offered_mem),
+            labeled_bar(alloc_mem, offered_mem, Some("Farm job RAM allocated")),
             bytes(c.memory_bytes),
         ));
     }

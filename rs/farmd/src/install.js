@@ -253,24 +253,15 @@ function draw(state) {
     closeBtn.disabled = state.phase === "running";
     closeBtn.textContent = (isDone || isUninstalled) ? "Finish" : "Close installer";
   }
-  function friendlyHealth(h) {
-    if (!h || !h.backend || !h.backend.reachable) return "";
-    const running = h.jobs && typeof h.jobs.running === "number" ? h.jobs.running : 0;
-    const queued = h.jobs && typeof h.jobs.queued === "number" ? h.jobs.queued : 0;
-    const activity = running > 0
-      ? "running " + running + (running === 1 ? " job" : " jobs")
-      : queued > 0
-        ? queued + " queued"
-        : "idle";
-    const workers = h.workers
-      ? ", " + h.workers.fresh + " of " + h.workers.total + " workers online"
-      : "";
-    return "Connected to the farm: " + activity + workers + ".";
-  }
   const healthLine = friendlyHealth(state.health);
   outcome.textContent = healthLine || (state.tray_launched
     ? "Tray launched — look for the farmd tractor icon in your system tray."
     : (state.error || ""));
+}
+function friendlyHealth(h) {
+  if (!h?.backend?.reachable) return "";
+  const summary = h.tray?.summary?.replace(/^farmd:\s*/, "");
+  return summary ? "Connected to the farm: " + summary + "." : "Connected to the farm.";
 }
 async function refresh() {
   const state = await call("/api/install.json");

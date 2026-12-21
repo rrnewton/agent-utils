@@ -251,3 +251,39 @@ test("the first fetch hanging says it's waiting, then retries", async () => {
   assert.match(env.main.text, /3 running, 5 queued/);
   assert.equal(env.stale.hidden, true);
 });
+
+test("the finished installer displays the worker-aware connection summary", async () => {
+  const elements = new Map();
+  const element = () => ({
+    addEventListener() {},
+    replaceChildren() {},
+    appendChild() {},
+  });
+  const state = {
+    phase: "done",
+    steps: [],
+    health: {
+      backend: { reachable: true },
+      jobs: { by_state: { running: 0, queued: 0 } },
+      workers: { fresh: 2, total: 4, running_reported: 4 },
+      tray: { summary: "running 4 jobs, 2 of 4 workers online" },
+    },
+  };
+  const context = vm.createContext({
+    URLSearchParams,
+    document: {
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, element());
+        return elements.get(id);
+      },
+      createElement: element,
+    },
+    location: { hash: "", pathname: "/" },
+    history: { replaceState() {} },
+    fetch: async () => ({ ok: true, json: async () => state }),
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "install.js"), "utf8"), context);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(elements.get("outcome").textContent,
+    "Connected to the farm: running 4 jobs, 2 of 4 workers online.");
+});

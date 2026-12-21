@@ -384,6 +384,10 @@ fn reference_admin_effective_counts_and_no_mutation() {
     assert_eq!(v["workers"]["can_claim"], 1, "stale ad is not capacity");
     assert_eq!(v["workers"]["governed"], 1);
     assert_eq!(v["workers"]["running_reported"], 1);
+    assert!(v["tray"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("running 1 job, 2 queued"));
     assert_eq!(v["workers"]["items"][0]["id"], "desk1");
     assert_eq!(v["workers"]["items"][0]["governor"]["state"], "ramping");
     assert_eq!(
