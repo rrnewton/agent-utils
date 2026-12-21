@@ -1288,6 +1288,13 @@ impl ThreadNames {
             }
             match deps.chat.fetch_timeline(channel, &request).await {
                 Ok(mut page) => {
+                    {
+                        let mut state = self.lock();
+                        if let Some(queue) = state.channels.get_mut(channel) {
+                            queue.paused_until = None;
+                            queue.consecutive_pauses = 0;
+                        }
+                    }
                     self.annotate(deps, channel, &request, &mut page, true)
                         .await;
                     swept += 1;
