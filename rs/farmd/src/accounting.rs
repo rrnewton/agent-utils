@@ -13,6 +13,7 @@ pub(crate) enum ExitCause {
     GpuOom,
     Timeout,
     Preempted,
+    OwnerPauseRequeued,
     Cancelled,
     Error,
     Unknown,
@@ -32,6 +33,7 @@ pub(crate) struct Measurements {
     pub(crate) peak_vram_bytes: Option<u64>,
     pub(crate) vram_source: Option<VramSource>,
     pub(crate) memory_failure: Option<ExitCause>,
+    pub(crate) interrupted_peaks: Option<crate::Peaks>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -48,6 +50,10 @@ impl Measurements {
             && self.peak_vram_bytes.is_none_or(|v| v <= 1 << 55)
             && self.peak_vram_bytes.is_some() == self.vram_source.is_some()
             && self.memory_failure.is_none_or(ExitCause::memory_loss)
+            && self
+                .interrupted_peaks
+                .as_ref()
+                .is_none_or(crate::Peaks::valid)
     }
 }
 
@@ -80,8 +86,16 @@ impl AttemptReceipt {
             finished_ms,
             wall_ms: finished_ms.map(|end| end.saturating_sub(a.started_ms)),
             run_ms: a.timings.as_ref().and_then(|t| t.run_ms),
-            peak_memory_bytes: a.peaks.as_ref().and_then(|p| p.memory_bytes),
-            cpu_usec: a.peaks.as_ref().and_then(|p| p.cpu_usec),
+            peak_memory_bytes: a
+                .peaks
+                .as_ref()
+                .or(measurements.interrupted_peaks.as_ref())
+                .and_then(|p| p.memory_bytes),
+            cpu_usec: a
+                .peaks
+                .as_ref()
+                .or(measurements.interrupted_peaks.as_ref())
+                .and_then(|p| p.cpu_usec),
             measurements,
         }
     }
@@ -91,6 +105,9 @@ fn classify(outcome: Option<&str>, reason: Option<&str>, memory: Option<ExitCaus
     let reason = reason.unwrap_or_default();
     match outcome {
         Some("succeeded") => ExitCause::Success,
+        Some("evicted") if reason.starts_with("owner-pause-requeued:") => {
+            ExitCause::OwnerPauseRequeued
+        }
         Some("evicted") => ExitCause::Preempted,
         Some("cancelled" | "aborted") => ExitCause::Cancelled,
         Some("lease_expired") if reason.starts_with("attempt wall time past timeout+grace") => {
@@ -158,9 +175,10 @@ pub(crate) fn record(
         stored.terminal_ms = Some(job.updated_ms);
     }
     if let Some(a) = last {
-        stored
-            .attempts
-            .retain(|generation, _| job.attempts.iter().any(|a| &a.generation == generation));
+        stored.attempts.retain(|generation, entry| {
+            job.attempts.iter().any(|a| &a.generation == generation)
+                || (entry.cause == ExitCause::OwnerPauseRequeued && *generation < a.generation)
+        });
         stored.attempts.insert(
             a.generation,
             AttemptReceipt::from_attempt(a, Some(job.updated_ms), measured.unwrap_or_default()),
@@ -172,6 +190,68 @@ pub(crate) fn record(
 
 pub(crate) fn remove(state: &Path, job: &Job) {
     let _ = std::fs::remove_file(path(state, job));
+    let _ = std::fs::remove_file(pause_clock_path(state, &job.id));
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct PauseClock {
+    generation: u64,
+    accumulated_ms: u64,
+    since_ms: Option<u64>,
+}
+
+fn pause_clock_path(state: &Path, id: &str) -> PathBuf {
+    state.join("pause-clocks").join(format!("{id}.json"))
+}
+
+fn pause_clock(state: &Path, id: &str, generation: u64) -> Result<PauseClock, String> {
+    let path = pause_clock_path(state, id);
+    let clock: PauseClock = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| format!("corrupt pause clock for {id}: {err}"))?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => PauseClock::default(),
+        Err(err) => return Err(format!("read pause clock for {id}: {err}")),
+    };
+    if clock.generation == generation {
+        Ok(clock)
+    } else {
+        Ok(PauseClock {
+            generation,
+            ..PauseClock::default()
+        })
+    }
+}
+
+pub(crate) fn observe_pause(
+    state: &Path,
+    id: &str,
+    generation: u64,
+    now: u64,
+    paused: bool,
+) -> Result<(), String> {
+    let mut clock = pause_clock(state, id, generation)?;
+    match (clock.since_ms, paused) {
+        (None, true) => clock.since_ms = Some(now),
+        (Some(since), false) => {
+            clock.since_ms = None;
+            clock.accumulated_ms = clock
+                .accumulated_ms
+                .saturating_add(now.saturating_sub(since));
+        }
+        _ => return Ok(()),
+    }
+    atomic_write(
+        &pause_clock_path(state, id),
+        &serde_json::to_vec(&clock).map_err(|err| err.to_string())?,
+    )
+}
+
+pub(crate) fn excluded_pause_ms(state: &Path, id: &str, generation: u64, now: u64) -> u64 {
+    pause_clock(state, id, generation).map_or(0, |clock| {
+        clock
+            .accumulated_ms
+            .saturating_add(clock.since_ms.map_or(0, |since| now.saturating_sub(since)))
+    })
 }
 
 #[derive(Serialize)]
@@ -192,9 +272,16 @@ fn receipt<'a>(state: &Path, job: &'a Job) -> Result<JobReceipt<'a>, String> {
     // A sidecar is written before the job record. Hide a measurement if
     // the canonical record has yet to commit the attempt's terminal state.
     stored.attempts.retain(|&generation, entry| {
-        job.attempts.iter().any(|a| {
-            generation == a.generation && a.outcome.as_deref() == Some(entry.outcome.as_str())
-        })
+        job.attempts
+            .iter()
+            .find(|a| generation == a.generation)
+            .map_or_else(
+                || {
+                    entry.cause == ExitCause::OwnerPauseRequeued
+                        && last.is_some_and(|a| generation < a.generation)
+                },
+                |a| a.outcome.as_deref() == Some(entry.outcome.as_str()),
+            )
     });
     for a in &job.attempts {
         if a.outcome
@@ -247,6 +334,8 @@ struct Loss {
     memory_attempts_with_cpu: u64,
     cpu_usec: u64,
     memory_cpu_usec: u64,
+    owner_pause_attempts: u64,
+    owner_pause_cpu_usec: u64,
 }
 
 fn percent(part: u64, total: u64) -> Option<f64> {
@@ -293,6 +382,8 @@ pub(crate) fn query(
             }
             g.attempts += 1;
             let memory = attempt.cause.memory_loss();
+            let owner_pause = attempt.cause == ExitCause::OwnerPauseRequeued;
+            g.owner_pause_attempts += u64::from(owner_pause);
             g.memory_attempts += u64::from(memory);
             if let Some(cpu) = attempt.cpu_usec {
                 g.attempts_with_cpu += 1;
@@ -300,6 +391,9 @@ pub(crate) fn query(
                 if memory {
                     g.memory_attempts_with_cpu += 1;
                     g.memory_cpu_usec = g.memory_cpu_usec.saturating_add(cpu);
+                }
+                if owner_pause {
+                    g.owner_pause_cpu_usec = g.owner_pause_cpu_usec.saturating_add(cpu);
                 }
             }
         }
@@ -322,6 +416,8 @@ pub(crate) fn query(
                 "measured_core_seconds": g.cpu_usec as f64 / 1_000_000.0,
                 "memory_limit_core_seconds": g.memory_cpu_usec as f64 / 1_000_000.0,
                 "memory_limit_measured_compute_percent": percent(g.memory_cpu_usec, g.cpu_usec),
+                "owner_pause_requeued_attempts": g.owner_pause_attempts,
+                "owner_pause_requeued_core_seconds": g.owner_pause_cpu_usec as f64 / 1_000_000.0,
             })
         })
         .collect();
@@ -334,6 +430,25 @@ pub(crate) fn query(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_clock_accumulates_only_during_the_matching_generation() {
+        let state = std::env::temp_dir().join(format!(
+            "farmd-pause-clock-{}-{}",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let id = "job-pause";
+        observe_pause(&state, id, 1, 100, true).unwrap();
+        observe_pause(&state, id, 1, 150, true).unwrap();
+        assert_eq!(excluded_pause_ms(&state, id, 1, 200), 100);
+        assert_eq!(excluded_pause_ms(&state, id, 2, 200), 0);
+        observe_pause(&state, id, 1, 220, false).unwrap();
+        assert_eq!(excluded_pause_ms(&state, id, 1, 350), 120);
+        observe_pause(&state, id, 1, 400, true).unwrap();
+        assert_eq!(excluded_pause_ms(&state, id, 1, 450), 170);
+        std::fs::remove_dir_all(state).unwrap();
+    }
 
     #[test]
     fn classifies_fenced_attempts_without_equating_a_lease_loss_to_an_oom() {

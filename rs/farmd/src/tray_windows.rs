@@ -115,7 +115,7 @@ struct WndClassW {
 const WM_APP_INVOKE: u32 = 0x8002;
 
 #[cfg_attr(not(windows), allow(dead_code))]
-const INVOKE_ACTIONS: [&str; 12] = [
+const INVOKE_ACTIONS: [&str; 13] = [
     "open-dashboard",
     "mode-full",
     "mode-light",
@@ -128,7 +128,25 @@ const INVOKE_ACTIONS: [&str; 12] = [
     "uninstall",
     "quit-tray",
     "mode-full-now",
+    "drain-forever",
 ];
+
+#[cfg(windows)]
+pub(crate) fn confirm_pause(message: &str) -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            parent: *mut std::ffi::c_void,
+            text: *const u16,
+            title: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+    let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    let title: Vec<u16> = "Pause farm jobs".encode_utf16().chain(Some(0)).collect();
+    // Yes/No, warning icon, with No selected by default.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), 0x134) == 6 }
+}
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn invoke_action_code(action: &str) -> Option<usize> {
