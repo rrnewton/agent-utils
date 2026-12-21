@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.50.2] - 2026-12-20
+
+### Fixed
+
+- Made Windows presence detection machine-wide across fast user switching (`ProcessIdToSessionId` + `WTSGetActiveConsoleSessionId`): when another interactive account currently owns the physical console, `farmd` treats the machine as present/active (`other_user_at_console: true`, `"Farm now: Light (another user is active at this PC)"`) instead of ramping the farm to Full while this session is disconnected.
+
 ## [0.50.1] - 2026-12-20
 
 ### Fixed

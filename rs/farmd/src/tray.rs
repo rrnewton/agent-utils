@@ -40,6 +40,8 @@ pub(crate) struct UserPresence {
     pub(crate) state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) idle_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) other_user_at_console: bool,
     pub(crate) label: String,
 }
 
@@ -297,17 +299,42 @@ pub(crate) fn user_presence_for(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn user_presence_for_policy(
     idle_ms: Option<u64>,
     control: &ControlState,
     policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> UserPresence {
+    user_presence_for_machine(idle_ms, false, control, policy, now_ms)
+}
+
+pub(crate) fn user_presence_for_machine(
+    idle_ms: Option<u64>,
+    other_user_at_console: bool,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now_ms: u64,
+) -> UserPresence {
     let eff = control.effective(now_ms);
+    if other_user_at_console {
+        let farm_uses = if eff.mode == "paused" {
+            "farm is Paused"
+        } else {
+            "farm gets Light"
+        };
+        return UserPresence {
+            state: "active".into(),
+            idle_ms: Some(0),
+            other_user_at_console: true,
+            label: format!("Another user is active at this PC — {farm_uses}"),
+        };
+    }
     let Some(ms) = idle_ms else {
         return UserPresence {
             state: "unavailable".into(),
             idle_ms: None,
+            other_user_at_console: false,
             label: "Desktop presence unavailable".into(),
         };
     };
@@ -328,12 +355,14 @@ pub(crate) fn user_presence_for_policy(
         UserPresence {
             state: "active".into(),
             idle_ms: Some(ms),
+            other_user_at_console: false,
             label: format!("You: active, input {span} ago — {farm_uses}"),
         }
     } else {
         UserPresence {
             state: "idle".into(),
             idle_ms: Some(ms),
+            other_user_at_console: false,
             label: format!("You: away {span} — {farm_uses}"),
         }
     }
@@ -344,6 +373,9 @@ pub(crate) fn user_presence_for_policy(
 pub(crate) trait PlatformHost {
     /// Milliseconds since last mouse/keyboard input in this desktop session, if observable.
     fn idle_ms(&self) -> Option<u64>;
+    /// Whether another interactive user session currently owns the physical
+    /// console (fast user switching), which counts as machine-wide presence.
+    fn other_user_at_console(&self) -> bool;
     /// Whether a `farmd tray` instance is currently running in this session.
     fn tray_running(&self) -> bool;
     /// Active desktop theme word (`dark`, `light`, or `system`).
@@ -363,6 +395,17 @@ impl PlatformHost for NativeHost {
         #[cfg(not(windows))]
         {
             crate::tray_linux::probe_session_idle_ms()
+        }
+    }
+
+    fn other_user_at_console(&self) -> bool {
+        #[cfg(windows)]
+        {
+            crate::win32::other_user_at_console()
+        }
+        #[cfg(not(windows))]
+        {
+            false
         }
     }
 
@@ -474,7 +517,14 @@ pub(crate) fn probe_user_presence_with_policy(
     policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> UserPresence {
-    user_presence_for_policy(host().idle_ms(), control, policy, now_ms)
+    let h = host();
+    user_presence_for_machine(
+        h.idle_ms(),
+        h.other_user_at_console(),
+        control,
+        policy,
+        now_ms,
+    )
 }
 
 /// Closed vocabulary of presence/control budget reason codes advertised by a
@@ -516,6 +566,9 @@ pub(crate) struct PresenceSnapshot {
     /// Effective mode after combining ceiling (`mode`) with live presence: `full | light | paused`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) effective_mode: Option<String>,
+    /// True when another interactive Windows session currently owns the physical console.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) other_user_at_console: bool,
     /// Live mode resource policy mirrored to the WSL/Linux worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) policy: Option<crate::policy::ModePolicy>,
@@ -537,25 +590,41 @@ pub(crate) fn presence_snapshot_for(
     )
 }
 
+#[cfg(all(test, not(windows)))]
 pub(crate) fn presence_snapshot_for_policy(
     idle_ms: Option<u64>,
     control: &ControlState,
     policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> PresenceSnapshot {
+    presence_snapshot_for_machine(idle_ms, false, control, policy, now_ms)
+}
+
+pub(crate) fn presence_snapshot_for_machine(
+    idle_ms: Option<u64>,
+    other_user_at_console: bool,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now_ms: u64,
+) -> PresenceSnapshot {
+    let effective_idle = if other_user_at_console {
+        Some(0)
+    } else {
+        idle_ms
+    };
     let eff = control.effective(now_ms);
     let threshold = policy.away_threshold_ms();
     let (state, effective_mode, budget_percent, budget_reason) = if eff.mode == "paused" {
         ("paused", "paused", 0, "paused")
     } else if eff.mode == "light" {
-        let st = match idle_ms {
+        let st = match effective_idle {
             Some(ms) if ms >= threshold => "idle",
             Some(_) => "present",
             None => "unknown",
         };
         (st, "light", 50, "light-mode")
     } else {
-        match idle_ms {
+        match effective_idle {
             Some(ms) if ms >= threshold => ("idle", "full", 100, "desktop-idle"),
             Some(_) => ("present", "light", 50, "desktop-active"),
             None => ("unknown", "light", 50, "presence-missing"),
@@ -564,8 +633,8 @@ pub(crate) fn presence_snapshot_for_policy(
     PresenceSnapshot {
         schema: "farmd/presence/v1".into(),
         state: state.into(),
-        idle_secs: idle_ms.map(|ms| ms / 1000),
-        idle_ms,
+        idle_secs: effective_idle.map(|ms| ms / 1000),
+        idle_ms: effective_idle,
         mode: eff.mode,
         pause_until_ms: eff.paused_until_ms,
         budget_percent,
@@ -573,6 +642,7 @@ pub(crate) fn presence_snapshot_for_policy(
         observed_ms: now_ms,
         source: "tray".into(),
         effective_mode: Some(effective_mode.into()),
+        other_user_at_console,
         policy: Some(policy.clone()),
     }
 }
@@ -586,13 +656,21 @@ pub(crate) fn publish_presence_beside(
     control: &ControlState,
     now_ms: u64,
 ) -> Option<PresenceSnapshot> {
-    publish_presence_with_idle(control_path, control, host().idle_ms(), now_ms)
+    let h = host();
+    publish_presence_with_machine(
+        control_path,
+        control,
+        h.idle_ms(),
+        h.other_user_at_console(),
+        now_ms,
+    )
 }
 
-pub(crate) fn publish_presence_with_idle(
+pub(crate) fn publish_presence_with_machine(
     control_path: &Path,
     control: &ControlState,
     idle_ms: Option<u64>,
+    other_user_at_console: bool,
     now_ms: u64,
 ) -> Option<PresenceSnapshot> {
     let dir = control_path.parent()?;
@@ -615,7 +693,8 @@ pub(crate) fn publish_presence_with_idle(
                 })
             })
         });
-    let snap = presence_snapshot_for_policy(idle_ms, control, &policy, now_ms);
+    let snap =
+        presence_snapshot_for_machine(idle_ms, other_user_at_console, control, &policy, now_ms);
     let next_mode = snap
         .effective_mode
         .clone()
@@ -680,6 +759,9 @@ pub(crate) fn light_limit_summary_for(policy: &crate::policy::ModePolicy) -> Str
 
 fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
     let p = presence?;
+    if p.other_user_at_console {
+        return Some("another user is active at this PC".into());
+    }
     match p.state.as_str() {
         "active" => {
             let ms = p.idle_ms.unwrap_or(0);
@@ -1437,6 +1519,40 @@ mod tests {
         assert_eq!(
             status_row.label,
             "Farm now: Light (you're active, input 0 s ago) · 3 jobs"
+        );
+
+        // Machine-wide presence (Windows fast user switching): when another
+        // interactive session owns the physical console, treat as active/Light
+        // even if this disconnected session has been idle for hours.
+        assert!(!crate::win32::console_owned_by_other_session(Some(1), 1));
+        assert!(crate::win32::console_owned_by_other_session(Some(1), 2));
+        assert!(!crate::win32::console_owned_by_other_session(
+            Some(1),
+            0xFFFF_FFFF
+        ));
+        let pol = crate::policy::ModePolicy::default();
+        let switched_pres = user_presence_for_machine(Some(3 * 3_600_000), true, &full, &pol, now);
+        assert_eq!(switched_pres.state, "active");
+        assert!(switched_pres.other_user_at_console);
+        assert!(switched_pres
+            .label
+            .contains("Another user is active at this PC"));
+        let switched_snap =
+            presence_snapshot_for_machine(Some(3 * 3_600_000), true, &full, &pol, now);
+        assert_eq!(switched_snap.state, "present");
+        assert_eq!(switched_snap.effective_mode.as_deref(), Some("light"));
+        assert!(switched_snap.other_user_at_console);
+        let switched_menu = build_menu(
+            Some(&busy.health),
+            &full,
+            Some(true),
+            Some(&switched_pres),
+            now,
+        );
+        let switched_status = switched_menu.iter().find(|m| m.id == "status").unwrap();
+        assert_eq!(
+            switched_status.label,
+            "Farm now: Light (another user is active at this PC) · 3 jobs"
         );
     }
 }

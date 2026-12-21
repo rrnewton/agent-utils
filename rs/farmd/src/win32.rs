@@ -122,6 +122,8 @@ unsafe extern "system" {
     fn GetStdHandle(std_handle: u32) -> *mut c_void;
     fn SetHandleInformation(object: *mut c_void, mask: u32, flags: u32) -> i32;
     fn GetCurrentProcessId() -> u32;
+    fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+    fn WTSGetActiveConsoleSessionId() -> u32;
     fn GetTickCount() -> u32;
     fn FileTimeToLocalFileTime(file_time: *const FileTime, local_file_time: *mut FileTime) -> i32;
     fn FileTimeToSystemTime(file_time: *const FileTime, system_time: *mut SystemTime) -> i32;
@@ -329,6 +331,35 @@ pub(crate) fn last_input_idle_ms() -> Option<u64> {
     }
     let now_tick = unsafe { GetTickCount() };
     Some(u64::from(now_tick.wrapping_sub(lii.dw_time)))
+}
+
+/// Pure helper deciding whether another interactive session currently owns
+/// the physical console (Windows fast user switching).
+#[allow(dead_code)]
+pub(crate) fn console_owned_by_other_session(
+    my_session: Option<u32>,
+    active_console_session: u32,
+) -> bool {
+    const NO_ACTIVE_CONSOLE: u32 = 0xFFFF_FFFF;
+    if active_console_session == NO_ACTIVE_CONSOLE {
+        return false;
+    }
+    match my_session {
+        Some(mine) => active_console_session != mine,
+        None => false,
+    }
+}
+
+/// Whether another Windows user account currently owns the active physical
+/// console session (fast user switching), so the farm stays in Light mode
+/// instead of ramping to Full while this session is disconnected.
+#[cfg(windows)]
+pub(crate) fn other_user_at_console() -> bool {
+    let mut my_session = 0u32;
+    // SAFETY: `my_session` is a valid aligned out-pointer.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session) } != 0;
+    let active = unsafe { WTSGetActiveConsoleSessionId() };
+    console_owned_by_other_session(ok.then_some(my_session), active)
 }
 
 /// Format a Unix epoch millisecond timestamp as local wall-clock time (e.g. `5:12 PM`).
