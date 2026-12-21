@@ -1544,14 +1544,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         // #3015: the cap preflight, unlocked, before any slot query,
         // record or queue.
-        crate::strict_disk::gate_creation(
+        if let Some(slot) = crate::strict_disk::gate_creation(
             &self.registry,
             &cwd,
             agent_name,
             "headless",
             options.slot.as_ref().map(|l| l.slot.as_str()),
-            false,
-        )?;
+            options
+                .slot
+                .as_ref()
+                .is_some_and(|launch| launch.project_box),
+        )? {
+            if options.slot.is_none() {
+                let derived = super::slot_from_cwd(&cwd)
+                    .filter(|(name, _)| *name == slot)
+                    .map(|(_, path)| path);
+                options.slot = Some(super::SlotLaunch {
+                    slot,
+                    derived_slot_path: derived,
+                    write_sandbox: true,
+                    ..super::SlotLaunch::default()
+                });
+            }
+        }
         self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
         // #3328 headless-slot-box: the slot is resolved through the slot
         // manager before any record exists, by the same path a pane start

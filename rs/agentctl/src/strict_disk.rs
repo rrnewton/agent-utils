@@ -139,6 +139,7 @@ pub(crate) struct Violation {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Ladder {
+    #[allow(dead_code)]
     Quiet,
     Notice,
     Louder,
@@ -150,6 +151,7 @@ pub(crate) enum Ladder {
 /// Classify one registry record. False positives are named here rather
 /// than filtered later: coordinators, headless lanes until #3328,
 /// cloud agents, and teams still in their grace period never appear.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify(
     agent: &str,
     top_coordinator: bool,
@@ -197,6 +199,7 @@ pub(crate) fn classify(
 /// Open files and I/O attribution stay inferred (#3330): deleted scopes
 /// vanish, direct writes include loop writeback, and another team's
 /// processes or a herdr-run shell can look exactly like a leak.
+#[allow(dead_code)]
 pub(crate) fn inferred(agent: &str, evidence: String, now: i64) -> Violation {
     Violation {
         agent: agent.into(),
@@ -228,82 +231,6 @@ pub(crate) fn ladder(
             } else {
                 Ladder::Louder
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_provable_violations_escalate() {
-        let provable = classify("a", false, false, false, false, None, None, 100).unwrap();
-        assert_eq!(ladder(&provable, 100, 3600, true), Ladder::Notice);
-        assert_eq!(ladder(&provable, 3699, 3600, true), Ladder::Louder);
-        assert_eq!(ladder(&provable, 3700, 3600, true), Ladder::PauseOwed);
-        assert_eq!(ladder(&provable, 99999, 3600, false), Ladder::Louder);
-        let inferred = inferred("a", "open files".into(), 100);
-        assert_eq!(ladder(&inferred, 99999, 3600, true), Ladder::Notice);
-        let unknown = classify("a", false, false, false, false, Some("s"), None, 100).unwrap();
-        assert_eq!(ladder(&unknown, 99999, 3600, true), Ladder::Notice);
-    }
-
-    #[test]
-    fn creation_gate_refuses_and_provisions() {
-        use std::os::unix::fs::PermissionsExt;
-        let root = std::env::temp_dir().join(format!("strict-disk-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let registry = root.join(".agentctl");
-        std::fs::create_dir_all(root.join("bin")).unwrap();
-        std::fs::create_dir_all(&registry).unwrap();
-        std::fs::write(root.join(".wrkslots.yml"), "strict_disk: true\n").unwrap();
-        let fake = root.join("bin/wrkslots");
-        std::fs::write(&fake, "#!/bin/sh\nif [ $# -gt 3 ]; then echo '{\"strict_disk\":true,\"slot\":\"s1\"}'; else echo '{\"strict_disk\":true}'; fi\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        // No slot, headless lane, and project box all refuse by name.
-        assert!(
-            gate_creation(&registry, &root, "lane", "interactive", None, false)
-                .unwrap_err()
-                .to_string()
-                .contains("without a slot")
-        );
-        let headless = gate_creation(&registry, &root, "lane", "headless", None, false)
-            .unwrap_err()
-            .to_string();
-        assert!(headless.contains("without a slot"));
-        assert!(gate_creation(&registry, &root, "lane", "interactive", Some("s1"), true).is_err());
-        // A sub-coordinator is a lane here; only the designated name passes.
-        assert_eq!(
-            gate_creation(
-                &registry,
-                &root,
-                "sub-coord",
-                "interactive",
-                Some("s1"),
-                false
-            )
-            .unwrap(),
-            Some("s1".into())
-        );
-        assert!(gate_creation(&registry, &root, "sub-coord", "interactive", None, false).is_err());
-        std::fs::write(registry.join("coordinator.json"), r#"{"name":"top"}"#).unwrap();
-        assert_eq!(
-            gate_creation(&registry, &root, "top", "headless", None, false).unwrap(),
-            None
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn exemptions_never_appear() {
-        for args in [
-            (true, false, false, false),
-            (false, true, false, false),
-            (false, false, true, false),
-            (false, false, false, true),
-        ] {
-            assert!(classify("a", args.0, args.1, args.2, args.3, None, None, 0).is_none());
         }
     }
 }
@@ -343,7 +270,7 @@ pub(crate) fn detect(
         let provision = slot.and_then(|slot| match ask_wrkslots(registry, &project, Some(slot)) {
             Ok(_) => Some(Ok(())),
             Err(e) if e.to_string().contains("refused this lane") => Some(Err(e.to_string())),
-            Err(_) => return None,
+            Err(_) => None,
         });
         if let Some(v) = classify(
             name,
@@ -440,4 +367,80 @@ pub(crate) fn resume(registry: &Path, name: &str) -> Result<serde_json::Value> {
     crate::agent_scope::freeze(&unit, true).map_err(fail)?;
     Ok(serde_json::json!({"agent": name, "unit": unit,
         "state": crate::agent_scope::freezer_state(&unit)}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_provable_violations_escalate() {
+        let provable = classify("a", false, false, false, false, None, None, 100).unwrap();
+        assert_eq!(ladder(&provable, 100, 3600, true), Ladder::Notice);
+        assert_eq!(ladder(&provable, 3699, 3600, true), Ladder::Louder);
+        assert_eq!(ladder(&provable, 3700, 3600, true), Ladder::PauseOwed);
+        assert_eq!(ladder(&provable, 99999, 3600, false), Ladder::Louder);
+        let inferred = inferred("a", "open files".into(), 100);
+        assert_eq!(ladder(&inferred, 99999, 3600, true), Ladder::Notice);
+        let unknown = classify("a", false, false, false, false, Some("s"), None, 100).unwrap();
+        assert_eq!(ladder(&unknown, 99999, 3600, true), Ladder::Notice);
+    }
+
+    #[test]
+    fn creation_gate_refuses_and_provisions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("strict-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let registry = root.join(".agentctl");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(root.join(".wrkslots.yml"), "strict_disk: true\n").unwrap();
+        let fake = root.join("bin/wrkslots");
+        std::fs::write(&fake, "#!/bin/sh\nif [ $# -gt 3 ]; then echo '{\"strict_disk\":true,\"slot\":\"s1\"}'; else echo '{\"strict_disk\":true}'; fi\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // No slot, headless lane, and project box all refuse by name.
+        assert!(
+            gate_creation(&registry, &root, "lane", "interactive", None, false)
+                .unwrap_err()
+                .to_string()
+                .contains("without a slot")
+        );
+        let headless = gate_creation(&registry, &root, "lane", "headless", None, false)
+            .unwrap_err()
+            .to_string();
+        assert!(headless.contains("without a slot"));
+        assert!(gate_creation(&registry, &root, "lane", "interactive", Some("s1"), true).is_err());
+        // A sub-coordinator is a lane here; only the designated name passes.
+        assert_eq!(
+            gate_creation(
+                &registry,
+                &root,
+                "sub-coord",
+                "interactive",
+                Some("s1"),
+                false
+            )
+            .unwrap(),
+            Some("s1".into())
+        );
+        assert!(gate_creation(&registry, &root, "sub-coord", "interactive", None, false).is_err());
+        std::fs::write(registry.join("coordinator.json"), r#"{"name":"top"}"#).unwrap();
+        assert_eq!(
+            gate_creation(&registry, &root, "top", "headless", None, false).unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exemptions_never_appear() {
+        for args in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert!(classify("a", args.0, args.1, args.2, args.3, None, None, 0).is_none());
+        }
+    }
 }

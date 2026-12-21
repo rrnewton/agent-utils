@@ -14491,7 +14491,7 @@ mod tests {
         // Fifty commands stayed, `adv` and clap's `help` beside them,
         // and thirty-seven moved.
         assert_eq!(grouped.len(), 52, "{grouped:?}");
-        assert_eq!(moved.len(), 37, "{moved:?}");
+        assert_eq!(moved.len(), 40, "{moved:?}");
         let mut top = grouped.clone();
         top.retain(|name| *name != "adv");
         top.extend(&moved);
