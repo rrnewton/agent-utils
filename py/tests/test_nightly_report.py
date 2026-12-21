@@ -389,3 +389,10 @@ def test_cross_obligations_compose_across_lanes(tmp_path: Path) -> None:
     real=lane("r","pass",{"tool":"dagrun","verdict":"OK","skipped":[],"passed":["box"]})
     assert nightly_report.report([hosted,real],None,"a"*40)["measured"]
     assert not nightly_report.report([hosted,real],None,"stale")["measured"]
+
+
+def test_deleted_cross_record_refuses(tmp_path: Path) -> None:
+    root=tmp_path/"lane"; root.mkdir()
+    (root/"plan.json").write_text('{"phases":{"main":["cross.a"],"gate_exclusive":[]}}')
+    (root/"records.json").write_text('{"verdict":"partial","exit_code":0,"failed_steps":[],"no_result_steps":[],"not_launched":[],"schema":1,"dirty":false,"commit":"'+'a'*40+'","cross_coverage":{},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":"x"}]}')
+    assert not nightly_report.report([f"lane={root}"],None,"a"*40)["measured"]

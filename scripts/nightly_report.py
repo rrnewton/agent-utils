@@ -222,6 +222,7 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
         if x.get("verdict") in ("OK","PARTIAL"):
             labels=x.get("passed",[])
             for label in labels if isinstance(labels,list) else []: passed.add((tool,str(label)))
+    if {(a,b) for a,b,_ in owed} & passed: ok=False
     return owed,passed,ok
 
 
@@ -310,7 +311,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
     before: set[str] = set()
     all_owed={(x[0],x[1]) for l in lanes for x in l["cross_owed"]}  # type: ignore[attr-defined]
     all_passed={(x[0],x[1]) for l in lanes for x in l["cross_passed"]}  # type: ignore[attr-defined]
-    measured = (not all_owed or commit is not None) and all_owed <= all_passed and bool(lanes) and all(
+    measured = (not all_owed or commit is not None) and all_owed <= all_passed and not any(l["failed"] and l["cross_passed"] for l in lanes) and bool(lanes) and all(
         bool(lane["well"]) and (bool(lane["complete"]) or lane["verdict"]=="partial") and bool(lane["failed_steps_known"]) for lane in lanes)
     comparable = False
     reason = "no previous report"
