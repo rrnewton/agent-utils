@@ -522,8 +522,8 @@ FRAGMENTS: dict[str, str] = {
 #: rustfmt policy change planned 285 steps, 247 of them vibe-talk browser
 #: checks, because the vibe-talk fmt step shares their label, and the
 #: no-Any checker planned 306 for the same reason three times over. Each
-#: tag below is a step whose command actually invokes the policy or the
-#: checker, which the graph contract pins by reading those commands. A
+#: tag below is a step that actually observes the path, which the
+#: graph contract pins from commands or the reading test itself. A
 #: tag the graph no longer has fails closed to the whole graph, because a
 #: renamed step mustn't quietly narrow a selection nobody re-reasoned.
 PATH_STEPS: dict[str, tuple[str, ...]] = {
@@ -1504,7 +1504,7 @@ def selection_for(
         # cross/ and examples/.
         root_mypy_observes = (
             Path(path).suffix in {".py", ".pyi"}
-            and path.startswith(("ai_docs/", "reviews/", "skills/", "common/docs/", "site/", "rs/"))
+            and path.startswith(("ai_docs/", "reviews/", "skills/", "common/docs/", "site/", "rs/", "validation/"))
             and (best is None or WORKSPACE not in best)
         )
         if root_mypy_observes:

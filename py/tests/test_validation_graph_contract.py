@@ -3519,6 +3519,10 @@ def test_rust_only_runs_its_check_not_everything(
     assert validate.main(["--base", "pinned", "--list"]) == 0
     chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
               if "  STEP  " in line}
+    # A Python helper there can't inherit the directory's exemption,
+    # since root mypy scans the whole checkout.
+    assert "python" in validate.selection_for(
+        ["validation/rust-only/helper.py"])[0]
     assert "rust.rust-only.check" in chosen
     assert not any(tag.startswith("vibe-talk.") for tag in chosen)
 
