@@ -79,6 +79,10 @@ elif name == "condor_submit":
         d["next"] -= 1; save(); print("submitted, probably"); sys.exit(0)
     d["jobs"][c] = {"id": jid, "epoch": epoch,
                     "status": 1, "starts": 0, "spool": os.getcwd(), "proc": 0,
+                    # The schedd reports what the submit file asked for,
+                    # so a resubmission that drops a recorded reorder
+                    # reads back at the class default it rendered.
+                    "priority": one(r"^priority = (-?\d+)$"),
                     "max_retries": one(r"^max_retries = (\d+)$"),
                     "success_exit_code": one(r"^success_exit_code = (\d+)$"),
                     "periodic_max": one(r"^periodic_remove = \(NumJobStarts > (\d+)\)$")}
@@ -5559,6 +5563,91 @@ fn a_typed_giveback_keeps_the_attempt_and_holds_the_node() {
     )
     .unwrap();
     assert_eq!(transfer["max_starts"], 1, "{transfer}");
+}
+
+#[test]
+fn a_reorder_survives_a_giveback_and_a_manual_hold_doesnt_free_the_node() {
+    // Queue control and givebacks meet in write_spool, where the
+    // record priority rides beside the giveback holds. The record
+    // alone can't prove that union, since a resubmission doesn't
+    // clear it, so this reads the submit file and the fake schedd's
+    // own JobPrio: passing None for the priority would render CI's
+    // class default in both places. One continuous shape also pins
+    // the neighbour -- a manual hold on the new epoch, a reorder
+    // while held, a release that doesn't free the refusing node, and
+    // a second giveback carrying the held value.
+    let f = Farm::new("giveback-queue-control");
+    f.set_inventory(Some(json!(["ep1", "ep2"])));
+    let id = f.submit_attempts("giveback-queue-control", "2")["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.ensure_pinned(&id);
+    let first = f.cluster(&id);
+    assert_eq!(
+        f.ok(&["reorder", "--job", &id, "--priority", "-12"])["priority"],
+        -12
+    );
+    let term = |f: &Farm| {
+        let hold = f.record(&id)["giveback_holds"][0].clone();
+        format!(
+            "(FarmNode != \"ep1\" || (FarmManifestsObserved ?: 0) > {} || time() >= {})",
+            hold["refused_secs"].as_u64().unwrap() + 30,
+            hold["until_secs"].as_u64().unwrap()
+        )
+    };
+    let sub = |f: &Farm| {
+        std::fs::read_to_string(f.dir.join("state/spool").join(&id).join("job.sub")).unwrap()
+    };
+
+    f.give_back(&id, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "given_back"]]), "{st}");
+    let second = f.cluster(&id);
+    assert_ne!(second, first);
+    assert!(sub(&f).contains("priority = -12\n"), "{}", sub(&f));
+    assert!(sub(&f).contains(&term(&f)), "{}", sub(&f));
+    assert_eq!(
+        f.fake()["jobs"][&second.to_string()]["priority"],
+        -12,
+        "the schedd job didn't get the reorder"
+    );
+
+    // The manual hold is schedd state and the giveback hold is a
+    // Requirements term, so neither verb reaches the other.
+    let st = f.ok(&["hold", "--job", &id]);
+    assert_eq!(st["job"]["state"], "waiting", "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "given_back"]]), "{st}");
+    assert_eq!(st["job"]["givebacks"], 1, "{st}");
+    assert_eq!(f.record(&id)["giveback_holds"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        f.ok(&["reorder", "--job", &id, "--priority", "37"])["priority"],
+        37
+    );
+    let st = f.ok(&["release", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(
+        sub(&f).contains(&term(&f)),
+        "releasing the manual hold freed the node:\n{}",
+        sub(&f)
+    );
+
+    f.give_back(&id, 1);
+    let st = f.ok(&["status", "--job", &id]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "given_back"], [2, "given_back"]]),
+        "{st}"
+    );
+    assert_eq!(st["priority"], 37, "{st}");
+    assert!(sub(&f).contains("priority = 37\n"), "{}", sub(&f));
+    assert!(sub(&f).contains(&term(&f)), "{}", sub(&f));
+    let third = f.cluster(&id);
+    assert_ne!(third, second);
+    assert_eq!(f.fake()["jobs"][&third.to_string()]["priority"], 37);
+    assert_eq!(f.record(&id)["giveback_holds"][0]["count"], 2);
 }
 
 #[test]

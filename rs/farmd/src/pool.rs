@@ -3007,8 +3007,9 @@ impl Launcher {
     /// falls through to the readiness refusal in the readiness
     /// words. The edges are `manifest_refusal`'s, not new ones: an
     /// unpinned job resolves nothing, a client that went away
-    /// keeps the vacated sentence, custody in doubt keeps the
-    /// ordinary flow with its envelope in `state`, and a claim the
+    /// keeps the vacated sentence, custody in doubt gets no
+    /// launcher giveback and meets this gate's ordinary refusal,
+    /// exactly as an unpinned cold job does, and a claim the
     /// box still proves beside a stale or future-dated verdict
     /// isn't a mismatch at all, so readiness keeps its ordinary
     /// refusal there. The giveback is for a claim the box can't
