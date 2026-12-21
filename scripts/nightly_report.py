@@ -201,10 +201,9 @@ def _lane_complete(
 import sys
 sys.path.insert(0,str(Path(__file__).parent))
 import validate
-CROSS_KINDS=set(validate.CROSS_SKIP_KINDS) if hasattr(validate,"CROSS_SKIP_KINDS") else {"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu","c-compiler","system-herdr"}
 
 def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,str]], set[tuple[str,str]], bool]:
-    owed=set(); passed=set(); ok=True
+    ok=True
     files=records.get("files")
     inventory={str(x.get("path")):x for x in files if isinstance(x,dict)} if isinstance(files,list) else {}
     listed={k for k in inventory if k.startswith("cross-coverage/")}
@@ -214,19 +213,6 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
         path=root/rel
         item=inventory.get(rel)
         if not isinstance(item,dict) or item.get("sha256")!=hashlib.sha256(path.read_bytes()).hexdigest(): ok=False; continue
-        try: x=json.loads(path.read_text())
-        except Exception: ok=False; continue
-        if not isinstance(x,dict) or not isinstance(x.get("tool"),str): ok=False; continue
-        tool=x["tool"]
-        skipped=x.get("skipped",[])
-        for s in skipped if isinstance(skipped,list) else [None]:
-            if not isinstance(s,dict) or s.get("kind") not in CROSS_KINDS or not isinstance(s.get("label"),str): ok=False
-            else: owed.add((tool,str(s.get("label")),str(s.get("kind"))))
-        if x.get("verdict") in ("OK","PARTIAL"):
-            labels=x.get("passed",[])
-            for label in labels if isinstance(labels,list) else [None]:
-                if not isinstance(label,str): ok=False
-                else: passed.add((tool,label))
     raw=records.get("cross_coverage"); expected=raw.get("expected_nodes",[]) if isinstance(raw,dict) else []
     cov=validate.cross_coverage_report(root/"cross-coverage", expected if isinstance(expected,list) else [])
     if cov.unreadable or cov.missing: ok=False
