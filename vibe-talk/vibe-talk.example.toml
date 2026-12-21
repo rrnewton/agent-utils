@@ -852,7 +852,8 @@ enabled = true
 # recycle_tokens = 100000                          # ... or this many reported tokens
 # effort = "low"                                   # optional --effort
 #
-# A warm persistent Codex session (`codex app-server`, read-only sandbox, approvals never):
+# A warm persistent Codex session (`codex app-server`, shell/exec/multi-agent/view_image/apps/
+# plugins/MCP/web-search tools disabled, read-only sandbox, approvals never):
 # [summaries.llm]
 # backend = "codex_session"
 # model = "gpt-5.4-mini"                           # default (cheapest Codex model)
@@ -862,35 +863,22 @@ enabled = true
 # recycle_tokens = 100000
 # effort = "low"
 #
-# A warm persistent Antigravity (`agy`) session (stream-json, slash commands disabled):
-# [summaries.llm]
-# backend = "agy_session"
-# model = "gemini-4-hydrogen-low"                  # default (cheapest Gemini tier)
-# agy_program = "agy"                              # default
-# pool_size = 1
-# recycle_turns = 50
-# recycle_tokens = 100000
-# effort = "low"
-#
-# Ordered multi-harness failover across warm Claude, Codex, and Antigravity sessions.
-# On a quota / rate-limit / "out of tokens" error from one backend, vibe-talk queries
-# `agent-usage` for that subscription's reset timestamp (falling back to
+# Ordered multi-harness failover across warm Claude and Codex sessions.
+# On a quota / "out of tokens" error from one backend, vibe-talk queries `agent-usage` for
+# that subscription's exhausted-meter reset timestamp (falling back to
 # `fallback_cooldown_seconds`), marks the backend exhausted until reset, logs the switch
-# under `target = "summarizer_health"`, and fails over to the next entry. When all backends
-# are exhausted, the UI health banner displays "Summaries paused: all backends out of tokens".
-# Apply as a host overlay via `VIBE_TALK_CONFIG_OVERLAY=/path/to/summaries.overlay.toml`
+# under `target = "summarizer_health"`, and fails over to the next entry. Temporary 429 /
+# overload errors use a short backoff rather than a meter reset. When all backends are
+# exhausted, the UI health banner displays "Summaries paused: all backends out of tokens".
+# Apply as a host overlay via `VIBE_TALK_OVERLAY_HOST_FILE=/path/to/summaries.overlay.toml`
 # (see also `docs/summaries-multi-harness.overlay.toml.example`):
 # [summaries.llm]
 # fallback_cooldown_seconds = 300
+# requests_per_minute = 15
+# burst = 3
 # pool_size = 1
 # recycle_turns = 50
 # recycle_tokens = 100000
-#
-# [[summaries.llm.backends]]
-# backend = "agy_session"
-# model = "gemini-4-hydrogen-low"
-# agy_program = "agy"
-# effort = "low"
 #
 # [[summaries.llm.backends]]
 # backend = "claude_session"

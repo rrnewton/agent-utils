@@ -8,25 +8,28 @@
 # An overlay that defines `[summaries.llm]` replaces any `[summaries.llm]` section in the base
 # config whole.
 #
-# Container mount policy (least privilege):
+# Container mount policy (least privilege + atomic token refresh):
 #   1. Overlay TOML: mounted `:ro,Z` at `/etc/vibe-talk/overlay.toml` automatically when
 #      `VIBE_TALK_OVERLAY_HOST_FILE` is set in `~/.config/vibe-talk/env`.
 #   2. CLI binaries: bind-mount ONLY the executables `:ro,Z` (read-only):
-#        $(command -v agy):/usr/local/bin/agy:ro,Z
 #        $(command -v claude):/usr/local/bin/claude:ro,Z
 #        $(command -v codex):/usr/local/bin/codex:ro,Z
-#   3. Credential FILES only — NEVER bind-mount whole `~/.claude`, `~/.codex`, or
-#      `~/.gemini/antigravity-cli` directories (those contain session histories, settings, and
-#      other local state the container should never see). Mount ONLY the exact token files,
-#      with `:rw,Z` because OAuth token refresh writes rotated access/refresh tokens back to
-#      these files:
-#        ~/.gemini/antigravity-cli/antigravity-oauth-token:/home/vibe/.gemini/antigravity-cli/antigravity-oauth-token:rw,Z
-#        ~/.claude/.credentials.json:/home/vibe/.claude/.credentials.json:rw,Z
-#        ~/.codex/auth.json:/home/vibe/.codex/auth.json:rw,Z
+#   3. Narrow dedicated credential directories (`:rw,Z`) — NEVER bind-mount whole `~/.claude` or
+#      `~/.codex` (which contain session histories and settings), and DO NOT single-file bind-mount
+#      `.credentials.json` or `auth.json` directly because OAuth token refresh uses atomic
+#      write-temp-then-rename (`rename(2)` returns `EBUSY` on a single-file bind mount).
+#      Instead, stage ONLY the credential file into a dedicated 0700 directory per harness:
+#        install -d -m 0700 ~/.config/vibe-talk/creds/claude ~/.config/vibe-talk/creds/codex
+#        install -m 0600 ~/.claude/.credentials.json ~/.config/vibe-talk/creds/claude/.credentials.json
+#        install -m 0600 ~/.codex/auth.json ~/.config/vibe-talk/creds/codex/auth.json
+#      Then mount those two narrow directories `:rw,Z` and point `CLAUDE_CONFIG_DIR` / `CODEX_HOME`
+#      at them inside the container.
 #
 # Example `~/.config/vibe-talk/env` additions (consumed by `vibe-talk/scripts/run.sh`):
 #   VIBE_TALK_OVERLAY_HOST_FILE=/home/<user>/.config/vibe-talk/summaries-overlay.toml
-#   VIBE_TALK_EXTRA_MOUNTS="/usr/local/bin/agy:/usr/local/bin/agy:ro,Z;/usr/local/bin/claude:/usr/local/bin/claude:ro,Z;/usr/local/bin/codex:/usr/local/bin/codex:ro,Z;/home/<user>/.gemini/antigravity-cli/antigravity-oauth-token:/home/vibe/.gemini/antigravity-cli/antigravity-oauth-token:rw,Z;/home/<user>/.claude/.credentials.json:/home/vibe/.claude/.credentials.json:rw,Z;/home/<user>/.codex/auth.json:/home/vibe/.codex/auth.json:rw,Z"
+#   CLAUDE_CONFIG_DIR=/run/vibe-talk-creds/claude
+#   CODEX_HOME=/run/vibe-talk-creds/codex
+#   VIBE_TALK_EXTRA_MOUNTS="/usr/local/bin/claude:/usr/local/bin/claude:ro,Z;/usr/local/bin/codex:/usr/local/bin/codex:ro,Z;/home/<user>/.config/vibe-talk/creds/claude:/run/vibe-talk-creds/claude:rw,Z;/home/<user>/.config/vibe-talk/creds/codex:/run/vibe-talk-creds/codex:rw,Z"
 #
 # Verification after deploy:
 #   1. Startup logs should print:
@@ -47,21 +50,15 @@ pool_size = 1
 recycle_turns = 50
 recycle_tokens = 100000
 
-# 1. Antigravity warm session (cheapest Gemini tier; sandboxed plan mode, slash commands & MCP disabled)
-[[summaries.llm.backends]]
-backend = "agy_session"
-model = "gemini-4-hydrogen-low"
-agy_program = "agy"
-effort = "low"
-
-# 2. Claude Code warm session (cheapest Claude tier: Haiku; tools disabled via --tools "")
+# 1. Claude Code warm session (cheapest Claude tier: Haiku; tools disabled via --tools "")
 [[summaries.llm.backends]]
 backend = "claude_session"
 model = "claude-haiku-5-5"
 claude_program = "claude"
 effort = "low"
 
-# 3. Codex warm session (cheapest Codex tier; shell/exec/multi-agent/MCP/web-search disabled, read-only sandbox)
+# 2. Codex warm session (cheapest Codex tier; shell/exec/multi-agent/view_image/apps/plugins/MCP/
+#    web-search disabled, read-only sandbox, approvals never)
 [[summaries.llm.backends]]
 backend = "codex_session"
 model = "gpt-5.4-mini"
