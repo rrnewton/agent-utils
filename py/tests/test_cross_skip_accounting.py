@@ -1986,23 +1986,19 @@ def test_a_failed_dag_still_prints_coverage_and_keeps_its_code(
         monkeypatch,
         skips=1,
         code=7,
+        expected=["cross.dagrun.cpuset-differential", "cross.dagrun.live-scope",
+                  "cross.dagrun.differential"],
         extra_records=[
-            {
-                "tool": "cpuset-alloc",
-                "node": "cross.dagrun.live-scope",
-                "verdict": "OK",
-                "checks": 1,
-                "skipped": [],
-                "only_kind": "delegated-live-scope",
-                "passed": ["run:signal-status"],
-            },
-            {
-                "tool": "dagrun",
-                "node": "cross.dagrun.differential",
-                "verdict": "PARTIAL",
-                "checks": 2,
-                "skipped": [{"label": "profile", "kind": "boxing"}],
-            },
+            {"schema": 1, "tool": "cpuset-alloc", "node": "cross.dagrun.live-scope",
+             "verdict": "OK", "checks": 1, "skipped": [],
+             "only_kind": "delegated-live-scope", "passed": ["run:signal-status"]},
+            {"schema": 1, "tool": "dagrun", "node": "cross.dagrun.live-scope",
+             "verdict": "OK", "checks": 1, "skipped": [],
+             "only_kind": "delegated-live-scope", "passed": ["live"]},
+            {"schema": 1, "tool": "dagrun", "node": "cross.dagrun.differential",
+             "verdict": "PARTIAL", "checks": 2, "passed": ["ran"],
+             "skipped": [{"label": "profile", "kind": "boxing", "reason": "x",
+                          "allowed": True}]},
         ],
     )
     assert validate.main(["--all"]) == 7
@@ -2557,6 +2553,9 @@ def test_validate_says_ok_when_the_live_scope_node_measured_every_delegated_skip
         live = differential.Report()
         live.ok("run:signal-status")
         assert differential.coverage_verdict("cpuset-alloc", live, "1", frozenset()) == 0
+        other = differential.Report()
+        other.ok("live")
+        assert differential.coverage_verdict("dagrun", other, "1", frozenset()) == 0
         return 0
 
     monkeypatch.setattr(validate, "run", fake_run)
