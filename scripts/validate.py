@@ -359,6 +359,9 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("validation/python-components.dag.yaml", frozenset({PYTHON})),
     ("validation/python-lifecycle.dag.yaml", frozenset({PYTHON})),
     ("validation/timeline.dag.yaml", frozenset({TIMELINE_BROWSER})),
+    # Its dependents ride along (see fragment_steps), and the language
+    # groups are what CI's compatibility lanes read.
+    ("validation/repository.dag.yaml", frozenset({PYTHON, RUST})),
     # Two registries have a checker that judges them whole (#3247): the
     # signal allowlist runs in always-on hygiene, and a gate test loads
     # the real known-red list, which nothing judged before. Their
@@ -366,9 +369,8 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     # because the resolver dispatches every tool through it at runtime.
     ("validation/known-red.toml", frozenset()),
     ("validation/signal-targets.toml", frozenset()),
-    # The rest of validation/ stays global. The repository fragment has
-    # 59 dependents across five namespaces, so its own steps wouldn't
-    # prove a change to it, and a new fragment must be routed on purpose.
+    # The rest of validation/ stays global, and a new fragment must be
+    # routed on purpose.
     # components.json is the one member whose diff can prove less:
     # `_manifest_selection` selects the changed entries and their
     # dependents when the caller supplies the diff (#3054). No diff, or a
@@ -487,9 +489,9 @@ WORKFLOW_COMPONENTS: dict[str, str] = {
 #: CLI smokes carry only component labels, while the groups covering the
 #: Python fragment's labels would plan 372 steps for 53 of its own. Editing
 #: a fragment therefore runs every step in it, closed over dependencies,
-#: beside its primary group. That's safe only while nothing outside a
-#: routed fragment depends on a step inside it, which the graph contract
-#: pins; the repository fragment fails that test and stays global.
+#: beside its primary group, closed over dependents too: the repository
+#: fragment has 59 of them across five namespaces, and its own steps
+#: alone wouldn't prove a change to a step they consume.
 FRAGMENTS: dict[str, str] = {
     "validation/rust.dag.yaml": "rust",
     "validation/cross.dag.yaml": "cross",
@@ -499,6 +501,7 @@ FRAGMENTS: dict[str, str] = {
     "validation/python-components.dag.yaml": "python",
     "validation/python-lifecycle.dag.yaml": "python-lifecycle",
     "validation/timeline.dag.yaml": "timeline",
+    "validation/repository.dag.yaml": "repository",
 }
 
 
@@ -701,11 +704,30 @@ def fragment_steps(
     namespaces = {FRAGMENTS[path] for path in paths if path in FRAGMENTS}
     if not namespaces:
         return chosen
-    chosen = set(chosen) | {
-        tag for tag in steps
-        if any(tag.startswith(f"{namespace}.") for namespace in namespaces)
-    }
-    return _close_over_deps(steps, chosen)
+    own = {tag for tag in steps
+           if any(tag.startswith(f"{namespace}.") for namespace in namespaces)}
+    if "repository" in namespaces:
+        # That fragment also declares the cargo-target cap, so every step
+        # holding the resource can observe a change to it.
+        own |= {tag for tag, step in steps.items()
+                if _step_resources(step).get("cargo-target")}
+    # Dependents, transitively: a changed command or timeout is observed
+    # by the steps that consume its result, not only by the step itself.
+    def edges(step: dict[str, object]) -> set[str]:
+        deps, artifacts = step.get("deps"), step.get("artifact_deps")
+        return ({d for d in deps if isinstance(d, str)} if isinstance(deps, list) else set()) \
+            | ({str(d["step"]) for d in artifacts
+                if isinstance(d, dict) and isinstance(d.get("step"), str)}
+               if isinstance(artifacts, list) else set())
+
+    reached = set(own)
+    while True:
+        added = {tag for tag, step in steps.items()
+                 if tag not in reached and edges(step) & reached}
+        if not added:
+            break
+        reached |= added
+    return _close_over_deps(steps, set(chosen) | reached)
 
 def _rule_matches(path: str, prefix: str) -> bool:
     """Match a directory prefix or an exact file rule without prefix bleed.
