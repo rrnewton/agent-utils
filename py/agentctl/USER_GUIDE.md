@@ -6820,10 +6820,13 @@ Claude lane would start it between tool calls. `/compact` is only a prompt here
 as well: exec has no compaction command and reports no compaction events, and
 the status row doesn't offer `compact` for a Codex lane. `agentctl interrupt`
 sends SIGTERM to the running exec's process group, tool children included,
-SIGKILL to the same turn after two seconds if the group ignores it, and a
-refusal when none is running. The relay ends that group itself when its stdin
-closes or a signal asks it to stop, well inside the grace the wrapper gives
-the relay, so a fresh exec can't outlive a stop or relaunch as an orphan. An
+SIGKILL after two seconds to whatever's left of the group, and a refusal
+when none is running. Only the group being gone cancels that kill, so a
+leader that obeys SIGTERM can't call it off over a tool child that didn't,
+and the turn doesn't settle until the group is gone. The relay ends that
+group itself when its stdin closes or a signal asks it to stop, well inside
+the grace the wrapper gives the relay, so a fresh exec can't outlive a stop
+or relaunch as an orphan. An
 exec that's still starting when the acknowledgement deadline files its input
 failed doesn't reopen delivery either: the queue keeps the next input until
 that turn's result, while a relay that never acknowledged anything is ended
@@ -6911,7 +6914,7 @@ batches prompts or writes one mid-turn, and an unacknowledged input or a
 partial timeout ends the stream before another input can be matched to the
 wrong result; the restarted wrapper resumes the bound conversation. There
 is no interrupt, approval or compaction surface: `agentctl interrupt` and
-`agentctl compact` refuse by name, the console offers no approval commands,
+`agentctl compact` refuse by name, the console offers neither interrupt nor approvals,
 and the status row advertises none of the three.
 
 ## Headless worker extension

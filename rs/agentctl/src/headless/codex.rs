@@ -31,10 +31,11 @@
 //! Codex may ignore project configuration and hooks in a directory nobody
 //! trusted; that is the honest posture, not a prompt in waiting.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -1242,6 +1243,22 @@ struct RelayState {
     /// spawning exec to parent-death alone — its leader, and not
     /// any tool child it had already made.
     spawning: bool,
+    /// The process groups the relay has asked to end and hasn't yet
+    /// seen gone, by leader pid, each with the instant its SIGKILL
+    /// falls due. A group leaves this map only when the group
+    /// itself is gone, never when its leader is: a leader
+    /// that obeys SIGTERM while a tool child ignores it — and has
+    /// closed the pipes, so nothing holds the turn loop back from
+    /// reaping the leader — is the ordinary shape of an orphan, and
+    /// keying the SIGKILL to the running slot cancelled the kill
+    /// exactly there (#1233 headless-codex review, driven through
+    /// the real relay). The turn loop doesn't settle a turn, and a
+    /// stop signal doesn't leave, while a group they ended still
+    /// stands here. The deadline rides with the group rather than
+    /// with the thread that first asked, because a later ask can
+    /// carry less time than the first and must be able to bring
+    /// the kill forward even once the running slot is empty.
+    ending: BTreeMap<u32, Instant>,
 }
 
 type SharedRelayState = Arc<Mutex<RelayState>>;
@@ -1256,21 +1273,98 @@ fn kill_exec_group(pid: u32, signal: i32) {
     }
 }
 
+/// Whether any process is left in the exec group led by `pid`, a
+/// zombie leader included: the wrapper's `group_alive` asks the
+/// same question the same way, and an unreaped leader holding the
+/// group open is what keeps its number from being reused under a
+/// kill still on its way.
+fn exec_group_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: signal 0 only checks that the group exists.
+    pid > 1 && unsafe { libc::kill(-pid, 0) == 0 }
+}
+
+/// The SIGKILL half of ending one group. Group death cancels the
+/// kill — a group that obeyed SIGTERM is observed gone during the
+/// grace and never signalled again — and nothing else does, so the
+/// leader being reaped, the turn settling or a new turn starting
+/// can't call it off while a tool child that ignored SIGTERM is
+/// still writing. Past the grace the group takes SIGKILL until it's
+/// observed gone rather than once, because one `killpg` can miss a
+/// child a member was forking as the signal landed. Any member
+/// still standing keeps the group number its own, and the polls
+/// are close enough that a stranger could take the number only
+/// by the pid space wrapping between two of them. A member stuck
+/// uninterruptible keeps the group in `ending` until the kernel lets it die, which is
+/// the honest answer: the wrapper's own clock ends a relay that
+/// waits past it, and leaving earlier is the orphan.
+fn escalate_ending_group(state: &SharedRelayState, pid: u32) {
+    loop {
+        if !exec_group_alive(pid) {
+            break;
+        }
+        // Read afresh each poll: a stop signal can bring this
+        // deadline forward after the thread started, and honouring
+        // only the grace the first ask carried would put the kill
+        // past the wrapper's clock on a slow spawn.
+        let Some(deadline) = state
+            .lock()
+            .ok()
+            .and_then(|guard| guard.ending.get(&pid).copied())
+        else {
+            break;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            while exec_group_alive(pid) {
+                kill_exec_group(pid, libc::SIGKILL);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            break;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+    }
+    if let Ok(mut guard) = state.lock() {
+        guard.ending.remove(&pid);
+    }
+}
+
+/// Wait until `pid`'s group isn't ending any more, which is to say
+/// until it was seen gone or was never asked to end.
+fn wait_for_ending_group(state: &SharedRelayState, pid: u32) {
+    while state
+        .lock()
+        .is_ok_and(|guard| guard.ending.contains_key(&pid))
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// End the running exec's group, when one runs, and answer its pid.
 ///
-/// The lock stands across judging the slot, marking an interrupt and
-/// the SIGTERM, so the turn that gets marked is the turn that gets
-/// signalled. An exec that ignores SIGTERM doesn't hold the lane
-/// busy forever either: after `grace` the same pid and turn, still
-/// standing under the lock, take a SIGKILL. `close` also bars every
-/// later exec, which is what stdin close and a stop signal mean.
+/// The lock stands across judging the slot, marking an interrupt,
+/// the SIGTERM and recording the group as ending, so the turn that
+/// gets marked is the turn that gets signalled, and a turn loop
+/// reaping the leader a moment later either finds the group in
+/// `ending` or had already taken the slot, in which case no
+/// termination was asked for while the exec ran. An exec that
+/// ignores SIGTERM doesn't hold the lane busy forever either:
+/// [`escalate_ending_group`] SIGKILLs whatever's left of the group
+/// after `grace`. A group already ending keeps whichever deadline
+/// comes sooner rather than the first ask's, because a loop
+/// registering an exec into a relay a stop signal already closed
+/// carries the full grace where the signal carries only what's left
+/// of its budget. `close` also bars every later exec, which is what
+/// stdin close and a stop signal mean.
 fn end_running_exec(
     state: &SharedRelayState,
     grace: Duration,
     interrupt: bool,
     close: bool,
 ) -> Option<u32> {
-    let (pid, turn) = {
+    let (pid, newly_ending) = {
         let mut guard = state.lock().ok()?;
         if close {
             guard.closed = true;
@@ -1279,22 +1373,23 @@ fn end_running_exec(
         if interrupt {
             running.interrupted = true;
         }
+        // The slot standing means the loop hasn't reaped the
+        // leader, so the group number is still this group's.
         kill_exec_group(running.pid, libc::SIGTERM);
-        (running.pid, running.turn.clone())
+        let pid = running.pid;
+        let deadline = Instant::now() + grace;
+        let newly_ending = !guard.ending.contains_key(&pid);
+        guard
+            .ending
+            .entry(pid)
+            .and_modify(|standing| *standing = (*standing).min(deadline))
+            .or_insert(deadline);
+        (pid, newly_ending)
     };
-    let state = Arc::clone(state);
-    std::thread::spawn(move || {
-        std::thread::sleep(grace);
-        if let Ok(guard) = state.lock() {
-            if guard
-                .running
-                .as_ref()
-                .is_some_and(|running| running.pid == pid && running.turn == turn)
-            {
-                kill_exec_group(pid, libc::SIGKILL);
-            }
-        }
-    });
+    if newly_ending {
+        let state = Arc::clone(state);
+        std::thread::spawn(move || escalate_ending_group(&state, pid));
+    }
     Some(pid)
 }
 
@@ -1341,7 +1436,7 @@ fn register_exec(state: &SharedRelayState, pid: u32, turn: &str) -> bool {
 
 /// What a stop signal does before the relay leaves: close the relay,
 /// wait for an exec caught mid-spawn to register, end the running
-/// group, and leave only once that group is gone.
+/// group, and leave only once every group the relay ended is gone.
 ///
 /// The grace is a budget from the signal, not from the registration.
 /// A spawn that ate most of it on a hot host gets what's left rather
@@ -1360,15 +1455,34 @@ fn handle_stop_signal(state: &SharedRelayState, grace: Duration) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let remaining = grace.saturating_sub(began.elapsed());
-    let pid = end_running_exec(state, remaining, false, true);
-    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
-        let deadline = std::time::Instant::now() + grace + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline
-            // SAFETY: signal 0 only checks that the group exists.
-            && unsafe { libc::kill(-pid, 0) == 0 }
-        {
-            std::thread::sleep(Duration::from_millis(20));
+    end_running_exec(state, remaining, false, true);
+    // Bring every ending group inside this signal's budget, the
+    // one just asked for and any the slot no longer names alike.
+    // The loop can register an exec into the closed relay with the
+    // full grace, reap a leader that obeyed and empty the slot all
+    // before this thread gets scheduled again on a hot host, and
+    // then there's nothing running for the ask above to shorten —
+    // a race the hot repeats of the test below caught red-handed.
+    // Nothing new can start ending after this: the relay is closed,
+    // the spawn it waited for has registered or failed, and a slot
+    // this thread found empty is one the loop already took.
+    if let Ok(mut guard) = state.lock() {
+        for deadline in guard.ending.values_mut() {
+            *deadline = (*deadline).min(began + grace);
         }
+    }
+    // Nothing running isn't nothing ending. A stop can land after
+    // an interrupt, a wrong thread or a stdin close already ended
+    // the group and the loop reaped a leader that obeyed, with a
+    // tool child that didn't still inside its grace; exiting on the
+    // empty slot took the SIGKILL thread with the process and left
+    // that child writing. There's no deadline here beyond the
+    // escalations themselves, since every deadline now sits inside
+    // this signal's budget, which runs well inside the wrapper's
+    // grace — because a bounded wait that gave up on a group
+    // still standing was the other half of the same orphan.
+    while state.lock().is_ok_and(|guard| !guard.ending.is_empty()) {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -1689,6 +1803,18 @@ fn relay_loop(
                     .take_if(|running| running.pid == pid && running.turn == id)
             })
             .is_some_and(|running| running.interrupted);
+        // The leader being reaped settles nothing on its own. Where
+        // this turn's group was asked to end, the result — and with
+        // it the next turn, and the relay's own exit when stdin has
+        // closed behind it — waits until the group was seen gone,
+        // SIGKILL included. Returning first is what let an obedient
+        // leader's deaf tool child outlive the relay on a plain
+        // stdin close, since the escalation thread died with the
+        // process, and a child still holding stderr can't hold the
+        // join below open past its kill either. A group nobody asked
+        // to end isn't waited for: what a turn that finished
+        // normally left running is the lane's own business.
+        wait_for_ending_group(state, pid);
         let stderr = stderr
             .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
@@ -2091,6 +2217,8 @@ mod tests {
     /// A fake `codex`: it answers `--version`, logs each exec's argv,
     /// and shapes the turn by the prompt it read — `hang` and
     /// `ignore-term` stay running with a tool child beside them,
+    /// `leader-obeys` dies on SIGTERM itself while its tool child
+    /// ignores the signal and holds none of the pipes,
     /// `wrong-thread` names another lane's thread and stays, and
     /// anything else completes. A staying exec names its pids before
     /// it prints any event, because the relay may rightly kill the
@@ -2110,6 +2238,14 @@ case "$prompt" in
     echo $! > __ROOT__/child.pid
     echo $$ > __ROOT__/exec.pid
     printf '%s\n' '{"type":"thread.started","thread_id":"01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3"}'
+    wait
+    ;;
+  *leader-obeys*)
+    (trap '' TERM; exec sleep 300) </dev/null >/dev/null 2>/dev/null &
+    echo $! > __ROOT__/child.pid
+    echo $$ > __ROOT__/exec.pid
+    printf '%s\n' '{"type":"thread.started","thread_id":"__THREAD__"}'
+    printf '%s\n' '{"type":"turn.started"}'
     wait
     ;;
   *hang*|*ignore-term*)
@@ -2147,6 +2283,10 @@ esac
 
     impl RelayRun {
         fn start(fake: &Path, session: &str, pending: bool) -> Self {
+            Self::start_with_grace(fake, session, pending, Duration::from_millis(200))
+        }
+
+        fn start_with_grace(fake: &Path, session: &str, pending: bool, grace: Duration) -> Self {
             let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
             let lines = Arc::new(Mutex::new(Vec::new()));
             let emit = {
@@ -2166,7 +2306,7 @@ esac
                     Some("model-a"),
                     &strings(&[BYPASS]),
                     &state,
-                    Duration::from_millis(200),
+                    grace,
                 );
             });
             Self {
@@ -2222,21 +2362,23 @@ esac
         }
     }
 
+    /// Dead now, with no polling: every caller reaches this only
+    /// after something that promised the group gone — a settled
+    /// turn, a joined relay loop, a returned stop handler, an
+    /// exited relay process — and a poll here would let a detached
+    /// escalation thread that happened to still be alive in the
+    /// test process cover for a relay that left too early.
     fn assert_dead(root: &Path, name: &str) {
         let pid: i32 = std::fs::read_to_string(root.join(name))
             .unwrap()
             .trim()
             .parse()
             .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid, 0) == 0 } {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{name} {pid} still runs"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        assert!(
+            unsafe { libc::kill(pid, 0) != 0 },
+            "{name} {pid} still runs"
+        );
     }
 
     #[test]
@@ -2348,6 +2490,159 @@ esac
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_leader_that_obeys_sigterm_still_takes_its_deaf_tool_child_with_it() {
+        // #1233 headless-codex review, proven against the real
+        // relay: the SIGKILL was keyed to the running slot, so a
+        // leader that obeyed SIGTERM while a tool child ignoring it
+        // held none of the pipes let the loop reap the leader and
+        // empty the slot inside the grace, and the kill was
+        // cancelled over a child still writing. Group death cancels
+        // the kill now, and leader death doesn't. The grace is long
+        // enough that the leader is ordinarily reaped well inside
+        // it; nothing here reads a clock, so a host hot enough to
+        // close that window still passes on the same assertions.
+        //
+        // An interrupt settles only once the group is gone, and the
+        // lane then takes its next turn rather than the child
+        // writing beside it.
+        let root = relay_root("leader-obeys-interrupt");
+        let fake = fake_codex(&root);
+        let mut relay = RelayRun::start_with_grace(&fake, THREAD, false, Duration::from_secs(1));
+        relay.turn("u1", "leader-obeys");
+        relay.wait("the turn started", |lines| {
+            lines.iter().any(|value| value["codex_relay"] == "started")
+        });
+        relay.send(json!({"relay": "interrupt", "id": "agentctl-1"}));
+        assert_eq!(relay.completed("u1")["terminal"], "cancelled");
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        relay.turn("u2", "second");
+        assert_eq!(relay.completed("u2")["terminal"], "completed");
+        relay.close_and_join();
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A plain stdin close is the sharper case: the loop settling
+        // the turn is also the relay leaving, so returning before
+        // the group is gone takes the escalation thread with the
+        // process even where the kill itself wasn't cancelled.
+        let root = relay_root("leader-obeys-close");
+        let fake = fake_codex(&root);
+        let mut relay = RelayRun::start_with_grace(&fake, THREAD, false, Duration::from_secs(1));
+        relay.turn("u1", "leader-obeys");
+        relay.wait("the turn started", |lines| {
+            lines.iter().any(|value| value["codex_relay"] == "started")
+        });
+        relay.close_and_join();
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stop_signal_after_the_leader_was_reaped_waits_for_the_ending_group() {
+        // The asynchronous half (#1233 headless-codex): an interrupt
+        // ends the group, the loop reaps a leader that obeyed and
+        // empties the slot, and only then does the stop signal land.
+        // Nothing is running for the handler to end, so keying its
+        // wait to the running slot let it exit the process over a
+        // tool child still inside its grace. The handler's own
+        // grace here is shorter than the ending group's clock on
+        // purpose: it waits for the group, not for a budget.
+        use std::os::unix::process::CommandExt;
+        let root = relay_root("stop-after-reap");
+        let state: SharedRelayState = Arc::new(Mutex::new(RelayState::default()));
+        assert!(claim_spawn(&state));
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "(trap '' TERM; exec sleep 300) </dev/null >/dev/null 2>/dev/null & \
+                 echo $! > {}/child.pid; echo $$ > {}/exec.pid; wait",
+                root.display(),
+                root.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.process_group(0);
+        let mut exec = command.spawn().unwrap();
+        let pid = exec.id();
+        wait_for_file(&root.join("exec.pid"));
+        wait_for_file(&root.join("child.pid"));
+        assert!(!register_exec(&state, pid, "u1"));
+        assert_eq!(
+            end_running_exec(&state, Duration::from_secs(2), true, false),
+            Some(pid)
+        );
+        // The loop's half: reap the obedient leader and take the
+        // slot, exactly what used to cancel the kill.
+        exec.wait().unwrap();
+        state.lock().unwrap().running = None;
+        handle_stop_signal(&state, Duration::from_millis(200));
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        assert!(state.lock().unwrap().ending.is_empty());
+        assert!(state.lock().unwrap().closed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stop_signals_remaining_budget_beats_a_full_grace_asked_first() {
+        // The dedup this set mustn't do (#1233 headless-codex): a
+        // loop registering an exec into a relay the stop already
+        // closed asks with the full grace, and the stop then asks
+        // with only what's left of its budget. Keeping the first
+        // clock would put the SIGKILL past the wrapper's on a slow
+        // spawn, so the hour standing in for the full grace here
+        // mustn't be the clock that ends the group.
+        use std::os::unix::process::CommandExt;
+        let root = relay_root("stop-remaining-budget");
+        let state: SharedRelayState = Arc::new(Mutex::new(RelayState::default()));
+        assert!(claim_spawn(&state));
+        let mut command = std::process::Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "(trap '' TERM; exec sleep 300) </dev/null >/dev/null 2>/dev/null & \
+                 echo $! > {}/child.pid; echo $$ > {}/exec.pid; wait",
+                root.display(),
+                root.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        command.process_group(0);
+        let mut exec = command.spawn().unwrap();
+        let pid = exec.id();
+        wait_for_file(&root.join("exec.pid"));
+        wait_for_file(&root.join("child.pid"));
+        state.lock().unwrap().closed = true;
+        assert!(register_exec(&state, pid, "u1"));
+        assert_eq!(
+            end_running_exec(&state, Duration::from_secs(3600), false, true),
+            Some(pid)
+        );
+        let (done, stopped) = std::sync::mpsc::channel();
+        {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                handle_stop_signal(&state, Duration::from_millis(200));
+                let _ = done.send(());
+            });
+        }
+        // The loop's half again: nothing clears the group while the
+        // leader stands unreaped, SIGKILL or not.
+        exec.wait().unwrap();
+        state.lock().unwrap().running = None;
+        stopped
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the stop waited out the full grace instead of its own budget");
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Wait for a file the fake writes, on the condition itself.
     fn wait_for_file(path: &Path) {
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -2439,8 +2734,6 @@ esac
         // and its tool child ignore theirs, and the relay may leave
         // only once its own SIGKILL — well inside the wrapper's
         // grace, by the compile-time margin — has ended the group.
-        let root = relay_root("signal-thread");
-        let fake = fake_codex(&root);
         let spawn_relay = |fake: &Path| {
             std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args([
@@ -2475,20 +2768,33 @@ esac
                 }
             }
         };
-        let mut relay = spawn_relay(&fake);
-        writeln!(
-            relay.stdin.as_mut().unwrap(),
-            "{}",
-            json!({"relay": "turn", "id": "u1", "text": "ignore-term", "effort": "high"})
-        )
-        .unwrap();
-        wait_for_file(&root.join("exec.pid"));
-        wait_for_file(&root.join("child.pid"));
-        let status = stop_and_wait(&mut relay);
-        assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status}");
-        assert_dead(&root, "exec.pid");
-        assert_dead(&root, "child.pid");
-        let _ = std::fs::remove_dir_all(&root);
+        // Both shapes of a group that won't go quietly. Where the
+        // leader ignores SIGTERM too, the slot stays standing and
+        // even the old kill landed; where the leader obeys and its
+        // deaf tool child holds none of the pipes, the loop reaps
+        // the leader inside the grace, and that is the orphan the
+        // review drove through this exact process.
+        for (name, prompt) in [
+            ("signal-thread", "ignore-term"),
+            ("signal-obeys", "leader-obeys"),
+        ] {
+            let root = relay_root(name);
+            let fake = fake_codex(&root);
+            let mut relay = spawn_relay(&fake);
+            writeln!(
+                relay.stdin.as_mut().unwrap(),
+                "{}",
+                json!({"relay": "turn", "id": "u1", "text": prompt, "effort": "high"})
+            )
+            .unwrap();
+            wait_for_file(&root.join("exec.pid"));
+            wait_for_file(&root.join("child.pid"));
+            let status = stop_and_wait(&mut relay);
+            assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{name}: {status}");
+            assert_dead(&root, "exec.pid");
+            assert_dead(&root, "child.pid");
+            let _ = std::fs::remove_dir_all(&root);
+        }
 
         // A signal before any exec exists: the version probe is still
         // standing, a turn sits in the pipe, and the relay leaves

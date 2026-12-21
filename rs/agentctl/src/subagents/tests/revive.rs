@@ -5568,6 +5568,7 @@ fn public_revive_stops_a_wrapper_without_naming_its_session() {
         // Every harness start can launch has an adapter now, so the
         // wrapper this build can't run is a future harness's record.
         old.harness = "a-future-harness".to_owned();
+        old.launch_spec = None;
         no_sessions(&mut old);
         old.goal_session_id = goal.map(str::to_owned);
         old.adapter = "harness-wrapper".to_owned();

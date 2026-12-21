@@ -633,12 +633,16 @@ or `/interrupt` in `agentctl console`.
   interrupt request prints `turn N error`.
 - Codex gets no request, because there's nothing to send one to: the
   relay sends SIGTERM to the running `codex exec` process group, tool
-  children included, and SIGKILL to the same pid and turn after two
-  seconds if the group ignores it, so it can't hold the lane busy
-  forever. The relay ends that group itself when its stdin closes or
-  a signal asks it to stop — waiting out an exec caught mid-spawn,
-  and well inside the five seconds the wrapper gives the relay —
-  with a parent-death SIGKILL on the exec
+  children included, and SIGKILL after two seconds to whatever's
+  left of the group. Group death cancels that kill and leader
+  death doesn't, because a leader that obeys SIGTERM while a tool
+  child ignores it is the ordinary orphan, and neither the turn
+  nor the relay settles while a group it ended still stands. The
+  relay ends that group itself when its stdin closes or a signal
+  asks it to stop — waiting out an exec caught mid-spawn, bringing
+  every ending group inside the signal's budget, and well inside
+  the five seconds the wrapper gives the relay — with a
+  parent-death SIGKILL on the exec
   as the backstop: a fresh exec's argv names no thread for the writer
   census, and it mustn't outlive the relay that started it. With no
   exec running, the interrupt is a refusal, as it is on every adapter that takes one. A tool call the
@@ -1016,8 +1020,8 @@ mid-turn, and an unacknowledged input, a partial timeout or another
 protocol failure ends the stream before the next input leaves the queue;
 successful turn counts deduplicate repeats without having to be
 consecutive, and a failed count can't fence a later success. The status
-row and console offer no interrupt, approval or compaction command for
-such a lane. Turnover does work here, unlike Codex, because the journal
+row offers no interrupt, approval or compaction for such a lane, and
+its console offers neither interrupt nor approvals. Turnover does work here, unlike Codex, because the journal
 names only a new wrapper id and the fresh native conversation binds to it;
 its writer check reads that binding.
 
