@@ -2047,7 +2047,7 @@ def test_the_old_spellings_still_parse_as_aliases() -> None:
     assert validate._split_verb(["all", "--list"]) == (None, None, ["--all", "--list"])
     assert validate._split_verb(["--base", "x", "--list"]) == (None, None, ["--base", "x", "--list"])
     assert validate._split_verb(["commit", "HEAD", "--json"]) == ("commit", "HEAD", ["--json"])
-def test_a_routed_fragment_runs_its_own_steps_and_nothing_outside_depends_on_it(
+def test_a_routed_fragment_runs_its_steps_and_their_dependents(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """#3247: registering one light Rust step planned about 410 steps, 247
@@ -2058,16 +2058,15 @@ def test_a_routed_fragment_runs_its_own_steps_and_nothing_outside_depends_on_it(
     for path, namespace in sorted(validate.FRAGMENTS.items()):
         own = {tag for tag in steps if tag.startswith(f"{namespace}.")}
         assert own, path
-        # The safety condition, stated rather than assumed: a step outside
-        # a routed fragment may not depend on one inside it. The repository
-        # fragment has 59 such dependents, which is why it stays global.
-        outside = {
-            tag for tag, step in steps.items()
-            if tag not in own
-            and isinstance(step.get("deps"), list)
-            and own.intersection(x for x in step["deps"] if isinstance(x, str))
-        }
-        assert not outside, (path, sorted(outside))
+        # Dependents transitively, derived here rather than trusted: the
+        # repository fragment has 59 direct ones across five namespaces.
+        reached = set(own)
+        while True:
+            added = {tag for tag, step in steps.items() if tag not in reached
+                     and set(step.get("deps") or []) & reached}
+            if not added:
+                break
+            reached |= added
         monkeypatch.setattr(validate, "changed_paths", lambda _base, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _base, _paths: {})
         assert validate.main(["--base", "pinned", "--list"]) == 0
@@ -2080,17 +2079,20 @@ def test_a_routed_fragment_runs_its_own_steps_and_nothing_outside_depends_on_it(
             if "disabled-optin" not in (steps[tag].get("labels") or [])
         }
         assert enabled <= chosen, (path, sorted(enabled - chosen))
+        live = {t for t in reached
+                if "disabled-optin" not in (steps[t].get("labels") or [])}
+        assert live <= chosen, (path, sorted(live - chosen))
         assert not any(tag.startswith("vibe-talk.") for tag in chosen), path
         assert "python.repository-infrastructure.validation-graph" in chosen, path
 
 
 def test_an_unrouted_fragment_still_buys_everything() -> None:
-    """#3247: a new fragment, the repository fragment and the registries
-    keep the global rule until somebody routes them on purpose."""
+    """#3247: a new fragment and the registries keep the global rule
+    until somebody routes them on purpose."""
     for path in (
         "validation/brand-new.dag.yaml",
-        "validation/repository.dag.yaml",
         "validation/editions.json",
+        "validation/python-tools.txt",
     ):
         assert _selection([path])[0] == set(ALL_GROUPS), path
 
@@ -3383,11 +3385,10 @@ def test_a_launcher_link_runs_its_tool_not_everything(
     for name, owners in expected.items():
         groups, _b, components, _cb = validate.selection_for([f"common/bin/{name}"])
         assert set(components) == owners, name
-        assert groups != validate.ALL_GROUPS, name
+        assert set(groups) == {"hygiene"} | (
+            {"python"} if name in {"wrkslots-shadow", "wrkslots-soak"} else set()), name
     for name in shared | {"brand-new-tool"}:
         assert validate.selection_for([f"common/bin/{name}"])[0] == validate.ALL_GROUPS
-    for name in ("wrkslots-shadow", "wrkslots-soak"):
-        assert "python" in validate.selection_for([f"common/bin/{name}"])[0]
     # One real plan as the witness, rather than seventeen.
     monkeypatch.setattr(validate, "changed_paths", lambda _b: ["common/bin/dirsize"])
     monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
@@ -3396,6 +3397,7 @@ def test_a_launcher_link_runs_its_tool_not_everything(
               if "  STEP  " in line}
     assert "python.repository-infrastructure.dispatch-wiring" in chosen
     assert not any(tag.startswith("vibe-talk.") for tag in chosen)
+
 
 def test_node22_runtime_skip_names_the_graphs_setup_steps(
     monkeypatch: pytest.MonkeyPatch,
