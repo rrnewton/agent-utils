@@ -214,7 +214,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         marker_token: &str,
         change: impl FnOnce(&mut Map<String, Value>) -> bool,
     ) -> Result<()> {
-        self.change_marker_locked(agent_name, record_token, marker_token, change)?;
+        let lock = self.change_marker_locked(agent_name, record_token, marker_token, change)?;
+        // The marker change is finished, and only handback needs
+        // the lock held past it.
+        drop(lock);
         Ok(())
     }
 

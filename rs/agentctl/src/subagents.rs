@@ -17874,7 +17874,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// else, panes included, keeps the search it always had, so a pane
     /// lane working in another project still finds that project's
     /// profiles. `absent_ok` belongs to that search alone.
-    pub(super) fn configuration_root_for_record(
+    fn configuration_root_for_record(
         &self,
         record: &AgentRecord,
         absent_ok: bool,
@@ -17908,7 +17908,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     /// The hooks-trust answer for `record`, read at its own root.
-    pub(super) fn hooks_trust_policy_for(&self, record: &AgentRecord) -> Result<(String, String)> {
+    fn hooks_trust_policy_for(&self, record: &AgentRecord) -> Result<(String, String)> {
         let root = self.configuration_root_for_record(record, true)?;
         crate::profiles::hooks_trust_policy_at(&root, record.profile.as_deref())
     }
@@ -24829,12 +24829,12 @@ its drain would also type, so it was not queued",
     /// anything: the exact token and record bytes, the record class,
     /// the dead pane's shell proof on both sides of its output
     /// capture, and a free archive destination.
-    fn legacy_adoption_stop_guards<'a>(
+    fn legacy_adoption_stop_guards<'opt>(
         &self,
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
-        options: &'a StopOptions,
-    ) -> Result<LegacyAdoptionStop<'a>> {
+        options: &'opt StopOptions,
+    ) -> Result<LegacyAdoptionStop<'opt>> {
         let expected_token = options.expected_token.as_deref().ok_or_else(|| {
             fail("legacy adoption recovery requires --expected-token and --expected-record-sha256")
         })?;
@@ -25344,15 +25344,15 @@ its drain would also type, so it was not queued",
     /// The exact-byte half both dead retirements share: the assertions
     /// are present, the digest is well formed, and the pinned record
     /// is still the one the caller loaded, byte for byte.
-    fn dead_record_snapshot<'a>(
+    fn dead_record_snapshot<'opt>(
         &self,
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
         queue: &RetirementQueue,
-        options: &'a StopOptions,
+        options: &'opt StopOptions,
         requires: &str,
         changed: &str,
-    ) -> Result<(&'a str, &'a str, DeadAdoptionSnapshot)> {
+    ) -> Result<(&'opt str, &'opt str, DeadAdoptionSnapshot)> {
         let expected_token = options
             .expected_token
             .as_deref()
@@ -25379,13 +25379,13 @@ its drain would also type, so it was not queued",
     /// Every guard dead adoption retirement makes before it publishes:
     /// the exact bytes, the pinned harness proved dead, and a free
     /// archive destination.
-    fn dead_adoption_stop_guards<'a>(
+    fn dead_adoption_stop_guards<'opt>(
         &self,
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
         queue: &RetirementQueue,
-        options: &'a StopOptions,
-    ) -> Result<DeadRecordStop<'a>> {
+        options: &'opt StopOptions,
+    ) -> Result<DeadRecordStop<'opt>> {
         let (expected_token, expected_hash, initial) = self.dead_record_snapshot(
             record,
             pinned,
@@ -25406,14 +25406,14 @@ its drain would also type, so it was not queued",
 
     /// The native form: Herdr's own lookup, or the previous-boot
     /// proof with no live session holder, says the agent is gone.
-    fn dead_native_stop_guards<'a>(
+    fn dead_native_stop_guards<'opt>(
         &self,
         record: &AgentRecord,
         pinned: &PinnedAgentDirectory,
         queue: &RetirementQueue,
-        options: &'a StopOptions,
+        options: &'opt StopOptions,
         recovery: &mut RecoveryAction,
-    ) -> Result<DeadRecordStop<'a>> {
+    ) -> Result<DeadRecordStop<'opt>> {
         let (expected_token, expected_hash, initial) = self.dead_record_snapshot(
             record,
             pinned,
@@ -25438,7 +25438,7 @@ its drain would also type, so it was not queued",
     /// a harness that isn't dead refuses while the old coordinator is
     /// still designated. The stop re-proves everything at publication,
     /// which is the answer that counts.
-    pub(super) fn dead_record_stop_preflight(
+    fn dead_record_stop_preflight(
         &self,
         agent_name: &str,
         record: &AgentRecord,
@@ -26247,7 +26247,7 @@ its drain would also type, so it was not queued",
     /// The option conflicts every stop route shares, judged against
     /// the record the caller loaded. A handover's preflight asks the
     /// same ones, so the two can't drift (#3328 review).
-    pub(super) fn stop_option_guards(record: &AgentRecord, options: &StopOptions) -> Result<()> {
+    fn stop_option_guards(record: &AgentRecord, options: &StopOptions) -> Result<()> {
         if options.recover_legacy_adoption && options.retire_dead_adoption {
             return Err(fail(
                 "--retire-dead-adoption and --recover-legacy-adoption are mutually exclusive",
@@ -26269,7 +26269,7 @@ its drain would also type, so it was not queued",
     }
 
     /// The generation assertion a stop carries, when it carries one.
-    pub(super) fn check_stop_token(
+    fn check_stop_token(
         agent_name: &str,
         record: &AgentRecord,
         options: &StopOptions,
