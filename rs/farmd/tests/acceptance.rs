@@ -844,6 +844,8 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
     );
     let view = || f.call("desktop", "worker-jobs", json!({}), &[]).unwrap().0;
     assert!(view()["jobs"].as_array().unwrap().is_empty());
+    let queue = || f.call("desktop", "queue", json!({}), &[]).unwrap().0;
+    assert!(queue()["jobs"].as_array().unwrap().is_empty());
     let bound = f.cli(&[
         "token",
         "bind-worker-view",
@@ -865,6 +867,36 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
     assert_eq!(rows[0]["id"], local);
     assert_eq!(rows[0]["label"], "local-batch");
     assert_eq!(rows[0]["cpu_millicores"], 1000);
+    let listed = queue();
+    assert_eq!(listed["worker_id"], "w1");
+    let listed = listed["jobs"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["id"], local);
+    assert_eq!(listed[0]["state"], "running");
+    assert_eq!(listed[0]["profile"], "check");
+    assert_eq!(listed[0]["worker"], "w1");
+    assert!(listed[0].get("submitter").is_none());
+    assert!(listed[0].get("attempts").is_none());
+    assert!(listed[0].get("spec").is_none());
+    for verb in ["hold", "release", "reorder", "cancel"] {
+        assert!(f
+            .call("desktop", verb, json!({"job_id": local}), &[])
+            .unwrap_err()
+            .starts_with("wrong-role"));
+    }
+    let token = f.dir.join("desktop.token");
+    std::fs::write(&token, &f.tokens["desktop"]).unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let config = f.dir.join("desktop.json");
+    std::fs::write(&config, json!({
+        "schema": "farmd/client/v1",
+        "client": {"server": f.addr, "server_key": f.key, "token_file": token, "auto_update": false},
+    }).to_string()).unwrap();
+    let output = f.cli(&["queue", "--client-config", config.to_str().unwrap()]);
+    assert!(output.status.success(), "client queue command failed");
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["jobs"][0]["id"], local);
+    assert_eq!(result["worker_id"], "w1");
     assert!(f
         .call(
             "desktop",
@@ -883,6 +915,7 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
     ]);
     assert!(revoked.status.success());
     assert!(view()["jobs"].as_array().unwrap().is_empty());
+    assert!(queue()["jobs"].as_array().unwrap().is_empty());
 }
 
 #[test]

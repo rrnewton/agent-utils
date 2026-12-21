@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.7] - 2026-12-20
+
+### Fixed
+
+- Allow a paired client to read its dashboard's worker-scoped running jobs with `farmd queue`. Queue modifications still require a submitter or administrator.
+- Announce actual allocated and offered resources on accessible meters, including when allocations exceed the current offer.
+
 ## [0.54.6] - 2026-12-20
 
 ### Fixed

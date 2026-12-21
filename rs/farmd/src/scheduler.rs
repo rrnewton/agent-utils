@@ -471,6 +471,10 @@ impl Scheduler for ReferenceScheduler {
                        "after_worker": after_worker}),
                 &[],
             )?;
+            if page["worker_id"].is_string() {
+                // Paired clients receive the bounded dashboard view.
+                return Ok(page);
+            }
             let (page_jobs, page_workers) = (
                 page["jobs"].as_array().cloned().unwrap_or_default(),
                 page["workers"].as_array().cloned().unwrap_or_default(),

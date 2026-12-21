@@ -737,14 +737,18 @@ fn bar(used: u64, total: u64) -> String {
     labeled_bar(used, total, None)
 }
 
-fn labeled_bar(used: u64, total: u64, label: Option<&str>) -> String {
+fn labeled_bar(used: u64, total: u64, label: Option<(&str, &str)>) -> String {
     if total == 0 {
         return String::new();
     }
     let percent = (u128::from(used) * 100 / u128::from(total)).min(100) as u64;
     let hot = if percent >= 90 { " class=\"hot\"" } else { "" };
-    let label = label.map_or_else(String::new, |label| {
-        format!(" aria-label=\"{}\"", esc(label))
+    let label = label.map_or_else(String::new, |(name, value)| {
+        format!(
+            " aria-label=\"{}\" aria-valuetext=\"{}\"",
+            esc(name),
+            esc(value)
+        )
     });
     format!("<progress{hot}{label} max=\"100\" value=\"{percent}\">{percent}%</progress>")
 }
@@ -1151,7 +1155,10 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
                  {}<div class=\"metric-sub\">Offering {} of {} ({cap_label}){gpu_bit}{above_offer}</div></div>",
                 cores_decimal(dw_alloc_cpu),
                 cores_decimal(dw_off_cpu),
-                labeled_bar(dw_alloc_cpu, dw_off_cpu, Some(&alloc_label)),
+                labeled_bar(
+                    dw_alloc_cpu, dw_off_cpu,
+                    Some((&alloc_label, &format!("{} allocated of {} offered", cores_decimal(dw_alloc_cpu), cores_decimal(dw_off_cpu)))),
+                ),
                 cores_decimal(dw_off_cpu),
                 cores(dw.cpu_millicores),
             ));
@@ -1179,7 +1186,10 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
              {}<div class=\"metric-sub\">{} total configured · {breakdown}{farm_above_offer}</div></div>",
             cores_decimal(alloc_cpu_milli),
             cores_decimal(offered_cpu_milli),
-            labeled_bar(alloc_cpu_milli, offered_cpu_milli, Some("Farm job CPUs allocated")),
+            labeled_bar(
+                alloc_cpu_milli, offered_cpu_milli,
+                Some(("Farm job CPUs allocated", &format!("{} allocated of {} offered", cores_decimal(alloc_cpu_milli), cores_decimal(offered_cpu_milli)))),
+            ),
             cores(c.cpu_millicores),
         ));
         metrics.push_str(&format!(
@@ -1189,7 +1199,10 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
              {}<div class=\"metric-sub\">Sum reserved by running job containers across the farm · {} total configured</div></div>",
             bytes(alloc_mem),
             bytes(offered_mem),
-            labeled_bar(alloc_mem, offered_mem, Some("Farm job RAM allocated")),
+            labeled_bar(
+                alloc_mem, offered_mem,
+                Some(("Farm job RAM allocated", &format!("{} allocated of {} offered", bytes(alloc_mem), bytes(offered_mem)))),
+            ),
             bytes(c.memory_bytes),
         ));
     }
@@ -2784,6 +2797,10 @@ mod tests {
         let page = render(&d);
         assert!(
             page.contains("16.0 CPUs allocated · 8.0 CPUs offered"),
+            "{page}"
+        );
+        assert!(
+            page.contains("aria-valuetext=\"16.0 CPUs allocated of 8.0 CPUs offered\""),
             "{page}"
         );
         assert!(

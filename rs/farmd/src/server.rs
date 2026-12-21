@@ -1787,6 +1787,7 @@ fn handle_htcondor_gateway(
     use crate::scheduler::Scheduler as _;
     let who = authenticate(state, &req.token)?;
     let sched = crate::htcondor::HtCondorScheduler::new(hc_cfg.clone());
+    let scoped_queue = req.verb == "queue" && who.role == "client";
     match req.verb.as_str() {
         "ping" => Ok((
             json!({
@@ -1807,7 +1808,7 @@ fn handle_htcondor_gateway(
             let sections = sched.health_snapshot(deadline, now_ms())?;
             Ok((serde_json::to_value(sections).unwrap(), no_blob()))
         }
-        "queue" => {
+        "queue" if !scoped_queue => {
             role(&who, "queue", &["submitter", "admin"])?;
             Ok((sched.queue()?, no_blob()))
         }
@@ -1862,7 +1863,7 @@ fn handle_htcondor_gateway(
                 .map_err(|e| format!("bad-graph-manifest: {e}"))?;
             Ok((sched.submit_graph(&manifest)?, no_blob()))
         }
-        "worker-jobs" => {
+        "worker-jobs" | "queue" => {
             role(&who, "worker-jobs", &["client", "worker", "admin"])?;
             let target = worker_view(state, &who)?;
             let q = sched.queue()?;
@@ -1945,7 +1946,8 @@ fn handle(
     let who = authenticate(&cfg.state, &req.token)?;
     let now = now_ms();
     let mut all = jobs(&cfg.state)?;
-    if req.verb != "health" {
+    let scoped_queue = req.verb == "queue" && who.role == "client";
+    if !matches!(req.verb.as_str(), "health" | "worker-jobs") && !scoped_queue {
         sweep(cfg, &mut all, now)?;
         retain(cfg, &mut all)?;
     }
@@ -1969,7 +1971,7 @@ fn handle(
                 no_blob(),
             ))
         }
-        "worker-jobs" => {
+        "worker-jobs" | "queue" if req.verb == "worker-jobs" || scoped_queue => {
             role(&who, "worker-jobs", &["client", "worker", "admin"])?;
             let target = worker_view(state, &who)?;
             let rows: Vec<Value> = all
@@ -1977,6 +1979,7 @@ fn handle(
                 .filter_map(|j| {
                     let last = j.attempts.last()?;
                     if j.state != "running"
+                        || expired_state(cfg, j, now).is_some()
                         || target.as_ref().is_some_and(|worker| worker != &last.worker)
                     {
                         return None;
@@ -2771,9 +2774,10 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
-        "cancel" | "hold" | "release" | "reorder" | "queue" | "have-blob" | "submit-graph" => {
+        "cancel" | "hold" | "release" | "reorder" | "have-blob" | "submit-graph" => {
             (&["submitter", "admin"], 0)
         }
+        "queue" => (&["client", "submitter", "admin"], 0),
         "health" | "queue-health" | "graph-status" => {
             (&["client", "worker", "submitter", "admin"], 0)
         }
