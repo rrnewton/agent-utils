@@ -3384,7 +3384,7 @@ pub(crate) fn archive_ignored_files(
 }
 
 /// Highest record schema level this build writes (#1772, #1788).
-pub(crate) const SCHEMA_LEVEL: u64 = 3;
+pub(crate) const SCHEMA_LEVEL: u64 = 4;
 
 /// The project's writer ceiling from its configuration (#1788):
 /// absent means this build's level.
@@ -3393,6 +3393,28 @@ pub(crate) fn writer_ceiling(config: &Value) -> u64 {
         .get("writer_ceiling")
         .and_then(Value::as_u64)
         .unwrap_or(SCHEMA_LEVEL)
+}
+
+/// Python's `_assert_writer_level`. The operation refuses rather than
+/// writing a less safe older form to satisfy the ceiling. The caller
+/// loads its configuration through the helper that keeps
+/// `reader_floor` and `writer_ceiling`, since `load_config` drops both
+/// and a dropped ceiling would silently satisfy every check here.
+pub(crate) fn assert_writer_level(config: &Value, level: u64, what: &str) -> Result<()> {
+    let ceiling = writer_ceiling(config);
+    if level > ceiling {
+        return Err(format!(
+            "NEWER WRITER: {what} needs record schema level {level}, above this project's \
+             writer_ceiling {ceiling} (reader_floor {}); refusing rather than writing a less \
+             safe older form. Raise reader_floor and writer_ceiling deliberately with `wrkslots \
+             init --repair` once every reader that must keep working understands the new level",
+            config
+                .get("reader_floor")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)
+        ));
+    }
+    Ok(())
 }
 
 /// Inline entries kept beside an ignored-evidence summary (#1772).
@@ -4564,6 +4586,7 @@ fn salvage_gate(
     handoff: &Value,
     slot: &str,
     allow_unresolvable: bool,
+    collected_outputs: Option<&[crate::outputs::CollectedEntry]>,
 ) -> Result<Value> {
     let name = checkout
         .get("name")
@@ -4577,7 +4600,16 @@ fn salvage_gate(
     let path = cfg.root.join(raw_path);
     // Gitignored files outside the regenerable caches are judged before
     // anything else (#1302): refuse, archive, or explicitly discard.
-    let ignored_files = ignored_files_outside_caches(config, &name, &path)?;
+    // The collected outputs come out of the inventory first, by exact
+    // triple (#3344), so a report the store holds doesn't need an
+    // ignored flag and an undeclared sibling beside it still does.
+    let inventory = ignored_files_outside_caches(config, &name, &path)?;
+    let ignored_files = match collected_outputs {
+        Some(collected) => crate::outputs::without_collected(inventory, collected, |item| {
+            (item.path.clone(), item.size, item.sha256.clone())
+        }),
+        None => inventory,
+    };
     // A finish-recorded ignored decision (#1686) is enforced here: the
     // files must still match it exactly, and a remove flag that
     // disagrees with it refuses.
@@ -4644,6 +4676,12 @@ fn salvage_gate(
             })
             .collect();
         recorded_triples.sort();
+        // A finish from before the gate may have archived a report the
+        // store also holds, so the recorded side drops the collected
+        // triples too rather than wedging that slot.
+        if let Some(collected) = collected_outputs {
+            recorded_triples.retain(|triple| !crate::outputs::is_collected(triple, collected));
+        }
         if ignored_triples(&current) != recorded_triples {
             return Err(format!(
                 "slot {slot} checkout {name} gitignored files changed after finish recorded them: {}; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove. state: REFUSED -- no checkout was salvaged or removed",
@@ -4796,6 +4834,19 @@ fn salvage_gate(
             );
         }
     }
+    if let Some(collected) = collected_outputs {
+        // The journaled triples the post-fence recheck enforces at the
+        // moved path (#3344), in declaration order.
+        if let Some(object) = receipt.as_object_mut() {
+            object.insert(
+                "collected_outputs".to_string(),
+                json!(collected
+                    .iter()
+                    .map(crate::outputs::CollectedEntry::to_value)
+                    .collect::<Vec<_>>()),
+            );
+        }
+    }
     if !ignored_files.is_empty() {
         let disposition = match effective_mode {
             IgnoredMode::Archive => "archived",
@@ -4860,6 +4911,118 @@ fn salvage_gate(
         }
     }
     Ok(receipt)
+}
+
+/// Recheck one journaled receipt's collected outputs at the fenced path.
+///
+/// Rust has no counterpart to Python's whole `_assert_receipt_ignored_files`
+/// yet, so this covers the receipts the gate touched (#3344): each
+/// collected file still holds its exact bytes where the fence moved it,
+/// and the ignored inventory there, with those triples subtracted,
+/// still equals the ignored files the receipt recorded. A sibling that
+/// appeared after salvage therefore refuses before anything is deleted,
+/// instead of riding through beside a collected report.
+fn assert_fenced_collected_outputs(
+    config: &Value,
+    current: &Value,
+    salvage: &[Value],
+    fenced_path: &Path,
+    layout: &str,
+) -> Result<()> {
+    for receipt in salvage {
+        let collected = crate::outputs::collected_entries_from(
+            receipt.get("collected_outputs"),
+            "salvage receipt.collected_outputs",
+        )?;
+        if collected.is_empty() {
+            continue;
+        }
+        let name = receipt
+            .get("checkout")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let known = current
+            .get("checkouts")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("name").and_then(Value::as_str) == Some(name.as_str()))
+            });
+        if !known {
+            return Err(format!(
+                "salvage receipt names checkout {name}, which this slot doesn't hold"
+            ));
+        }
+        let moved_path = if layout == "flat" {
+            fenced_path.to_path_buf()
+        } else {
+            fenced_path.join(&name)
+        };
+        for entry in &collected {
+            if !crate::outputs::collected_still_matches(&moved_path, entry)? {
+                return Err(format!(
+                    "checkout {name} collected output {}={} changed after salvage; preserve it and rerun remove so the changed files are judged again",
+                    entry.root, entry.path
+                ));
+            }
+        }
+        let inventory = ignored_files_outside_caches(config, &name, &moved_path)?;
+        let remaining = crate::outputs::without_collected(inventory, &collected, |item| {
+            (item.path.clone(), item.size, item.sha256.clone())
+        });
+        let recorded: Vec<Value> = match receipt.get("ignored_summary") {
+            Some(summary) => {
+                let files = read_ignored_manifest(summary, true)?;
+                for item in &files {
+                    let held = item
+                        .get("checkout")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if held != name {
+                        return Err(format!(
+                            "salvage ignored manifest names checkout {held}, not {name}"
+                        ));
+                    }
+                }
+                files
+            }
+            None => receipt
+                .get("ignored_files")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        };
+        let mut expected: Vec<(String, u64, String)> = recorded
+            .iter()
+            .map(|item| {
+                (
+                    item.get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    item.get("bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default(),
+                    item.get("sha256")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            })
+            .collect();
+        expected.sort();
+        let mut found = ignored_triples(&remaining);
+        found.sort();
+        if found != expected {
+            return Err(format!(
+                "checkout {name} gitignored files changed after salvage: {}; preserve it and rerun remove so the changed files are judged again",
+                ignored_diff(&expected, &found, &moved_path)
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn checkout_registration_gone(repository: &Path, path: &Path) -> bool {
@@ -5357,6 +5520,7 @@ struct PreparedRemove {
     heartbeat_age: i64,
     agent: String,
     latest_read: Option<Value>,
+    collected_outputs: Option<crate::outputs::CollectedRecord>,
 }
 
 /// One directory's filesystem device, for the mount-boundary seam (#2718).
@@ -6099,6 +6263,21 @@ fn prepare_remove(
     let slot_path =
         crate::active_state::record_value_slot_directory(cfg, slot, &slot_type, &record)?;
     assert_slot_contents(cfg, &record)?;
+    // The output-removal gate (#3344), read from the declaration and the
+    // receipt themselves. The dead-owner path needs no handoff, so the
+    // handoff's copy can't be what removal trusts, and a file that
+    // changed after finish has to refuse here however clean finish found
+    // it. This runs before the sidecar and salvage work, so nothing is
+    // archived for a slot that isn't going anywhere.
+    let collected_outputs = crate::outputs::require_collected(cfg, &record, "nothing was removed")?;
+    if collected_outputs
+        .as_ref()
+        .is_some_and(|collected| !collected.outputs.is_empty())
+    {
+        // The salvage receipt will carry the collected triples, which is
+        // a level-4 record like the handoff field.
+        assert_writer_level(config, 4, "handoff collected-outputs accounting")?;
+    }
     let sidecar = load_sidecar_artifact(cfg, selected, slot, &slot_path, generation)?;
     let legacy_handoff = slot_path.join("HANDOFF.md");
     if legacy_handoff.exists() || legacy_handoff.is_symlink() {
@@ -6160,6 +6339,13 @@ fn prepare_remove(
             generation,
             archive_root: &cfg.control,
         };
+        let checkout_outputs = crate::outputs::entries_for_checkout(
+            collected_outputs.as_ref(),
+            checkout
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         salvage.push(salvage_gate(
             cfg,
             config,
@@ -6170,6 +6356,7 @@ fn prepare_remove(
             &handoff_value,
             slot,
             allow_unresolvable,
+            checkout_outputs.as_deref(),
         )?);
     }
     assert_slot_unused(&slot_path, coordinator_pid, owner.is_some())?;
@@ -6188,6 +6375,7 @@ fn prepare_remove(
         heartbeat_age,
         agent,
         latest_read,
+        collected_outputs,
     })
 }
 
@@ -6267,7 +6455,9 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         );
     }
     let (cfg, selected) = load_cfg(root, machine_override)?;
-    let config = load_config(root, machine_override)?;
+    // The helper that keeps reader_floor and writer_ceiling (#3344), so
+    // a pinned project doesn't take a level-4 salvage receipt quietly.
+    let config = crate::recycle_write::load_recycle_config(root, machine_override)?;
     crate::freeze::assert_not_frozen(&cfg, &config, "remove")?;
     validate_name(&selected, "machine")?;
     validate_name(slot, "slot")?;
@@ -6380,6 +6570,17 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
     if slot_type != "agent" {
         return Err(format!(
             "remove for slot type '{slot_type}' stays with the Python edition for now"
+        ));
+    }
+    // The gate again, under the mutation locks and before the first
+    // event append (#3344). Prepare ran lock-free, so a file changed
+    // between there and here would otherwise die on stale evidence; a
+    // fresh collection in that window doesn't pass either, because the
+    // salvage receipts journal the triples prepare proved.
+    let rechecked = crate::outputs::require_collected(&cfg, &record, "nothing was removed")?;
+    if rechecked != prepared.collected_outputs {
+        return Err(format!(
+            "slot {slot} declared outputs changed between the lock-free validation and the registry lock; preserve it and retry"
         ));
     }
     // Re-verify the coordinator generation under the mutation locks.
@@ -6776,6 +6977,9 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         }
     }
     assert_slot_unused(&fenced_path, coordinator_pid, owner.is_some())?;
+    // The journaled collected triples, judged where the fence moved
+    // them (#3344), before the tree becomes writable or anything dies.
+    assert_fenced_collected_outputs(&config, &current, &salvage, &fenced_path, &layout)?;
     // #1598: before the first Git call, so Git cannot delete a
     // registration it then fails to empty.  Forward removal only:
     // finish recovery stays with the Python edition.
@@ -8750,11 +8954,33 @@ pub(crate) fn slot_blockers(
             ),
         }));
     }
+    // Declared outputs (#3344): the problems ride as blockers in their
+    // own kinds, and a verified record partitions the ignored
+    // inventories below. The soak serves Python here, but a native
+    // caller shouldn't hear removable beside a removal refusal.
+    let collected_outputs = match crate::outputs::gate(&cfg, &record)? {
+        crate::outputs::Gate::Legacy => None,
+        crate::outputs::Gate::Verified(collected) => Some(collected),
+        crate::outputs::Gate::Blocked(problems) => {
+            for item in problems {
+                blockers.push(json!({"kind": item.kind, "detail": item.detail}));
+            }
+            None
+        }
+    };
     let recorded_ignored: Vec<Value> = if has_handoff {
         recorded_ignored_entries(&handoff).unwrap_or_default()
     } else {
         Vec::new()
     };
+    // Python passes an expected set only when finish recorded ignored
+    // files; an empty set would rename a dirty checkout to
+    // ignored-files-changed, which a changed collected report exposed.
+    let has_recorded_ignored = has_handoff
+        && handoff
+            .get("ignored_files")
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty());
     let mut accounting: Vec<crate::finish_write::AccountingEntry> = Vec::new();
     let mut final_heads: Vec<String> = Vec::new();
     let mut all_safe = true;
@@ -8796,6 +9022,8 @@ pub(crate) fn slot_blockers(
                 ))
             })
             .collect();
+        let checkout_outputs =
+            crate::outputs::entries_for_checkout(collected_outputs.as_ref(), &name);
         let judged = crate::finish_write::assert_checkout_safe_judged(
             &cfg,
             &config,
@@ -8808,7 +9036,12 @@ pub(crate) fn slot_blockers(
             },
             IgnoredMode::Refuse,
             None,
-            if has_handoff { Some(&expected) } else { None },
+            if has_recorded_ignored {
+                Some(&expected)
+            } else {
+                None
+            },
+            checkout_outputs.as_deref(),
             true,
         );
         match judged {

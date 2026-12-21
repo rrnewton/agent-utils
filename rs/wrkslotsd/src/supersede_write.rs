@@ -410,6 +410,15 @@ pub(crate) fn supersede_handoff(
         object.insert("generation".to_string(), json!(generation + 1));
         object.insert("heartbeat_at".to_string(), json!(utc_now()));
     }
+    crate::outputs::carry_declaration(
+        &cfg.control,
+        &selected,
+        slot,
+        generation,
+        &previous_agent,
+        generation + 1,
+        agent,
+    )?;
     let previous_digest = canonical_sha256(&record).map_err(|error| error.to_string())?;
     append_event(
         &cfg,

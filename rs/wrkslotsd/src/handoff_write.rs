@@ -933,6 +933,21 @@ pub(crate) fn write_handoff(
             if let Some(object) = bumped.as_object_mut() {
                 object.insert("generation".to_string(), json!(generation + 1));
             }
+            crate::outputs::carry_declaration(
+                &cfg.control,
+                &selected,
+                slot,
+                generation,
+                record
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                generation + 1,
+                record
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )?;
             append_event(
                 &cfg,
                 &selected,

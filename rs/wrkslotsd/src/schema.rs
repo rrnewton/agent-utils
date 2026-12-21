@@ -74,6 +74,8 @@ pub(crate) const HANDOFF_OPTIONAL: &[&str] = &[
     "ignored_files",
     "ignored_archives",
     "ignored_summary",
+    // Collected declared outputs finish verified (#3344, level 4).
+    "collected_outputs",
 ];
 pub(crate) const CHECKOUT_REQUIRED: &[&str] = &[
     "name",
@@ -519,6 +521,12 @@ fn validate_handoff(value: &Value, label: &str) -> Result<(), ObserverError> {
     // permanent history (#1788); acting on the slot refuses instead.
     if let Some(summary) = handoff.get("ignored_summary") {
         let _ = crate::active_state::validate_ignored_summary(summary, label);
+    }
+    // Collected outputs (#3344) judge strictly in both validators: the
+    // field is the proof a slot's work reached a store, so a shape this
+    // build can't verify isn't history it may carry quietly.
+    if let Some(collected) = handoff.get("collected_outputs") {
+        crate::outputs::validate_collected_outputs(collected, label).map_err(invalid)?;
     }
     parse_timestamp(
         string(&handoff["recorded_at"], &format!("{label}.recorded_at"))?,
@@ -1492,6 +1500,48 @@ mod tests {
             "discarded_unaccounted": ["not-a-sha"],
         }));
         assert!(validate_active_record(&value, "node-a", "record").is_err());
+    }
+
+    #[test]
+    fn both_validators_judge_collected_outputs_strictly() {
+        // #3344: a level-4 handoff loads in the observer and the reader
+        // alike, and a field neither can verify refuses in both rather
+        // than riding along as an unknown one.
+        let sha256 = "ab".repeat(32);
+        let handoff = |collected: Value| {
+            record_with_handoff(json!({
+                "recorded_at": "2026-11-07T00:00:00Z",
+                "validation": ["checked"],
+                "limitations": [],
+                "continuation": "continue",
+                "collected_outputs": collected,
+            }))
+        };
+        let good = handoff(json!({
+            "declaration_sha256": "cd".repeat(32),
+            "collected_at": "2026-11-07T00:00:00Z",
+            "missing": [],
+            "outputs": [{
+                "root": "repo", "path": "out/report.json", "required": true,
+                "bytes": 7, "sha256": sha256,
+                "key": format!("objects/sha256/ab/{sha256}"),
+            }],
+        }));
+        assert!(validate_active_record(&good, "node-a", "record").is_ok());
+        let parsed = crate::active_state::record_from_obj(&good, "record").expect("load keeps");
+        assert!(crate::active_state::assert_record_actable(&parsed, "remove").is_ok());
+        let bad = handoff(json!({
+            "declaration_sha256": "cd".repeat(32),
+            "collected_at": "2026-11-07T00:00:00Z",
+            "missing": [{"root": "repo", "path": "out/report.json"}],
+            "outputs": [{
+                "root": "repo", "path": "out/report.json", "required": true,
+                "bytes": 7, "sha256": sha256,
+                "key": format!("objects/sha256/ab/{sha256}"),
+            }],
+        }));
+        assert!(validate_active_record(&bad, "node-a", "record").is_err());
+        assert!(crate::active_state::record_from_obj(&bad, "record").is_err());
     }
 
     fn key_set(keys: &[&str]) -> BTreeSet<String> {

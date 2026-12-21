@@ -1435,6 +1435,17 @@ pub(crate) fn transfer_owner(
     let successor_scope = recorded_scope_unit
         .as_ref()
         .and_then(|_| successor_task_scope(&successor));
+    if new_generation != generation {
+        crate::outputs::carry_declaration(
+            &cfg.control,
+            &selected,
+            slot,
+            generation,
+            &record_agent,
+            new_generation,
+            &target_agent,
+        )?;
+    }
     let mut transferred = record.clone();
     if let Some(object) = transferred.as_object_mut() {
         object.insert("owner".to_string(), identity_value(&successor));

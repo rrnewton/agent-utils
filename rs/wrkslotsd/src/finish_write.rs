@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::active_state::{landed_ref_for_remote, load_cfg, Cfg};
 use crate::canonical::canonical_sha256;
-use crate::config_validate::{load_config, normalize_repository_url, validate_name};
+use crate::config_validate::{normalize_repository_url, validate_name};
 use crate::ensure_states::{
     append_event, atomic_write_json, ensure_event_log, refuse_partial_state_allow_seals,
     require_fixture, utc_now,
@@ -3389,6 +3389,7 @@ pub(crate) fn assert_checkout_safe_accounting(
         crate::remove_write::IgnoredMode::Refuse,
         None,
         None,
+        None,
         true,
     )
 }
@@ -3399,6 +3400,10 @@ pub(crate) fn assert_checkout_safe_accounting(
 /// `refresh_remote` is finish's fetch, as in Python; recycle passes
 /// false (#3137), because its caller fetches first and the accounting
 /// must judge the local remote-tracking refs exactly as they stand.
+/// `collected_outputs` holds this checkout's verified collected outputs
+/// (#3344) and partitions the ignored inventory by exact triple before
+/// any judgment; recycle and recover-unbound pass `None` on purpose, so
+/// they don't inherit a carve-out their own gates didn't prove.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assert_checkout_safe_judged(
     cfg: &Cfg,
@@ -3409,6 +3414,7 @@ pub(crate) fn assert_checkout_safe_judged(
     ignored_mode: crate::remove_write::IgnoredMode,
     ignored_sink: Option<&mut BTreeMap<String, Vec<crate::remove_write::IgnoredFile>>>,
     expected: Option<&[(String, u64, String)]>,
+    collected_outputs: Option<&[crate::outputs::CollectedEntry]>,
     refresh_remote: bool,
 ) -> Result<Value> {
     let name = checkout
@@ -3563,11 +3569,15 @@ pub(crate) fn assert_checkout_safe_judged(
             return Err(provisioned_changed_refusal(&name, entry));
         }
     }
-    if let Some(expected) = expected {
-        // A remove recheck of a finish-recorded decision (#1686).
-        let collected = crate::remove_write::ignored_files_outside_caches(config, &name, &path)?;
+    // The ignored inventory this checkout still owes a decision for,
+    // with the collected outputs partitioned out by exact triple
+    // (#3344). The inventory expands collapsed ignored directories, so
+    // an undeclared sibling beside a collected report stays visible
+    // here even when Git's status names only their directory.
+    let owed_ignored = |config: &Value, name: &str, path: &Path| {
+        let inventory = crate::remove_write::ignored_files_outside_caches(config, name, path)?;
         let mut filtered =
-            crate::remove_write::finish_ignored_subset(collected, &tolerated, &allowlist);
+            crate::remove_write::finish_ignored_subset(inventory, &tolerated, &allowlist);
         filtered.retain(|item| {
             !nested_prefixes.iter().any(|prefix| {
                 item.path == *prefix
@@ -3576,10 +3586,31 @@ pub(crate) fn assert_checkout_safe_judged(
                         .starts_with(&format!("{}/", prefix.trim_end_matches('/')))
             })
         });
+        Ok::<_, String>(match collected_outputs {
+            Some(collected) => crate::outputs::without_collected(filtered, collected, |item| {
+                (item.path.clone(), item.size, item.sha256.clone())
+            }),
+            None => filtered,
+        })
+    };
+    if let Some(expected) = expected {
+        // A remove recheck of a finish-recorded decision (#1686). The
+        // recorded side drops the collected triples too, because a
+        // finish from before the gate may have archived a report the
+        // store also holds, and that slot shouldn't wedge.
+        let filtered = owed_ignored(config, &name, &path)?;
+        let expected: Vec<(String, u64, String)> = match collected_outputs {
+            Some(collected) => expected
+                .iter()
+                .filter(|triple| !crate::outputs::is_collected(triple, collected))
+                .cloned()
+                .collect(),
+            None => expected.to_vec(),
+        };
         if crate::remove_write::ignored_triples(&filtered) != expected {
             return Err(format!(
                 "checkout {name} gitignored files changed after finish recorded them: {}; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove",
-                crate::remove_write::ignored_diff(expected, &crate::remove_write::ignored_triples(&filtered), &path)
+                crate::remove_write::ignored_diff(&expected, &crate::remove_write::ignored_triples(&filtered), &path)
             ));
         }
         status = status
@@ -3590,35 +3621,41 @@ pub(crate) fn assert_checkout_safe_judged(
         if !status.is_empty() {
             status.push('\n');
         }
-    } else if !status.is_empty() && ignored_mode != crate::remove_write::IgnoredMode::Refuse {
-        // Finish with --archive-ignored/--discard-ignored (#1686): only
-        // ignored lines may remain; tracked or untracked work refuses.
+    } else if !status.is_empty()
+        && (ignored_mode != crate::remove_write::IgnoredMode::Refuse || collected_outputs.is_some())
+    {
+        // Finish with --archive-ignored/--discard-ignored (#1686), or a
+        // checkout holding collected outputs (#3344): only ignored
+        // lines may remain. Tracked or untracked work refuses in both,
+        // a collected untracked output included, since the store holding
+        // a file doesn't make an untracked tree clean.
         let blocking: Vec<&str> = status
             .lines()
             .filter(|line| !line.starts_with("! "))
             .collect();
         if let Some(first) = blocking.first() {
-            return Err(format!(
-                "checkout {name} is dirty or has untracked/ignored files ({first}); --archive-ignored and --discard-ignored cover gitignored files only: commit intended work and publish it before finishing; keep a handoff out of commits (use write-handoff)"
-            ));
-        }
-        let collected = crate::remove_write::ignored_files_outside_caches(config, &name, &path)?;
-        let mut filtered =
-            crate::remove_write::finish_ignored_subset(collected, &tolerated, &allowlist);
-        filtered.retain(|item| {
-            !nested_prefixes.iter().any(|prefix| {
-                item.path == *prefix
-                    || item
-                        .path
-                        .starts_with(&format!("{}/", prefix.trim_end_matches('/')))
-            })
-        });
-        if !filtered.is_empty() {
-            if let Some(sink) = ignored_sink {
-                sink.insert(name.clone(), filtered);
+            if ignored_mode != crate::remove_write::IgnoredMode::Refuse {
+                return Err(format!(
+                    "checkout {name} is dirty or has untracked/ignored files ({first}); --archive-ignored and --discard-ignored cover gitignored files only: commit intended work and publish it before finishing; keep a handoff out of commits (use write-handoff)"
+                ));
             }
+            // The plain dirty refusal below names the status as it
+            // stands, exactly as it did before the gate existed.
+        } else {
+            let filtered = owed_ignored(config, &name, &path)?;
+            if filtered.is_empty() {
+                // Everything ignored here is a collected output, or a
+                // path the finish decision already tolerates.
+                status = String::new();
+            } else if ignored_mode != crate::remove_write::IgnoredMode::Refuse {
+                if let Some(sink) = ignored_sink {
+                    sink.insert(name.clone(), filtered);
+                }
+                status = String::new();
+            }
+            // Refuse with undeclared ignored files left keeps the
+            // status, so the dirty refusal below is the old one.
         }
-        status = String::new();
     }
     if !status.is_empty() {
         let first = status.lines().next().unwrap_or_default();
@@ -4048,6 +4085,7 @@ fn gather_finish_accounting(
         record,
         slot_path,
         crate::remove_write::IgnoredMode::Refuse,
+        None,
         true,
     )?;
     Ok((final_checkouts, entries))
@@ -4060,6 +4098,7 @@ pub(crate) fn gather_finish_accounting_judged(
     record: &Value,
     slot_path: &Path,
     ignored_mode: crate::remove_write::IgnoredMode,
+    collected_outputs: Option<&crate::outputs::CollectedRecord>,
     refresh_remote: bool,
 ) -> Result<(
     Vec<Value>,
@@ -4093,6 +4132,13 @@ pub(crate) fn gather_finish_accounting_judged(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let (_stored, repository) = stored_repository_path(cfg, repository_raw)?;
+        let checkout_outputs = crate::outputs::entries_for_checkout(
+            collected_outputs,
+            checkout
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         final_checkouts.push(assert_checkout_safe_judged(
             cfg,
             config,
@@ -4102,6 +4148,7 @@ pub(crate) fn gather_finish_accounting_judged(
             ignored_mode,
             Some(&mut ignored_sink),
             None,
+            checkout_outputs.as_deref(),
             refresh_remote,
         )?);
         let remote = checkout
@@ -4259,7 +4306,10 @@ pub(crate) fn finish_slot(
 ) -> Result<Value> {
     require_fixture()?;
     let (cfg, selected) = load_cfg(root, machine_override)?;
-    let config = load_config(root, machine_override)?;
+    // The helper that keeps reader_floor and writer_ceiling (#3344):
+    // load_config drops both, and a dropped ceiling would let a pinned
+    // project take a level-4 handoff it never agreed to read.
+    let config = crate::recycle_write::load_recycle_config(root, machine_override)?;
     validate_name(&selected, "machine")?;
     validate_name(slot, "slot")?;
     validate_name(agent, "agent")?;
@@ -4425,9 +4475,24 @@ pub(crate) fn finish_slot(
                 .to_string(),
         );
     }
+    // The output-removal gate (#3344), under the locks and before any
+    // checkout safety work, so an uncollected declaration refuses even
+    // under --archive-ignored. Finish never collects and never runs a
+    // store plugin; the coordinator collected first, and this rehashes
+    // the slot against the receipt it left.
+    let collected_outputs =
+        crate::outputs::require_collected(&cfg, &record, "no handoff was recorded")?;
+    if collected_outputs.is_some() {
+        crate::remove_write::assert_writer_level(
+            &config,
+            4,
+            "handoff collected-outputs accounting",
+        )?;
+    }
     let (final_checkouts, entries, ignored_sink) = match &prepared {
         Some(prepared)
-            if prepared.record == record
+            if collected_outputs.is_none()
+                && prepared.record == record
                 && finish_checkout_tips(&cfg, &record) == prepared.tips =>
         {
             (
@@ -4436,9 +4501,21 @@ pub(crate) fn finish_slot(
                 BTreeMap::new(),
             )
         }
-        _ => {
-            gather_finish_accounting_judged(&cfg, &config, &record, &slot_path, ignored_mode, true)?
-        }
+        // A declaration never reuses the lock-free gather. That gather
+        // can succeed for a build-cache-only output, and it judged the
+        // checkouts before the gate rehashed anything, so a sibling
+        // that appeared beside a collected report would ride through
+        // on tips that never moved. The fresh gather below is the
+        // recheck, under the same locks as the gate.
+        _ => gather_finish_accounting_judged(
+            &cfg,
+            &config,
+            &record,
+            &slot_path,
+            ignored_mode,
+            collected_outputs.as_ref(),
+            true,
+        )?,
     };
     let (landed_count, open_count, unaccounted) = accounting_totals(&entries);
     if !unaccounted.is_empty() && !discard_unaccounted {
@@ -4619,6 +4696,9 @@ pub(crate) fn finish_slot(
         if !ignored_archive_entries.is_empty() {
             handoff["ignored_archives"] = json!(ignored_archive_entries.clone());
         }
+        if let Some(collected) = &collected_outputs {
+            handoff["collected_outputs"] = collected.to_value();
+        }
         object.insert("handoff".to_string(), handoff);
     }
     ensure_event_log(root, &cfg, &selected)?;
@@ -4659,6 +4739,11 @@ pub(crate) fn finish_slot(
     if !ignored_summary.is_null() {
         if let Some(object) = accounting.as_object_mut() {
             object.insert("ignored_summary".to_string(), ignored_summary.clone());
+        }
+    }
+    if let Some(collected) = &collected_outputs {
+        if let Some(object) = accounting.as_object_mut() {
+            object.insert("collected_outputs".to_string(), collected.to_value());
         }
     }
     append_event(

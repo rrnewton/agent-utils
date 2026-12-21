@@ -618,6 +618,12 @@ fn handoff_from_obj(value: &Value, label: &str) -> Result<Vec<String>> {
             unknown.push("ignored_summary".to_string());
         }
     }
+    // Collected outputs (#3344) judge strictly, in the observer too:
+    // removal partitions ignored inventories by these triples, so a
+    // malformed field can't ride along as an unknown one.
+    if let Some(collected) = raw.get("collected_outputs") {
+        crate::outputs::validate_collected_outputs(collected, label)?;
+    }
     let recorded_at = as_str(&raw["recorded_at"], &format!("{label}.recorded_at"))?;
     parse_timestamp(recorded_at, &format!("{label}.recorded_at"))?;
     let validation = as_list(&raw["validation"], &format!("{label}.validation"))?;
