@@ -77,6 +77,42 @@ unsafe extern "system" {
         directory: *const u16,
         show: i32,
     ) -> isize;
+    fn SHQueryUserNotificationState(pquns: *mut u32) -> i32;
+}
+#[cfg(windows)]
+#[link(name = "pdh", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn PdhOpenQueryW(data_source: *const u16, user_data: usize, query: *mut *mut c_void) -> u32;
+    fn PdhAddEnglishCounterW(
+        query: *mut c_void,
+        full_counter_path: *const u16,
+        user_data: usize,
+        counter: *mut *mut c_void,
+    ) -> u32;
+    fn PdhCollectQueryData(query: *mut c_void) -> u32;
+    fn PdhGetFormattedCounterArrayW(
+        counter: *mut c_void,
+        format: u32,
+        buffer_size: *mut u32,
+        item_count: *mut u32,
+        item_buffer: *mut PdhFmtCounterValueItemW,
+    ) -> u32;
+    fn PdhCloseQuery(query: *mut c_void) -> u32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct PdhFmtCounterValue {
+    c_status: u32,
+    _pad: u32,
+    double_value: f64,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct PdhFmtCounterValueItemW {
+    sz_name: *mut u16,
+    fmt_value: PdhFmtCounterValue,
 }
 #[cfg(windows)]
 #[link(name = "user32", kind = "raw-dylib")]
@@ -360,6 +396,226 @@ pub(crate) fn other_user_at_console() -> bool {
     let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut my_session) } != 0;
     let active = unsafe { WTSGetActiveConsoleSessionId() };
     console_owned_by_other_session(ok.then_some(my_session), active)
+}
+
+/// Pure helper mapping Windows `QUERY_USER_NOTIFICATION_STATE` values to
+/// whether a full-screen foreground app, D3D game, or presentation is active.
+/// (`QUNS_BUSY = 2`, `QUNS_RUNNING_D3D_FULL_SCREEN = 3`, `QUNS_PRESENTATION_MODE = 4`).
+pub(crate) fn fullscreen_state_is_active(quns: u32) -> bool {
+    matches!(quns, 2..=4)
+}
+
+/// Whether a full-screen foreground app, Direct3D game, or presentation mode
+/// is currently active on the Windows desktop (so controller gaming counts as
+/// present even without keyboard/mouse motion).
+#[cfg(windows)]
+pub(crate) fn fullscreen_app_active() -> bool {
+    let mut quns = 0u32;
+    // SAFETY: `quns` is a valid out-pointer; S_OK is 0.
+    let hr = unsafe { SHQueryUserNotificationState(&mut quns) };
+    hr == 0 && fullscreen_state_is_active(quns)
+}
+
+/// Parse the PID from a Windows GPU Engine counter instance name such as
+/// `pid_4200_luid_0x00000000_0x0000f123_phys_0_eng_0_engtype_3D`.
+pub(crate) fn parse_gpu_engine_pid(instance: &str) -> Option<u32> {
+    let rest = instance.strip_prefix("pid_")?;
+    let digits = rest.split('_').next()?;
+    digits.parse::<u32>().ok()
+}
+
+/// Exclude farmd itself and WSL VM host processes (`vmmem`, `vmmemwsl`) from
+/// the non-farm desktop GPU 3D utilization sum so farm GPU workloads inside WSL
+/// never falsely trigger "desktop user is gaming".
+pub(crate) fn is_farm_or_wsl_image(image_name: &str) -> bool {
+    let base = image_name
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image_name)
+        .to_ascii_lowercase();
+    base == "farmd.exe" || base == "vmmem" || base.starts_with("vmmem")
+}
+
+/// Sum GPU 3D-engine utilization percentages across all non-excluded processes.
+pub(crate) fn sum_non_farm_gpu_3d_utilization(
+    instances: &[(&str, f64)],
+    excluded_pids: &[u32],
+) -> u32 {
+    let mut total = 0.0f64;
+    for (name, pct) in instances {
+        if !pct.is_finite() || *pct <= 0.0 {
+            continue;
+        }
+        let Some(pid) = parse_gpu_engine_pid(name) else {
+            continue;
+        };
+        if pid == 0 || excluded_pids.contains(&pid) {
+            continue;
+        }
+        total += *pct;
+    }
+    total.round().clamp(0.0, 100.0) as u32
+}
+
+/// Sample non-farm Windows GPU 3D-engine utilization (%) via PDH performance
+/// counters (`\GPU Engine(*engtype_3D)\Utilization Percentage`). Uses a
+/// persistent PDH query cached across calls (refreshed at most once every 2 s)
+/// so it never blocks the tray message loop.
+#[cfg(windows)]
+pub(crate) fn non_farm_gpu_3d_percent() -> Option<u32> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct PdhSampler {
+        query: *mut c_void,
+        counter: *mut c_void,
+        last_sample: Option<Instant>,
+        last_value: Option<u32>,
+    }
+    // SAFETY: `PdhSampler` is only accessed while holding the global `Mutex`.
+    unsafe impl Send for PdhSampler {}
+
+    static SAMPLER: OnceLock<Mutex<Option<PdhSampler>>> = OnceLock::new();
+    let lock = SAMPLER.get_or_init(|| {
+        let mut query: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid out pointer.
+        if unsafe { PdhOpenQueryW(std::ptr::null(), 0, &mut query) } != 0 || query.is_null() {
+            return Mutex::new(None);
+        }
+        let path = wide(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
+        let mut counter: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `query` is open and `path` is NUL-terminated UTF-16.
+        if unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } != 0
+            || counter.is_null()
+        {
+            unsafe { PdhCloseQuery(query) };
+            return Mutex::new(None);
+        }
+        // Prime the rate counter with an initial baseline sample.
+        unsafe { PdhCollectQueryData(query) };
+        Mutex::new(Some(PdhSampler {
+            query,
+            counter,
+            last_sample: Some(Instant::now()),
+            last_value: Some(0),
+        }))
+    });
+
+    let mut guard = lock.lock().ok()?;
+    let sampler = guard.as_mut()?;
+    if sampler
+        .last_sample
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+    {
+        return sampler.last_value;
+    }
+    // SAFETY: `sampler.query` is open and synchronized by `Mutex`.
+    if unsafe { PdhCollectQueryData(sampler.query) } != 0 {
+        return sampler.last_value;
+    }
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_MORE_DATA: u32 = 0x8000_07D2;
+    let mut buf_size = 0u32;
+    let mut item_count = 0u32;
+    let status = unsafe {
+        PdhGetFormattedCounterArrayW(
+            sampler.counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 || buf_size > 4 * 1024 * 1024 {
+        sampler.last_sample = Some(Instant::now());
+        sampler.last_value = Some(0);
+        return Some(0);
+    }
+    let elem_size = std::mem::size_of::<PdhFmtCounterValueItemW>();
+    let n_elems = (buf_size as usize).div_ceil(elem_size);
+    let mut raw: Vec<PdhFmtCounterValueItemW> = Vec::with_capacity(n_elems);
+    // SAFETY: POD C struct array zero-initialized to the requested byte capacity.
+    let bytes_ptr = raw.as_mut_ptr();
+    unsafe {
+        std::ptr::write_bytes(bytes_ptr as *mut u8, 0, n_elems * elem_size);
+    }
+    let status2 = unsafe {
+        PdhGetFormattedCounterArrayW(
+            sampler.counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            bytes_ptr,
+        )
+    };
+    if status2 != 0 {
+        return sampler.last_value;
+    }
+    let count = (item_count as usize).min(n_elems);
+    // SAFETY: PDH populated `count` valid `PdhFmtCounterValueItemW` items.
+    let items = unsafe { std::slice::from_raw_parts(bytes_ptr, count) };
+    let excluded = farm_and_wsl_pids();
+    let mut owned: Vec<(String, f64)> = Vec::with_capacity(count);
+    for it in items {
+        if it.fmt_value.c_status != 0 || it.sz_name.is_null() {
+            continue;
+        }
+        // SAFETY: `sz_name` points into `raw`'s PDH string table (NUL-terminated).
+        let mut len = 0usize;
+        unsafe {
+            while len < 512 && *it.sz_name.add(len) != 0 {
+                len += 1;
+            }
+        }
+        let slice = unsafe { std::slice::from_raw_parts(it.sz_name, len) };
+        let name = String::from_utf16_lossy(slice);
+        owned.push((name, it.fmt_value.double_value));
+    }
+    let refs: Vec<(&str, f64)> = owned.iter().map(|(s, v)| (s.as_str(), *v)).collect();
+    let pct = sum_non_farm_gpu_3d_utilization(&refs, &excluded);
+    sampler.last_sample = Some(Instant::now());
+    sampler.last_value = Some(pct);
+    Some(pct)
+}
+
+#[cfg(windows)]
+fn farm_and_wsl_pids() -> Vec<u32> {
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    let mut out = vec![unsafe { GetCurrentProcessId() }];
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap as isize == -1 {
+        return out;
+    }
+    let mut entry = ProcessEntry32W {
+        dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+        cnt_usage: 0,
+        th32_process_id: 0,
+        th32_default_heap_id: 0,
+        th32_module_id: 0,
+        cnt_threads: 0,
+        th32_parent_process_id: 0,
+        pc_pri_class_base: 0,
+        dw_flags: 0,
+        sz_exe_file: [0; 260],
+    };
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let nul = entry
+                .sz_exe_file
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
+            if is_farm_or_wsl_image(&name) {
+                out.push(entry.th32_process_id);
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+    out
 }
 
 /// Format a Unix epoch millisecond timestamp as local wall-clock time (e.g. `5:12 PM`).

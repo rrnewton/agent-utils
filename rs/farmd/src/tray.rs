@@ -33,6 +33,10 @@ pub(crate) struct MenuItem {
 pub(crate) const DESKTOP_IDLE_THRESHOLD_MS: u64 =
     crate::policy::DEFAULT_AWAY_AFTER_MINS as u64 * 60 * 1000;
 
+/// Minimum summed non-farm desktop GPU 3D-engine utilization (%) that counts
+/// as active desktop GPU usage (e.g. controller gaming without mouse/keyboard).
+pub(crate) const NON_FARM_GPU_3D_ACTIVE_PERCENT: u32 = 15;
+
 /// User presence readout as observed by `farmd` for the current session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UserPresence {
@@ -42,7 +46,31 @@ pub(crate) struct UserPresence {
     pub(crate) idle_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) other_user_at_console: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fullscreen_app_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) non_farm_gpu_3d_percent: Option<u32>,
     pub(crate) label: String,
+}
+
+/// Raw OS presence signals collected from `PlatformHost`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MachinePresenceSignals {
+    pub(crate) idle_ms: Option<u64>,
+    pub(crate) other_user_at_console: bool,
+    pub(crate) fullscreen_app_active: bool,
+    pub(crate) non_farm_gpu_3d_percent: Option<u32>,
+}
+
+impl MachinePresenceSignals {
+    pub(crate) fn gpu_3d_active(&self) -> bool {
+        self.non_farm_gpu_3d_percent
+            .is_some_and(|pct| pct >= NON_FARM_GPU_3D_ACTIVE_PERCENT)
+    }
+
+    pub(crate) fn secondary_active(&self) -> bool {
+        self.other_user_at_console || self.fullscreen_app_active || self.gpu_3d_active()
+    }
 }
 
 /// What a tray draws for one snapshot.
@@ -309,6 +337,7 @@ pub(crate) fn user_presence_for_policy(
     user_presence_for_machine(idle_ms, false, control, policy, now_ms)
 }
 
+#[cfg(test)]
 pub(crate) fn user_presence_for_machine(
     idle_ms: Option<u64>,
     other_user_at_console: bool,
@@ -316,25 +345,71 @@ pub(crate) fn user_presence_for_machine(
     policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> UserPresence {
+    user_presence_for_signals(
+        MachinePresenceSignals {
+            idle_ms,
+            other_user_at_console,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: None,
+        },
+        control,
+        policy,
+        now_ms,
+    )
+}
+
+pub(crate) fn user_presence_for_signals(
+    signals: MachinePresenceSignals,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now_ms: u64,
+) -> UserPresence {
     let eff = control.effective(now_ms);
-    if other_user_at_console {
-        let farm_uses = if eff.mode == "paused" {
-            "farm is Paused"
-        } else {
-            "farm gets Light"
-        };
+    let farm_if_active = if eff.mode == "paused" {
+        "farm is Paused"
+    } else {
+        "farm gets Light"
+    };
+    if signals.other_user_at_console {
         return UserPresence {
             state: "active".into(),
             idle_ms: Some(0),
             other_user_at_console: true,
-            label: format!("Another user is active at this PC — {farm_uses}"),
+            fullscreen_app_active: signals.fullscreen_app_active,
+            non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
+            label: format!("Another user is active at this PC — {farm_if_active}"),
         };
     }
-    let Some(ms) = idle_ms else {
+    if signals.fullscreen_app_active {
+        return UserPresence {
+            state: "active".into(),
+            idle_ms: Some(0),
+            other_user_at_console: false,
+            fullscreen_app_active: true,
+            non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
+            label: format!("Full-screen app or game active — {farm_if_active}"),
+        };
+    }
+    if let Some(pct) = signals
+        .non_farm_gpu_3d_percent
+        .filter(|&p| p >= NON_FARM_GPU_3D_ACTIVE_PERCENT)
+    {
+        return UserPresence {
+            state: "active".into(),
+            idle_ms: Some(0),
+            other_user_at_console: false,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: Some(pct),
+            label: format!("Desktop GPU in use ({pct}% 3D) — {farm_if_active}"),
+        };
+    }
+    let Some(ms) = signals.idle_ms else {
         return UserPresence {
             state: "unavailable".into(),
             idle_ms: None,
             other_user_at_console: false,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
             label: "Desktop presence unavailable".into(),
         };
     };
@@ -356,6 +431,8 @@ pub(crate) fn user_presence_for_machine(
             state: "active".into(),
             idle_ms: Some(ms),
             other_user_at_console: false,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
             label: format!("You: active, input {span} ago — {farm_uses}"),
         }
     } else {
@@ -363,6 +440,8 @@ pub(crate) fn user_presence_for_machine(
             state: "idle".into(),
             idle_ms: Some(ms),
             other_user_at_console: false,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
             label: format!("You: away {span} — {farm_uses}"),
         }
     }
@@ -372,10 +451,11 @@ pub(crate) fn user_presence_for_machine(
 /// pause timers, `control.json`, and dashboard logic stay shared.
 pub(crate) trait PlatformHost {
     /// Milliseconds since last mouse/keyboard input in this desktop session, if observable.
+    #[allow(dead_code)]
     fn idle_ms(&self) -> Option<u64>;
-    /// Whether another interactive user session currently owns the physical
-    /// console (fast user switching), which counts as machine-wide presence.
-    fn other_user_at_console(&self) -> bool;
+    /// Full machine-wide presence signals (input idle + fast user switching +
+    /// full-screen foreground app + non-farm GPU 3D-engine usage).
+    fn presence_signals(&self) -> MachinePresenceSignals;
     /// Whether a `farmd tray` instance is currently running in this session.
     fn tray_running(&self) -> bool;
     /// Active desktop theme word (`dark`, `light`, or `system`).
@@ -398,14 +478,24 @@ impl PlatformHost for NativeHost {
         }
     }
 
-    fn other_user_at_console(&self) -> bool {
+    fn presence_signals(&self) -> MachinePresenceSignals {
         #[cfg(windows)]
         {
-            crate::win32::other_user_at_console()
+            MachinePresenceSignals {
+                idle_ms: crate::win32::last_input_idle_ms(),
+                other_user_at_console: crate::win32::other_user_at_console(),
+                fullscreen_app_active: crate::win32::fullscreen_app_active(),
+                non_farm_gpu_3d_percent: crate::win32::non_farm_gpu_3d_percent(),
+            }
         }
         #[cfg(not(windows))]
         {
-            false
+            MachinePresenceSignals {
+                idle_ms: crate::tray_linux::probe_session_idle_ms(),
+                other_user_at_console: false,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: None,
+            }
         }
     }
 
@@ -517,14 +607,7 @@ pub(crate) fn probe_user_presence_with_policy(
     policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> UserPresence {
-    let h = host();
-    user_presence_for_machine(
-        h.idle_ms(),
-        h.other_user_at_console(),
-        control,
-        policy,
-        now_ms,
-    )
+    user_presence_for_signals(host().presence_signals(), control, policy, now_ms)
 }
 
 /// Closed vocabulary of presence/control budget reason codes advertised by a
@@ -569,6 +652,12 @@ pub(crate) struct PresenceSnapshot {
     /// True when another interactive Windows session currently owns the physical console.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) other_user_at_console: bool,
+    /// True when a full-screen foreground app or Direct3D game is active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) fullscreen_app_active: bool,
+    /// Non-farm desktop GPU 3D-engine utilization percentage (0..=100), if observable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) non_farm_gpu_3d_percent: Option<u32>,
     /// Live mode resource policy mirrored to the WSL/Linux worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) policy: Option<crate::policy::ModePolicy>,
@@ -600,6 +689,7 @@ pub(crate) fn presence_snapshot_for_policy(
     presence_snapshot_for_machine(idle_ms, false, control, policy, now_ms)
 }
 
+#[cfg(test)]
 pub(crate) fn presence_snapshot_for_machine(
     idle_ms: Option<u64>,
     other_user_at_console: bool,
@@ -607,10 +697,29 @@ pub(crate) fn presence_snapshot_for_machine(
     policy: &crate::policy::ModePolicy,
     now_ms: u64,
 ) -> PresenceSnapshot {
-    let effective_idle = if other_user_at_console {
+    presence_snapshot_for_signals(
+        MachinePresenceSignals {
+            idle_ms,
+            other_user_at_console,
+            fullscreen_app_active: false,
+            non_farm_gpu_3d_percent: None,
+        },
+        control,
+        policy,
+        now_ms,
+    )
+}
+
+pub(crate) fn presence_snapshot_for_signals(
+    signals: MachinePresenceSignals,
+    control: &ControlState,
+    policy: &crate::policy::ModePolicy,
+    now_ms: u64,
+) -> PresenceSnapshot {
+    let effective_idle = if signals.secondary_active() {
         Some(0)
     } else {
-        idle_ms
+        signals.idle_ms
     };
     let eff = control.effective(now_ms);
     let threshold = policy.away_threshold_ms();
@@ -642,7 +751,9 @@ pub(crate) fn presence_snapshot_for_machine(
         observed_ms: now_ms,
         source: "tray".into(),
         effective_mode: Some(effective_mode.into()),
-        other_user_at_console,
+        other_user_at_console: signals.other_user_at_console,
+        fullscreen_app_active: signals.fullscreen_app_active,
+        non_farm_gpu_3d_percent: signals.non_farm_gpu_3d_percent,
         policy: Some(policy.clone()),
     }
 }
@@ -656,21 +767,13 @@ pub(crate) fn publish_presence_beside(
     control: &ControlState,
     now_ms: u64,
 ) -> Option<PresenceSnapshot> {
-    let h = host();
-    publish_presence_with_machine(
-        control_path,
-        control,
-        h.idle_ms(),
-        h.other_user_at_console(),
-        now_ms,
-    )
+    publish_presence_with_signals(control_path, control, host().presence_signals(), now_ms)
 }
 
-pub(crate) fn publish_presence_with_machine(
+pub(crate) fn publish_presence_with_signals(
     control_path: &Path,
     control: &ControlState,
-    idle_ms: Option<u64>,
-    other_user_at_console: bool,
+    signals: MachinePresenceSignals,
     now_ms: u64,
 ) -> Option<PresenceSnapshot> {
     let dir = control_path.parent()?;
@@ -693,8 +796,7 @@ pub(crate) fn publish_presence_with_machine(
                 })
             })
         });
-    let snap =
-        presence_snapshot_for_machine(idle_ms, other_user_at_console, control, &policy, now_ms);
+    let snap = presence_snapshot_for_signals(signals, control, &policy, now_ms);
     let next_mode = snap
         .effective_mode
         .clone()
@@ -761,6 +863,15 @@ fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
     let p = presence?;
     if p.other_user_at_console {
         return Some("another user is active at this PC".into());
+    }
+    if p.fullscreen_app_active {
+        return Some("full-screen app or game active".into());
+    }
+    if let Some(pct) = p
+        .non_farm_gpu_3d_percent
+        .filter(|&v| v >= NON_FARM_GPU_3D_ACTIVE_PERCENT)
+    {
+        return Some(format!("desktop GPU in use, {pct}% 3D"));
     }
     match p.state.as_str() {
         "active" => {
@@ -1554,5 +1665,61 @@ mod tests {
             switched_status.label,
             "Farm now: Light (another user is active at this PC) · 3 jobs"
         );
+
+        // Secondary presence signals: full-screen D3D game and non-farm GPU 3D usage
+        // (controller gaming with zero keyboard/mouse motion).
+        assert!(crate::win32::fullscreen_state_is_active(3)); // QUNS_RUNNING_D3D_FULL_SCREEN
+        assert!(!crate::win32::fullscreen_state_is_active(5)); // QUNS_ACCEPTS_NOTIFICATIONS
+        assert!(crate::win32::is_farm_or_wsl_image("vmmemWSL"));
+        assert!(crate::win32::is_farm_or_wsl_image(r"C:\farmd\farmd.exe"));
+        assert!(!crate::win32::is_farm_or_wsl_image("game.exe"));
+        let gpu_sum = crate::win32::sum_non_farm_gpu_3d_utilization(
+            &[
+                ("pid_900_luid_0x0_phys_0_eng_0_engtype_3D", 85.0), // excluded WSL vmmem
+                ("pid_4200_luid_0x0_phys_0_eng_0_engtype_3D", 48.2), // desktop game
+                ("pid_100_luid_0x0_phys_0_eng_0_engtype_3D", 1.1),  // dwm
+            ],
+            &[900],
+        );
+        assert_eq!(gpu_sum, 49);
+        let fs_pres = user_presence_for_signals(
+            MachinePresenceSignals {
+                idle_ms: Some(30 * 60_000),
+                other_user_at_console: false,
+                fullscreen_app_active: true,
+                non_farm_gpu_3d_percent: Some(0),
+            },
+            &full,
+            &pol,
+            now,
+        );
+        assert_eq!(fs_pres.state, "active");
+        assert!(fs_pres.label.contains("Full-screen app or game active"));
+
+        let gpu_pres = user_presence_for_signals(
+            MachinePresenceSignals {
+                idle_ms: Some(30 * 60_000),
+                other_user_at_console: false,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: Some(49),
+            },
+            &full,
+            &pol,
+            now,
+        );
+        assert_eq!(gpu_pres.state, "active");
+        assert!(gpu_pres.label.contains("Desktop GPU in use (49% 3D)"));
+        let gpu_snap = presence_snapshot_for_signals(
+            MachinePresenceSignals {
+                idle_ms: Some(30 * 60_000),
+                other_user_at_console: false,
+                fullscreen_app_active: false,
+                non_farm_gpu_3d_percent: Some(49),
+            },
+            &full,
+            &pol,
+            now,
+        );
+        assert_eq!(gpu_snap.effective_mode.as_deref(), Some("light"));
     }
 }

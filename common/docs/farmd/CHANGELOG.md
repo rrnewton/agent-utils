@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.51.0] - 2026-12-20
+
+### Added
+
+- **Secondary Windows presence signals (controller gaming & full-screen apps)**:
+  - Added full-screen foreground app / Direct3D game detection via `SHQueryUserNotificationState` (`fullscreen_app_active: true`, `"Farm now: Light (full-screen app or game active)"`).
+  - Added non-farm desktop GPU 3D-engine utilization sampling via Windows PDH (`\GPU Engine(*engtype_3D)\Utilization Percentage`, excluding `farmd.exe` and WSL `vmmem*` processes; >= 15% reports `non_farm_gpu_3d_percent` and `"Farm now: Light (desktop GPU in use, N% 3D)"`), so gaming with a controller counts as present without keyboard/mouse motion.
+
 ## [0.50.2] - 2026-12-20
 
 ### Fixed
