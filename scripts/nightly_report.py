@@ -197,7 +197,7 @@ def _lane_complete(
     return verdict == "failed" and exit_code != 0 and bool(red)
 
 
-CROSS_KINDS={"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu"}
+CROSS_KINDS={"boxing","eight-cpu","pid-namespace","delegated-live-scope","hard-cpuset","multi-cpu","c-compiler","system-herdr"}
 
 def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,str]], set[tuple[str,str]], bool]:
     owed=set(); passed=set(); ok=True
@@ -267,7 +267,14 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
         no_result = _string_list(records.get("no_result_steps", []))
         not_launched = _string_list(records.get("not_launched", []))
         owed, cross_passed, cross_ok = _cross(root, records)
-        well = well and cross_ok and (commit is None or records.get("commit")==commit) and records.get("dirty") is not True
+        raw_gaps=records.get("cross_coverage"); gaps: dict[str,object]=raw_gaps if isinstance(raw_gaps,dict) else {}
+        raw_timings=records.get("case_timings"); timings: dict[str,object]=raw_timings if isinstance(raw_timings,dict) else {}
+        well = (well and cross_ok and bool(tags)
+                and type(records.get("exit_code")) is int
+                and (commit is None or (len(commit)==40 and records.get("commit")==commit and records.get("dirty") is False and records.get("schema") is not None))
+                and not no_result and not not_launched
+                and not gaps.get("missing_nodes") and not gaps.get("unreadable_records")
+                and not timings.get("missing_gates") and not records.get("runtime_skips"))
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -285,15 +292,15 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
             "no_result": no_result or [],
             "not_launched": not_launched or [],
             "unrun_known": unrun_known, "cross_owed": sorted(map(list,owed)), "cross_passed": sorted(map(list,cross_passed)), "commit": records.get("commit"),
-            "complete": (well and isinstance(failed, list) and _lane_complete(
+            "well": well, "complete": (well and isinstance(failed, list) and _lane_complete(
                 tags, records.get("verdict"), records.get("exit_code"),
                 failed_tags, no_result, not_launched)),
         })
     before: set[str] = set()
     all_owed={(x[0],x[1]) for l in lanes for x in l["cross_owed"]}  # type: ignore[attr-defined]
     all_passed={(x[0],x[1]) for l in lanes for x in l["cross_passed"]}  # type: ignore[attr-defined]
-    measured = all_owed <= all_passed and bool(lanes) and all(
-        (bool(lane["complete"]) or lane["verdict"]=="partial") and bool(lane["failed_steps_known"]) for lane in lanes)
+    measured = (not all_owed or commit is not None) and all_owed <= all_passed and bool(lanes) and all(
+        bool(lane["well"]) and (bool(lane["complete"]) or lane["verdict"]=="partial") and bool(lane["failed_steps_known"]) for lane in lanes)
     comparable = False
     reason = "no previous report"
     qualified_before: set[str] = set()
@@ -330,13 +337,10 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
                 planned_old = _string_list(x.get("planned"))
                 failed_old = _string_list(x.get("failed"))
                 return (planned_old is not None and failed_old is not None
-                        and x.get("complete") is True
+                        and x.get("well", True) is True
                         and x.get("failed_steps_known") is True
                         and x.get("unrun_known") is True
-                        and _lane_complete(
-                            planned_old, x.get("verdict"), x.get("exit_code"),
-                            failed_old, _string_list(x.get("no_result")),
-                            _string_list(x.get("not_launched"))))
+                        and (x.get("verdict")=="partial" or _lane_complete(planned_old,x.get("verdict"),x.get("exit_code"),failed_old,_string_list(x.get("no_result")),_string_list(x.get("not_launched")))))
 
             well_formed = (
                 before == {t for x in parsed
@@ -359,14 +363,13 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
     return {
         "schema": SCHEMA,
         "kind": "report",
-        # Evidence carries no commit yet, and this checkout's HEAD isn't it.
-        "commit": None,
+        "commit": commit,
         "lanes": lanes,
         "red_steps": sorted(red),
         "red_by_namespace": by_namespace,
         "measured": measured,
         "unmeasured_lanes": [lane["name"] for lane in lanes
-                             if not (lane["complete"] and lane["failed_steps_known"])],
+                             if not measured and not (lane["complete"] and lane["failed_steps_known"])],
         "comparable": comparable,
         "comparison_reason": reason,
         # Intersected per step: a step that wasn't planned tonight didn't
