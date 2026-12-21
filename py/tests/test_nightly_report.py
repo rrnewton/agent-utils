@@ -399,4 +399,11 @@ def test_deleted_cross_record_refuses(tmp_path: Path) -> None:
 
 
 def test_unproved_lane_is_named(tmp_path: Path) -> None:
-    assert nightly_report._cross.__code__.co_argcount == 3
+    root=tmp_path/"lane"; (root/"cross-coverage").mkdir(parents=True)
+    import hashlib
+    raw=json.dumps({"tool":"dagrun","node":"cross.a","verdict":"INCOMPLETE","skipped":[{"label":"box","kind":"boxing"}],"passed":[]}).encode()
+    (root/"cross-coverage/x.json").write_bytes(raw)
+    (root/"plan.json").write_text('{"phases":{"main":["cross.a"]}}')
+    (root/"records.json").write_text(json.dumps({"verdict":"failed","exit_code":1,"failed_steps":["cross.a"],"no_result_steps":[],"not_launched":[],"schema":1,"dirty":False,"commit":"a"*40,"cross_coverage":{"expected_nodes":["cross.a"]},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
+    result=nightly_report.report([f"lane={root}"],None,"a"*40)
+    assert not result["measured"] and result["unmeasured_lanes"]==["lane"]
