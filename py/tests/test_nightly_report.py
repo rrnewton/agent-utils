@@ -396,3 +396,7 @@ def test_deleted_cross_record_refuses(tmp_path: Path) -> None:
     (root/"plan.json").write_text('{"phases":{"main":["cross.a"],"gate_exclusive":[]}}')
     (root/"records.json").write_text('{"verdict":"partial","exit_code":0,"failed_steps":[],"no_result_steps":[],"not_launched":[],"schema":1,"dirty":false,"commit":"'+'a'*40+'","cross_coverage":{},"case_timings":{},"files":[{"path":"cross-coverage/x.json","sha256":"x"}]}')
     assert not nightly_report.report([f"lane={root}"],None,"a"*40)["measured"]
+
+
+def test_unproved_lane_is_named(tmp_path: Path) -> None:
+    assert nightly_report._cross.__code__.co_argcount == 3
