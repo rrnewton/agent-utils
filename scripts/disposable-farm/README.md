@@ -62,14 +62,42 @@ grace hour measured from the newest receipt, and a rerun's fresh
 markers earn another hour. `KEEP-TREE` in the folder, or
 `FARM_KEEP_TREE=1` on the runner, keeps a tree whole.
 
-Before anything goes, the folder's own harvest runs, a dirty tracked
-diff is saved beside the receipts, and every kept file is hashed into
-`PRESERVED.sha256`. `RETENTION.txt` then records the scope, the commit,
-and why it was safe. The reaper refuses a folder without `DONE`, one
-that a running unit or process still names, one touched by a live mount
-or sitting inside an Eden checkout, and one whose tree holds work that
-exists only there. It reads the kernel's mount list before it walks
-anything, so it never walks a mount to decide whether it's mounted.
+Before anything goes, the folder's own harvest runs again — an existing
+tarball may describe an earlier run, so the script has to rewrite it, and
+a harvest older than the receipts with no script to refresh it keeps the
+folder. The reaper then saves `reap-head.bundle` for every ref and the
+reflog, a bundle per initialized submodule under
+`reap-submodule-bundles/`, and any dirty tracked diff, and it hashes
+every kept file into `PRESERVED.sha256`. Farm folders often hold tips
+nobody pushed, so the bundle is what makes the receipt reproducible; a
+shallow or partial checkout, whose bundle wouldn't clone, stays whole.
+`RETENTION.txt` records the scope, the commit, and why it was safe before
+the deletion, and a completion line follows it, so a crash in between
+still leaves the record.
+
+The refusals fail closed, because a deletion tool doesn't get the benefit
+of the doubt. The reaper keeps a folder without `DONE`, one that a
+running unit or process still names, one touched by a live mount or
+sitting inside an Eden checkout, and one whose tree holds work a bundle
+and a diff can't carry, such as untracked files or a submodule that's
+dirty, moved, or holding files without a checkout. Every command those
+checks rest on has to succeed, since a failed `git status` isn't a clean
+tree and a down user bus isn't a quiet host. `DONE`, the tarball, each
+checkout's head, status, and diff, and the receipts all have to read
+unchanged after the harvest and again before the deletion, which is what
+catches a rerun that started and finished while the harvest ran. The
+root resolves once, and mount blockers return before anything stats the
+folder, so a hung FUSE mount is refused unread instead of hanging the
+reaper. A sweep refuses a root it can't judge at all before listing it.
+
+Two blind spots stay, and they're worth knowing rather than papering
+over. Ignored files go with the tree, because ignored means disposable:
+that's mostly the point for build output, but anything only an ignored
+file holds goes too. A process holding an open file in the tree from
+another directory also stays invisible, since the process check reads
+command lines and working directories rather than scanning every
+descriptor on the host. The grace hour and `KEEP-TREE` are the answer for
+a tree somebody is still sitting in.
 
 ```bash
 python3 scripts/disposable-farm/farm_reaper.py                    # dry run, whole root
