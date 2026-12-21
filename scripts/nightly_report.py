@@ -230,7 +230,7 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
     raw=records.get("cross_coverage"); expected=raw.get("expected_nodes",[]) if isinstance(raw,dict) else []
     cov=validate.cross_coverage_report(root/"cross-coverage", expected if isinstance(expected,list) else [])
     if cov.unreadable or cov.missing: ok=False
-    owed={(a,b,k) for a,b,k in owed if not (k=="delegated-live-scope" and (a,b) in passed and cov.measured)}
+    owed=set(cov.obligations); passed=set(cov.passed)
     if {(a,b) for a,b,_ in owed} & passed: ok=False
     return owed,passed,ok
 
