@@ -606,7 +606,7 @@ def _close_over_deps(
 
 def _script_references(text: str) -> set[str]:
     """Sibling modules a script imports at any depth or names as text,
-    which covers lazy imports, plugin loads and spawned helpers."""
+    Other shapes need a table entry."""
     names: set[str] = set()
     try:
         tree = ast.parse(text)
@@ -641,13 +641,15 @@ def path_steps(
     texts = {f"scripts/{f.name}": f.read_text(errors="ignore")
              for f in directory.iterdir()
              if f.is_file()} if directory.is_dir() else {}
-    references = {name: _script_references(text) for name, text in texts.items()}
+    references: dict[str, set[str]] = {}
     pending = list(scripts)
     while pending:
         path = pending.pop()
         # Validate's self-test runs, but its text names half the tree.
         if path.startswith("scripts/") and path.endswith(".py") \
                 and path not in {"scripts/validate.py", "scripts/gate.py"}:
+            if not references:
+                references = {n: _script_references(x) for n, x in texts.items()}
             module = path[8:-3]
             for name in texts:
                 if name not in scripts and module in references[name]:
