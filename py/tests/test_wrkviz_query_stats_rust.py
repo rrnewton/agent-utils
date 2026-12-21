@@ -13,6 +13,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -46,13 +47,27 @@ def _check(args: list[str]) -> subprocess.CompletedProcess[str]:
     return oracle
 
 
+def _unquote_choices(stderr: str) -> str:
+    # argparse started quoting each choice in newer Pythons, and the Rust
+    # edition spells the newer form, so the oracle's interpreter
+    # decides those quotes rather than either edition's judgment.
+    # Drop them inside the choose-from list only; everything else
+    # still has to match byte for byte.
+    return re.sub(
+        r"\(choose from ([^)]*)\)",
+        lambda m: "(choose from " + m.group(1).replace("'", "") + ")",
+        stderr,
+    )
+
+
 def _check_error(args: list[str]) -> subprocess.CompletedProcess[str]:
     oracle = _cli(args, rust=False)
     result = _cli(args, rust=True)
     assert oracle.returncode == 2, oracle.stdout
     assert result.returncode == oracle.returncode, (result.stderr, oracle.stderr)
     assert result.stdout == oracle.stdout == ""
-    assert result.stderr == oracle.stderr, (args, result.stderr, oracle.stderr)
+    assert _unquote_choices(result.stderr) == _unquote_choices(oracle.stderr), (
+        args, result.stderr, oracle.stderr)
     return oracle
 
 

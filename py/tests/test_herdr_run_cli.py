@@ -1348,11 +1348,19 @@ def test_the_environment_is_put_back_to_the_one_executed_with(
     del original[b"LC_CTYPE"]
     original[b"HERDR_RUN_TEST_KEPT"] = b"original"
     original[b"HERDR_RUN_TEST_GONE"] = b"\xffback"
-    cli_module._restore_environment(original)
-    assert "LC_CTYPE" not in os.environ
-    assert os.environ["HERDR_RUN_TEST_KEPT"] == "original"
-    assert os.environb[b"HERDR_RUN_TEST_GONE"] == b"\xffback"
-    assert dict(os.environb) == original
+    try:
+        cli_module._restore_environment(original)
+        assert "LC_CTYPE" not in os.environ
+        assert os.environ["HERDR_RUN_TEST_KEPT"] == "original"
+        assert os.environb[b"HERDR_RUN_TEST_GONE"] == b"\xffback"
+        assert dict(os.environb) == original
+    finally:
+        # monkeypatch can't undo a variable that was absent when it
+        # looked, and the restore above just created this one. Left
+        # standing, its non-UTF8 value rides into every later test in
+        # the process, where a Rust child reading std::env::vars()
+        # panics on it before judging anything.
+        os.environb.pop(b"HERDR_RUN_TEST_GONE", None)
 
 
 def test_proc_strings_keep_empty_arguments_and_an_empty_environment(
