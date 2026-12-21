@@ -202,7 +202,7 @@ import sys
 sys.path.insert(0,str(Path(__file__).parent))
 import validate
 
-def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,str]], set[tuple[str,str]], bool]:
+def _cross(root: Path, records: dict[str, object], explained: set[str] | None = None) -> tuple[set[tuple[str,str,str]], set[tuple[str,str]], bool]:
     ok=True
     files=records.get("files")
     inventory={str(x.get("path")):x for x in files if isinstance(x,dict)} if isinstance(files,list) else {}
@@ -215,7 +215,7 @@ def _cross(root: Path, records: dict[str, object]) -> tuple[set[tuple[str,str,st
         if not isinstance(item,dict) or item.get("sha256")!=hashlib.sha256(path.read_bytes()).hexdigest(): ok=False; continue
     raw=records.get("cross_coverage"); expected=raw.get("expected_nodes",[]) if isinstance(raw,dict) else []
     cov=validate.cross_coverage_report(root/"cross-coverage", expected if isinstance(expected,list) else [])
-    if cov.unreadable or cov.missing: ok=False
+    if cov.unreadable or set(cov.missing) - (explained or set()): ok=False
     owed=set(cov.obligations); passed=set(cov.passed)
     if {(a,b) for a,b,_ in owed} & passed: ok=False
     return owed,passed,ok
@@ -270,7 +270,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
         unrun_known = "no_result_steps" in records and "not_launched" in records
         no_result = _string_list(records.get("no_result_steps", []))
         not_launched = _string_list(records.get("not_launched", []))
-        owed, cross_passed, cross_ok = _cross(root, records)
+        owed, cross_passed, cross_ok = _cross(root, records, set(failed_tags) | set(not_launched or []))
         raw_gaps=records.get("cross_coverage"); gaps: dict[str,object]=raw_gaps if isinstance(raw_gaps,dict) else {}
         raw_timings=records.get("case_timings"); timings: dict[str,object]=raw_timings if isinstance(raw_timings,dict) else {}
         structural = well and bool(tags) and type(records.get("exit_code")) is int and no_result is not None and not_launched is not None
