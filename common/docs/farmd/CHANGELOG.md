@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.60.2] - 2026-12-20
+
+### Fixed
+
+- A reorder's survival across a giveback now has a fixture that can fail. The fake schedd parses `priority=` from the submit file it was handed and reports it back, so a resubmission that drops the recorded value reads at the class default instead of hiding behind the record; one continuous case reorders a pinned job, gives it back, holds and reorders the new epoch, releases it without freeing the node, and gives it back again.
+
+
 ## [0.60.1] - 2026-12-20
 
 ### Fixed
