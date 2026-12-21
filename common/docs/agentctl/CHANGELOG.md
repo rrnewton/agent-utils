@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.10] - 2026-12-21
+
+### Fixed
+
+- Report Antigravity headless process signals and timeouts before classifying log diagnostics.
+
 ## [0.47.9] - 2026-12-21
 
 ### Fixed

@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **agentctl**
+- agentctl 0.47.10: report Antigravity headless process signals and timeouts before classifying log diagnostics.
 - agentctl 0.47.9: verify Antigravity headless conversation IDs from structured print results.
 - agentctl 0.47.8: allow Python Codex and agy headless starts without unsupported structured effort.
 - agentctl 0.47.7: takeover drops three needless borrows that clippy under the newer compiler refuses (#3328 headless-slot-box).

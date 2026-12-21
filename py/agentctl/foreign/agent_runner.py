@@ -631,10 +631,15 @@ def _run_agy_turn(name: str, rec: lib.AgentRecord, msg: lib.Message) -> None:
         outcome = _AgyOutcome(rc_label="0", status="idle")
         last_message = result[1]
     else:
-        raw_rc_label = "timeout" if timed_out.is_set() else str(rc)
-        if raw_rc_label == "0":
-            raw_rc_label = "invalid_result"
-        outcome = _classify_agy_outcome(raw_rc_label, "", stderr_text, turn_log_text)
+        if timed_out.is_set():
+            outcome = _AgyOutcome(rc_label="timeout", status="error")
+        elif rc < 0:
+            outcome = _AgyOutcome(rc_label=f"signal_{-rc}", status="error")
+        elif result is not None:
+            outcome = _AgyOutcome(rc_label="invalid_result", status="error")
+        else:
+            raw_rc_label = "invalid_result" if rc == 0 else str(rc)
+            outcome = _classify_agy_outcome(raw_rc_label, "", stderr_text, turn_log_text)
         last_message = ""
     if not last_message.strip() and outcome.message_if_empty:
         last_message = outcome.message_if_empty

@@ -591,6 +591,18 @@ def test_agy_refuses_a_result_for_another_session(
     assert lib.last_message_path(name).read_text() == ""
 
 
+def test_agy_signal_exit_is_not_classified_as_auth_error(
+    fake_runner_state: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    name = "signalled"
+    rec = _install_agy_agent(fake_runner_state, name)
+
+    _run_fake_agy_turn(monkeypatch, name, rec, log_text=AUTH_ERROR_LOG, returncode=-9)
+
+    assert lib.read_registry()[name].status == "error"
+    assert "rc=signal_9" in lib.transcript_path(name).read_text()
+
+
 def test_headless_completion_advances_last_turn_at(
     fake_runner_state: Path,
     monkeypatch: pytest.MonkeyPatch,
