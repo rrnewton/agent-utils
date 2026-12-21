@@ -8766,8 +8766,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// A dry run launches nothing and clears nothing, the recorded stop
     /// included. A real revive that finds the wrapper alive or blocked
     /// is an error rather than a row, as the pane path errors: restore
-    /// and `revive --all` plan first and only launch what planned as a
-    /// revive, so an `Ok` that launched nothing would be counted as a
+    /// and `revive --all` plan first and only launch what the plan
+    /// said to revive, so an `Ok` that launched nothing would count as a
     /// lane brought back.
     #[allow(clippy::too_many_arguments)]
     fn revive_headless(

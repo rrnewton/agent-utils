@@ -7,6 +7,21 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.6] - 2026-12-21
+
+### Fixed
+
+- The headless slot's comments stand alone in the published package
+  (#3328 headless-slot-box). The farm cleared 0.47.5's docstrings and
+  then met the Rust half of the same case, which held eight lines of
+  this stack's own wording. The `--claude-bin` help now says "despite
+  this flag's name", and four private explanations drop the history
+  or the other edition's name without losing their point. Where a
+  banned word is the subject itself — legacy adoption's stop guards,
+  and the test helper that wants the real interpreter rather than the
+  launcher on PATH — the note is a plain comment instead of public
+  rustdoc, because neither item is public.
+
 ## [0.47.5] - 2026-12-21
 
 ### Fixed

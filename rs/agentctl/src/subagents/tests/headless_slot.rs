@@ -13,9 +13,9 @@
 
 use super::*;
 
-/// The interpreter itself, not the `python3` on PATH: on this host that
-/// one is a launcher that forks, and these tests are about the pid the
-/// wrapper spawned being the pid that stands in the box.
+// The interpreter itself, not the `python3` on PATH: on this host that
+// one is a launcher that forks, and these tests are about the pid the
+// wrapper spawned being the pid that stands in the box.
 fn real_python() -> String {
     static PYTHON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PYTHON
