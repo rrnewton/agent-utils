@@ -3389,8 +3389,10 @@ def test_a_launcher_link_runs_its_tool_not_everything(
         "wrkviz": {"wrkviz", infra},
     }
     shared = {"dagrun", "engine-resolver", "rs-source-fingerprint"}
-    assert {e.name for e in (REPO_ROOT / "common" / "bin").iterdir()} == \
-        set(expected) | shared
+        # __pycache__ is git-ignored bytecode a parallel step may create;
+    # every other entry still has to be a named launcher.
+    assert {e.name for e in (REPO_ROOT / "common" / "bin").iterdir()
+            if e.name != "__pycache__"} == set(expected) | shared
     for name, owners in expected.items():
         groups, _b, components, _cb = validate.selection_for([f"common/bin/{name}"])
         assert set(components) == owners, name
