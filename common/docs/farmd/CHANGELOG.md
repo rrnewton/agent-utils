@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.57.1] - 2026-12-21
+
+### Fixed
+
+- Keep fractional GPU duty active for governed host jobs. A job's private duty cgroup stays inside its governed payload, separate from the governor's desktop freeze and thaw.
+
 ## [0.57.0] - 2026-12-21
 
 ### Changed

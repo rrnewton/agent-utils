@@ -4017,8 +4017,11 @@ fn execute(
         && job_is_gpu
         && !ctx.gpu_duty_disabled.load(Ordering::Acquire)
     {
-        let scope = if job_cg.is_none() && plan.host_argv.is_some() {
-            crate::policy::ScopedGpuDuty::create(&format!("{}-g{generation}", job.id))
+        let scope = if plan.host_argv.is_some() {
+            crate::policy::ScopedGpuDuty::create(
+                &format!("{}-g{generation}", job.id),
+                job_cg.as_ref().map(|cg| cg.leaf.as_path()),
+            )
         } else {
             Err(std::io::Error::other(
                 "GPU duty requires a delegated host attempt",
@@ -4054,8 +4057,14 @@ fn execute(
             let mut c = Command::new(exe);
             c.args(["__exec", "--network", &profile.network]);
             if let Some(cg) = &job_cg {
+                // Keep duty below the governor's payload leaf. The desktop
+                // can thaw the parent without undoing the job's duty pause.
+                #[cfg(target_os = "linux")]
+                let leaf = gpu_duty.as_ref().map_or(cg.leaf.as_path(), |d| d.cgroup());
+                #[cfg(not(target_os = "linux"))]
+                let leaf = &cg.leaf;
                 c.arg("--cgroup")
-                    .arg(&cg.leaf)
+                    .arg(leaf)
                     .arg("--job-cgroup")
                     .arg(&cg.root);
             } else {
@@ -4083,7 +4092,7 @@ fn execute(
         .stderr(log_file)
         .process_group(0);
     #[cfg(target_os = "linux")]
-    if let Some(duty) = &gpu_duty {
+    if let Some(duty) = gpu_duty.as_ref().filter(|_| job_cg.is_none()) {
         if let Err(err) = duty.attach_before_exec(&mut cmd) {
             disable_scoped_gpu_duty(
                 ctx,

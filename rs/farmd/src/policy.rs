@@ -786,7 +786,7 @@ pub(crate) struct ScopedGpuDuty {
 
 #[cfg(target_os = "linux")]
 impl ScopedGpuDuty {
-    pub(crate) fn create(attempt_id: &str) -> std::io::Result<Self> {
+    pub(crate) fn create(attempt_id: &str, payload: Option<&Path>) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
         let outside = || Error::new(ErrorKind::PermissionDenied, "worker must run in farm.slice");
         let slice = find_farm_slice_cgroup().ok_or_else(outside)?;
@@ -809,13 +809,27 @@ impl ScopedGpuDuty {
                 "invalid attempt identifier",
             ));
         }
-        let dir = worker.join(format!("gpu-duty-{attempt_id}"));
+        let parent = match payload {
+            Some(path) => {
+                let path = path.canonicalize()?;
+                if !path.starts_with(&slice) || path == slice {
+                    return Err(outside());
+                }
+                path
+            }
+            None => worker,
+        };
+        let dir = parent.join(format!("gpu-duty-{attempt_id}"));
         std::fs::create_dir(&dir)?;
         Ok(Self {
             dir,
             frozen: false,
             applied: false,
         })
+    }
+
+    pub(crate) fn cgroup(&self) -> &Path {
+        &self.dir
     }
 
     pub(crate) fn attach_before_exec(
