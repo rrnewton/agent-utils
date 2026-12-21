@@ -3711,3 +3711,27 @@ def test_the_containerfile_owes_its_workflow_not_the_suite() -> None:
     assert any("container-smoke" in r for r in runs)
     groups, _b, _c, _cb = validate.selection_for(["vibe-talk/Containerfile"])
     assert set(groups) == {"hygiene"}
+
+
+def test_vibe_prose_doesnt_buy_the_browser_suite(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    for path in ("vibe-talk/SETUP.md", "vibe-talk/docs/ui-rules.md",
+                 "vibe-talk/systemd/vibe-talk-local-tts.service.example"):
+        assert set(validate.selection_for([path])[0]) == {"hygiene"}, path
+    # The two files unit tests actually read.
+    assert "/README.md" in (REPO_ROOT / "vibe-talk/src/store/sqlite.rs").read_text()
+    assert "vibe-talk.example.toml" in (REPO_ROOT / "vibe-talk/src/config.rs").read_text()
+    for path in ("vibe-talk/README.md", "vibe-talk/vibe-talk.example.toml"):
+        monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
+        monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+        assert validate.main(["--base", "pinned", "--list"]) == 0
+        chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+                  if "  STEP  " in line}
+        assert "vibe-talk.test.unit" in chosen, path
+        assert not any("browser" in tag for tag in chosen), path
+    # Prompts and syntaxes are embedded, so they keep the suite.
+    for path in ("vibe-talk/prompts/voice-agent-system.txt",
+                 "vibe-talk/src/config.rs"):
+        assert "vibe-talk" in validate.selection_for([path])[0]
