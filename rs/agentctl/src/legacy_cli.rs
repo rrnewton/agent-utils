@@ -632,32 +632,31 @@ fn stop_managed<A: crate::subagents::ManagedApi + ?Sized>(
     name: &str,
     args: &Args,
 ) -> Result<Value, CliError> {
+    // The whole options first, as the main CLI builds them, so the
+    // guard judges the stop this command will actually run.
+    let mut options = StopOptions {
+        expected_token: args.expected_token.clone(),
+        recover_legacy_adoption: args.recover_legacy_adoption,
+        retire_dead_adoption: args.retire_dead_adoption,
+        retire_dead_native: args.retire_dead_native,
+        expected_record_sha256: args.expected_record_sha256.clone(),
+        skip_cloud_halt: false,
+        discard_queued_input: false,
+        keep_slot: args.keep_slot,
+    };
     let handed_over = crate::cli::guard_designated_coordinator_stop(
         manager,
         name,
         args.handover_to.as_deref(),
         args.force_coordinator,
-        args.retire_dead_adoption || args.retire_dead_native || args.recover_legacy_adoption,
-        args.keep_slot,
+        &mut options,
     )
     .map_err(|error| match error {
         crate::cli::CoordinatorStopError::Usage(message) => CliError::Usage(message),
         crate::cli::CoordinatorStopError::Agent(error) => CliError::Agent(error),
     })?;
     manager
-        .advised_stop_with_options(
-            name,
-            StopOptions {
-                expected_token: args.expected_token.clone(),
-                recover_legacy_adoption: args.recover_legacy_adoption,
-                retire_dead_adoption: args.retire_dead_adoption,
-                retire_dead_native: args.retire_dead_native,
-                expected_record_sha256: args.expected_record_sha256.clone(),
-                skip_cloud_halt: false,
-                discard_queued_input: false,
-                keep_slot: args.keep_slot,
-            },
-        )
+        .advised_stop_with_options(name, options)
         .map_err(|failure| {
             if handed_over {
                 crate::cli::note_handover_kept_after_failed_stop(name, args.handover_to.as_deref());
@@ -1213,6 +1212,24 @@ mod tests {
             Some("worker"),
             "the designation moved for a stop that never ran"
         );
+        // A wrong generation beside it (#3328 review): the guard used
+        // to preflight `--keep-slot` alone, so this one designated
+        // first and refused afterwards.
+        let args = Args {
+            handover_to: Some("coord-new".to_owned()),
+            expected_token: Some("someone-elses-generation".to_owned()),
+            ..Args::default()
+        };
+        assert!(stop_managed(&manager, "worker", &args).is_err());
+        assert_eq!(
+            manager.designated_coordinator().unwrap().as_deref(),
+            Some("worker"),
+            "the designation moved for a wrong token"
+        );
+        assert!(fixture
+            .root
+            .join("registry/agents/worker/agent.json")
+            .exists());
     }
 
     #[test]

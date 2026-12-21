@@ -3776,54 +3776,106 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ///
     /// Designating first left a taken-over, turning-over or
     /// unjudgeable old coordinator running with its designation gone,
-    /// which is the one state a handover exists to avoid. A headless
-    /// lane answers through the stop's own guards, so the two can't
-    /// drift; another lane gets the record and slot refusals its stop
-    /// makes before any side effect. A pane's live identity proof
-    /// stays with the stop itself, because it races the pane either
-    /// way and re-proving it here would only stale it. The lifecycle
-    /// lock stands for the judging and drops before the designation,
-    /// whose report rewire takes that lock itself.
+    /// which is the one state a handover exists to avoid. The judging
+    /// is [`Self::stop_preflight`]'s, and the lifecycle lock it takes
+    /// drops before the designation, whose report rewire takes that
+    /// lock itself.
     fn handover_stop_preflight(&self, old_name: &str) -> Result<StopOptions> {
         let record = self.load(old_name)?;
         // A slotted old coordinator keeps its slot (#3328): a plain
         // stop would refuse on the lane's own live harness. The slot
         // awaits a coordinator decision, as it does for any keep-slot
         // teardown.
-        let options = StopOptions {
+        let mut options = StopOptions {
             keep_slot: record.slot.as_deref().is_some_and(|slot| !slot.is_empty()),
             ..StopOptions::default()
         };
-        self.stop_preflight(old_name, &options)?;
+        options.expected_token = Some(self.stop_preflight(old_name, &options)?);
         Ok(options)
     }
 
-    /// [`Self::handover_stop_preflight`]'s judging, for a stop whose
-    /// caller already chose its options: `stop --handover-to` asks it
-    /// before it designates, for the same reason.
-    pub(crate) fn stop_preflight(&self, old_name: &str, options: &StopOptions) -> Result<()> {
+    /// Every deterministic refusal a stop with `options` can make,
+    /// judged in the stop's own order and through its own guards,
+    /// answering the generation it judged. `stop --handover-to` asks
+    /// this before it designates, on the dead-record paths too.
+    ///
+    /// It used to ask about `--keep-slot` alone, and only off those
+    /// paths (#3328 review), so a wrong `--expected-token` moved the
+    /// designation and then refused — exactly the state the preflight
+    /// exists to prevent, and deterministic rather than racy. Each
+    /// runtime now answers through the guards its retirement runs:
+    /// the headless slot plan, caller check, blocked wrapper and live
+    /// orphan; the turn runner's dead runtime under its own lock; the
+    /// cloud record's pane, endpoint and tool, resolved read-only so
+    /// nothing contacts agentcloud or persists a thing; and a dead
+    /// record's exact token, bytes and digest beside its death proof.
+    /// A pane gets the refusals its stop makes before any side effect,
+    /// the slot plan and a free archive included.
+    ///
+    /// What stays with the stop is what races it either way, or can't
+    /// be answered without doing it. A live pane's census, ownership
+    /// and identity proofs, its queued UI input and output snapshot,
+    /// and the implicit managed-dead route that census selects aren't
+    /// mirrored here; neither are the identity lock and the session
+    /// capture under it, the wrapper ask and its lock wait, the clean
+    /// slot's second judgement, the cloud halt and session archive, or
+    /// the rechecks each retirement makes at publication. Filling the
+    /// answered generation into a caller's options narrows what's
+    /// left to those races, since a replacement can't be the lane the
+    /// stop then retires.
+    ///
+    /// The lifecycle lock stands for the judging and drops before the
+    /// designation, whose report rewire takes that lock itself.
+    /// Nothing here makes the pair atomic: the lock order
+    /// `direct_reports.rs` documents is why the designation can't
+    /// stand inside this lock at all.
+    pub(crate) fn stop_preflight(&self, old_name: &str, options: &StopOptions) -> Result<String> {
         let _lock = self.lock(old_name)?;
+        self.abandon_dead_revive_for_stop(old_name)?;
         let record = self.load(old_name)?;
-        let options = options.clone();
-        if options.keep_slot && (record.adapter == turn_runner::ADAPTER || record.is_cloud()) {
-            return Err(fail(
-                "--keep-slot applies only to interactive herdr or tmux records and headless wrapper records, whose stop the slot gate covers (#3328); a turn-runner or agentcloud stop never consults wrkslots, so there is no slot judgement to set aside",
-            ));
+        Self::stop_option_guards(&record, options)?;
+        if record.adapter == turn_runner::ADAPTER {
+            let mut recovery = RecoveryAction::Doctor;
+            self.turn_runner_stop_guards(&record, options, &mut recovery)?;
+            return Ok(record.token);
         }
         if record.is_headless() {
-            self.headless_stop_guards(&record, &options)?;
-            return Ok(());
+            self.headless_stop_preflight(&record, options)?;
+            return Ok(record.token);
         }
-        if record.adapter != turn_runner::ADAPTER && !record.is_cloud() {
+        if options.retire_dead_adoption {
+            Self::dead_adoption_anchor(&record)?;
+        }
+        if options.retire_dead_native {
+            Self::dead_native_anchor(&record)?;
+        }
+        if !record.is_cloud() {
             record.supported()?;
-            if self.pending_move_destination_for_stop(&record)?.is_some() {
-                return Err(fail(format!(
-                    "refusing to stop {old_name:?}: move is incomplete"
-                )));
+            if options.skip_cloud_halt {
+                return Err(fail("--skip-cloud-halt applies only to agentcloud agents"));
             }
-            self.slot_stop_plan(old_name, &record, options.keep_slot)?;
         }
-        Ok(())
+        Self::check_stop_token(old_name, &record, options)?;
+        if record.is_cloud() {
+            self.cloud_stop_preflight(&record, options)?;
+            return Ok(record.token);
+        }
+        if self.pending_move_destination_for_stop(&record)?.is_some() {
+            return Err(fail(format!(
+                "refusing to stop {old_name:?}: move is incomplete"
+            )));
+        }
+        self.slot_stop_plan(old_name, &record, options.keep_slot)?;
+        if self.dead_record_stop_preflight(old_name, &record, options)? {
+            return Ok(record.token);
+        }
+        if options.expected_record_sha256.is_some() {
+            return Err(fail(
+                "--expected-record-sha256 requires --recover-legacy-adoption or --retire-dead-adoption",
+            ));
+        }
+        self.archive_destination(&record)?;
+        Ok(record.token)
     }
 
     /// Atomic coordinator handover (#747): judge whether the old lane can stop, verify
@@ -5346,11 +5398,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             record.args_override = None;
             let base = match record.profile.clone() {
                 Some(profile_name) => {
-                    let root = crate::profiles::configuration_root(
-                        Path::new(&record.cwd),
-                        &self.registry,
-                        false,
-                    )?;
+                    let root = self.configuration_root_for_record(&record, false)?;
                     let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
                     profiles
                         .get(&profile_name)
@@ -5429,11 +5477,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // arguments are re-derived at every relaunch).
         let profile_argv: Option<Vec<String>> = match record.profile.as_deref() {
             Some(profile_name) => {
-                let root = crate::profiles::configuration_root(
-                    Path::new(&record.cwd),
-                    &self.registry,
-                    false,
-                )?;
+                let root = self.configuration_root_for_record(&record, false)?;
                 let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
                 Some(
                     profiles
@@ -5586,11 +5630,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // with the effective effort (the record's, else the profile's).
         let effective_effort = record.reasoning_effort.is_some()
             || profile_argv.is_some() && record.profile.is_some() && {
-                let root = crate::profiles::configuration_root(
-                    Path::new(&record.cwd),
-                    &self.registry,
-                    false,
-                )?;
+                let root = self.configuration_root_for_record(&record, false)?;
                 let (_, profiles) = crate::profiles::load_profiles(&root, true)?;
                 record
                     .profile

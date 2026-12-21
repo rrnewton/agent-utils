@@ -2582,16 +2582,33 @@ fn fresh_selector(harness: &str, arguments: Vec<String>, session: &str) -> Resul
 /// The project's configured wrkslots, unless `AGENTCTL_WRKSLOTS_BIN` already names one:
 /// the `wrkslots` key of profiles.json, else the team folder's `bin/wrkslots` (#742).
 /// PATH is never consulted: a non-login shell's PATH silently hung restore for 300 s.
+///
+/// A nonempty variable blocks this entirely, even one that resolves to
+/// nothing. A bare `AGENTCTL_WRKSLOTS_BIN=wrkslots` is a caller naming a
+/// slot manager agentctl won't look up, and answering with the team's
+/// copy instead would run a manager nobody asked for while the warning
+/// claimed the variable was ignored.
 pub(super) fn configured_wrkslots(registry: &Path) -> Result<Option<PathBuf>> {
     if std::env::var_os(WRKSLOTS_BIN_ENV).is_some_and(|value| !value.is_empty()) {
         return Ok(None);
     }
     if let Some(configured) = crate::profiles::wrkslots_for_registry(registry)? {
-        return Ok(Some(PathBuf::from(configured)));
+        // profiles.json already requires an absolute path, so the
+        // directory goes unused; the spelling still comes back through
+        // the one helper, with `.` dropped and `..` kept.
+        return Ok(Some(crate::units::absolute_from(
+            Path::new("/"),
+            Path::new(&configured),
+        )));
     }
+    // The team folder is only as absolute as the registry it came from,
+    // and a registry is routinely spelled `.agentctl`. The slot manager
+    // runs in the project directory, so a `bin/wrkslots` judged there
+    // names the project's copy rather than the team's.
     let team = registry
         .parent()
-        .map(|root| root.join("bin").join("wrkslots"));
+        .map(|root| root.join("bin").join("wrkslots"))
+        .and_then(|candidate| crate::units::absolute_from_current_dir(&candidate));
     Ok(team.filter(|candidate| fs::metadata(candidate).is_ok_and(|metadata| metadata.is_file())))
 }
 
@@ -3086,7 +3103,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         extras.drain(..effort.len());
         if let Some(profile_name) = record.profile.as_deref() {
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             let profile = profiles
                 .get(profile_name)
@@ -3131,7 +3148,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // on a policy relaunch (a spec relaunch already replays the
         // rendered arguments from the record).
         if let Some(profile_name) = record.profile.as_deref() {
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             if profiles
                 .get(profile_name)
@@ -3146,7 +3163,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         // Strict-MCP rendering (#2558): from the current profile, never doubled.
         if let Some(profile_name) = record.profile.as_deref() {
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             if let Some(path) = profiles
                 .get(profile_name)
@@ -3242,7 +3259,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "recorded environment cannot be replayed safely without its launch profile",
                 ));
             };
-            let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+            let root = self.configuration_root_for_record(record, false)?;
             let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
             let profile = profiles
                 .get(profile_name)
@@ -3316,11 +3333,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             crate::profiles::require_permission_bypass(&label, &record.harness, &arguments)?;
         }
         {
-            let (registry_required, selected, profiles) = crate::profiles::required_env_for_launch(
-                &cwd,
-                &self.registry,
-                record.profile.as_deref(),
-            )?;
+            let root = self.configuration_root_for_record(record, true)?;
+            let (registry_required, selected, profiles) =
+                crate::profiles::required_env_at(&root, record.profile.as_deref())?;
             crate::profiles::check_required_env(
                 &record.harness,
                 &crate::profiles::effective_environment(&options.environment),
@@ -3387,6 +3402,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 executable: slot_executable,
                 write_sandbox: false,
                 checkout_alias: None,
+                derived_slot_path: None,
             })
         } else {
             None
@@ -4377,11 +4393,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if !crate::client::muse_hooks_trust_dialog(&screen) {
             return Ok(());
         }
-        let (decision, source) = crate::profiles::hooks_trust_policy(
-            std::path::Path::new(&candidate.cwd),
-            &self.registry,
-            candidate.profile.as_deref(),
-        )?;
+        let (decision, source) = self.hooks_trust_policy_for(candidate)?;
         let Some(count) = self.client.answer_hooks_trust_dialog(pane, &decision)? else {
             return Err(fail(format!(
                 "revive candidate {}'s hooks dialog changed before it could be answered; nothing was confirmed",
@@ -5208,6 +5220,54 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // token or a pending pane journal now refuses before the rename,
         // and a dry run says the same thing the real one would.
         if stored.is_headless() {
+            // The checks the live revive makes first, made here too,
+            // because this path now renames and launches itself rather
+            // than handing a restored record to `revive` afterwards.
+            name(agent_name)?;
+            if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
+                return Err(fail("startup timeout must be between 0 and 300 seconds"));
+            }
+            if expected_token.is_some_and(|value| !expected_token_valid(value)) {
+                return Err(fail("expected-token is invalid"));
+            }
+            agent::validate_private_directory(&self.registry, "agent registry", false)?;
+            // A real revive takes the lifecycle lock before it judges
+            // anything (#3328 review), and keeps it through the rename
+            // and into the launch. Judging first left a window in which
+            // a start, a stop or the same archived revive could put a
+            // live record back under this name, and the rename would
+            // then land on top of whatever they made. A dry run takes
+            // no lock, as the live plan doesn't: it says what the real
+            // one would judge, without making anybody wait for it.
+            let held = if dry_run {
+                None
+            } else {
+                let lock = self.lock(agent_name)?;
+                if self.read_record(agent_name).is_ok() {
+                    // Somebody restored or started this name while the
+                    // lock was waited for, so the live record wins, as
+                    // it does at the top of this function.
+                    drop(lock);
+                    return self.revive(agent_name, dry_run, expected_token, startup_timeout);
+                }
+                self.refuse_live_alias(agent_name)?;
+                Some(lock)
+            };
+            // Read where it sits again under the lock: the copy above
+            // only settled which branch this is, and an archive another
+            // operation rewrote meanwhile must be judged as it stands.
+            let stored = if held.is_some() {
+                let stored = read_record_at(&archived, agent_name)?.1;
+                if !stored.is_headless() {
+                    return Err(fail(format!(
+                        "archived agent {agent_name:?} changed meanwhile; run the revive again"
+                    )));
+                }
+                refuse_session_disagreement(&stored, "revive")?;
+                stored
+            } else {
+                stored
+            };
             if expected_token.is_some_and(|value| !token_matches(value, &stored.token)) {
                 return Err(fail("agent was replaced before revive"));
             }
@@ -5246,6 +5306,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "detail": "archived headless record would be restored and its wrapper relaunched in place"}),
                 );
             }
+            // The rename, the running mark and the launch all happen
+            // under the lock the judgement was made under, and the
+            // live revive judges the restored record once more before
+            // it launches, so nothing here trusts a stale directory.
+            let destination = self.directory(agent_name)?;
+            fs::rename(&archived, &destination).map_err(|e| fail(e.to_string()))?;
+            let mut record = self.read_record(agent_name)?;
+            record.lifecycle = "running".to_owned();
+            self.save(&record)?;
+            // Reviving an archived record is an explicit start: a stop
+            // recorded before the retire that archived it must not make
+            // the revived wrapper exit at once (#2695).
+            crate::headless::control::clear_stop_marker(&destination)
+                .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
+            return self.revive_headless(
+                agent_name,
+                false,
+                expected_token,
+                false,
+                None,
+                false,
+                held,
+            );
         }
         if dry_run {
             return Ok(
@@ -5703,9 +5786,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         profile_name: &str,
         distinct: bool,
     ) -> Result<crate::profiles::LaunchProfile> {
-        let cwd = fs::canonicalize(&record.cwd)
+        fs::canonicalize(&record.cwd)
             .map_err(|_| fail("recorded starting directory is unavailable"))?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let root = self.configuration_root_for_record(record, false)?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
         let profile = profiles
             .get(profile_name)
@@ -8592,33 +8675,36 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }))
     }
 
-    /// Whether `agent_name` is provably back, asked of the runtime it
-    /// has and nothing else (#3328).
+    /// The live harness of `agent_name`, asked of the runtime it has
+    /// and nothing else (#3328 review).
     ///
-    /// Restore needs this for a lane its slot bind check refused before
-    /// any plan ran: a full dry-run plan would preflight a dead lane,
-    /// slot manager included, to answer a question about life alone.
-    /// A pending journal proves nothing either way, since the plan for
+    /// Restore needs a pid rather than a yes, because only a harness
+    /// that already owns its slot can retire a reboot hold. A wrapper
+    /// sitting in harness backoff answers its socket fine while naming
+    /// no child, so reading `Alive` alone dropped the hold on a lane
+    /// that wasn't back in its slot at all. A full dry-run plan is
+    /// still the wrong tool here: it would preflight a dead lane, slot
+    /// manager included, to answer a question about life alone. A
+    /// pending journal proves nothing either way, since the plan for
     /// that lane isn't an alive skip.
-    pub(crate) fn lane_provably_alive(&self, agent_name: &str) -> bool {
-        let Ok(record) = self.read_record(agent_name) else {
-            return false;
-        };
+    pub(crate) fn live_harness_pid(&self, agent_name: &str) -> Option<u64> {
+        let record = self.read_record(agent_name).ok()?;
         if record.lifecycle != "running"
             || !journals(&self.registry)
                 .is_ok_and(|all| !all.iter().any(|journal| journal.name == agent_name))
         {
-            return false;
+            return None;
         }
         if record.is_headless() {
-            self.directory(agent_name).is_ok_and(|directory| {
-                matches!(
-                    Self::judged_wrapper_state(&record, &directory),
-                    super::headless::WrapperState::Alive(_)
-                )
-            })
+            let directory = self.directory(agent_name).ok()?;
+            match Self::judged_wrapper_state(&record, &directory) {
+                super::headless::WrapperState::Alive(answer) => answer["harness_pid"].as_u64(),
+                _ => None,
+            }
+        } else if self.revive_liveness(&record) == ProcessLiveness::Alive {
+            Self::liveness_identity(&record).map(|identity| identity.pid)
         } else {
-            self.revive_liveness(&record) == ProcessLiveness::Alive
+            None
         }
     }
 
@@ -8676,6 +8762,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         abandon_candidate: bool,
         planned: Option<&str>,
         own_journal: bool,
+        // The lifecycle lock an archived revive already holds across
+        // its judgement and rename, when it holds one. A live revive
+        // passes `None` and takes the lock at its own judgement.
+        held: Option<LifecycleLock>,
     ) -> Result<Value> {
         use super::headless::WrapperState;
         let record = self.read_record(agent_name)?;
@@ -8744,14 +8834,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 },
             );
         }
-        // Judged under the lifecycle lock, then launched without it, as
-        // a headless start launches: the wrapper's spawn hook takes
-        // that lock to pin its harness, and holding it through the
-        // launch would make every revive wait out the hook's grace
-        // before the socket could answer. Two revives racing past this
-        // point meet at `headless.lock`, where one wrapper serves and
-        // the other exits by name.
-        let lock = self.lock(agent_name)?;
+        // Judged under the lifecycle lock, and the lock goes into the
+        // launch (#3328 review). This used to drop it here, on the
+        // claim that two revives would meet at `headless.lock`. They
+        // don't: the systemd path writes the unit, reloads, enables
+        // and then restarts unconditionally, so the slower of two
+        // revives that both judged the lane dead could restart a
+        // wrapper that had already drained a queue item into a turn,
+        // and a stop-plus-start could replace the generation in the
+        // same window. The socket wait gives the lock back as soon as
+        // somebody holds `headless.lock`, which is early enough for
+        // the spawn hook's five-second grace in the ordinary case and
+        // still leaves its retry loop to cover a slow probe.
+        let lock = match held {
+            Some(lock) => lock,
+            None => self.lock(agent_name)?,
+        };
         let record = self.read_record(agent_name)?;
         if !record.is_headless()
             || expected_token.is_some_and(|value| !token_matches(value, &record.token))
@@ -8775,8 +8873,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let token = record.token.clone();
         let slot = record.slot.clone();
-        drop(lock);
-        let launched = self.launch_wrapper(agent_name)?;
+        let launched = self.launch_wrapper(agent_name, lock)?;
         let record = self.read_record(agent_name)?;
         if record.token != token || !record.is_headless() {
             return Err(fail(
@@ -8842,6 +8939,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 abandon_candidate,
                 planned,
                 own_journal,
+                None,
             );
         }
         let pending = journals(&self.registry)?
@@ -10326,9 +10424,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.name
             ))
         })?;
-        let cwd = fs::canonicalize(&record.cwd)
+        fs::canonicalize(&record.cwd)
             .map_err(|_| fail("recorded starting directory is unavailable"))?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let root = self.configuration_root_for_record(record, false)?;
         let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
         let profile = profiles.get(profile_name).ok_or_else(|| {
             fail(format!(
@@ -10810,8 +10908,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .profile
             .as_deref()
             .ok_or(ManifestProfileState::Absent)?;
-        let cwd = fs::canonicalize(&record.cwd).map_err(|_| ManifestProfileState::Unreadable)?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)
+        fs::canonicalize(&record.cwd).map_err(|_| ManifestProfileState::Unreadable)?;
+        let root = self
+            .configuration_root_for_record(record, false)
             .map_err(|_| ManifestProfileState::Unreadable)?;
         let (_, mut profiles) = crate::profiles::load_profiles(&root, false)
             .map_err(|_| ManifestProfileState::Unreadable)?;
@@ -11085,6 +11184,7 @@ mod discovery_tests {
             former_names: vec![],
             native_session: None,
             profile: None,
+            configuration_root: None,
             slot: None,
             slot_project: None,
             slot_isolation: None,

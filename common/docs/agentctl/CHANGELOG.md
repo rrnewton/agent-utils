@@ -7,6 +7,59 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-21
+
+### Fixed
+
+- The headless slot's proof now decides everything that runs inside it
+  (#3328 headless-slot-box, review fixes). Start settles the profile
+  file before the slot moves the lane and records that configuration
+  root, refusing a file inside the slot, so a planted
+  `.agentctl/profiles.json` changes nothing and start and restart read
+  one file; `run-headless` refuses profile environment outright, since
+  the child it would land on is the slot manager outside the box, and
+  the wrapper sets `AGENTCTL_AGENT` last. A wrapper or takeover holder
+  run by hand inside a mount view refuses before it writes anything,
+  as a detached launch already did, because a cgroup lane would
+  otherwise keep the caller's view with every slot writable.
+- A relaunch doesn't depend on the shell that asked for it. Start
+  records a shell-only `wrkslots_bin` (a configured one stays
+  unpinned), takeover carries the proved manager into its pane, and a
+  revive, turnover or handback keeps a proved unit's environment and
+  harness pin instead of taking a timer's stripped environment, while
+  a fresh start still rewrites the unit whole. Every launch holds the
+  lifecycle lock until the wrapper holds `headless.lock`, so two
+  revives can't restart each other's wrapper.
+- Restore, handover and stop judge before they move anything. A reboot
+  hold goes only when the live harness owns the verified slot on a
+  fresh row, so a wrapper in backoff keeps its protection and an
+  operator's hold is never the one dropped; `stop --handover-to`
+  preflights the whole stop, token and digest included, before the
+  designation moves; and a keep-slot stop refuses beside a live
+  orphan harness rather than archiving a record nothing names.
+- `-C` and slots agree about where a command stands. A profile's
+  `write_sandbox` derives the slot from the canonicalised `--cwd`,
+  subdirectory and `-C` spellings included, and the manager has to
+  keep that slot at the very directory the name came from. A relative
+  `AGENTCTL_WRKSLOTS_BIN` means what it meant to the shell that set it,
+  the Rust edition ignores a bare name with a warning rather than
+  consulting `PATH`, and a headless unit takes `PATH` and the rest
+  absolute. The live drill refuses a unit it didn't create and counts
+  a refused write only as EROFS, never as a missing directory's errno.
+
+### Changed
+
+- **Breaking** (minor below 1.0): a slotted headless lane carries
+  `agentctl-headless/v2-slot`, so a build from before headless slots
+  refuses it as having no valid session instead of running its harness
+  unboxed; a lane started before the stamp keeps v1 until a current
+  build writes its record, so refresh the units to a current agentctl
+  first during a rollback, and only then start slotted lanes. A
+  headless profile carrying environment entries now refuses on
+  relaunch too, not only at start, and Pi under userns refuses by name
+  — the box doesn't share `~/.pi`, so its sessions wouldn't be there
+  for resume or delivery recovery, and cgroup is its form.
+
 ## [0.46.0] - 2026-12-21
 
 ### Added

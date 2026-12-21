@@ -2153,14 +2153,22 @@ pub(crate) fn child_environment(
     // RUSTC_WRAPPER/KACHE_* unconditionally -- kache off, storeless,
     // daemon inactive, no cache root and coordinator boxes included
     // -- then set exactly the configured values when kache is
-    // active. settings.env below is applied last, so
-    // configuration.sandbox.env (and a per-run --env, merged into
-    // it) may still re-add a wrapper deliberately; inheritance
-    // alone may not. WRKSLOTS_BUCK_OUT_ROOT (#2973) is
-    // wrkslots-owned the same way: an inherited one is another
-    // box's root, so drop it too and set only this slot's.
+    // active. The build-cache roots are wrkslots-owned the same way
+    // (WRKSLOTS_BUCK_OUT_ROOT in #2973, the other two in #3328): an
+    // inherited one is another slot's root, and a box whose slot has
+    // no root of its own would otherwise build straight into it, so
+    // drop all three and set only this slot's. settings.env below is
+    // applied last, so configuration.sandbox.env (and a per-run
+    // --env, merged into it) may still re-add any of them
+    // deliberately; inheritance alone may not.
     environment.retain(|(name, _)| {
-        name != "RUSTC_WRAPPER" && name != "WRKSLOTS_BUCK_OUT_ROOT" && !name.starts_with("KACHE_")
+        !matches!(
+            name.as_str(),
+            "RUSTC_WRAPPER"
+                | "WRKSLOTS_BUILD_CACHE_ROOT"
+                | "CARGO_TARGET_DIR"
+                | "WRKSLOTS_BUCK_OUT_ROOT"
+        ) && !name.starts_with("KACHE_")
     });
     if !view.coordinator {
         if let Some(root) = &view.build_cache_root {
@@ -2655,9 +2663,9 @@ view = sandbox.SlotView(slot="box-a" if coordinator else "slot-a", slot_type="bo
 isolation = "cgroup" if case == "slot-cgroup" else "userns"
 env = {"EXTRA": "~/x"}
 if case == "kache-deliberate":
-    env |= {"KACHE_CACHE_DIR": "/deliberate", "RUSTC_WRAPPER": "my-wrapper", "WRKSLOTS_BUCK_OUT_ROOT": "/deliberate-buck-out"}
+    env |= {"KACHE_CACHE_DIR": "/deliberate", "RUSTC_WRAPPER": "my-wrapper", "WRKSLOTS_BUCK_OUT_ROOT": "/deliberate-buck-out", "WRKSLOTS_BUILD_CACHE_ROOT": "/deliberate-cache", "CARGO_TARGET_DIR": "/deliberate-cargo"}
 settings = sandbox.settings_from_obj({"isolation": isolation, "env": env})
-environ = {"HOME": str(base / "home"), "PATH": "/usr/bin", "INVOCATION_ID": "x", "TMPDIR": "/host-tmp", "WRKSLOTS_BOX": "old", "WRKSLOTS_SLOT": "old", "RUSTC_WRAPPER": "/stale/kache", "KACHE_CACHE_DIR": "/stale/store", "KACHE_CONFIG": "/stale/store/kache.toml", "KACHE_RUSTC_PATH_NORMALIZE": "1", "KACHE_SOME_FUTURE_KNOB": "1", "WRKSLOTS_BUCK_OUT_ROOT": "/stale/buck-out", "KEEP": "yes"}
+environ = {"HOME": str(base / "home"), "PATH": "/usr/bin", "INVOCATION_ID": "x", "TMPDIR": "/host-tmp", "WRKSLOTS_BOX": "old", "WRKSLOTS_SLOT": "old", "RUSTC_WRAPPER": "/stale/kache", "KACHE_CACHE_DIR": "/stale/store", "KACHE_CONFIG": "/stale/store/kache.toml", "KACHE_RUSTC_PATH_NORMALIZE": "1", "KACHE_SOME_FUTURE_KNOB": "1", "WRKSLOTS_BUCK_OUT_ROOT": "/stale/buck-out", "WRKSLOTS_BUILD_CACHE_ROOT": "/stale/cache", "CARGO_TARGET_DIR": "/stale/cache/cargo", "KEEP": "yes"}
 result = sandbox.child_environment(view, settings, environ)
 sys.stdout.write(json.dumps(list(result.items())) + "\n")
 "####;
@@ -2735,7 +2743,9 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 "env": if case == "kache-deliberate" {
                     json!({"EXTRA": "~/x", "KACHE_CACHE_DIR": "/deliberate",
                            "RUSTC_WRAPPER": "my-wrapper",
-                           "WRKSLOTS_BUCK_OUT_ROOT": "/deliberate-buck-out"})
+                           "WRKSLOTS_BUCK_OUT_ROOT": "/deliberate-buck-out",
+                           "WRKSLOTS_BUILD_CACHE_ROOT": "/deliberate-cache",
+                           "CARGO_TARGET_DIR": "/deliberate-cargo"})
                 } else {
                     json!({"EXTRA": "~/x"})
                 }
@@ -2754,6 +2764,8 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 ("KACHE_RUSTC_PATH_NORMALIZE", "1".to_string()),
                 ("KACHE_SOME_FUTURE_KNOB", "1".to_string()),
                 ("WRKSLOTS_BUCK_OUT_ROOT", "/stale/buck-out".to_string()),
+                ("WRKSLOTS_BUILD_CACHE_ROOT", "/stale/cache".to_string()),
+                ("CARGO_TARGET_DIR", "/stale/cache/cargo".to_string()),
                 ("KEEP", "yes".to_string()),
             ]
             .iter()
@@ -2814,6 +2826,31 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 expected_buck_out,
                 "case {case}"
             );
+            // #3328, the other two roots the same way: this slot's
+            // when it has one, absent with no root and in coordinator
+            // boxes, and settings.env may still name either on
+            // purpose. A slot with none of its own must never build
+            // into the stale root every case starts from.
+            let cache_root = root.join("targets/slot-a");
+            let cache_text = cache_root.to_string_lossy().into_owned();
+            let cargo_text = cache_root.join("cargo").to_string_lossy().into_owned();
+            let expected_roots: Vec<(&str, &str)> = match case {
+                "kache-store" | "kache-storeless" => vec![
+                    ("CARGO_TARGET_DIR", &cargo_text),
+                    ("WRKSLOTS_BUILD_CACHE_ROOT", &cache_text),
+                ],
+                "kache-deliberate" => vec![
+                    ("CARGO_TARGET_DIR", "/deliberate-cargo"),
+                    ("WRKSLOTS_BUILD_CACHE_ROOT", "/deliberate-cache"),
+                ],
+                _ => Vec::new(),
+            };
+            let roots: Vec<(&str, &str)> = ours
+                .iter()
+                .filter(|(key, _)| key == "CARGO_TARGET_DIR" || key == "WRKSLOTS_BUILD_CACHE_ROOT")
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            assert_eq!(roots, expected_roots, "case {case}");
             let ours_text = format!(
                 "[{}]",
                 ours.iter()

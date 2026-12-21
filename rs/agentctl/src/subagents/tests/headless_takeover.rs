@@ -843,7 +843,7 @@ fn a_takeover_holder_boxes_its_interactive_child_and_binds_it_as_the_owner() {
         slot.slot_path.display().to_string(),
         claude.display().to_string(),
     );
-    assert_eq!(calls.len(), 6, "{calls:?}");
+    assert_eq!(calls.len(), 7, "{calls:?}");
     assert_eq!(
         calls[1],
         words(&[
@@ -934,6 +934,9 @@ fn a_takeover_holder_boxes_its_interactive_child_and_binds_it_as_the_owner() {
             "7",
         ])
     );
+    // The bind judged the hold on a fresh row (#3328 review), which
+    // is the same status again rather than a second transfer.
+    assert_eq!(calls[6], calls[4]);
     // The child really stood in the box, in the group the holder made for it: the fake's
     // exec kept both, as a real run's does, and the transfer named that live process.
     assert_eq!(child["pgid"], child["pid"], "{child}");
@@ -1159,4 +1162,165 @@ fn a_gone_slot_refuses_handback_before_the_interactive_session_ends() {
     let record = manager.load("lead").unwrap();
     assert_eq!(record.extra["headless"]["takeover"]["state"], "interactive");
     reap(vec![writer]);
+}
+
+#[test]
+fn a_holder_in_a_mount_view_refuses_before_it_asks_the_slot_manager() {
+    // #3328 review: Herdr starts the tab outside a box in the ordinary
+    // case, but a holder run by hand from inside one stands exactly
+    // where a hand-run wrapper stands. A cgroup lane's human-driven
+    // session would keep the caller's view, with every slot writable,
+    // so the holder refuses after the lock and before the proof, and
+    // the mark says why. Proving the slot from a coordinator box stays
+    // allowed, which is why the guard isn't in the proof.
+    let fixture = Fixture::new();
+    let slot = TakeoverSlot::new(&fixture);
+    let mut manager = slotted_lane(&fixture, &slot);
+    manager.revive_wrkslots_executable = Some(slot.script.clone());
+    let recorded = slot_fields(&manager.load("lead").unwrap());
+    let (claude, log) = fake_interactive(&fixture, None);
+    mark_taken_over(&manager);
+    let calls = slot.calls().len();
+
+    let error = manager
+        .run_takeover_hold_from_box(
+            "lead",
+            "t-1",
+            Some(&claude),
+            Some(crate::relay::BoxKind::Coordinator),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("mount view"), "{error}");
+    assert!(error.contains("handback lead"), "{error}");
+    assert!(
+        !log.exists(),
+        "an interactive child stood in the caller's view"
+    );
+    assert_eq!(slot.calls().len(), calls, "the slot manager was asked");
+    let record = manager.load("lead").unwrap();
+    assert_eq!(slot_fields(&record), recorded);
+    assert_eq!(record.extra["headless"]["takeover"]["state"], "failed");
+    assert!(
+        record.extra["headless"]["takeover"]["cause"]
+            .as_str()
+            .unwrap()
+            .contains("mount view"),
+        "{record:?}"
+    );
+    let directory = manager.directory("lead").unwrap();
+    assert!(
+        wrapper::try_lock(&directory).unwrap().is_some(),
+        "the holder kept the lock it refused under"
+    );
+    assert!(
+        !events::directory(&directory).exists(),
+        "a refused holder opened a generation"
+    );
+}
+#[test]
+fn a_holder_finds_a_shell_only_slot_manager_in_the_record() {
+    // #3328 review: the holder runs in a Herdr pane that shares
+    // neither the starting shell's variable nor its directory. This
+    // child has no `AGENTCTL_WRKSLOTS_BIN`, the team folder has no
+    // copy, and the record's pin is the only way to the manager.
+    if !holder_child("a_holder_finds_a_shell_only_slot_manager_in_the_record") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut slot = TakeoverSlot::new(&fixture);
+    let shell = fixture.root.join("shell-only");
+    fs::create_dir_all(&shell).unwrap();
+    let script = shell.join("wrkslots");
+    fs::rename(&slot.script, &script).unwrap();
+    slot.script = script.clone();
+    let manager = slotted_lane(&fixture, &slot);
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["wrkslots_bin"],
+        json!(script.display().to_string())
+    );
+    let (claude, log) = fake_interactive(&fixture, None);
+    mark_taken_over(&manager);
+    assert_eq!(
+        manager
+            .run_takeover_hold("lead", "t-1", Some(&claude))
+            .unwrap(),
+        7
+    );
+    let child: Value = serde_json::from_slice(&fs::read(&log).unwrap()).unwrap();
+    assert_eq!(child["slot"], "lane1", "{child}");
+    assert_eq!(child["sandbox"], "cgroup", "{child}");
+}
+
+#[test]
+fn a_takeover_pane_gets_the_manager_that_proved_the_slot() {
+    // #3328 review: takeover proved the slot in the caller and then
+    // gave the pane only a name, so the holder had to resolve the
+    // manager again after the lane was already dismantled. A
+    // configured manager travels too, which is the case here: start
+    // pinned nothing, and the proof's answer is what the pane gets.
+    if !holder_child("a_takeover_pane_gets_the_manager_that_proved_the_slot") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let slot = TakeoverSlot::new(&fixture);
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &slot.project,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                slot: Some(SlotLaunch {
+                    slot: "lane1".to_owned(),
+                    project: Some(slot.project.clone()),
+                    ..SlotLaunch::default()
+                }),
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let record = manager.load("lead").unwrap();
+    assert!(
+        record.extra["headless"].get("wrkslots_bin").is_none(),
+        "{record:?}"
+    );
+    // A transcript in this child's own config directory, never the
+    // developer's: the child is the only process this can touch.
+    let config = fixture.root.join("claude-config");
+    std::env::set_var("CLAUDE_CONFIG_DIR", &config);
+    let transcript = crate::headless::claude::transcript_path(
+        Path::new(&record.cwd),
+        &record.headless_session().unwrap(),
+        &config,
+    );
+    fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    fs::write(&transcript, "{}\n").unwrap();
+
+    let options = TakeoverOptions {
+        workspace: Some("w9".to_owned()),
+        interrupt: false,
+        wait: Duration::from_secs(1),
+        claude_bin: None,
+    };
+    // The Fake creates the tab and records its environment, and its
+    // pane command is unavailable, so the takeover stops there with
+    // the environment already proved.
+    let error = manager
+        .takeover_headless("lead", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("did not start its holder"), "{error}");
+    let environments = fixture.client.environments.lock().unwrap();
+    assert_eq!(environments.len(), 1, "{environments:?}");
+    assert!(
+        environments[0].contains(&format!("AGENTCTL_WRKSLOTS_BIN={}", slot.script.display())),
+        "{environments:?}"
+    );
+    assert!(
+        environments[0].contains(&"AGENTCTL_AGENT=lead".to_owned()),
+        "{environments:?}"
+    );
 }
