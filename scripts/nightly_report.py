@@ -284,7 +284,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
         participating = bool(owed or cross_passed or records.get("files") or records.get("cross_coverage") or (root/"cross-coverage").is_dir())
         bound = (cross_ok and isinstance(commit,str) and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
             and records.get("commit")==commit and records.get("dirty") is False) if participating and commit is not None else True
-        well = structural and (cross_ok or records.get("verdict")=="failed") and bound and (records.get("verdict")!="partial" or partial_clean)
+        well = structural and cross_ok and bound and (records.get("verdict")!="partial" or partial_clean)
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -380,7 +380,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
         "red_by_namespace": by_namespace,
         "measured": measured,
         "unmeasured_lanes": [lane["name"] for lane in lanes
-                             if not measured],
+                             if not measured and not (lane["well"] and lane["complete"])],
         "comparable": comparable,
         "comparison_reason": reason,
         # Intersected per step: a step that wasn't planned tonight didn't
