@@ -2088,6 +2088,8 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
     unreadable = 0
     recorded_nodes: set[str] = set()
     by_kind: dict[str, int] = {}
+    obligations: list[tuple[str,str,str]]=[]
+    passed: list[tuple[str,str]]=[]
     # Read every record first: a live-scope record can measure a skip listed in a record read
     # before it. Each entry is a readable record or the line describing one that is not, kept in
     # file order so the summary lists them in that order.
@@ -2146,6 +2148,14 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
                 f"  {where} ({tool}): {len(left_to_live)} {LIVE_SCOPE_KIND} skip(s) counted "
                 f"once, in the live-scope record that skipped them too: {', '.join(left_to_live)}"
             )
+        bad = (not isinstance(value.get("tool"),str) or not value["tool"] or value.get("verdict") not in ("OK","PARTIAL","FAILED","INCOMPLETE")
+            or ("passed" in value and (not isinstance(value["passed"],list) or any(not isinstance(x,str) for x in value["passed"])))
+            or any(not isinstance(x,dict) or not isinstance(x.get("label"),str) or x.get("kind") not in CROSS_SKIP_KINDS for x in skipped))
+        if bad:
+            unreadable += 1; lines.append(f"  malformed cross coverage record {where}: {value!r}")
+        elif value.get("verdict") in ("OK","PARTIAL"):
+            raw_passed=value.get("passed",[]); passed += [(tool,x) for x in raw_passed if isinstance(x,str)] if isinstance(raw_passed,list) else []
+            obligations += [(tool,x["label"],x["kind"]) for x in skipped]
         if not skipped:
             continue
         labels: list[str] = []
@@ -2165,23 +2175,6 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
             f"check(s) ran; {len(skipped)} skipped [{_kind_counts(kinds)}]: "
             f"{', '.join(labels)}"
         )
-    obligations=[]
-    passed=[]
-    if skipped_total != sum(1 for v in entries if isinstance(v,dict) for _ in []): pass
-    for value in entries:
-        if not isinstance(value,dict): continue
-        tool=str(value.get("tool"))
-        if value.get("verdict") in ("OK","PARTIAL") and isinstance(value.get("passed"),list):
-            passed += [(tool,x) for x in value["passed"] if isinstance(x,str)]
-    # Skips after live-scope subtraction are recomputed from lines' source records.
-    for value in entries:
-        if not isinstance(value,dict): continue
-        tool=str(value.get("tool"))
-        for item in value.get("skipped",[]) if isinstance(value.get("skipped"),list) else []:
-            if isinstance(item,dict) and isinstance(item.get("label"),str) and isinstance(item.get("kind"),str):
-                if item["kind"]==LIVE_SCOPE_KIND and value.get("only_kind")!=LIVE_SCOPE_KIND and (tool,item["label"]) in measured: continue
-                obligations.append((tool,item["label"],item["kind"]))
-    if any(not isinstance(v.get("tool"),str) or ("passed" in v and (not isinstance(v["passed"],list) or any(not isinstance(x,str) for x in v["passed"]))) for v in entries if isinstance(v,dict)) or len(obligations) < skipped_total or any(k not in CROSS_SKIP_KINDS for _,_,k in obligations): unreadable += 1
     missing = [node for node in expected_nodes if node not in recorded_nodes]
     for node in missing:
         lines.append(
