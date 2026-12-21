@@ -566,16 +566,14 @@ fn submit<A: ManagedApi + ?Sized>(
     if line == "/quit" {
         return true;
     }
-    if line == "/interrupt" || line.starts_with("/interrupt ") {
-        if !shared.interrupt {
-            if line.len() > "/interrupt".len() {
-                restore_buffer(shared, &line);
-            }
-            shared.print_line(
-                "this lane takes no interrupt: its harness stream has no interrupt command, so stopping the lane is the route",
-            );
-            return false;
+    if (line == "/interrupt" || line.starts_with("/interrupt ")) && !shared.interrupt {
+        if line.len() > "/interrupt".len() {
+            restore_buffer(shared, &line);
         }
+        shared.print_line(
+            "this lane takes no interrupt: its harness stream has no interrupt command, so stopping the lane is the route",
+        );
+        return false;
     }
     if line == "/interrupt" {
         send_interrupt(socket, shared, None, user, tty);

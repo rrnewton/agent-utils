@@ -184,7 +184,11 @@ def test_harness_wrapper_repair_is_rust_only_by_name(tmp_path: Path) -> None:
     Rust answers the viewer schema (here `no-viewer`, exit 1, with no
     Herdr call to make); Python, which has no such record or viewer
     proof, refuses that record class by name instead of calling its
-    adapter unsupported or demanding a turn runner.
+    adapter unsupported or demanding a turn-runner session. Its
+    refusal names the boundary it stops at, though (#1233
+    headless-codex): this edition's headless mode is the turn-runner,
+    its Codex included, and only registry scans, doctor and the
+    session census still read a wrapper record here.
     """
     registries = []
     for label in ("py-copy", "rs-copy"):
@@ -213,7 +217,15 @@ def test_harness_wrapper_repair_is_rust_only_by_name(tmp_path: Path) -> None:
     assert python_result.returncode != 0
     assert "harness-wrapper record is implemented only by the Rust edition" in python_result.stderr
     assert "unsupported runtime adapter" not in python_result.stderr
-    assert "turn-runner" not in python_result.stderr
+    # The boundary sentence, not a banned word: the refusal may say
+    # "turn-runner" because that's what this edition runs, but it may
+    # not demand one of the wrapper record it just refused.
+    assert ("This edition's headless mode is the turn-runner "
+            "(adapter=turn-runner), its Codex included, and its loader "
+            "refuses a wrapper record to any command that names one; "
+            "registry scans, doctor and the session census still read "
+            "them") in python_result.stderr
+    assert "requires a persistent turn-runner session" not in python_result.stderr
     assert rust_result.returncode == 1, rust_result.stderr
     document = json.loads(rust_result.stdout)
     assert document["name"] == "worker"
