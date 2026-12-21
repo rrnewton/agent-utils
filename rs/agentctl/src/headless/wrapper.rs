@@ -24,7 +24,10 @@
 //! owner, peer, then watcher, carries bounded live backlog in one combined input, a
 //! special item always goes alone, and the #2590 fairness backstop keeps its precedence
 //! ([`selection`]); an idle batch keeps owner items first, then that urgent rank, normal,
-//! and low.
+//! and low. A harness that takes no mid-turn input (a per-turn subprocess) gets nothing
+//! while a turn runs at all, however urgent: an input its relay held couldn't be
+//! cancelled, expired, superseded or held by a bare interrupt, so the durable queue
+//! keeps it until the boundary, where that machinery still applies.
 //!
 //! On start, before draining, an `inflight/` item with `paste_started_at` is looked up in the
 //! harness transcript; one the model received moves to `processed/` (`recovered: transcript`),
@@ -86,6 +89,12 @@ pub const HARNESS_FILE: &str = "harness.json";
 /// journal the unit's own user may not be able to read, so stderr alone is
 /// no log at all. A start that passes every guard clears it.
 pub const REFUSAL_FILE: &str = "headless-refusal.json";
+/// File holding a session the harness minted whose record write hasn't
+/// landed yet (#1233 headless-codex), with the placeholder it replaces.
+/// The wrapper holds the real session in memory either way; this copy is
+/// what keeps a wrapper restart inside that window from minting a second
+/// conversation and silently dropping the first.
+pub const DISCOVERED_SESSION_FILE: &str = "headless-discovered-session.json";
 
 /// How the wrapper runs one agent.
 #[derive(Clone, Debug)]
@@ -195,10 +204,29 @@ pub trait Hooks {
     fn harness_exit_gate(&self) {}
     /// The harness named the session it minted itself, for an adapter
     /// that adopts one (#1233 headless-codex): persist it to the record
-    /// before the turn settles, or an error the wrapper logs while the
-    /// lane keeps running on the thread its relay holds.
-    fn session_discovered(&self, _session: &str) -> std::result::Result<(), String> {
+    /// before the turn settles. The wrapper already holds the session
+    /// in memory and on disk beside the record, so a transient error
+    /// only owes a retry; a record naming another real session is a
+    /// mismatch, and the turn doesn't run on either.
+    fn session_discovered(&self, _session: &str) -> std::result::Result<(), SessionPersistError> {
         Ok(())
+    }
+}
+
+/// Why a discovered session didn't reach the record.
+#[derive(Debug)]
+pub enum SessionPersistError {
+    /// The record couldn't be locked, loaded or saved: retry on the
+    /// next init and the next launch.
+    Transient(String),
+    /// The record already names a different real session. Two
+    /// conversations can't both be this lane, so nothing retries.
+    Mismatch(String),
+}
+
+impl From<String> for SessionPersistError {
+    fn from(message: String) -> Self {
+        Self::Transient(message)
     }
 }
 
@@ -963,6 +991,11 @@ struct Wrapper {
     restart_at: Option<Instant>,
     /// The harness died inside a turn: tell the agent once the next harness runs.
     restart_notice: bool,
+    /// The harness minted `config.session` and the record hasn't taken
+    /// it yet (#1233): every init and every launch retries the write,
+    /// and a sidecar beside the record carries it across a wrapper
+    /// restart meanwhile.
+    unpersisted_session: bool,
     /// Declared arguments waiting for a turn-boundary relaunch (#1396).
     pending_relaunch: Option<Vec<String>>,
     /// A relaunch termination is in flight: the exit restarts at once.
@@ -1044,7 +1077,38 @@ impl Wrapper {
         Ok(())
     }
 
+    /// Retry the record write for a discovered session the record
+    /// hasn't taken yet. Answers a mismatch by name; a transient
+    /// failure is logged and stays owed, because the wrapper and its
+    /// sidecar already hold the real session.
+    fn retry_discovered_session(&mut self, hooks: &dyn Hooks) -> Result<Option<String>> {
+        if !self.unpersisted_session {
+            return Ok(None);
+        }
+        match hooks.session_discovered(&self.config.session) {
+            Ok(()) => {
+                self.unpersisted_session = false;
+                let _ =
+                    std::fs::remove_file(self.config.agent_directory.join(DISCOVERED_SESSION_FILE));
+                Ok(None)
+            }
+            Err(SessionPersistError::Transient(message)) => {
+                self.emit(
+                    "error",
+                    None,
+                    json!({"class": "record_session_identity",
+                           "session": self.config.session, "message": message}),
+                )?;
+                Ok(None)
+            }
+            Err(SessionPersistError::Mismatch(message)) => Ok(Some(message)),
+        }
+    }
+
     fn spawn_harness(&mut self, hooks: &dyn Hooks) -> Result<()> {
+        if let Some(message) = self.retry_discovered_session(hooks)? {
+            return Err(fail(message));
+        }
         let transcript_exists = self.config.transcript().is_some_and(|path| path.is_file());
         let (session, resume) = self
             .config
@@ -1626,6 +1690,12 @@ impl Wrapper {
             || (self.busy && self.config.adapter.serial_turns())
             || self.stopping.is_some()
             || self.held
+            // A per-turn subprocess takes no steering, and an input
+            // handed to its relay mid-turn can't be recalled (#1233
+            // review): cancel, TTL, supersede and a bare interrupt's
+            // 30 s hold all live in the durable queue, so the input
+            // stays there until the turn ends.
+            || (self.busy && !self.config.adapter.takes_mid_turn_input())
             // An unanswered interrupt decides what may run next
             // (#3091): its follow-up is queued but must not reach
             // the harness before a refusal can cancel it.
@@ -2265,29 +2335,68 @@ impl Wrapper {
                         .record_init_session(&session)
                         .map_err(|error| io_fail("bind harness conversation", error))?;
                     // A harness that mints its own session names it here
-                    // (#1233): the record learns the real thread before
-                    // anything else reads the turn, and a record that
-                    // can't be written now is logged and asked again on
-                    // the next turn's init, never silently kept pending.
+                    // (#1233). The wrapper adopts a pending lane's real
+                    // thread in memory before anything else reads the
+                    // turn, sidecar first and record second, so a record
+                    // that can't be written now still leaves every
+                    // relaunch resuming the thread instead of the
+                    // placeholder; the write retries on each init. An
+                    // established lane naming another thread is a
+                    // mismatch, and its turn doesn't run: the relay
+                    // ends such an exec itself, and this is the backstop
+                    // for a relay that didn't.
+                    let mut mismatch = None;
                     if self.config.adapter.adopts_discovered_session()
                         && !session.is_empty()
-                        && session != self.config.session
                         && self.config.adapter.valid_session_id(&session)
                     {
-                        match hooks.session_discovered(&session) {
-                            Ok(()) => {
+                        if session != self.config.session {
+                            if self.config.adapter.session_is_pending() {
+                                let placeholder = self.config.session.clone();
                                 self.config.session = session.clone();
+                                self.config.adapter.note_discovered_session();
                                 self.writer.set_session(Some(session.clone()));
-                            }
-                            Err(message) => {
-                                self.emit(
-                                    "error",
-                                    None,
-                                    json!({"class": "record_session_identity",
-                                           "session": session, "message": message}),
-                                )?;
+                                self.unpersisted_session = true;
+                                let sidecar = json!({
+                                    "schema": "agentctl-headless-discovered-session/v1",
+                                    "pending_session": placeholder,
+                                    "session": session,
+                                });
+                                if let Err(error) = atomic_json(
+                                    &self.config.agent_directory.join(DISCOVERED_SESSION_FILE),
+                                    &sidecar,
+                                ) {
+                                    self.emit(
+                                        "error",
+                                        None,
+                                        json!({"class": "record_session_identity",
+                                               "session": session,
+                                               "message": format!("the discovered session could not be kept beside the record: {error}")}),
+                                    )?;
+                                }
+                            } else {
+                                mismatch = Some(format!(
+                                    "the harness started session {session}, not this lane's session {}; the turn was ended rather than run on a conversation the record doesn't name",
+                                    self.config.session
+                                ));
                             }
                         }
+                        if mismatch.is_none() {
+                            mismatch = self.retry_discovered_session(hooks)?;
+                        }
+                    }
+                    if let Some(message) = mismatch {
+                        self.emit(
+                            "error",
+                            None,
+                            json!({"class": "record_session_identity",
+                                   "session": session, "message": message}),
+                        )?;
+                        if let Some(harness) = self.harness.as_mut() {
+                            drop(harness.input.take());
+                            terminate_group(&mut harness.child);
+                        }
+                        continue;
                     }
                     let first = self
                         .harness
@@ -2777,6 +2886,8 @@ impl Wrapper {
                 "turn": self.writer.turn(),
                 "generation": self.writer.generation(),
                 "session": self.config.session,
+                "session_pending": self.config.adapter.session_is_pending(),
+                "session_unpersisted": self.unpersisted_session,
                 "wrapper_pid": std::process::id(),
                 "harness_pid": self.harness.as_ref().map(|harness| harness.child.id()),
                 "current": self.current.as_ref().map(|current| current.queue_id.clone()),
@@ -4462,6 +4573,36 @@ fn names_held_file(path: &Path, held: &std::fs::File) -> bool {
     }
 }
 
+/// Adopt the session a previous wrapper discovered but couldn't
+/// record, when the sidecar names exactly this launch's placeholder.
+/// A sidecar for another placeholder is another lane generation's and
+/// proves nothing here.
+fn recover_discovered_session(config: &mut WrapperConfig) -> bool {
+    if !config.adapter.adopts_discovered_session() || !config.adapter.session_is_pending() {
+        return false;
+    }
+    let Ok(document) =
+        agent_queue::fsio::read_json(&config.agent_directory.join(DISCOVERED_SESSION_FILE))
+    else {
+        return false;
+    };
+    if document["schema"] != "agentctl-headless-discovered-session/v1"
+        || document["pending_session"].as_str() != Some(config.session.as_str())
+    {
+        return false;
+    }
+    let Some(session) = document["session"]
+        .as_str()
+        .filter(|session| *session != config.session && config.adapter.valid_session_id(session))
+        .map(str::to_owned)
+    else {
+        return false;
+    };
+    config.session = session;
+    config.adapter.note_discovered_session();
+    true
+}
+
 /// Run the wrapper until it is stopped (exit 0), gives up (1), or finds another wrapper
 /// running (75). `terminate` is set by SIGTERM or SIGINT; `hooks` hears of every harness
 /// process started.
@@ -4501,6 +4642,11 @@ pub fn run(
             &writers,
         ));
     }
+    // A thread the harness minted whose record write never landed
+    // (#1233 review): adopt it before the writer census and every
+    // launch argument, or this restart would mint a second
+    // conversation beside the placeholder and drop the first.
+    let unpersisted_session = recover_discovered_session(&mut config);
     if let Some(adapter) = config
         .adapter
         .for_run(&config.agent_directory, &config.session)
@@ -4608,6 +4754,7 @@ pub fn run(
         restarts: Vec::new(),
         restart_at: None,
         restart_notice: false,
+        unpersisted_session,
         pending_relaunch: None,
         relaunching: false,
         idle_since: Instant::now(),

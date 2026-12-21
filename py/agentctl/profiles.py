@@ -261,6 +261,67 @@ _MAX_CONFIG_BYTES = 256 * 1024
 _SYSTEM_GIT = Path("/usr/bin/git")
 
 
+# The Codex option shapes the Rust launch builder consumes
+# (`rs/agentctl/src/headless/codex.rs`), mirrored so both editions judge
+# a bypass on the rendered exec rather than the raw vector.
+_CODEX_KEEP_FLAGS = frozenset((
+    "--strict-config", "--ignore-user-config", "--ignore-rules",
+    "--dangerously-enable-internet-mode", "--secure-internet-mode",
+    "--dangerously-disable-linux-sandbox", "--meta-sensitive-mode",
+    "--meta-jail-audit-mode"))
+_CODEX_VALUED = frozenset((
+    "--model", "-m", "--effort", "--reasoning-effort", "-c", "--config",
+    "--enable", "--disable", "--cyber-access-program", "--with-proxy",
+    "--meta-agent-role", "--startup-context-mode",
+    "--meta-force-enable-features", "--meta-tag", "--add-mcp-tools",
+    "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd",
+    "--add-dir", "-p", "--profile", "--color", "--local-provider",
+    "-i", "--image", "--output-schema", "-o", "--output-last-message",
+    "--env", "--remote", "--remote-auth-token-env", "--thread-source",
+    "--meta-add-writable-dir"))
+_CODEX_SHORT_VALUED = frozenset(("-m", "-c", "-s", "-a", "-C", "-p", "-i", "-o"))
+
+
+def _codex_rendered_bypass(arguments: Sequence[str]) -> bool:
+    """Whether the exec these arguments render to carries the bypass.
+
+    The raw vector can't answer that: ``--color --yolo`` names the flag
+    while the launch builder consumes it as ``--color``'s value, and
+    everything after ``--`` is a positional. This mirrors the Rust
+    builder's consumption -- known valued options take the next word,
+    an unknown flag takes a following plain word, and attached short
+    values (``-aon-request``) split the same way.
+    """
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        index += 1
+        if argument == "--":
+            return False
+        inline = None
+        if (len(argument) > 2 and argument[0] == "-" and argument[1].isascii()
+                and argument[1].isalpha() and argument[:2] in _CODEX_SHORT_VALUED):
+            name, inline = argument[:2], argument[2:].removeprefix("=")
+        elif "=" in argument and argument.startswith("-"):
+            name, inline = argument.split("=", 1)
+        else:
+            name = argument
+        if name in _CODEX_VALUED:
+            if inline is None and index < len(arguments):
+                index += 1
+            continue
+        if inline is not None:
+            continue
+        if name in ("--dangerously-bypass-approvals-and-sandbox", "--yolo"):
+            return True
+        if name in _CODEX_KEEP_FLAGS:
+            continue
+        if (argument.startswith("-") and index < len(arguments)
+                and not arguments[index].startswith("-")):
+            index += 1
+    return False
+
+
 def permission_bypass_flag(harness: str, argv: Sequence[str]) -> str | None:
     """The bypass flag to add for *harness*, or None when *argv* carries one (#1822).
 
@@ -286,7 +347,7 @@ def permission_bypass_flag(harness: str, argv: Sequence[str]) -> str | None:
             return None
         return "--dangerously-skip-permissions (or --permission-mode bypassPermissions)"
     if harness == "codex":
-        if "--dangerously-bypass-approvals-and-sandbox" in arguments or "--yolo" in arguments:
+        if _codex_rendered_bypass(arguments):
             return None
         return "--dangerously-bypass-approvals-and-sandbox (or --yolo)"
     if harness == "muse":

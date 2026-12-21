@@ -270,8 +270,11 @@ lost.
   `--queue-only` pending stays the success it asked for. Recovery after
   a crash asks Codex's rollout under `$CODEX_HOME/sessions` for the
   unique user prompt itself, because `codex exec` records no caller
-  input id; a combined batch's members aren't returned on that proof,
-  so a batch fails closed rather than replaying.
+  input id. Only a found prompt proves anything: the live smoke's
+  started turn left `task_started` with no `user_message`, so a
+  readable rollout without the prompt is unknown rather than absent,
+  and nothing replays on it. A combined batch's members aren't
+  returned on that proof either, so a batch fails closed.
 
 ### Follow-up while working
 
@@ -289,9 +292,9 @@ What `agentctl send` may do while a turn runs (`FollowupPolicy` in
   follow-up; the prompt waits in the queue.
 - **Headless**: not applicable — every send is a queued turn. Codex is
   one of the strictest here, with Antigravity: `codex exec` takes no mid-turn
-  steering at all, so the relay acknowledges an input that arrives
-  during a turn as queued at once and runs it as the next turn, where
-  Claude Code starts a `now` input between tool calls.
+  steering at all, so the wrapper writes nothing during a turn and
+  an input that arrives then stays in the durable queue for the next
+  one, where Claude Code starts a `now` input between tool calls.
 
 An idle-gated slash or goal ahead of ordinary prompts doesn't hold them
 back (#3180 codex-goal-pending-retype, both editions): the drain probes
@@ -570,9 +573,13 @@ without it count as `now` when their priority is `urgent`.
 Either way, only one input is in flight at a time, and the queue settles
 an item when the harness reports that the model started it. Codex
 can't take a `now` input into a running turn, since `codex exec` reads
-its one prompt and then runs to the end: the relay acknowledges the
-input as queued at once, so the wrapper isn't left waiting on a
-harness that won't answer, and the input runs as the next turn.
+its one prompt and then runs to the end. The wrapper therefore writes
+nothing while a turn runs on any adapter that takes no mid-turn input
+(Codex, and the Muse exec relay): an input handed to a relay mid-turn
+couldn't be recalled, so a tombstone, an expiry, a supersede and a
+bare interrupt's hold would all have become no-ops for the whole turn.
+The durable queue keeps it until the boundary, where that machinery
+still applies and idle selection ranks it as usual.
 `/compact` is likewise only a prompt there. Codex exec has no
 compaction command and reports no compaction events, so the status row
 doesn't offer `compact` for a Codex lane. Antigravity is stricter still
@@ -622,8 +629,13 @@ or `/interrupt` in `agentctl console`.
   interrupt request prints `turn N error`.
 - Codex gets no request, because there's nothing to send one to: the
   relay sends SIGTERM to the running `codex exec` process group, tool
-  children included, and the turn ends there. With no exec running the
-  interrupt is a refusal, as it is on every adapter that takes one. A tool call the
+  children included, and SIGKILL to the same pid and turn after five
+  seconds if the group ignores it, so it can't hold the lane busy
+  forever. The relay ends that group itself when its stdin closes or
+  a signal asks it to stop, with a parent-death SIGKILL on the exec
+  as the backstop: a fresh exec's argv names no thread for the writer
+  census, and it mustn't outlive the relay that started it. With no
+  exec running, the interrupt is a refusal, as it is on every adapter that takes one. A tool call the
   exec had started doesn't get to finish or report, which is blunter
   than Claude Code's control request and worth knowing before using it
   on a lane that's mid-write.
@@ -956,8 +968,12 @@ signal. What exec does report, the adapter translates faithfully:
 `agent_message` items become the agent's text, `command_execution`,
 `file_change`, `mcp_tool_call` and `web_search` items become tool
 events, usage is normalised so cached input isn't counted twice, and
-`turn.failed` or `error` ends the turn as failed with the harness's own
-message rather than as a bare error.
+`turn.failed` ends the turn as failed with the harness's own message
+rather than as a bare error. An `error` event settles nothing on its
+own, because Codex repeats reconnect errors before `turn.failed`; it
+only names the reason when the process then ends saying nothing else.
+The relay probes `codex --version` once and init names that running
+version, so a drift from the tested build warns once a launch.
 
 What isn't proved, plainly: nobody has seen a live Codex turn complete
 under the wrapper, and nobody has run one in a slot. The smoke on
@@ -1150,9 +1166,17 @@ restore-native-sessions).
   binds its native conversation beside a wrapper id, above — so a fresh
   record holds an internal pending session until the first
   `thread.started`, and the wrapper writes the real thread to the
-  record before that turn settles. Until then `status` reports the
-  session as null with `session_pending: true`, because printing the
-  pending value would hand a reader an id no rollout answers to.
+  record before that turn settles. A record write that fails in that
+  moment doesn't lose it: the wrapper holds the thread in memory,
+  keeps a sidecar beside the record for a wrapper restart inside the
+  window, and retries the write on each init and launch, so no
+  relaunch resumes the placeholder or mints a second conversation. A
+  `thread.started` naming another thread on an established lane fails
+  and ends the turn instead. Until the thread stands, `status` and
+  `doctor` report the session as null with `session_pending: true` —
+  wrapper subobject included, and the Python census and mirror count
+  it for nothing — because printing the pending value would hand a
+  reader an id no rollout answers to.
   `--resume <thread UUID>` starts on a real thread instead and has no
   pending state. Thread identity is also the part with live evidence:
   a fresh exec named a thread and a resume repeated it, even though
@@ -1591,9 +1615,14 @@ and `py/agentctl/cli.py`, `py/agentctl/revive.py`).
   differential honest — so the flag arrives from an interactive profile
   started with `--mode headless`, or from an ad-hoc start. Arguments
   that belong to the TUI or to a bare exec (`--no-alt-screen`,
-  `--no-daemon`, `--search`, `-C`, `--add-dir`, `-p` and their kin) are
-  left off the relay's command and named in a launch warning, while the
-  rendered no-MCP `-c` pairs and `allow_login_shell` pass through. The
+  `--no-daemon`, `--search`, `--add-dir`, `-p` and their kin) are
+  left off the relay's command and named in a launch warning.
+  `-C`/`--cd` isn't one of those: the directory is the wrapper's to
+  set, so validation refuses it outright, attached short forms such
+  as `-C/path` included. The bypass check judges the rendered exec
+  rather than the raw vector, so `--color --yolo` — where `--color`
+  consumes the flag as its value — carries no bypass and refuses.
+  The rendered no-MCP `-c` pairs and `allow_login_shell` pass through. The
   Python foreign runner appends the Codex bypass flag itself
   (`py/agentctl/foreign/agent_runner.py`), which is one more sign that
   its turn-runner Codex isn't this lane, and that edition runs no
@@ -1640,8 +1669,8 @@ there a previous prompt earns one only from proof its record carries.
 - **Headless**: supported — the wrapper drains the queue, whichever
   adapter sits under it; bridge raw messages keep their raw mark there
   (#1223 bridge-raw-headless). A Codex lane still can't be steered, so
-  an owner message that arrives mid-turn is acknowledged as queued and
-  runs as the next turn, however urgent the bridge marked it. A request still unanswered 20 s after the turn
+  an owner message that arrives mid-turn stays in the durable queue
+  and runs as the next turn, however urgent the bridge marked it. A request still unanswered 20 s after the turn
   that took it ends, by the event log, is reminded once at the next turn
   boundary (#2331, `chat_service/headless_reminders.rs`). The wrapper
   wakes each discovered bridge after a chat prompt starts, a reply block
@@ -1936,8 +1965,10 @@ whose verified status still says working.
   exec relay carries its terminal reason as class `failed`, because no
   wire kind proved more. Codex exec is clearer than its rollout here,
   which is a pleasant surprise given the interactive cell above:
-  `turn.failed` and `error` end the turn as failed with the harness's
-  own message, typed in the event log where `tail`, `doctor` and the
+  `turn.failed` ends the turn as failed with the harness's own
+  message, while an `error` alone settles nothing (Codex repeats
+  reconnect errors first) and only names a silent exit's reason. The
+  failure is typed in the event log where `tail`, `doctor` and the
   watcher already read a failed turn. No class or HTTP status is
   invented from that message, and nobody has seen a live gateway
   refusal take this path — the one live smoke got silence, not an error.

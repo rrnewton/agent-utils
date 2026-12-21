@@ -125,9 +125,11 @@ pub(crate) fn permission_bypass_flag(harness: &str, argv: &[String]) -> Option<&
             }
         }
         "codex" => {
-            if argv.iter().any(|item| {
-                item == "--dangerously-bypass-approvals-and-sandbox" || item == "--yolo"
-            }) {
+            // The rendered exec, not the raw vector (#1233 review):
+            // `--color --yolo` names the flag while the launch builder
+            // consumes it as a value, and a hand-edited record mustn't
+            // pass every seam into a clean exec with no bypass at all.
+            if crate::headless::codex::rendered_bypass(argv) {
                 None
             } else {
                 Some("--dangerously-bypass-approvals-and-sandbox (or --yolo)")
@@ -4242,6 +4244,14 @@ mod tests {
         .expect_err("ad-hoc launch refused");
         require_permission_bypass("agent \"lane\" launch", "codex", &["--yolo".to_owned()])
             .expect("ad-hoc launch with flag");
+        // A bypass another option consumes as its value renders to no
+        // bypass at all, and the check judges the rendered exec.
+        require_permission_bypass(
+            "agent \"lane\" launch",
+            "codex",
+            &["--color".to_owned(), "--yolo".to_owned()],
+        )
+        .expect_err("a consumed flag is no bypass");
     }
     #[test]
     fn shared_profiles_merge_local_fields_and_dead_models_refuse() {

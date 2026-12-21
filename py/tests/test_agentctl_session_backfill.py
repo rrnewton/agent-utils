@@ -1285,3 +1285,50 @@ def test_a_codex_wrapper_lane_is_scanned_but_never_run_here(
     assert "does not support reasoning_effort" in str(start.value)
     assert "not the Rust harness-wrapper" in str(start.value)
     assert path.read_bytes() == before
+
+
+def test_a_pending_codex_placeholder_counts_for_nothing_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1233 review: Codex hasn't named its thread yet, so the spec's
+    # session is a placeholder. The census doesn't bind it, the
+    # native-session mirror doesn't persist it, and doctor names the
+    # lane pending rather than printing an id no rollout answers to.
+    from agentctl.profiles import permission_bypass_flag
+    from agentctl.subagents import (
+        AgentRecord,
+        _headless_session,
+        _recorded_session_selectors,
+        _session_bindings,
+    )
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    document.update({
+        "adapter": "harness-wrapper", "mode": "headless", "backend": "none",
+        "harness": "codex",
+        "headless": {"schema": "agentctl-headless/v1", "harness": "codex",
+                     "session": _X, "session_pending": True},
+    })
+    path.write_text(json.dumps(document))
+
+    scanned = AgentRecord._load_for_scan(path, "worker")
+    assert _headless_session(scanned) is None
+    assert _recorded_session_selectors(scanned) == []
+    assert _session_bindings(scanned) == []
+    assert _mirror_headless_native_session(scanned) is False
+    assert scanned.native_session is None
+    findings, detail = manager._headless_doctor_findings(scanned, None)
+    assert detail["session"] is None
+    assert detail["session_pending"] is True
+    assert "headless-session-missing" not in findings
+
+    # The bypass is judged on the rendered exec in both editions: a
+    # flag another option consumes as its value isn't one.
+    assert permission_bypass_flag("codex", ["--yolo"]) is None
+    assert permission_bypass_flag("codex", ["-mmodel-a", "--yolo"]) is None
+    for missing in (["--color", "--yolo"], ["--model", "--yolo"],
+                    ["--", "--yolo"], ["--yolo=false"]):
+        assert permission_bypass_flag("codex", missing) is not None, missing

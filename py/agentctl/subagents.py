@@ -622,7 +622,7 @@ def _sync_launch_spec_native_session(record: AgentRecord) -> None:
         pass
 
 
-def _headless_session(record: AgentRecord) -> str | None:
+def _headless_spec_session(record: AgentRecord) -> str | None:
     """A real wrapper record's session (#2731): the harness-wrapper
     adapter and its own schema, never a stray ``headless`` key.
     Validity is the Rust census's: every headless adapter and its
@@ -645,6 +645,30 @@ def _headless_session(record: AgentRecord) -> str | None:
             r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", session) is None:
         return None
     return session
+
+
+def _headless_session_pending(record: AgentRecord) -> bool:
+    """Whether a wrapper record's session is still pending (#1233):
+    Codex hasn't named its thread yet, so the spec's session is only a
+    placeholder agentctl minted, exactly as the Rust census reads it."""
+    if record.adapter != "harness-wrapper":
+        return False
+    headless = record._unknown.get("headless")
+    return isinstance(headless, dict) and headless.get("session_pending") is True
+
+
+def _headless_session(record: AgentRecord) -> str | None:
+    """The wrapper session the census counts (#2731, #1233).
+
+    A pending placeholder counts for nothing here: feeding it to the
+    census, to doctor's detail or to the native-session mirror would
+    bind, name or persist a conversation that doesn't exist, and the
+    Rust edition already refuses all three. Doctor alone reads the raw
+    spec session, and only to tell a missing session from a pending
+    one."""
+    if _headless_session_pending(record):
+        return None
+    return _headless_spec_session(record)
 
 
 def _configuration_root_for_record(
@@ -14134,7 +14158,7 @@ class ManagedAgents:
         findings: list[str] = []
         evidence_errors: list[str] = []
         session = _headless_session(record)
-        if session is None:
+        if _headless_spec_session(record) is None:
             findings.append("headless-session-missing")
         # The viewer is a console tab, never `pane_id`, which
         # headless start leaves empty (#3091 review).
@@ -14152,7 +14176,8 @@ class ManagedAgents:
                 viewer_state = {"state": "dead", "reason":
                                 f"recorded viewer tab {viewer} does not exist"}
         detail: dict[str, object] = {
-            "session": session, "harness": record.harness,
+            "session": session, "session_pending": _headless_session_pending(record),
+            "harness": record.harness,
             "lifecycle": record.lifecycle, "paused": record.paused,
             "viewer": viewer, "viewer_state": viewer_state, "wrapper": None,
         }
@@ -14372,6 +14397,13 @@ class ManagedAgents:
             return findings, detail
         if session and isinstance(answer.get("session"), str) and answer["session"] != session:
             findings.append("wrapper-session-mismatch")
+        if (_headless_session_pending(record)
+                and answer.get("session") == _headless_spec_session(record)):
+            # The socket names the placeholder so identity checks can
+            # agree on the lane; doctor mustn't print it as a session.
+            # A real thread the record hasn't taken yet stays, because
+            # it's true, and a pending lane is never a mismatch.
+            answer = {**answer, "session": None, "session_pending": True}
         if answer.get("harness_pid") is None and answer.get("status") not in (
                 "starting", "unreachable"):
             findings.append("headless-harness-not-running")

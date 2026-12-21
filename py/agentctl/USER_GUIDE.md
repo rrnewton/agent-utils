@@ -6143,8 +6143,11 @@ foreground, `AGENTCTL_AGENT` and `AGENTCLOUD_SESSION_ID` are unset, and
 no coding-agent harness is an ancestor), and only for local headless agents. Enter queues the line
 through the wrapper as a plain user turn — byte for byte as typed, with
 no sender framing — logged with its origin (`from console:USER`); a
-bracketed paste is one message, and `approve aN` / `deny aN [reason]`
-answer a waiting approval instead of being sent. `/interrupt` (or Ctrl-C
+bracketed paste is one message, and on a lane that can ask an approval
+`approve aN` / `deny aN [reason]` answer the waiting one instead of
+being sent; a Codex, Antigravity, Pi or Muse-exec console doesn't offer them in its
+banner or `/help`, because nothing there can wait for an answer.
+`/interrupt` (or Ctrl-C
 twice on an empty line within two seconds) asks the wrapper to
 interrupt the running turn; Ctrl-C clears a non-empty line, a single
 empty-line Ctrl-C only shows a hint, and Ctrl-C never leaves. Ctrl-D
@@ -6779,7 +6782,7 @@ agentctl start reviewer --cwd ~/work/project --profile codex-lane --mode headles
 agentctl start reviewer --mode headless --harness codex --cwd ~/work/project \
   --effort high --harness-arg=--dangerously-bypass-approvals-and-sandbox
 agentctl start reviewer --mode headless --harness codex --cwd ~/work/project \
-  --resume THREAD-UUID --harness-arg=--yolo
+  --effort high --resume THREAD-UUID --harness-arg=--yolo
 agentctl tail reviewer --follow
 agentctl send reviewer 'Check the cancellation tests too'
 agentctl interrupt reviewer     # ends the running codex exec
@@ -6788,27 +6791,40 @@ agentctl interrupt reviewer     # ends the running codex exec
 **Codex mints the thread.** A fresh record holds an internal pending session
 until the first turn reports `thread.started`, and the wrapper writes the real
 thread to the record before that turn settles, so a crash in the middle doesn't
-lose the conversation. Until then `status` reports the session as null with
+lose the conversation. If that record write fails, the wrapper still holds
+the thread in memory, keeps a sidecar beside the record for a wrapper
+restart inside the window, and retries the write on each init and launch;
+no relaunch resumes the placeholder or mints a second conversation, and a
+turn that names another lane's thread fails and ends instead. Until the
+thread stands, `status` and `doctor` report the session as null with
 `session_pending: true` rather than printing an id no rollout answers to.
 `--resume` takes a real thread UUID and starts resumed, with no pending state.
 The rollout lives under `$CODEX_HOME/sessions`, and `CODEX_HOME` rides into the
 unit with the launch. Recovery after a crash looks there for the unique user
-prompt itself, because `codex exec` records no caller input id; the members of
-a combined batch aren't returned on that proof, so a batch fails closed instead
-of replaying. The writer census knows `codex exec resume <thread>` and
+prompt itself, because `codex exec` records no caller input id. Only a found
+prompt proves anything, since a started turn can leave a rollout without its
+`user_message`, so recovery never replays on absence; the members of a
+combined batch aren't returned on that proof either, and a batch fails closed.
+The writer census knows `codex exec resume <thread>` and
 `codex resume <thread>` too, so a pane still holding the thread refuses the
 start by pid and program.
 
 **A turn can't be steered.** `codex exec` reads its one prompt and runs to the
-end, so an input that arrives mid-turn is acknowledged as queued at once and
-runs as the next turn, however urgent the sender marked it. An urgent message
-to a busy Codex lane therefore waits for the turn, where a Claude lane would
-start it between tool calls. `/compact` is only a prompt here as well: exec has
-no compaction command and reports no compaction events, and the status row
-doesn't offer `compact` for a Codex lane. `agentctl interrupt` sends SIGTERM to
-the running exec's process group, tool children included, and refuses when none
-is running. That's blunter than a control request, so don't use it casually on
-a lane that's mid-write.
+end, so the wrapper writes nothing while a turn runs and an input that arrives
+mid-turn stays in the durable queue for the next one, however urgent the sender
+marked it. Keeping it in the queue is what preserves the rest of the contract:
+a cancel, a TTL, a supersede and a bare interrupt's 30-second hold all still
+apply, where an input handed to the relay couldn't have been recalled. An
+urgent message to a busy Codex lane therefore waits for the turn, where a
+Claude lane would start it between tool calls. `/compact` is only a prompt here
+as well: exec has no compaction command and reports no compaction events, and
+the status row doesn't offer `compact` for a Codex lane. `agentctl interrupt`
+sends SIGTERM to the running exec's process group, tool children included,
+SIGKILL to the same turn after five seconds if the group ignores it, and a
+refusal when none is running. The relay ends that group itself when its stdin
+closes or a signal asks it to stop, so a fresh exec can't outlive a stop or
+relaunch as an orphan. That's blunter than a control request, so don't use it
+casually on a lane that's mid-write.
 
 **Approvals stay off, by refusal.** The bypass flag is required at start and at
 every wrapper launch or relaunch, a nonzero approval timeout refuses at start
@@ -6826,8 +6842,12 @@ same typed events the other lanes write. An `agent_message` becomes the agent's
 text, and `command_execution`, `file_change`, `mcp_tool_call` and `web_search`
 items become tool events, so `tail`, the watcher and the chat bridge read a
 Codex lane without knowing it's Codex. Usage is normalised so cached input
-isn't counted twice, and `turn.failed` or `error` ends the turn as failed with
-the harness's own message instead of a bare error.
+isn't counted twice, and `turn.failed` ends the turn as failed with the
+harness's own message instead of a bare error. An `error` event alone settles
+nothing, because Codex repeats reconnect errors first; it only names the
+reason when the process then ends saying nothing else. The relay probes
+`codex --version` once, so init names the running version and a drift from
+the tested build warns once a launch.
 
 **Arguments, model and effort.** Start from an interactive Codex profile with
 `--mode headless`, or name everything yourself; a headless profile carries
@@ -6837,9 +6857,14 @@ passes the model as `-m` and the effort as `-c model_reasoning_effort="…"`, an
 a recorded change to either applies at the next wrapper launch or relaunch.
 Rendered no-MCP `-c` pairs and `allow_login_shell` pass through. Arguments that
 belong to the TUI or to a bare exec — `--no-alt-screen`, `--no-daemon`,
-`--search`, `-C`, `--add-dir`, `-p` and their kin — are left off the command and
+`--search`, `--add-dir`, `-p` and their kin — are left off the command and
 named in a launch warning, so a profile written for a pane won't break the lane
-and won't quietly do something else either.
+and won't quietly do something else either. `-C`/`--cd` refuses outright
+instead, because the directory is the wrapper's to set, and attached short
+forms such as `-aon-request` or `-C/path` are the same options by name. The
+bypass check judges the rendered command rather than the raw arguments, so a
+hand-edited `--color --yolo`, where `--color` eats the flag as its value,
+refuses instead of launching without a bypass.
 
 **Slots and lifecycle.** A Codex lane takes a slot under cgroup isolation, with
 the relay boxed and each exec inheriting the box; userns, root and masked paths
