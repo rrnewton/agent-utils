@@ -896,6 +896,8 @@ fn multi_harness_backends_parse_in_order_with_cheapest_defaults() {
     let cfg = load(
         "[summaries.llm]\n\
          fallback_cooldown_seconds = 180\n\
+         requests_per_minute = 7\n\
+         burst = 2\n\
          [[summaries.llm.backends]]\n\
          backend = \"claude_session\"\n\
          [[summaries.llm.backends]]\n\
@@ -906,8 +908,12 @@ fn multi_harness_backends_parse_in_order_with_cheapest_defaults() {
     assert_eq!(llm.backends.len(), 2);
     assert_eq!(llm.backends[0].backend, LlmBackend::ClaudeSession);
     assert_eq!(llm.backends[0].model, DEFAULT_CLAUDE_SESSION_MODEL);
+    assert_eq!(llm.backends[0].requests_per_minute, 7);
+    assert_eq!(llm.backends[0].burst, 2);
     assert_eq!(llm.backends[1].backend, LlmBackend::CodexSession);
     assert_eq!(llm.backends[1].model, DEFAULT_CODEX_SESSION_MODEL);
+    assert_eq!(llm.backends[1].requests_per_minute, 7);
+    assert_eq!(llm.backends[1].burst, 2);
     assert_eq!(llm.fallback_cooldown_seconds, 180);
     assert_eq!(llm.backends[1].fallback_cooldown_seconds, 180);
 }

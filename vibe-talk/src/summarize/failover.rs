@@ -4,10 +4,12 @@
 //! - [`FailureKind::QuotaExhausted`]: explicit subscription quota / token-bucket exhaustion
 //!   ("out of tokens", "quota", "usage limit", "weekly limit", "5-hour limit", "token bucket",
 //!   "credit"). Marks the backend exhausted until its OWN exhausted meter reset timestamp (read
-//!   via `agent_usage::{claude,codex,agy}::read`), or `fallback_cooldown` if no meter is >= 99%.
+//!   via `agent_usage::{claude,codex}::read`), or `fallback_cooldown` if no meter is >= 99%.
 //! - [`FailureKind::RateLimitOrOverload`]: transient HTTP 429 / "too many requests" / "rate limit"
 //!   / "overloaded". Uses a short backoff ([`SHORT_RATE_LIMIT_BACKOFF`]) instead of benching
 //!   until a 7-day meter reset.
+//! - [`FailureKind::LocalLimit`]: local client-side pacing refusal (`"local pacing limit"`).
+//!   Returns immediately without benching the backend or spilling over to the next subscription.
 //! - [`FailureKind::Transient`]: any other failure (transport blip, unusable shape, spawn error).
 //!   Fails over to the next backend for this request with a tiny retry backoff
 //!   ([`TRANSIENT_BACKOFF`]) so it is never benched for a quota window.
@@ -45,15 +47,20 @@ pub enum FailureKind {
     QuotaExhausted,
     /// Temporary 429 / overload / rate limit: short backoff only.
     RateLimitOrOverload,
+    /// Local client-side pacing limit: do not bench or spill over to the next subscription.
+    LocalLimit,
     /// Any other failure (transport, shape, spawn): fail over now, short retry backoff.
     Transient,
 }
 
-/// Classify a [`SummaryError`] into quota exhaustion, temporary rate-limit/overload, or transient.
+/// Classify a [`SummaryError`] into quota exhaustion, temporary rate-limit/overload, local limit,
+/// or transient failure.
 #[must_use]
 pub fn classify_failure(error: &SummaryError) -> FailureKind {
     let flat = error.to_string().to_ascii_lowercase();
-    if flat.contains("out of tokens")
+    if flat.contains("local pacing limit") {
+        FailureKind::LocalLimit
+    } else if flat.contains("out of tokens")
         || flat.contains("quota")
         || flat.contains("usage limit")
         || flat.contains("weekly limit")
@@ -77,8 +84,8 @@ pub fn classify_failure(error: &SummaryError) -> FailureKind {
 }
 
 /// Reads the next quota reset timestamp (Unix seconds) for a harness provider (`"claude"`,
-/// `"codex"`, `"agy"`). Abstracted behind a trait so unit tests can supply deterministic reset
-/// times without touching live logins.
+/// `"codex"`). Abstracted behind a trait so unit tests can supply deterministic reset times
+/// without touching live logins.
 pub trait QuotaResetReader: Send + Sync {
     /// Return a future Unix timestamp when `provider`'s exhausted bucket resets, if known.
     fn next_reset_unix(&self, provider: &str, now_unix: i64) -> Option<i64>;
@@ -104,7 +111,7 @@ pub fn reset_from_sample(sample: &agent_usage::model::Sample, now_unix: i64) -> 
 }
 
 /// Production quota-reset reader reusing `rs/agent-usage` (`agent_usage::claude::read`,
-/// `agent_usage::codex::read`, `agent_usage::agy::read`, and `agent_usage::paths::process_env`).
+/// `agent_usage::codex::read`, and `agent_usage::paths::process_env`).
 #[derive(Debug, Default)]
 pub struct AgentUsageQuotaReader;
 
@@ -114,7 +121,6 @@ impl QuotaResetReader for AgentUsageQuotaReader {
         let sample = match provider {
             "claude" => agent_usage::claude::read(env, now_unix),
             "codex" => agent_usage::codex::read(env, now_unix),
-            "agy" => agent_usage::agy::read(env, now_unix),
             _ => return None,
         };
         reset_from_sample(&sample, now_unix)
@@ -125,7 +131,7 @@ impl QuotaResetReader for AgentUsageQuotaReader {
 pub struct FailoverBackend {
     /// Human-readable label for logs and health reports (e.g. `"claude_session:claude-haiku-5-5"`).
     pub label: String,
-    /// Quota-reader provider name (`"claude"`, `"codex"`, `"agy"`), when applicable.
+    /// Quota-reader provider name (`"claude"`, `"codex"`), when applicable.
     pub provider: Option<&'static str>,
     /// The underlying summariser.
     pub summarizer: Arc<dyn Summarizer>,
@@ -212,6 +218,7 @@ impl FailoverSummarizer {
     async fn resolve_backoff(&self, index: usize, kind: FailureKind) -> Duration {
         let fallback = self.fallback_cooldown.max(Duration::from_secs(1));
         match kind {
+            FailureKind::LocalLimit => Duration::ZERO,
             FailureKind::Transient => TRANSIENT_BACKOFF.min(fallback),
             FailureKind::RateLimitOrOverload => SHORT_RATE_LIMIT_BACKOFF.min(fallback),
             FailureKind::QuotaExhausted => {
@@ -272,6 +279,7 @@ impl FailoverSummarizer {
         let class_label = match kind {
             FailureKind::QuotaExhausted => "quota_exhausted",
             FailureKind::RateLimitOrOverload => "rate_limited",
+            FailureKind::LocalLimit => "local_limit",
             FailureKind::Transient => "transient_error",
         };
         if let Some(next) = next_index {
@@ -453,6 +461,11 @@ impl FailoverSummarizer {
                 }
                 Err(error) => {
                     let kind = classify_failure(&error);
+                    if kind == FailureKind::LocalLimit {
+                        // Local client-side pacing refusal: never bench this backend or spill
+                        // traffic over to the next subscription.
+                        return Err(error);
+                    }
                     let wait = self.resolve_backoff(idx, kind).await;
                     let next_idx = order.get(pos + 1).copied();
                     self.record_failure(idx, next_idx, &error, kind, wait, Instant::now());
@@ -731,7 +744,7 @@ mod tests {
             &format!("out of tokens: weekly limit reached ({secret_token})"),
         );
         let codex = ScriptedBackend::ok("codex_session", "Codex summary.");
-        let agy = ScriptedBackend::ok("agy_session", "Agy summary.");
+        let third = ScriptedBackend::ok("fallback_session", "Fallback summary.");
         let reader = FixedQuotaReader::new(600);
         let failover = FailoverSummarizer::with_quota_reader(
             vec![
@@ -746,9 +759,9 @@ mod tests {
                     summarizer: codex.clone(),
                 },
                 FailoverBackend {
-                    label: "agy_session:gemini-4-hydrogen-low".to_owned(),
-                    provider: Some("agy"),
-                    summarizer: agy.clone(),
+                    label: "fallback_session:small".to_owned(),
+                    provider: None,
+                    summarizer: third.clone(),
                 },
             ],
             reader.clone(),
@@ -775,20 +788,23 @@ mod tests {
         assert_eq!(claude.calls(), 1);
         assert_eq!(codex.calls(), 2);
 
-        // Codex hits quota -> fails over to Agy; then Agy hits quota -> all exhausted.
+        // Codex hits quota -> fails over to third backend; then third hits quota -> all exhausted.
         codex.set_refused(&format!("quota exceeded ({secret_token})"));
-        assert_eq!(failover.summarize(&req).await.unwrap().text, "Agy summary.");
-        agy.set_refused(&format!("usage limit reached ({secret_token})"));
+        assert_eq!(
+            failover.summarize(&req).await.unwrap().text,
+            "Fallback summary."
+        );
+        third.set_refused(&format!("usage limit reached ({secret_token})"));
         let _ = failover.summarize(&req).await.unwrap_err();
 
         // All-exhausted short-circuit: next call returns immediately WITHOUT invoking any backend.
-        let calls_before = (claude.calls(), codex.calls(), agy.calls());
+        let calls_before = (claude.calls(), codex.calls(), third.calls());
         let short_circuit = failover.summarize(&req).await.unwrap_err();
         assert!(short_circuit
             .to_string()
             .contains("temporarily unavailable"));
         assert_eq!(
-            (claude.calls(), codex.calls(), agy.calls()),
+            (claude.calls(), codex.calls(), third.calls()),
             calls_before,
             "all-exhausted short-circuit must not call any backend"
         );
@@ -844,14 +860,14 @@ mod tests {
         );
 
         // Non-quota transient transport error also never queries quota reset.
-        let broken = ScriptedBackend::transport_err("agy_session", "connection reset by peer");
+        let broken = ScriptedBackend::transport_err("claude_session", "connection reset by peer");
         let healthy = ScriptedBackend::ok("codex_session", "Healthy.");
         let reader2 = FixedQuotaReader::new(3600);
         let failover2 = FailoverSummarizer::with_quota_reader(
             vec![
                 FailoverBackend {
-                    label: "agy_session:gemini-4-hydrogen-low".to_owned(),
-                    provider: Some("agy"),
+                    label: "claude_session:claude-haiku-5-5".to_owned(),
+                    provider: Some("claude"),
                     summarizer: broken.clone(),
                 },
                 FailoverBackend {
@@ -869,6 +885,56 @@ mod tests {
             0,
             "non-quota transient errors must not query quota reset"
         );
+    }
+
+    #[tokio::test]
+    async fn local_pacing_limit_does_not_bench_or_fail_over() {
+        let primary = ScriptedBackend::transport_err(
+            "claude_session",
+            "local pacing limit: claude_session would wait 45s (past 30s deadline)",
+        );
+        let secondary = ScriptedBackend::ok("codex_session", "Should not be called.");
+        let reader = FixedQuotaReader::new(600);
+        let failover = FailoverSummarizer::with_quota_reader(
+            vec![
+                FailoverBackend {
+                    label: "claude_session:claude-haiku-5-5".to_owned(),
+                    provider: Some("claude"),
+                    summarizer: primary.clone(),
+                },
+                FailoverBackend {
+                    label: "codex_session:gpt-5.4-mini".to_owned(),
+                    provider: Some("codex"),
+                    summarizer: secondary.clone(),
+                },
+            ],
+            reader.clone(),
+            Duration::from_secs(300),
+        );
+        let msg = sample_message();
+        let req = SummaryRequest::new(&msg, &[], 160);
+        let err = failover.summarize(&req).await.unwrap_err();
+        assert!(err.to_string().contains("local pacing limit"));
+        assert_eq!(primary.calls(), 1);
+        assert_eq!(
+            secondary.calls(),
+            0,
+            "local pacing refusal must not spill over to the next subscription"
+        );
+        assert_eq!(reader.calls(), 0);
+        assert_eq!(
+            failover.summarizer_health().unwrap().overall,
+            "ok",
+            "local pacing refusal must not bench or degrade the backend"
+        );
+        // Primary is NOT benched: once its local limiter allows a call, it serves immediately.
+        primary.set_ok("Primary served.");
+        assert_eq!(
+            failover.summarize(&req).await.unwrap().text,
+            "Primary served."
+        );
+        assert_eq!(primary.calls(), 2);
+        assert_eq!(secondary.calls(), 0);
     }
 
     #[tokio::test]

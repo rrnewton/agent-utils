@@ -82,7 +82,6 @@ impl SessionFactory for ClaudeFactory {
             model: Some(model.to_owned()),
             effort: self.effort.clone(),
             arguments: Vec::new(),
-            raw_argv: None,
             working_dir: Some(empty_sandbox_dir()),
         };
         let session = Session::spawn(config)

@@ -8,10 +8,11 @@
 //! threads with `sandbox: "read-only"`, `approvalPolicy: "never"`, `ephemeral: true`, in an empty
 //! non-writable working directory.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -24,6 +25,9 @@ use super::SummaryError;
 /// The slug this backend contributes to the cache key.
 pub const BACKEND: &str = "codex_session";
 
+/// Maximum bytes of `codex app-server` stderr retained for diagnostics on failure.
+const MAX_STDERR_BYTES: usize = 4096;
+
 /// One warm `codex app-server` process.
 pub struct CodexSession {
     program: String,
@@ -32,6 +36,7 @@ pub struct CodexSession {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     stdout_rx: Option<Receiver<String>>,
+    stderr_buf: Arc<Mutex<String>>,
     next_id: i64,
     thread_id: Option<String>,
     turns: u64,
@@ -52,6 +57,7 @@ impl CodexSession {
             child: None,
             stdin: None,
             stdout_rx: None,
+            stderr_buf: Arc::new(Mutex::new(String::new())),
             next_id: 1,
             thread_id: None,
             turns: 0,
@@ -59,6 +65,13 @@ impl CodexSession {
         };
         session.start(timeout)?;
         Ok(session)
+    }
+
+    fn stderr_snippet(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .map(|buf| buf.trim().to_owned())
+            .unwrap_or_default()
     }
 
     fn alloc_id(&mut self) -> i64 {
@@ -103,6 +116,13 @@ impl CodexSession {
                         )));
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let stderr = self.stderr_snippet();
+                        if !stderr.is_empty() {
+                            tracing::warn!(
+                                stderr = %stderr,
+                                "codex app-server exited mid-turn"
+                            );
+                        }
                         return Err(SummaryError::Transport(
                             "codex app-server ended mid-turn".to_owned(),
                         ));
@@ -178,7 +198,7 @@ impl CodexSession {
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| {
                 SummaryError::NotConfigured(Box::leak(
@@ -187,8 +207,23 @@ impl CodexSession {
             })?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         self.child = Some(child);
         self.thread_id = None;
+        if let Ok(mut buf) = self.stderr_buf.lock() {
+            buf.clear();
+        }
+        if let Some(stderr) = stderr {
+            let sink = Arc::clone(&self.stderr_buf);
+            std::thread::spawn(move || {
+                let mut limited = stderr.take(MAX_STDERR_BYTES as u64);
+                let mut text = String::new();
+                let _ = limited.read_to_string(&mut text);
+                if let Ok(mut buf) = sink.lock() {
+                    *buf = text;
+                }
+            });
+        }
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
             self.stop();
             return Err(SummaryError::Transport(
@@ -226,15 +261,12 @@ impl CodexSession {
         self.send_json(&init_msgs[1])?;
 
         let thread_start_id = self.alloc_id();
-        let mut params = json!({
+        let params = json!({
             "model": self.model,
             "sandbox": "read-only",
             "approvalPolicy": "never",
             "ephemeral": true,
         });
-        if let Some(effort) = &self.effort {
-            params["reasoningEffort"] = Value::String(effort.clone());
-        }
         self.send_json(&json!({
             "method": "thread/start",
             "id": thread_start_id,
@@ -284,13 +316,17 @@ impl WarmSession for CodexSession {
             .clone()
             .ok_or_else(|| SummaryError::Transport("codex thread not initialized".to_owned()))?;
         let turn_id = self.alloc_id();
+        let mut turn_params = json!({
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": prompt }],
+        });
+        if let Some(effort) = &self.effort {
+            turn_params["effort"] = Value::String(effort.clone());
+        }
         self.send_json(&json!({
             "method": "turn/start",
             "id": turn_id,
-            "params": {
-                "threadId": thread_id,
-                "input": [{ "type": "text", "text": prompt }],
-            }
+            "params": turn_params,
         }))?;
         let mut text = String::new();
         let mut deltas = String::new();
@@ -329,6 +365,14 @@ impl WarmSession for CodexSession {
                         }
                     }
                 }
+                "thread/tokenUsage/updated" => {
+                    if let Some(total) = params
+                        .pointer("/tokenUsage/total/totalTokens")
+                        .and_then(Value::as_u64)
+                    {
+                        self.tokens = total;
+                    }
+                }
                 "turn/completed" => {
                     let status = params
                         .pointer("/turn/status")
@@ -345,13 +389,6 @@ impl WarmSession for CodexSession {
                             .to_owned();
                         return Err(SummaryError::Refused(reason));
                     }
-                    if let Some(tokens) = params
-                        .pointer("/turn/usage/totalTokens")
-                        .or_else(|| params.pointer("/usage/total_tokens"))
-                        .and_then(Value::as_u64)
-                    {
-                        self.tokens = self.tokens.saturating_add(tokens);
-                    }
                     self.turns = self.turns.saturating_add(1);
                     let final_text = if !text.trim().is_empty() {
                         text
@@ -366,12 +403,23 @@ impl WarmSession for CodexSession {
                     return Ok(final_text);
                 }
                 "error" => {
+                    let will_retry = params
+                        .get("willRetry")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let reason = params
-                        .get("message")
-                        .or_else(|| params.pointer("/error/message"))
+                        .pointer("/error/message")
+                        .or_else(|| params.get("message"))
                         .and_then(Value::as_str)
                         .unwrap_or("codex session returned an error")
                         .to_owned();
+                    if will_retry {
+                        tracing::debug!(
+                            reason = %reason,
+                            "codex app-server reported retryable error; waiting for retry"
+                        );
+                        continue;
+                    }
                     return Err(SummaryError::Refused(reason));
                 }
                 _ => {}
@@ -509,8 +557,10 @@ mod tests {
                  *'\"method\":\"turn/start\"'*)\n\
                    turns=$((turns + 1))\n\
                    if [ \"$turns\" -eq 1 ]; then\n\
+                     printf '{\"method\":\"error\",\"params\":{\"willRetry\":true,\"error\":{\"message\":\"transient blip\"}}}\\n'\n\
                      printf '{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"text\":\"Warm codex summary.\"}}}\\n'\n\
-                     printf '{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\",\"usage\":{\"totalTokens\":55}}}}\\n'\n\
+                     printf '{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"thr-1\",\"turnId\":\"1\",\"tokenUsage\":{\"total\":{\"totalTokens\":55},\"last\":{\"totalTokens\":55}}}}\\n'\n\
+                     printf '{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}\\n'\n\
                    else\n\
                      printf '{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"failed\",\"error\":{\"message\":\"rate limit exceeded: out of tokens\"}}}}\\n'\n\
                    fi\n\

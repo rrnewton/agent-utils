@@ -26,10 +26,6 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// Extra operator arguments, validated against [`protocol::RESERVED_ARGUMENTS`].
     pub arguments: Vec<String>,
-    /// Optional explicit full argv override (for stream-json harnesses such as `agy` whose
-    /// CLI flags differ from `claude`'s). When `Some`, `program` is invoked with these exact
-    /// arguments instead of `protocol::protocol_arguments()` + `--tools ""`.
-    pub raw_argv: Option<Vec<String>>,
     /// Optional working directory for the child process (e.g. an empty sandbox directory).
     pub working_dir: Option<PathBuf>,
 }
@@ -41,7 +37,6 @@ impl Default for SessionConfig {
             model: None,
             effort: None,
             arguments: Vec::new(),
-            raw_argv: None,
             working_dir: None,
         }
     }
@@ -108,9 +103,7 @@ impl Session {
     /// [`Error::Spawn`] when the program cannot be started, or a plain message when the
     /// configured arguments are reserved.
     pub fn spawn(config: SessionConfig) -> Result<Self, Error> {
-        if config.raw_argv.is_none() {
-            protocol::validate_arguments(&config.arguments).map_err(Error::Shape)?;
-        }
+        protocol::validate_arguments(&config.arguments).map_err(Error::Shape)?;
         let session_id = protocol::random_uuid().map_err(Error::Spawn)?;
         let mut session = Self {
             config,
@@ -126,24 +119,19 @@ impl Session {
     }
 
     fn start(&mut self) -> Result<(), Error> {
-        let argv = if let Some(raw) = &self.config.raw_argv {
-            raw.clone()
-        } else {
-            let mut argv = protocol::protocol_arguments();
-            argv.extend(protocol::effective_arguments(&self.config.arguments, false));
-            // A summariser session never runs tools: an empty tool list, always.
-            argv.push("--tools".to_owned());
-            argv.push(String::new());
-            if let Some(model) = &self.config.model {
-                argv.push("--model".to_owned());
-                argv.push(model.clone());
-            }
-            if let Some(effort) = &self.config.effort {
-                argv.push("--effort".to_owned());
-                argv.push(effort.clone());
-            }
-            argv
-        };
+        let mut argv = protocol::protocol_arguments();
+        argv.extend(protocol::effective_arguments(&self.config.arguments, false));
+        // A summariser session never runs tools: an empty tool list, always.
+        argv.push("--tools".to_owned());
+        argv.push(String::new());
+        if let Some(model) = &self.config.model {
+            argv.push("--model".to_owned());
+            argv.push(model.clone());
+        }
+        if let Some(effort) = &self.config.effort {
+            argv.push("--effort".to_owned());
+            argv.push(effort.clone());
+        }
         let mut cmd = Command::new(&self.config.program);
         cmd.args(&argv)
             .stdin(Stdio::piped())
@@ -294,19 +282,9 @@ impl Session {
                             Some(sum("input_tokens") + sum("output_tokens"))
                         });
                     }
-                    let is_error = value
-                        .get("is_error")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let subtype = value.get("subtype").and_then(Value::as_str);
-                    let ok = !is_error && (subtype == Some("success") || subtype.is_none());
-                    if ok {
+                    if value.get("subtype").and_then(Value::as_str) == Some("success") {
                         if text.is_empty() {
-                            if let Some(result) = value
-                                .get("result")
-                                .or_else(|| value.get("response"))
-                                .and_then(Value::as_str)
-                            {
+                            if let Some(result) = value.get("result").and_then(Value::as_str) {
                                 text = result.to_owned();
                             }
                         }
@@ -318,16 +296,6 @@ impl Session {
                     }
                     let message = value
                         .get("result")
-                        .or_else(|| value.get("error"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("error result")
-                        .to_owned();
-                    return Err(Error::Refused(message));
-                }
-                Some("error") => {
-                    let message = value
-                        .get("message")
-                        .or_else(|| value.get("error"))
                         .and_then(Value::as_str)
                         .unwrap_or("error result")
                         .to_owned();
