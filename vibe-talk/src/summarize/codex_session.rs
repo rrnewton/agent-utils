@@ -213,15 +213,20 @@ impl CodexSession {
         if let Ok(mut buf) = self.stderr_buf.lock() {
             buf.clear();
         }
-        if let Some(stderr) = stderr {
+        if let Some(mut stderr) = stderr {
             let sink = Arc::clone(&self.stderr_buf);
             std::thread::spawn(move || {
-                let mut limited = stderr.take(MAX_STDERR_BYTES as u64);
                 let mut text = String::new();
-                let _ = limited.read_to_string(&mut text);
+                {
+                    let mut limited = stderr.by_ref().take(MAX_STDERR_BYTES as u64);
+                    let _ = limited.read_to_string(&mut text);
+                }
                 if let Ok(mut buf) = sink.lock() {
                     *buf = text;
                 }
+                // Keep draining stderr until EOF so the pipe's read end stays open and
+                // codex app-server never gets SIGPIPE/EPIPE after emitting >4 KiB of logs.
+                let _ = std::io::copy(&mut stderr, &mut std::io::sink());
             });
         }
         let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
@@ -587,5 +592,60 @@ mod tests {
             .unwrap_err();
         assert!(matches!(second, SummaryError::Refused(_)), "{second}");
         assert!(second.to_string().contains("out of tokens"));
+    }
+
+    #[tokio::test]
+    async fn stderr_over_4kib_does_not_close_pipe_or_kill_warm_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-talk-fake-codex-stderr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("fake-codex-stderr.sh");
+        // Emit >8 KiB to stderr on turn 1; if the parent closed stderr after 4 KiB,
+        // the second write would fail with SIGPIPE/broken pipe and kill the session.
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             turns=0\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"method\":\"initialize\"'*)\n\
+                   printf '{\"id\":1,\"result\":{\"ok\":true}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"thread/start\"'*)\n\
+                   printf '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thr-stderr\"}}}\\n'\n\
+                   ;;\n\
+                 *'\"method\":\"turn/start\"'*)\n\
+                   turns=$((turns + 1))\n\
+                   i=0\n\
+                   while [ \"$i\" -lt 200 ]; do\n\
+                     printf '0123456789abcdef0123456789abcdef0123456789abcdef\\n' >&2 || exit 1\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                   printf '{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"agentMessage\",\"text\":\"Turn %s ok.\"}}}\\n' \"$turns\"\n\
+                   printf '{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"status\":\"completed\"}}}\\n'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+        )
+        .expect("write fake codex stderr script");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        let summarizer = new(config(script.to_string_lossy().into_owned()));
+        let first = summarizer
+            .complete_prompt("sys", "turn 1")
+            .await
+            .expect("turn 1 survives >8 KiB stderr");
+        assert_eq!(first, "Turn 1 ok.");
+        let second = summarizer
+            .complete_prompt("sys", "turn 2")
+            .await
+            .expect("turn 2 reuses warm session after >8 KiB stderr");
+        assert_eq!(second, "Turn 2 ok.");
     }
 }

@@ -3968,11 +3968,13 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
             if entry.recycle_tokens.is_none() {
                 entry.recycle_tokens = parent_recycle_tokens;
             }
-            if entry.requests_per_minute.is_none() {
-                entry.requests_per_minute = parent_rpm;
-            }
-            if entry.burst.is_none() {
-                entry.burst = parent_burst;
+            if entry.backend != Some(LlmBackend::MuseExec) {
+                if entry.requests_per_minute.is_none() {
+                    entry.requests_per_minute = parent_rpm;
+                }
+                if entry.burst.is_none() {
+                    entry.burst = parent_burst;
+                }
             }
             resolved.push(llm_config_inner(entry, true)?);
         }
