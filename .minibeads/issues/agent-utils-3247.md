@@ -1,5 +1,5 @@
 ---
-title: 'validation-fragment-routing: registering one Rust step shouldn't buy 247 browser checks'
+title: 'validation-fragment-routing: registering one Rust step shouldn''t buy 247 browser checks'
 status: open
 priority: 1
 issue_type: task
