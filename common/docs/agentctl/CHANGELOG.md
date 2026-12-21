@@ -7,6 +7,20 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.5] - 2026-12-21
+
+### Fixed
+
+- The headless slot's farm reds get their fixes
+  (#3328 headless-slot-box). The restore tests no longer redefine a
+  helper, because the one that scripts a manager's Eden restart has a
+  name of its own instead of sharing the older per-project one's,
+  which had stopped the whole test target from building. The cross
+  differential expects the `wrkslots` a restore row names, null
+  where nobody configured a manager, rather than
+  dropping a field the guide documents, and the slot manager's
+  docstring stands alone in the published package.
+
 ## [0.47.4] - 2026-12-21
 
 ### Fixed

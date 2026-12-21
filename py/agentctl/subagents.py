@@ -14546,7 +14546,7 @@ def wrkslots_executable(registry: str | Path | None = None) -> str | None:
     relative path handed over as written would name the project's copy
     rather than the one ``-C`` left this command beside, and a bare name
     would be looked up on a PATH whose relative entries mean something
-    else there. This edition does consult PATH, unlike the Rust one, so
+    else there. This edition does consult PATH, unlike the other one, so
     a bare name goes through ``shutil.which`` first and the answer is
     made absolute like the rest.
 
