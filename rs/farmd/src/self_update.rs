@@ -22,8 +22,10 @@ use std::time::Duration;
 
 /// Schema identifier for the signed release manifest.
 pub const RELEASE_SCHEMA: &str = "farmd/releases/v1";
-/// Domain prefix signed by the server's Ed25519 identity key for each release.
+/// Domain prefix signed by the offline Ed25519 release key for v1 releases.
 pub const RELEASE_SIGNING_DOMAIN: &str = "farmd/release/v1";
+/// Domain prefix signed when a release carries a signed `expires_ms` timestamp (MED-2).
+pub const RELEASE_SIGNING_DOMAIN_V2: &str = "farmd/release/v2";
 /// Schema identifier for the persisted update record (`update-record.json`).
 pub const UPDATE_RECORD_SCHEMA: &str = "farmd/update-record/v1";
 /// Maximum accepted release binary size (64 MiB).
@@ -73,8 +75,11 @@ pub struct ReleaseEntry {
     pub sha256: String,
     /// Exact binary byte length.
     pub size: u64,
-    /// Hex-encoded 64-byte Ed25519 signature by the farm server's pinned key.
+    /// Hex-encoded 64-byte Ed25519 signature by the offline release-signing key.
     pub signature: String,
+    /// Optional signed expiry timestamp (epoch ms) preventing freeze attacks (MED-2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
 }
 
 /// Signed release index returned by `/farm-api/v1/releases` and wire verb `releases`.
@@ -102,15 +107,42 @@ pub struct UpdateRecord {
     pub updated_ms: u64,
 }
 
-/// Canonical byte string signed by the server's Ed25519 key for a release.
+/// Canonical byte string signed by the offline Ed25519 key for a v1 release.
 pub fn signing_message(platform: &str, version: &str, sha256: &str, size: u64) -> Vec<u8> {
     format!("{RELEASE_SIGNING_DOMAIN}\n{platform}\n{version}\n{sha256}\n{size}").into_bytes()
 }
 
-/// Parse a dotted `major.minor.patch` semver triple (ignoring any `-pre`/`+build`).
-pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.trim().strip_prefix('v').unwrap_or(v.trim());
-    let core = core.split(['-', '+']).next()?;
+/// Canonical byte string signed when `expires_ms` is present (`farmd/release/v2`).
+pub fn signing_message_for_entry(
+    platform: &str,
+    version: &str,
+    sha256: &str,
+    size: u64,
+    expires_ms: Option<u64>,
+) -> Vec<u8> {
+    match expires_ms {
+        Some(ts) => {
+            format!("{RELEASE_SIGNING_DOMAIN_V2}\n{platform}\n{version}\n{sha256}\n{size}\n{ts}")
+                .into_bytes()
+        }
+        None => signing_message(platform, version, sha256, size),
+    }
+}
+
+/// Parse a dotted `major.minor.patch` semver triple plus optional pre-release tag
+/// (`None` = stable release, which ranks higher than `Some(pre)` per SemVer 2.0).
+pub fn parse_semver(v: &str) -> Option<(u64, u64, u64, Option<String>)> {
+    let trimmed = v.trim();
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let without_v = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = without_v.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
+        Some(_) => return None,
+        None => (without_build, None),
+    };
     let mut parts = core.split('.');
     let maj = parts.next()?.parse::<u64>().ok()?;
     let min = parts.next()?.parse::<u64>().ok()?;
@@ -118,19 +150,51 @@ pub fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((maj, min, pat))
+    Some((maj, min, pat, pre))
 }
 
-/// True iff `candidate` is strictly newer than `current`. Never downgrades.
+fn cmp_prerelease(a: &Option<String>, b: &Option<String>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            for (ia, ib) in pa.split('.').zip(pb.split('.')) {
+                let ord = match (ia.parse::<u64>(), ib.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => ia.cmp(ib),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            pa.split('.').count().cmp(&pb.split('.').count())
+        }
+    }
+}
+
+/// True iff `candidate` is strictly newer than `current` (including pre-release
+/// ordering per SemVer 2.0). Never downgrades.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     match (parse_semver(candidate), parse_semver(current)) {
-        (Some(c), Some(cur)) => c > cur,
+        (Some((cmaj, cmin, cpat, cpre)), Some((maj, min, pat, pre))) => {
+            let core_ord = (cmaj, cmin, cpat).cmp(&(maj, min, pat));
+            if core_ord != std::cmp::Ordering::Equal {
+                core_ord == std::cmp::Ordering::Greater
+            } else {
+                cmp_prerelease(&cpre, &pre) == std::cmp::Ordering::Greater
+            }
+        }
         _ => false,
     }
 }
 
-/// Verify release size, SHA-256 hash, and strict Ed25519 signature against
-/// the client's pinned offline `release_keys` (never the server transport key).
+/// Verify release size, SHA-256 hash, signed field hygiene, optional expiry,
+/// and strict Ed25519 signature against the client's pinned offline
+/// `release_keys` (never the server transport key).
 pub fn verify_release(
     entry: &ReleaseEntry,
     bytes: &[u8],
@@ -141,6 +205,22 @@ pub fn verify_release(
             "no-release-key: auto-update refused because no offline release-signing key is pinned"
                 .into(),
         );
+    }
+    if !safe_id(&entry.platform) {
+        return Err(format!("bad-release-platform: {:?}", entry.platform));
+    }
+    if parse_semver(&entry.version).is_none()
+        || entry
+            .version
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("bad-release-version: {:?}", entry.version));
+    }
+    if let Some(exp) = entry.expires_ms {
+        if now_ms() >= exp {
+            return Err(format!("expired-release: manifest expired at {exp}"));
+        }
     }
     if entry.size == 0 || entry.size > RELEASE_MAX_BYTES {
         return Err(format!(
@@ -168,7 +248,13 @@ pub fn verify_release(
     let sig_bytes: [u8; 64] = unhex::<64>(entry.signature.trim())
         .ok_or_else(|| "bad-release-signature: manifest signature is malformed".to_string())?;
     let sig = Signature::from_bytes(&sig_bytes);
-    let msg = signing_message(&entry.platform, &entry.version, &expected_hash, entry.size);
+    let msg = signing_message_for_entry(
+        &entry.platform,
+        &entry.version,
+        &expected_hash,
+        entry.size,
+        entry.expires_ms,
+    );
     let mut any_valid_key = false;
     for key_hex in release_keys {
         let Some(key_bytes) = unhex::<32>(key_hex.trim()) else {
@@ -363,8 +449,58 @@ pub fn cleanup_prev_binary(exe: &Path) {
     let _ = std::fs::remove_file(prev_binary_path(exe));
 }
 
-/// Write, atomically swap, health-check, and clean up (or roll back) a
-/// verified release binary.
+struct UpdateLock {
+    _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for UpdateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_update_lock(parent: &Path) -> Result<UpdateLock, String> {
+    let path = parent.join(".farmd-update.lock");
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("update-lock {}: {e}", path.display()))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err("update-busy: another farmd update is in progress".into());
+        }
+        Ok(UpdateLock { _file: f, path })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(&path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(32) {
+                    "update-busy: another farmd update is in progress".into()
+                } else {
+                    format!("update-lock {}: {e}", path.display())
+                }
+            })?;
+        Ok(UpdateLock { _file: f, path })
+    }
+}
+
+/// Write, health-check BEFORE replacing `target_exe`, and atomically swap a
+/// verified release binary (serialized by `.farmd-update.lock` — MED-2).
 pub fn apply_verified_binary<F>(
     target_exe: &Path,
     new_bytes: &[u8],
@@ -375,30 +511,36 @@ pub fn apply_verified_binary<F>(
 where
     F: FnOnce(&Path) -> Result<(), String>,
 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let parent = target_exe.parent().ok_or_else(|| {
         format!(
             "update-path: {} has no parent directory",
             target_exe.display()
         )
     })?;
-    let tmp = parent.join(format!(".farmd-update-{}.tmp", std::process::id()));
-    let prev = prev_binary_path(target_exe);
+    let _lock = acquire_update_lock(parent)?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".farmd-update-{}-{}-{seq}.tmp",
+        std::process::id(),
+        now_ms()
+    ));
     let write_res = (|| -> Result<(), String> {
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755);
+        }
+        let mut f = opts
             .open(&tmp)
             .map_err(|e| format!("update-stage {}: {e}", tmp.display()))?;
         std::io::Write::write_all(&mut f, new_bytes)
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("update-write {}: {e}", tmp.display()))?;
-        #[cfg(not(windows))]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("update-chmod {}: {e}", tmp.display()))?;
-        }
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -406,37 +548,46 @@ where
         return Err(e);
     }
 
-    // Move existing binary to `.prev` (allowed even while running on both Linux & Windows).
-    let _ = std::fs::remove_file(&prev);
-    let had_prev = target_exe.exists();
-    if had_prev {
-        if let Err(e) = std::fs::rename(target_exe, &prev) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("update-backup {}: {e}", prev.display()));
-        }
-    }
-    if let Err(e) = std::fs::rename(&tmp, target_exe) {
+    // Probe the staged binary BEFORE replacing target_exe so a failing binary
+    // never touches the live executable (MED-2).
+    if let Err(probe_err) = health_probe(&tmp) {
         let _ = std::fs::remove_file(&tmp);
-        if had_prev {
-            let _ = std::fs::rename(&prev, target_exe);
-        }
-        return Err(format!("update-swap {}: {e}", target_exe.display()));
-    }
-
-    // Verify the new binary passes the health check before committing.
-    if let Err(probe_err) = health_probe(target_exe) {
-        let failed = parent.join(format!(".farmd-failed-{}.tmp", std::process::id()));
-        let _ = std::fs::rename(target_exe, &failed);
-        if had_prev {
-            let _ = std::fs::rename(&prev, target_exe);
-        }
-        let _ = std::fs::remove_file(&failed);
         return Err(format!("update-rollback: {probe_err}"));
     }
 
-    // Best-effort cleanup of `.prev` (on Windows the currently executing image
-    // may remain locked until this process exits; the new process cleans it up).
-    let _ = std::fs::remove_file(&prev);
+    #[cfg(not(windows))]
+    {
+        // Single atomic rename on Unix replaces the running inode cleanly with
+        // zero window where target_exe is absent.
+        if let Err(e) = std::fs::rename(&tmp, target_exe) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("update-swap {}: {e}", target_exe.display()));
+        }
+        let _ = std::fs::remove_file(prev_binary_path(target_exe));
+    }
+    #[cfg(windows)]
+    {
+        // On Windows a running .exe cannot be overwritten directly, so move
+        // target_exe -> .prev and then rename the already-probed tmp -> target_exe.
+        let prev = prev_binary_path(target_exe);
+        let _ = std::fs::remove_file(&prev);
+        let had_prev = target_exe.exists();
+        if had_prev {
+            if let Err(e) = std::fs::rename(target_exe, &prev) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("update-backup {}: {e}", prev.display()));
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, target_exe) {
+            let _ = std::fs::remove_file(&tmp);
+            if had_prev {
+                let _ = std::fs::rename(&prev, target_exe);
+            }
+            return Err(format!("update-swap {}: {e}", target_exe.display()));
+        }
+        let _ = std::fs::remove_file(&prev);
+    }
+
     Ok(UpdateRecord {
         schema: UPDATE_RECORD_SCHEMA.into(),
         from_version: from_version.into(),
@@ -445,8 +596,47 @@ where
     })
 }
 
+fn run_probe_with_timeout(
+    mut cmd: std::process::Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<std::process::Output, String> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("probe {label} spawn: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|e| format!("probe {label} output: {e}"));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "probe {label} timed out after {} s",
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("probe {label} wait: {e}"));
+            }
+        }
+    }
+}
+
 /// Default health probe: verify `--version` prints `farmd <expected>` and
-/// `ping` succeeds against the configured farm server.
+/// `ping` succeeds against the configured farm server, each bounded to 15 s.
 pub fn default_health_probe(
     new_exe: &Path,
     expected_version: &str,
@@ -455,19 +645,14 @@ pub fn default_health_probe(
     token_file: &Path,
 ) -> Result<(), String> {
     let mut ver_cmd = std::process::Command::new(new_exe);
-    ver_cmd
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
+    ver_cmd.arg("--version");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         ver_cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let ver_out = ver_cmd
-        .output()
-        .map_err(|e| format!("probe --version spawn: {e}"))?;
+    let ver_out = run_probe_with_timeout(ver_cmd, Duration::from_secs(15), "--version")?;
     if !ver_out.status.success() {
         return Err(format!("probe --version exited {}", ver_out.status));
     }
@@ -490,19 +675,14 @@ pub fn default_health_probe(
             server_key,
             "--token-file",
         ])
-        .arg(token_file)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .arg(token_file);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         ping_cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let ping_out = ping_cmd
-        .output()
-        .map_err(|e| format!("probe ping spawn: {e}"))?;
+    let ping_out = run_probe_with_timeout(ping_cmd, Duration::from_secs(15), "ping")?;
     if !ping_out.status.success() {
         let err = String::from_utf8_lossy(&ping_out.stderr);
         return Err(format!(
@@ -515,14 +695,14 @@ pub fn default_health_probe(
 }
 
 /// Fetch the signed release manifest over either HTTPS (`/farm-api/v1/releases`)
-/// or the reference wire (`releases`).
+/// or the reference wire (`releases`), validating `manifest.schema`.
 pub fn fetch_manifest(
     addr: &str,
     server_key: &str,
     token: &str,
     timeout: Duration,
 ) -> Result<ReleaseManifest, String> {
-    if https_wire::is_http_server(addr) {
+    let manifest: ReleaseManifest = if https_wire::is_http_server(addr) {
         let raw = https_wire::get_authenticated(
             addr,
             server_key,
@@ -531,7 +711,7 @@ pub fn fetch_manifest(
             timeout,
             256 * 1024,
         )?;
-        serde_json::from_slice(&raw).map_err(|e| format!("bad-release-manifest: {e}"))
+        serde_json::from_slice(&raw).map_err(|e| format!("bad-release-manifest: {e}"))?
     } else {
         let (val, _) = request_with_deadline(
             addr,
@@ -542,8 +722,15 @@ pub fn fetch_manifest(
             &[],
             timeout,
         )?;
-        serde_json::from_value(val).map_err(|e| format!("bad-release-manifest: {e}"))
+        serde_json::from_value(val).map_err(|e| format!("bad-release-manifest: {e}"))?
+    };
+    if manifest.schema != RELEASE_SCHEMA {
+        return Err(format!(
+            "bad-release-manifest: unexpected schema {:?}",
+            manifest.schema
+        ));
     }
+    Ok(manifest)
 }
 
 /// Download a release binary over either HTTPS (`/farm-api/v1/releases/<platform>`)
@@ -674,9 +861,13 @@ mod tests {
         assert!(is_newer("0.45.0", "0.44.6"));
         assert!(is_newer("0.44.7", "0.44.6"));
         assert!(is_newer("1.0.0", "0.99.99"));
+        assert!(is_newer("0.52.0", "0.52.0-rc1"));
+        assert!(is_newer("0.52.0-rc2", "0.52.0-rc1"));
+        assert!(!is_newer("0.52.0-rc1", "0.52.0"));
         assert!(!is_newer("0.44.6", "0.44.6"));
         assert!(!is_newer("0.44.5", "0.44.6"));
         assert!(!is_newer("not-a-version", "0.44.6"));
+        assert!(!is_newer("0.52.0\n0.53.0", "0.44.6"));
     }
 
     #[test]
@@ -690,12 +881,44 @@ mod tests {
         let entry = ReleaseEntry {
             platform: "linux-x86_64".into(),
             version: "0.45.0".into(),
-            sha256: hash,
+            sha256: hash.clone(),
             size,
             signature: hex(&sig.to_bytes()),
+            expires_ms: None,
         };
         let keys = vec![pk_hex.clone()];
         verify_release(&entry, body, &keys).unwrap();
+
+        // Signed v2 manifest with future expiry verifies; expired refuses (MED-2).
+        let future_exp = now_ms() + 3_600_000;
+        let sig_v2 = sk.sign(&signing_message_for_entry(
+            "linux-x86_64",
+            "0.45.0",
+            &hash,
+            size,
+            Some(future_exp),
+        ));
+        let entry_v2 = ReleaseEntry {
+            platform: "linux-x86_64".into(),
+            version: "0.45.0".into(),
+            sha256: hash.clone(),
+            size,
+            signature: hex(&sig_v2.to_bytes()),
+            expires_ms: Some(future_exp),
+        };
+        verify_release(&entry_v2, body, &keys).unwrap();
+
+        let mut expired = entry_v2;
+        expired.expires_ms = Some(1);
+        let err_exp = verify_release(&expired, body, &keys).unwrap_err();
+        assert!(err_exp.starts_with("expired-release:"), "{err_exp}");
+
+        // Control char in version or bad platform refused before signature check.
+        let mut bad_plat = entry.clone();
+        bad_plat.platform = "../evil".into();
+        assert!(verify_release(&bad_plat, body, &keys)
+            .unwrap_err()
+            .starts_with("bad-release-platform:"));
 
         // Empty release_keys -> fail-closed no-release-key
         let err_empty = verify_release(&entry, body, &[]).unwrap_err();

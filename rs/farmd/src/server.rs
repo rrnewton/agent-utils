@@ -200,6 +200,8 @@ struct ReleaseOverride {
     signature: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    expires_ms: Option<u64>,
 }
 
 struct ReleaseCandidate {
@@ -208,6 +210,7 @@ struct ReleaseCandidate {
     version: String,
     sig_override: Option<String>,
     hash_override: Option<String>,
+    expires_ms: Option<u64>,
 }
 
 /// Compute SHA-256 of a file by streaming 64 KiB chunks (never reads a 64 MiB
@@ -325,6 +328,7 @@ fn scan_releases(cfg: &ServerConfig) -> (self_update::ReleaseManifest, BTreeMap<
                     version: ov.version,
                     sig_override: Some(sig),
                     hash_override: ov.sha256,
+                    expires_ms: ov.expires_ms,
                 });
             }
         }
@@ -349,6 +353,7 @@ fn scan_releases(cfg: &ServerConfig) -> (self_update::ReleaseManifest, BTreeMap<
             sha256,
             size,
             signature,
+            expires_ms: c.expires_ms,
         });
         paths.insert(c.platform, c.path);
     }
@@ -3348,13 +3353,17 @@ fn handle_http_conn<S: Read + Write>(
                 );
                 return;
             };
+            let domain_msg = format!("farmd/https-challenge/v1\n{ch}");
+            let domain_sig = key.sign(domain_msg.as_bytes());
             let sig = key.sign(ch.as_bytes());
             write_http_json(
                 &mut stream,
                 200,
                 &json!({
                     "schema": WIRE,
+                    "challenge_domain": "farmd/https-challenge/v1",
                     "server_key": hex(key.verifying_key().as_bytes()),
+                    "domain_signature": hex(&domain_sig.to_bytes()),
                     "signature": hex(&sig.to_bytes()),
                 }),
             );

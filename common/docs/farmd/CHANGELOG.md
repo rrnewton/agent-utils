@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.52.4] - 2026-12-20
+
+### Security
+
+- Closed **MED-1** (domain-separated `/challenge` + `verify_strict`) and **MED-2** (hardened `self_update.rs` swap lifecycle) from `#426 farmd-security-medium-low`:
+  - **MED-1**: Signed `domain_signature` over `farmd/https-challenge/v1\n<challenge>` in `server.rs` `/challenge` (preserving legacy `signature` during transition) and upgraded `https_wire::verify_server_challenge` to `VerifyingKey::verify_strict`, verifying `domain_signature` whenever present.
+  - **MED-2**: Serialized concurrent self-updaters with `.farmd-update.lock`, staged with `create_new(true)` + unique suffix, probed staged binaries with a 15 s per-command timeout BEFORE replacing `target_exe`, swapped via single atomic `rename` on Unix, validated `manifest.schema`, rejected control characters in signed fields, implemented SemVer 2.0 pre-release comparison, and added optional signed `expires_ms` (`farmd/release/v2`) to prevent freeze attacks.
+
 ## [0.52.3] - 2026-12-20
 
 ### Security

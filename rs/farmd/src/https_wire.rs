@@ -12,7 +12,7 @@
 
 use crate::*;
 use base64::Engine as _;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{json, Value};
@@ -615,20 +615,33 @@ pub(crate) fn verify_server_challenge(
             &server_key[..12]
         ));
     }
-    let sig_hex = v["signature"]
-        .as_str()
-        .ok_or("server-auth: missing signature")?;
     let pk_bytes: [u8; 32] = hex_decode(server_key)?
         .try_into()
         .map_err(|_| "server-auth: bad key length")?;
-    let sig_bytes: [u8; 64] = hex_decode(sig_hex)?
-        .try_into()
-        .map_err(|_| "server-auth: bad signature length")?;
     let vk = VerifyingKey::from_bytes(&pk_bytes)
         .map_err(|e| format!("server-auth: bad verifying key: {e}"))?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify(challenge.as_bytes(), &sig)
-        .map_err(|_| "server-auth: invalid server signature".to_string())
+    // Prefer domain-separated challenge signature verified strictly (MED-1);
+    // fall back to strict-verified legacy signature only when talking to an
+    // older server that does not yet emit domain_signature.
+    if let Some(domain_sig_hex) = v["domain_signature"].as_str() {
+        let sig_bytes: [u8; 64] = hex_decode(domain_sig_hex)?
+            .try_into()
+            .map_err(|_| "server-auth: bad domain_signature length")?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        let msg = format!("farmd/https-challenge/v1\n{challenge}");
+        vk.verify_strict(msg.as_bytes(), &sig)
+            .map_err(|_| "server-auth: invalid domain-separated server signature".to_string())
+    } else {
+        let sig_hex = v["signature"]
+            .as_str()
+            .ok_or("server-auth: missing signature")?;
+        let sig_bytes: [u8; 64] = hex_decode(sig_hex)?
+            .try_into()
+            .map_err(|_| "server-auth: bad signature length")?;
+        let sig = Signature::from_bytes(&sig_bytes);
+        vk.verify_strict(challenge.as_bytes(), &sig)
+            .map_err(|_| "server-auth: invalid server signature".to_string())
+    }
 }
 
 pub(crate) fn https_request(
