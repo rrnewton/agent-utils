@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.64.1] - 2026-12-21
+
+### Fixed
+
+- Preserve legacy terminal reports, fence and recover owned attempt cgroups, and keep governed pause and drain independent of the governor's desktop freeze.
+- Bound stale pauses and server pause credit. Confirm requeues from Linux desktops and preserve the owner-requeue cause on wall-timeout-only profiles.
+
 ## [0.64.0] - 2026-12-21
 
 ### Added

@@ -1002,6 +1002,49 @@ fn image_absent_toggle(log: &Path) -> PathBuf {
     PathBuf::from(format!("{}.image-absent", log.display()))
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn ungoverned_container_pause_refusal_releases_the_only_slot() {
+    if std::env::consts::ARCH != "x86_64" {
+        return; // The fake image is amd64.
+    }
+    let mut farm = Farm::new("pause-custody-refusal");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_docker(&farm.dir, "docker", true, &image);
+    let profiles = json!({
+        "boxed": profile(vec!["/guest".into()], json!({"kind":"docker","image":image,"binary":bin}))
+    });
+    let config = farm.config(profiles);
+    let mut worker: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    worker["slots"] = json!(1);
+    // A configured presence source requires owned cgroup custody.
+    worker["presence_files"] = json!([farm.dir.join("presence.json")]);
+    std::fs::write(&config, worker.to_string()).unwrap();
+    farm.workers.push(farm.spawn_worker(&config, None));
+    let refused = |id: &str| {
+        wait_until("container refused before spawn", || {
+            let status = farm.call("status", json!({"job_id":id}));
+            status["job"]["attempts"]
+                .as_array()?
+                .iter()
+                .any(|attempt| {
+                    attempt["outcome"] == "refused"
+                        && attempt["reason"] == "owner pause requires a delegated attempt cgroup"
+                })
+                .then_some(())
+        });
+    };
+    let first = farm.submit("first", "boxed", 60);
+    refused(&first);
+    farm.call("cancel", json!({"job_id":first}));
+    let second = farm.submit("second", "boxed", 60);
+    refused(&second);
+    assert!(!calls(&log)
+        .iter()
+        .any(|argv| argv.first().is_some_and(|arg| arg == "run")
+            && argv.get(1).is_none_or(|arg| arg != "--help")));
+}
+
 #[test]
 fn docker_fake_cli_contract_and_doctor() {
     // amd64 fake; on another arch the preflight rightly refuses.

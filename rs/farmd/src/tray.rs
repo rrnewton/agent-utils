@@ -169,6 +169,8 @@ pub(crate) struct ControlState {
     pub(crate) pause_choice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pause_kind: Option<PauseKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) drain_from_light: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pause_requeues: Option<PauseRequeues>,
     #[serde(default)]
@@ -216,6 +218,7 @@ impl ControlState {
             paused_until_ms: None,
             pause_choice: None,
             pause_kind: None,
+            drain_from_light: false,
             pause_requeues: None,
             full_now_since_ms: None,
             updated_ms: 0,
@@ -234,6 +237,7 @@ impl ControlState {
                 paused_until_ms: None,
                 pause_choice: None,
                 pause_kind: None,
+                drain_from_light: false,
                 pause_requeues: None,
                 full_now_since_ms: None,
                 updated_ms: now_ms,
@@ -252,6 +256,7 @@ impl ControlState {
                     paused_until_ms: until,
                     pause_choice,
                     pause_kind: None,
+                    drain_from_light: false,
                     pause_requeues: None,
                     full_now_since_ms: None,
                     updated_ms: now_ms,
@@ -271,6 +276,7 @@ impl ControlState {
                 paused_until_ms: None,
                 pause_choice: None,
                 pause_kind: None,
+                drain_from_light: false,
                 pause_requeues: None,
                 full_now_since_ms: None,
                 updated_ms: now_ms,
@@ -311,6 +317,10 @@ impl ControlState {
             _ => None,
         };
         if let Some(mut n) = next {
+            if n.pause_kind == Some(PauseKind::Drain) {
+                n.drain_from_light = self.mode == "light" || self.drain_from_light;
+                n.full_now_since_ms = self.full_now_since_ms;
+            }
             if matches!(action, "mode-full" | "mode-light") && self.mode != "paused" {
                 n.full_now_since_ms = self.full_now_since_ms;
             }
@@ -710,6 +720,8 @@ pub(crate) struct PresenceSnapshot {
     pub(crate) pause_until_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pause_kind: Option<PauseKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) drain_from_light: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) pause_requeues: Option<PauseRequeues>,
     /// Effective budget percentage: 100 when idle+Full, 50 when active or Light, 0 when Paused.
@@ -799,9 +811,10 @@ pub(crate) fn presence_snapshot_for_signals(
     };
     let eff = control.effective(now_ms);
     let threshold = policy.away_threshold_ms();
-    let full_now = eff
-        .full_now_since_ms
-        .filter(|_| eff.mode != "paused" && signals.idle_ms.is_some_and(|idle| idle < threshold));
+    let full_now = eff.full_now_since_ms.filter(|_| {
+        (eff.mode != "paused" || eff.pause_kind == Some(PauseKind::Drain))
+            && signals.idle_ms.is_some_and(|idle| idle < threshold)
+    });
     let (state, effective_mode, budget_percent, budget_reason) =
         if eff.pause_kind == Some(PauseKind::Drain) {
             let state = match effective_idle {
@@ -836,6 +849,7 @@ pub(crate) fn presence_snapshot_for_signals(
         mode: eff.mode,
         pause_until_ms: eff.paused_until_ms,
         pause_kind: eff.pause_kind,
+        drain_from_light: eff.drain_from_light,
         pause_requeues: eff.pause_requeues,
         budget_percent,
         budget_reason: budget_reason.into(),

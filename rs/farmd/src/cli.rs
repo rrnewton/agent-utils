@@ -3042,15 +3042,24 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
                     let jobs = pause_preview(choice, &policy, *timeout);
                     if !jobs.is_empty() {
                         #[cfg(windows)]
-                        let confirmed = crate::tray_windows::confirm_pause(&pause_warning(&jobs));
+                        let confirmed =
+                            Some(crate::tray_windows::confirm_pause(&pause_warning(&jobs)));
                         #[cfg(not(windows))]
-                        let confirmed = confirm_pause_cli(&jobs);
-                        if !confirmed || pause_preview(choice, &policy, *timeout) != jobs {
-                            return false;
+                        let confirmed = match confirm_pause_desktop(&jobs) {
+                            Ok(confirmed) => Some(confirmed),
+                            Err(e) => {
+                                eprintln!("farmd tray: {e}; pausing with all jobs frozen");
+                                None
+                            }
+                        };
+                        if let Some(confirmed) = confirmed {
+                            if !confirmed || pause_preview(choice, &policy, *timeout) != jobs {
+                                return false;
+                            }
+                            pause_requeues = Some(tray::PauseRequeues::Listed(
+                                jobs.into_iter().map(|(id, _)| id).collect(),
+                            ));
                         }
-                        pause_requeues = Some(tray::PauseRequeues::Listed(
-                            jobs.into_iter().map(|(id, _)| id).collect(),
-                        ));
                     }
                 }
             }
@@ -3327,6 +3336,31 @@ fn confirm_pause_cli(jobs: &[(String, String)]) -> bool {
         && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
+#[cfg(not(windows))]
+fn confirm_pause_desktop(jobs: &[(String, String)]) -> Result<bool, String> {
+    if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return Err("no graphical session for a pause confirmation".into());
+    }
+    let message = pause_warning(jobs);
+    let mut dialog = if on_path("zenity") {
+        let mut cmd = std::process::Command::new("zenity");
+        cmd.args(["--question", "--title=Pause farm jobs", "--default-cancel"])
+            .arg(format!("--text={message}"));
+        cmd
+    } else if on_path("kdialog") {
+        let mut cmd = std::process::Command::new("kdialog");
+        cmd.args(["--title", "Pause farm jobs", "--yesno", &message]);
+        cmd
+    } else {
+        return Err("no desktop confirmation program (zenity or kdialog)".into());
+    };
+    match dialog.status().map_err(|e| e.to_string())?.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        other => Err(format!("desktop confirmation returned {other:?}")),
+    }
+}
+
 fn mode_cli(rest: &[String]) -> Result<(), String> {
     let mut positional: Vec<&str> = Vec::new();
     let mut flag_args: Vec<String> = Vec::new();
@@ -3435,7 +3469,7 @@ fn mode_cli(rest: &[String]) -> Result<(), String> {
                 None
             } else {
                 if !confirm_pause_cli(&jobs) {
-                    return Err("pause was not confirmed".into());
+                    return Err("pause was not confirmed; use a terminal to confirm the list or --yes to authorize configured requeues".into());
                 }
                 if pause_preview(&choice, &policy, 2000) != jobs {
                     return Err("running jobs changed, refresh the pause preview".into());

@@ -1446,7 +1446,7 @@ fn freeze_payload(root: &Path, bound: Duration) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
-fn thaw_tree(p: &Path) -> Result<(), String> {
+pub(crate) fn thaw_tree(p: &Path) -> Result<(), String> {
     if p.exists() {
         cg_write(&p.join("cgroup.freeze"), "0")?;
     }
@@ -1525,7 +1525,7 @@ fn kill_container_payloads_first(roots: &[PathBuf]) {
 }
 /// Remove a cgroup and every descendant, deepest first: an empty
 /// nested run must not leak its job root.
-fn remove_cgroup_tree(p: &Path) -> bool {
+pub(crate) fn remove_cgroup_tree(p: &Path) -> bool {
     for c in child_cgroups(p) {
         remove_cgroup_tree(&c);
     }
@@ -1654,6 +1654,12 @@ fn memory_cap(target: u64, declared: u64) -> u64 {
 
 /// The live governor: scope, caps, registry, published snapshot.
 type DeclaredMap = BTreeMap<(String, u64), (String, u64, u64, u64)>;
+#[derive(Default)]
+struct PayloadFreezes {
+    desktop: bool,
+    owner: std::collections::BTreeSet<PathBuf>,
+}
+
 /// Governor runtime.
 pub struct Runtime {
     /// Resolved config.
@@ -1670,6 +1676,7 @@ pub struct Runtime {
     snapshot: Mutex<GovernorAd>,
     /// Job roots with their payload leaves (custody is per root).
     registered: Mutex<Vec<(PathBuf, PathBuf, bool)>>,
+    freezes: Mutex<PayloadFreezes>,
     /// Admitted (memory, millicores) declarations by (job, generation), from
     /// admission — before setup, cgroup, or spawn — until the attempt's
     /// accounting is released. Held across every aggregate
@@ -1956,6 +1963,14 @@ impl Runtime {
         self.declared.lock().unwrap().remove(key);
     }
     fn apply_caps(&self, cpu: u64, memory: u64) -> Result<bool, String> {
+        if !self.freezes.lock().unwrap().owner.is_empty()
+            || self.mode_config.as_ref().is_some_and(|cfg| {
+                crate::worker::resolve_presence_budget(cfg, now_ms())
+                    .is_some_and(|mode| mode.pause_now())
+            })
+        {
+            return Ok(self.snapshot().memory_shedding);
+        }
         let declared = self.declared.lock().unwrap();
         let mut used = DeclaredWork::default();
         for (c, m, cp, d) in declared.values() {
@@ -2021,6 +2036,8 @@ impl Runtime {
     /// job root, whose storage daemon must keep serving — collecting
     /// every error, and proving `frozen 1` before claiming it.
     fn freeze(&self, frozen: bool) -> Result<(), String> {
+        let mut freezes = self.freezes.lock().unwrap();
+        freezes.desktop = frozen;
         let roots: Vec<PathBuf> = self
             .registered
             .lock()
@@ -2034,21 +2051,8 @@ impl Runtime {
             if !root.exists() {
                 continue;
             }
-            if frozen {
-                if let Err(e) = freeze_payload(root, Duration::from_secs(2)) {
-                    errors.push(e);
-                }
-            } else {
-                for c in payload_cgroups(root) {
-                    // Direct children only: freezing one froze its
-                    // descendants hierarchically, and a nested tool's
-                    // own frozen steps are its business.
-                    if c.exists() {
-                        if let Err(e) = cg_write(&c.join("cgroup.freeze"), "0") {
-                            errors.push(e);
-                        }
-                    }
-                }
+            if let Err(e) = set_payload_freeze(root, frozen || freezes.owner.contains(root)) {
+                errors.push(e);
             }
         }
         if errors.is_empty() {
@@ -2057,6 +2061,22 @@ impl Runtime {
             Err(errors.join("; "))
         }
     }
+}
+
+fn set_payload_freeze(root: &Path, frozen: bool) -> Result<(), String> {
+    if frozen {
+        return freeze_payload(root, Duration::from_secs(2));
+    }
+    // Only touch the inherited freeze on direct payload children.
+    // A nested tool's own freeze and the storage daemon stay independent.
+    for child in payload_cgroups(root) {
+        if let Err(e) = cg_write(&child.join("cgroup.freeze"), "0") {
+            if child.exists() {
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One job's cgroup root, payload leaf, and storage leaf. The disk
@@ -2096,6 +2116,32 @@ pub(crate) fn read_oom_kills(root: &Path) -> u64 {
 }
 
 impl JobCgroup {
+    pub(crate) fn set_owner_pause(&self, paused: bool) -> Result<(), String> {
+        let mut freezes = self.runtime.freezes.lock().unwrap();
+        let desktop = freezes.desktop && !self.soak;
+        let previously_paused = freezes.owner.contains(&self.root);
+        if let Err(error) = set_payload_freeze(&self.root, paused || desktop) {
+            let _ = set_payload_freeze(&self.root, previously_paused || desktop);
+            return Err(error);
+        }
+        if paused {
+            freezes.owner.insert(self.root.clone());
+        } else {
+            freezes.owner.remove(&self.root);
+        }
+        Ok(())
+    }
+
+    fn unregister(&self) {
+        let mut freezes = self.runtime.freezes.lock().unwrap();
+        self.runtime
+            .registered
+            .lock()
+            .unwrap()
+            .retain(|(p, _, _)| p != &self.root);
+        freezes.owner.remove(&self.root);
+    }
+
     /// `memory.events oom_kill` so far.
     pub fn oom_kills(&self) -> u64 {
         read_oom_kills(&self.root)
@@ -2115,11 +2161,7 @@ impl JobCgroup {
         // job root's caps and the aggregate still bind; a payload
         // not proven gone is registered again below, so the
         // governor keeps freezing it while its slot is held.
-        self.runtime
-            .registered
-            .lock()
-            .unwrap()
-            .retain(|(p, _, _)| p != &self.root);
+        self.unregister();
         kill_container_payloads_first(std::slice::from_ref(&self.root));
         let deadline = Instant::now() + Duration::from_secs(5);
         while payload_populated(&self.root) && Instant::now() < deadline {
@@ -2179,11 +2221,7 @@ impl JobCgroup {
             );
             return;
         }
-        self.runtime
-            .registered
-            .lock()
-            .unwrap()
-            .retain(|(p, _, _)| p != &self.root);
+        self.unregister();
         let _ = thaw_tree(&self.root);
         let _ = cg_write(&self.root.join("cgroup.kill"), "1");
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -2466,6 +2504,7 @@ pub(crate) fn test_runtime_with(
         soak_cgroup: state_dir.join("jobs-cgroup/soak"),
         state_dir: state_dir.to_path_buf(),
         registered: Mutex::new(vec![]),
+        freezes: Mutex::new(PayloadFreezes::default()),
         declared: Mutex::new(BTreeMap::new()),
         cpuset: false,
         disk: 1_000_000_000,
@@ -2618,6 +2657,7 @@ pub fn start(r: Resolved, config: &crate::shared::WorkerConfig) -> Result<Arc<Ru
         soak_cgroup,
         state_dir: state_dir.to_path_buf(),
         registered: Mutex::new(vec![]),
+        freezes: Mutex::new(PayloadFreezes::default()),
         declared: Mutex::new(BTreeMap::new()),
         cpuset,
         disk,
@@ -3617,6 +3657,52 @@ pub fn exec_helper(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_pause_covers_sibling_payloads_and_survives_desktop_thaw() {
+        let dir =
+            std::env::temp_dir().join(format!("farmd-governed-owner-pause-{}", std::process::id()));
+        let runtime = test_runtime(&dir);
+        let root = runtime.primary.join("job-test-g1");
+        let leaf = root.join("supervisor");
+        let sibling = root.join("delegated-steps");
+        let storage = root.join("storage");
+        for path in [&leaf, &sibling, &storage] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("cgroup.freeze"), "0").unwrap();
+            // The fake filesystem supplies the kernel acknowledgement.
+            std::fs::write(path.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
+        }
+        runtime
+            .registered
+            .lock()
+            .unwrap()
+            .push((root.clone(), leaf.clone(), false));
+        let job = JobCgroup {
+            root,
+            leaf: leaf.clone(),
+            storage: storage.clone(),
+            runtime: runtime.clone(),
+            soak: false,
+        };
+        let frozen = |path: &Path| cg_read(&path.join("cgroup.freeze"));
+        job.set_owner_pause(true).unwrap();
+        runtime.freeze(false).unwrap();
+        assert_eq!(
+            (frozen(&leaf), frozen(&sibling), frozen(&storage)),
+            ("1".into(), "1".into(), "0".into())
+        );
+        runtime.freeze(true).unwrap();
+        job.set_owner_pause(false).unwrap();
+        assert_eq!(frozen(&leaf), "1", "the desktop still owns its freeze");
+        runtime.freeze(false).unwrap();
+        assert_eq!(
+            (frozen(&leaf), frozen(&sibling), frozen(&storage)),
+            ("0".into(), "0".into(), "0".into())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+        drop(job);
+    }
     fn resolved(json: &str) -> Resolved {
         serde_json::from_str::<GovernorConfig>(json)
             .unwrap()

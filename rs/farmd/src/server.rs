@@ -2560,7 +2560,8 @@ fn handle_rest(
             let b: ReportBody = parse(req.body, "report")?;
             let owner_pause = req.verb == "report-usage"
                 && b.outcome == "evicted"
-                && b.reason.starts_with("owner-pause-requeued:");
+                && b.reason
+                    .starts_with(crate::accounting::OWNER_PAUSE_REQUEUED);
             if !matches!(
                 b.outcome.as_str(),
                 "succeeded" | "failed" | "could_not_run" | "aborted" | "refused" | "evicted"

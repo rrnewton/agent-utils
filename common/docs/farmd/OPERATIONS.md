@@ -71,7 +71,9 @@ server also freezes those jobs because a fenced owner requeue is unavailable.
 Requeues keep the original job and input pins. Farmd starts a fresh
 generation when the job is next admitted. The accounting query reports
 owner-pause requeues and their measured core-seconds separately. Frozen
-attempts retain their RAM and continue renewing their lease. A paused
+attempts retain their RAM and continue renewing their lease. The server
+allows up to four hours of cumulative owner-paused time per attempt.
+A presence report older than 90 seconds expires to Light. A paused
 reference worker keeps the existing slice caps, and lowering a subsequent
 RAM limit waits until resident memory fits. Use the matching reference
 server and worker versions for the paused-attempt wall clock.

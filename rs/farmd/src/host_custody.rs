@@ -58,7 +58,7 @@ impl Member {
     }
 }
 
-fn boot_id() -> Result<String, String> {
+pub(crate) fn boot_id() -> Result<String, String> {
     let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map_err(|e| format!("host-custody-unproven: boot_id: {e}"))?;
     let boot = boot.trim().to_string();
