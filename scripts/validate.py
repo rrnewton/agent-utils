@@ -606,8 +606,14 @@ def _close_over_deps(
 def path_steps(
     steps: dict[str, dict[str, object]], paths: list[str], chosen: set[str]
 ) -> set[str]:
-    """Add the exact steps each step-routed path names (#1253)."""
+    """Add exact steps, plus every step whose command names a changed
+    script. Tables kept missing wrappers like case_timings, which runs
+    beside every cargo test; the graph already says who invokes what."""
     tags = {tag for path in paths for tag in PATH_STEPS.get(path, ())}
+    scripts = [p for p in paths if p.startswith(("scripts/", "cross/"))]
+    tags |= {tag for tag, step in steps.items()
+             if any(re.search(rf"(?:(?<![\w./-])|\.\./){re.escape(p)}(?![\w./-])",
+                              str(step.get("cmd", ""))) for p in scripts)}
     downstream = {tag for path in paths for tag in PATH_DEPENDENTS.get(path, ())}
     if not tags and not downstream:
         return chosen
