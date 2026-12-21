@@ -105,6 +105,9 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
     // `tray --once` prints the state it would draw, so neither sends a
     // job verb and neither provisions anything.
     let local_read_surfaces = ["dashboard", "tray", "machine-service", "mode", "config"];
+    // The reference server exposes terminal accounting to admins.
+    // This query does not belong to the cross-backend job interface.
+    let reference_admin_queries = ["memory-loss"];
     for verb in CLIENT_VERBS {
         assert!(commands.contains(&verb), "{verb} not in CLI {commands:?}");
     }
@@ -112,9 +115,9 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         assert!(
             CLIENT_VERBS.contains(cmd)
                 || provisioning.contains(cmd)
-                || local_read_surfaces.contains(cmd),
-            "CLI command {cmd} is neither a Scheduler verb, provisioning, \
-             nor a local read surface: {commands:?}"
+                || local_read_surfaces.contains(cmd)
+                || reference_admin_queries.contains(cmd),
+            "unclassified CLI command {cmd}: {commands:?}"
         );
     }
 }

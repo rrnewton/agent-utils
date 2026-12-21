@@ -2087,18 +2087,18 @@ pub fn read_peaks(root: &Path) -> Option<crate::Peaks> {
     };
     (p.memory_bytes.is_some() || p.pids.is_some() || p.cpu_usec.is_some()).then_some(p)
 }
+pub(crate) fn read_oom_kills(root: &Path) -> u64 {
+    cg_read(&root.join("memory.events"))
+        .lines()
+        .find_map(|l| l.strip_prefix("oom_kill "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 impl JobCgroup {
-    /// Root peaks; None where no counter can be read, never a guessed zero.
-    pub fn peaks(&self) -> Option<crate::Peaks> {
-        read_peaks(&self.root)
-    }
     /// `memory.events oom_kill` so far.
     pub fn oom_kills(&self) -> u64 {
-        cg_read(&self.root.join("memory.events"))
-            .lines()
-            .find_map(|l| l.strip_prefix("oom_kill "))
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(0)
+        read_oom_kills(&self.root)
     }
     /// Kill the whole payload and prove empty: freeze it stable
     /// first (so nothing migrates or spawns between enumeration and

@@ -24,6 +24,32 @@ fleet, and that trial is not this runbook proven. A remote passive
 identical/differed/failed breakdown unreconciled; it is an old binary
 installed by hand, not this runbook, an upgrade, or a watcher proven.
 
+## Terminal resource accounting
+
+On the reference server, an admin can run `farmd memory-loss --window 24h`
+or `--window 7d` with the usual reference connection flags. The JSON groups
+retained jobs by profile and class. Confirmed memory-limit deaths are a
+share of terminal jobs. Measured CPU core-seconds lost to those deaths
+are a share of attempts with CPU measurements. The coverage counts show
+how many records have a known cause, timestamp and CPU measurement.
+Lease expiry with no known cause remains unknown. The report covers
+whatever history the server retained, and older records may lack evidence.
+
+`farmd memory-loss --job ID` shows declared CPU, RAM and timeout and the
+measurements per attempt. Linux farm-owned cgroups provide RAM peak and
+cumulative CPU use. CPU peak is the largest observed rate over sampled
+intervals of at least 500 ms. Attempt wall time includes setup and
+collection. When measured, payload run time appears separately.
+
+A trusted GPU profile may write `farmd-gpu-usage.json` under its work
+directory with `requested_vram_bytes` for its estimate and
+`peak_vram_bytes` with `source` set to `framework-allocator` or
+`process-sample` for the measured peak. All values are optional and the
+receipt can set `gpu_oom: true` for a fatal GPU allocation failure.
+The worker also recognizes standard CUDA OOM diagnostics in a failing GPU
+attempt's retained log tail. Omitted measurements remain unknown. These
+estimates are for accounting and do not change scheduling or limits.
+
 ## Transport choice
 
 Shared boxes use a Unix socket carried by SSH stream-local forwarding:

@@ -26,6 +26,7 @@ fn dirs(state: &Path) -> Result<(), String> {
         "pairings",
         "staging",
         "priorities",
+        "accounting",
     ] {
         std::fs::create_dir_all(state.join(d)).map_err(|e| format!("mkdir {d}: {e}"))?;
     }
@@ -471,10 +472,29 @@ fn save_job(state: &Path, j: &Job) -> Result<(), String> {
     // Closed under our own writes: nothing reaches disk that the loader
     // would refuse, whatever a verb forgot to check.
     validate_job(j)?;
+    write_job(state, j)
+}
+
+fn write_job(state: &Path, j: &Job) -> Result<(), String> {
     atomic_write(
         &state.join("jobs").join(format!("{}.json", j.id)),
         serde_json::to_string_pretty(j).unwrap().as_bytes(),
     )
+}
+
+fn finish_job_update(
+    state: &Path,
+    j: &Job,
+    attempt_finished: bool,
+    usage: Option<crate::accounting::Measurements>,
+) -> Result<(), String> {
+    validate_job(j)?;
+    if let Err(e) = crate::accounting::record(state, j, attempt_finished, usage) {
+        // A receipt write must not force a job to lose its lease or
+        // run twice. The canonical outcome can still be reported.
+        eprintln!("farmd serve: accounting for {}: {e}", j.id);
+    }
+    write_job(state, j)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -861,7 +881,7 @@ fn sweep(cfg: &ServerConfig, all: &mut [Job], now: u64) -> Result<(), String> {
                 ));
             }
             j.updated_ms = now;
-            save_job(state, j)?;
+            finish_job_update(state, j, true, None)?;
         }
     }
     Ok(())
@@ -966,6 +986,7 @@ fn retain(cfg: &ServerConfig, all: &mut Vec<Job>) -> Result<(), String> {
             let _ = std::fs::remove_file(cfg.state.join("jobs").join(format!("{}.json", j.id)));
             let _ = std::fs::remove_file(cfg.state.join("logs").join(format!("{}.log", j.id)));
             let _ = std::fs::remove_file(priority_path(&cfg.state, &j));
+            crate::accounting::remove(&cfg.state, &j);
         } else {
             kept.push(j);
         }
@@ -1387,6 +1408,15 @@ struct ReportBody {
     #[serde(default)]
     peaks: Option<crate::Peaks>,
     timings: Option<crate::AttemptTimings>,
+    #[serde(default)]
+    measurements: Option<crate::accounting::Measurements>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryLossBody {
+    hours: u64,
+    job_id: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2497,7 +2527,7 @@ fn handle_rest(
             gc_state(state, all); // a replaced output leaves no orphan
             Ok((out, no_blob()))
         }
-        "report" => {
+        "report" | "report-usage" => {
             role(who, "report", &["worker"])?;
             let b: ReportBody = parse(req.body, "report")?;
             if !matches!(
@@ -2518,6 +2548,9 @@ fn handle_rest(
             let i = find(all, &b.job_id)?;
             if b.peaks.as_ref().is_some_and(|p| !p.valid()) {
                 return Err("bad-peaks: empty, or a counter over its bound".into());
+            }
+            if b.measurements.as_ref().is_some_and(|m| !m.valid()) {
+                return Err("bad-measurements: bounded peak and source required".into());
             }
             if b.timings
                 .as_ref()
@@ -2617,7 +2650,7 @@ fn handle_rest(
                 b.missing_outputs
             };
             j.updated_ms = now;
-            save_job(state, j)?;
+            finish_job_update(state, j, true, b.measurements)?;
             Ok((json!({"job": j}), no_blob()))
         }
         _ => handle_read(cfg, who, all, workers, now, req),
@@ -2634,6 +2667,17 @@ fn handle_read(
 ) -> Result<(Value, Outgoing), String> {
     let state = &cfg.state;
     match req.verb.as_str() {
+        "memory-loss" => {
+            role(who, "memory-loss", &["admin"])?;
+            let body: MemoryLossBody = parse(req.body, "memory-loss")?;
+            if !matches!(body.hours, 24 | 168) {
+                return Err("bad-window: memory-loss requires 24h or 7d".into());
+            }
+            Ok((
+                crate::accounting::query(state, all, now, body.hours, body.job_id.as_deref())?,
+                no_blob(),
+            ))
+        }
         "hold" | "release" | "reorder" => {
             let verb = req.verb.as_str();
             role(who, verb, &["submitter", "admin"])?;
@@ -2680,7 +2724,7 @@ fn handle_read(
                 j.result_reason = Some(format!("cancelled by {} before claim", who.id));
             }
             j.updated_ms = now;
-            save_job(state, j)?;
+            finish_job_update(state, j, false, None)?;
             Ok((json!({"job": j}), no_blob()))
         }
         "status" => {
@@ -2836,7 +2880,8 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "submit" => (&["submitter", "admin"], BLOB_CAP),
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
-        "claim" | "renew" | "report" => (&["worker"], 0),
+        "claim" | "renew" | "report" | "report-usage" => (&["worker"], 0),
+        "memory-loss" => (&["admin"], 0),
         "cancel" | "hold" | "release" | "reorder" | "have-blob" | "submit-graph" => {
             (&["submitter", "admin"], 0)
         }
@@ -3006,7 +3051,10 @@ fn connection(
         // withholding tiny bodies free the lease pool in that slice,
         // not the bulk transfer bound. Other verbs keep per-phase
         // connection deadlines.
-        let lease_verb = matches!(h.verb.as_str(), "claim" | "renew" | "report");
+        let lease_verb = matches!(
+            h.verb.as_str(),
+            "claim" | "renew" | "report" | "report-usage"
+        );
         let verb_deadline = lease_verb.then(|| {
             response_ms = preauth_ms;
             // Anchored at the connection too, so a dripped proof cannot
@@ -3027,7 +3075,7 @@ fn connection(
             verb_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(phase_ms));
         permit = Some(if bulk {
             acquire_until(&pools.bulk, 2, 8, wait)?
-        } else if matches!(h.verb.as_str(), "renew" | "report") {
+        } else if matches!(h.verb.as_str(), "renew" | "report" | "report-usage") {
             acquire_until(&pools.lease, 32, 64, wait)?
         } else {
             acquire_until(&pools.small, 32, 64, wait)?
