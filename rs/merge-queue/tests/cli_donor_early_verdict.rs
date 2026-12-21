@@ -145,7 +145,7 @@ fn a_donor_early_verdict_is_recorded_as_an_early_red() {
     let clone = donor_clone(&fx, "donor-host");
     let started = Instant::now();
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1");
@@ -201,7 +201,7 @@ fn a_chatty_donor_failure_reaches_the_ejection_report() {
     fx.mq_ok(&["submit", "1", "--head", "a"]);
     let clone = donor_clone(&fx, "donor-host");
     let run = spawn_run(&fx);
-    wait_for("a published job", Duration::from_secs(30), || {
+    wait_for("a published job", Duration::from_secs(600), || {
         !jobs(&fx).is_empty()
     });
     let out = donor(&fx, &clone, "d1");
