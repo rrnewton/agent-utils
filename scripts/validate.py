@@ -3386,6 +3386,11 @@ def _evidence_inventory(root: Path) -> list[dict[str, object]]:
     return files
 
 
+def _dirty_or_none() -> bool | None:
+    r=subprocess.run(("git","status","--porcelain"),cwd=REPO_ROOT,capture_output=True,text=True,check=False)
+    return bool(r.stdout.strip()) if r.returncode==0 else None
+
+
 def _write_evidence_records(
     root: Path,
     *,
@@ -3410,7 +3415,7 @@ def _write_evidence_records(
     _write_json_atomic(root / "records.json", {
         "schema": EVIDENCE_RECORDS_SCHEMA,
         "commit": subprocess.run(("git","rev-parse","HEAD"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip() or None,
-        "dirty": bool(subprocess.run(("git","status","--porcelain"),cwd=REPO_ROOT,capture_output=True,text=True,check=False).stdout.strip()),
+        "dirty": _dirty_or_none(),
         "verdict": verdict,
         "exit_code": exit_code,
         "dag_exit_code": dag_exit_code,
