@@ -3886,7 +3886,7 @@ def test_imported_script_modules_run_their_commands(
     validate = _validate_module()
     steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
     for path, wrapper in (("scripts/private_tmp.py", "with-private-tmp"),
-                          ("scripts/build_stamped.py", "case_timings.py")):
+                          ("scripts/build_stamped.py", "check_dagrun_examples.py")):
         monkeypatch.setattr(validate, "changed_paths", lambda _b, p=path: [p])
         monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
         assert validate.main(["--base", "pinned", "--list", "--include-disabled"]) == 0
