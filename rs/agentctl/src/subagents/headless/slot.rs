@@ -213,18 +213,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         revive::configured_wrkslots(&self.registry)
     }
 
-    /// The slot manager a stop judges `record`'s slot through.
+    /// The slot manager a record-based command asks about `record`'s
+    /// slot: a stop's judgement, the live-owner plan, `rebind-slot`,
+    /// and a slot recycle.
     ///
     /// A headless lane answers through its recorded pin, as its
     /// launches do (#3328 review): resolving the project instead
-    /// asked whatever manager the stopping shell could find, which
+    /// asked whatever manager the calling shell could find, which
     /// for a lane started with a shell-only `AGENTCTL_WRKSLOTS_BIN`
-    /// is nobody at all. A caller naming one now still settles it.
-    /// There's no test seam here on purpose, since the revive seam
-    /// stands in for configuration and stop's fakes are real
-    /// executables at the team folder's `bin/wrkslots`, which the
-    /// unpinned path below still finds.
-    pub(in crate::subagents) fn slot_stop_wrkslots(
+    /// is nobody at all. That left the remedy itself broken — a bind
+    /// that failed told the operator to run `rebind-slot`, and the
+    /// rebind then couldn't find the manager its own launch had
+    /// pinned. A caller naming one now still settles it, while a
+    /// pin a hand edited into nonsense refuses here rather than
+    /// falling through to a manager that might keep a different
+    /// slot under this name. There's no test seam here on purpose,
+    /// since the revive seam stands in for configuration and these
+    /// commands' fakes are real executables at the team folder's
+    /// `bin/wrkslots`, which the unpinned path below still finds.
+    pub(in crate::subagents) fn record_slot_wrkslots(
         &self,
         record: &AgentRecord,
     ) -> Result<Option<PathBuf>> {

@@ -304,6 +304,20 @@ fn a_handover_stop_refuses_before_the_designation_moves() {
         );
         assert_eq!(manager.load(old).unwrap().lifecycle, "running");
     }
+    // An archive standing where this record would go, built the way
+    // production builds it (#3328 review). A plain `create_dir_all`
+    // leaves `archive/` at 0755 under an ordinary umask, and the
+    // private-directory refusal then arrives before the collision
+    // these cases exist to prove — in the cloud case too, which the
+    // first failure never reached.
+    fn standing_archive(fixture: &Fixture, name: &str, token: &str) {
+        let archive = registry(fixture).join("archive");
+        agent::create_private_directory(&archive, "agent archive", false, false).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .create(archive.join(format!("{name}-{token}")))
+            .unwrap();
+    }
     let wrong_token = || StopOptions {
         expected_token: Some("someone-elses-generation".to_owned()),
         ..StopOptions::default()
@@ -344,8 +358,7 @@ fn a_handover_stop_refuses_before_the_designation_moves() {
     );
     assert!(error.contains("only to agentcloud"), "{error}");
     still_old(&fixture, "coord-old");
-    let archive = registry(&fixture).join("archive");
-    fs::create_dir_all(archive.join(format!("coord-old-{old_token}"))).unwrap();
+    standing_archive(&fixture, "coord-old", &old_token);
     let error = refused(&manager, "coord-old", StopOptions::default());
     assert!(error.contains("existing agent archive"), "{error}");
     still_old(&fixture, "coord-old");
@@ -386,7 +399,7 @@ fn a_handover_stop_refuses_before_the_designation_moves() {
     // collision there is exactly what a preflight is for. Skipping
     // the halt keeps agentcloud out of it entirely.
     let token = manager.load("coord-old").unwrap().token;
-    fs::create_dir_all(registry(&fixture).join(format!("archive/coord-old-{token}"))).unwrap();
+    standing_archive(&fixture, "coord-old", &token);
     let error = refused(
         &manager,
         "coord-old",

@@ -1015,12 +1015,25 @@ fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
             claude_start(Some(project.launch())),
         )
         .unwrap();
-    // The team folder's slot manager, which is where a stop looks:
-    // clean first, then the work a respawn left behind.
+    // The manager the explicit launch pinned, which is the one a stop
+    // asks (#3328 review): clean first, then the work a respawn left
+    // behind. This fixture used to put its fake in the team folder,
+    // and the pinned original correctly won and answered `unknown`,
+    // so the rejudgement was never actually exercised. The team copy
+    // refuses by name now, which means a stop that resolves the
+    // project instead of the record can't pass here either.
+    assert_eq!(
+        manager.load("lead").unwrap().extra["headless"]["wrkslots_bin"],
+        json!(project.script.display().to_string())
+    );
     let bin = fixture.root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     write_executable(
         &bin.join("wrkslots"),
+        "#!/bin/sh\necho 'the project manager was asked' >&2\nexit 3\n",
+    );
+    write_executable(
+        &project.script,
         &format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\nif [ -e {:?} ]; then\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":4,\"removable\":false,\"blockers\":[{{\"kind\":\"dirty-checkout\",\"detail\":\"the respawn left work\"}}]}}'\nelse\n  touch {:?}\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":3,\"removable\":true,\"blockers\":[]}}'\nfi\n",
             fixture.root.join("stop-calls").display().to_string(),
@@ -1571,4 +1584,43 @@ fn a_slotted_lane_carries_the_schema_an_old_build_refuses() {
         manager.load("lead").unwrap().extra["headless"]["schema"],
         "agentctl-headless/v2-slot"
     );
+}
+
+#[test]
+fn a_direct_wrapper_spawns_its_box_without_the_callers_identity() {
+    // #3328 review: a detached launch scrubbed the wrapper it
+    // spawned, and a wrapper run by hand is this process, so nothing
+    // scrubbed it. The mount-view guard lets a cgroup caller proceed
+    // because its box built no view, and its WRKSLOTS_BOX then made
+    // wrkslots refuse every userns spawn. The spawn's unset list is
+    // where that identity goes, beside the profile's own names and
+    // without repeating one the profile already named; the wrapper
+    // tests prove the list itself is applied at spawn.
+    let unset = super::headless::boxed_unset_env(
+        vec!["EXAMPLE_ROOT".to_owned(), "WRKSLOTS_BOX".to_owned()],
+        true,
+    );
+    for key in [
+        "WRKSLOTS_SANDBOX",
+        "WRKSLOTS_BOX",
+        "WRKSLOTS_BOX_WRITABLE",
+        "WRKSLOTS_PROJECT_ROOT",
+        "WRKSLOTS_SLOT",
+        "WRKSLOTS_SLOT_TYPE",
+        "WRKSLOTS_SLOT_PATH",
+        "WRKSLOTS_SLOT_REPRESENTATION",
+    ] {
+        assert_eq!(
+            unset.iter().filter(|name| name.as_str() == key).count(),
+            1,
+            "{key}: {unset:?}"
+        );
+    }
+    assert!(unset.iter().any(|name| name == "EXAMPLE_ROOT"), "{unset:?}");
+    // A slotless lane keeps exactly what its profile declared.
+    assert_eq!(
+        super::headless::boxed_unset_env(vec!["EXAMPLE_ROOT".to_owned()], false),
+        ["EXAMPLE_ROOT"]
+    );
+    assert!(super::headless::boxed_unset_env(Vec::new(), false).is_empty());
 }

@@ -1740,8 +1740,12 @@ In order, it:
    transfer leaves the lane up, is recorded with the remedy (`agentctl
    rebind-slot NAME`), and counts toward exit 74. A lane that came back
    without a transfer — resumed, skipped as alive, or refused at the
-   bind check — loses a standing reboot hold only when its live harness
-   is the slot's owner, missing bind mount or not. Anything else reads
+   bind check — loses a standing reboot hold only when wrkslots judges
+   its live harness the slot's live owner generation, missing bind
+   mount or not. A pid match alone isn't that proof, because a harness
+   can reuse the previous boot's owner pid before its bind lands, and
+   the same judgement decides whether a slot needs holding at all.
+   Anything else reads
    `slot_hold: kept` with both process IDs: a wrapper naming no harness
    binds the one it spawns next, which drops the hold, while a live
    harness somebody else's row doesn't name needs `agentctl rebind-slot
@@ -5357,8 +5361,12 @@ Start records a slot manager only when the shell supplied it, through
 restore or Herdr pane may have none of that environment later; a
 configured or team manager stays unpinned, so the project can still
 move it. Later launches prefer a manager the caller named, then that
-recorded one, then the configuration, and takeover puts the manager
-that proved the slot into its pane's environment. The unit gets the
+recorded one, then the configuration, and so do a stop's slot
+judgement, a live plan's ownership read, a slot recycle and
+`agentctl rebind-slot NAME` itself — the remedy a failed bind prints
+has to reach the same manager, or a shell-only lane could never be
+rebound. Takeover puts the manager that proved the slot into its
+pane's environment. The unit gets the
 same treatment in reverse: a fresh start rewrites it whole, while a
 revive, turnover or handback keeps a proved unit's environment,
 harness pin and recognised `run-headless` words, renders the current
@@ -5381,8 +5389,12 @@ from there, so a cgroup lane would quietly keep the caller's view with
 every slot writable. Run it under its systemd user unit instead, which
 starts outside the box; the refusal names the unit. Proving a slot from
 a coordinator box stays allowed, because revive, turnover and takeover
-all do exactly that before handing the launch to the unit, and a cgroup
-caller built no view to refuse.
+all do exactly that before handing the launch to the unit. A cgroup
+caller built no view to refuse, so its launch proceeds, but the box
+identity it carries doesn't reach the spawn: a stale `WRKSLOTS_BOX`
+would make wrkslots refuse every userns spawn, and a wrapper run by
+hand drops it at each harness spawn just as a detached launch and a
+takeover holder drop it from the child they start.
 
 Older binaries need one plain warning. A slotted lane now carries
 `agentctl-headless/v2-slot` where an unslotted one keeps v1, so a build

@@ -4415,6 +4415,27 @@ pub(crate) fn slot_status_document(
     Err(fail(format!("wrkslots status failed: {last_error}")))
 }
 
+/// Whether a fresh status `row` proves process `pid` owns its slot.
+///
+/// A pid match alone proves nothing after a reboot (#3328 review): the
+/// row can still name the previous boot's owner while a new harness
+/// happens to hold that pid, and comparing numbers would drop the
+/// reboot hold that protects the slot before any bind lands.
+/// Wrkslots has already judged the whole recorded generation — boot,
+/// start ticks, machine, and a zombie awaiting reaping — to answer
+/// `owner_state`, so agentctl asks for that `live` answer beside the
+/// pid rather than re-deriving a second, weaker identity check from
+/// `/proc`. A row that carries no state proves nothing, which keeps
+/// the hold and leaves the bind owed instead of failing open.
+pub(crate) fn slot_owned_by(row: &Value, pid: u64) -> bool {
+    row["owner_state"] == "live" && row["owner"]["pid"].as_u64() == Some(pid)
+}
+
+/// The owner state a status row carries, named for a refusal.
+pub(crate) fn slot_owner_state(row: &Value) -> &str {
+    row["owner_state"].as_str().unwrap_or("missing")
+}
+
 fn slot_status_json(stdout: &str) -> Result<Value> {
     serde_json::from_str(stdout).map_err(|error| {
         // Name the first bytes seen, so a capture or format break is
@@ -4774,7 +4795,9 @@ fn record_slot_owner<A: ManagedApi + ?Sized>(
 /// only whether something answered let a wrapper in harness backoff
 /// lose its hold, and the report then claimed the lane was alive in a
 /// slot that might not even be mounted. The live harness and the
-/// slot's owner have to be the same process, on a row read here; a
+/// slot's owner have to be the same process, on a row read here —
+/// the same generation, as wrkslots judges it, since a harness can
+/// reuse the previous boot's owner pid before its bind lands; a
 /// harness that's missing or isn't the owner keeps the hold, because
 /// the bind that would make it the owner is also the thing that drops
 /// it. A missing bind mount doesn't change that answer either way,
@@ -4815,7 +4838,7 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
     row["slot_hold"] = match slot_row(host, wrkslots, &agent.project, &agent.slot) {
         Ok(slot) if slot["hold_reason"] == reboot_hold_reason(&agent.name).as_str() => {
             let owner = slot["owner"]["pid"].as_u64();
-            if harness.is_none() || harness != owner {
+            if !harness.is_some_and(|pid| slot_owned_by(&slot, pid)) {
                 let shown = |pid: Option<u64>| {
                     pid.map_or_else(|| "no process".to_owned(), |pid| format!("pid {pid}"))
                 };
@@ -4833,6 +4856,22 @@ fn release_reboot_hold<A: ManagedApi + ?Sized>(
                             shown(owner)
                         ),
                         Value::Null,
+                    )
+                } else if harness.is_some() && harness == owner {
+                    // The numbers agree and the generation doesn't:
+                    // this harness reused a dead owner's pid, or the
+                    // row couldn't judge it, and either way no bind
+                    // has made the harness standing here the owner.
+                    (
+                        format!(
+                            "the slot still names {}, but wrkslots doesn't judge that \
+                             owner generation live (owner_state {}), so the pid match \
+                             alone doesn't prove the lane is back in its slot and the \
+                             reboot hold stands",
+                            shown(owner),
+                            slot_owner_state(&slot)
+                        ),
+                        json!(format!("agentctl rebind-slot {}", agent.name)),
                     )
                 } else {
                     (
@@ -5979,7 +6018,8 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // Back is a strong claim, so it takes all three halves (#3328
     // review): a live harness, the slot's bind verified where the
     // lane will start, and a fresh status row naming that harness as
-    // the owner. A wrapper in backoff has none of them, and a live
+    // the live owner generation, not merely repeating its pid. A
+    // wrapper in backoff has none of them, and a live
     // harness in a slot that didn't mount is exactly what cleanup
     // must not retire. The harness comes first, since a dead lane
     // shouldn't pay for a bind check the lane loop repeats anyway.
@@ -5996,7 +6036,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                     )
                     .is_ok()
                         && slot_row(host, wrkslots, &agent.project, &agent.slot)
-                            .is_ok_and(|row| row["owner"]["pid"].as_u64() == Some(*pid))
+                            .is_ok_and(|row| slot_owned_by(&row, *pid))
                 });
                 match back {
                     Some(pid) => json!({
