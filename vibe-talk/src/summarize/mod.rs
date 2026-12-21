@@ -76,7 +76,6 @@
 //! site can forget. A summary is still third-party text when it comes back.
 
 pub mod agent;
-pub mod agy_session;
 pub mod claude_session;
 pub mod codex_session;
 pub mod counters;
@@ -124,7 +123,6 @@ fn single_summarizer_for(llm: crate::config::LlmConfig) -> Arc<dyn Summarizer> {
         }
         crate::config::LlmBackend::ClaudeSession => Arc::new(claude_session::new(llm)),
         crate::config::LlmBackend::CodexSession => Arc::new(codex_session::new(llm)),
-        crate::config::LlmBackend::AgySession => Arc::new(agy_session::new(llm)),
         crate::config::LlmBackend::MuseExec => Arc::new(muse_exec::MuseExecSummarizer::new(llm)),
     }
 }
@@ -138,7 +136,6 @@ fn retune_for_catchup(mut llm: crate::config::LlmConfig) -> crate::config::LlmCo
         crate::config::LlmBackend::MessagesApi
         | crate::config::LlmBackend::ClaudeSession
         | crate::config::LlmBackend::CodexSession
-        | crate::config::LlmBackend::AgySession
         | crate::config::LlmBackend::MuseExec => CATCHUP_MAX_TOKENS_MESSAGES,
     });
     llm.timeout_secs = llm.timeout_secs.max(match llm.backend {
@@ -645,14 +642,14 @@ pub fn policy_version_v2(prompt: &str, config: &SummariesConfig, backend: &str) 
                 llm.max_tokens,
                 llm.reasoning_effort.as_str()
             ),
-            crate::config::LlmBackend::ClaudeSession
-            | crate::config::LlmBackend::CodexSession
-            | crate::config::LlmBackend::AgySession => format!(
-                "{}|{}|{}",
-                llm.backend.as_str(),
-                llm.model,
-                llm.effort.as_deref().unwrap_or("")
-            ),
+            crate::config::LlmBackend::ClaudeSession | crate::config::LlmBackend::CodexSession => {
+                format!(
+                    "{}|{}|{}",
+                    llm.backend.as_str(),
+                    llm.model,
+                    llm.effort.as_deref().unwrap_or("")
+                )
+            }
             // `#2964`: effort changes what the harness writes; the pool, the
             // deadline and the launcher's path do not.
             crate::config::LlmBackend::MuseExec => format!(
@@ -821,7 +818,6 @@ mod tests {
             extra_headers: std::collections::BTreeMap::new(),
             claude_program: "claude".to_owned(),
             codex_program: "codex".to_owned(),
-            agy_program: "agy".to_owned(),
             muse_program: "muse".to_owned(),
             backends: Vec::new(),
             pool_size: crate::config::DEFAULT_CLAUDE_POOL_SIZE,

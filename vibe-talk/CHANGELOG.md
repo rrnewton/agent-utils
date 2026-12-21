@@ -20,7 +20,7 @@ How versions move (semver while below 1.0):
 
 ## 0.13.0 — 2026-12-21
 
-Add warm Codex (`codex_session`, default `gpt-5.4-mini`) and warm Antigravity (`agy_session`, default `gemini-4-hydrogen-low`) summarizer backends beside `claude_session` (which now also serves Discuss), and add ordered multi-harness failover (`[[summaries.llm.backends]]`) that marks quota/rate-limited backends exhausted until their reset time (via `agent-usage`) or backoff and surfaces an all-exhausted notice in the UI.
+Add a warm Codex (`codex_session`, default `gpt-5.4-mini`) summarizer backend beside `claude_session` (which now also serves Discuss), and add ordered multi-harness failover (`[[summaries.llm.backends]]`) with shared rate-limited/timeout-bounded session pooling that marks quota-exhausted backends out of rotation until their reset time (via `agent-usage`) and surfaces an all-exhausted notice in the UI.
 
 ## 0.12.1 — 2026-12-21
 

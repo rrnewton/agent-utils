@@ -909,8 +909,6 @@ pub enum LlmBackend {
     ClaudeSession,
     /// A warm persistent Codex (`codex app-server`) session per pool slot.
     CodexSession,
-    /// A warm persistent Antigravity (`agy`) stream-json session per pool slot.
-    AgySession,
     /// One isolated `muse exec` harness process per call, bounded by a pool.
     /// `#2964 vibe-talk-summariser-gateway-403`.
     MuseExec,
@@ -925,7 +923,6 @@ impl LlmBackend {
             Self::MetaGateway => "meta_gateway",
             Self::ClaudeSession => "claude_session",
             Self::CodexSession => "codex_session",
-            Self::AgySession => "agy_session",
             Self::MuseExec => "muse_exec",
         }
     }
@@ -937,7 +934,6 @@ impl LlmBackend {
         match self {
             Self::ClaudeSession => Some("claude"),
             Self::CodexSession => Some("codex"),
-            Self::AgySession => Some("agy"),
             Self::MessagesApi | Self::MetaGateway | Self::MuseExec => None,
         }
     }
@@ -1180,8 +1176,6 @@ pub struct LlmConfig {
     pub claude_program: String,
     /// The `codex` program for the `codex_session` backend.
     pub codex_program: String,
-    /// The `agy` program for the `agy_session` backend.
-    pub agy_program: String,
     /// The `muse` launcher for the `muse_exec` backend, never a binary it starts.
     /// `#2964 vibe-talk-summariser-gateway-403`.
     pub muse_program: String,
@@ -1268,8 +1262,6 @@ pub const DEFAULT_LLM_MODEL: &str = "claude-haiku-4-5";
 pub const DEFAULT_CLAUDE_SESSION_MODEL: &str = "claude-haiku-5-5";
 /// Default cheapest model for the `codex_session` backend.
 pub const DEFAULT_CODEX_SESSION_MODEL: &str = "gpt-5.4-mini";
-/// Default cheapest model for the `agy_session` backend.
-pub const DEFAULT_AGY_SESSION_MODEL: &str = "gemini-4-hydrogen-low";
 /// Warm sessions the `claude_session` backend keeps when unnamed. `#1331`.
 pub const DEFAULT_CLAUDE_POOL_SIZE: u32 = 1;
 /// Turns one warm session serves before recycling when unnamed. `#1331`.
@@ -2423,7 +2415,6 @@ struct FileLlm {
     models: Option<FileKindModels>,
     claude_program: Option<String>,
     codex_program: Option<String>,
-    agy_program: Option<String>,
     muse_program: Option<String>,
     backends: Option<Vec<FileLlm>>,
     pool_size: Option<u32>,
@@ -4041,7 +4032,6 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
         }
         None if backend == LlmBackend::ClaudeSession => DEFAULT_CLAUDE_SESSION_MODEL.to_owned(),
         None if backend == LlmBackend::CodexSession => DEFAULT_CODEX_SESSION_MODEL.to_owned(),
-        None if backend == LlmBackend::AgySession => DEFAULT_AGY_SESSION_MODEL.to_owned(),
         None => DEFAULT_LLM_MODEL.to_owned(),
     };
     // Each of these is spliced into a URL path on the Vertex dialect, so each is held to the
@@ -4166,10 +4156,7 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
         }
     } else if !matches!(
         backend,
-        LlmBackend::ClaudeSession
-            | LlmBackend::CodexSession
-            | LlmBackend::AgySession
-            | LlmBackend::MuseExec
+        LlmBackend::ClaudeSession | LlmBackend::CodexSession | LlmBackend::MuseExec
     ) {
         match dialect {
             LlmDialect::Anthropic => {
@@ -4273,7 +4260,6 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
                     ("reasoning_effort", file.reasoning_effort.is_some()),
                     ("muse_program", file.muse_program.is_some()),
                     ("codex_program", file.codex_program.is_some()),
-                    ("agy_program", file.agy_program.is_some()),
                 ],
                 "is not a claude_session setting; the session backend takes effort \
                  and claude_program"
@@ -4291,30 +4277,10 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
                 &[
                     ("reasoning_effort", file.reasoning_effort.is_some()),
                     ("claude_program", file.claude_program.is_some()),
-                    ("agy_program", file.agy_program.is_some()),
                     ("muse_program", file.muse_program.is_some()),
                 ],
                 "is not a codex_session setting; the session backend takes effort \
                  and codex_program"
-                    .to_owned(),
-            )?;
-        }
-        LlmBackend::AgySession => {
-            refuse(
-                &http_keys,
-                "is an HTTP-backend setting and this section says backend = \
-                 \"agy_session\"; the session backend starts a local agy process"
-                    .to_owned(),
-            )?;
-            refuse(
-                &[
-                    ("reasoning_effort", file.reasoning_effort.is_some()),
-                    ("claude_program", file.claude_program.is_some()),
-                    ("codex_program", file.codex_program.is_some()),
-                    ("muse_program", file.muse_program.is_some()),
-                ],
-                "is not an agy_session setting; the session backend takes effort \
-                 and agy_program"
                     .to_owned(),
             )?;
         }
@@ -4365,7 +4331,6 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
     }
     let claude_program = text(file.claude_program).unwrap_or_else(|| "claude".to_owned());
     let codex_program = text(file.codex_program).unwrap_or_else(|| "codex".to_owned());
-    let agy_program = text(file.agy_program).unwrap_or_else(|| "agy".to_owned());
     let muse_program = text(file.muse_program).unwrap_or_else(|| "muse".to_owned());
     let pool_size = file.pool_size.unwrap_or(match backend {
         LlmBackend::MuseExec => DEFAULT_MUSE_POOL_SIZE,
@@ -4477,10 +4442,9 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
     let max_tokens = file.max_tokens.unwrap_or(match backend {
         LlmBackend::MessagesApi => DEFAULT_LLM_MAX_TOKENS,
         LlmBackend::MetaGateway => DEFAULT_META_GATEWAY_MAX_TOKENS,
-        LlmBackend::ClaudeSession
-        | LlmBackend::CodexSession
-        | LlmBackend::AgySession
-        | LlmBackend::MuseExec => DEFAULT_LLM_MAX_TOKENS,
+        LlmBackend::ClaudeSession | LlmBackend::CodexSession | LlmBackend::MuseExec => {
+            DEFAULT_LLM_MAX_TOKENS
+        }
     });
     if !(1..=4096).contains(&max_tokens) {
         return Err(invalid(
@@ -4536,7 +4500,6 @@ fn llm_config_inner(file: FileLlm, is_nested: bool) -> Result<LlmConfig, ConfigE
         extra_headers,
         claude_program,
         codex_program,
-        agy_program,
         muse_program,
         backends: Vec::new(),
         pool_size,

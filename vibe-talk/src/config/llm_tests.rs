@@ -899,19 +899,15 @@ fn multi_harness_backends_parse_in_order_with_cheapest_defaults() {
          [[summaries.llm.backends]]\n\
          backend = \"claude_session\"\n\
          [[summaries.llm.backends]]\n\
-         backend = \"codex_session\"\n\
-         [[summaries.llm.backends]]\n\
-         backend = \"agy_session\"\n",
+         backend = \"codex_session\"\n",
     )
     .expect("valid multi-harness failover config");
     let llm = cfg.summaries.llm.expect("llm configured");
-    assert_eq!(llm.backends.len(), 3);
+    assert_eq!(llm.backends.len(), 2);
     assert_eq!(llm.backends[0].backend, LlmBackend::ClaudeSession);
     assert_eq!(llm.backends[0].model, DEFAULT_CLAUDE_SESSION_MODEL);
     assert_eq!(llm.backends[1].backend, LlmBackend::CodexSession);
     assert_eq!(llm.backends[1].model, DEFAULT_CODEX_SESSION_MODEL);
-    assert_eq!(llm.backends[2].backend, LlmBackend::AgySession);
-    assert_eq!(llm.backends[2].model, DEFAULT_AGY_SESSION_MODEL);
     assert_eq!(llm.fallback_cooldown_seconds, 180);
-    assert_eq!(llm.backends[2].fallback_cooldown_seconds, 180);
+    assert_eq!(llm.backends[1].fallback_cooldown_seconds, 180);
 }

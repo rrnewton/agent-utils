@@ -862,7 +862,6 @@ fn summaries(state: &AppState) -> Check {
                     crate::config::LlmBackend::MetaGateway => llm.backend.as_str(),
                     crate::config::LlmBackend::ClaudeSession
                     | crate::config::LlmBackend::CodexSession
-                    | crate::config::LlmBackend::AgySession
                     | crate::config::LlmBackend::MuseExec => llm.backend.as_str(),
                 },
                 llm.model,
