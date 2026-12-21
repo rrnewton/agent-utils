@@ -3697,3 +3697,17 @@ def test_vibe_makefile_runs_its_targets_not_the_suite(
     assert {"vibe-talk.check.contract", "vibe-talk.check.scripts",
             "python.repository-infrastructure.validation-graph"} <= chosen
     assert not any("browser" in tag for tag in chosen)
+
+
+def test_the_containerfile_owes_its_workflow_not_the_suite() -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    assert not any("vibe-talk/Containerfile" in str(s.get("cmd"))
+                   for s in steps.values())
+    workflow = _workflow("vibe-talk.yml")
+    assert "vibe-talk/**" in str(workflow.get(True))  # type: ignore[call-overload]
+    runs = [run for job in workflow["jobs"].values() for run in _runs(job)]  # type: ignore[attr-defined]
+    assert any("podman build" in r and "vibe-talk/Containerfile" in r for r in runs)
+    assert any("container-smoke" in r for r in runs)
+    groups, _b, _c, _cb = validate.selection_for(["vibe-talk/Containerfile"])
+    assert set(groups) == {"hygiene"}
