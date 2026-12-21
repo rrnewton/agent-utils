@@ -12172,7 +12172,7 @@ fn a_harness_that_reused_a_dead_owners_pid_neither_skips_nor_loses_the_hold() {
 }
 
 /// Script one manager's Eden verb restarting `slot` in `project`.
-fn script_eden_restart(host: &ScriptedHost, manager: &Path, project: &Path, slot: &str) {
+fn script_manager_eden_restart(host: &ScriptedHost, manager: &Path, project: &Path, slot: &str) {
     host.answer(
         &format!(
             "{} --project-root {} eden restart-slot-daemons --slot {slot}",
@@ -12216,7 +12216,7 @@ fn restore_remounts_holds_and_transfers_a_shell_only_lane() {
         &format!("work/lane1 at {} (ready)\n", slot_path.display()),
         "",
     );
-    script_eden_restart(&host, &script, &project, "lane1");
+    script_manager_eden_restart(&host, &script, &project, "lane1");
     host.answer(
         "findmnt",
         0,
@@ -12400,8 +12400,8 @@ fn a_mixed_registry_asks_each_lanes_own_manager() {
         &format!("work/lane2 at {} (ready)\n", peer_slot.display()),
         "",
     );
-    script_eden_restart(&host, &script, &project, "lane1");
-    script_eden_restart(&host, &team, &project, "lane2");
+    script_manager_eden_restart(&host, &script, &project, "lane1");
+    script_manager_eden_restart(&host, &team, &project, "lane2");
     for slot in [&pinned_slot, &peer_slot] {
         host.answer(
             &format!("findmnt -n -o TARGET,SOURCE {}", slot.display()),
