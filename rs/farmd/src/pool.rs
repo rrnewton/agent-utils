@@ -4215,7 +4215,7 @@ mod tests {
                 },
                 "spelling",
             ),
-        ] as [(fn(&mut Value), &str); 12]
+        ] as [(fn(&mut Value), &str); 13]
         {
             let mut w = worker_json(&d, "ep1", "internal", true);
             mutate(&mut w);
