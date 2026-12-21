@@ -88,6 +88,7 @@ pub mod messages_api;
 pub mod meta_gateway;
 pub mod muse_exec;
 pub mod rate_limit;
+pub mod session_pool;
 pub mod threads;
 
 use std::sync::Arc;
@@ -121,15 +122,9 @@ fn single_summarizer_for(llm: crate::config::LlmConfig) -> Arc<dyn Summarizer> {
         crate::config::LlmBackend::MetaGateway => {
             Arc::new(meta_gateway::MetaGatewaySummarizer::new(llm))
         }
-        crate::config::LlmBackend::ClaudeSession => {
-            Arc::new(claude_session::ClaudeSessionSummarizer::new(llm))
-        }
-        crate::config::LlmBackend::CodexSession => {
-            Arc::new(codex_session::CodexSessionSummarizer::new(llm))
-        }
-        crate::config::LlmBackend::AgySession => {
-            Arc::new(agy_session::AgySessionSummarizer::new(llm))
-        }
+        crate::config::LlmBackend::ClaudeSession => Arc::new(claude_session::new(llm)),
+        crate::config::LlmBackend::CodexSession => Arc::new(codex_session::new(llm)),
+        crate::config::LlmBackend::AgySession => Arc::new(agy_session::new(llm)),
         crate::config::LlmBackend::MuseExec => Arc::new(muse_exec::MuseExecSummarizer::new(llm)),
     }
 }
