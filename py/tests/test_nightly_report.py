@@ -979,6 +979,34 @@ def test_herdr_producer_record_reads_bound(tmp_path: Path,
     timing = json.loads(next(timings.glob("*.json")).read_text())
     assert all(case["duration_s"] is None for case in timing["cases"])
     assert not any(case["case_id"].endswith("/all") for case in timing["cases"])
+    # A producer record in a nightly pair, not a hand-written copy.
+    proof_lane = _lane(tmp_path, "proof", "pass", [record], tools={"cross.a": ["herdr-run"]})
+    groups_all = [f"{g}/all" for g in groups.values()]
+    partial = _lane(tmp_path, "partial", "partial", [_record(
+        skipped=[{"label": g, "kind": "c-compiler", "reason": "no cc", "allowed": True}
+                 for g in groups_all], tool="herdr-run", checks=1)],
+        tools={"cross.a": ["herdr-run"]})
+    assert nightly_report.report([partial, proof_lane], None, SHA)["measured"]
+    # Earning: mixed, skipped-inside and empty groups withhold /all.
+    def scenario(name: str, reap: object) -> dict[str, object]:
+        monkeypatch.setattr(herdr, "_reap", reap)
+        directory = tmp_path / name; directory.mkdir()
+        monkeypatch.setenv("AGENT_UTILS_CROSS_COVERAGE_DIR", str(directory))
+        monkeypatch.setenv("AGENT_UTILS_CASE_TIMING_DIR", str(directory / "t"))
+        (directory / "t").mkdir()
+        differential.compare_herdr_run(["true"], ["true"])
+        return dict(json.loads(next(directory.glob("*.json")).read_text()))
+    mixed = scenario("mixed", lambda _h, r: (r.require("reap/a", True, "x"),
+                                             r.require("reap/a", False, "x"),
+                                             r.require("reap/b", True, "x")))
+    assert "reap/all" not in str(mixed["passed"]) and "reap/a" not in str(mixed["passed"])
+    timing = json.loads(next((tmp_path / "mixed/t").glob("*.json")).read_text())
+    assert all(c["duration_s"] is None for c in timing["cases"] if c["outcome"] != "skip")
+    skipped = scenario("skipped", lambda _h, r: (r.require("reap/a", True, "x"),
+                                                 r.skip("reap/b", "c-compiler", "x")))
+    assert "reap/all" not in str(skipped["passed"])
+    empty = scenario("empty", lambda _h, _r: None)
+    assert "reap/all" not in str(empty["passed"])
     # TAP ok lines without a plan, inventoried before summaries.
     lane = _lane(tmp_path, "tap-ok", "pass", [_record("OK", [], ["box"])], timing=False,
                  timing_files={"case-timings/node-x.b.tap": b"ok 1 - case\n"})
@@ -1008,6 +1036,6 @@ def test_validate_failed_run_prints_problems_and_red_timing(
         return 1
     monkeypatch.setattr(validate, "run", fake)
     assert validate.main(["--all"]) == 1
-    out = capsys.readouterr().out
-    assert "duplicate tool record" in out
-    assert "has no cases" not in out  # red gate: producer passed failed gates
+    captured = capsys.readouterr()
+    assert "duplicate tool record" in captured.out
+    assert "has no cases" not in captured.out + captured.err
