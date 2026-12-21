@@ -61,7 +61,7 @@ and says why by name.
    its own shell. Unattended removal needs its own delegation design
    and doesn't ride in behind this.
 
-# What doesn't move
+## What doesn't move
 
 Preserved commits still precede deletion — rescue refs or a verified
 bundle, WIP included, refusal keeps the slot — and the driver never
@@ -70,7 +70,7 @@ answers a different question: exact owner live, registered liveness,
 hold, slot-unused census, handoff read, retire freeze. A fresh
 heartbeat weakens none of them.
 
-# Acceptance
+# Acceptance Criteria
 
 - A living lane stays inside its TTL across days with nobody doing
   anything, and the events say the driver observed it.

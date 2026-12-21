@@ -30,7 +30,7 @@ and its window hasn't closed. A publish increments no reply count,
 so both surfaces keep the request unanswered however plainly the
 ledger says otherwise.
 
-# Fix
+# Design
 
 Either shape closes it, and the first is better:
 
@@ -51,7 +51,7 @@ Whichever lands, a miss in the ledger proves nothing and must read
 unknown, exactly as `published_in_thread` documents. Nothing here
 should infer an answer from a thread the bridge didn't publish into.
 
-# Acceptance
+# Acceptance Criteria
 
 - Sixteen requests answered by publish no longer count unanswered in
   health, reminders, or the window summary, and they agree with each
