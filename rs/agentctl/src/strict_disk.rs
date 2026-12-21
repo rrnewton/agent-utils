@@ -26,15 +26,16 @@ pub(crate) fn designated_coordinator(registry: &Path) -> Option<String> {
 }
 
 pub(crate) fn project_root(registry: &Path, cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .find(|directory| directory.join(".wrkslots.yml").is_file())
+    // The registry's project wins: a lane can write a config copy
+    // inside its own slot, so the nearest file proves nothing.
+    registry
+        .parent()
+        .filter(|parent| parent.join(".wrkslots.yml").is_file())
         .map(Path::to_path_buf)
         .or_else(|| {
-            let parent = registry.parent()?;
-            parent
-                .join(".wrkslots.yml")
-                .is_file()
-                .then(|| parent.to_path_buf())
+            cwd.ancestors()
+                .find(|directory| directory.join(".wrkslots.yml").is_file())
+                .map(Path::to_path_buf)
         })
 }
 
