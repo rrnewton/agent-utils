@@ -619,11 +619,13 @@ def _script_references(text: str) -> set[str]:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 names.add(node.module.split(".")[0])
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                names |= set(re.findall(r"([A-Za-z_]\w*)\.py\b", node.value))
-                if re.fullmatch(r"[A-Za-z_]\w*", node.value):
+                # Path-shaped only: prose naming a file isn't an edge.
+                if re.fullmatch(r"[\w./-]*([A-Za-z_]\w*)\.py", node.value):
+                    names.add(node.value.rsplit("/", 1)[-1][:-3])
+                elif re.fullmatch(r"[A-Za-z_]\w*", node.value):
                     names.add(node.value)
-    else:
-        names |= set(re.findall(r"[A-Za-z_]\w*", text))
+    else:  # shell wrappers
+        names |= set(re.findall(r"([A-Za-z_]\w*)\.py\b", text))
     return names
 
 
@@ -639,6 +641,7 @@ def path_steps(
     texts = {f"scripts/{f.name}": f.read_text(errors="ignore")
              for f in directory.iterdir()
              if f.is_file()} if directory.is_dir() else {}
+    references = {name: _script_references(text) for name, text in texts.items()}
     pending = list(scripts)
     while pending:
         path = pending.pop()
@@ -646,8 +649,8 @@ def path_steps(
         if path.startswith("scripts/") and path.endswith(".py") \
                 and path not in {"scripts/validate.py", "scripts/gate.py"}:
             module = path[8:-3]
-            for name, text in texts.items():
-                if name not in scripts and module in _script_references(text):
+            for name in texts:
+                if name not in scripts and module in references[name]:
                     scripts.append(name)
                     pending.append(name)
     tags = {tag for path in scripts for tag in PATH_STEPS.get(path, ())}

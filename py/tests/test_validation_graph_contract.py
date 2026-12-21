@@ -3806,8 +3806,9 @@ def test_shared_pyproject_runs_every_mypy_not_packages(
 
 
 def test_vibe_readers_are_derived_from_the_tests() -> None:
-    """Exact mentions and exact steps, so a new reader or a dropped
-    shard breaks this rather than narrowing silently."""
+    """Exact mentions inside vibe-talk and exact steps. A reader in a
+    file that already mentions the name, or outside the directory, still
+    needs review; this guard catches new files and dropped shards."""
     validate = _validate_module()
     unit = ("vibe-talk.test.unit",)
     assert {p: validate.PATH_STEPS[p] for p in validate.PATH_STEPS
@@ -3903,3 +3904,19 @@ def test_imported_script_modules_run_their_commands(
                   if "  STEP  " in line}
         consumers = {t for t, s in steps.items() if wrapper in str(s.get("cmd"))}
         assert consumers and consumers <= chosen, (path, sorted(consumers - chosen))
+
+
+def test_script_references_use_the_target_tree(tmp_path: Path) -> None:
+    validate = _validate_module()
+    assert "scripts" in validate.GRAPH_INPUTS
+    assert validate._script_references('"""see helper.py"""\nx = "run helper.py now"\n') == set()
+    assert "helper" in validate._script_references("def f():\n    import helper\n")
+    assert "helper" in validate._script_references('x = "helper.py"\n')
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/checker.py").write_text("import helper\n")
+    steps = {"a.check": {"cmd": "python3 scripts/checker.py", "deps": [], "labels": []},
+             "b.other": {"cmd": "true", "deps": [], "labels": []}}
+    assert validate.path_steps(steps, ["scripts/helper.py"], set(),
+                               root=tmp_path) == {"a.check"}
+    # This checkout has no such checker, so the same plan differs.
+    assert validate.path_steps(steps, ["scripts/helper.py"], set()) == set()
