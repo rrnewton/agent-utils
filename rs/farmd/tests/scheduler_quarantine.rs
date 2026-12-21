@@ -67,6 +67,9 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         "userguide",
         "token",
         "identity",
+        // Offline release-signing keys and manifests: provisioning for
+        // self-update, and it never reaches a scheduler.
+        "release",
         "serve",
         "worker",
         "doctor",
@@ -94,6 +97,12 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
     // `tray --once` prints the state it would draw, so neither sends a
     // job verb and neither provisions anything.
     let local_read_surfaces = ["dashboard", "tray"];
+    // Local machine controls: `mode` and `config` read or write this
+    // machine's control, presence and policy state, and
+    // `machine-service` bridges health, control and presence for this
+    // machine's sessions (it may also self-update). None of them sends
+    // a Scheduler job verb.
+    let local_controls = ["machine-service", "mode", "config"];
     for verb in CLIENT_VERBS {
         assert!(commands.contains(&verb), "{verb} not in CLI {commands:?}");
     }
@@ -101,9 +110,10 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         assert!(
             CLIENT_VERBS.contains(cmd)
                 || provisioning.contains(cmd)
-                || local_read_surfaces.contains(cmd),
+                || local_read_surfaces.contains(cmd)
+                || local_controls.contains(cmd),
             "CLI command {cmd} is neither a Scheduler verb, provisioning, \
-             nor a local read surface: {commands:?}"
+             a local read surface, nor a local control: {commands:?}"
         );
     }
 }
