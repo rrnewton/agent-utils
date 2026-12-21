@@ -36,7 +36,7 @@ from agentctl.subagents import (
 # they wanted the wrapper say which mechanism answered them.
 _TURN_RUNNER_BOUNDARY = (
     "; this edition's headless mode is the turn-runner (adapter=turn-runner), "
-    "not the Rust harness-wrapper, whose Claude/Codex/Muse/Pi records it "
+    "not the Rust harness-wrapper, whose Claude/Codex/Muse/Pi/Antigravity records it "
     "can't run"
 )
 

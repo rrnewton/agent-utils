@@ -49,6 +49,7 @@ Environment metadata contains names only; values remain in private profiles.
 | Headless Claude agent (Rust edition) | One persistent Claude Code stream-json process per agent, fed only from its durable queue; `agentctl tail` shows its typed event log | Claude Code; systemd to supervise it |
 | Headless Muse agent (Rust edition) | One persistent `muse serve` MSP host per agent, fed only from its durable queue with approvals relayed to the owner; `agentctl tail` shows the same typed event log. Serve takes only its own options and the `muse` launcher's: approval flags (`--yolo`, `--disable-approval`, `--approval-mode`) select the session's approval mode on the wire, the declared effort is set on the session and every turn, and any other argument is left off and named in an `error` event at spawn | Muse; systemd to supervise it |
 | Headless Codex agent (Rust edition) | One `codex exec --json` per turn under the same wrapper, resuming the thread Codex minted; `agentctl tail` shows the same typed event log. It can't be steered mid-turn, approvals and turnover refuse by name, and no live turn has completed under it yet | Codex; systemd to supervise it |
+| Headless Antigravity agent (Rust edition) | One persistent print-mode stream under the same wrapper, one queued prompt per turn; restarts of the same record resume the bound conversation, while a new start can't be given one, and there's no interrupt, approval or compaction surface | Antigravity; systemd to supervise it |
 | Chat service | Provider messages connected to an interactive coordinator | Herdr and either the Python Google Chat transport or a Rust subscription plugin |
 | MCP extension | The same session operations over local MCP stdio | An MCP client |
 
@@ -1662,7 +1663,9 @@ and names evidence it could not read or had to truncate.
 With `--interrupt`, the handoff request is a headless send whose urgent flag
 is set, so it waits for the lifecycle lock at urgent rank (see Lifecycle lock
 ranks). Then the wrapper stops at a turn boundary (`--interrupt` ends a
-running turn instead), the record switches to a new session ID, the handoff
+running turn instead, where the harness takes an interrupt; an Antigravity
+lane refuses that interrupt, so its turnover still waits for the turn or for
+`--wait` to run out), the record switches to a new session ID, the handoff
 is queued as the new session's first input, and the wrapper starts again
 (through its systemd
 unit when it ran in one). The name, record token, queue and slot stay the
@@ -6112,9 +6115,12 @@ from the screen. Owner chat can be delivered between tool calls of a running
 turn. What the agent does is written to a typed event log that any number of
 `agentctl tail` views can follow. The same wrapper runs Muse, Pi, Antigravity and Codex,
 each through its own adapter, so the queue, the event log, `tail`, `console`,
-`status`, interrupt, cancel, revive and restore below aren't Claude features
-that the others approximate. Codex differs enough to need its own subsection
-near the end of this section, because its transport can't steer, can't ask for
+`status`, cancel, revive and restore below aren't Claude features
+that the others approximate. Interrupt isn't in that list, because
+Antigravity's stream carries no interrupt command and its lane refuses one
+by name, and approvals and compaction diverge the same way; where this
+section describes those commands, it says which lanes take them. Codex
+differs enough to need its own subsection near the end of this section, because its transport can't steer, can't ask for
 approval, and mints its own thread.
 
 ```sh
@@ -6147,10 +6153,14 @@ bracketed paste is one message, and on a lane that can ask an approval
 `approve aN` / `deny aN [reason]` answer the waiting one instead of
 being sent; a Codex, Antigravity, Pi or Muse-exec console doesn't offer them in its
 banner or `/help`, because nothing there can wait for an answer.
-`/interrupt` (or Ctrl-C
+On a lane that takes an interrupt, `/interrupt` (or Ctrl-C
 twice on an empty line within two seconds) asks the wrapper to
-interrupt the running turn; Ctrl-C clears a non-empty line, a single
-empty-line Ctrl-C only shows a hint, and Ctrl-C never leaves. Ctrl-D
+interrupt the running turn. An Antigravity console offers neither: the
+banner and `/help` omit the command, a typed `/interrupt` line is refused
+in place with any message kept in the editor, and Ctrl-C interrupts
+nothing there, so stopping the lane is the route. Ctrl-C clears a
+non-empty line, a single empty-line Ctrl-C only shows a hint where an
+interrupt exists, and Ctrl-C never leaves. Ctrl-D
 or `/quit` leaves, and every exit prints
 `Disconnected from NAME; the agent is still running`. If the
 wrapper's socket goes away the console says so once and keeps the
@@ -6236,8 +6246,9 @@ own systemd scope, catches the hangup, and holds `--session-id` through
 graceful cleanup well past twenty seconds. `stop` therefore waits up to a
 minute after the close for the pinned harness and every writer of its
 session, and reports `harness_exited` with what the kernel proved, the way it
-already did for Muse. A start that resumes a session (`--resume UUID`, any
-headless harness) preflights the same writers before it writes a record or a
+already did for Muse. A start that resumes a session (`--resume UUID`, every
+headless harness but Antigravity, whose new start refuses a supplied
+conversation) preflights the same writers before it writes a record or a
 unit: it waits briefly for them to exit, then refuses by name with each
 writer's pid and program. It doesn't signal them, because a session somebody
 is legitimately using looks exactly like a lingering one; `stop` is the
@@ -6449,8 +6460,12 @@ half of `--wait`), closes the tab, and starts the wrapper again (with
 `systemctl --user start` when the wrapper ran under its unit, else detached),
 which resumes the session and so sees the interactive turns. This is Claude's
 alone, because the holder in that tab runs Claude Code; a Codex, Antigravity, Muse or Pi
-lane refuses takeover and handback by name, so moving one of those to a pane
-means stopping it and starting again on its session.
+lane refuses takeover and handback by name. Moving a Codex, Muse or Pi lane
+means stopping it and starting again on its session where that harness
+allows it; Antigravity has no such route, since a new headless start can't
+be given a conversation and the session its record names is the wrapper id,
+not the bound native conversation. Only reviving or restoring the same
+Antigravity record carries that conversation on.
 
 One session never has two writers. A writer is any process whose command line
 runs Claude Code on the session (`--resume SESSION` or `--session-id SESSION`),
@@ -6487,14 +6502,21 @@ dead threshold, a dead or unreachable wrapper is `dead`, and an idle agent whose
 last turn's prose has a `DONE:` or `BLOCKED:` line is `child-done`, otherwise
 `idle-no-verdict`, timed from the turn's end. Nothing can wait at a prompt, so
 there is no approval episode, and the auto-interrupt policy, which reads a
-screen, does not apply (`send --urgent` already delivers mid-turn).
+screen, does not apply. `send --urgent` delivers mid-turn only where the
+adapter takes mid-turn input; a Codex, Antigravity or Muse-exec lane keeps
+the input in the durable queue for the next turn.
 
 **Delivery, interrupts and cancelled inputs.** `agentctl send` queues a
 `turn-boundary` input, which runs when the agent is idle. `send --urgent`
 and a chat bridge with `--deliver-while-working` queue a `deliver: now`
-input instead. That input is written into the running turn and starts at
-the next tool boundary, so a long tool call still holds it; it does not
-interrupt the turn.
+input instead. Where the adapter takes mid-turn input, that input is
+written into the running turn and starts at the next tool boundary, so a
+long tool call still holds it; it does not interrupt the turn. Codex,
+Antigravity and the Muse exec relay take no mid-turn input, so the wrapper
+writes nothing there while a turn runs and the input stays in the durable
+queue, however urgent the sender marked it. Antigravity is stricter still:
+its positional stream takes exactly one queued item per turn, so the ranking
+below picks that item and no combined backlog rides with it.
 
 Urgent inputs rank by whose work they are (#2834 agentctl-delivery-lag).
 The wrapper derives the rank in memory from existing queue fields, so no
@@ -6568,8 +6590,11 @@ input goes alone before non-owner work, an owner input still beats it and
 may carry urgents in the batchable prefix, and a fresh special input can
 be overtaken by that one batch.
 
-`agentctl interrupt` ends the running turn (`turn N interrupted`) and,
-once the harness accepts it, holds delivery for 30 s. Muse serve is
+`agentctl interrupt` ends the running turn (`turn N interrupted`) on the
+lanes that take one and, once the harness accepts it, holds delivery for
+30 s. Antigravity refuses it by name before the wrapper holds or queues
+anything, because its stream has no interrupt command; stopping that lane
+is the route. Muse serve is
 given the exact turn it reported started; with no turn running the
 wrapper refuses and holds nothing, and a host refusal reaches you
 whole rather than reading as success (#3091). A headless `send` exits
@@ -6907,9 +6932,12 @@ binds the conversation ID Antigravity reports, and resumes that conversation
 after a restart. A turn that might have reached the model stays quarantined
 when the stream cannot prove its delivery. Inspect the receipt and event log
 before resending. `turnover` passes a handoff to a fresh conversation. An
-existing Antigravity conversation cannot be supplied to a new headless start,
-and a detached wrapper refuses too, because the lane needs systemd
-supervision. The stream is serial and positional, so the wrapper never
+existing Antigravity conversation cannot be supplied to a new headless start
+(`--resume` refuses by name, and the session the record names is a wrapper
+id rather than the bound native conversation), so only a restart, revive or
+restore of the same record resumes it — stopping the lane and starting a new
+one begins a fresh conversation. A detached wrapper refuses too, because
+the lane needs systemd supervision. The stream is serial and positional, so the wrapper never
 batches prompts or writes one mid-turn, and an unacknowledged input or a
 partial timeout ends the stream before another input can be matched to the
 wrong result; the restarted wrapper resumes the bound conversation. There
