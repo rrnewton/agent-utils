@@ -55357,13 +55357,16 @@ def _cmd_strict_provision(args: argparse.Namespace) -> int:
         assert cache is not None
         if _image_mount(cache) is None:
             raise Refusal(f"build cache {cache} isn't on an image mount")
-        (cache / "cargo").mkdir(parents=True, exist_ok=True)
+        if not getattr(args, "check", False):
+            (cache / "cargo").mkdir(parents=True, exist_ok=True)
         link = slot_dir / "build-out"
         if link.is_symlink():
             if os.path.realpath(link) != os.path.realpath(cache):
                 raise Refusal(f"{link} points at {os.readlink(link)}, not {cache}")
         elif link.exists():
             raise Refusal(f"{link} exists and isn't the build-cache symlink")
+        elif getattr(args, "check", False):
+            raise Refusal(f"{link} is absent; strict-provision would create it")
         else:
             link.symlink_to(cache)
         document.update(
@@ -134199,6 +134202,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         ),
     )
     strict_provision.add_argument("slot", nargs="?", help="active slot name to provision")
+    strict_provision.add_argument("--check", action="store_true", help="report only; create nothing")
     strict_provision.set_defaults(handler=_cmd_strict_provision)
 
     capture_remote_proof = subparsers.add_parser(

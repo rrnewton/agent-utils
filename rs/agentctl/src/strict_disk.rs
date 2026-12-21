@@ -39,7 +39,12 @@ pub(crate) fn project_root(registry: &Path, cwd: &Path) -> Option<PathBuf> {
         })
 }
 
-fn ask_wrkslots(registry: &Path, project: &Path, slot: Option<&str>) -> Result<serde_json::Value> {
+fn ask_wrkslots_check(
+    registry: &Path,
+    project: &Path,
+    slot: Option<&str>,
+    check: bool,
+) -> Result<serde_json::Value> {
     let binary = crate::subagents::project_wrkslots(registry).ok_or_else(|| {
         fail(format!(
             "strict disk mode can't be checked: {} has .wrkslots.yml but no wrkslots is configured; set AGENTCTL_WRKSLOTS_BIN or profiles.json wrkslots",
@@ -53,6 +58,9 @@ fn ask_wrkslots(registry: &Path, project: &Path, slot: Option<&str>) -> Result<s
         .arg("strict-provision");
     if let Some(slot) = slot {
         command.arg(slot);
+    }
+    if check {
+        command.arg("--check");
     }
     let output = command
         .output()
@@ -101,7 +109,7 @@ pub(crate) fn gate_creation(
     if !top_level {
         return Ok(None);
     }
-    let state = ask_wrkslots(registry, &project, None)?;
+    let state = ask_wrkslots_check(registry, &project, None, true)?;
     match state.get("strict_disk") {
         Some(serde_json::Value::Bool(true)) => {}
         Some(serde_json::Value::Bool(false)) => return Ok(None),
@@ -126,7 +134,7 @@ pub(crate) fn gate_creation(
                 cwd.display()
             ))
         })?;
-    ask_wrkslots(registry, &project, Some(&slot))?;
+    ask_wrkslots_check(registry, &project, Some(&slot), false)?;
     Ok(Some(slot))
 }
 
@@ -255,7 +263,8 @@ pub(crate) fn detect(
     let Some(project) = project.filter(|p| p.join(".wrkslots.yml").is_file()) else {
         return Ok(serde_json::json!({"strict_disk": false, "violations": []}));
     };
-    if ask_wrkslots(registry, &project, None)?["strict_disk"] != serde_json::json!(true) {
+    if ask_wrkslots_check(registry, &project, None, true)?["strict_disk"] != serde_json::json!(true)
+    {
         return Ok(serde_json::json!({"strict_disk": false, "violations": []}));
     }
     let top = designated_coordinator(registry);
@@ -277,11 +286,16 @@ pub(crate) fn detect(
         };
         let name = record["name"].as_str().unwrap_or_default();
         let slot = record["slot"].as_str();
-        let provision = slot.and_then(|slot| match ask_wrkslots(registry, &project, Some(slot)) {
-            Ok(_) => Some(Ok(())),
-            Err(e) if e.to_string().contains("refused this lane") => Some(Err(e.to_string())),
-            Err(_) => None,
-        });
+        let provision =
+            slot.and_then(
+                |slot| match ask_wrkslots_check(registry, &project, Some(slot), true) {
+                    Ok(_) => Some(Ok(())),
+                    Err(e) if e.to_string().contains("refused this lane") => {
+                        Some(Err(e.to_string()))
+                    }
+                    Err(_) => None,
+                },
+            );
         if let Some(v) = classify(
             name,
             top.as_deref() == Some(name),
