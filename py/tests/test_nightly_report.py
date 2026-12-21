@@ -374,3 +374,18 @@ def test_backfilled_old_evidence_cannot_invent_a_regression(tmp_path: Path) -> N
     saved.write_text(json.dumps(tonight))
     tomorrow = nightly_report.report([f"lane={lane('newer', current)}"], str(saved))
     assert tomorrow["comparable"] is True and tomorrow["still_red"] == ["lane/g.x"]
+
+
+def test_cross_obligations_compose_across_lanes(tmp_path: Path) -> None:
+    import hashlib, json
+    def lane(name: str, verdict: str, cross: dict) -> str:
+        root=tmp_path/name; (root/"cross-coverage").mkdir(parents=True)
+        raw=json.dumps(cross).encode(); (root/"cross-coverage/x.json").write_bytes(raw)
+        (root/"plan.json").write_text(json.dumps({"phases":{"main":["cross.a"],"gate_exclusive":[]}}))
+        (root/"records.json").write_text(json.dumps({"verdict":verdict,"exit_code":0,"failed_steps":[],"no_result_steps":[],"not_launched":[],"commit":"abc","dirty":False,"files":[{"path":"cross-coverage/x.json","sha256":hashlib.sha256(raw).hexdigest()}]}))
+        return f"{name}={root}"
+    hosted=lane("h","partial",{"tool":"dagrun","verdict":"PARTIAL","skipped":[{"label":"box","kind":"boxing","reason":"no cgroup"}],"passed":[]})
+    assert not nightly_report.report([hosted],None,"abc")["measured"]
+    real=lane("r","pass",{"tool":"dagrun","verdict":"OK","skipped":[],"passed":["box"]})
+    assert nightly_report.report([hosted,real],None,"abc")["measured"]
+    assert not nightly_report.report([hosted,real],None,"stale")["measured"]
