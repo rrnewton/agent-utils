@@ -6495,7 +6495,10 @@ fn agy_ack_timeout_retires_the_input_and_fences_the_stream() {
     fixture.enqueue("agy-next", "next", json!({}));
     fixture.wait("timed-out stream closed", || handle.is_finished());
     let error = handle.join().unwrap().unwrap_err().to_string();
-    assert!(error.contains("restarting the positional harness stream"), "{error}");
+    assert!(
+        error.contains("restarting the positional harness stream"),
+        "{error}"
+    );
     let sidecar = fs::read_to_string(fixture.queue().join("failed/agy-late.json.error")).unwrap();
     assert!(sidecar.contains("possibly_submitted"), "{sidecar}");
     assert!(!fixture.has_event("input.started", |data| data["queue_id"] == "agy-next"));
@@ -6505,7 +6508,10 @@ fn agy_ack_timeout_retires_the_input_and_fences_the_stream() {
         fixture.has_event("assistant.text", |data| data["text"] == "echo: next")
     });
     assert!(!fixture.has_event("input.started", |data| data["queue_id"] == "agy-late"));
-    assert_eq!(fixture.state("agy-next"), Some(queue::MessageState::Processed));
+    assert_eq!(
+        fixture.state("agy-next"),
+        Some(queue::MessageState::Processed)
+    );
     fixture.stop(handle);
 }
 
