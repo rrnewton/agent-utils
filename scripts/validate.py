@@ -377,7 +377,9 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("validation/known-red.toml", frozenset()),
     ("validation/signal-targets.toml", frozenset()),
     # The rest of validation/ stays global, and a new fragment must be
-    # routed on purpose.
+    # routed on purpose. Editions can switch the primary dagrun that runs
+    # every step, while hosted jobs install python-tools before planning,
+    # so a pin can break pytest, mypy, packaging or either browser suite.
     # components.json is the one member whose diff can prove less:
     # `_manifest_selection` selects the changed entries and their
     # dependents when the caller supplies the diff (#3054). No diff, or a
@@ -538,6 +540,15 @@ PATH_STEPS: dict[str, tuple[str, ...]] = {
 #: Paths whose named step's dependents also observe the change.
 PATH_DEPENDENTS: dict[str, tuple[str, ...]] = {
     "setup": ("repository.build.rust-launchers",),
+    # Both Node scripts were timeline-only, though vibe-talk's builds and
+    # farmd's dashboard run them too. The setup steps' dependents cover
+    # every with-node22 command in the graph.
+    "scripts/provision-node22": (
+        "timeline.setup.node22", "vibe-talk.setup.node22",
+        "rust.farmd.dashboard-js"),
+    "scripts/with-node22": (
+        "timeline.setup.node22", "vibe-talk.setup.node22",
+        "rust.farmd.dashboard-js"),
 }
 
 
