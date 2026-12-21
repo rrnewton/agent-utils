@@ -12,14 +12,14 @@ pressure, or matches a warm slot to a new lane.
 A record is a generation-bound sidecar under
 ``control/warm/<machine>/<slot>/warm.<generation>.json``, following the
 outputs pattern rather than adding a registry field or an event kind
-the Rust replay would have to learn in the same breath. A collection
+the other edition would have to learn in the same breath. A collection
 that grows with use gets its own directory, and the directory carries
 its own lock, never the registry's. Readers validate strictly and
 check the identity on every read, because a record somebody can't
 parse must never expose a slot: the caller turns ``WarmError`` into a
 named block, the way an unreadable hold already blocks.
 
-The Rust retirement queue reads this same record, so the field set,
+The other retirement queue reads this same record, so the field set,
 the timestamp spelling, and the blocked-reason wording here are a
 contract between the editions, not a Python convenience.
 """

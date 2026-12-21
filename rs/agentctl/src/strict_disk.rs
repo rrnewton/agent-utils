@@ -212,7 +212,7 @@ pub(crate) fn classify(
 
 /// Open files and I/O attribution stay inferred (#3330): deleted scopes
 /// vanish, direct writes include loop writeback, and another team's
-/// processes or a herdr-run shell can look exactly like a leak.
+/// processes or a helper shell can look exactly like a leak.
 #[allow(dead_code)]
 pub(crate) fn inferred(agent: &str, evidence: String, now: i64) -> Violation {
     Violation {

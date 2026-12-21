@@ -275,7 +275,7 @@ def test_undeclared_and_uncollected_slots_refuse(tmp_path: Path) -> None:
     fixture.hand_off()
     code, document = fixture.check()
     assert code == 1
-    assert fixture.kinds(document) == ["outputs-not-collected"]
+    assert fixture.kinds(document) == ["outputs-not-declared"]
     assert fixture.collect().returncode == 3
 
     assert fixture.run("outputs", "declare", "slot-a", "--none").returncode == 0

@@ -154,7 +154,7 @@ class CheckedOutputs:
     only when there are none, the verified collected record.
 
     ``declaration_present`` stays true for a malformed declaration, so a
-    caller can't mistake a broken opt-in for a legacy slot.
+    caller can't mistake a broken opt-in for a older slot.
     """
 
     declaration_present: bool
@@ -826,7 +826,7 @@ def _assert_collected_keys(
 ) -> None:
     """Refuse one (root, path) named twice, or on both lists.
 
-    Ancestor paths stay legal, matching the Rust reader: two optional
+    Ancestor paths stay legal, matching the other reader: two optional
     outputs can both be missing when neither exists, and subtraction
     works on exact triples, so one receipt line can't excuse a
     directory's worth of ignored files.
@@ -858,7 +858,7 @@ def collected_entries_from_obj(
     Exact keys, a hex digest whose content key matches, a safe path, a
     non-negative size, a real boolean, and no duplicate entry.
     Writers keep declaration order, while readers accept any order the
-    Rust reader does. Nothing here trusts a key the
+    other reader does. Nothing here trusts a key the
     writer chose: the key is content-derived, so a different one names
     other bytes.
     """
