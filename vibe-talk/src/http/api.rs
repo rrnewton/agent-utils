@@ -1157,6 +1157,11 @@ fn health_body(state: &AppState) -> serde_json::Value {
         "summarizer": {
             "overall": health.overall,
             "headline": health.headline,
+            "configured": state.summarizer.unavailable_reason().is_none(),
+            "backend": state.summarizer.backend(),
+            "thread_summaries_enabled": state.summarizer.names_threads()
+                && state.summarizer.unavailable_reason().is_none(),
+            "discuss_enabled": state.catchup_summarizer.is_some(),
         },
         // `#2723` (liaison 1743 (c)): the posting standing word alone. The
         // public health check names no account: the username and id stay in

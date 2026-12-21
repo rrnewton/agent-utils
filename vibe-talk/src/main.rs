@@ -704,20 +704,33 @@ async fn main() -> anyhow::Result<()> {
     if let Some(error) = &summaries_unavailable {
         if config.summaries.llm.is_some() {
             tracing::warn!(
+                target: "summarizer_health",
                 %error,
-                "the [summaries.llm] summariser cannot work as configured, so EVERY summary will \
-                 fail and the app will draw those rows as failed, and no thread will be named. Fix \
-                 the setting named here; nothing else needs to change."
+                "Summaries are off: the [summaries.llm] summariser cannot work as configured, so \
+                 EVERY summary will fail and the app will draw those rows as failed, and no thread \
+                 will be named. Fix the setting named here; nothing else needs to change."
             );
         } else {
             tracing::warn!(
+                target: "summarizer_health",
                 %error,
-                "this deployment has NO summariser it can use: no [summaries.llm] section and no \
+                "Summaries are off: no model configured — no [summaries.llm] section and no \
                  ElevenLabs credentials. EVERY summary will fail and the app will draw those rows \
-                 as failed. Configure [summaries.llm] (see the README's Summaries section), or set \
-                 elevenlabs.api_key and elevenlabs.agent_id."
+                 as failed, and thread summaries and Discuss are disabled. Configure \
+                 [summaries.llm] (see the README's Summaries section), or set elevenlabs.api_key \
+                 and elevenlabs.agent_id."
             );
         }
+    } else if config.summaries.llm.is_none() {
+        tracing::warn!(
+            target: "summarizer_health",
+            backend = summarizer.describe(),
+            thread_summaries_enabled = false,
+            discuss_enabled = false,
+            "Summaries are off for threads and Discuss: no [summaries.llm] model configured \
+             (only message summaries via the ElevenLabs agent are active). Configure \
+             [summaries.llm] to enable automatic thread summaries and Discuss."
+        );
     }
     let summaries_possible = summaries_unavailable.is_none();
     // `#233 llm-summarizer`. Which provider, which dialect and which model — never a credential,
@@ -780,6 +793,8 @@ async fn main() -> anyhow::Result<()> {
         // Said here as well as three lines above, because a reader who greps for the backend line
         // should not also have to find the warning above it to learn that it cannot work.
         summaries_available = summaries_possible,
+        thread_summaries_enabled = summaries_possible && summarizer.names_threads(),
+        discuss_enabled = config.summaries.llm.is_some(),
         // The prose deliberately does NOT repeat the field's rendered form. It used to say
         // `summaries_available=false` in words, which meant a test asserting on that string
         // passed while the field itself had been deleted — the assertion was reading the
