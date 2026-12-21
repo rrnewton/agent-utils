@@ -373,6 +373,15 @@ impl Farm {
     /// setup shim can land an edit between the config load and the
     /// plan without touching this process's environment.
     fn run_wrapper_path(&self, id: &str, ad: Option<&str>, path: Option<&Path>) -> i32 {
+        let child = self.spawn_wrapper_path(id, ad, path);
+        self.finish_wrapper(id, child)
+    }
+    fn spawn_wrapper_path(
+        &self,
+        id: &str,
+        ad: Option<&str>,
+        path: Option<&Path>,
+    ) -> std::process::Child {
         let spool = self.dir.join("state/spool").join(id);
         let scratch = self.dir.join(format!("scratch-{id}"));
         std::fs::create_dir_all(&scratch).unwrap();
@@ -391,8 +400,7 @@ impl Farm {
         if let Some(path) = path {
             cmd.env("PATH", path);
         }
-        let out = cmd
-            .args(["htcondor", "wrapper", "--config"])
+        cmd.args(["htcondor", "wrapper", "--config"])
             .arg(&self.worker)
             // Trailing HTCondor tokens are ignored unconditionally,
             // even option-shaped ones naming an attacker config.
@@ -412,8 +420,15 @@ impl Farm {
                     .exists()
                     .then_some(("FARMD_GOVERNED_CONDOR_PROOF", "disposable")),
             )
-            .output()
-            .unwrap();
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+    fn finish_wrapper(&self, id: &str, child: std::process::Child) -> i32 {
+        let spool = self.dir.join("state/spool").join(id);
+        let scratch = self.dir.join(format!("scratch-{id}"));
+        let out = child.wait_with_output().unwrap();
         // The retry-bit contract, never loosened (#3068): an
         // ordinary written could_not_run exits 75, a typed giveback
         // or a job that ran or aborted exits 0, and an early error
@@ -5087,11 +5102,11 @@ fn the_wrapper_re_derives_the_whole_pinned_claim() {
     // The same digest-only pin that earned a giveback above sits
     // beside a healthy image here, so the plan after the check can
     // succeed and the signal check after it is what must answer. A
-    // shell shim in front of the fake runtime TERMs its parent on
-    // this start's first runtime call: admission and a job with no
-    // input make none, so that call is the manifest probe, and the
-    // shell is the wrapper's direct child where a Python launcher
-    // can sit between. Materialisation can't place the
+    // shell shim in front of the fake runtime blocks this start's
+    // first runtime call while the test TERMs the wrapper child it
+    // spawned and recorded: admission and a job with no input make
+    // none, so that call is the manifest probe. Materialisation
+    // can't place the
     // signal here, because `worker::git` notices it and cancels
     // before the check ever sees the mismatch.
     clear();
@@ -5103,20 +5118,30 @@ fn the_wrapper_re_derives_the_whole_pinned_claim() {
     std::fs::write(
         &runtime,
         format!(
-            "#!/bin/sh\nif [ ! -e '{}' ]; then : > '{}'; kill -TERM \"$PPID\"; fi\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\nif [ ! -e '{}' ]; then : > '{}'; while [ ! -e '{}' ]; do sleep 0.01; done; fi\nexec '{}' \"$@\"\n",
             f.dir.join("wrapper-termed").display(),
             f.dir.join("wrapper-termed").display(),
+            f.dir.join("wrapper-release").display(),
             real_runtime.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let code = f.run_wrapper(&id, 0);
-    std::fs::rename(&real_runtime, &runtime).unwrap();
+    let child = f.spawn_wrapper_path(&id, Some("NumJobStarts = 0\n"), None);
+    for _ in 0..6000 {
+        if f.dir.join("wrapper-termed").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(
         f.dir.join("wrapper-termed").exists(),
         "the probe never met the shim"
     );
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    std::fs::write(f.dir.join("wrapper-release"), "").unwrap();
+    let code = f.finish_wrapper(&id, child);
+    std::fs::rename(&real_runtime, &runtime).unwrap();
     assert_eq!(code, 75, "a signalled start spends its attempt");
     let result = f.result(&id);
     assert_eq!(result["outcome"], "could_not_run", "{result}");
