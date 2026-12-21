@@ -1246,8 +1246,8 @@ impl ThreadNames {
     pub const SWEEP_PAGE_LIMIT: u16 = 25;
 
     /// Scan `channels` for unsummarized or stale threads and enqueue any that are due, within the
-    /// existing per-channel/global queue caps ([`MAX_QUEUED_PER_CHANNEL`], [`MAX_QUEUED`]) and
-    /// channel naming interval pacing.
+    /// existing per-channel/global queue caps ([`MAX_QUEUED_PER_CHANNEL`], [`MAX_QUEUED`]),
+    /// per-channel provider-failure pauses (`paused_until`), and channel naming interval pacing.
     ///
     /// Called periodically by the background sweep task so threads are summarized automatically
     /// even when no write-scope reader opens them. Returns how many channels were successfully
@@ -1267,6 +1267,25 @@ impl ThreadNames {
         };
         let mut swept = 0;
         for channel in channels {
+            let skip = {
+                let now = Instant::now();
+                let state = self.lock();
+                let total_waiting: usize = state.channels.values().map(|q| q.waiting.len()).sum();
+                if total_waiting >= MAX_QUEUED {
+                    true
+                } else if let Some(queue) = state.channels.get(channel) {
+                    queue.paused_until.is_some_and(|until| until > now)
+                        || queue.waiting.len() >= MAX_QUEUED_PER_CHANNEL
+                        || queue
+                            .last_read
+                            .is_some_and(|at| now.saturating_duration_since(at) < self.interval)
+                } else {
+                    false
+                }
+            };
+            if skip {
+                continue;
+            }
             match deps.chat.fetch_timeline(channel, &request).await {
                 Ok(mut page) => {
                     self.annotate(deps, channel, &request, &mut page, true)
@@ -1274,11 +1293,15 @@ impl ThreadNames {
                     swept += 1;
                 }
                 Err(error) => {
-                    tracing::debug!(
+                    tracing::warn!(
                         channel = %channel.0,
                         %error,
                         "background thread-summary sweep skipped channel after read error"
                     );
+                    let mut state = self.lock();
+                    let queue = state.channels.entry(channel.clone()).or_default();
+                    queue.paused_until = Some(Instant::now() + CHANNEL_PAUSE);
+                    queue.consecutive_pauses = queue.consecutive_pauses.saturating_add(1);
                 }
             }
         }
@@ -1292,14 +1315,10 @@ impl ThreadNames {
     /// from its saved copy on a reload, where it used to wait for a read of the thread list — which
     /// a page sends after Main's, and then at most once a minute. For a write-scope caller, any due
     /// thread root not already handled in `page.threads` / `page.thread` is also queued here so
-    /// flat and main views automatically trigger thread summarization without requiring a separate
-    /// thread-list read.
-    ///
-    /// Scope limit: queueing remains read-driven and write-scope only — read-scope callers never
-    /// spend model calls, and a thread whose root has never been loaded on a write-scope page
-    /// (threads list, thread view, main, or flat) is not queued until it appears on one.
-    /// A root under the threshold is not looked up at all, so a page of roots nobody has answered
-    /// asks the store nothing.
+    /// flat and main views trigger thread summarization immediately; unopened threads across
+    /// configured channels are additionally discovered by [`ThreadNames::sweep_channels`].
+    /// Read-scope callers never spend model calls. A root under the threshold is not looked up at
+    /// all, so a page of roots nobody has answered asks the store nothing.
     #[allow(clippy::too_many_arguments)]
     async fn name_roots(
         self: &Arc<Self>,

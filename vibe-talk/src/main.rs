@@ -1086,6 +1086,7 @@ async fn main() -> anyhow::Result<()> {
         );
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(sweep_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip the immediate startup tick so the startup channel probe settles first.
             ticker.tick().await;
             loop {
@@ -1104,10 +1105,15 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 let deps = vibe_talk::summarize::threads::ThreadDeps::from_state(&sweep_state);
-                let _ = sweep_state
+                let swept = sweep_state
                     .thread_names
                     .sweep_channels(&deps, &channels)
                     .await;
+                tracing::debug!(
+                    swept,
+                    total = channels.len(),
+                    "background thread-summary sweep completed"
+                );
             }
         });
     }
