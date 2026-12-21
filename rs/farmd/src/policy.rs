@@ -799,7 +799,9 @@ pub(crate) fn apply_farm_slice_limits(
     let cpu_quota_arg = format!("CPUQuota={}%", eff_cpus.saturating_mul(100));
     let mem_max_arg = format!("MemoryMax={eff_mem_gb}G");
     let mem_bytes = u64::from(eff_mem_gb).saturating_mul(1u64 << 30);
-    if let Some(dir) = find_farm_slice_cgroup() {
+    let dir =
+        find_farm_slice_cgroup().ok_or("farm.slice cgroup not available; RAM cap retained")?;
+    {
         let counter = |file: &str| {
             std::fs::read_to_string(dir.join(file))
                 .ok()
@@ -827,9 +829,6 @@ pub(crate) fn apply_farm_slice_limits(
         }
     }
     // Direct cgroup v2 fallback if systemd user bus isn't reachable.
-    let Some(dir) = find_farm_slice_cgroup() else {
-        return Err("farm.slice cgroup not available".into());
-    };
     let period = 100_000u64;
     let quota = u64::from(eff_cpus).saturating_mul(period);
     std::fs::write(dir.join("cpu.max"), format!("{quota} {period}\n"))
@@ -851,37 +850,159 @@ fn memory_reduction_safe(current_max: u64, resident: Option<u64>, requested: u64
 #[cfg(target_os = "linux")]
 pub(crate) struct ScopedGpuDuty {
     dir: PathBuf,
+    record: Option<PathBuf>,
     frozen: bool,
     applied: bool,
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Serialize, Deserialize)]
+struct OwnedAttemptScope {
+    path: PathBuf,
+    boot: String,
+    device: u64,
+    inode: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn delegated_worker_cgroup() -> std::io::Result<PathBuf> {
+    let outside = || {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "worker must run in farm.slice",
+        )
+    };
+    let slice = find_farm_slice_cgroup().ok_or_else(outside)?;
+    let current = std::fs::read_to_string("/proc/self/cgroup")?;
+    let path = current
+        .lines()
+        .find_map(|line| line.strip_prefix("0::/"))
+        .ok_or_else(outside)?;
+    let worker = Path::new("/sys/fs/cgroup").join(path).canonicalize()?;
+    if worker == slice || !worker.starts_with(&slice) {
+        return Err(outside());
+    }
+    Ok(worker)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn lock_attempt_scopes(state: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(state.join("worker-scope.lock"))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(lock)
+}
+
+#[cfg(target_os = "linux")]
+fn recover_attempt_scopes(
+    records: &Path,
+    worker: &Path,
+    boot: &str,
+    mut remove_scope: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owned_name = |name: &str| {
+        ["owner-pause-", "gpu-duty-"].iter().any(|prefix| {
+            name.strip_prefix(prefix).is_some_and(|tail| {
+                !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        })
+    };
+    for entry in std::fs::read_dir(records)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(scope_name) = name
+            .to_str()
+            .and_then(|s| s.strip_suffix(".json"))
+            .filter(|s| owned_name(s))
+        else {
+            continue;
+        };
+        let record: OwnedAttemptScope = serde_json::from_slice(&std::fs::read(entry.path())?)?;
+        let path = worker.join(scope_name);
+        if record.boot != boot {
+            std::fs::remove_file(entry.path())?;
+            continue;
+        }
+        if record.path != path {
+            // The worker moved. The old directory is only safe to forget
+            // once the kernel has removed it, even with a saved receipt.
+            if matches!(std::fs::symlink_metadata(&record.path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                std::fs::remove_file(entry.path())?;
+                continue;
+            }
+            return Err(std::io::Error::other(
+                "owned attempt scope is outside this worker",
+            ));
+        }
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta)
+                if meta.is_dir() && (meta.dev(), meta.ino()) == (record.device, record.inode) =>
+            {
+                remove_scope(&path)?;
+            }
+            Ok(_) => {} // The kernel removed the original and reused its name.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        std::fs::remove_file(entry.path())?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 impl ScopedGpuDuty {
-    pub(crate) fn create(attempt_id: &str, payload: Option<&Path>) -> std::io::Result<Self> {
-        Self::create_scope(attempt_id, payload, "gpu-duty")
+    pub(crate) fn create(
+        attempt_id: &str,
+        payload: Option<&Path>,
+        state: &Path,
+    ) -> std::io::Result<Self> {
+        Self::create_scope(attempt_id, payload, "gpu-duty", state)
     }
 
-    pub(crate) fn create_pause_scope(attempt_id: &str) -> std::io::Result<Self> {
-        Self::create_scope(attempt_id, None, "owner-pause")
+    pub(crate) fn create_pause_scope(attempt_id: &str, state: &Path) -> std::io::Result<Self> {
+        Self::create_scope(attempt_id, None, "owner-pause", state)
+    }
+
+    pub(crate) fn reap_recorded(state: &Path) -> std::io::Result<()> {
+        let records = state.join("attempt-scopes");
+        if !records.exists() {
+            return Ok(());
+        }
+        let boot = crate::host_custody::boot_id().map_err(std::io::Error::other)?;
+        recover_attempt_scopes(&records, &delegated_worker_cgroup()?, &boot, |path| {
+            crate::governor::thaw_tree(path).map_err(std::io::Error::other)?;
+            std::fs::write(path.join("cgroup.kill"), "1\n")?;
+            if !Self::wait_empty(path)? || !crate::governor::remove_cgroup_tree(path) {
+                return Err(std::io::Error::other(
+                    "cannot remove prior owned attempt scope",
+                ));
+            }
+            Ok(())
+        })
     }
 
     fn create_scope(
         attempt_id: &str,
         payload: Option<&Path>,
         prefix: &str,
+        state: &Path,
     ) -> std::io::Result<Self> {
         use std::io::{Error, ErrorKind};
         let outside = || Error::new(ErrorKind::PermissionDenied, "worker must run in farm.slice");
         let slice = find_farm_slice_cgroup().ok_or_else(outside)?;
-        let current = std::fs::read_to_string("/proc/self/cgroup")?;
-        let path = current
-            .lines()
-            .find_map(|line| line.strip_prefix("0::/"))
-            .ok_or_else(outside)?;
-        let worker = Path::new("/sys/fs/cgroup").join(path).canonicalize()?;
-        if worker == slice || !worker.starts_with(&slice) {
-            return Err(outside());
-        }
+        let worker = delegated_worker_cgroup()?;
         if attempt_id.is_empty()
             || !attempt_id
                 .bytes()
@@ -904,15 +1025,33 @@ impl ScopedGpuDuty {
         };
         let dir = parent.join(format!("{prefix}-{attempt_id}"));
         std::fs::create_dir(&dir)?;
-        if let Err(err) = std::fs::OpenOptions::new()
-            .write(true)
-            .open(dir.join("cgroup.freeze"))
-        {
+        let record_result = (|| -> std::io::Result<Option<PathBuf>> {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("cgroup.freeze"))?;
+            if payload.is_some() {
+                return Ok(None); // The governor already reaps its own job roots.
+            }
+            let meta = std::fs::metadata(&dir)?;
+            let record = OwnedAttemptScope {
+                path: dir.clone(),
+                boot: crate::host_custody::boot_id().map_err(Error::other)?,
+                device: meta.dev(),
+                inode: meta.ino(),
+            };
+            let path = state
+                .join("attempt-scopes")
+                .join(format!("{prefix}-{attempt_id}.json"));
+            crate::atomic_write(&path, &serde_json::to_vec(&record)?).map_err(Error::other)?;
+            Ok(Some(path))
+        })();
+        if record_result.is_err() {
             let _ = std::fs::remove_dir(&dir);
-            return Err(err);
         }
         Ok(Self {
             dir,
+            record: record_result?,
             frozen: false,
             applied: false,
         })
@@ -955,23 +1094,46 @@ impl ScopedGpuDuty {
         self.frozen
     }
 
+    pub(crate) fn prove_frozen(&self) -> std::io::Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            let events = std::fs::read_to_string(self.dir.join("cgroup.events"))?;
+            if events
+                .lines()
+                .any(|line| line == "frozen 1" || line == "populated 0")
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::other("kernel freeze unproven"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     pub(crate) fn stop_remaining(&self) -> std::io::Result<bool> {
-        let empty = || {
-            std::fs::read_to_string(self.dir.join("cgroup.events"))
-                .map(|events| events.lines().any(|line| line == "populated 0"))
-        };
-        if empty()? {
+        if Self::empty(&self.dir)? {
             return Ok(true);
         }
         std::fs::write(self.dir.join("cgroup.kill"), "1\n")?;
+        crate::governor::thaw_tree(&self.dir).map_err(std::io::Error::other)?;
+        Self::wait_empty(&self.dir)
+    }
+
+    fn empty(path: &Path) -> std::io::Result<bool> {
+        std::fs::read_to_string(path.join("cgroup.events"))
+            .map(|events| events.lines().any(|line| line == "populated 0"))
+    }
+
+    fn wait_empty(path: &Path) -> std::io::Result<bool> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
         while std::time::Instant::now() < deadline {
-            if empty()? {
+            if Self::empty(path)? {
                 return Ok(true);
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        empty()
+        Self::empty(path)
     }
 
     pub(crate) fn applied(&self) -> bool {
@@ -982,8 +1144,12 @@ impl ScopedGpuDuty {
 #[cfg(target_os = "linux")]
 impl Drop for ScopedGpuDuty {
     fn drop(&mut self) {
-        let _ = self.set_frozen(false);
-        let _ = std::fs::remove_dir(&self.dir);
+        if self.stop_remaining().unwrap_or(false) && crate::governor::remove_cgroup_tree(&self.dir)
+        {
+            if let Some(record) = &self.record {
+                let _ = std::fs::remove_file(record);
+            }
+        }
     }
 }
 
@@ -1060,6 +1226,9 @@ impl JobFreezeHandle {
             }
         }
         // Fallback: freeze/thaw the job's own process group via SIGSTOP/SIGCONT.
+        if self.pgid <= 1 {
+            return;
+        }
         let sig = if freeze { libc::SIGSTOP } else { libc::SIGCONT };
         unsafe {
             libc::kill(-self.pgid, sig);
@@ -1082,6 +1251,99 @@ impl JobFreezeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recovery_only_reaps_matching_cgroup_receipts() {
+        use std::os::unix::fs::MetadataExt;
+        let root =
+            std::env::temp_dir().join(format!("farmd-scope-recovery-{}", std::process::id()));
+        let worker = root.join("worker");
+        let records = root.join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        for (name, boot, changed) in [
+            ("owner-pause-job-a-g1", "this-boot", false),
+            ("gpu-duty-job-b-g1", "this-boot", false),
+            ("owner-pause-job-c-g1", "prior-boot", false),
+            ("gpu-duty-job-d-g1", "this-boot", true),
+        ] {
+            let path = worker.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let meta = std::fs::metadata(&path).unwrap();
+            let record = OwnedAttemptScope {
+                path,
+                boot: boot.into(),
+                device: meta.dev(),
+                inode: meta.ino() + u64::from(changed),
+            };
+            std::fs::write(
+                records.join(format!("{name}.json")),
+                serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(worker.join("owner-pause-without-receipt")).unwrap();
+        let mut reaped = Vec::new();
+        recover_attempt_scopes(&records, &worker, "this-boot", |path| {
+            reaped.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            std::fs::remove_dir(path)
+        })
+        .unwrap();
+        reaped.sort_unstable();
+        assert_eq!(reaped, ["gpu-duty-job-b-g1", "owner-pause-job-a-g1"]);
+        assert!(worker.join("owner-pause-job-c-g1").is_dir());
+        assert!(worker.join("gpu-duty-job-d-g1").is_dir());
+        assert!(worker.join("owner-pause-without-receipt").is_dir());
+        assert_eq!(std::fs::read_dir(records).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated delegated scope inside farm.slice"]
+    fn kernel_recovery_reaps_a_frozen_owned_scope_only() {
+        use std::os::unix::process::CommandExt;
+        let worker = delegated_worker_cgroup().unwrap();
+        let expected = std::env::var("FARMD_TEST_PAUSE_SCOPE").expect("name the disposable scope");
+        assert_eq!(
+            worker.file_name().and_then(|name| name.to_str()),
+            Some(expected.as_str())
+        );
+        let state =
+            std::env::temp_dir().join(format!("farmd-kernel-recovery-{}", std::process::id()));
+        std::fs::create_dir_all(&state).unwrap();
+        let _lock = lock_attempt_scopes(&state).unwrap();
+        assert!(lock_attempt_scopes(&state).is_err());
+        let mut scope = ScopedGpuDuty::create_pause_scope("job-recovery-g1", &state).unwrap();
+        let ours = scope.cgroup().to_path_buf();
+        let neighbor = worker.join("gpu-duty-unrecorded-neighbor");
+        std::fs::create_dir(&neighbor).unwrap();
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("45");
+        scope.attach_before_exec(&mut cmd).unwrap();
+        // A new session defeats process-group cleanup, but does not
+        // change membership of the owned cgroup.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        scope.set_frozen(true).unwrap();
+        scope.prove_frozen().unwrap();
+        // Drop would clean it. Reap the record directly to model losing
+        // the handle when the original worker's process dies.
+        std::mem::forget(scope);
+        ScopedGpuDuty::reap_recorded(&state).unwrap();
+        assert!(!ours.exists());
+        assert!(neighbor.is_dir());
+        assert!(!child.wait().unwrap().success());
+        std::fs::remove_dir(neighbor).unwrap();
+        std::fs::remove_dir_all(state).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

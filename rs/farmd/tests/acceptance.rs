@@ -3195,11 +3195,11 @@ fn kernel_pause_freezes_a_draining_job_and_resumes_the_same_attempt() {
             .unwrap(),
     );
     assert!(scope.parent().is_some_and(|p| p.ends_with("farm.slice")));
-    assert!(scope
-        .file_name()
-        .unwrap()
-        .to_string_lossy()
-        .starts_with("cx-farmd-pause-proof"));
+    let expected = std::env::var("FARMD_TEST_PAUSE_SCOPE").expect("name the disposable scope");
+    assert_eq!(
+        scope.file_name().and_then(|name| name.to_str()),
+        Some(expected.as_str())
+    );
     let mut f = Farm::new("kernel-pause", &["--lease-ms", "6000"]);
     let presence = f.dir.join("presence.json");
     let done = f.dir.join("done");

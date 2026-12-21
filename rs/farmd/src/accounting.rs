@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub(crate) const OWNER_PAUSE_REQUEUED: &str = "owner-pause-requeued:";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ExitCause {
@@ -33,6 +35,7 @@ pub(crate) struct Measurements {
     pub(crate) peak_vram_bytes: Option<u64>,
     pub(crate) vram_source: Option<VramSource>,
     pub(crate) memory_failure: Option<ExitCause>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) interrupted_peaks: Option<crate::Peaks>,
 }
 
@@ -105,7 +108,7 @@ fn classify(outcome: Option<&str>, reason: Option<&str>, memory: Option<ExitCaus
     let reason = reason.unwrap_or_default();
     match outcome {
         Some("succeeded") => ExitCause::Success,
-        Some("evicted") if reason.starts_with("owner-pause-requeued:") => {
+        Some("evicted") if reason.starts_with(OWNER_PAUSE_REQUEUED) => {
             ExitCause::OwnerPauseRequeued
         }
         Some("evicted") => ExitCause::Preempted,
@@ -247,10 +250,12 @@ pub(crate) fn observe_pause(
 }
 
 pub(crate) fn excluded_pause_ms(state: &Path, id: &str, generation: u64, now: u64) -> u64 {
+    const MAX_EXTENSION_MS: u64 = 4 * 60 * 60 * 1000;
     pause_clock(state, id, generation).map_or(0, |clock| {
         clock
             .accumulated_ms
             .saturating_add(clock.since_ms.map_or(0, |since| now.saturating_sub(since)))
+            .min(MAX_EXTENSION_MS)
     })
 }
 
@@ -432,6 +437,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routine_usage_matches_the_strict_0631_wire_shape() {
+        #[derive(Deserialize, Serialize)]
+        #[serde(deny_unknown_fields)]
+        struct Legacy {
+            peak_cpu_millicores: Option<u64>,
+            requested_vram_bytes: Option<u64>,
+            peak_vram_bytes: Option<u64>,
+            vram_source: Option<VramSource>,
+            memory_failure: Option<ExitCause>,
+        }
+        let report = serde_json::to_value(Measurements {
+            peak_cpu_millicores: Some(725),
+            ..Measurements::default()
+        })
+        .unwrap();
+        let legacy = serde_json::from_value::<Legacy>(report.clone()).unwrap();
+        assert_eq!(serde_json::to_value(legacy).unwrap(), report);
+    }
+
+    #[test]
     fn pause_clock_accumulates_only_during_the_matching_generation() {
         let state = std::env::temp_dir().join(format!(
             "farmd-pause-clock-{}-{}",
@@ -447,6 +472,16 @@ mod tests {
         assert_eq!(excluded_pause_ms(&state, id, 1, 350), 120);
         observe_pause(&state, id, 1, 400, true).unwrap();
         assert_eq!(excluded_pause_ms(&state, id, 1, 450), 170);
+        let much_later = 48 * 60 * 60 * 1000;
+        assert_eq!(
+            excluded_pause_ms(&state, id, 1, much_later),
+            4 * 60 * 60 * 1000
+        );
+        observe_pause(&state, id, 1, much_later, false).unwrap();
+        assert_eq!(
+            excluded_pause_ms(&state, id, 1, much_later + 1),
+            4 * 60 * 60 * 1000
+        );
         std::fs::remove_dir_all(state).unwrap();
     }
 

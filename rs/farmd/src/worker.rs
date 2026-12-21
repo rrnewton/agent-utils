@@ -1807,6 +1807,12 @@ pub fn run_with_token_file(
     // attempt paths are mount sources and a cidfile for a runtime
     // spawned inside the work directory.
     cfg.state_dir = std::fs::canonicalize(&cfg.state_dir).map_err(|e| format!("state_dir: {e}"))?;
+    #[cfg(target_os = "linux")]
+    let _scope_lock = crate::policy::lock_attempt_scopes(&cfg.state_dir)
+        .map_err(|e| format!("worker scope custody unavailable: {e}"))?;
+    #[cfg(target_os = "linux")]
+    crate::policy::ScopedGpuDuty::reap_recorded(&cfg.state_dir)
+        .map_err(|e| format!("cannot recover owned attempt scopes: {e}"))?;
     let governor = match &cfg.governor {
         Some(g) => Some(governor::start(g.resolve()?, &cfg)?),
         None => None,
@@ -1871,52 +1877,55 @@ pub fn run_with_token_file(
     let mut last_update_check: Option<Instant> = None;
     let mut deferred_logged = false;
     let mut no_release_key_logged = false;
-    let mut last_applied_policy: Option<(String, Option<crate::policy::ModeLimits>)> = None;
+    let mut last_applied_policy: Option<(
+        String,
+        Option<crate::policy::ModeLimits>,
+        Option<tray::PauseKind>,
+    )> = None;
     #[cfg(target_os = "linux")]
     let mut last_cap_failure: Option<(String, Instant)> = None;
     loop {
         if let Some(budget) = resolve_presence_budget(&ctx.cfg, now_ms()) {
-            let key = (budget.effective_mode.to_string(), budget.limits.clone());
-            if last_applied_policy.as_ref() != Some(&key) {
+            let key = (
+                budget.effective_mode.to_string(),
+                budget.limits.clone(),
+                budget.pause,
+            );
+            let changed = last_applied_policy.as_ref() != Some(&key);
+            if changed {
                 let prev = last_applied_policy
                     .as_ref()
-                    .map(|(m, _)| m.as_str())
+                    .map(|(mode, _, _)| mode.as_str())
                     .unwrap_or("startup");
-                if let Some(ref limits) = budget.limits {
-                    eprintln!(
-                        "farmd worker: mode transition {prev} -> {} (reason={}, cpus={}, mem={}G, gpu={}G@{}%)",
-                        budget.effective_mode,
-                        budget.reason,
-                        limits.cpus,
-                        limits.memory_gb,
-                        limits.gpu_memory_gb,
-                        limits.gpu_compute_percent
-                    );
-                    #[cfg(target_os = "linux")]
+                eprintln!("farmd worker: mode transition {prev} -> {} (reason={}, pause={:?}, budget={}%)",
+                    budget.effective_mode, budget.reason, budget.pause, budget.percent);
+            }
+            #[cfg(target_os = "linux")]
+            if changed
+                || last_cap_failure
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
+            {
+                if let Some(limits) = &budget.limits {
                     match crate::policy::apply_farm_slice_limits(budget.effective_mode, limits) {
                         Ok(msg) => {
                             eprintln!("farmd worker: {msg}");
                             last_cap_failure = None;
                         }
                         Err(e) => {
-                            eprintln!("farmd worker: farm.slice limits not applied ({e})");
-                            last_cap_failure = Some((budget.effective_mode.into(), Instant::now()));
+                            if changed
+                                || last_cap_failure.as_ref().is_none_or(|(last, _)| last != &e)
+                            {
+                                eprintln!("farmd worker: farm.slice limits not applied ({e})");
+                            }
+                            last_cap_failure = Some((e, Instant::now()));
                         }
                     }
                 } else {
-                    eprintln!(
-                        "farmd worker: mode transition {prev} -> {} (reason={}, budget={}%)",
-                        budget.effective_mode, budget.reason, budget.percent
-                    );
+                    last_cap_failure = None;
                 }
-                last_applied_policy = Some(key);
             }
-            #[cfg(target_os = "linux")]
-            if last_cap_failure.as_ref().is_some_and(|(mode, at)| {
-                mode == budget.effective_mode && at.elapsed() >= Duration::from_secs(5)
-            }) {
-                last_applied_policy = None;
-            }
+            last_applied_policy = Some(key);
         }
         if ctx.cfg.auto_update && last_update_check.is_none_or(|t| t.elapsed() >= update_interval) {
             if ctx.cfg.release_keys.is_empty() {
@@ -2136,6 +2145,10 @@ pub(crate) struct ResolvedBudget {
 }
 
 impl ResolvedBudget {
+    pub(crate) fn pause_now(&self) -> bool {
+        self.pause == Some(tray::PauseKind::Now)
+    }
+
     pub(crate) fn cpu_and_memory_caps(&self, cfg_milli: u64, cfg_mem: u64) -> (u64, u64) {
         if let Some(ref l) = self.limits {
             (
@@ -2254,27 +2267,34 @@ pub(crate) fn resolve_presence_budget(cfg: &WorkerConfig, now_ms: u64) -> Option
                 pause_requeues: None,
             }
         };
+    if now_ms.abs_diff(snap.observed_ms) > PRESENCE_MAX_AGE_MS {
+        return Some(with_mode(active_pct, false, "presence-stale", "light"));
+    }
     let pause_active =
         snap.mode == "paused" && snap.pause_until_ms.is_none_or(|until| until > now_ms);
+    let full_now_active = snap.full_now_since_ms.is_some()
+        && snap
+            .full_now_present_until_ms
+            .is_some_and(|until| until > now_ms)
+        && snap.state == "present";
     if pause_active {
         let pause = snap.pause_kind.unwrap_or_default();
         // Older reference servers accept the paused admission reason.
         // The local presence snapshot carries which action was chosen.
-        let mut budget = with_mode(0, true, "paused", "paused");
+        let mut budget = if pause == tray::PauseKind::Drain {
+            if full_now_active || (snap.state == "idle" && !snap.drain_from_light) {
+                with_mode(idle_pct, true, "paused", "full")
+            } else {
+                with_mode(active_pct, true, "paused", "light")
+            }
+        } else {
+            with_mode(0, true, "paused", "paused")
+        };
         budget.pause = Some(pause);
         budget.pause_requeues = snap.pause_requeues.filter(tray::PauseRequeues::valid);
         return Some(budget);
     }
-    if now_ms.saturating_sub(snap.observed_ms) > PRESENCE_MAX_AGE_MS {
-        return Some(with_mode(active_pct, false, "presence-stale", "light"));
-    }
-    if snap.full_now_since_ms.is_some()
-        && snap
-            .full_now_present_until_ms
-            .is_some_and(|until| until > now_ms)
-        && snap.state == "present"
-        && snap.effective_mode.as_deref() == Some("full")
-    {
+    if full_now_active && snap.effective_mode.as_deref() == Some("full") {
         return Some(with_mode(idle_pct, false, "full-now-override", "full"));
     }
     if snap.mode == "light" {
@@ -3876,18 +3896,41 @@ fn set_owner_pause(
     freeze: bool,
 ) -> std::io::Result<()> {
     if let Some(scope) = scope {
-        return scope.set_frozen(freeze);
+        scope.set_frozen(freeze)?;
+        if freeze {
+            if let Err(err) = scope.prove_frozen() {
+                let _ = scope.set_frozen(false);
+                return Err(err);
+            }
+        }
+        return Ok(());
     }
     if let Some(cgroup) = governed {
-        return std::fs::write(
-            cgroup.leaf.join("cgroup.freeze"),
-            if freeze { "1\n" } else { "0\n" },
-        );
+        return cgroup
+            .set_owner_pause(freeze)
+            .map_err(std::io::Error::other);
     }
     if freeze {
         return Err(std::io::Error::other("job has no owned cgroup"));
     }
     Ok(())
+}
+
+fn format_terminal_reason(
+    outcome: &str,
+    reason: String,
+    named: impl FnOnce(&str) -> String,
+) -> String {
+    if outcome == "evicted" {
+        if let Some(detail) = reason.strip_prefix(crate::accounting::OWNER_PAUSE_REQUEUED) {
+            return format!(
+                "{} {}",
+                crate::accounting::OWNER_PAUSE_REQUEUED,
+                named(detail.trim_start())
+            );
+        }
+    }
+    named(&reason)
 }
 
 fn execute(
@@ -4235,6 +4278,7 @@ fn execute(
             crate::policy::ScopedGpuDuty::create(
                 &format!("{}-g{generation}", job.id),
                 job_cg.as_ref().map(|cg| cg.leaf.as_path()),
+                &ctx.cfg.state_dir,
             )
         } else {
             Err(std::io::Error::other(
@@ -4257,8 +4301,10 @@ fn execute(
         && plan.host_argv.is_some()
         && !ctx.cfg.presence_files.is_empty()
     {
-        match crate::policy::ScopedGpuDuty::create_pause_scope(&format!("{}-g{generation}", job.id))
-        {
+        match crate::policy::ScopedGpuDuty::create_pause_scope(
+            &format!("{}-g{generation}", job.id),
+            &ctx.cfg.state_dir,
+        ) {
             Ok(scope) => Some(scope),
             Err(e) => {
                 eprintln!(
@@ -4280,6 +4326,7 @@ fn execute(
         if let Some(container) = &container {
             container.discard_records();
         }
+        unproven.store(false, Ordering::SeqCst);
         drop((log_file, log_stdout));
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
@@ -4438,6 +4485,11 @@ fn execute(
             return fail_setup(&mut log, format!("spawn profile {}: {e}", job.spec.profile));
         }
     };
+    #[cfg(target_os = "linux")]
+    let settle_owned = |proven: bool, scope: Option<&crate::policy::ScopedGpuDuty>| {
+        let scope_empty = scope.is_none_or(|scope| scope.stop_remaining().unwrap_or(false));
+        settle(proven && scope_empty)
+    };
     let pid = child.id() as i32;
     if pid <= 1 || unsafe { libc::getpgid(pid) } != pid {
         let _ = child.kill();
@@ -4451,18 +4503,25 @@ fn execute(
             }
             (Some(c), None) => Some(c.finish()),
             (None, Some(cg)) => {
-                cg.kill();
-                None
+                let (proven, text) = cg.kill();
+                Some(executor::Custody { proven, text })
             }
             (None, None) => None,
         };
         if let Some(c) = &custody {
+            #[cfg(target_os = "linux")]
+            settle_owned(c.proven, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
             unproven.store(!c.proven, Ordering::SeqCst);
         } else if host_record.is_some() {
             // The trampoline refuses a group that is not its own, so
             // no payload ran; still, only a proven-gone group frees
             // the slot and the record.
-            settle(host_custody::group_gone(pid).unwrap_or(false));
+            let gone = host_custody::group_gone(pid).unwrap_or(false);
+            #[cfg(target_os = "linux")]
+            settle_owned(gone, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
+            settle(gone);
         }
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
@@ -4497,7 +4556,7 @@ fn execute(
         Some(crate::policy::JobFreezeHandle::attach(
             &job.id,
             pid,
-            job_cg.as_ref().map(|c| c.root.as_path()),
+            job_cg.as_ref().map(|c| c.leaf.as_path()),
         ))
     } else {
         None
@@ -4516,8 +4575,16 @@ fn execute(
         }
         if let Ok(Some(status)) = child.try_wait() {
             #[cfg(target_os = "linux")]
+            if manual_pause {
+                let _ = set_owner_pause(&mut pause_scope, job_cg.as_ref(), false);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(duty) = &mut gpu_duty {
+                let _ = duty.set_frozen(false);
+            }
+            #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
-                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.leaf.as_path()));
             }
             let code = status.code().map(|c| c as i64);
             // Background members do not outlive the attempt or its
@@ -4566,7 +4633,11 @@ fn execute(
                     }),
                 },
             };
-            let (proven, note) = settle(custody.as_ref().is_none_or(|c| c.proven));
+            let proof = custody.as_ref().is_none_or(|c| c.proven);
+            #[cfg(target_os = "linux")]
+            let (proven, note) = settle_owned(proof, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
+            let (proven, note) = settle(proof);
             let leftover = custody.map(|c| format!("; {}", c.text)).unwrap_or_default()
                 + &note.map(|n| format!("; {n}")).unwrap_or_default();
             break if status.success() && proven {
@@ -4597,16 +4668,20 @@ fn execute(
             }
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
-                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.leaf.as_path()));
             }
             // Fenced out: another attempt owns the job. Stop ours, say
             // nothing; an unproven stop still keeps the slot.
             let proof = stop_attempt(&container, &job_cg, &mut child, pid);
             #[cfg(target_os = "linux")]
-            if gpu_duty.is_some() && !proof.proven {
+            let settled = settle_owned(proof.proven, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
+            let settled = settle(proof.proven);
+            #[cfg(target_os = "linux")]
+            if gpu_duty.is_some() && !settled.0 {
                 disable_scoped_gpu_duty(ctx, &format!("cannot stop fenced GPU attempt {}", job.id));
             }
-            if let (_, Some(note)) = settle(proof.proven) {
+            if let (_, Some(note)) = settled {
                 eprintln!("farmd worker: {} {note}", job.id);
             }
             log_stop.store(true, Ordering::SeqCst);
@@ -4623,10 +4698,14 @@ fn execute(
             }
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
-                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.leaf.as_path()));
             }
             let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
-            if let (_, Some(note)) = settle(proof.proven) {
+            #[cfg(target_os = "linux")]
+            let settled = settle_owned(proof.proven, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
+            let settled = settle(proof.proven);
+            if let (_, Some(note)) = settled {
                 proof.text = format!("{}; {note}", proof.text);
             }
             break ("aborted", format!("cancelled; {}", proof.text), None);
@@ -4640,10 +4719,14 @@ fn execute(
             }
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
-                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.leaf.as_path()));
             }
             let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
-            if let (_, Some(note)) = settle(proof.proven) {
+            #[cfg(target_os = "linux")]
+            let settled = settle_owned(proof.proven, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
+            let settled = settle(proof.proven);
+            if let (_, Some(note)) = settled {
                 proof.text = format!("{}; {note}", proof.text);
             }
             // Unproven custody keeps accounting in the thread guard;
@@ -4658,8 +4741,8 @@ fn execute(
                 None,
             );
         }
-        // Local timeout excludes frozen time; the server wall timeout
-        // plus attempt grace still bounds a frozen lease.
+        // Local runtime excludes frozen time. The reference server
+        // separately bounds the owner-pause allowance and the lease.
         #[cfg(target_os = "linux")]
         if last_pause_check.elapsed() >= Duration::from_millis(100) {
             last_pause_check = Instant::now();
@@ -4685,11 +4768,8 @@ fn execute(
                 }
                 let _ = set_owner_pause(&mut pause_scope, job_cg.as_ref(), false);
                 let proof = stop_attempt(&container, &job_cg, &mut child, pid);
-                let scope_empty = gpu_duty
-                    .as_ref()
-                    .or(pause_scope.as_ref())
-                    .is_none_or(|scope| scope.stop_remaining().unwrap_or(false));
-                let (proven, note) = settle(proof.proven && scope_empty);
+                let (proven, note) =
+                    settle_owned(proof.proven, gpu_duty.as_ref().or(pause_scope.as_ref()));
                 let detail = note.unwrap_or(proof.text);
                 break if proven {
                     ("evicted", format!("owner-pause-requeued: {detail}"), None)
@@ -4701,7 +4781,7 @@ fn execute(
                     )
                 };
             }
-            if gpu_duty.is_none() && pause_now != manual_pause {
+            if (job_cg.is_some() || gpu_duty.is_none()) && pause_now != manual_pause {
                 match set_owner_pause(&mut pause_scope, job_cg.as_ref(), pause_now) {
                     Ok(()) => {
                         manual_pause = pause_now;
@@ -4718,20 +4798,14 @@ fn execute(
                 last_policy_check = Instant::now();
                 let now = now_ms();
                 let budget = resolve_presence_budget(&ctx.cfg, now);
-                let owner_paused = budget
-                    .as_ref()
-                    .is_some_and(|budget| budget.pause == Some(tray::PauseKind::Now));
+                let owner_paused = budget.as_ref().is_some_and(ResolvedBudget::pause_now);
                 let freeze = budget.is_some_and(|budget| {
                     if owner_paused {
                         return true;
                     }
                     !ctx.gpu_duty_disabled.load(Ordering::Acquire)
                         && budget.policy.is_some_and(|policy| {
-                            let mode = if budget.pause == Some(tray::PauseKind::Drain) {
-                                "light"
-                            } else {
-                                budget.effective_mode
-                            };
+                            let mode = budget.effective_mode;
                             let percent = policy.limits_for(mode).gpu_compute_percent;
                             (1..100).contains(&percent)
                                 && crate::policy::evaluate_job_control(
@@ -4740,13 +4814,21 @@ fn execute(
                                 .freeze
                         })
                 });
-                if let Err(err) = duty.set_frozen(freeze) {
+                let changed = duty.set_frozen(freeze).and_then(|()| {
+                    if owner_paused && job_cg.is_none() {
+                        duty.prove_frozen()
+                    } else {
+                        Ok(())
+                    }
+                });
+                if let Err(err) = changed {
                     disable_scoped_gpu_duty(
                         ctx,
                         &format!("GPU cgroup freeze or thaw failed: {err}"),
                     );
                     let _ = duty.set_frozen(false);
-                } else {
+                    *lease.phase.lock().unwrap() = "running".into();
+                } else if job_cg.is_none() || manual_pause {
                     *lease.phase.lock().unwrap() = if owner_paused {
                         "owner-paused"
                     } else {
@@ -4763,7 +4845,9 @@ fn execute(
                 let now = now_ms();
                 if let Some(budget) = resolve_presence_budget(&ctx.cfg, now) {
                     if budget.pause.is_some() {
-                        fh.set_frozen(false);
+                        if budget.pause == Some(tray::PauseKind::Drain) {
+                            fh.set_frozen(false);
+                        }
                         over_limit_since = None;
                     } else if let Some(ref pol) = budget.policy {
                         let decision = crate::policy::evaluate_job_control(
@@ -4779,9 +4863,16 @@ fn execute(
                         if decision.over_limit {
                             let since = *over_limit_since.get_or_insert_with(Instant::now);
                             if since.elapsed() >= Duration::from_secs(pol.downshift_grace_secs) {
-                                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                                fh.cleanup_owned(job_cg.as_ref().map(|c| c.leaf.as_path()));
                                 let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
-                                if let (_, Some(note)) = settle(proof.proven) {
+                                #[cfg(target_os = "linux")]
+                                let settled = settle_owned(
+                                    proof.proven,
+                                    gpu_duty.as_ref().or(pause_scope.as_ref()),
+                                );
+                                #[cfg(not(target_os = "linux"))]
+                                let settled = settle(proof.proven);
+                                if let (_, Some(note)) = settled {
                                     proof.text = format!("{}; {note}", proof.text);
                                 }
                                 break (
@@ -4819,6 +4910,10 @@ fn execute(
         last_tick = Instant::now();
         if start.elapsed() >= Duration::from_secs(job.spec.timeout_secs) {
             #[cfg(target_os = "linux")]
+            if manual_pause {
+                let _ = set_owner_pause(&mut pause_scope, job_cg.as_ref(), false);
+            }
+            #[cfg(target_os = "linux")]
             if let Some(duty) = &mut gpu_duty {
                 if duty.applied() {
                     disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} timed out", job.id));
@@ -4827,10 +4922,14 @@ fn execute(
             }
             #[cfg(target_os = "linux")]
             if let Some(ref mut fh) = freeze_handle {
-                fh.cleanup_owned(job_cg.as_ref().map(|c| c.root.as_path()));
+                fh.cleanup_owned(job_cg.as_ref().map(|c| c.leaf.as_path()));
             }
             let mut proof = stop_attempt(&container, &job_cg, &mut child, pid);
-            if let (_, Some(note)) = settle(proof.proven) {
+            #[cfg(target_os = "linux")]
+            let settled = settle_owned(proof.proven, gpu_duty.as_ref().or(pause_scope.as_ref()));
+            #[cfg(not(target_os = "linux"))]
+            let settled = settle(proof.proven);
+            if let (_, Some(note)) = settled {
                 proof.text = format!("{}; {note}", proof.text);
             }
             break (
@@ -4949,7 +5048,8 @@ fn execute(
     if duty_was_applied && outcome == "failed" {
         disable_scoped_gpu_duty(ctx, &format!("GPU attempt {} failed", job.id));
     }
-    let reason = named(&reason_with_setup(&reason, &setup.borrow()));
+    let reason =
+        format_terminal_reason(outcome, reason_with_setup(&reason, &setup.borrow()), named);
     let memory_failure = if payload_failed && cgroup_oom {
         Some(crate::accounting::ExitCause::CgroupOom)
     } else if payload_failed
@@ -4988,6 +5088,22 @@ fn execute(
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn owner_requeue_tag_precedes_wall_timeout_only_annotation() {
+        let executor = executor::Executor {
+            limits: "wall-timeout-only".into(),
+            ..executor::Executor::default()
+        };
+        let reason = format_terminal_reason(
+            "evicted",
+            "owner-pause-requeued: payload stopped".into(),
+            |detail| executor.named_reason(60, detail),
+        );
+        assert!(reason.starts_with(crate::accounting::OWNER_PAUSE_REQUEUED));
+        assert!(reason.contains("limits=wall-timeout-only"));
+        assert!(reason.ends_with("payload stopped"));
+    }
 
     #[test]
     fn log_drain_rechecks_a_read_that_began_before_shutdown() {
@@ -7266,6 +7382,20 @@ mod tests {
         assert_eq!(ad.free_gpu_memory_bytes, Some(0));
         assert_eq!(ad.budget_percent, Some(0));
         assert_eq!(ad.budget_reason.as_deref(), Some("paused"));
+        let stale = resolve_presence_budget(&cfg, now + 100_000).unwrap();
+        assert_eq!(stale.reason, "presence-stale");
+        assert!(!stale.vetoed && !stale.pause_now());
+        let mut drain = tray::ControlState::from_mode("light", None, now).unwrap();
+        drain.apply_action("drain-forever", now);
+        let snapshot = tray::presence_snapshot_for(Some(10 * 60 * 1000), &drain, now + 300);
+        std::fs::write(&p2, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let budget = resolve_presence_budget(&cfg, now + 400).unwrap();
+        assert!(budget.vetoed && !budget.pause_now());
+        assert_eq!(budget.effective_mode, "light");
+        assert_eq!(
+            budget.cpu_and_memory_caps(16_000, 64 << 30),
+            (6_000, 24 << 30)
+        );
         assert!(ad.vetoed && !ad.can_claim);
 
         let _ = std::fs::remove_dir_all(&dir);
