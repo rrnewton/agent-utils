@@ -5,7 +5,7 @@ priority: 2
 issue_type: task
 assignee: mu-rsctl
 created_at: 2026-11-10T17:55:00.000000000+00:00
-updated_at: 2026-11-10T17:55:00.000000000+00:00
+updated_at: 2026-12-21T00:00:00.000000000+00:00
 ---
 
 # Description
@@ -40,3 +40,31 @@ In scope for the epic itself:
 # Notes
 
 Filed 2026-11-10 on an owner request (issues only; no code yet). Related: #565 headless-coordinator (the wrapper this extends), #671 headless approvals, #670 agentctl-console (the owner's seat every headless harness inherits), #1216 agentctl-effort-option, #1223 bridge-raw-headless.
+
+## Progress
+
+[galaxy-preview] The seam exists and five adapters sit behind it as of
+agentctl 0.49.0: Claude Code over stream-json, Muse over `muse serve`
+with an exec fallback (#1234 headless-muse, closed on a live run), Pi
+over RPC (#3128 agentctl-pi-headless), Antigravity over a serial
+print-mode stream with a bound native conversation (0.48.0), and Codex
+over one `codex exec --json` per turn with resume by thread (#1233
+headless-codex). The wrapper's queue, typed event log, `tail`, `console`, `status`,
+cancel, revive, restore and slot box are one implementation (interrupt
+is Antigravity's exception), `agentctl capabilities` declares what each transport can actually do,
+and the harness support matrix carries the conformance rows with the
+limits in them. Neither transport choice went the way this issue
+suggested in full: Muse took its server with exec beside it, while
+Codex took exec alone and left the app-server to goals, because the
+wrapper's recovery and slot rules had already survived an exec relay.
+
+I'm leaving this open rather than closing it on the seam alone. Two of
+the five adapters still owe a live model turn — Pi's disposable wrapper
+run and Codex's, whose 2026-12-21 smoke got a thread and a resume that
+repeated it while the gateway stayed silent — and Codex hasn't run in a
+slot at all. The conformance rows for those two therefore come from
+scripted fakes, so the epic's table is filled without being observed.
+Close this when #1233 and #3128 have their live turns, or when someone
+decides the seam was the epic and the live runs belong only to the part
+issues; that second reading is defensible, and it isn't mine to take
+quietly in a docs pass.
