@@ -12314,7 +12314,6 @@ mod tests {
             crate::headless::claude::random_uuid().unwrap()
         ));
         let args = [
-            OsString::from("agentctl"),
             OsString::from("--registry"),
             root.join("registry").into_os_string(),
             OsString::from("--herdr-bin"),
