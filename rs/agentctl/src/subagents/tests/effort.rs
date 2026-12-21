@@ -434,6 +434,11 @@ fn a_headless_codex_start_is_pending_and_approvals_refuse_it() {
             "asking",
             vec![bypass.clone(), "-a".to_owned(), "on-request".to_owned()],
         ),
+        // The rendered exec is judged, so a bypass another option
+        // consumes as its value is no bypass (#1233 review), and an
+        // attached short approval option refuses by name.
+        ("eaten", vec!["--color".to_owned(), "--yolo".to_owned()]),
+        ("attached", vec![bypass.clone(), "-aon-request".to_owned()]),
     ] {
         let error = manager
             .start_headless(
@@ -477,4 +482,27 @@ fn a_headless_codex_start_is_pending_and_approvals_refuse_it() {
         .unwrap();
     assert_eq!(status["session"], Value::Null, "{status}");
     assert_eq!(status["session_pending"], true, "{status}");
+    // The control socket names the placeholder so identity checks can
+    // agree on the lane; status and doctor don't print it anywhere.
+    super::headless::serve_fake_wrapper(
+        &manager.directory("cx").unwrap(),
+        json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+               "session": record.headless_session().unwrap(),
+               "session_pending": true, "session_unpersisted": false,
+               "wrapper_pid": 4242, "running_turn": null}),
+    );
+    let status = manager
+        .headless_status_record_showing(&record, false, false)
+        .unwrap();
+    assert_eq!(status["wrapper"]["session"], Value::Null, "{status}");
+    assert_eq!(status["wrapper"]["session_pending"], true, "{status}");
+    let (findings, detail) = manager.headless_doctor_findings(&record, None);
+    assert_eq!(detail["session"], Value::Null, "{detail}");
+    assert_eq!(detail["session_pending"], true, "{detail}");
+    assert_eq!(detail["wrapper"]["session"], Value::Null, "{detail}");
+    assert!(
+        !findings.contains(&"headless-session-missing")
+            && !findings.contains(&"wrapper-session-mismatch"),
+        "{findings:?} {detail}"
+    );
 }

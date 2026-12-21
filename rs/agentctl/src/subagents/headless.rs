@@ -923,6 +923,37 @@ pub(super) fn marker_block(record: &AgentRecord) -> Option<String> {
     })
 }
 
+/// Whether a wrapper's status answer serves `record`'s session. A
+/// pending record's wrapper may already hold the thread Codex minted
+/// while the record write is still owed (#1233 review); it says so
+/// with `session_unpersisted`, and this lane's socket naming a real
+/// thread that way is this lane, not another one beside it.
+pub(super) fn wrapper_serves_record(record: &AgentRecord, answer: &Value) -> bool {
+    let Some(recorded) = record.headless_session().ok() else {
+        return false;
+    };
+    let Some(serving) = answer["session"].as_str() else {
+        return false;
+    };
+    serving == recorded
+        || (record.headless_session_pending()
+            && answer["session_unpersisted"] == true
+            && claude::is_uuid(serving))
+}
+
+/// Keep a pending placeholder out of a presented wrapper answer: the
+/// control socket names it so identity checks can agree on the lane,
+/// but status and doctor mustn't print an id no rollout answers to.
+/// A real thread the record hasn't taken yet stays, because it's true.
+fn scrub_pending_wrapper_session(record: &AgentRecord, answer: &mut Value) {
+    if record.headless_session_pending()
+        && answer["session"].as_str() == record.headless_session().ok().as_deref()
+    {
+        answer["session"] = Value::Null;
+        answer["session_pending"] = json!(true);
+    }
+}
+
 /// The wrapper state of `record`, whose directory is `directory` — named
 /// rather than derived, so an archived record is probed where it sits,
 /// before anything renames it back.
@@ -948,7 +979,7 @@ pub(super) fn wrapper_state_at(record: &AgentRecord, directory: &Path) -> Wrappe
             // this record's wrapper, whatever it calls itself.
             let recorded = record.headless_session().ok();
             if let (Some(recorded), Some(serving)) = (&recorded, answer["session"].as_str()) {
-                if serving != recorded {
+                if !wrapper_serves_record(record, &answer) {
                     return WrapperState::Blocked(format!(
                         "the wrapper in the directory of {:?} serves session {serving}, not the \
                          recorded session {recorded}; refusing to treat it as this agent or to \
@@ -1276,7 +1307,10 @@ impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
         Ok(())
     }
 
-    fn session_discovered(&self, session: &str) -> std::result::Result<(), String> {
+    fn session_discovered(
+        &self,
+        session: &str,
+    ) -> std::result::Result<(), wrapper::SessionPersistError> {
         // The thread Codex minted becomes the lane's session in every
         // form the record carries (#1233), before the wrapper settles
         // the turn that named it. A record that already names a real,
@@ -1285,10 +1319,10 @@ impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
             if !record.headless_session_pending()
                 && record.valid_headless_session() != Some(session)
             {
-                return Err(format!(
+                return Err(wrapper::SessionPersistError::Mismatch(format!(
                     "the record already names session {:?}, not the discovered {session}",
                     record.valid_headless_session()
-                ));
+                )));
             }
             record.clear_session_selectors_differing_from(Some(session));
             if let Some(spec) = record
@@ -1306,10 +1340,10 @@ impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
 }
 
 impl<'m, 'a, A: ManagedApi + ?Sized> RecordIdentity<'m, 'a, A> {
-    fn with_record(
+    fn with_record<E: From<String>>(
         &self,
-        update: impl FnOnce(&mut super::AgentRecord) -> std::result::Result<(), String>,
-    ) -> std::result::Result<(), String> {
+        update: impl FnOnce(&mut super::AgentRecord) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         // A stop holds the lifecycle lock while it waits for this wrapper; never wait long.
         let _lock = self
             .manager
@@ -1317,18 +1351,20 @@ impl<'m, 'a, A: ManagedApi + ?Sized> RecordIdentity<'m, 'a, A> {
                 &self.name,
                 &agent::GraceRuntime::new(Duration::from_secs(5)),
             )
-            .map_err(|error| format!("lock the record: {error}"))?;
+            .map_err(|error| E::from(format!("lock the record: {error}")))?;
         let mut record = self
             .manager
             .load(&self.name)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| E::from(error.to_string()))?;
         if record.token != self.token {
-            return Err("the record was replaced; not recording the harness".to_owned());
+            return Err(E::from(
+                "the record was replaced; not recording the harness".to_owned(),
+            ));
         }
         update(&mut record)?;
         self.manager
             .save(&record)
-            .map_err(|error| error.to_string())
+            .map_err(|error| E::from(error.to_string()))
     }
 }
 
@@ -1531,6 +1567,28 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Whether a registered agent is headless.
     pub fn is_headless(&self, agent_name: &str) -> Result<bool> {
         Ok(self.load(agent_name)?.is_headless())
+    }
+
+    /// Whether this headless lane can ever ask an approval, for the
+    /// console's banner and help (#1233 review). Codex exec, Antigravity and Pi
+    /// have no approval surface and the Muse exec relay has no approval
+    /// wire, so offering `approve aN` there promises a command that
+    /// can only refuse.
+    pub(crate) fn headless_takes_approvals(&self, agent_name: &str) -> bool {
+        let Ok(record) = self.load(agent_name) else {
+            return false;
+        };
+        match record.harness.as_str() {
+            "claude" => true,
+            "muse" => {
+                record
+                    .extra
+                    .get("headless")
+                    .and_then(|spec| spec["transport"].as_str())
+                    != Some("exec")
+            }
+            _ => false,
+        }
     }
 
     /// Whether `agent_name` is driven by the generic rules (`--harness unknown`): agentctl reads
@@ -3875,14 +3933,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let socket = hcontrol::socket_path(&directory);
         match hcontrol::request(&socket, &json!({"op": "status"}), Duration::from_secs(2)) {
-            Ok(answer) if answer["ok"] == true => {
-                if session.as_deref().is_some_and(|session| {
-                    answer["session"]
-                        .as_str()
-                        .is_some_and(|live| live != session)
-                }) {
+            Ok(mut answer) if answer["ok"] == true => {
+                if session.is_some()
+                    && answer["session"].as_str().is_some()
+                    && !wrapper_serves_record(record, &answer)
+                {
                     findings.push("wrapper-session-mismatch");
                 }
+                scrub_pending_wrapper_session(record, &mut answer);
                 // Ordinary restart backoff and startup have no harness
                 // yet, by design; the status and the last exit in the
                 // evidence say so.
@@ -3932,7 +3990,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Err(error) => result["stop_requested_error"] = json!(error.to_string()),
         }
         let socket = hcontrol::socket_path(&directory);
-        let (agent_status, wrapper) = if record.lifecycle != "running" {
+        let (agent_status, mut wrapper) = if record.lifecycle != "running" {
             ("stopped", Value::Null)
         } else if let Some(marker) = takeover_marker(record) {
             result["takeover"] = marker.clone();
@@ -3966,6 +4024,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         };
         result["agent_status"] = json!(agent_status);
+        scrub_pending_wrapper_session(record, &mut wrapper);
         result["wrapper"] = wrapper;
         let queue_root = self.queue(&record.name)?;
         // #1479: the oldest pending item's age, as interactive status reports.
@@ -4231,7 +4290,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "archive": destination,
             "wrapper_asked_to_stop": asked,
             "stop_recorded": recorded,
-            "session": stopped.headless_session().ok(),
+            "session": stopped.recorded_headless_session(),
             "pane_closed": false,
             "tab_closed": false,
             "note": format!("if a systemd unit ran the wrapper, disable it so it does not start a wrapper for a missing record: systemctl --user disable {unit}"),

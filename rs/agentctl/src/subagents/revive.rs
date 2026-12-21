@@ -8561,10 +8561,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// stand empty for a headless lane, so a plan that read only those
     /// would name no session at all.
     fn headless_plan_session(record: &AgentRecord) -> Option<NativeSession> {
+        // A pending placeholder names no conversation to plan on.
         record
-            .headless_session()
-            .ok()
-            .map(|session| NativeSession::new(&record.harness, &session, "asserted"))
+            .recorded_headless_session()
+            .map(|session| NativeSession::new(&record.harness, session, "asserted"))
     }
 
     /// What `run-headless` would refuse about `record`, asked before a
@@ -8657,7 +8657,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         match super::headless::wrapper_state_at(record, directory) {
             WrapperState::Alive(answer) => {
                 let recorded = record.headless_session().ok();
-                if recorded.is_some() && answer["session"].as_str() == recorded.as_deref() {
+                if super::headless::wrapper_serves_record(record, &answer) {
                     WrapperState::Alive(answer)
                 } else {
                     WrapperState::Blocked(format!(

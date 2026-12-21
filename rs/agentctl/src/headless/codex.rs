@@ -15,10 +15,14 @@
 //! Codex mints its own thread id, so a fresh lane's record holds a pending
 //! session until the first `thread.started`. The relay reports that thread
 //! as the session, the wrapper persists it to the record before the turn
-//! settles, and every later turn, restart and revive resumes it. A prompt
-//! written mid-turn is acknowledged as queued at once and runs as the next
-//! turn, because a per-turn subprocess takes no steering. An interrupt
-//! ends the running exec's process group.
+//! settles, and every later turn, restart and revive resumes it. Nothing
+//! is written mid-turn, because a per-turn subprocess takes no steering
+//! and an input the relay held couldn't be cancelled, expired or held
+//! by a bare interrupt; the durable queue keeps it until the turn ends.
+//! An interrupt ends the running exec's process group, and the relay
+//! ends that group itself when its stdin closes or a signal asks it to
+//! stop, so a fresh exec — whose argv names no thread for the writer
+//! census — can't outlive the relay that started it.
 //!
 //! Approvals are off, and asking for them refuses by name rather than
 //! parking a turn nobody can answer: the launch must carry Codex's
@@ -29,6 +33,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -148,6 +154,39 @@ fn rendered_config(value: &str) -> bool {
         || (value.starts_with("mcp_servers.") && value.ends_with(".enabled=false"))
 }
 
+/// One operator argument split into its option name and any value it
+/// carries itself. Codex's short valued options take an attached value
+/// (`-aon-request`, `-capproval_policy=…`), and judging a launch
+/// without that spelling let an approval option slip past the refusals
+/// into the dropped bucket; the launch builder and the validator share
+/// this split so they can't disagree about what an argument is.
+fn split_argument(argument: &str) -> (&str, Option<String>) {
+    const SHORT_VALUED: &[&str] = &["-m", "-c", "-s", "-a", "-C", "-p", "-i", "-o"];
+    if argument.len() > 2
+        && argument.as_bytes()[0] == b'-'
+        && argument.as_bytes()[1].is_ascii_alphabetic()
+        && SHORT_VALUED.contains(&&argument[..2])
+    {
+        let value = argument[2..].strip_prefix('=').unwrap_or(&argument[2..]);
+        return (&argument[..2], Some(value.to_owned()));
+    }
+    match argument.split_once('=') {
+        Some((name, value)) if name.starts_with('-') => (name, Some(value.to_owned())),
+        _ => (argument, None),
+    }
+}
+
+/// Whether the launch these arguments render to carries the permission
+/// bypass. The raw vector can't answer that: `--color --yolo` names the
+/// flag while the launch builder consumes it as `--color`'s value, so
+/// every bypass check judges the rendered exec instead.
+pub(crate) fn rendered_bypass(arguments: &[String]) -> bool {
+    exec_launch(arguments)
+        .arguments
+        .iter()
+        .any(|argument| argument == BYPASS)
+}
+
 /// Build the exec launch for operator `arguments`.
 ///
 /// Only what `codex exec` and `codex exec resume` both take survives:
@@ -167,10 +206,15 @@ pub fn exec_launch(arguments: &[String]) -> ExecLaunch {
     while index < arguments.len() {
         let argument = &arguments[index];
         index += 1;
-        let (name, inline) = match argument.split_once('=') {
-            Some((name, value)) if name.starts_with('-') => (name, Some(value.to_owned())),
-            _ => (argument.as_str(), None),
-        };
+        if argument == "--" {
+            // Everything after the terminator is a positional, never an
+            // option: `-- --yolo` carries no bypass.
+            launch
+                .dropped
+                .extend(arguments[index - 1..].iter().cloned());
+            break;
+        }
+        let (name, inline) = split_argument(argument);
         let valued = matches!(
             name,
             "--model" | "-m" | "--effort" | "--reasoning-effort" | "-c" | "--config"
@@ -296,6 +340,9 @@ pub fn exec_arguments(
 #[derive(Debug, Default)]
 pub struct CodexHarness {
     pending: AtomicBool,
+    /// A version drift is one warning a launch, however many turns
+    /// repeat the same init.
+    version_reported: AtomicBool,
 }
 
 impl CodexHarness {
@@ -304,6 +351,7 @@ impl CodexHarness {
     pub fn new(pending: bool) -> Self {
         Self {
             pending: AtomicBool::new(pending),
+            version_reported: AtomicBool::new(false),
         }
     }
 }
@@ -401,11 +449,27 @@ impl HarnessAdapter for CodexHarness {
         true
     }
 
+    fn takes_mid_turn_input(&self) -> bool {
+        false
+    }
+
+    fn session_is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
+    }
+
+    fn note_discovered_session(&self) {
+        // Only the wrapper calls this, once it holds the real thread in
+        // memory: `parse` clearing the flag on its own left a failed
+        // record write launching the placeholder as a resume.
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
     fn ack_deadline(&self) -> Option<std::time::Duration> {
         // Every turn is a fresh Codex launch, and a launcher doing its
         // own setup on a loaded host can take minutes to reach
-        // `turn.started`. The relay acknowledges the input as queued at
-        // once; this bounds only how long an idle lane may then take to
+        // `turn.started`. The relay acknowledges the one input an idle
+        // lane hands it as queued at once; this bounds only how
+        // long it may then take to
         // start it, and a turn that is genuinely starting must not be
         // filed as possibly submitted under it.
         Some(std::time::Duration::from_secs(600))
@@ -427,14 +491,28 @@ impl HarnessAdapter for CodexHarness {
                 if session.is_empty() {
                     return Vec::new();
                 }
-                self.pending.store(false, Ordering::SeqCst);
-                vec![Signal::Init {
-                    version: TESTED_VERSION.to_owned(),
+                // The version the relay probed from the binary it runs,
+                // never the tested one dressed as the running one: a
+                // drift the wrapper can't see is a check that can't fire.
+                let version = text_of(value, "version");
+                let mut signals = Vec::new();
+                if !version.is_empty()
+                    && version != TESTED_VERSION
+                    && !self.version_reported.swap(true, Ordering::SeqCst)
+                {
+                    signals.push(Signal::VersionMismatch {
+                        expected: TESTED_VERSION.to_owned(),
+                        actual: version.clone(),
+                    });
+                }
+                signals.push(Signal::Init {
+                    version,
                     model: text_of(value, "model"),
                     permission_mode: "bypass".to_owned(),
                     session,
                     tools: 0,
-                }]
+                });
+                signals
             }
             Some("queued") if !id.is_empty() => vec![Signal::Input {
                 uuid: id,
@@ -629,10 +707,7 @@ fn validate_arguments(arguments: &[String]) -> Result<(), String> {
     while index < arguments.len() {
         let argument = &arguments[index];
         index += 1;
-        let (name, inline) = match argument.split_once('=') {
-            Some((name, value)) if name.starts_with('-') => (name, Some(value.to_owned())),
-            _ => (argument.as_str(), None),
-        };
+        let (name, inline) = split_argument(argument);
         let approvals = |what: &str| {
             format!(
                 "{what:?} turns approvals on, and a headless Codex takes no approvals (#1233 headless-codex): codex exec has no approval wire, so the launch runs on {BYPASS} and nothing may ask beside it. Remove it, or run the lane in a pane"
@@ -681,7 +756,7 @@ fn validate_arguments(arguments: &[String]) -> Result<(), String> {
                         .to_owned(),
                 );
             }
-            "--remote" | "--cloud" | "--worktree" | "--last" | "--all" | "-C" | "--cd" => {
+            "--remote" | "--cloud" | "--worktree" | "--last" | "--all" | "-C" | "--cd" | "--" => {
                 return Err(format!(
                     "{name:?} is the wrapper's to set: a headless Codex runs codex exec in the directory its record names, on the thread its record names, so remove it from the harness arguments"
                 ));
@@ -797,12 +872,15 @@ fn rollout_prompt(record: &Value) -> Option<(bool, String)> {
     }
 }
 
-/// Received, absent or unknown for one prompt, in one rollout read
-/// (#2668). Exactly one matching intake proves receipt and zero proves
-/// absence; a repeated prompt, a torn record still carrying it, or a
-/// rollout that can't be read prove nothing, and the caller fails
-/// closed. A missing rollout proves nothing either, since the path is
-/// found by search.
+/// Received or unknown for one prompt, in one rollout read (#2668).
+/// Exactly one matching intake proves receipt; nothing here proves
+/// absence. The live smoke's rollout held `task_started` and
+/// `turn_aborted` with no `user_message` at all, so a turn Codex really
+/// started can leave a readable rollout without its prompt, and a proof
+/// that isn't a proof mustn't replay anything. Absence waits until a
+/// live completed turn shows when Codex actually writes the prompt.
+/// A repeated prompt, a torn record still carrying it, and a rollout
+/// that can't be read are unknown the same way.
 fn rollout_verdict(transcript: &Path, text: &str) -> TranscriptVerdict {
     let wanted = text.trim();
     if wanted.is_empty() {
@@ -846,7 +924,7 @@ fn rollout_verdict(transcript: &Path, text: &str) -> TranscriptVerdict {
     } else if events == 1 || messages == 1 {
         TranscriptVerdict::Received
     } else {
-        TranscriptVerdict::Absent
+        TranscriptVerdict::Unknown
     }
 }
 
@@ -880,6 +958,10 @@ struct Turn {
     usage: Value,
     reason: String,
     last_error: String,
+    /// The turn named a thread this lane doesn't own. The relay ends
+    /// the exec at once and the turn fails with this reason, whatever
+    /// the wrong thread goes on to say.
+    fatal: Option<String>,
 }
 
 impl Turn {
@@ -892,22 +974,37 @@ impl Turn {
     }
 
     /// The relay lines one Codex JSONL event becomes, recording the
-    /// thread in `thread` as soon as Codex names it.
+    /// thread in `thread` as soon as Codex names it. An established
+    /// thread is never overwritten: `thread.started` naming another
+    /// one fails the turn, because the record would refuse it anyway
+    /// while the lane kept running on a conversation nobody recorded.
     fn translate(
         &mut self,
         event: &Value,
         model: Option<&str>,
+        version: &str,
         thread: &mut Option<String>,
     ) -> Vec<Value> {
+        if self.fatal.is_some() {
+            return Vec::new();
+        }
         match event["type"].as_str() {
             Some("thread.started") => {
                 let named = text_of(event, "thread_id");
                 if named.is_empty() {
                     return Vec::new();
                 }
+                if let Some(held) = thread.as_deref() {
+                    if held != named {
+                        self.fatal = Some(format!(
+                            "codex exec started thread {named}, not this lane's thread {held}; the turn was ended rather than run on a conversation the record doesn't name"
+                        ));
+                        return Vec::new();
+                    }
+                }
                 *thread = Some(named.clone());
                 vec![json!({"codex_relay": "init", "session": named,
-                            "model": model.unwrap_or_default()})]
+                            "model": model.unwrap_or_default(), "version": version})]
             }
             Some("turn.started") if !self.started => {
                 self.started = true;
@@ -952,7 +1049,10 @@ impl Turn {
         duration_ms: u64,
     ) -> Vec<Value> {
         let mut lines = Vec::new();
-        if interrupted {
+        if let Some(fatal) = self.fatal.clone() {
+            self.terminal = Some("failed".to_owned());
+            self.reason = fatal;
+        } else if interrupted {
             self.terminal = Some("cancelled".to_owned());
             self.reason = String::new();
         }
@@ -1104,18 +1204,162 @@ fn item_completed(item: &Value) -> Vec<Value> {
     }
 }
 
+/// How long a `codex exec` group gets after SIGTERM before the relay
+/// SIGKILLs it. The same grace the wrapper gives a harness group.
+const EXEC_TERM_GRACE: Duration = Duration::from_secs(5);
+
+/// The exec the relay is running, with the turn it belongs to and
+/// whether an interrupt asked for its end. One record under one lock,
+/// so a signal landing just as a turn ends can't mark the next turn
+/// cancelled or kill a stale group.
+struct RunningExec {
+    pid: u32,
+    turn: String,
+    interrupted: bool,
+}
+
+/// What the relay's reader, signal thread and turn loop share.
+#[derive(Default)]
+struct RelayState {
+    running: Option<RunningExec>,
+    /// The wrapper's stdin closed, or a signal asked the relay to
+    /// stop: no new exec starts, and one registering late is ended
+    /// at registration.
+    closed: bool,
+}
+
+type SharedRelayState = Arc<Mutex<RelayState>>;
+
+fn kill_exec_group(pid: u32, signal: i32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: pid is the relay's own child, spawned in its own
+        // process group below.
+        unsafe {
+            libc::killpg(pid, signal);
+        }
+    }
+}
+
+/// End the running exec's group, when one runs, and answer its pid.
+///
+/// The lock stands across judging the slot, marking an interrupt and
+/// the SIGTERM, so the turn that gets marked is the turn that gets
+/// signalled. An exec that ignores SIGTERM doesn't hold the lane
+/// busy forever either: after `grace` the same pid and turn, still
+/// standing under the lock, take a SIGKILL. `close` also bars every
+/// later exec, which is what stdin close and a stop signal mean.
+fn end_running_exec(
+    state: &SharedRelayState,
+    grace: Duration,
+    interrupt: bool,
+    close: bool,
+) -> Option<u32> {
+    let (pid, turn) = {
+        let mut guard = state.lock().ok()?;
+        if close {
+            guard.closed = true;
+        }
+        let running = guard.running.as_mut()?;
+        if interrupt {
+            running.interrupted = true;
+        }
+        kill_exec_group(running.pid, libc::SIGTERM);
+        (running.pid, running.turn.clone())
+    };
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        std::thread::sleep(grace);
+        if let Ok(guard) = state.lock() {
+            if guard
+                .running
+                .as_ref()
+                .is_some_and(|running| running.pid == pid && running.turn == turn)
+            {
+                kill_exec_group(pid, libc::SIGKILL);
+            }
+        }
+    });
+    Some(pid)
+}
+
+/// The version in `codex --version` output (`codex-cli 0.178.0`, with
+/// the launcher's banner around it), or empty when it names none.
+fn parse_version(text: &str) -> String {
+    for row in text.lines() {
+        let tokens: Vec<&str> = row.split_whitespace().collect();
+        if let Some(index) = tokens.iter().position(|token| *token == "codex-cli") {
+            if let Some(version) = tokens.get(index + 1) {
+                return version
+                    .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                    .to_owned();
+            }
+        }
+    }
+    text.split_whitespace()
+        .find(|token| {
+            token.starts_with(|c: char| c.is_ascii_digit())
+                && token.contains('.')
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The running binary's own version, probed once a relay. Bounded,
+/// because a launcher that hangs on `--version` mustn't hang the lane
+/// with it; an unanswered probe reports no version rather than the
+/// tested one.
+fn probe_version(codex_bin: &str) -> String {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = match Command::new(codex_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(_) => return String::new(),
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return String::new();
+            }
+        }
+    }
+    let mut text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut text);
+    }
+    parse_version(&text)
+}
+
 /// The relay's persistent process (`agentctl headless-codex-exec-relay`,
 /// an internal subcommand): the wrapper's harness for a Codex lane, in
 /// the slot box where the lane holds one, so each exec it starts inherits
 /// that box.
 ///
-/// A turn instruction is acknowledged as queued the moment it arrives,
-/// even mid-turn. The wrapper writes urgent inputs while a turn runs,
-/// and an acknowledgement that waited for the running exec would let the
-/// wrapper's deadline file a prompt the relay is holding perfectly well.
-/// Interrupts land at once from the same reader thread, ending the
-/// running exec's process group; no exec running is a refusal, not an
-/// acknowledgement.
+/// The wrapper writes nothing while a turn runs, so each turn
+/// instruction is the one input an idle lane handed over; the relay
+/// acknowledges it as queued at once and runs it. Interrupts land from
+/// the reader thread, ending the running exec's process group; no exec
+/// running is a refusal, not an acknowledgement. The relay also ends
+/// that group itself when its stdin closes or a signal asks it to stop,
+/// and each exec carries a parent-death SIGKILL as the backstop: a
+/// fresh exec's argv names no thread, so the wrapper's writer census
+/// couldn't find it, and an orphan writing tools beside a new relay is
+/// the one outcome this transport mustn't allow.
 pub fn run_exec_relay(
     session: &str,
     pending: bool,
@@ -1124,12 +1368,38 @@ pub fn run_exec_relay(
     arguments: &[String],
 ) -> i32 {
     use std::io::Write;
-    let emit = std::sync::Arc::new(|value: Value| {
+    let emit = Arc::new(|value: Value| {
         let stdout = std::io::stdout();
         let mut handle = stdout.lock();
         let _ = writeln!(handle, "{value}");
         let _ = handle.flush();
     });
+    let state: SharedRelayState = Arc::new(Mutex::new(RelayState::default()));
+    // The wrapper's group kill reaches this relay alone, because each
+    // exec sits in a group of its own: the signal this thread takes is
+    // how a stop or relaunch reaches the exec at all. It leaves only
+    // once the group is gone, SIGKILL escalation included.
+    if let Ok(mut signals) =
+        signal_hook::iterator::Signals::new([libc::SIGTERM, libc::SIGINT, libc::SIGHUP])
+    {
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                let pid = end_running_exec(&state, EXEC_TERM_GRACE, false, true);
+                if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
+                    let deadline =
+                        std::time::Instant::now() + EXEC_TERM_GRACE + Duration::from_secs(2);
+                    while std::time::Instant::now() < deadline
+                        // SAFETY: signal 0 only checks that the group exists.
+                        && unsafe { libc::kill(-pid, 0) == 0 }
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                std::process::exit(128 + signal);
+            }
+        });
+    }
     let stdin = std::io::stdin();
     relay_loop(
         std::io::BufReader::new(stdin),
@@ -1139,34 +1409,38 @@ pub fn run_exec_relay(
         codex_bin,
         model,
         arguments,
+        &state,
+        EXEC_TERM_GRACE,
     );
     0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn relay_loop(
     input: impl std::io::BufRead + Send + 'static,
-    emit: &std::sync::Arc<impl Fn(Value) + Send + Sync + 'static>,
+    emit: &Arc<impl Fn(Value) + Send + Sync + 'static>,
     session: &str,
     pending: bool,
     codex_bin: &str,
     model: Option<&str>,
     arguments: &[String],
+    state: &SharedRelayState,
+    grace: Duration,
 ) {
     use std::io::{BufRead, Read, Write};
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::sync::mpsc;
 
+    let version = probe_version(codex_bin);
     let mut thread: Option<String> = (!pending).then(|| session.to_owned());
     if let Some(thread) = &thread {
         emit(json!({"codex_relay": "init", "session": thread,
-                    "model": model.unwrap_or_default()}));
+                    "model": model.unwrap_or_default(), "version": version}));
     }
-    let running: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-    let interrupted = Arc::new(AtomicBool::new(false));
     let (sender, receiver) = mpsc::channel::<Value>();
     {
-        let running = Arc::clone(&running);
-        let interrupted = Arc::clone(&interrupted);
+        let state = Arc::clone(state);
         let emit = Arc::clone(emit);
         std::thread::spawn(move || {
             let mut input = input;
@@ -1174,7 +1448,13 @@ fn relay_loop(
             loop {
                 row.clear();
                 match input.read_line(&mut row) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) | Err(_) => {
+                        // The wrapper closed the relay's stdin, or died:
+                        // the running exec ends with it, and nothing
+                        // queued behind the close starts.
+                        end_running_exec(&state, grace, false, true);
+                        break;
+                    }
                     Ok(_) => {}
                 }
                 let Ok(instruction) = serde_json::from_str::<Value>(&row) else {
@@ -1182,15 +1462,7 @@ fn relay_loop(
                 };
                 match instruction["relay"].as_str() {
                     Some("interrupt") => {
-                        let pid = running.lock().ok().and_then(|slot| *slot);
-                        if let Some(pid) = pid {
-                            interrupted.store(true, Ordering::SeqCst);
-                            // SAFETY: pid is the relay's own child, spawned
-                            // in its own process group below.
-                            unsafe {
-                                libc::killpg(pid as i32, libc::SIGTERM);
-                            }
-                        }
+                        let pid = end_running_exec(&state, grace, true, false);
                         let id = text_of(&instruction, "id");
                         emit(if pid.is_some() {
                             json!({"codex_relay": "control", "id": id})
@@ -1218,6 +1490,14 @@ fn relay_loop(
         let effort = instruction["effort"].as_str().map(str::to_owned);
         let mut turn = Turn::new(&id);
         let started = std::time::Instant::now();
+        if state.lock().is_ok_and(|guard| guard.closed) {
+            turn.reason = "the relay's stdin closed before the turn started".to_owned();
+            turn.terminal = Some("failed".to_owned());
+            for value in turn.finish(false, None, "", started.elapsed().as_millis() as u64) {
+                emit(value);
+            }
+            continue;
+        }
         let mut command = Command::new(codex_bin);
         command
             .args(exec_arguments(
@@ -1229,7 +1509,30 @@ fn relay_loop(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.process_group(0);
+        // The backstop behind the signal thread and stdin close: a
+        // relay killed outright, or one that exits in the window
+        // between spawn and registration, takes the exec's leader
+        // with it instead of orphaning it.
+        let parent = std::process::id();
+        // SAFETY: the closure calls only async-signal-safe libc
+        // functions and reads nothing it doesn't own.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(
+                    libc::PR_SET_PDEATHSIG,
+                    libc::SIGKILL as libc::c_ulong,
+                    0,
+                    0,
+                    0,
+                ) != 0
+                    || u32::try_from(libc::getppid()).ok() != Some(parent)
+                {
+                    libc::_exit(125);
+                }
+                Ok(())
+            });
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
@@ -1241,8 +1544,22 @@ fn relay_loop(
                 continue;
             }
         };
-        if let Ok(mut slot) = running.lock() {
-            *slot = Some(child.id());
+        let pid = child.id();
+        let closed = state.lock().is_ok_and(|mut guard| {
+            guard.running = Some(RunningExec {
+                pid,
+                turn: id.clone(),
+                interrupted: false,
+            });
+            if guard.closed {
+                kill_exec_group(pid, libc::SIGTERM);
+            }
+            guard.closed
+        });
+        if closed {
+            // The close raced the spawn; the escalation half of
+            // `end_running_exec` still owes this group a SIGKILL.
+            end_running_exec(state, grace, false, true);
         }
         // The prompt goes in on its own thread: a long brief and a child
         // already filling its stdout would otherwise wait on each other.
@@ -1258,6 +1575,7 @@ fn relay_loop(
                 text
             })
         });
+        let mut fatal_ended = false;
         if let Some(out) = child.stdout.take() {
             let mut reader = std::io::BufReader::new(out);
             let mut row = String::new();
@@ -1268,20 +1586,31 @@ fn relay_loop(
                     Ok(_) => {}
                 }
                 if let Ok(event) = serde_json::from_str::<Value>(&row) {
-                    for value in turn.translate(&event, model, &mut thread) {
+                    for value in turn.translate(&event, model, &version, &mut thread) {
                         emit(value);
+                    }
+                    if turn.fatal.is_some() && !fatal_ended {
+                        // A thread this lane doesn't own doesn't get to
+                        // keep writing while its turn is already failed.
+                        fatal_ended = true;
+                        end_running_exec(state, grace, false, false);
                     }
                 }
             }
         }
         let status = child.wait().ok();
-        if let Ok(mut slot) = running.lock() {
-            *slot = None;
-        }
+        let was_interrupted = state
+            .lock()
+            .ok()
+            .and_then(|mut guard| {
+                guard
+                    .running
+                    .take_if(|running| running.pid == pid && running.turn == id)
+            })
+            .is_some_and(|running| running.interrupted);
         let stderr = stderr
             .and_then(|handle| handle.join().ok())
             .unwrap_or_default();
-        let was_interrupted = interrupted.swap(false, Ordering::SeqCst);
         for value in turn.finish(
             was_interrupted,
             status,
@@ -1386,6 +1715,13 @@ mod tests {
             strings(&["--ephemeral"]),
             strings(&["resume", THREAD]),
             strings(&["-C", "/elsewhere"]),
+            // Attached short values are the same options by name.
+            strings(&["-aon-request"]),
+            strings(&["-sworkspace-write", BYPASS]),
+            strings(&["-C/elsewhere"]),
+            strings(&["-capproval_policy=\"on-request\""]),
+            strings(&["--", "--yolo"]),
+            strings(&["--cd=/elsewhere"]),
         ] {
             let error = validate_arguments(&bad).expect_err("refused");
             assert!(
@@ -1398,6 +1734,35 @@ mod tests {
         assert!(validate_arguments(&strings(&["--model", "resume", BYPASS])).is_ok());
         let trust = validate_arguments(&strings(&["--trust"])).unwrap_err();
         assert!(trust.contains("never trusts a folder"), "{trust}");
+        // The bypass is judged on the rendered exec: a flag another
+        // option consumes as its value, or one behind `--`, isn't one.
+        assert!(rendered_bypass(&strings(&["--yolo"])));
+        assert!(rendered_bypass(&strings(&["--no-alt-screen", BYPASS])));
+        assert!(rendered_bypass(&strings(&["-mmodel-a", "--yolo"])));
+        for missing in [
+            strings(&["--color", "--yolo"]),
+            strings(&["--model", "--yolo"]),
+            strings(&["--color=--yolo"]),
+            strings(&["--", "--yolo"]),
+            strings(&["--yolo=false"]),
+            strings(&["-c", "--yolo"]),
+        ] {
+            assert!(!rendered_bypass(&missing), "{missing:?}");
+            assert!(
+                !exec_launch(&missing)
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == BYPASS),
+                "{missing:?}"
+            );
+        }
+        // An attached model still renders as the model.
+        assert_eq!(
+            exec_launch(&strings(&["-mmodel-a", "--yolo"]))
+                .model
+                .as_deref(),
+            Some("model-a")
+        );
     }
 
     #[test]
@@ -1421,7 +1786,7 @@ mod tests {
                    "cached_input_tokens": 800, "output_tokens": 50,
                    "reasoning_output_tokens": 10}}),
         ] {
-            lines.extend(turn.translate(&event, Some("model-a"), &mut thread));
+            lines.extend(turn.translate(&event, Some("model-a"), "0.178.0", &mut thread));
         }
         assert_eq!(thread.as_deref(), Some(THREAD));
         assert_eq!(lines[0]["codex_relay"], "init");
@@ -1433,7 +1798,11 @@ mod tests {
             .flat_map(|value| harness.parse(value))
             .collect();
         assert!(matches!(&signals[0], Signal::Init { session, .. } if session == THREAD));
-        assert!(!harness.pending.load(Ordering::SeqCst));
+        // Parsing an init doesn't clear pending on its own: only the
+        // wrapper adopting the thread in memory may do that.
+        assert!(harness.session_is_pending());
+        harness.note_discovered_session();
+        assert!(!harness.session_is_pending());
         assert!(signals.iter().any(|signal| matches!(
             signal,
             Signal::ToolStarted { tool, .. } if tool == "Bash"
@@ -1468,7 +1837,7 @@ mod tests {
             json!({"type": "error", "message": "Reconnecting... 2/5"}),
             json!({"type": "turn.failed", "error": {"message": "unexpected status 404"}}),
         ] {
-            turn.translate(&event, None, &mut thread);
+            turn.translate(&event, None, "0.178.0", &mut thread);
         }
         let lines = turn.finish(false, None, "banner\n", 3);
         assert_eq!(lines.last().unwrap()["terminal"], "failed");
@@ -1540,9 +1909,12 @@ mod tests {
             rollout_verdict(&rollout, "do the work"),
             TranscriptVerdict::Received
         );
+        // Zero matches prove nothing: the live smoke's started turn
+        // left `task_started` with no `user_message`, so a readable
+        // rollout without the prompt is unknown, never absent.
         assert_eq!(
             rollout_verdict(&rollout, "never sent"),
-            TranscriptVerdict::Absent
+            TranscriptVerdict::Unknown
         );
         assert_eq!(
             rollout_verdict(&root.join("missing.jsonl"), "do the work"),
@@ -1574,9 +1946,57 @@ mod tests {
     }
 
     #[test]
-    fn the_relay_runs_one_exec_a_turn_and_resumes_the_thread_it_learned() {
+    fn a_wrong_thread_fails_the_turn_and_a_drifted_version_warns_once() {
+        let other = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3";
+        let mut turn = Turn::new("u1");
+        let mut thread = Some(THREAD.to_owned());
+        let lines = turn.translate(
+            &json!({"type": "thread.started", "thread_id": other}),
+            None,
+            "0.178.0",
+            &mut thread,
+        );
+        assert!(lines.is_empty(), "no init for a thread nobody owns");
+        assert_eq!(thread.as_deref(), Some(THREAD), "never overwritten");
+        assert!(turn.fatal.is_some());
+        // Whatever the wrong thread says next changes nothing.
+        assert!(turn
+            .translate(
+                &json!({"type": "turn.completed", "usage": {}}),
+                None,
+                "0.178.0",
+                &mut thread
+            )
+            .is_empty());
+        let lines = turn.finish(true, None, "", 3);
+        assert_eq!(lines.last().unwrap()["terminal"], "failed");
+        assert!(lines.last().unwrap()["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains(other) && reason.contains(THREAD)));
+
+        // Init names the probed version, and a drift warns once.
+        assert_eq!(
+            parse_version("Codex CLI at Meta\ncodex-cli 0.179.1\n"),
+            "0.179.1"
+        );
+        assert_eq!(parse_version("banner only\n"), "");
+        let harness = CodexHarness::new(false);
+        let init = json!({"codex_relay": "init", "session": THREAD,
+                          "model": "m", "version": "0.179.1"});
+        let signals = harness.parse(&init);
+        assert!(matches!(
+            &signals[0],
+            Signal::VersionMismatch { expected, actual }
+                if expected == TESTED_VERSION && actual == "0.179.1"
+        ));
+        assert!(matches!(&signals[1], Signal::Init { version, .. } if version == "0.179.1"));
+        let again = harness.parse(&init);
+        assert_eq!(again.len(), 1, "one warning a launch: {again:?}");
+    }
+
+    fn relay_root(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "codex-relay-{}-{}",
+            "codex-relay-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1584,46 +2004,180 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let log = root.join("argv.log");
+        root
+    }
+
+    /// A fake `codex`: it answers `--version`, logs each exec's argv,
+    /// and shapes the turn by the prompt it read — `hang` and
+    /// `ignore-term` stay running with a tool child beside them,
+    /// `wrong-thread` names another lane's thread and stays, and
+    /// anything else completes.
+    fn fake_codex(root: &Path) -> PathBuf {
         let fake = root.join("codex");
-        std::fs::write(
-            &fake,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\ncat > /dev/null\n\
-                 printf '%s\\n' '{{\"type\":\"thread.started\",\"thread_id\":\"{THREAD}\"}}'\n\
-                 printf '%s\\n' '{{\"type\":\"turn.started\"}}'\n\
-                 printf '%s\\n' '{{\"type\":\"item.completed\",\"item\":{{\"id\":\"i1\",\"type\":\"agent_message\",\"text\":\"ok\"}}}}'\n\
-                 printf '%s\\n' '{{\"type\":\"turn.completed\",\"usage\":{{\"input_tokens\":3,\"cached_input_tokens\":0,\"output_tokens\":1}}}}'\n",
-                log.display()
-            ),
-        )
-        .unwrap();
+        let script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.178.0"; exit 0; fi
+printf '%s\n' "$*" >> __ROOT__/argv.log
+prompt=$(cat)
+case "$prompt" in
+  *ignore-term*) trap '' TERM ;;
+esac
+case "$prompt" in
+  *wrong-thread*)
+    printf '%s\n' '{"type":"thread.started","thread_id":"01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3"}'
+    sleep 300 &
+    echo $! > __ROOT__/child.pid
+    echo $$ > __ROOT__/exec.pid
+    wait
+    ;;
+  *hang*|*ignore-term*)
+    printf '%s\n' '{"type":"thread.started","thread_id":"__THREAD__"}'
+    printf '%s\n' '{"type":"turn.started"}'
+    sleep 300 &
+    echo $! > __ROOT__/child.pid
+    echo $$ > __ROOT__/exec.pid
+    wait
+    ;;
+  *)
+    printf '%s\n' '{"type":"thread.started","thread_id":"__THREAD__"}'
+    printf '%s\n' '{"type":"turn.started"}'
+    printf '%s\n' '{"type":"item.completed","item":{"id":"i1","type":"agent_message","text":"ok"}}'
+    printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":0,"output_tokens":1}}'
+    ;;
+esac
+"#
+        .replace("__ROOT__", &root.display().to_string())
+        .replace("__THREAD__", THREAD);
+        std::fs::write(&fake, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emit = {
-            let lines = std::sync::Arc::clone(&lines);
-            std::sync::Arc::new(move |value: Value| {
-                lines.lock().unwrap().push(value);
+        fake
+    }
+
+    struct RelayRun {
+        writer: Option<std::os::unix::net::UnixStream>,
+        lines: Arc<Mutex<Vec<Value>>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RelayRun {
+        fn start(fake: &Path, session: &str, pending: bool) -> Self {
+            let (reader, writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let lines = Arc::new(Mutex::new(Vec::new()));
+            let emit = {
+                let lines = Arc::clone(&lines);
+                Arc::new(move |value: Value| lines.lock().unwrap().push(value))
+            };
+            let state: SharedRelayState = Arc::new(Mutex::new(RelayState::default()));
+            let fake = fake.display().to_string();
+            let session = session.to_owned();
+            let handle = std::thread::spawn(move || {
+                relay_loop(
+                    std::io::BufReader::new(reader),
+                    &emit,
+                    &session,
+                    pending,
+                    &fake,
+                    Some("model-a"),
+                    &strings(&[BYPASS]),
+                    &state,
+                    Duration::from_millis(200),
+                );
+            });
+            Self {
+                writer: Some(writer),
+                lines,
+                handle: Some(handle),
+            }
+        }
+
+        fn send(&mut self, value: Value) {
+            use std::io::Write;
+            let writer = self.writer.as_mut().unwrap();
+            writeln!(writer, "{value}").unwrap();
+            writer.flush().unwrap();
+        }
+
+        fn turn(&mut self, id: &str, text: &str) {
+            self.send(json!({"relay": "turn", "id": id, "text": text, "effort": "high"}));
+        }
+
+        /// Wait on the condition itself, with a generous backstop: these
+        /// tests must pass on a hot machine, and no assertion below
+        /// reads a clock.
+        fn wait(&self, what: &str, ready: impl Fn(&[Value]) -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while std::time::Instant::now() < deadline {
+                if ready(&self.lines.lock().unwrap()) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("{what}: {:?}", self.lines.lock().unwrap());
+        }
+
+        fn completed(&self, id: &str) -> Value {
+            self.wait("the turn completed", |lines| {
+                lines
+                    .iter()
+                    .any(|value| value["codex_relay"] == "completed" && value["id"] == id)
+            });
+            self.lines
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|value| value["codex_relay"] == "completed" && value["id"] == id)
+                .unwrap()
+                .clone()
+        }
+
+        fn close_and_join(&mut self) {
+            drop(self.writer.take());
+            self.handle.take().unwrap().join().unwrap();
+        }
+    }
+
+    fn assert_dead(root: &Path, name: &str) {
+        let pid: i32 = std::fs::read_to_string(root.join(name))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) == 0 } {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{name} {pid} still runs"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn the_relay_runs_one_exec_a_turn_and_resumes_the_thread_it_learned() {
+        let root = relay_root("turns");
+        let fake = fake_codex(&root);
+        let mut relay = RelayRun::start(&fake, "00000000-0000-7000-8000-000000000000", true);
+        relay.turn("u1", "first");
+        assert_eq!(relay.completed("u1")["terminal"], "completed");
+        relay.turn("u2", "second");
+        assert_eq!(relay.completed("u2")["terminal"], "completed");
+        // An interrupt with nothing running refuses rather than
+        // acknowledging nothing.
+        relay.send(json!({"relay": "interrupt", "id": "agentctl-1"}));
+        relay.wait("the idle interrupt refused", |lines| {
+            lines.iter().any(|value| {
+                value["codex_relay"] == "control"
+                    && value["error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("no codex exec"))
             })
-        };
-        let input = concat!(
-            "{\"relay\":\"turn\",\"id\":\"u1\",\"text\":\"first\",\"effort\":\"high\"}\n",
-            "{\"relay\":\"turn\",\"id\":\"u2\",\"text\":\"second\",\"effort\":\"high\"}\n",
-        );
-        relay_loop(
-            std::io::Cursor::new(input.to_owned()),
-            &emit,
-            "00000000-0000-7000-8000-000000000000",
-            true,
-            &fake.display().to_string(),
-            Some("model-a"),
-            &strings(&[BYPASS]),
-        );
-        let argv = std::fs::read_to_string(&log).unwrap();
+        });
+        relay.close_and_join();
+        let argv = std::fs::read_to_string(root.join("argv.log")).unwrap();
         let mut runs = argv.lines();
         let first = runs.next().unwrap();
         assert!(first.starts_with("exec --json"), "{first}");
@@ -1633,8 +2187,7 @@ mod tests {
             second.starts_with(&format!("exec resume {THREAD} --json")),
             "{second}"
         );
-        let lines = lines.lock().unwrap();
-        // Both prompts were acknowledged as queued and the thread was reported.
+        let lines = relay.lines.lock().unwrap();
         assert_eq!(
             lines
                 .iter()
@@ -1643,28 +2196,71 @@ mod tests {
             2
         );
         assert!(lines.iter().any(|value| value["session"] == THREAD));
-        // An interrupt with nothing running refuses rather than
-        // acknowledging nothing.
-        let idle = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let emit_idle = {
-            let idle = std::sync::Arc::clone(&idle);
-            std::sync::Arc::new(move |value: Value| idle.lock().unwrap().push(value))
-        };
-        relay_loop(
-            std::io::Cursor::new("{\"relay\":\"interrupt\",\"id\":\"agentctl-1\"}\n".to_owned()),
-            &emit_idle,
-            THREAD,
-            false,
-            &fake.display().to_string(),
-            None,
-            &[],
-        );
-        assert!(idle.lock().unwrap().iter().any(|value| {
-            value["codex_relay"] == "control"
-                && value["error"]
-                    .as_str()
-                    .is_some_and(|error| error.contains("no codex exec"))
-        }));
+        // Init names the version the relay probed from the binary.
+        assert!(lines
+            .iter()
+            .any(|value| value["codex_relay"] == "init" && value["version"] == "0.178.0"));
+        drop(lines);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_fresh_exec_never_outlives_its_relay_and_an_interrupt_escalates() {
+        // Stdin close ends the running group, tool child included: a
+        // fresh exec's argv names no thread, so nothing else could
+        // find it after a stop or relaunch.
+        let root = relay_root("orphan");
+        let fake = fake_codex(&root);
+        let mut relay = RelayRun::start(&fake, "00000000-0000-7000-8000-000000000000", true);
+        relay.turn("u1", "hang");
+        relay.wait("the turn started", |lines| {
+            lines.iter().any(|value| value["codex_relay"] == "started")
+        });
+        relay.wait("the exec named its pids", |_| {
+            root.join("exec.pid").exists() && root.join("child.pid").exists()
+        });
+        relay.close_and_join();
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // An exec that ignores SIGTERM takes a SIGKILL after the grace,
+        // and the interrupt still belongs to its own turn.
+        let root = relay_root("escalate");
+        let fake = fake_codex(&root);
+        let mut relay = RelayRun::start(&fake, THREAD, false);
+        relay.turn("u1", "ignore-term");
+        relay.wait("the turn started", |lines| {
+            lines.iter().any(|value| value["codex_relay"] == "started")
+        });
+        relay.send(json!({"relay": "interrupt", "id": "agentctl-1"}));
+        assert_eq!(relay.completed("u1")["terminal"], "cancelled");
+        relay.close_and_join();
+        assert_dead(&root, "exec.pid");
+        assert_dead(&root, "child.pid");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_relay_ends_an_exec_that_names_another_lane_s_thread() {
+        let root = relay_root("mismatch");
+        let fake = fake_codex(&root);
+        let mut relay = RelayRun::start(&fake, THREAD, false);
+        relay.turn("u1", "wrong-thread");
+        let completed = relay.completed("u1");
+        assert_eq!(completed["terminal"], "failed", "{completed}");
+        assert!(completed["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("not this lane's thread")));
+        relay.close_and_join();
+        assert_dead(&root, "exec.pid");
+        // The wrong thread was never reported as the lane's session.
+        assert!(relay
+            .lines
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|value| value["session"].as_str().is_none_or(|s| s == THREAD)));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

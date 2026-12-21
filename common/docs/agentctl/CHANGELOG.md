@@ -7,6 +7,34 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.1] - 2026-12-21
+
+### Fixed
+
+- Headless Codex gets its review fixes before anything relies on it
+  (#1233 headless-codex). The relay ends its exec's process group
+  itself when its stdin closes or a signal asks it to stop, with a
+  parent-death SIGKILL as the backstop, because a fresh exec names no
+  thread the writer census could find; an interrupt is tied to its
+  own pid and turn under one lock and escalates to SIGKILL after five
+  seconds. A thread whose record write fails stays in memory and in a
+  sidecar beside the record, with the write retried on each init and
+  launch, while a turn naming another lane's thread fails and ends.
+  Nothing is written mid-turn on an adapter that takes no steering —
+  Codex, and the Muse exec relay with it — so cancel, TTL, supersede
+  and a bare interrupt's hold keep working in the durable queue.
+
+  The proofs and surfaces say only what's true now. A rollout without
+  the prompt is unknown rather than absent, since the smoke's started
+  turn left exactly that shape; the bypass check judges the rendered
+  exec in both editions, attached short options refuse by name, and a
+  pending placeholder reaches neither edition's census, mirror,
+  status or doctor. The console offers approvals only where one can
+  wait, init names the version the relay probed so drift can warn,
+  and the guide and matrix stop claiming that `error` ends a turn or
+  that `-C` is merely left off. Still no live turn: that, and a slot
+  drill, remain the issue's open work.
+
 ## [0.49.0] - 2026-12-21
 
 ### Added

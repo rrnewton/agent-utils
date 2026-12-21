@@ -162,6 +162,30 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether the wrapper may write an input while a turn runs. A
+    /// per-turn subprocess takes no steering, and an input handed to
+    /// its relay mid-turn can't be recalled: a tombstone, an expiry, a
+    /// supersede and a bare interrupt's hold would all become no-ops
+    /// for the whole turn. Such lanes keep every input in the durable
+    /// queue until the turn ends, where that machinery still applies.
+    fn takes_mid_turn_input(&self) -> bool {
+        true
+    }
+
+    /// Whether the recorded session is still a placeholder agentctl
+    /// minted, not one the harness has. Only a harness that mints its
+    /// own session answers true, and only until the wrapper adopts
+    /// the real one in memory.
+    fn session_is_pending(&self) -> bool {
+        false
+    }
+
+    /// The wrapper adopted the session the harness minted, in memory
+    /// at least: the placeholder is gone whatever the record write
+    /// did, so a relaunch resumes the real session rather than an id
+    /// that never existed.
+    fn note_discovered_session(&self) {}
+
     /// How long an idle lane may take to start an input it acknowledged,
     /// when the harness needs more than the wrapper's default. A
     /// per-turn subprocess whose launcher does its own setup is the case.

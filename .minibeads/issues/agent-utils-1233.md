@@ -52,8 +52,11 @@ scripted fake, rather than by a live run.
 The capability declaration matches the transport by claiming less, not
 more. `approvals: false`, with the bypass flag required at start and at
 every wrapper launch and approvals, sandbox and trust arguments refused
-by name; no steering, so a mid-turn input is acknowledged as queued and
-runs next; interrupt ends the exec process group with SIGTERM;
+by name; no steering, so a mid-turn input stays in the durable queue
+and runs next, which keeps cancel, TTL, supersede and the interrupt
+hold working; interrupt ends the exec process group with SIGTERM and
+a SIGKILL after the grace, and the relay ends it itself on stdin
+close or a stop signal;
 `/compact` is only a prompt. Slots are cgroup only, takeover and
 handback have no form, and turnover refuses because its journal names a
 caller-chosen session while Codex mints its thread. The profile shape

@@ -916,6 +916,10 @@ impl HarnessAdapter for MuseHarness {
         "muse"
     }
 
+    fn takes_mid_turn_input(&self) -> bool {
+        self.transport == Transport::Serve
+    }
+
     fn launch_arguments(
         &self,
         _resume: bool,

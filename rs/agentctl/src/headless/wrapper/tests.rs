@@ -6593,10 +6593,10 @@ fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
 /// exec a turn. It records its argv, so the test can see that the wrapper
 /// launched a pending relay.
 const FAKE_CODEX_RELAY: &str = r#"
-import json, os, sys
+import json, os, sys, time
 with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\n")
-thread = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2"
+thread = os.environ.get("FAKE_CODEX_THREAD", "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2")
 def out(value):
     sys.stdout.write(json.dumps(value) + "\n")
     sys.stdout.flush()
@@ -6612,6 +6612,10 @@ for line in sys.stdin:
     out({"codex_relay": "queued", "id": turn})
     out({"codex_relay": "init", "session": thread, "model": "model-a"})
     out({"codex_relay": "started", "id": turn})
+    if "SLOW" in instruction["text"]:
+        release = os.path.join(os.path.dirname(os.environ["FAKE_CODEX_LOG"]), "release")
+        while not os.path.exists(release):
+            time.sleep(0.01)
     out({"codex_relay": "tool_started", "id": turn + "-i1", "tool": "Bash",
          "summary": "cargo test", "command": "cargo test"})
     out({"codex_relay": "tool_completed", "id": turn + "-i1", "ok": True,
@@ -6620,6 +6624,8 @@ for line in sys.stdin:
     out({"codex_relay": "completed", "id": turn, "terminal": "completed",
          "duration_ms": 5, "usage": {"input_tokens": 2, "output_tokens": 1},
          "reason": ""})
+    if "DIE" in instruction["text"]:
+        sys.exit(3)
 "#;
 
 #[test]
@@ -6634,7 +6640,10 @@ fn a_codex_turn_mints_the_thread_the_wrapper_then_owns() {
         fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
             Ok(())
         }
-        fn session_discovered(&self, session: &str) -> std::result::Result<(), String> {
+        fn session_discovered(
+            &self,
+            session: &str,
+        ) -> std::result::Result<(), SessionPersistError> {
             self.discovered.lock().unwrap().push(session.to_owned());
             Ok(())
         }
@@ -6696,5 +6705,208 @@ fn a_codex_turn_mints_the_thread_the_wrapper_then_owns() {
     )
     .unwrap();
     assert!(argv.contains(&"--pending-session".to_owned()), "{argv:?}");
+    fixture.stop(handle);
+}
+
+/// A pending Codex fixture on the scripted relay, with a thread of its
+/// own: a wrapper ends the writers of its session when its harness
+/// exits, which would end a concurrent test's relay on a shared one.
+fn codex_fixture(name: &str) -> (Fixture, String) {
+    let mut fixture = Fixture::new(name, "normal");
+    let script = fixture.root.join("fake_codex_relay.py");
+    fs::write(&script, FAKE_CODEX_RELAY).unwrap();
+    let thread = claude::random_uuid().unwrap();
+    fixture.config.command = vec![
+        "env".to_owned(),
+        format!(
+            "FAKE_CODEX_LOG={}",
+            fixture.root.join("codex.log").display()
+        ),
+        format!("FAKE_CODEX_THREAD={thread}"),
+        "python3".to_owned(),
+        script.display().to_string(),
+    ];
+    fixture.config.adapter = Arc::new(crate::headless::codex::CodexHarness::new(true));
+    fixture.config.config_directory = Some(fixture.root.join("codex-home"));
+    fixture.config.approvals = false;
+    (fixture, thread)
+}
+
+/// Hooks whose record write fails transiently a set number of times.
+struct FlakySessionHooks {
+    attempts: Arc<std::sync::Mutex<Vec<String>>>,
+    failures: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Hooks for FlakySessionHooks {
+    fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn session_discovered(&self, session: &str) -> std::result::Result<(), SessionPersistError> {
+        self.attempts.lock().unwrap().push(session.to_owned());
+        let mut failures = self.failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(SessionPersistError::Transient(
+                "lock the record: busy".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn relay_argv(fixture: &Fixture) -> Vec<Vec<String>> {
+    fs::read_to_string(fixture.root.join("codex.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|row| serde_json::from_str(row).ok())
+        .collect()
+}
+
+#[test]
+fn a_failed_thread_persist_keeps_the_real_thread_across_restarts() {
+    // #1233 review: the record write fails on the first init and again
+    // at the harness restart, and the relaunched relay still resumes
+    // the thread Codex minted — never the placeholder, and never with
+    // its pending flag gone missing. The next init lands the write.
+    let (fixture, thread) = codex_fixture("codex-persist");
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = FlakySessionHooks {
+        attempts: Arc::clone(&attempts),
+        failures: Arc::new(std::sync::Mutex::new(2)),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.enqueue("m1", "DIE after this turn", json!({}));
+    fixture.wait("the relay restarted", || relay_argv(&fixture).len() >= 2);
+    let runs = relay_argv(&fixture);
+    assert!(
+        runs[0].contains(&"--pending-session".to_owned()),
+        "{runs:?}"
+    );
+    assert!(
+        runs[1]
+            .windows(2)
+            .any(|pair| pair[0] == "--session" && pair[1] == thread),
+        "{runs:?}"
+    );
+    assert!(
+        !runs[1].contains(&"--pending-session".to_owned()),
+        "{runs:?}"
+    );
+    assert!(
+        fixture
+            .agent_directory
+            .join(DISCOVERED_SESSION_FILE)
+            .exists(),
+        "the sidecar stands while the write is owed"
+    );
+    fixture.enqueue("m2", "and again", json!({}));
+    fixture.wait("the second turn processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    fixture.wait("the write landed", || {
+        !fixture
+            .agent_directory
+            .join(DISCOVERED_SESSION_FILE)
+            .exists()
+    });
+    assert_eq!(attempts.lock().unwrap().len(), 3, "init, launch, init");
+    assert!(attempts.lock().unwrap().iter().all(|seen| seen == &thread));
+    let status = fixture.request("status");
+    assert_eq!(status["session"], thread, "{status}");
+    assert_eq!(status["session_unpersisted"], false, "{status}");
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_wrapper_restart_adopts_the_discovered_thread_from_its_sidecar() {
+    // The write never lands in the first wrapper at all, so only the
+    // sidecar can keep the restart from minting a second conversation.
+    let (mut fixture, thread) = codex_fixture("codex-sidecar");
+    let hooks = FlakySessionHooks {
+        attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        failures: Arc::new(std::sync::Mutex::new(usize::MAX)),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.enqueue("m1", "hello", json!({}));
+    fixture.wait("processed", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+    assert!(fixture
+        .agent_directory
+        .join(DISCOVERED_SESSION_FILE)
+        .exists());
+
+    // A fresh wrapper process in every way that matters: the record
+    // still names the placeholder, and the adapter starts pending.
+    fixture.config.adapter = Arc::new(crate::headless::codex::CodexHarness::new(true));
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = FlakySessionHooks {
+        attempts: Arc::clone(&attempts),
+        failures: Arc::new(std::sync::Mutex::new(0)),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("the relay launched again", || {
+        relay_argv(&fixture).len() >= 2
+    });
+    let runs = relay_argv(&fixture);
+    assert!(
+        runs[1]
+            .windows(2)
+            .any(|pair| pair[0] == "--session" && pair[1] == thread),
+        "{runs:?}"
+    );
+    assert!(
+        !runs[1].contains(&"--pending-session".to_owned()),
+        "{runs:?}"
+    );
+    assert_eq!(attempts.lock().unwrap().as_slice(), [thread.as_str()]);
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_busy_codex_lane_keeps_urgent_work_in_the_durable_queue() {
+    // #1233 review: nothing is written mid-turn, so a tombstone during
+    // a long turn still cancels the urgent item it names. Handed to
+    // the relay at the turn's start, that item couldn't have been
+    // recalled by a cancel, a TTL, a supersede or an interrupt hold.
+    let (fixture, _thread) = codex_fixture("codex-queue");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "SLOW turn", json!({}));
+    fixture.wait("the turn started", || {
+        fixture.has_event("turn.started", |_| true)
+    });
+    fixture.enqueue(
+        "m2",
+        "cancel me",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    // The wake has had its scan; the item is still the queue's.
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Pending));
+    queue::cancel(&fixture.queue(), "m2", "test tombstone").unwrap();
+    fixture.enqueue("m3", "after the turn", json!({}));
+    fs::write(fixture.root.join("release"), "").unwrap();
+    fixture.wait("the later turn processed", || {
+        fixture.state("m3") == Some(queue::MessageState::Processed)
+    });
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Cancelled));
+    assert!(
+        !fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cancel me"))
+        }),
+        "the cancelled item never reached the harness"
+    );
     fixture.stop(handle);
 }

@@ -54,6 +54,8 @@ struct Shared {
     editor: Mutex<LineEditor>,
     menu: Mutex<Option<Menu>>,
     name: String,
+    /// Whether this lane can ever ask an approval (`approve aN`).
+    approvals: bool,
 }
 
 impl Shared {
@@ -585,16 +587,7 @@ fn submit<A: ManagedApi + ?Sized>(
         return false;
     }
     if line == "/help" {
-        for help in [
-            "console commands (handled here, never sent to the agent):",
-            "  /help       show this help",
-            "  /effort [LEVEL]  show or set the reasoning effort (menu without LEVEL)",
-            "  /model [NAME]    show or set the model (menu without NAME)",
-            "  /interrupt [MSG]  interrupt the running turn; MSG (if given) becomes the next turn",
-            "  /quit       leave the console (the agent keeps running)",
-            "  approve aN / deny aN [reason]  answer an approval",
-            "keys: Enter sends a plain turn; Ctrl-C twice on an empty line interrupts the turn; Ctrl-D on an empty line leaves",
-        ] {
+        for help in console_help(shared.approvals) {
             shared.print_line(help);
         }
         return false;
@@ -619,6 +612,12 @@ fn submit<A: ManagedApi + ?Sized>(
         return false;
     }
     if let Some(reply) = parse_reply(&line) {
+        if !shared.approvals {
+            shared.print_line(
+                "this lane takes no approvals: its harness has no approval surface, so nothing waits for an answer",
+            );
+            return false;
+        }
         let Some(id) = reply.id else {
             shared.print_line("name the approval: approve aN or deny aN [reason]");
             return false;
@@ -889,15 +888,38 @@ fn restore_buffer(shared: &Arc<Shared>, line: &str) {
 }
 
 /// The console's opening line; the agent's recorded purpose (#1342
-/// agent-purpose-line) is named when it has one.
-fn console_banner(name: &str, purpose: Option<&str>) -> String {
+/// agent-purpose-line) is named when it has one, and approvals only
+/// when this lane can ask one.
+fn console_banner(name: &str, purpose: Option<&str>, approvals: bool) -> String {
     let subject = match purpose {
         Some(purpose) => format!("{name} ({purpose})"),
         None => name.to_owned(),
     };
+    let approvals = if approvals {
+        "; approve aN / deny aN [reason] answers an approval"
+    } else {
+        ""
+    };
     format!(
-        "agentctl console {subject}: Enter sends a plain turn; /help lists the console commands; /interrupt [MSG] or Ctrl-C twice interrupts the turn (MSG becomes the next turn); Ctrl-D or /quit leaves; approve aN / deny aN [reason] answers an approval"
+        "agentctl console {subject}: Enter sends a plain turn; /help lists the console commands; /interrupt [MSG] or Ctrl-C twice interrupts the turn (MSG becomes the next turn); Ctrl-D or /quit leaves{approvals}"
     )
+}
+
+/// `/help`, with the approval line only where an approval can wait.
+fn console_help(approvals: bool) -> Vec<&'static str> {
+    let mut lines = vec![
+        "console commands (handled here, never sent to the agent):",
+        "  /help       show this help",
+        "  /effort [LEVEL]  show or set the reasoning effort (menu without LEVEL)",
+        "  /model [NAME]    show or set the model (menu without NAME)",
+        "  /interrupt [MSG]  interrupt the running turn; MSG (if given) becomes the next turn",
+        "  /quit       leave the console (the agent keeps running)",
+    ];
+    if approvals {
+        lines.push("  approve aN / deny aN [reason]  answer an approval");
+    }
+    lines.push("keys: Enter sends a plain turn; Ctrl-C twice on an empty line interrupts the turn; Ctrl-D on an empty line leaves");
+    lines
 }
 
 /// Record this console's own Herdr tab as the agent's viewer tab
@@ -956,12 +978,17 @@ pub fn run<A: ManagedApi + ?Sized>(
         editor: Mutex::new(LineEditor::default()),
         menu: Mutex::new(None),
         name: name.to_owned(),
+        approvals: manager.headless_takes_approvals(name),
     });
     options.follow = true;
     options.console = true;
     // The banner goes first, so the transcript that follows cannot be
     // mistaken for it and the owner sees the commands before any event.
-    shared.print_line(&console_banner(name, manager.purpose_of(name).as_deref()));
+    shared.print_line(&console_banner(
+        name,
+        manager.purpose_of(name).as_deref(),
+        shared.approvals,
+    ));
     let follower_shared = shared.clone();
     let follower_quit = quit.clone();
     let follower = std::thread::Builder::new()
@@ -1198,9 +1225,18 @@ mod tests {
 
     #[test]
     fn banner_names_the_purpose_when_one_is_recorded() {
-        assert!(console_banner("worker", None).starts_with("agentctl console worker:"));
-        assert!(console_banner("worker", Some("fix the parser"))
+        assert!(console_banner("worker", None, true).starts_with("agentctl console worker:"));
+        assert!(console_banner("worker", Some("fix the parser"), true)
             .starts_with("agentctl console worker (fix the parser):"));
+        // A lane that can't ask an approval isn't offered one (#1233).
+        assert!(console_banner("worker", None, true).contains("approve aN"));
+        assert!(!console_banner("worker", None, false).contains("approve"));
+        assert!(console_help(true)
+            .iter()
+            .any(|line| line.contains("approve aN")));
+        assert!(!console_help(false)
+            .iter()
+            .any(|line| line.contains("approve")));
     }
 
     #[test]
@@ -1291,6 +1327,7 @@ mod console_override_tests {
             editor: Mutex::new(LineEditor::default()),
             menu: Mutex::new(None),
             name: name.to_owned(),
+            approvals: true,
         })
     }
 
