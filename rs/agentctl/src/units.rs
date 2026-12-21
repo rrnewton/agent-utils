@@ -148,6 +148,7 @@ pub(crate) fn headless_unit_environment(
     cwd: &Path,
     path: Option<&str>,
     claude_config: Option<&str>,
+    codex_home: Option<&str>,
     wrkslots: Option<&Path>,
 ) -> Vec<(String, String)> {
     let mut environment = Vec::new();
@@ -158,6 +159,14 @@ pub(crate) fn headless_unit_environment(
         environment.push((
             "CLAUDE_CONFIG_DIR".to_owned(),
             absolute_from(cwd, Path::new(config)).display().to_string(),
+        ));
+    }
+    // The rollouts a Codex lane resumes live under CODEX_HOME, so a unit
+    // that dropped it would resume from a different home than its start.
+    if let Some(home) = codex_home.filter(|home| !home.is_empty()) {
+        environment.push((
+            "CODEX_HOME".to_owned(),
+            absolute_from(cwd, Path::new(home)).display().to_string(),
         ));
     }
     // A unit line is text, so a slot manager whose path isn't UTF-8
@@ -421,7 +430,7 @@ fn preserved_headless_unit(
 /// recognised `run-headless` words; the agentctl binary, the registry
 /// and the template still come from the current build, which is why
 /// this merges into a render rather than leaving the file alone. The
-/// caller fills `PATH` and `CLAUDE_CONFIG_DIR` only where the unit
+/// caller fills `PATH`, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` only where the unit
 /// hasn't got a nonempty one.
 ///
 /// `AGENTCTL_WRKSLOTS_BIN` is the one exception, because a stale copy
@@ -453,7 +462,7 @@ pub(crate) fn headless_unit_for_launch(
         return fresh(caller);
     };
     environment.retain(|(key, _)| key != "AGENTCTL_WRKSLOTS_BIN");
-    for key in ["PATH", "CLAUDE_CONFIG_DIR"] {
+    for key in ["PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
         if environment
             .iter()
             .any(|(held, value)| held == key && !value.is_empty())
@@ -1714,6 +1723,7 @@ mod tests {
                 cwd,
                 Some("bin:/usr/bin"),
                 Some(".claude"),
+                Some(".codex"),
                 Some(Path::new("/work/project/bin/../bin/wrkslots")),
             ),
             vec![
@@ -1722,6 +1732,7 @@ mod tests {
                     "CLAUDE_CONFIG_DIR".to_owned(),
                     "/work/project/.claude".to_owned()
                 ),
+                ("CODEX_HOME".to_owned(), "/work/project/.codex".to_owned()),
                 (
                     "AGENTCTL_WRKSLOTS_BIN".to_owned(),
                     "/work/project/bin/../bin/wrkslots".to_owned()
@@ -1732,11 +1743,11 @@ mod tests {
         // carries no slot manager rather than a name its PATH would
         // fill in. An empty value isn't the current directory either.
         assert_eq!(
-            headless_unit_environment(cwd, Some(""), Some(""), None),
+            headless_unit_environment(cwd, Some(""), Some(""), Some(""), None),
             Vec::new()
         );
         assert_eq!(
-            headless_unit_environment(cwd, None, Some("/home/owner/.claude"), None),
+            headless_unit_environment(cwd, None, Some("/home/owner/.claude"), None, None),
             vec![(
                 "CLAUDE_CONFIG_DIR".to_owned(),
                 "/home/owner/.claude".to_owned()

@@ -7,6 +7,143 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.5] - 2026-12-21
+
+### Fixed
+
+- The farm's three delta reds on the headless Codex union clear,
+  and behaviour doesn't move (#1233 headless-codex). The
+  hidden-command census names all five hidden commands instead of
+  counting the four that stood before the Codex relay joined them,
+  so a swapped name can't keep it green. Python's repair case pins
+  the turn-runner boundary sentence the branch deliberately added
+  rather than banning the word, while still refusing a demand for a
+  turn-runner session. Clippy gets the blank line out from under
+  the headless box isolation doc comment and the console's
+  no-interrupt refusal as one condition. The known base mypy pair
+  stays untouched, and a live Codex turn and slot drill are still
+  owed.
+
+## [0.49.4] - 2026-12-21
+
+### Fixed
+
+- The guide and harness support matrix no longer lend Antigravity
+  an interrupt or a resumable start it doesn't have (#1233
+  headless-codex). Its console offers no `/interrupt`,
+  `agentctl interrupt` and `turnover --interrupt` meet the same
+  refusal, and urgent delivery stays serial and queued; only a
+  restart, revive or restore of the same record resumes the
+  bound conversation, since a new start refuses `--resume` and
+  the record names a wrapper id. The Python edition's help and
+  turn-runner refusals now count Antigravity among the Rust
+  wrapper records that edition can't run. Code behaviour didn't
+  change, and a live Codex turn and slot drill are still owed.
+
+## [0.49.3] - 2026-12-21
+
+### Fixed
+
+- A headless Codex leader that obeys SIGTERM can't call off the
+  SIGKILL over a tool child that ignored it (#1233
+  headless-codex). The third review drove that orphan through
+  the real relay: the kill was keyed to the running slot, so
+  the loop reaping the leader inside the grace cancelled it.
+  The relay tracks ending groups with their kill deadlines
+  now, and only group death clears one. A turn settles and a
+  stop signal leaves only once the groups they ended are gone,
+  and a stop brings every deadline inside its own budget, the
+  group the loop registered with the full grace and already
+  reaped the leader of included. Still no live turn; that and
+  a slot drill remain open.
+
+## [0.49.2] - 2026-12-21
+
+### Fixed
+
+- The second review of headless Codex lands, and this time the code
+  compiled and its focused tests ran before anything was claimed
+  (#1233 headless-codex). The relay's SIGKILL grace is now two
+  seconds against the wrapper's five, with the margin asserted at
+  compile time, because equal graces meant a relaunch raced the
+  relay's kill against the wrapper's and a hot host could leave tool
+  children writing as orphans. A stop signal also waits for an exec
+  caught mid-spawn to register instead of exiting over it, and the
+  acknowledgement deadline no longer reopens mid-turn delivery: an
+  acknowledged turn that hasn't started stays unsettled until its
+  result, while a relay that never acknowledged anything ends and
+  restarts clean. An unpersisted wrapper answer must name the
+  sidecar's thread where a sidecar stands, and blocked-wrapper
+  messages stop printing the placeholder. Still no live turn; that
+  and a slot drill remain open.
+
+## [0.49.1] - 2026-12-21
+
+### Fixed
+
+- Headless Codex gets its review fixes before anything relies on it
+  (#1233 headless-codex). The relay ends its exec's process group
+  itself when its stdin closes or a signal asks it to stop, with a
+  parent-death SIGKILL as the backstop, because a fresh exec names no
+  thread the writer census could find; an interrupt is tied to its
+  own pid and turn under one lock and escalates to SIGKILL after five
+  seconds. A thread whose record write fails stays in memory and in a
+  sidecar beside the record, with the write retried on each init and
+  launch, while a turn naming another lane's thread fails and ends.
+  Nothing is written mid-turn on an adapter that takes no steering —
+  Codex, and the Muse exec relay with it — so cancel, TTL, supersede
+  and a bare interrupt's hold keep working in the durable queue.
+
+  The proofs and surfaces say only what's true now. A rollout without
+  the prompt is unknown rather than absent, since the smoke's started
+  turn left exactly that shape; the bypass check judges the rendered
+  exec in both editions, attached short options refuse by name, and a
+  pending placeholder reaches neither edition's census, mirror,
+  status or doctor. The console offers approvals only where one can
+  wait, init names the version the relay probed so drift can warn,
+  and the guide and matrix stop claiming that `error` ends a turn or
+  that `-C` is merely left off. Still no live turn: that, and a slot
+  drill, remain the issue's open work.
+
+## [0.49.0] - 2026-12-21
+
+### Added
+
+- Codex joins the headless wrapper in the Rust edition
+  (#1233 headless-codex, under #1232 headless-harness-adapters), so
+  `agentctl start NAME --mode headless --harness codex` gets the same
+  queue, event log, `tail`, `console`, `status`, interrupt, cancel,
+  revive and restore as the other wrapper lanes. The adapter runs one
+  `codex exec --json` per turn through a hidden relay, with the prompt on
+  stdin and `codex exec resume <thread>` after that, following the Muse
+  exec relay rather than opening a second persistent lifecycle beside
+  the app-server client goals already use. Codex mints its thread, so a
+  fresh record holds a pending session until the first
+  `thread.started` — `status` says null with `session_pending: true`
+  until then — and the wrapper persists the real thread before the turn
+  settles. Tool items, assistant text, normalised usage and a typed
+  failed turn all land in the event log the watcher already reads.
+
+  The limits refuse by name instead of hanging. There's no steering, so
+  an input that arrives mid-turn is acknowledged as queued and runs
+  next; there's no approval surface, so the bypass flag is required at
+  start and at every wrapper launch while approvals, a sandbox and
+  trust arguments refuse; `/compact` is only a prompt; and takeover,
+  handback and turnover refuse, the last because its journal names a
+  session the caller chose. Slots are cgroup only, with userns, root and
+  masked paths refused. The profile shape didn't move, so a lane starts
+  from an interactive profile with `--mode headless` or from an ad-hoc
+  start, and a profile carrying `env` still can't run headless at all.
+
+  No live turn has completed under it yet. The 2026-12-21 smoke saw a
+  thread start and a resume repeat it while the gateway stayed silent
+  past 120 s and 180 s, so the rest rests on a scripted fake and #1233
+  stays open for the live turn and a slot drill, as #3128 does for Pi.
+  The Python edition's headless Codex is still its turn-runner, and its
+  help and refusals now say so where a caller would assume the wrapper;
+  its loader refuses a wrapper record to any command that names one,
+  while scans, `doctor` and the session census still read them.
+
 ## [0.48.3] - 2026-12-21
 
 ### Fixed

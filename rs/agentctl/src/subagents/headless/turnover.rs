@@ -1359,6 +1359,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(refusal) = super::headless_refusal(&record.harness) {
             return Err(fail(refusal));
         }
+        if record.harness == "codex" {
+            // The journal names the new session before the switch and
+            // proves the wrapper against it after; Codex mints its own
+            // thread on the first turn, so neither half can hold yet.
+            return Err(fail(format!(
+                "turnover doesn't support a headless Codex lane yet (#1233 \
+                 headless-codex): its journal names a caller-chosen new session, and \
+                 Codex mints its thread itself. Stop {name:?} and start it again with a \
+                 handoff brief, or keep the thread it has"
+            )));
+        }
         let journal_path = crate::lineage::turnover_path(&self.registry, &name);
         let names = known_names(&record, agent_name);
         let journal = self.turnover_journal(&record, &names, &journal_path)?;

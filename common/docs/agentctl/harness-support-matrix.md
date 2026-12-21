@@ -52,7 +52,10 @@ Columns:
   glyph, launch argument, or transcript of the program it drives.
 - **Headless**: a harness driven over its structured protocol instead of
   a terminal (#565 headless-coordinator). Today this build runs Claude
-  Code, Muse and Pi headless; the cell says so wherever it matters.
+  Code, Codex, Muse, Pi and Antigravity headless; the cell says so wherever it
+  matters. Codex rests on fake conformance, with no live completed turn
+  behind it yet (#1233 headless-codex; see the headless-mode row), so its
+  cells describe what the code does, not what a live run has proved.
 - **Pi**: a terminal harness Herdr knows by that kind, plus a headless
   RPC adapter and an agentcloud driver. It has its own section below
   rather than a seventh column, because most of its rows were written
@@ -66,58 +69,58 @@ Every cell names its code path. Paths are relative to this repository;
 
 | Capability | Claude Code | Codex | Muse | Unknown TUI | Headless |
 | --- | --- | --- | --- | --- | --- |
-| Send: typing + submit | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
+| Send: typing + submit | supported | supported | supported | partial | supported (all five) |
 | Second Enter after delivery (#1691) | supported | supported | supported (delayed re-check, #1732) | none | n/a (no composer) |
-| Send: prompt text with control or direction characters (#2804) | supported | supported | supported | supported | supported (Claude, Muse and Pi) |
-| Send: delivery receipts | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
-| Cancel a queued prompt (#1312) | supported | supported | supported | supported | supported (Claude and Muse) |
-| Send: relationship addressing (#1904: `--to-manager`, `--to-children`, skip-level header) | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
+| Send: prompt text with control or direction characters (#2804) | supported | supported | supported | supported | supported (all five) |
+| Send: delivery receipts | supported | supported | supported | partial | supported (all five) |
+| Cancel a queued prompt (#1312) | supported | supported | supported | supported | supported (durable queue) |
+| Send: relationship addressing (#1904: `--to-manager`, `--to-children`, skip-level header) | supported | supported | supported | partial | supported (all five) |
 | Follow-up while working | partial | supported | supported | none | n/a (queued turns) |
 | Stuck-paste / Enter backstop | supported | partial | supported | partial | n/a (no composer) |
 | Composer / draft detection | supported | supported | supported | none | n/a |
 | Busy / idle detection | supported | supported | supported | partial | supported (event log) |
-| Interrupt a running turn | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
-| Approvals relay to chat | none | none | none | none | supported (Claude and Muse) |
-| Permission prompts refused, never approved (#2421) | supported | none (report only) | partial (command approvals; peer dialog reported) | none | supported (Claude) |
+| Interrupt a running turn | supported | supported | supported | partial | partial (Antigravity none) |
+| Approvals relay to chat | none | none | none | none | partial (Claude and Muse; Codex, Antigravity and Pi none) |
+| Permission prompts refused, never approved (#2421) | supported | none (report only) | partial (command approvals; peer dialog reported) | none | partial (Claude; Codex and Antigravity need their bypass) |
 | Forms / questions (`prompts`, `answer`) | supported | supported | none (detect only) | none | n/a |
-| Trust dialogs | supported | supported | partial | none | n/a |
-| Headless mode itself | supported | none | supported | none | — |
+| Trust dialogs | supported | supported | partial | none | n/a (Codex trust flags refused) |
+| Headless mode itself | supported | partial (`codex exec` + resume; no live completed turn) | supported | none | — |
 | Transcript reading | supported | supported | supported | none | supported (typed events) |
 | `--trace-thread` harvesting | supported | supported | supported | none | supported (typed events) |
 | `tail` / `console` / `read` | partial | partial | partial | partial | supported |
-| Session identity | supported | supported | supported | none | supported (Claude, Muse and Pi) |
-| Takeover / handback | n/a (is the target) | none | none | none | supported (Claude and Muse) |
-| Restore / revive (launch replay) | supported | supported | partial | none | supported (Claude, Muse and Pi) |
+| Session identity | supported | supported | supported | none | supported (Codex and Antigravity mint theirs) |
+| Takeover / handback | n/a (is the target) | none | none | none | supported (Claude only) |
+| Restore / revive (launch replay) | supported | supported | partial | none | supported (all five) |
 | Profile refresh on revive (#1928) | supported | supported | supported | none | none |
-| Effort control | supported | supported | supported | none | supported (Claude, Muse and Pi) |
-| Model selection | supported | supported | supported | none | supported (Claude, Muse and Pi) |
-| Launch-env replay | supported | supported | supported | partial | supported |
+| Effort control | supported | supported | supported | none | supported (all five) |
+| Model selection | supported | supported | supported | none | supported (all five) |
+| Launch-env replay | supported | supported | supported | partial | supported (profile `env` refused) |
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
-| Chat-bridge delivery | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
+| Chat-bridge delivery | supported | supported | supported | partial | supported (all five) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | supported (event log) |
 | Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
 | Chat authorship stamp (#3060 chat-authorship-events) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | partial (capture, proved registered command; no trace) | supported (log capture, proved command, trace; approval is bridge) |
-| Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (Claude and Muse) |
-| Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | partial (Muse typed error, #3091) |
-| Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude, Muse and Pi) |
+| Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (durable queue) |
+| Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | partial (Muse typed error, #3091; Codex and Antigravity failed turns) |
+| Raw messages (no sender header) | supported | supported | supported | partial | supported (all five) |
 | Proved raw slash (`send --raw-slash`, #2838) | supported | supported | supported | none | none |
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
-| Boxed launch (`--slot`, userns) | none | none | supported | none | partial (Muse view, Claude cgroup, #3328) |
-| Headless slot box (`--slot`, #3328) | partial (cgroup) | none | supported | none | partial (root refuses) |
+| Boxed launch (`--slot`, userns) | none | none | supported | none | partial (Muse view; Claude, Codex and Pi cgroup; Antigravity unproven) |
+| Headless slot box (`--slot`, #3328) | partial (cgroup) | partial (cgroup; no live slot drill) | supported | none | partial (root refuses) |
 | Eden slot launch (`--slot`, #3195) | none (unproven) | none (unproven) | partial (hermetic Muse only; no live lane) | none | partial (same resolver; unproven live) |
 | Stop keeping the slot (`--keep-slot`, #3000) | supported | supported | supported | supported | supported (Rust, #3328) |
 | Send from a slot box (host relay, #2935) | supported | supported | supported | supported | supported |
-| Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
-| No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
+| Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse proven; Codex refused outright) |
+| No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude and Codex) |
 | Coordinator-lean launch (`coordinator_lean`, #2322) | supported | none | none | none | partial (Claude only) |
 | Command guard (`command_guard`, #2994, roots #2999) | supported | none | none | none | partial (Claude only) |
-| Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | supported (Claude, Muse and Pi) |
+| Launch-argument overrides (`agentctl set --args`, #2558) | supported | partial (effort only) | partial (effort only) | none | partial (Claude, Codex, Muse and Pi; Antigravity none) |
 | Strict MCP pin (`strict_mcp_config`, #2558) | supported | none | none | none | partial (Claude only) |
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
 | Team-pinned services (#3109) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (wrappers move) |
-| Stop waits for the harness to exit (#3194) | supported | none | supported | none | supported (Claude, Muse and Pi) |
+| Stop waits for the harness to exit (#3194) | supported | none | supported | none | supported (all five) |
 
 The rows below give, for each capability, the one-line truth per harness,
 the issue that tracks it, and the code that implements it. A reader who
@@ -153,11 +156,17 @@ adapter (`HarnessAdapter::verified_submission`, `composer_view`,
   Enter, poll until it leaves the bottom of the screen
   (`rs/agentctl/src/unknown_harness.rs`). Nothing about the program is
   known, so staging is judged from screen movement alone.
-- **Headless**: supported for Claude Code and Muse — the durable queue is
-  the only drainer and the wrapper feeds the harness process
-  (`rs/agentctl/src/headless/wrapper.rs`, adapters in
-  `rs/agentctl/src/headless/claude.rs` and `rs/agentctl/src/headless/muse.rs`).
-  Codex has no Rust headless adapter.
+- **Headless**: supported for Claude Code, Codex, Muse, Pi and Antigravity — the
+  durable queue is the only drainer and the wrapper feeds the harness
+  process (`rs/agentctl/src/headless/wrapper.rs`, adapters in
+  `rs/agentctl/src/headless/claude.rs`,
+  `rs/agentctl/src/headless/codex.rs`,
+  `rs/agentctl/src/headless/muse.rs` and
+  `rs/agentctl/src/headless/pi.rs` and
+  `rs/agentctl/src/headless/agy.rs`). Codex gets one `codex exec --json`
+  per turn from a hidden relay (`headless-codex-exec-relay`), with the
+  prompt on stdin and `codex exec resume <thread>` once a thread
+  exists; nobody has watched a live turn complete yet.
 
 ### Send: prompt text with control or direction characters (#2804)
 
@@ -196,9 +205,12 @@ exact original in `raw_text` (else `text`).
   sender and the coordinator once each (`report_undelivered` in
   `rs/agentctl/src/agent_watch.rs`), and names the prompt a drain stops at
   by id, age and reason.
-- **Headless** (Claude and Muse): the wrapper hands the harness the shown
-  text (`input_text` in `rs/agentctl/src/headless/wrapper.rs`) and files a
-  blank one; there is no size limit (stdin).
+- **Headless** (all five): the wrapper hands the
+  harness the shown text (`input_text` in
+  `rs/agentctl/src/headless/wrapper.rs`) and files a blank one; there is
+  no size limit (stdin). The Codex relay writes that text to
+  `codex exec` on stdin, so a control character never becomes an
+  argument or a terminal key.
 - **agentcloud**: `cloud_send_record` resolves a chat request's send-time
   field, then applies the rule before the size check; the brief too
   (`rs/agentctl/src/subagents/cloud.rs`).
@@ -255,7 +267,14 @@ lost.
   headless-muse-honesty). A vanished item is `unknown`, one set aside
   untyped is `cancelled`, and `send` exits 75 pending, 76 possibly
   submitted, 65 cancelled and 1 unknown, as `receipt` does;
-  `--queue-only` pending stays the success it asked for.
+  `--queue-only` pending stays the success it asked for. Recovery after
+  a crash asks Codex's rollout under `$CODEX_HOME/sessions` for the
+  unique user prompt itself, because `codex exec` records no caller
+  input id. Only a found prompt proves anything: the live smoke's
+  started turn left `task_started` with no `user_message`, so a
+  readable rollout without the prompt is unknown rather than absent,
+  and nothing replays on it. A combined batch's members aren't
+  returned on that proof either, so a batch fails closed.
 
 ### Follow-up while working
 
@@ -271,7 +290,11 @@ What `agentctl send` may do while a turn runs (`FollowupPolicy` in
   running turn at once, proved from the screen or the journal.
 - **Unknown TUI**: none (`Never`). A working pane takes no typed
   follow-up; the prompt waits in the queue.
-- **Headless**: not applicable — every send is a queued turn.
+- **Headless**: not applicable — every send is a queued turn. Codex is
+  one of the strictest here, with Antigravity: `codex exec` takes no mid-turn
+  steering at all, so the wrapper writes nothing during a turn and
+  an input that arrives then stays in the durable queue for the next
+  one, where Claude Code starts a `now` input between tool calls.
 
 An idle-gated slash or goal ahead of ordinary prompts doesn't hold them
 back (#3180 codex-goal-pending-retype, both editions): the drain probes
@@ -494,15 +517,21 @@ edition still has no turn object.
 - **Unknown TUI**: partial — the same Escape path runs, judged by the
   generic screen rules; a turn that does not stop reads as unknown
   rather than interrupted.
-- **Headless**: supported — `agentctl interrupt` asks the wrapper
+- **Headless**: partial — `agentctl interrupt` asks the wrapper
   over its control socket; queued inputs stay queued
   (`rs/agentctl/src/headless/control.rs`). Muse serve gets the exact
   turn the harness reported started, never a queued input, and no
   running turn is a refusal rather than a host-resolved guess; a host
   refusal reaches the caller whole and holds nothing (#3091); no turn
-  running refuses on every adapter, and compaction or another turn's
+  running refuses on every adapter that takes an interrupt, and
+  compaction or another turn's
   completion never ends the tracked turn. Claude Code's control
-  request and the exec relay name no turn. The `interrupt` command
+  request and the exec relay name no turn. Codex has no interrupt
+  request to send, because one `codex exec` is the turn, so its relay
+  ends the running exec process group with SIGTERM and refuses when
+  none is running (#1233 headless-codex). Antigravity is the exception:
+  its stream has no interrupt command, so the wrapper refuses before it
+  holds or queues anything. The `interrupt` command
   itself is headless-only; interactive interrupt rides on `send
   --urgent` and the watcher's auto-deliver policy. Inputs that had
   already started in the interrupted turn are not queued again; see
@@ -516,7 +545,11 @@ what `agentctl tail` prints (`rs/agentctl/src/headless/tail.rs`). Claude
 Code is the harness observed live here. Muse goes through the same
 queue code, with its interrupt, typed failure and busy turn covered
 by a scripted MSP peer (#3091); a disposable live drill passed
-before the review fold and has not rerun on the folded code.
+before the review fold and has not rerun on the folded code. Codex
+goes through that queue code too (#1233 headless-codex), covered by a
+scripted fake `codex exec`; a live smoke saw a thread start and a
+resume repeat it, but no turn complete, so nothing below is live
+proof for Codex.
 
 **Two delivery modes.** Each queue item carries `deliver`. Older items
 without it count as `now` when their priority is `urgent`.
@@ -539,11 +572,34 @@ without it count as `now` when their priority is `urgent`.
   text describes is the interactive path.
 
 Either way, only one input is in flight at a time, and the queue settles
-an item when the harness reports that the model started it.
+an item when the harness reports that the model started it. Codex
+can't take a `now` input into a running turn, since `codex exec` reads
+its one prompt and then runs to the end. The wrapper therefore writes
+nothing while a turn runs on any adapter that takes no mid-turn input
+(Codex, and the Muse exec relay): an input handed to a relay mid-turn
+couldn't be recalled, so a tombstone, an expiry, a supersede and a
+bare interrupt's hold would all have become no-ops for the whole turn.
+The durable queue keeps it until the boundary, where that machinery
+still applies and idle selection ranks it as usual. The
+acknowledgement deadline doesn't reopen that gate: an acknowledged
+turn that hasn't started yet stays unsettled, and delivery waits for
+its result, while a relay that never acknowledged the input is ended
+and restarted clean.
+`/compact` is likewise only a prompt there. Codex exec has no
+compaction command and reports no compaction events, so the status row
+doesn't offer `compact` for a Codex lane. Antigravity is stricter still
+about shape: its results name no caller input, so the wrapper delivers
+exactly one queued item per turn, never a combined batch and never
+mid-turn, and it binds the native conversation before the first input
+can leave. A late acknowledgement or partial timeout therefore ends
+the stream rather than risking the next result landing on the wrong
+input.
 
 **Urgent rank, child-done, and backlog (#2834), the same wrapper code
-for Claude Code and Muse.** Rank comes from existing queue fields in
-memory; no stored file changes. Owner shape wins first. An exact
+for every adapter, though what a scan may hand over still differs:
+Antigravity's serial stream takes exactly one queued item per turn, so
+the ranking picks that item and no combined backlog ever rides with it.**
+Rank comes from existing queue fields in memory; no stored file changes. Owner shape wins first. An exact
 watch-agents child-done notice (hashed id, supersede key, and verdict line
 agreeing, red included; since #3014 only one an older watcher queued, as a
 finish now rides the `agent-watch-` digest at watcher rank) counts as normal and turn-boundary, with its file
@@ -569,7 +625,10 @@ with the batchable delivery-order prefix. Interactive, unknown-TUI, and
 cloud delivery gain no such rank or backlog here.
 
 **What an interrupt does.** The triggers are `agentctl interrupt NAME`,
-or `/interrupt` in `agentctl console`.
+or `/interrupt` in a console that offers one. An Antigravity console
+doesn't: its banner and `/help` omit the command, a typed `/interrupt`
+line is refused in place (any message stays in the editor), and Ctrl-C
+interrupts nothing there.
 
 - The wrapper sends Claude Code a `control_request` of subtype
   `interrupt` and kills nothing itself. Claude Code stops the running
@@ -578,6 +637,26 @@ or `/interrupt` in `agentctl console`.
   then `turn N interrupted · ...` (subtype `error_during_execution`
   while an interrupt was requested). The same subtype without an
   interrupt request prints `turn N error`.
+- Codex gets no request, because there's nothing to send one to: the
+  relay sends SIGTERM to the running `codex exec` process group, tool
+  children included, and SIGKILL after two seconds to whatever's
+  left of the group. Group death cancels that kill and leader
+  death doesn't, because a leader that obeys SIGTERM while a tool
+  child ignores it is the ordinary orphan, and neither the turn
+  nor the relay settles while a group it ended still stands. The
+  relay ends that group itself when its stdin closes or a signal
+  asks it to stop — waiting out an exec caught mid-spawn, bringing
+  every ending group inside the signal's budget, and well inside
+  the five seconds the wrapper gives the relay — with a
+  parent-death SIGKILL on the exec
+  as the backstop: a fresh exec's argv names no thread for the writer
+  census, and it mustn't outlive the relay that started it. With no
+  exec running, the interrupt is a refusal, as it is on every adapter that takes one. A tool call the
+  exec had started doesn't get to finish or report, which is blunter
+  than Claude Code's control request and worth knowing before using it
+  on a lane that's mid-write.
+- Antigravity refuses the interrupt by name, because its print-mode
+  stream carries no interrupt command; stopping the lane is the route.
 - A bare interrupt the harness accepted holds all delivery for 30 s,
   or until the next console line, so the owner can type what comes
   next. `/interrupt MSG` queues MSG as the next turn instead, but
@@ -608,7 +687,7 @@ message ID and tombstone (`cancel_message` in
 `rs/agentctl/src/subagents.rs`, `cancel` in
 `rs/agent-queue/src/queue.rs`); cloud, turn-runner and unknown
 adapters keep their refusals. The wrapper queue code is
-adapter-independent, so Claude Code and Muse gain the same
+adapter-independent, so every headless harness gains the same
 behaviour and no per-harness branch. A headless cancel needs no live
 wrapper: a waiting item is normally `set_aside` at once, and a
 `pending` item is filed at the next scheduling scan. That outcome
@@ -643,6 +722,18 @@ later cancel is `too_late`.
   `rs/agentctl/src/headless/approval.rs`,
   `rs/agentctl/src/chat_service.rs`). An unanswered prompt is denied
   when its timeout ends.
+- **Headless (Codex)**: none, and asking for it is refused by name
+  rather than left to hang (#1233 headless-codex). `codex exec` reports
+  no approval prompt the wrapper could hold, so a lane must carry its
+  bypass flag, and a nonzero approval timeout — from the profile, the
+  registry or `--approval-timeout` — refuses at `start` and again at
+  `run-headless`, naming which of the three set it. The capability
+  declaration says `approvals: false`, and the status row offers no
+  `approvals`, `approve` or `deny` for a Codex lane, because a command
+  that can only ever refuse is worse than an absent one. Pi is the
+  neighbouring case and it differs: Pi asks nothing before tool calls
+  and its extension dialogs are cancelled, while Codex simply has no
+  surface here.
 
 ### Permission prompts refused, never approved (#2421)
 
@@ -727,6 +818,14 @@ and, for a hook confirmation, the owner alarm.
   `rs/agentctl/src/headless/approval.rs`,
   `rs/agentctl/src/subagents/headless.rs`). Headless Muse never asks: its
   bypass becomes `allowAll` on the wire (Permission bypass at launch).
+- **Headless (Codex)**: nothing to refuse, because the launch settles
+  it first. The bypass flag is required at `start` and at every wrapper
+  launch or relaunch, and the arguments that would turn approvals or a
+  sandbox back on — `-a`/`--ask-for-approval`, `-s`/`--sandbox`,
+  `--approve-for-me`, and an `approval_policy` config override — are
+  refused by name instead of being passed through for `codex exec` to
+  judge. Don't read that as confinement: the bypass disables Codex's
+  own sandbox too, so a Codex lane's boundary is its slot or nothing.
 
 ### Forms / questions (`prompts`, `answer`)
 
@@ -801,7 +900,13 @@ managed send checks for it before typing into an idle pane.
   timeout that left no Herdr name, or a session the pane does not
   report — still refuses `prompts` and `answer` before any key,
   so that pane is answered in person.
-- **Codex**: supported (`rs/agentctl/src/harness/codex.rs`).
+- **Codex**: supported (`rs/agentctl/src/harness/codex.rs`). Headless
+  Codex shows no dialog and gets no trust from agentctl: `--trust` and
+  `--dangerously-bypass-hook-trust` are refused by name, and agentctl
+  never adds a trust argument of its own, so Codex may ignore an
+  untrusted project's config and hooks. A lane that quietly ran
+  without its project hooks is the cost of that, and it's the better
+  cost — trusting a directory is the owner's call, not a launcher's.
 - **Muse**: partial — Muse's trust phrases are in the cross-harness
   approval table the watcher scans, so a Muse trust prompt is reported,
   but the Muse adapter has no `trust_prompt` check of its own, so the
@@ -844,23 +949,68 @@ managed send checks for it before typing into an idle pane.
 
 ### Headless mode itself
 
-`agentctl start --mode headless` in the Rust edition runs four harnesses:
+`agentctl start --mode headless` in the Rust edition runs five harnesses:
 the adapters registered in `rs/agentctl/src/headless/adapter.rs` — Claude
-Code over stream-json (#565 headless-coordinator), Muse over `muse
+Code over stream-json (#565 headless-coordinator), Codex over `codex
+exec --json` per turn (#1233 headless-codex), Muse over `muse
 serve` (MSP over stdio; `muse exec --json` per turn is the explicit
 fallback transport), Pi over its RPC mode, and Antigravity over print-mode
 stream-json, all under the same wrapper,
-so queue, event log, `tail`, `console`, and approvals behave the same way.
+so the queue, the event log, `tail`, `console`, `status`, cancel, revive
+and restore are one implementation rather than five. Interrupt and
+approvals aren't in that list, because Antigravity has no interrupt
+surface and Codex, Antigravity and Pi have no approval surface to share.
 A headless lane takes a wrkslots slot as well (#3328), and it revives in
 place when its wrapper is dead; see the headless slot box row below. Console-viewer
 healing (#2791 agentctl-headless-viewer-heal) is likewise
 harness-neutral terminal mechanics for the headless record class: the
 Rust watch proves and recreates a running record's dead viewer and
 Rust `repair` does one at once, while the Python edition refuses that
-record class by name; it changes no per-harness cell. Codex headless:
-none in this edition, and `start`, `restore` and `turnover` refuse it up
-front naming this row (#1879). The Python edition's headless workers are
-a different mechanism; see
+record class by name; it changes no per-harness cell.
+
+Codex's transport is worth its own paragraph, since the issue suggested
+the other one. The adapter (`rs/agentctl/src/headless/codex.rs`, with the
+hidden `headless-codex-exec-relay`) runs one `codex exec --json` per
+turn, writes the prompt to its stdin, and resumes with `codex exec
+resume <thread>` once Codex has named a thread. That follows the Muse
+exec relay, which is the smallest transport that has already survived
+the wrapper's queue, recovery and slot rules. `codex app-server` wasn't
+chosen: a persistent JSON-RPC server would buy steering and approvals,
+but it would also bring a second lifecycle, a second crash story and a
+protocol agentctl knows only from goals. App-server therefore stays
+goals-only, and the costs of exec are named in their own rows — no
+steering, no approvals, no compaction command, an interrupt that's a
+signal. What exec does report, the adapter translates faithfully:
+`agent_message` items become the agent's text, `command_execution`,
+`file_change`, `mcp_tool_call` and `web_search` items become tool
+events, usage is normalised so cached input isn't counted twice, and
+`turn.failed` ends the turn as failed with the harness's own message
+rather than as a bare error. An `error` event settles nothing on its
+own, because Codex repeats reconnect errors before `turn.failed`; it
+only names the reason when the process then ends saying nothing else.
+The relay probes `codex --version` once and init names that running
+version, so a drift from the tested build warns once a launch.
+
+What isn't proved, plainly: nobody has seen a live Codex turn complete
+under the wrapper, and nobody has run one in a slot. The smoke on
+2026-12-21 (codex-cli 0.178.0, a scratch directory) got
+`thread.started` and `turn.started` from a fresh exec, and a resume
+repeated the same `thread.started`, but the gateway never answered
+within 120 s or 180 s; both runs ended on a timeout SIGTERM, and the
+rollout shows `task_started` and `turn_aborted` with no `user_message`.
+So thread identity and resume spelling have live evidence, while tool
+events, usage, a failed turn, recovery from a rollout and the slot box
+rest on the scripted fake. That's why the Codex cell says partial while
+the generic rows say supported, and why #1233 headless-codex stays open
+for the live turn, as #3128 agentctl-pi-headless does for Pi's.
+
+Two lifecycle commands refuse Codex by name. Takeover and handback have
+no Codex form, because the holder runs Claude Code (that row below), and
+turnover refuses because its journal names a new session the caller
+chose, which Codex won't accept: Codex mints its own thread, so a
+journal that named one in advance would be describing a conversation
+that doesn't exist. The Python edition's headless workers are
+a different mechanism, its Codex included; see
 [The Python edition](#the-python-edition).
 
 Antigravity headless uses one persistent stream with one queued input per turn.
@@ -871,7 +1021,19 @@ conversation, a detached wrapper, interruption, managed permission prompts
 and compaction are unsupported. The launch requires Antigravity's existing
 noninteractive permission policy. When a restart cannot prove whether an
 in-flight input reached the model, the wrapper quarantines it for review.
-
+Because its results are positional, delivery never batches and never writes
+mid-turn, and an unacknowledged input, a partial timeout or another
+protocol failure ends the stream before the next input leaves the queue;
+successful turn counts deduplicate repeats without having to be
+consecutive, and a failed count can't fence a later success. The status
+row offers no interrupt, approval or compaction for such a lane, and
+its console offers neither interrupt nor approvals. Turnover does work here, unlike Codex, because the journal
+names only a new wrapper id and the fresh native conversation binds to it;
+its writer check reads that binding. `turnover --interrupt` can't end
+a running Antigravity turn, though: the handoff request still queues
+urgent, the serial stream still won't take it mid-turn, and the stop
+that follows meets the interrupt refusal and waits for the turn or for
+`--wait` to run out.
 
 ### Transcript reading
 
@@ -902,7 +1064,11 @@ last event, model output, open request, and tool call in flight
   `AGENTCTL_CHAT_REPLY_TEXT=screen` does not remove the reader: one is
   installed at start and on a repoint to a headless target that has none.
   `agentctl chat reply --file` stays a per-reply fallback a reminder, a
-  notice or `chat help` gives.
+  notice or `chat help` gives. Codex's rollout isn't the transcript
+  here, though it still matters: it lives under `$CODEX_HOME/sessions`,
+  `CODEX_HOME` rides into the unit with the launch, and recovery reads
+  the rollout to prove a unique user prompt (the receipts row). Reading
+  it for activity as well would give one lane two accounts of itself.
 
 For Claude Code, Codex and Muse a transcript not found or lost likewise
 keeps the marker prompt, from the screen, while the reader keeps looking.
@@ -971,9 +1137,13 @@ screen.
   (`rs/agentctl/src/cli.rs`). `tail` refuses: only headless agents write
   an event log.
 - **Unknown TUI**: partial — the same snapshot `read`; nothing else.
-- **Headless (Claude Code)**: supported — `tail` follows the event log,
-  `console` adds the owner's input line, approval answers, and
-  `/interrupt` (#670 agentctl-console; `rs/agentctl/src/console.rs`).
+- **Headless (all five)**: supported — `tail`
+  follows the event log, and `console` adds the owner's input line
+  (#670 agentctl-console; `rs/agentctl/src/console.rs`). The console's
+  commands follow the lane, though. `/interrupt` appears only where the
+  harness takes one, so an Antigravity console offers no interrupt at
+  all, and approval answers belong to the lanes that can ask, so a
+  Codex, Antigravity, Pi or Muse-exec console doesn't offer them.
 
 ### Session identity
 
@@ -1013,7 +1183,33 @@ restore-native-sessions).
   `headless.session` and resumes it across restarts; stop and the
   back-fill mirror it into `native_session`. A dead turn runner is
   not this wrapper: it gets no stop capture and no inferred apply,
-  though a session already recorded stays as recorded.
+  though a session already recorded stays as recorded. Antigravity
+  needs the narrower reading of "resumes it": `headless.session` there
+  is a wrapper generation id, and the native conversation the process
+  assigned stands in a binding beside the record, written before the
+  first input can leave. A wrapper restart, revive or restore of that
+  same record resumes the bound conversation, while a new headless
+  start can't be given a conversation at all — `--resume` refuses by
+  name, and the lane starts fresh. Codex is one
+  of two headless harnesses whose id agentctl can't choose — Antigravity
+  binds its native conversation beside a wrapper id, above — so a fresh
+  record holds an internal pending session until the first
+  `thread.started`, and the wrapper writes the real thread to the
+  record before that turn settles. A record write that fails in that
+  moment doesn't lose it: the wrapper holds the thread in memory,
+  keeps a sidecar beside the record for a wrapper restart inside the
+  window, and retries the write on each init and launch, so no
+  relaunch resumes the placeholder or mints a second conversation. A
+  `thread.started` naming another thread on an established lane fails
+  and ends the turn instead. Until the thread stands, `status` and
+  `doctor` report the session as null with `session_pending: true` —
+  wrapper subobject included, and the Python census and mirror count
+  it for nothing — because printing the pending value would hand a
+  reader an id no rollout answers to.
+  `--resume <thread UUID>` starts on a real thread instead and has no
+  pending state. Thread identity is also the part with live evidence:
+  a fresh exec named a thread and a resume repeated it, even though
+  neither turn completed.
 - **Cloud**: supported with known evidence — the recorded cloud
   session is kept in `native_session` at stop. It has no store
   back-fill.
@@ -1103,10 +1299,17 @@ Moving one conversation between headless and interactive presentation
   `agentctl adv recovery takeover` stops the wrapper and opens `claude --resume
   SESSION` in a new tab; `handback` ends it and restarts the wrapper on
   the same session. Inputs sent meanwhile stay queued.
-- **Codex, Muse**: none — there is no headless session to take over,
-  and no interactive-to-headless conversion. Muse's #1234 acceptance
-  requires its session identity to round-trip through takeover/handback
-  once headless Muse exists.
+- **Codex, Antigravity, Muse and Pi**: none, refused by name. All four run
+  headless, but the holder that keeps `headless.lock` and runs the
+  interactive session in the tab runs Claude Code, so there's no
+  conversation to hand it. This cell used to say Muse was supported,
+  which the code never backed; #1234 headless-muse closed on the
+  adapter and a live run, not on a takeover. Converting any of them is
+  still stop, then start on the same session where the harness allows
+  it. Antigravity isn't one of those: a new headless start refuses a
+  supplied conversation, and the session its record names is the
+  wrapper id rather than the bound native conversation, so only
+  reviving or restoring the same record carries that conversation on.
 - **Unknown TUI**: none.
 
 ### Restore / revive (launch replay)
@@ -1159,7 +1362,16 @@ no cell either.
   lock is blocked rather than dead. Restore skips live wrappers, never
   repeats a published revive, sweeps no viewer tabs for these lanes,
   and doesn't let a down Herdr block lanes that don't live in it. See
-  the headless slot box row.
+  the headless slot box row. Codex rides the same path, since the record
+  holds the thread once Codex has named one and the relay resumes it;
+  a lane revived before its first `thread.started` still has only its
+  pending session, so its next turn is a fresh exec. Turnover is the
+  exception in this neighbourhood, and it refuses Codex by name because
+  its journal names a caller-chosen new session. Antigravity rides the
+  same-record path too, since the record's wrapper id still selects the
+  bound native conversation; that isn't a `--resume` start, which the
+  harness refuses, so stopping the lane and starting a new one loses
+  the conversation where a revive wouldn't.
 
 ### Orphaned harness (`harness-orphaned`, #1603 agentctl-orphaned-harness)
 
@@ -1266,7 +1478,9 @@ it only reports records without a profile (owner rule 257).
   branch at the journalled plan's exact base commit.
 - **Unknown TUI, headless, cloud, tmux, relay and adopted foreign panes**:
   none, refused by name; headless work that should continue under a handoff
-  is `turnover`.
+  is `turnover`, except on Codex, where turnover itself refuses by name
+  (its journal names a session the caller chose, and Codex mints its
+  own thread).
   The Python edition refuses `replace`, because it has no same-pane reuse.
 
 ### Effort control
@@ -1293,7 +1507,14 @@ launch arguments per adapter). The level sets themselves diverge:
   declared effort travels on the wire, as the session's standing default
   (`session/setReasoningEffort` once the session opens) and on every
   `turn/start`; the exec transport passes `--reasoning-effort` to each
-  `muse exec` (#2247; `rs/agentctl/src/headless/muse.rs`).
+  `muse exec` (#2247; `rs/agentctl/src/headless/muse.rs`). Supported
+  for Codex too: the relay renders the declared effort as
+  `-c model_reasoning_effort="…"` on each `codex exec`, and a change
+  applies at the next wrapper launch or relaunch rather than forcing
+  one. A profile with `mode: headless` still can't carry an effort (the
+  profile shape didn't move), so a Codex lane's effort comes from an
+  interactive profile started with `--mode headless`, or from the start
+  itself.
 
 A live TUI agent applies a recorded effort at a safe point through the
 harness control where one exists, otherwise on restart `--resume`; a
@@ -1321,8 +1542,10 @@ mid-turn agent is never interrupted for it without `--urgent`.
   Relay and adopted foreign panes also refuse.
 - **Unknown TUI**: none — a harness with no structured launch takes no
   structured model, and validation refuses it.
-- **Headless**: supported for Claude Code, applied at the next wrapper
-  launch or turn boundary. `--live` refuses headless records by name.
+- **Headless**: supported, applied at the next wrapper launch or turn
+  boundary; Codex's relay passes `-m` to each `codex exec`, so a
+  recorded model waits for the next wrapper launch or relaunch like
+  its effort does. `--live` refuses headless records by name.
 - **Latest model on a probed row (#2838 agentctl-model-failure-idle)**:
   interactive Claude Code, Codex and Muse supported in both editions.
   The stamp-cached transcript tail's latest model (Muse's last per-run
@@ -1372,7 +1595,13 @@ private profiles) and re-applied on relaunch
   but no harness-specific launch applies the values beyond the recorded
   arguments.
 - **Headless**: supported — the wrapper's launch environment is part of
-  its recorded launch spec.
+  its recorded launch spec, and `CODEX_HOME` rides into a Codex lane's
+  unit with it, since the rollout recovery reads lives under that
+  directory. Profile `env` is a different thing and a wrapper refuses
+  it outright (#3328: the child it would set it on can be the slot
+  manager outside the box), so a Codex profile that selects its gateway
+  through `env` can't run headless at all yet. That's the sharpest
+  practical limit on headless Codex, and no argument works around it.
 
 ### Permission bypass at launch
 
@@ -1412,9 +1641,27 @@ and `py/agentctl/cli.py`, `py/agentctl/revive.py`).
   turns `--yolo` and `--approval-mode never` into the session's
   `allowAll` approval mode on the wire, and `--yolo` also into serve's
   `--disable-sandbox` (#2247, `serve_launch` in
-  `rs/agentctl/src/headless/muse.rs`); the Python foreign runner
-  appends the Codex bypass flag itself
-  (`py/agentctl/foreign/agent_runner.py`), and this edition runs no
+  `rs/agentctl/src/headless/muse.rs`). Headless Codex has no carve-out
+  either (#1233 headless-codex): `start` and every wrapper launch or
+  relaunch require `--dangerously-bypass-approvals-and-sandbox` or
+  `--yolo`, because `codex exec` offers the wrapper no prompt to hold
+  and a lane that could park on one would park forever. The profile
+  shape didn't move to make that possible — a `mode: headless` Codex
+  profile still carries no argv and no effort, which keeps the cross
+  differential honest — so the flag arrives from an interactive profile
+  started with `--mode headless`, or from an ad-hoc start. Arguments
+  that belong to the TUI or to a bare exec (`--no-alt-screen`,
+  `--no-daemon`, `--search`, `--add-dir`, `-p` and their kin) are
+  left off the relay's command and named in a launch warning.
+  `-C`/`--cd` isn't one of those: the directory is the wrapper's to
+  set, so validation refuses it outright, attached short forms such
+  as `-C/path` included. The bypass check judges the rendered exec
+  rather than the raw vector, so `--color --yolo` — where `--color`
+  consumes the flag as its value — carries no bypass and refuses.
+  The rendered no-MCP `-c` pairs and `allow_login_shell` pass through. The
+  Python foreign runner appends the Codex bypass flag itself
+  (`py/agentctl/foreign/agent_runner.py`), which is one more sign that
+  its turn-runner Codex isn't this lane, and that edition runs no
   headless Claude at all.
 - **agentcloud** (not a column; see [agentcloud](#agentcloud)): drivers include `pi` (#3126 agentctl-pi-driver); no
   bypass flag known — `agentcloudctl create` offers only
@@ -1455,15 +1702,18 @@ there a previous prompt earns one only from proof its record carries.
 - **Unknown TUI**: partial — the generic paste-and-Enter path; an
   uncertain delivery is reported uncertain to the chat requester, never
   assumed.
-- **Headless (Claude Code)**: supported — the wrapper drains the queue;
-  bridge raw messages keep their raw mark there (#1223
-  bridge-raw-headless). A request still unanswered 20 s after the turn
+- **Headless**: supported — the wrapper drains the queue, whichever
+  adapter sits under it; bridge raw messages keep their raw mark there
+  (#1223 bridge-raw-headless). A Codex lane still can't be steered, so
+  an owner message that arrives mid-turn stays in the durable queue
+  and runs as the next turn, however urgent the bridge marked it. A request still unanswered 20 s after the turn
   that took it ends, by the event log, is reminded once at the next turn
   boundary (#2331, `chat_service/headless_reminders.rs`). The wrapper
   wakes each discovered bridge after a chat prompt starts, a reply block
   lands, or an approval event is appended (#3178 headless-push-events),
-  for a headless Muse lane exactly as for Claude Code, since both run
-  under the one wrapper; the bridge scans delivery before it captures in
+  for every headless lane exactly as for Claude Code, since they all run
+  under the one wrapper (a Codex lane simply never appends an approval
+  event); the bridge scans delivery before it captures in
   that round, and replay plus the retained polls remain the backstop for
   a lost wake or a bridge discovery can't see. While that turn
   still runs, a request with no reply after 3 tool calls spread over at
@@ -1691,7 +1941,7 @@ above.
 
 - **Claude Code, Codex, Muse, Unknown TUI**: supported — the same manager
   lock, whatever screen the send then types into.
-- **Headless (Claude Code, Muse)**: supported as a recipient — an urgent
+- **Headless**: supported as a recipient — an urgent
   flag waits urgent, a watcher notice to a headless coordinator waits at
   watcher rank, and `--deliver-while-working` alone stays ordinary.
 - **agentcloud**: the same local manager lock ranks its sends; there is no
@@ -1747,9 +1997,18 @@ whose verified status still says working.
   the turn rule and `doctor` reports `headless-turn-failed`. Claude
   Code stream-json names no typed failure this adapter has observed,
   so its failed turn stays a bare error outcome, and no transient
-  recovery acts on either: that path re-reads a pane. The exec relay
-  carries its terminal reason as class `failed`, because no wire
-  kind proved more. The designated coordinator is not an exception
+  recovery acts on any of them: that path re-reads a pane. The Muse
+  exec relay carries its terminal reason as class `failed`, because no
+  wire kind proved more. Codex exec is clearer than its rollout here,
+  which is a pleasant surprise given the interactive cell above:
+  `turn.failed` ends the turn as failed with the harness's own
+  message, while an `error` alone settles nothing (Codex repeats
+  reconnect errors first) and only names a silent exit's reason. The
+  failure is typed in the event log where `tail`, `doctor` and the
+  watcher already read a failed turn. No class or HTTP status is
+  invented from that message, and nobody has seen a live gateway
+  refusal take this path — the one live smoke got silence, not an error.
+  The designated coordinator is not an exception
   to the sweep: a dead or unreachable headless coordinator reads
   gone (#3100), and a live one's event log gives the sweep the same
   typed-failure finding a lane gets, its notice riding the sweep
@@ -1771,8 +2030,11 @@ except a proved `--raw-slash` command (next row;
   normal submission path, header omitted.
 - **Unknown TUI**: partial — typed through the generic path; the same
   evidence limits as its receipts apply.
-- **Headless (Claude Code)**: supported — a raw item is queued verbatim
-  under the one shared definition (#1223).
+- **Headless**: supported — a raw item is queued verbatim under the one
+  shared definition (#1223), and the Codex relay writes it to stdin as
+  the turn's prompt. A slash line therefore reaches Codex as text the
+  model reads, not as a command the harness runs; `/compact` is the
+  case a reader is most likely to try.
 
 ### Proved raw slash (`send --raw-slash`, #2838)
 
@@ -1831,7 +2093,10 @@ are unchanged.
   when a lane already pursuing a goal reports working at once.
 - **Unknown TUI**: none — no answer row is known, so no proof exists.
 - **Headless**: partial — goals ride as ordinary queued turns; there is
-  no screen answer to prove them with.
+  no screen answer to prove them with. Native Codex goals stay an
+  app-server matter (`agentctl codex-goal`), because the headless
+  adapter runs `codex exec` and never opens that server, so a headless
+  Codex lane gains no goal surface from the transport it didn't take.
 
 ### Skill installation
 
@@ -1935,12 +2200,22 @@ holds (`rs/agentctl/src/subagents.rs`, `rs/agentctl/src/headless/wrapper.rs`,
 - **Muse**: supported, both editions, and earlier (#920): stop asks the
   pinned process tree to exit before closing the pane, since Muse
   records whether its session ended cleanly, and reports the same field.
-- **Codex, unknown TUI**: none. Stop closes the pane and archives, and
-  the result carries no `harness_exited`. Neither has a headless wrapper
-  waiting to refuse a second writer, which is what made the gap matter.
+- **Codex, unknown TUI**: none for an interactive pane. Stop closes the
+  pane and archives, and the result carries no `harness_exited`. Codex
+  now does have a wrapper that refuses a second writer, so the gap is
+  visible rather than silent: converting a pane lane can meet that
+  refusal, with the writer's pid and program named, and the remedy is
+  to let the old process finish exiting and start again.
 - **Headless**: supported, Rust only, for the harnesses the wrapper
-  runs (Claude Code, Muse and Pi; the writer census knows Pi's
-  `--session` spelling as well as `--resume` and `--session-id`). A start resuming a session preflights its writers before any
+  runs (all five; the writer census knows Pi's
+  `--session` spelling as well as `--resume` and `--session-id`, and it
+  now knows Codex's positional forms, `codex exec resume <thread>` and
+  `codex resume <thread>`, where the id follows a subcommand rather
+  than a flag, and Antigravity's `--conversation`, judged against the
+  bound native conversation rather than the wrapper id). A start
+  resuming a session — every harness but Antigravity, whose new start
+  refuses a supplied conversation and whose bound writers the wrapper's
+  own guard judges on restart — preflights its writers before any
   record, directory or unit exists: it waits briefly for them to exit,
   then refuses by name with each writer's pid and program, signalling
   nothing, because a legitimate interactive session looks exactly like a
@@ -1977,10 +2252,12 @@ harness without that step — the box is the sandbox.
   failing step itself, and its sandbox-disable flag refuses inside
   the box view. Limits-only `cgroup` boxing works (no mount view).
   Mount-sandboxed Claude Code uses root isolation (the relay below).
-- **Codex**: none under userns — same launcher failure. A runtime
+- **Codex**: none under userns — same launcher failure, since the
+  launcher sets its effective uid to root. A runtime
   beside its launcher exists, but Codex launches through the terminal
   host, not a pane command agentctl owns; root-relay boxing is the
-  current mount-sandboxed route for it.
+  current mount-sandboxed route for a pane. A headless lane owns its
+  child and still doesn't get userns, for the reason the next row gives.
 - **Root isolation (all three known TUIs)**: supported as a relay —
   the boxed harness line runs in the pane directly behind the slot's
   root launcher, and agentctl owns its lifecycle state
@@ -2015,7 +2292,8 @@ speaks its protocol over the same pipes, which leaves exactly-once queue
 delivery untouched. Each spawned harness binds as the slot's owner on a
 thread of its own, restarts included, and turnover's handoffs directory
 is the one extra writable path, because turnover asks the agent itself to
-write the handoff there. Masked paths compose inside the slot box.
+write the handoff there. Masked paths compose inside the slot box where
+the harness has a masked form at all, which Codex doesn't.
 `--project-box` refuses by name for headless, where it used to vanish
 silently, and so does a coordinator box recorded on a headless record.
 
@@ -2075,12 +2353,30 @@ None of these guards changes a cell below.
   interactive child on the same terms, so a human driving the session
   gets the lane's boundary rather than the host's, and an unprovable slot
   refuses the session instead of falling back.
+- **Codex**: partial — cgroup only, and nobody has run it live in a slot
+  at all (#1233 headless-codex). The lane gets a real slot, an owner,
+  per-slot limits and its build cache, the relay is the boxed child, and
+  each `codex exec` it starts inherits that box along with the exec's
+  own children, so there's no spawn that slips outside between turns.
+  Userns refuses by name because the Codex launcher sets its effective
+  uid to root, which a user namespace won't allow, and root refuses
+  because the wrapper needs its child to be the harness rather than a
+  monitor under sudo. Masked paths refuse outright for headless Codex
+  rather than composing inside the box. Cgroup isn't a file-system view,
+  so a Codex lane with its bypass flag can still write where the host
+  lets it; the slot gives it identity, limits and a cache, not
+  confinement, and that distinction matters more here than it does for
+  Muse.
 - **Pi**: partial — cgroup only, and nobody has run it live in a slot
   yet. Userns refuses by name however it was reached, because the box
   doesn't share `~/.pi`: Pi's sessions would be read-only or land in a
   private home layer the wrapper outside the box can't read, and resume
   and delivery recovery both read those sessions. The write-sandbox
   coercion from root is Muse's alone for the same reason.
+- **Antigravity**: partial and unproven live in a slot. It takes the
+  generic resolver, so cgroup and userns aren't refused by harness name
+  and root is, but nobody has run the serial stream inside either view;
+  don't read the absence of a refusal as a drill.
 - **Root isolation**: none, for every headless lane, refusing by name.
   Sudo would stay the wrapper's child with the harness below a monitor,
   and the wrapper's identity pin, process-group stop, previous-harness
@@ -2089,7 +2385,7 @@ None of these guards changes a cell below.
   the wrapper hasn't learned the trick, and the installed root helper on
   the proving host was behind the tree anyway, so nothing here was
   proved against root.
-- **Codex and unknown TUI**: none; neither runs headless in this edition.
+- **Unknown TUI**: none; it doesn't run headless in this edition.
 
 Two carriers came with this, because recording slot fields without them
 would have been worse than not recording any. Headless revive exists now
@@ -2230,7 +2526,13 @@ masked path):
 - **Codex**: none yet — same launcher failure as Claude Code. Codex
   is not supported under `masked_paths` yet.
 - **Headless**: partial — Muse headless works (runtime form, above);
-  Claude headless hits the same launcher failure.
+  Claude headless hits the same launcher failure. Codex refuses masked
+  paths outright at launch rather than dying on each spawn, because the
+  relay would otherwise start an exec per turn into a namespace its
+  launcher can't enter, and a lane that fails every turn looks like a
+  provider problem instead of a configuration one. The generic wrap
+  isn't refused for Pi or Antigravity, but neither has a masked drill,
+  so neither is claimed.
 - **Unknown TUI**: none — no masked form is declared.
 
 ### No MCP servers (`no_mcp_servers`, #2163)
@@ -2255,7 +2557,12 @@ structured model or effort):
   before MCP startup for an unrelated provider reason.
 - **Muse**: none — Muse has no per-launch MCP-off form, so a Muse
   profile with the key refuses at launch.
-- **Headless**: Claude only, through the same rendering.
+- **Headless**: Claude and Codex, through the same rendering. The Codex
+  relay passes the rendered `-c mcp_servers.…` pairs through to each
+  `codex exec`, along with `allow_login_shell`, where it leaves TUI
+  arguments off with a warning. It stays config-proven rather than
+  session-proven, for the same reason the pane cell does: no live turn
+  has completed to show the servers absent.
 
 ### Coordinator-lean launch (`coordinator_lean`, #2322)
 
@@ -2395,7 +2702,11 @@ renderings by name; only the Rust edition writes one.
 - **Codex**: partial — the effort form only (`-c model_reasoning_effort=…`).
 - **Muse**: partial — the effort form only (`--reasoning-effort`).
 - **Unknown TUI**: none — nothing is on its allow-list.
-- **Headless**: Claude and Muse, with the headless adapter's own argument check.
+- **Headless**: Claude, Codex and Muse, with the headless adapter's own
+  argument check — which for Codex is the check that refuses approvals,
+  a sandbox and trust, and leaves TUI arguments off with a warning, so an
+  override can't smuggle one of them back in at the next launch.
+  Antigravity has no allowed unit, so `set` can change nothing there.
 
 ### Strict MCP pin (`strict_mcp_config`, #2558)
 
@@ -2461,9 +2772,15 @@ env file, and the rest relaunch.
    prompt is still only reported.
 3. **`agentctl adv delivery answer` does not answer Muse.** Muse forms are detected
    so status can say blocked; answering them is refused by design.
-4. **Headless means Claude or Muse.** In the Rust edition that the
-   launchers run, `start --mode headless` starts Claude Code or Muse.
-   Codex has no headless adapter there and is refused up front (#1879).
+4. **Headless Codex can't be steered, approved or turned over, and no
+   live turn has completed yet.** `start --mode headless` now runs
+   Claude Code, Codex, Muse, Pi and Antigravity under one wrapper (#1233
+   headless-codex), but Codex runs one `codex exec` per turn, so an
+   urgent message waits for the next turn, approvals and turnover
+   refuse by name, takeover is Claude's alone, and a profile that
+   selects its gateway through `env` can't run headless at all. The
+   2026-12-21 smoke saw a thread start and a resume repeat it while the
+   gateway stayed silent, so the rest rests on a scripted fake.
 5. **Effort levels are three different sets.** `ultra` exists for Codex
    and Muse but not Claude Code; `none` exists only for Muse; a level
    copied from one harness's profile to another can be refused.
@@ -2684,10 +3001,23 @@ differential lockstep for the interactive core, but it is not identical:
   `requires_edition: rust` and a Python start refuses by name
   (#3126 agentctl-pi-driver).
 - Its headless workers are a different mechanism — resumable Codex, AGY,
-  and Muse structured turns driven per turn (`py/agentctl/foreign/`),
-  not the Rust wrapper's persistent Claude process. The user guide's
-  edition table says this plainly; the matrix's Headless column is the
-  Rust meaning.
+  and Muse structured turns driven per turn by a runner with a
+  presentation terminal (`py/agentctl/foreign/`, `adapter:
+  turn-runner`), not the Rust wrapper's queue, event log and control
+  socket. That matters most for Codex, since both editions now answer
+  to `--mode headless --harness codex` and they don't mean the same
+  lane: the Python one appends its own bypass flag, takes no effort, no
+  harness arguments, no `--resume` and no slot, while the Rust one
+  requires the bypass and carries all four. This edition can't run a
+  `harness-wrapper` record of any harness, Codex included. Its ordinary
+  loader refuses that adapter, so a command naming such a lane refuses
+  rather than driving it badly, and `repair` names the record class
+  instead of leaving the loader's wording to explain it. Registry-wide
+  scans, `doctor` and the session census still read those records,
+  because a scan that skipped a wrapper lane could hand its thread to
+  another lane and never show its own row. The user guide's edition
+  table and the CLI help both say this plainly; the matrix's Headless
+  column is the Rust meaning.
 - The #1934 restore work is Rust-only: Muse session capture from the
   held session directory at start/promote, the
   `doctor --repair-native-sessions` backfill, restore's partial-report
@@ -2751,11 +3081,17 @@ code does less:
    the three harnesses do three different things — Claude Code waits
    for a tool boundary unless opted in, Codex queues itself, Muse
    steers — and an unknown TUI takes no follow-up at all.
-3. The Python CLI's `start --mode headless` help names Codex and Muse
-   headless alongside the Rust headless agents, as if `--mode headless
-   --harness muse` were one feature with two editions. They are two
-   mechanisms with different contracts (see above); in the Rust
-   edition the same command refuses every harness but Claude.
+3. The Python CLI's `start --mode headless` help used to name Codex and
+   Muse headless alongside the Rust headless agents, as if `--mode
+   headless --harness muse` were one feature with two editions. They
+   are two mechanisms with different contracts (see above). This entry
+   also claimed for a while that the Rust edition refused every harness
+   but Claude, which stopped being true as Muse, Pi, Antigravity and then Codex
+   joined the wrapper; the help, the guide's edition table and the
+   Python refusals now name the turn-runner at the point where a reader
+   would otherwise assume the wrapper (#1233 headless-codex). The
+   remaining blur is the command line itself, since both editions accept
+   `--mode headless --harness codex`.
 4. Nothing before this document said the stuck-paste backstop, TUI
    approval relay, and `answer` for Muse were missing. The absence was
    discoverable only by reading adapters — which is the gap this

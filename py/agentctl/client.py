@@ -1360,18 +1360,32 @@ def _argv_session(harness: str, argv: Sequence[str]) -> str | None:
 
 
 def _argv_names_session(argv: Sequence[str], session: str) -> bool:
-    """Whether ``argv`` runs Claude Code on ``session``, as the Rust
+    """Whether ``argv`` runs a harness on ``session``, as the Rust
     wrapper's ``argv_names_session`` judges it: the session id right after
-    ``--resume``, ``-r``, ``--session-id`` or Pi's ``--session``, or joined
-    to them with ``=``.
+    ``--resume``, ``-r``, ``--session-id`` or Pi's ``--session``, joined
+    to them with ``=``, or right after Codex's ``resume`` subcommand
+    (``codex resume <id>`` and ``codex exec resume <id>``).
     """
-    return any(
-        flag in ("--resume", "-r", "--session-id", "--session") and value == session
-        for flag, value in zip(argv, argv[1:])
-    ) or any(
-        argument.startswith(prefix) and argument[len(prefix):] == session
-        for argument in argv
-        for prefix in ("--resume=", "--session-id=", "--session=")
+    return (
+        any(
+            flag in ("--resume", "-r", "--session-id", "--session") and value == session
+            for flag, value in zip(argv, argv[1:])
+        )
+        or any(
+            argument.startswith(prefix) and argument[len(prefix):] == session
+            for argument in argv
+            for prefix in ("--resume=", "--session-id=", "--session=")
+        )
+        or any(
+            words[0] == "exec" and words[1] == "resume" and words[2] == session
+            for words in zip(argv, argv[1:], argv[2:])
+        )
+        or (
+            len(argv) >= 3
+            and os.path.basename(argv[0]) in ("codex", "codex.real")
+            and argv[1] == "resume"
+            and argv[2] == session
+        )
     )
 
 

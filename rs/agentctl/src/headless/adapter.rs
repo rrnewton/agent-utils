@@ -5,7 +5,7 @@
 //! trait: launch arguments, the wire form of one queued input, translation
 //! of harness output into [`Signal`]s, control lines, and the transcript
 //! that proves an input was received. [`super::claude`] is the first
-//! implementation; [`super::muse`] is the second.
+//! implementation, and Muse, Pi, Antigravity and Codex follow it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::claude::{self, Signal};
-use super::{agy, muse, pi};
+use super::{agy, codex, muse, pi};
 
 /// What a harness transcript proves about one queued input (#2668).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,6 +151,46 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
     /// reports its session once at open (Muse) does not.
     fn init_begins_turn(&self) -> bool {
         true
+    }
+
+    /// Whether the session an [`Signal::Init`] names replaces the
+    /// recorded one. Most harnesses run the session agentctl minted, so
+    /// an init naming another proves nothing worth recording; Codex
+    /// mints its own thread on the first turn, and that thread is the
+    /// lane's session from then on.
+    fn adopts_discovered_session(&self) -> bool {
+        false
+    }
+
+    /// Whether the wrapper may write an input while a turn runs. A
+    /// per-turn subprocess takes no steering, and an input handed to
+    /// its relay mid-turn can't be recalled: a tombstone, an expiry, a
+    /// supersede and a bare interrupt's hold would all become no-ops
+    /// for the whole turn. Such lanes keep every input in the durable
+    /// queue until the turn ends, where that machinery still applies.
+    fn takes_mid_turn_input(&self) -> bool {
+        true
+    }
+
+    /// Whether the recorded session is still a placeholder agentctl
+    /// minted, not one the harness has. Only a harness that mints its
+    /// own session answers true, and only until the wrapper adopts
+    /// the real one in memory.
+    fn session_is_pending(&self) -> bool {
+        false
+    }
+
+    /// The wrapper adopted the session the harness minted, in memory
+    /// at least: the placeholder is gone whatever the record write
+    /// did, so a relaunch resumes the real session rather than an id
+    /// that never existed.
+    fn note_discovered_session(&self) {}
+
+    /// How long an idle lane may take to start an input it acknowledged,
+    /// when the harness needs more than the wrapper's default. A
+    /// per-turn subprocess whose launcher does its own setup is the case.
+    fn ack_deadline(&self) -> Option<std::time::Duration> {
+        None
     }
 
     /// A fresh caller-chosen input identifier.
@@ -311,6 +351,7 @@ pub fn adapters() -> Vec<Arc<dyn HarnessAdapter>> {
         Arc::new(muse::MuseHarness::serve()),
         Arc::new(pi::PiHarness::default()),
         Arc::new(agy::AgyHarness::default()),
+        Arc::new(codex::CodexHarness::default()),
     ]
 }
 
@@ -350,11 +391,13 @@ mod tests {
 
     #[test]
     fn the_registry_names_match_the_adapters() {
-        assert_eq!(harness_names(), ["claude", "muse", "pi", "agy"]);
+        assert_eq!(harness_names(), ["claude", "muse", "pi", "agy", "codex"]);
         assert!(adapter_for("claude").is_some());
         assert!(adapter_for("muse").is_some());
         assert!(adapter_for("pi").is_some());
-        assert!(adapter_for("codex").is_none());
+        assert!(adapter_for("codex").is_some());
+        assert!(adapter_for("agy").is_some());
+        assert!(adapter_for("a-future-harness").is_none());
     }
 
     #[test]

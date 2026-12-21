@@ -1548,6 +1548,7 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         turn_started: None,
         running_turn: None,
         current: None,
+        unsettled_turn: None,
         started_inputs: HashMap::new(),
         tools: HashMap::new(),
         approvals: Vec::new(),
@@ -1568,6 +1569,7 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         restarts: Vec::new(),
         restart_at: None,
         restart_notice: false,
+        unpersisted_session: false,
         pending_relaunch: None,
         relaunching: false,
         idle_since: Instant::now(),
@@ -6586,4 +6588,451 @@ fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
             .windows(2)
             .any(|pair| pair[0] == "--conversation" && pair[1] == native));
     }
+}
+
+/// A stand-in for the Codex exec relay (`#1233 headless-codex`): no init
+/// until the first turn mints the thread, then the relay's lines for one
+/// exec a turn. `SLOW` holds a started turn on a release file,
+/// `STARTSLOW` holds it before it starts, `FAILSTART` then fails it
+/// unstarted, and `DEAF` never acknowledges at all. It records its
+/// argv, so the test can see that the wrapper launched a pending relay.
+const FAKE_CODEX_RELAY: &str = r#"
+import json, os, sys, time
+with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+thread = os.environ.get("FAKE_CODEX_THREAD", "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2")
+def out(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+def wait_release():
+    release = os.path.join(os.path.dirname(os.environ["FAKE_CODEX_LOG"]), "release")
+    while not os.path.exists(release):
+        time.sleep(0.01)
+for line in sys.stdin:
+    instruction = json.loads(line)
+    if instruction.get("relay") == "interrupt":
+        out({"codex_relay": "control", "id": instruction["id"],
+             "error": "no codex exec process is running"})
+        continue
+    if instruction.get("relay") != "turn":
+        continue
+    turn = instruction["id"]
+    if "DEAF" in instruction["text"]:
+        while True:
+            time.sleep(0.01)
+    out({"codex_relay": "queued", "id": turn})
+    if "STARTSLOW" in instruction["text"] or "FAILSTART" in instruction["text"]:
+        wait_release()
+    if "FAILSTART" in instruction["text"]:
+        out({"codex_relay": "completed", "id": turn, "terminal": "failed",
+             "duration_ms": 5, "usage": {}, "reason": "the exec gave up starting"})
+        continue
+    out({"codex_relay": "init", "session": thread, "model": "model-a"})
+    out({"codex_relay": "started", "id": turn})
+    if "SLOW" in instruction["text"] and "STARTSLOW" not in instruction["text"]:
+        wait_release()
+    out({"codex_relay": "tool_started", "id": turn + "-i1", "tool": "Bash",
+         "summary": "cargo test", "command": "cargo test"})
+    out({"codex_relay": "tool_completed", "id": turn + "-i1", "ok": True,
+         "output": "ok\n"})
+    out({"codex_relay": "text", "text": "fake codex: " + instruction["text"]})
+    out({"codex_relay": "completed", "id": turn, "terminal": "completed",
+         "duration_ms": 5, "usage": {"input_tokens": 2, "output_tokens": 1},
+         "reason": ""})
+    if "DIE" in instruction["text"]:
+        sys.exit(3)
+"#;
+
+#[test]
+fn a_codex_turn_mints_the_thread_the_wrapper_then_owns() {
+    // #1233: a pending lane takes its first prompt with no init
+    // standing, learns the thread from that turn, persists it through
+    // the hooks before the turn settles, and reports it as its session.
+    struct RecordHooks {
+        discovered: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Hooks for RecordHooks {
+        fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn session_discovered(
+            &self,
+            session: &str,
+        ) -> std::result::Result<(), SessionPersistError> {
+            self.discovered.lock().unwrap().push(session.to_owned());
+            Ok(())
+        }
+    }
+    let mut fixture = Fixture::new("codex-echo", "normal");
+    let script = fixture.root.join("fake_codex_relay.py");
+    fs::write(&script, FAKE_CODEX_RELAY).unwrap();
+    fixture.config.command = vec![
+        "env".to_owned(),
+        format!(
+            "FAKE_CODEX_LOG={}",
+            fixture.root.join("codex.log").display()
+        ),
+        "python3".to_owned(),
+        script.display().to_string(),
+    ];
+    fixture.config.adapter = std::sync::Arc::new(crate::headless::codex::CodexHarness::new(true));
+    fixture.config.config_directory = Some(fixture.root.join("codex-home"));
+    fixture.config.approvals = false;
+    let discovered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = RecordHooks {
+        discovered: Arc::clone(&discovered),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.enqueue("m1", "hello codex", json!({}));
+    fixture.enqueue("m2", "and again", json!({}));
+    fixture.wait("both processed", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+            && fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    fixture.wait("assistant text", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("and again"))
+        })
+    });
+    assert!(fixture.has_event("tool.started", |_| true));
+    assert_eq!(
+        discovered.lock().unwrap().as_slice(),
+        ["01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2"],
+        "the thread was persisted once, not on every turn's init"
+    );
+    let status = fixture.request("status");
+    assert_eq!(
+        status["session"], "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2",
+        "{status}"
+    );
+    let argv: Vec<String> = serde_json::from_str(
+        fs::read_to_string(fixture.root.join("codex.log"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(argv.contains(&"--pending-session".to_owned()), "{argv:?}");
+    fixture.stop(handle);
+}
+
+/// A pending Codex fixture on the scripted relay, with a thread of its
+/// own: a wrapper ends the writers of its session when its harness
+/// exits, which would end a concurrent test's relay on a shared one.
+fn codex_fixture(name: &str) -> (Fixture, String) {
+    let mut fixture = Fixture::new(name, "normal");
+    let script = fixture.root.join("fake_codex_relay.py");
+    fs::write(&script, FAKE_CODEX_RELAY).unwrap();
+    let thread = claude::random_uuid().unwrap();
+    fixture.config.command = vec![
+        "env".to_owned(),
+        format!(
+            "FAKE_CODEX_LOG={}",
+            fixture.root.join("codex.log").display()
+        ),
+        format!("FAKE_CODEX_THREAD={thread}"),
+        "python3".to_owned(),
+        script.display().to_string(),
+    ];
+    fixture.config.adapter = Arc::new(crate::headless::codex::CodexHarness::new(true));
+    fixture.config.config_directory = Some(fixture.root.join("codex-home"));
+    fixture.config.approvals = false;
+    (fixture, thread)
+}
+
+/// Hooks whose record write fails transiently a set number of times.
+struct FlakySessionHooks {
+    attempts: Arc<std::sync::Mutex<Vec<String>>>,
+    failures: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Hooks for FlakySessionHooks {
+    fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+    fn session_discovered(&self, session: &str) -> std::result::Result<(), SessionPersistError> {
+        self.attempts.lock().unwrap().push(session.to_owned());
+        let mut failures = self.failures.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(SessionPersistError::Transient(
+                "lock the record: busy".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn relay_argv(fixture: &Fixture) -> Vec<Vec<String>> {
+    fs::read_to_string(fixture.root.join("codex.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|row| serde_json::from_str(row).ok())
+        .collect()
+}
+
+#[test]
+fn a_failed_thread_persist_keeps_the_real_thread_across_restarts() {
+    // #1233 review: the record write fails on the first init and again
+    // at the harness restart, and the relaunched relay still resumes
+    // the thread Codex minted — never the placeholder, and never with
+    // its pending flag gone missing. The next init lands the write.
+    let (fixture, thread) = codex_fixture("codex-persist");
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = FlakySessionHooks {
+        attempts: Arc::clone(&attempts),
+        failures: Arc::new(std::sync::Mutex::new(2)),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.enqueue("m1", "DIE after this turn", json!({}));
+    fixture.wait("the relay restarted", || relay_argv(&fixture).len() >= 2);
+    let runs = relay_argv(&fixture);
+    assert!(
+        runs[0].contains(&"--pending-session".to_owned()),
+        "{runs:?}"
+    );
+    assert!(
+        runs[1]
+            .windows(2)
+            .any(|pair| pair[0] == "--session" && pair[1] == thread),
+        "{runs:?}"
+    );
+    assert!(
+        !runs[1].contains(&"--pending-session".to_owned()),
+        "{runs:?}"
+    );
+    assert!(
+        fixture
+            .agent_directory
+            .join(DISCOVERED_SESSION_FILE)
+            .exists(),
+        "the sidecar stands while the write is owed"
+    );
+    fixture.enqueue("m2", "and again", json!({}));
+    fixture.wait("the second turn processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    fixture.wait("the write landed", || {
+        !fixture
+            .agent_directory
+            .join(DISCOVERED_SESSION_FILE)
+            .exists()
+    });
+    assert_eq!(attempts.lock().unwrap().len(), 3, "init, launch, init");
+    assert!(attempts.lock().unwrap().iter().all(|seen| seen == &thread));
+    let status = fixture.request("status");
+    assert_eq!(status["session"], thread, "{status}");
+    assert_eq!(status["session_unpersisted"], false, "{status}");
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_wrapper_restart_adopts_the_discovered_thread_from_its_sidecar() {
+    // The write never lands in the first wrapper at all, so only the
+    // sidecar can keep the restart from minting a second conversation.
+    let (mut fixture, thread) = codex_fixture("codex-sidecar");
+    let hooks = FlakySessionHooks {
+        attempts: Arc::new(std::sync::Mutex::new(Vec::new())),
+        failures: Arc::new(std::sync::Mutex::new(usize::MAX)),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.enqueue("m1", "hello", json!({}));
+    fixture.wait("processed", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+    assert!(fixture
+        .agent_directory
+        .join(DISCOVERED_SESSION_FILE)
+        .exists());
+
+    // A fresh wrapper process in every way that matters: the record
+    // still names the placeholder, and the adapter starts pending.
+    fixture.config.adapter = Arc::new(crate::headless::codex::CodexHarness::new(true));
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = FlakySessionHooks {
+        attempts: Arc::clone(&attempts),
+        failures: Arc::new(std::sync::Mutex::new(0)),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("the relay launched again", || {
+        relay_argv(&fixture).len() >= 2
+    });
+    let runs = relay_argv(&fixture);
+    assert!(
+        runs[1]
+            .windows(2)
+            .any(|pair| pair[0] == "--session" && pair[1] == thread),
+        "{runs:?}"
+    );
+    assert!(
+        !runs[1].contains(&"--pending-session".to_owned()),
+        "{runs:?}"
+    );
+    assert_eq!(attempts.lock().unwrap().as_slice(), [thread.as_str()]);
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_busy_codex_lane_keeps_urgent_work_in_the_durable_queue() {
+    // #1233 review: nothing is written mid-turn, so a tombstone during
+    // a long turn still cancels the urgent item it names. Handed to
+    // the relay at the turn's start, that item couldn't have been
+    // recalled by a cancel, a TTL, a supersede or an interrupt hold.
+    let (fixture, _thread) = codex_fixture("codex-queue");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "SLOW turn", json!({}));
+    fixture.wait("the turn started", || {
+        fixture.has_event("turn.started", |_| true)
+    });
+    fixture.enqueue(
+        "m2",
+        "cancel me",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    // The wake has had its scan; the item is still the queue's.
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Pending));
+    queue::cancel(&fixture.queue(), "m2", "test tombstone").unwrap();
+    fixture.enqueue("m3", "after the turn", json!({}));
+    fs::write(fixture.root.join("release"), "").unwrap();
+    fixture.wait("the later turn processed", || {
+        fixture.state("m3") == Some(queue::MessageState::Processed)
+    });
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Cancelled));
+    assert!(
+        !fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cancel me"))
+        }),
+        "the cancelled item never reached the harness"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn the_ack_deadline_does_not_reopen_mid_turn_delivery() {
+    // #1233 review: the deadline files a still-starting exec's input
+    // failed while `busy` is false and `current` empties, which used
+    // to reopen the gate and hand the next input to a relay that
+    // already had a turn running. Urgent work stays the queue's
+    // until that turn's result, so its tombstone still cancels it.
+    let (mut fixture, _thread) = codex_fixture("codex-unsettled");
+    // Generous: the held exec meets any deadline, while the turn
+    // behind it must start inside the same one on a hot host.
+    fixture.config.ack_deadline = Duration::from_secs(2);
+    let handle = fixture.start();
+    fixture.enqueue("m1", "STARTSLOW turn", json!({}));
+    fixture.wait("the deadline filed it", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue(
+        "m2",
+        "cancel me",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    // A status round trip runs after the wake's delivery scan, so
+    // the pending state below is the scan's verdict, not a race.
+    let status = fixture.request("status");
+    assert!(
+        status["unsettled_turn"]
+            .as_str()
+            .is_some_and(|turn| !turn.is_empty()),
+        "{status}"
+    );
+    assert_eq!(status["busy"], false, "{status}");
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Pending));
+    queue::cancel(&fixture.queue(), "m2", "test tombstone").unwrap();
+    fixture.enqueue("m3", "after the turn", json!({}));
+    fs::write(fixture.root.join("release"), "").unwrap();
+    fixture.wait("the later turn processed", || {
+        fixture.state("m3") == Some(queue::MessageState::Processed)
+    });
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Cancelled));
+    assert!(
+        !fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("cancel me"))
+        }),
+        "the cancelled item never reached the harness"
+    );
+    assert_eq!(fixture.request("status")["unsettled_turn"], Value::Null);
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_unsettled_turn_that_fails_before_starting_reopens_delivery() {
+    // The other shape of the same window: the exec never starts, so
+    // its result arrives while the wrapper is idle with nothing
+    // current. That result is real rather than stale — it's what
+    // releases the queue — and it files nothing a second time.
+    let (mut fixture, _thread) = codex_fixture("codex-unsettled-fails");
+    fixture.config.ack_deadline = Duration::from_secs(2);
+    let handle = fixture.start();
+    fixture.enqueue("m1", "FAILSTART turn", json!({}));
+    fixture.wait("the deadline filed it", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue("m2", "after the failure", json!({}));
+    let status = fixture.request("status");
+    assert!(status["unsettled_turn"].is_string(), "{status}");
+    assert_eq!(fixture.state("m2"), Some(queue::MessageState::Pending));
+    fs::write(fixture.root.join("release"), "").unwrap();
+    fixture.wait("the later turn processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    assert!(
+        fixture.has_event("turn.completed", |data| data["before_start"] == true),
+        "the failed start was logged: {:?}",
+        fixture.kinds()
+    );
+    assert!(
+        !fixture.has_event("error", |data| data["class"] == "stale_turn_completion"),
+        "the unsettled result wasn't stale"
+    );
+    assert_eq!(fixture.state("m1"), Some(queue::MessageState::Failed));
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_relay_that_never_acknowledges_is_ended_by_the_deadline() {
+    // No queued line means no turn anybody proved, so there's no
+    // result to hold delivery for: the harness ends, restarts clean,
+    // and the next input runs there.
+    let (mut fixture, _thread) = codex_fixture("codex-deaf");
+    // The fresh relay is a new interpreter, so its first turn gets
+    // real startup room inside the same deadline.
+    fixture.config.ack_deadline = Duration::from_secs(5);
+    let handle = fixture.start();
+    fixture.enqueue("m1", "DEAF turn", json!({}));
+    fixture.wait("the deadline filed it", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    fixture.enqueue("m2", "on the fresh relay", json!({}));
+    fixture.wait("the later turn processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    assert!(
+        relay_argv(&fixture).len() >= 2,
+        "a fresh relay launched: {:?}",
+        relay_argv(&fixture)
+    );
+    fixture.stop(handle);
 }

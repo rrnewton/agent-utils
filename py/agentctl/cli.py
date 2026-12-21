@@ -440,11 +440,11 @@ def parser() -> argparse.ArgumentParser:
              "harness, variables that must be present and nonempty at launch (a profile's own required_env list adds "
              "more); any launch missing one is refused, naming the variable and a profile that sets it")
     start.add_argument("--mode", choices=("interactive", "headless"), default=None,
-        help="interactive keeps a native TUI; headless runs resumable structured turns (default: interactive)")
+        help="interactive keeps a native TUI; headless runs this edition's turn-runner (adapter=turn-runner) over resumable structured turns, not the Rust harness-wrapper whose Claude/Codex/Muse/Pi/Antigravity records this edition can't run (default: interactive)")
     start.add_argument("--backend", choices=("herdr", "tmux"), default="herdr",
         help="terminal host; interactive requires Herdr (default: herdr)")
     start.add_argument("--harness", default=None, metavar="KIND",
-        help="native harness: codex/claude/muse interactive, codex/agy/muse headless (default: codex)")
+        help="native harness: codex/claude/muse interactive, codex/agy/muse headless turn-runner; headless Codex/agy/Muse here aren't the Rust wrapper's lanes (default: codex)")
     start.add_argument("--model", metavar="MODEL", help="native model name; omission preserves the harness default")
     start.add_argument("--reasoning-effort", "--effort", dest="reasoning_effort", metavar="EFFORT",
         help="structured harness effort (alias: --effort); use the profile or this option, never a duplicate raw argument")
@@ -942,7 +942,8 @@ def parser() -> argparse.ArgumentParser:
         ("repair", "Recreate a live headless turn-runner worker's terminal presentation. "
          "Repair of a headless harness-wrapper record, which recreates its proven-dead "
          "console viewer, is implemented only by the Rust edition; this edition refuses "
-         "that record class by name."),
+         "that record class by name, a wrapper Codex lane included, though its scans, "
+         "doctor and session census still read one."),
     ):
         command(name, purpose, f"agentctl {name} reviewer", named=True)
     goal = command("goal", "Inspect or set an interactive agent's goal (native /goal and "

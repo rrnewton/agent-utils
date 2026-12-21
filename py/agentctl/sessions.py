@@ -31,6 +31,15 @@ from agentctl.subagents import (
     _spec_native_session, resolve_purpose, validated_purpose,
 )
 
+# Both editions accept --mode headless --harness codex and they don't mean
+# the same lane (#1233 headless-codex), so the refusals a caller meets when
+# they wanted the wrapper say which mechanism answered them.
+_TURN_RUNNER_BOUNDARY = (
+    "; this edition's headless mode is the turn-runner (adapter=turn-runner), "
+    "not the Rust harness-wrapper, whose Claude/Codex/Muse/Pi/Antigravity records it "
+    "can't run"
+)
+
 
 class Sessions(ManagedAgents):
     """Route all public operations through one generation-locked session record."""
@@ -129,14 +138,18 @@ class Sessions(ManagedAgents):
         if slot is not None:
             raise AgentDeliveryError(
                 "--slot for a headless lane needs the Rust edition (#3328 headless-slot-box): "
-                "this edition's headless mode is the turn-runner, which has no wrapper to box "
+                "this edition's headless mode is the turn-runner (adapter=turn-runner, its "
+                "Codex included), which has no wrapper to box "
                 "a harness child for. Its interactive Herdr sessions take a slot here"
             )
         if mode != "headless" or backend not in ("herdr", "tmux") or harness not in ("codex", "agy", "muse"):
-            raise AgentDeliveryError("headless sessions support codex/agy/muse with herdr/tmux")
+            raise AgentDeliveryError(
+                "headless sessions support codex/agy/muse with herdr/tmux"
+                + _TURN_RUNNER_BOUNDARY)
         if resume is not None or workspace_id is not None or environment:
             raise AgentDeliveryError(
                 "headless start does not accept resume, workspace-id, or environment"
+                + _TURN_RUNNER_BOUNDARY
             )
         if isinstance(harness_args, (str, bytes)) or any(
             not isinstance(item, str) or not item or "\0" in item
@@ -144,10 +157,13 @@ class Sessions(ManagedAgents):
         ):
             raise AgentDeliveryError("headless harness arguments must be nonempty and contain no NUL")
         if harness != "muse" and harness_args:
-            raise AgentDeliveryError("headless harness arguments currently apply only to Muse")
+            raise AgentDeliveryError(
+                "headless harness arguments currently apply only to Muse"
+                + _TURN_RUNNER_BOUNDARY)
         if harness != "muse" and reasoning_effort is not None:
             raise AgentDeliveryError(
                 f"headless {harness} does not support reasoning_effort"
+                + _TURN_RUNNER_BOUNDARY
             )
         if harness == "muse":
             validate_structured_harness_argument_conflicts(
@@ -499,7 +515,10 @@ class Sessions(ManagedAgents):
             raise AgentDeliveryError(
                 "repair of a headless harness-wrapper record is implemented only by the "
                 "Rust edition of agentctl; run it with the Rust agentctl "
-                "(for example DAGRUN_ENGINE=rust)")
+                "(for example DAGRUN_ENGINE=rust). This edition's headless mode is "
+                "the turn-runner (adapter=turn-runner), its Codex included, and its "
+                "loader refuses a wrapper record to any command that names one; "
+                "registry scans, doctor and the session census still read them")
 
     def runtime_operation(self, name: str, action: str, **options: object) -> dict[str, object]:
         """Run a headless capability under the same canonical lifecycle lock."""

@@ -477,10 +477,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // The session this bind belongs to, read before the wait: a
         // turnover can switch it while a transfer sits behind a busy
         // registry lock, and that bind must note nothing (#3328).
+        // A pending Codex lane names no thread yet, and the one its
+        // first turn mints is this same bind's lane, so only a real
+        // session fences the note.
         let session = self
             .load(name)
             .ok()
-            .and_then(|record| record.headless_session().ok());
+            .and_then(|record| record.recorded_headless_session().map(str::to_owned));
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut asked_early = false;
         let started = Instant::now();

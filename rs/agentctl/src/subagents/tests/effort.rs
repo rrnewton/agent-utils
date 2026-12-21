@@ -255,7 +255,7 @@ fn headless_start_refuses_an_unsupported_effort() {
 
 #[test]
 fn headless_start_refuses_a_harness_with_no_adapter_naming_the_matrix() {
-    // #1879 E: Codex has no headless adapter; the refusal names the matrix
+    // #1879 E: a future harness has no headless adapter; the refusal names the matrix
     // row and changes nothing. Muse has one and is accepted.
     let fixture = Fixture::new();
     let manager = fixture.manager();
@@ -264,7 +264,7 @@ fn headless_start_refuses_a_harness_with_no_adapter_naming_the_matrix() {
             "lead",
             &fixture.root,
             HeadlessStart {
-                harness: "codex".to_owned(),
+                harness: "a-future-harness".to_owned(),
                 reasoning_effort: Some("high".to_owned()),
                 launch: false,
                 ..HeadlessStart::default()
@@ -416,4 +416,144 @@ fn overrides_survive_a_profile_refresh_and_status_agrees() {
     assert_eq!(status["effective_effort"], "low");
     assert_eq!(status["declared_model"], "claude-override-3");
     assert_eq!(status["model_override"], "claude-override-3");
+}
+
+#[test]
+fn a_headless_codex_start_is_pending_and_approvals_refuse_it() {
+    // #1233 headless-codex: a fresh lane's session is only a
+    // placeholder until Codex names its thread, so no census counts it;
+    // a launch without the bypass, or one asking for approvals or
+    // trust, refuses before any record stands.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let bypass = "--dangerously-bypass-approvals-and-sandbox".to_owned();
+    for (name, arguments) in [
+        ("no-bypass", Vec::new()),
+        ("trusting", vec![bypass.clone(), "--trust".to_owned()]),
+        (
+            "asking",
+            vec![bypass.clone(), "-a".to_owned(), "on-request".to_owned()],
+        ),
+        // The rendered exec is judged, so a bypass another option
+        // consumes as its value is no bypass (#1233 review), and an
+        // attached short approval option refuses by name.
+        ("eaten", vec!["--color".to_owned(), "--yolo".to_owned()]),
+        ("attached", vec![bypass.clone(), "-aon-request".to_owned()]),
+    ] {
+        let error = manager
+            .start_headless(
+                name,
+                &fixture.root,
+                HeadlessStart {
+                    harness: "codex".to_owned(),
+                    arguments,
+                    reasoning_effort: Some("high".to_owned()),
+                    launch: false,
+                    ..HeadlessStart::default()
+                },
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("bypass") || error.contains("approvals") || error.contains("trust"),
+            "{name}: {error}"
+        );
+        assert!(manager.load(name).is_err(), "{name} changed state");
+    }
+    manager
+        .start_headless(
+            "cx",
+            &fixture.root,
+            HeadlessStart {
+                harness: "codex".to_owned(),
+                arguments: vec![bypass],
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    let record = manager.load("cx").unwrap();
+    assert!(record.headless_session_pending());
+    assert!(record.headless_session().is_ok());
+    assert_eq!(record.recorded_headless_session(), None);
+    let status = manager
+        .headless_status_record_showing(&record, false, false)
+        .unwrap();
+    assert_eq!(status["session"], Value::Null, "{status}");
+    assert_eq!(status["session_pending"], true, "{status}");
+    // The control socket names the placeholder so identity checks can
+    // agree on the lane; status and doctor don't print it anywhere.
+    super::headless::serve_fake_wrapper(
+        &manager.directory("cx").unwrap(),
+        json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+               "session": record.headless_session().unwrap(),
+               "session_pending": true, "session_unpersisted": false,
+               "wrapper_pid": 4242, "running_turn": null}),
+    );
+    let status = manager
+        .headless_status_record_showing(&record, false, false)
+        .unwrap();
+    assert_eq!(status["wrapper"]["session"], Value::Null, "{status}");
+    assert_eq!(status["wrapper"]["session_pending"], true, "{status}");
+    let (findings, detail) = manager.headless_doctor_findings(&record, None);
+    assert_eq!(detail["session"], Value::Null, "{detail}");
+    assert_eq!(detail["session_pending"], true, "{detail}");
+    assert_eq!(detail["wrapper"]["session"], Value::Null, "{detail}");
+    assert!(
+        !findings.contains(&"headless-session-missing")
+            && !findings.contains(&"wrapper-session-mismatch"),
+        "{findings:?} {detail}"
+    );
+
+    // An unpersisted answer must name the sidecar's thread where a
+    // sidecar stands (#1233 review), not any UUID a socket offers,
+    // and the blocked message that follows names no placeholder.
+    let placeholder = record.headless_session().unwrap();
+    let thread = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2";
+    let stranger = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd3";
+    let directory = fixture.root.join("blocked-lane");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join(crate::headless::wrapper::DISCOVERED_SESSION_FILE),
+        json!({"schema": "agentctl-headless-discovered-session/v1",
+               "pending_session": placeholder, "session": thread})
+        .to_string(),
+    )
+    .unwrap();
+    let answer = |session: &str| {
+        json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+               "session": session, "session_pending": false,
+               "session_unpersisted": true, "wrapper_pid": 4242,
+               "running_turn": null})
+    };
+    assert!(super::headless::wrapper_serves_record(
+        &record,
+        &directory,
+        &answer(thread)
+    ));
+    assert!(!super::headless::wrapper_serves_record(
+        &record,
+        &directory,
+        &answer(stranger)
+    ));
+    // No sidecar is the wrapper's memory alone, which still counts.
+    let bare = fixture.root.join("bare-lane");
+    std::fs::create_dir_all(&bare).unwrap();
+    assert!(super::headless::wrapper_serves_record(
+        &record,
+        &bare,
+        &answer(thread)
+    ));
+    super::headless::serve_fake_wrapper(&directory, answer(stranger));
+    let super::headless::WrapperState::Blocked(message) =
+        super::headless::wrapper_state_at(&record, &directory)
+    else {
+        panic!("a stranger's thread didn't block");
+    };
+    assert!(message.contains("pending session"), "{message}");
+    assert!(
+        !message.contains(&placeholder),
+        "the placeholder isn't a conversation: {message}"
+    );
 }

@@ -9651,7 +9651,10 @@ pub(crate) fn slot_shell_command_request(
 /// is cgroup-only too, for a different reason: the box doesn't share
 /// `~/.pi`, so its sessions would sit read-only or in a private home
 /// layer the wrapper outside the box can't read, and resume and
-/// delivery recovery both read those sessions.
+/// delivery recovery both read those sessions. Codex shares Claude's
+/// launcher failure (#1233 headless-codex), and its relay would hide it
+/// better than either: the relay runs fine in a namespace, so the
+/// wrapper would bind the owner and look alive while every turn died.
 pub(crate) fn resolve_headless_box_isolation(
     harness: &str,
     effective: &str,
@@ -9664,6 +9667,15 @@ pub(crate) fn resolve_headless_box_isolation(
              its native binary performs the seteuid step a user namespace refuses, so the \
              harness would die on every spawn. Use --slot-isolation cgroup, which gives it \
              the slot, its limits and its build cache with no file-system view",
+        ));
+    }
+    if effective == "userns" && harness == "codex" {
+        return Err(fail(
+            "a headless Codex lane can't run under userns slot isolation (#1233 \
+             headless-codex): its launcher performs the seteuid step a user namespace \
+             refuses, and the relay that boxes fine would hide that behind a wrapper that \
+             looks alive while every turn died. Use --slot-isolation cgroup, which gives \
+             it the slot, its limits and its build cache with no file-system view",
         ));
     }
     if effective == "userns" && harness == "pi" {
@@ -9691,6 +9703,8 @@ pub(crate) fn resolve_headless_box_isolation(
         } else if harness == "pi" {
             "Pi needs ~/.pi shared for its sessions, which a user namespace doesn't do, so \
              use --slot-isolation cgroup"
+        } else if harness == "codex" {
+            "Codex can't enter a user namespace either, so use --slot-isolation cgroup"
         } else {
             "Use --slot-isolation userns for the confined view, or cgroup for limits only"
         }

@@ -1240,3 +1240,95 @@ def test_a_slotted_wrapper_record_refuses_before_any_slot_judgement(
     with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
         manager.revive("worker")
     assert path.read_bytes() == before
+
+
+def test_a_codex_wrapper_lane_is_scanned_but_never_run_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1233 headless-codex: both editions answer to --mode headless
+    # --harness codex, so the boundary has to hold in the refusals. The
+    # census still sees the Rust lane's thread, while a command naming
+    # it refuses at load and a turn-runner start that wanted the
+    # wrapper's effort says which mechanism answered it.
+    from agentctl.errors import AgentDeliveryError
+    from agentctl.sessions import Sessions
+    from agentctl.subagents import AgentRecord, _recorded_session_selectors
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    document.update({
+        "adapter": "harness-wrapper", "mode": "headless", "backend": "none",
+        "harness": "codex",
+        "headless": {"schema": "agentctl-headless/v1", "harness": "codex",
+                     "session": _X},
+    })
+    path.write_text(json.dumps(document))
+    before = path.read_bytes()
+
+    scanned = AgentRecord._load_for_scan(path, "worker")
+    assert _recorded_session_selectors(scanned) == [("headless.session", _X)]
+    with pytest.raises(AgentDeliveryError, match="unsupported runtime adapter"):
+        manager.status("worker")
+
+    sessions = Sessions(manager.client, manager.registry)
+    with pytest.raises(AgentDeliveryError) as repair:
+        sessions.runtime_operation("worker", "repair")
+    assert "harness-wrapper record" in str(repair.value)
+    assert "adapter=turn-runner" in str(repair.value)
+    assert "session census still read them" in str(repair.value)
+    with pytest.raises(AgentDeliveryError) as start:
+        sessions.start_session(
+            "other", cwd=str(tmp_path), mode="headless", harness="codex",
+            reasoning_effort="high")
+    assert "does not support reasoning_effort" in str(start.value)
+    assert "not the Rust harness-wrapper" in str(start.value)
+    assert path.read_bytes() == before
+
+
+def test_a_pending_codex_placeholder_counts_for_nothing_here(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1233 review: Codex hasn't named its thread yet, so the spec's
+    # session is a placeholder. The census doesn't bind it, the
+    # native-session mirror doesn't persist it, and doctor names the
+    # lane pending rather than printing an id no rollout answers to.
+    from agentctl.profiles import permission_bypass_flag
+    from agentctl.subagents import (
+        AgentRecord,
+        _headless_session,
+        _recorded_session_selectors,
+        _session_bindings,
+    )
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    path = _null_recorded_session(manager)
+    document = json.loads(path.read_text())
+    document.update({
+        "adapter": "harness-wrapper", "mode": "headless", "backend": "none",
+        "harness": "codex",
+        "headless": {"schema": "agentctl-headless/v1", "harness": "codex",
+                     "session": _X, "session_pending": True},
+    })
+    path.write_text(json.dumps(document))
+
+    scanned = AgentRecord._load_for_scan(path, "worker")
+    assert _headless_session(scanned) is None
+    assert _recorded_session_selectors(scanned) == []
+    assert _session_bindings(scanned) == []
+    assert _mirror_headless_native_session(scanned) is False
+    assert scanned.native_session is None
+    findings, detail = manager._headless_doctor_findings(scanned, None)
+    assert detail["session"] is None
+    assert detail["session_pending"] is True
+    assert "headless-session-missing" not in findings
+
+    # The bypass is judged on the rendered exec in both editions: a
+    # flag another option consumes as its value isn't one.
+    assert permission_bypass_flag("codex", ["--yolo"]) is None
+    assert permission_bypass_flag("codex", ["-mmodel-a", "--yolo"]) is None
+    for missing in (["--color", "--yolo"], ["--model", "--yolo"],
+                    ["--", "--yolo"], ["--yolo=false"]):
+        assert permission_bypass_flag("codex", missing) is not None, missing

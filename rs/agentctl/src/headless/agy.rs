@@ -193,6 +193,15 @@ impl HarnessAdapter for AgyHarness {
         true
     }
 
+    fn takes_mid_turn_input(&self) -> bool {
+        // Serial delivery already bars it; saying so here keeps a
+        // caller that only asks this question from steering a
+        // positional stream. The wrapper still judges the serial
+        // stream first on a deadline, because its late result
+        // can't be matched to an input at all.
+        false
+    }
+
     fn supports_interrupt(&self) -> bool {
         false
     }

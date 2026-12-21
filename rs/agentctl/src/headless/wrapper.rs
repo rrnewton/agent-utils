@@ -24,7 +24,10 @@
 //! owner, peer, then watcher, carries bounded live backlog in one combined input, a
 //! special item always goes alone, and the #2590 fairness backstop keeps its precedence
 //! ([`selection`]); an idle batch keeps owner items first, then that urgent rank, normal,
-//! and low.
+//! and low. A harness that takes no mid-turn input (a per-turn subprocess) gets nothing
+//! while a turn runs at all, however urgent: an input its relay held couldn't be
+//! cancelled, expired, superseded or held by a bare interrupt, so the durable queue
+//! keeps it until the boundary, where that machinery still applies.
 //!
 //! On start, before draining, an `inflight/` item with `paste_started_at` is looked up in the
 //! harness transcript; one the model received moves to `processed/` (`recovered: transcript`),
@@ -86,6 +89,19 @@ pub const HARNESS_FILE: &str = "harness.json";
 /// journal the unit's own user may not be able to read, so stderr alone is
 /// no log at all. A start that passes every guard clears it.
 pub const REFUSAL_FILE: &str = "headless-refusal.json";
+/// File holding a session the harness minted whose record write hasn't
+/// landed yet (#1233 headless-codex), with the placeholder it replaces.
+/// The wrapper holds the real session in memory either way; this copy is
+/// what keeps a wrapper restart inside that window from minting a second
+/// conversation and silently dropping the first.
+pub const DISCOVERED_SESSION_FILE: &str = "headless-discovered-session.json";
+/// How long [`terminate_group`] gives a harness group after SIGTERM
+/// before SIGKILL. A relay inside that group ends a child of its own
+/// inside a strictly shorter grace (the Codex relay asserts the
+/// relation at compile time), because a relay killed at the same
+/// instant it meant to kill a per-turn subprocess leaves that
+/// subprocess's own children behind.
+pub(super) const HARNESS_TERM_GRACE: Duration = Duration::from_secs(5);
 
 /// How the wrapper runs one agent.
 #[derive(Clone, Debug)]
@@ -193,6 +209,32 @@ pub trait Hooks {
     /// restart/stop decision. The default does nothing; tests block here to act while
     /// exit handling is provably in progress (#2695).
     fn harness_exit_gate(&self) {}
+    /// The harness named the session it minted itself, for an adapter
+    /// that adopts one (#1233 headless-codex): persist it to the record
+    /// before the turn settles. The wrapper already holds the session
+    /// in memory and on disk beside the record, so a transient error
+    /// only owes a retry; a record naming another real session is a
+    /// mismatch, and the turn doesn't run on either.
+    fn session_discovered(&self, _session: &str) -> std::result::Result<(), SessionPersistError> {
+        Ok(())
+    }
+}
+
+/// Why a discovered session didn't reach the record.
+#[derive(Debug)]
+pub enum SessionPersistError {
+    /// The record couldn't be locked, loaded or saved: retry on the
+    /// next init and the next launch.
+    Transient(String),
+    /// The record already names a different real session. Two
+    /// conversations can't both be this lane, so nothing retries.
+    Mismatch(String),
+}
+
+impl From<String> for SessionPersistError {
+    fn from(message: String) -> Self {
+        Self::Transient(message)
+    }
 }
 
 /// Hooks that record nothing.
@@ -925,6 +967,15 @@ struct Wrapper {
     /// targeted a turn that was not running.
     running_turn: Option<String>,
     current: Option<Written>,
+    /// Harness input id of a turn the acknowledgement deadline filed
+    /// failed while a relay that takes no mid-turn input still held
+    /// it (#1233 review). Filing it empties `current` while `busy`
+    /// is still false, so without this the delivery gate reopened
+    /// and the next input went into a relay that already had a turn
+    /// running, beyond cancel, TTL, supersede and the interrupt
+    /// hold again. The turn's own result clears it, and so does the
+    /// harness exiting; both relays name the id in every result.
+    unsettled_turn: Option<String>,
     started_inputs: HashMap<String, String>,
     tools: HashMap<String, ToolCall>,
     /// Permission prompts waiting for the owner, oldest first.
@@ -956,6 +1007,11 @@ struct Wrapper {
     restart_at: Option<Instant>,
     /// The harness died inside a turn: tell the agent once the next harness runs.
     restart_notice: bool,
+    /// The harness minted `config.session` and the record hasn't taken
+    /// it yet (#1233): every init and every launch retries the write,
+    /// and a sidecar beside the record carries it across a wrapper
+    /// restart meanwhile.
+    unpersisted_session: bool,
     /// Declared arguments waiting for a turn-boundary relaunch (#1396).
     pending_relaunch: Option<Vec<String>>,
     /// A relaunch termination is in flight: the exit restarts at once.
@@ -1037,7 +1093,38 @@ impl Wrapper {
         Ok(())
     }
 
+    /// Retry the record write for a discovered session the record
+    /// hasn't taken yet. Answers a mismatch by name; a transient
+    /// failure is logged and stays owed, because the wrapper and its
+    /// sidecar already hold the real session.
+    fn retry_discovered_session(&mut self, hooks: &dyn Hooks) -> Result<Option<String>> {
+        if !self.unpersisted_session {
+            return Ok(None);
+        }
+        match hooks.session_discovered(&self.config.session) {
+            Ok(()) => {
+                self.unpersisted_session = false;
+                let _ =
+                    std::fs::remove_file(self.config.agent_directory.join(DISCOVERED_SESSION_FILE));
+                Ok(None)
+            }
+            Err(SessionPersistError::Transient(message)) => {
+                self.emit(
+                    "error",
+                    None,
+                    json!({"class": "record_session_identity",
+                           "session": self.config.session, "message": message}),
+                )?;
+                Ok(None)
+            }
+            Err(SessionPersistError::Mismatch(message)) => Ok(Some(message)),
+        }
+    }
+
     fn spawn_harness(&mut self, hooks: &dyn Hooks) -> Result<()> {
+        if let Some(message) = self.retry_discovered_session(hooks)? {
+            return Err(fail(message));
+        }
         let transcript_exists = self.config.transcript().is_some_and(|path| path.is_file());
         let (session, resume) = self
             .config
@@ -1619,6 +1706,16 @@ impl Wrapper {
             || (self.busy && self.config.adapter.serial_turns())
             || self.stopping.is_some()
             || self.held
+            // A per-turn subprocess takes no steering, and an input
+            // handed to its relay mid-turn can't be recalled (#1233
+            // review): cancel, TTL, supersede and a bare interrupt's
+            // 30 s hold all live in the durable queue, so the input
+            // stays there until the turn ends.
+            || (self.busy && !self.config.adapter.takes_mid_turn_input())
+            // The same gate after the acknowledgement deadline filed
+            // a still-starting exec's input failed: the relay holds
+            // that turn until its result, whatever the queue says.
+            || self.unsettled_turn.is_some()
             // An unanswered interrupt decides what may run next
             // (#3091): its follow-up is queued but must not reach
             // the harness before a refusal can cancel it.
@@ -2194,14 +2291,20 @@ impl Wrapper {
     /// (#3091): another turn's while one runs, or any completion
     /// while idle — a duplicate or an unnamed one used to emit
     /// `turn.completed`, bump the fairness boundary and raise a
-    /// fresh failure for a turn that never ran. The one idle shape
-    /// that is real names the written input itself: its turn failed
+    /// fresh failure for a turn that never ran. Two idle shapes are
+    /// real. One names the written input itself: its turn failed
     /// before it started, and the caller files that input at once.
+    /// The other names the unsettled turn the acknowledgement
+    /// deadline already filed (#1233 review): its exec finally
+    /// settled, and that result is what reopens delivery.
     fn completion_is_stale(&self, turn_id: &Option<String>, subtype: &str) -> bool {
         if matches!((&self.running_turn, turn_id),
             (Some(running), Some(ended)) if running != ended)
         {
             return true;
+        }
+        if turn_id.is_some() && turn_id == &self.unsettled_turn {
+            return false;
         }
         !self.busy
             && !(subtype != "success"
@@ -2234,6 +2337,18 @@ impl Wrapper {
             });
         }
         for signal in signals {
+            // The unsettled exec's result settles it in every shape
+            // (#1233 review): failed before it started, started late
+            // and finished as the running turn, or stray beside one.
+            // Cleared before the match below, so no branch can leave
+            // delivery blocked on a process that has ended.
+            let settled_unsettled = matches!(&signal,
+                Signal::Result { turn_id: Some(turn), .. }
+                    if self.unsettled_turn.as_deref() == Some(turn.as_str()));
+            if settled_unsettled {
+                self.unsettled_turn = None;
+                self.rescan = true;
+            }
             let causation = self.turn_causation.clone();
             let causation = causation.as_deref();
             match signal {
@@ -2257,6 +2372,70 @@ impl Wrapper {
                         .adapter
                         .record_init_session(&session)
                         .map_err(|error| io_fail("bind harness conversation", error))?;
+                    // A harness that mints its own session names it here
+                    // (#1233). The wrapper adopts a pending lane's real
+                    // thread in memory before anything else reads the
+                    // turn, sidecar first and record second, so a record
+                    // that can't be written now still leaves every
+                    // relaunch resuming the thread instead of the
+                    // placeholder; the write retries on each init. An
+                    // established lane naming another thread is a
+                    // mismatch, and its turn doesn't run: the relay
+                    // ends such an exec itself, and this is the backstop
+                    // for a relay that didn't.
+                    let mut mismatch = None;
+                    if self.config.adapter.adopts_discovered_session()
+                        && !session.is_empty()
+                        && self.config.adapter.valid_session_id(&session)
+                    {
+                        if session != self.config.session {
+                            if self.config.adapter.session_is_pending() {
+                                let placeholder = self.config.session.clone();
+                                self.config.session = session.clone();
+                                self.config.adapter.note_discovered_session();
+                                self.writer.set_session(Some(session.clone()));
+                                self.unpersisted_session = true;
+                                let sidecar = json!({
+                                    "schema": "agentctl-headless-discovered-session/v1",
+                                    "pending_session": placeholder,
+                                    "session": session,
+                                });
+                                if let Err(error) = atomic_json(
+                                    &self.config.agent_directory.join(DISCOVERED_SESSION_FILE),
+                                    &sidecar,
+                                ) {
+                                    self.emit(
+                                        "error",
+                                        None,
+                                        json!({"class": "record_session_identity",
+                                               "session": session,
+                                               "message": format!("the discovered session could not be kept beside the record: {error}")}),
+                                    )?;
+                                }
+                            } else {
+                                mismatch = Some(format!(
+                                    "the harness started session {session}, not this lane's session {}; the turn was ended rather than run on a conversation the record doesn't name",
+                                    self.config.session
+                                ));
+                            }
+                        }
+                        if mismatch.is_none() {
+                            mismatch = self.retry_discovered_session(hooks)?;
+                        }
+                    }
+                    if let Some(message) = mismatch {
+                        self.emit(
+                            "error",
+                            None,
+                            json!({"class": "record_session_identity",
+                                   "session": session, "message": message}),
+                        )?;
+                        if let Some(harness) = self.harness.as_mut() {
+                            drop(harness.input.take());
+                            terminate_group(&mut harness.child);
+                        }
+                        continue;
+                    }
                     let first = self
                         .harness
                         .as_mut()
@@ -2390,7 +2569,12 @@ impl Wrapper {
                 }
                 Signal::Result {
                     turn_id, subtype, ..
-                } if self.completion_is_stale(&turn_id, &subtype) => {
+                } if self.completion_is_stale(&turn_id, &subtype)
+                    // The unsettled turn was cleared above, so the
+                    // guard re-judging it here would call its own
+                    // result stale; beside a running turn it still is.
+                    && (self.busy || !settled_unsettled) =>
+                {
                     // Another turn's completion, and any completion
                     // while idle, ends nothing here (#3091 review).
                     // Clearing on one made a turn that was still
@@ -2425,13 +2609,20 @@ impl Wrapper {
                     // filed it as possibly submitted, minutes later
                     // and with the wrong words. File it now, and log
                     // the failed turn doctor and the watcher read,
-                    // without a fairness boundary no turn earned.
+                    // without a fairness boundary no turn earned. An
+                    // unsettled turn was filed by the deadline
+                    // already, so its result files nothing again —
+                    // and never a `current` that isn't this turn.
                     let reason = failure
                         .as_ref()
                         .map(|failure| failure.message.clone())
                         .filter(|message| !message.is_empty())
                         .unwrap_or_else(|| format!("the turn ended {subtype} before it started"));
-                    let queue_id = self.fail_current(&reason)?;
+                    let queue_id = if settled_unsettled {
+                        None
+                    } else {
+                        self.fail_current(&reason)?
+                    };
                     let mut completed = json!({"outcome": "error", "subtype": subtype,
                         "usage": usage, "duration_ms": duration_ms, "turn_id": turn_id,
                         "before_start": true});
@@ -2745,10 +2936,13 @@ impl Wrapper {
                 "turn": self.writer.turn(),
                 "generation": self.writer.generation(),
                 "session": self.config.session,
+                "session_pending": self.config.adapter.session_is_pending(),
+                "session_unpersisted": self.unpersisted_session,
                 "wrapper_pid": std::process::id(),
                 "harness_pid": self.harness.as_ref().map(|harness| harness.child.id()),
                 "current": self.current.as_ref().map(|current| current.queue_id.clone()),
                 "running_turn": self.running_turn,
+                "unsettled_turn": self.unsettled_turn,
                 "last_seq": self.writer.next_seq().saturating_sub(1),
                 "stopping": self.stopping,
                 "held": self.held,
@@ -2776,10 +2970,16 @@ impl Wrapper {
                 // Muse serve still needs a turn there isn't yet, so
                 // takeover asks again once that input starts.
                 let turn = self.running_turn.clone();
+                // An unsettled turn isn't idle either: its exec is
+                // what an interrupt can still end, and refusing left
+                // stop and relaunch as the only way out of one that
+                // hung before it started. A harness with no interrupt
+                // surface refuses before any of that, so it never
+                // holds the queue for a turn it can't end.
                 let refusal = if !self.config.adapter.supports_interrupt() {
                     Some(json!({"ok": false, "class": "unsupported",
                         "error": "this headless harness does not support interrupt"}))
-                } else if !self.busy && self.current.is_none() {
+                } else if !self.busy && self.current.is_none() && self.unsettled_turn.is_none() {
                     Some(json!({"ok": false, "class": "no_running_turn",
                         "error": "no turn is running; nothing was interrupted and the queue was not held"}))
                 } else if self.config.adapter.interrupt_needs_turn() && turn.is_none() {
@@ -3546,13 +3746,37 @@ impl Wrapper {
         let Some(error) = error else {
             return Ok(());
         };
-        self.fail_current(&error)?;
+        // A serial stream's results are positional and name no
+        // caller input, so it goes first: a late acknowledgement
+        // cannot be matched after we retire the input, and the
+        // stream drops before another one is admitted. An adapter
+        // that takes no mid-turn input beyond that runs one turn a
+        // subprocess, so filing the input mustn't reopen delivery
+        // (#1233 review). A relay that acknowledged the input holds
+        // a turn that may only be starting slowly, and delivery
+        // stays blocked until that turn's result. A relay that
+        // never acknowledged anything has proved no such turn, so
+        // the harness ends and restarts clean instead of the lane
+        // waiting on a result nobody promised. Adapters that take
+        // steering keep the old shape: the harness owns its queue,
+        // and the next item goes in.
+        let acknowledged = current.queued_at.is_some();
+        let uuid = current.uuid.clone();
         if self.config.adapter.serial_turns() {
-            // A late positional acknowledgement cannot be matched after we
-            // retire the input. Drop the stream before admitting another one.
+            self.fail_current(&error)?;
             return Err(fail(format!(
                 "{error}; restarting the positional harness stream"
             )));
+        }
+        if self.config.adapter.takes_mid_turn_input() {
+            return self.fail_current(&error).map(|_| ());
+        }
+        self.fail_current(&error)?;
+        if acknowledged {
+            self.unsettled_turn = Some(uuid);
+        } else if let Some(harness) = self.harness.as_mut() {
+            drop(harness.input.take());
+            terminate_group(&mut harness.child);
         }
         Ok(())
     }
@@ -3680,6 +3904,9 @@ impl Wrapper {
         // An input written but not started stays in inflight/; recovery settles it from the
         // transcript before the next harness gets anything.
         self.current = None;
+        // The unsettled turn's relay is gone, so nothing holds
+        // delivery for the harness that restarts.
+        self.unsettled_turn = None;
         // The interrupt reached the harness before it exited, so it
         // may have applied (#3091 review, #3045): outcome-unknown,
         // never a bare refusal, and the queue releases exactly as a
@@ -3903,9 +4130,10 @@ fn wait_bounded(child: &mut Child, limit: Duration) -> Option<std::process::Exit
     }
 }
 
-/// SIGTERM the harness's process group, then SIGKILL it after five seconds.
+/// SIGTERM the harness's process group, then SIGKILL it after
+/// [`HARNESS_TERM_GRACE`].
 fn terminate_group(child: &mut Child) {
-    end_process_group(child.id(), Duration::from_secs(5));
+    end_process_group(child.id(), HARNESS_TERM_GRACE);
     let _ = child.try_wait();
 }
 
@@ -3969,7 +4197,12 @@ pub fn end_processes(pids: &[u32], grace: Duration) {
 }
 
 /// Whether `argv` runs a harness on `session`: the session ID right after `--resume`, `-r`,
-/// `--session-id`, Pi's `--session`, or Antigravity's `--conversation`, including `=` forms.
+/// `--session-id`, Pi's `--session`, or Antigravity's `--conversation`, joined to them
+/// with `=`, or right
+/// after Codex's `resume` subcommand (`codex resume <id>` and the relay's
+/// `codex exec resume <id>`). The Codex form needs its subcommand shape,
+/// so a bare `resume <id>` in some other program's arguments proves
+/// nothing.
 #[must_use]
 pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
     argv.windows(2).any(|pair| {
@@ -3986,7 +4219,16 @@ pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
         ]
         .iter()
         .any(|flag| argument.strip_prefix(flag) == Some(session))
-    })
+    }) || argv
+        .windows(3)
+        .any(|words| words[0] == "exec" && words[1] == "resume" && words[2] == session)
+        || (argv.len() >= 3
+            && Path::new(argv[0])
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "codex" || name == "codex.real")
+            && argv[1] == "resume"
+            && argv[2] == session)
 }
 
 /// One process running Claude Code on a session, with the program its
@@ -4416,6 +4658,40 @@ fn names_held_file(path: &Path, held: &std::fs::File) -> bool {
     }
 }
 
+/// The session the sidecar in `directory` holds for exactly
+/// `placeholder`, when it holds a different one. A sidecar for
+/// another placeholder is another lane generation's and proves
+/// nothing here, and neither does a damaged one; the caller still
+/// judges whether the session itself is a valid id for its harness.
+pub fn discovered_session(directory: &Path, placeholder: &str) -> Option<String> {
+    let document = agent_queue::fsio::read_json(&directory.join(DISCOVERED_SESSION_FILE)).ok()?;
+    if document["schema"] != "agentctl-headless-discovered-session/v1"
+        || document["pending_session"].as_str() != Some(placeholder)
+    {
+        return None;
+    }
+    document["session"]
+        .as_str()
+        .filter(|session| *session != placeholder)
+        .map(str::to_owned)
+}
+
+/// Adopt the session a previous wrapper discovered but couldn't
+/// record, when the sidecar names exactly this launch's placeholder.
+fn recover_discovered_session(config: &mut WrapperConfig) -> bool {
+    if !config.adapter.adopts_discovered_session() || !config.adapter.session_is_pending() {
+        return false;
+    }
+    let Some(session) = discovered_session(&config.agent_directory, &config.session)
+        .filter(|session| config.adapter.valid_session_id(session))
+    else {
+        return false;
+    };
+    config.session = session;
+    config.adapter.note_discovered_session();
+    true
+}
+
 /// Run the wrapper until it is stopped (exit 0), gives up (1), or finds another wrapper
 /// running (75). `terminate` is set by SIGTERM or SIGINT; `hooks` hears of every harness
 /// process started.
@@ -4455,6 +4731,11 @@ pub fn run(
             &writers,
         ));
     }
+    // A thread the harness minted whose record write never landed
+    // (#1233 review): adopt it before the writer census and every
+    // launch argument, or this restart would mint a second
+    // conversation beside the placeholder and drop the first.
+    let unpersisted_session = recover_discovered_session(&mut config);
     if let Some(adapter) = config
         .adapter
         .for_run(&config.agent_directory, &config.session)
@@ -4542,6 +4823,7 @@ pub fn run(
         turn_started: None,
         running_turn: None,
         current: None,
+        unsettled_turn: None,
         started_inputs: HashMap::new(),
         tools: HashMap::new(),
         approvals: Vec::new(),
@@ -4562,6 +4844,7 @@ pub fn run(
         restarts: Vec::new(),
         restart_at: None,
         restart_notice: false,
+        unpersisted_session,
         pending_relaunch: None,
         relaunching: false,
         idle_since: Instant::now(),
