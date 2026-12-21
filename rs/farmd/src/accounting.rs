@@ -104,12 +104,12 @@ fn classify(outcome: Option<&str>, reason: Option<&str>, memory: Option<ExitCaus
                     && reason.contains("): timeout:"))
             {
                 ExitCause::Timeout
-            } else if reason.split("oom_kill ").skip(1).any(|tail| {
-                tail.split(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .and_then(|n| n.parse::<u64>().ok())
-                    .is_some_and(|n| n > 0)
-            }) {
+            } else if reason.contains("cgroup")
+                && reason
+                    .split("; ")
+                    .filter_map(|part| part.strip_prefix("oom_kill "))
+                    .any(|count| count.parse::<u64>().is_ok_and(|n| n > 0))
+            {
                 ExitCause::CgroupOom
             } else {
                 ExitCause::Error
@@ -274,8 +274,12 @@ pub(crate) fn query(
     let mut groups = BTreeMap::<(&str, &str), Loss>::new();
     for job in jobs.iter().filter(|j| j.updated_ms >= since) {
         let r = receipt(state, job)?;
+        let terminal = r.terminal_ms.is_some_and(within);
+        if !terminal && !r.attempts.iter().any(|a| a.finished_ms.is_some_and(within)) {
+            continue;
+        }
         let g = groups.entry((r.profile, r.class)).or_default();
-        if r.terminal_ms.is_some_and(within) {
+        if terminal {
             g.jobs += 1;
             g.jobs_memory_loss += u64::from(r.cause.memory_loss());
             g.jobs_known_cause += u64::from(r.cause != ExitCause::Unknown);

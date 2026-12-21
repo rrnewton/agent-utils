@@ -918,7 +918,16 @@ fn gc_state(state: &Path, all: &[Job]) {
                 .chain(j.artifacts.iter().map(|a| a.sha256.as_str()))
         })
         .collect();
-    for d in ["jobs", "blobs", "logs", "workers", "tokens", "staging"] {
+    let job_ids: std::collections::BTreeSet<&str> = all.iter().map(|j| j.id.as_str()).collect();
+    for d in [
+        "jobs",
+        "blobs",
+        "logs",
+        "workers",
+        "tokens",
+        "accounting",
+        "staging",
+    ] {
         let Ok(entries) = std::fs::read_dir(state.join(d)) else {
             continue;
         };
@@ -945,6 +954,10 @@ fn gc_state(state: &Path, all: &[Job]) {
             } else if name.starts_with(".tmp-") && d != "staging"
                 || stale_stage
                 || (d == "blobs" && sha256_id(&name) && !keep.contains(name.as_str()))
+                || (d == "accounting"
+                    && name
+                        .strip_suffix(".json")
+                        .is_some_and(|id| safe_id(id) && !job_ids.contains(id)))
             {
                 let _ = std::fs::remove_file(e.path());
             }

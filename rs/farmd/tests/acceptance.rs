@@ -3051,6 +3051,16 @@ fn memory_loss_counts_terminal_jobs_and_measured_compute() {
     let cancelled = submit("cancelled");
     f.call("me", "cancel", json!({"job_id": cancelled}), &[])
         .unwrap();
+    let accounting = f.dir.join("state/accounting");
+    let orphan = accounting.join("job-999999.json");
+    let temp = accounting.join(".tmp-test");
+    std::fs::write(&orphan, b"uncommitted").unwrap();
+    std::fs::write(&temp, b"incomplete").unwrap();
+    let mut queued = spec("queued-only", "check");
+    queued["class"] = json!("backfill");
+    f.submit(queued, &[]);
+    assert!(!orphan.exists() && !temp.exists());
+    assert!(accounting.join(format!("{oom}.json")).exists());
     assert!(f
         .call("me", "memory-loss", json!({"hours": 24}), &[])
         .unwrap_err()
@@ -3077,6 +3087,7 @@ fn memory_loss_counts_terminal_jobs_and_measured_compute() {
     };
     let report = cli("--window", "7d");
     assert_eq!(report["hours"], 168);
+    assert_eq!(report["groups"].as_array().unwrap().len(), 1);
     let row = &report["groups"][0];
     assert_eq!(row["terminal_jobs"], 3);
     assert_eq!(row["terminal_jobs_with_known_cause"], 3);
