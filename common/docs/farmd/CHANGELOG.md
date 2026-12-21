@@ -5,11 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.56.1] - 2026-12-20
+
+### Fixed
+
+- Show Full now with the machine's Full CPU/RAM caps, configured away timeout, and active check in the tray and dashboard. List the temporary override in general and tray command help.
+
 ## [0.56.0] - 2026-12-20
 
 ### Added
 
-- Temporarily use Full during the current desktop presence session from the tray, dashboard, or `farmd mode full --now`. The override clears when the user steps away and preserves the persistent away choice.
+- Temporarily use Full during the current desktop presence session from the tray, dashboard, or `farmd mode full --now`. The override clears when the configured away timeout elapses and preserves the persistent away choice.
 
 ### Fixed
 

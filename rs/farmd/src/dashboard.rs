@@ -884,6 +884,7 @@ fn human_problem(code: &str, detail: &str) -> (String, String) {
 fn control_buttons(
     ctrl: &crate::tray::ControlState,
     policy: &crate::policy::ModePolicy,
+    full_now: bool,
     now: u64,
 ) -> String {
     let eff = ctrl.effective(now);
@@ -892,7 +893,12 @@ fn control_buttons(
     let mut out =
         String::from("<div class=\"ctrl-group\" role=\"group\" aria-label=\"Farm mode controls\">");
     if eff.mode != "paused" {
-        out.push_str("<button type=\"button\" class=\"ctrl-btn\" data-mode=\"full\" data-mode-now=\"1\">Full now (until you step away)</button>");
+        let checked = if full_now { "✓ " } else { "" };
+        out.push_str(&format!(
+            "<button type=\"button\" class=\"ctrl-btn{}\" aria-pressed=\"{full_now}\" data-mode=\"full\" data-mode-now=\"1\">{checked}{}</button>",
+            active(full_now),
+            esc(&crate::tray::full_now_control_label(policy))
+        ));
     }
     out.push_str("<span class=\"ctrl-label\">When you're away:</span>");
     out.push_str(&format!(
@@ -925,6 +931,8 @@ fn control_buttons(
 fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> String {
     let h = &d.health;
     let eff = ctrl.effective(now);
+    let default_policy = crate::policy::ModePolicy::default();
+    let policy = d.mode_policy.as_ref().unwrap_or(&default_policy);
     let running = if d.jobs_worker.is_some() {
         d.job_rows.iter().filter(|j| j.state == "running").count() as u64
     } else {
@@ -932,22 +940,15 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
     };
     let queued = h.jobs.as_ref().map_or(0, |j| j.by_state.queued);
     let presence = d.user_presence.clone().or_else(|| {
-        (d.source == "live").then(|| {
-            crate::tray::probe_user_presence_with_policy(
-                &eff,
-                d.mode_policy
-                    .as_ref()
-                    .unwrap_or(&crate::policy::ModePolicy::default()),
-                now,
-            )
-        })
+        (d.source == "live")
+            .then(|| crate::tray::probe_user_presence_with_policy(&eff, policy, now))
     });
     let full_now = presence.as_ref().is_some_and(|p| p.full_now);
     let user_present = presence.as_ref().is_some_and(|p| p.state == "active");
     let effective_pill = if eff.mode == "paused" {
         format!("Farm now: {}", eff.mode_label(now))
     } else if full_now {
-        "Farm now: Full (your override, until you step away)".into()
+        format!("Farm now: {}", crate::tray::full_now_mode_label(policy))
     } else if eff.mode == "light" || user_present {
         "Farm now: Light".into()
     } else {
@@ -1248,13 +1249,7 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         esc(&effective_pill),
         esc(&headline),
         presence_line,
-        control_buttons(
-            &eff,
-            d.mode_policy
-                .as_ref()
-                .unwrap_or(&crate::policy::ModePolicy::default()),
-            now
-        ),
+        control_buttons(&eff, policy, full_now, now),
     )
 }
 
@@ -2813,6 +2808,22 @@ mod tests {
             _ => include_bytes!("../tests/fixtures/dashboard-down.json"),
         };
         fixture(bytes).unwrap()
+    }
+
+    #[test]
+    fn full_now_control_shows_live_caps_timeout_and_checked_state() {
+        let control = crate::tray::ControlState::from_mode("light", None, 1).unwrap();
+        let mut policy = crate::policy::ModePolicy {
+            away_after_mins: 7,
+            ..Default::default()
+        };
+        policy.full.cpus = 10;
+        let html = control_buttons(&control, &policy, true, 1);
+        assert!(html.contains("aria-pressed=\"true\" data-mode=\"full\" data-mode-now"));
+        assert!(html.contains(&esc(
+            "✓ Full now: 10 CPUs / 48 GB (until you're away 7 min)"
+        )));
+        assert!(html.contains("class=\"ctrl-btn active\" data-mode=\"light\""));
     }
 
     #[test]

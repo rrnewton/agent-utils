@@ -403,12 +403,11 @@ pub(crate) fn user_presence_for_signals(
         && signals
             .idle_ms
             .is_some_and(|idle| idle < policy.away_threshold_ms());
+    let full_now_note = full_now.then(|| format!("farm gets {}", full_now_mode_label(policy)));
     let farm_if_active = if eff.mode == "paused" {
         "farm is Paused"
-    } else if full_now {
-        "farm gets Full until you step away"
     } else {
-        "farm gets Light"
+        full_now_note.as_deref().unwrap_or("farm gets Light")
     };
     if signals.other_user_at_console {
         return UserPresence {
@@ -461,7 +460,7 @@ pub(crate) fn user_presence_for_signals(
     let span = format_idle_span(ms);
     let farm_uses = match eff.mode.as_str() {
         "paused" => "farm is Paused",
-        _ if full_now => "farm gets Full until you step away",
+        _ if full_now => farm_if_active,
         "light" => "farm gets Light",
         _ => {
             if is_active {
@@ -935,6 +934,26 @@ pub(crate) fn light_limit_summary_for(policy: &crate::policy::ModePolicy) -> Str
     format!("max {} CPUs / {} GB RAM / {gpu_bit}", l.cpus, l.memory_gb)
 }
 
+fn full_now_duration(policy: &crate::policy::ModePolicy) -> String {
+    format!(
+        "until you're away {} min",
+        policy.away_threshold_ms() / 60_000
+    )
+}
+
+pub(crate) fn full_now_control_label(policy: &crate::policy::ModePolicy) -> String {
+    format!(
+        "Full now: {} CPUs / {} GB ({})",
+        policy.full.cpus,
+        policy.full.memory_gb,
+        full_now_duration(policy)
+    )
+}
+
+pub(crate) fn full_now_mode_label(policy: &crate::policy::ModePolicy) -> String {
+    format!("Full (your override, {})", full_now_duration(policy))
+}
+
 fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
     let p = presence?;
     if p.other_user_at_console {
@@ -970,6 +989,7 @@ fn presence_clause(presence: Option<&UserPresence>) -> Option<String> {
 fn status_summary(
     health: Option<&Health>,
     control: &ControlState,
+    policy: &crate::policy::ModePolicy,
     presence: Option<&UserPresence>,
     now_ms: u64,
 ) -> String {
@@ -997,7 +1017,7 @@ fn status_summary(
         String::new()
     };
     if presence.is_some_and(|p| p.full_now) {
-        return format!("Farm now: Full (your override, until you step away){jobs_suffix}");
+        return format!("Farm now: {}{jobs_suffix}", full_now_mode_label(policy));
     }
     let user_present = presence.is_some_and(|p| p.state == "active");
     let effective_mode = if eff.mode == "light" || user_present {
@@ -1054,7 +1074,10 @@ fn build_menu_with_policy(
             "header",
             format!("farmd {} — job farm client", env!("CARGO_PKG_VERSION")),
         ),
-        disabled_item("status", status_summary(health, &eff, presence, now_ms)),
+        disabled_item(
+            "status",
+            status_summary(health, &eff, policy, presence, now_ms),
+        ),
     ];
     menu.push(item("open-dashboard", "Open farmd dashboard", true));
     if eff.mode != "paused" {
@@ -1062,7 +1085,7 @@ fn build_menu_with_policy(
             "mode-full-now",
             &check(
                 presence.is_some_and(|p| p.full_now),
-                "Full now (until you step away)",
+                &full_now_control_label(policy),
             ),
             false,
         ));
@@ -1133,6 +1156,7 @@ fn build_menu_with_policy(
 fn format_tooltip(
     health: &Health,
     control: &ControlState,
+    policy: &crate::policy::ModePolicy,
     presence: Option<&UserPresence>,
     now_ms: u64,
 ) -> String {
@@ -1157,8 +1181,11 @@ fn format_tooltip(
         format!("{running} jobs")
     };
     let user_present = presence.is_some_and(|p| p.state == "active");
-    let effective = if presence.is_some_and(|p| p.full_now) {
-        "Full (your override, until you step away)"
+    let override_label = presence
+        .is_some_and(|p| p.full_now)
+        .then(|| full_now_mode_label(policy));
+    let effective = if let Some(label) = override_label.as_deref() {
+        label
     } else if eff.mode == "light" || user_present {
         if user_present {
             "Light (you're active)"
@@ -1302,7 +1329,7 @@ pub(crate) fn state_with_control_policy_and_presence(
             health.tray.icon.clone()
         },
         color: icon_color.into(),
-        tooltip: format_tooltip(health, &eff, presence.as_ref(), now_ms),
+        tooltip: format_tooltip(health, &eff, policy, presence.as_ref(), now_ms),
         menu: build_menu_with_policy(
             Some(health),
             &eff,
@@ -1766,7 +1793,12 @@ mod tests {
             crate::now_ms()
         ));
         let path = dir.join("control.json");
-        let policy = crate::policy::ModePolicy::default();
+        let policy = crate::policy::ModePolicy {
+            away_after_mins: 7,
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        policy.save(&dir.join("policy.json")).unwrap();
         let present = MachinePresenceSignals {
             idle_ms: Some(0),
             ..Default::default()
@@ -1794,7 +1826,11 @@ mod tests {
         assert_eq!(tray.color, "green");
         assert!(tray
             .tooltip
-            .contains("Full (your override, until you step away)"));
+            .contains("Full (your override, until you're away 7 min)"));
+        assert!(tray.menu.iter().any(|item| {
+            item.id == "mode-full-now"
+                && item.label == "✓ Full now: 12 CPUs / 48 GB (until you're away 7 min)"
+        }));
         let away_at = initial + policy.away_threshold_ms();
         let away = MachinePresenceSignals {
             idle_ms: Some(policy.away_threshold_ms()),
