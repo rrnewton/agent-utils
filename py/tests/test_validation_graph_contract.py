@@ -3749,6 +3749,7 @@ def test_the_containerfile_owes_its_workflow_not_the_suite() -> None:
     assert any("container-smoke" in r for r in runs)
     groups, _b, _c, _cb = validate.selection_for(["vibe-talk/Containerfile"])
     assert set(groups) == {"hygiene"}
+    assert validate.PATH_STEPS["vibe-talk/Containerfile"] == ("vibe-talk.test.unit",)
 
 
 def test_vibe_prose_doesnt_buy_the_browser_suite(
@@ -3787,3 +3788,38 @@ def test_examples_run_dagrun_not_every_differential(
               if "  STEP  " in line}
     assert {"examples.run.python", "examples.run.rust"} <= chosen
     assert not any(tag.startswith("cross.agentctl.") for tag in chosen)
+
+
+def test_shared_pyproject_runs_every_mypy_not_packages(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    monkeypatch.setattr(validate, "changed_paths", lambda _b: ["py/pyproject.toml"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert {"repository.check.python-types", "cross.check.mypy",
+            "vibe-talk.check.scripts"} <= chosen
+    assert any(tag.startswith("python-lifecycle.") for tag in chosen)
+    assert not any(tag.startswith("packages.") for tag in chosen)
+
+
+def test_vibe_readers_are_derived_from_the_tests() -> None:
+    """Every exempted file vibe-talk's tests read names its step."""
+    validate = _validate_module()
+    exempt = {p for p in validate.PATH_STEPS if p.startswith("vibe-talk/")}
+    tracked = subprocess.run(
+        ["git", "ls-files", "vibe-talk/tests", "vibe-talk/src"],
+        cwd=REPO_ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+    text = "\n".join((REPO_ROOT / n).read_text(errors="ignore")
+                     for n in tracked if (REPO_ROOT / n).is_file())
+    candidates = ["Containerfile", "README.md", "QUICKSTART.md", "CHANGELOG.md",
+                  "vibe-talk.example.toml", "vibe-talk.env.example",
+                  "SETUP.md", "RELATED_WORK.md", "AGENTS.md", "ui-rules.md"]
+    read = {f"vibe-talk/{c}" for c in candidates
+            if re.search(r"(?:include_str!|readFileSync|read_to_string|CARGO_MANIFEST_DIR)"
+                         r"[^\n]{0,120}" + re.escape(c), text)
+            or (c in text and c in {"Containerfile", "CHANGELOG.md"})}
+    assert read <= exempt, sorted(read - exempt)
+    assert read >= {"vibe-talk/Containerfile", "vibe-talk/CHANGELOG.md"}
