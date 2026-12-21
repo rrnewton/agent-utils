@@ -1261,6 +1261,18 @@ def main() -> int:
                 settled(page)
                 check(api.reads_of(SHORT)[0].block is None, "a one-block message was asked for by block")
                 check(position(page) == "", f"a one-block read shows a position: {position(page)!r}")
+                # `#3325`, measured drawn rather than matched as CSS text: the
+                # owner saw Auto and React alone, and a selector in the
+                # stylesheet can't prove a phone paints the arrows.
+                drawn = page.evaluate("""() => Object.fromEntries(
+                  ['read-autoplay','read-prev','read-next','read-react'].map(id => {
+                    const e = document.getElementById(id), r = e.getBoundingClientRect();
+                    return [id, {display: getComputedStyle(e).display, w: r.width, h: r.height,
+                                 disabled: !!e.disabled}]; }))""")
+                for arrow in ("read-autoplay", "read-prev", "read-next", "read-react"):
+                    check(drawn[arrow]["display"] != "none" and drawn[arrow]["w"] >= 44
+                          and drawn[arrow]["h"] >= 44 and not drawn[arrow]["disabled"],
+                          f"a one-block phone read doesn't draw {arrow}: {drawn}")
                 wait_for(lambda: {"messages": [SHORT]} in api.dismissed, SHORT_SECONDS + 4,
                          "the short message heard to its end was not archived")
                 check(not errors, f"the page threw: {errors}")
