@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.60.5] - 2026-12-20
+
+### Fixed
+
+- A slow manifest probe can't write into a scratch another arrival declared meanwhile. Every giveback and the refusals beside it recheck the declaration under the state lock and keep that lock across the write, so the raced arrival answers duplicate and the live attempt's result stands.
+
+
 ## [0.60.4] - 2026-12-20
 
 ### Fixed
