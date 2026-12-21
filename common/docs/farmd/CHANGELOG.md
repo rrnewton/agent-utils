@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.57.0] - 2026-12-21
+
+### Changed
+
+- Put HTCondor background placement in its own lowest job-priority band. Queue reordering stays within the job's placement, and foreground capacity reclaim still belongs to the worker launcher.
+- Apply configured desktop mode limits to the governor's shared job cgroup and to background matching. Background fills remain under the mode's CPU and memory envelope alongside foreground jobs.
+
 ## [0.56.2] - 2026-12-21
 
 ### Fixed

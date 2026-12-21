@@ -759,6 +759,9 @@ pub fn admission_refusal(
         let Some(cap) = b.soak_cap else {
             return Some("background-off");
         };
+        if cpu > b.static_cpu {
+            return Some("background-cpu");
+        }
         if b.background_concurrency == 0 || used.soak_slots >= b.background_concurrency {
             return Some("background-concurrency");
         }
@@ -1678,6 +1681,7 @@ pub struct Runtime {
     cpuset: bool,
     disk: u64,
     slots: u64,
+    mode_config: Option<crate::shared::WorkerConfig>,
     /// Injected `(MemAvailable, MemTotal, memory.current)` for
     /// tests; production always reads the host.
     host_reading: Option<(u64, u64, u64)>,
@@ -1685,6 +1689,12 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    fn desktop_caps(&self) -> Option<(u64, u64)> {
+        let config = self.mode_config.as_ref()?;
+        crate::worker::resolve_presence_budget(config, now_ms())
+            .map(|mode| mode.cpu_and_memory_caps(self.base_milli, self.base_memory))
+    }
+
     fn ad(
         &self,
         (cpu, memory): (u64, u64),
@@ -1814,16 +1824,20 @@ impl Runtime {
     /// Current split bounds.
     pub fn bounds(&self, slots: u64, disk: u64) -> AdmissionBounds {
         let ad = self.snapshot();
+        let (cpu, memory) = self
+            .desktop_caps()
+            .unwrap_or((self.base_milli, self.base_memory));
         AdmissionBounds {
-            band_cpu: ad.envelope_cpu_millicores,
-            band_memory: ad.envelope_memory_bytes,
-            static_cpu: self.base_milli,
-            static_memory: self.base_memory,
+            band_cpu: ad.envelope_cpu_millicores.min(cpu),
+            band_memory: ad.envelope_memory_bytes.min(memory),
+            static_cpu: cpu,
+            static_memory: memory,
             disk,
             slots,
-            soak_cap: (ad.state != "cap-failed")
+            soak_cap: (ad.state != "cap-failed" && cpu > 0 && memory > 0)
                 .then(|| self.background_cap())
-                .flatten(),
+                .flatten()
+                .map(|cap| cap.min(memory)),
             reserve_bytes: meminfo("MemTotal:") * self.r.reserve_percent / 100,
             foreground_cpu_milli: self.r.foreground_cpu_milli,
             foreground_memory_milli: self.r.foreground_memory_milli,
@@ -1947,7 +1961,18 @@ impl Runtime {
         for (c, m, cp, d) in declared.values() {
             used.add(c, *cp, *m, *d);
         }
-        let milli = self.base_milli * cpu / 100;
+        let desktop = self.desktop_caps();
+        let (mode_cpu, mode_memory) = desktop.unwrap_or((self.base_milli, self.base_memory));
+        if desktop.is_some() {
+            // Primary and background are siblings. Only a limit on their
+            // common owned cgroup covers both when desktop mode changes.
+            let aggregate = cpu_max(mode_cpu);
+            cg_write_changed(&self.jobs.join("cpu.max"), &aggregate)?;
+            if cg_read(&self.jobs.join("cpu.max")) != aggregate {
+                return Err("governor-cgroup: aggregate cpu.max readback".into());
+            }
+        }
+        let milli = (self.base_milli * cpu / 100).min(mode_cpu);
         cg_write_changed(&self.primary.join("cpu.max"), &cpu_max(milli))?;
         if cg_read(&self.primary.join("cpu.max")) != cpu_max(milli) {
             return Err("governor-cgroup: cpu.max readback".into());
@@ -1957,7 +1982,7 @@ impl Runtime {
             &self.r.cpu_weight.to_string(),
         )?;
         cg_write_changed(&self.primary.join("memory.swap.max"), "0")?;
-        let target = self.base_memory * memory / 100;
+        let target = (self.base_memory * memory / 100).min(mode_memory);
         for name in ["memory.max", "memory.high"] {
             cg_write_changed(
                 &self.primary.join(name),
@@ -1971,7 +1996,11 @@ impl Runtime {
         cg_write_changed(&self.soak_cgroup.join("cpu.max"), "max 100000")?;
         cg_write_changed(&self.soak_cgroup.join("cpu.idle"), "1")?;
         cg_write_changed(&self.soak_cgroup.join("memory.swap.max"), "0")?;
-        let cap = self.r.background_cap(self.base_memory).unwrap_or(0);
+        let cap = self
+            .r
+            .background_cap(self.base_memory)
+            .unwrap_or(0)
+            .min(mode_memory);
         for name in ["memory.max", "memory.high"] {
             cg_write_changed(
                 &self.soak_cgroup.join(name),
@@ -1980,14 +2009,12 @@ impl Runtime {
         }
         cg_write_changed(
             &self.jobs.join("memory.max"),
-            &memory_cap(self.base_memory, used.memory())
-                .max(4096)
-                .to_string(),
+            &memory_cap(mode_memory, used.memory()).max(4096).to_string(),
         )?;
         let current: u64 = cg_read(&self.primary.join("memory.current"))
             .parse()
             .unwrap_or(0);
-        Ok(used.primary_memory > target || current > target)
+        Ok(used.primary_memory > target || current > target || used.memory() > mode_memory)
     }
     /// Freeze or thaw every primary job's whole payload; soak stays resident (all root children
     /// except `storage`, nested delegated runs included) — never a
@@ -2443,6 +2470,7 @@ pub(crate) fn test_runtime_with(
         cpuset: false,
         disk: 1_000_000_000,
         slots: 2,
+        mode_config: None,
         host_reading,
         _lock: std::fs::File::create(state_dir.join("governor-test.lock")).unwrap(),
     })
@@ -2450,15 +2478,13 @@ pub(crate) fn test_runtime_with(
 
 /// Start the governor in its promised scope, at the floor, then poll.
 /// No scope, controllers, or lock is a named refusal, never unboxed.
-pub fn start(
-    r: Resolved,
-    state_dir: &Path,
-    cfg_milli: u64,
-    cfg_memory: u64,
-    cpuset: bool,
-    disk: u64,
-    slots: u64,
-) -> Result<Arc<Runtime>, String> {
+pub fn start(r: Resolved, config: &crate::shared::WorkerConfig) -> Result<Arc<Runtime>, String> {
+    let state_dir = &config.state_dir;
+    let cfg_milli = config.millicores();
+    let cfg_memory = config.memory_bytes;
+    let cpuset = config.cpuset_wanted();
+    let disk = config.disk_bytes;
+    let slots = config.slots;
     let promised = std::env::var("FARMD_GOVERNOR_SCOPE")
         .map_err(|_| "governor-scope-unavailable: worker not in a delegated scope (start it via farmd worker)".to_string())?;
     // The name farmd itself mints, validated like recovery: a stray
@@ -2596,6 +2622,7 @@ pub fn start(
         cpuset,
         disk,
         slots,
+        mode_config: (!config.presence_files.is_empty()).then(|| config.clone()),
         host_reading: None,
         _lock: lock,
     });
@@ -4136,6 +4163,37 @@ mod tests {
         assert!(ad.contains("FarmBandCpuMillicores = 7000"));
         assert!(ad.contains("FarmBandMemoryBytes = 8000"));
     }
+    #[test]
+    fn desktop_presence_caps_both_governor_placements() {
+        let dir =
+            std::env::temp_dir().join(format!("farmd-governor-desktop-{}", std::process::id()));
+        let presence = dir.join("presence.json");
+        let mut runtime = test_runtime(&dir);
+        let config: crate::shared::WorkerConfig = serde_json::from_value(serde_json::json!({
+            "state_dir": &dir, "slots": 2, "cpus": 16, "memory_bytes": 64u64 << 30,
+            "disk_bytes": 1_000_000_000, "presence_files": [&presence], "profiles": {}
+        }))
+        .unwrap();
+        let runtime = Arc::get_mut(&mut runtime).unwrap();
+        runtime.base_milli = 16_000;
+        runtime.base_memory = 64u64 << 30;
+        runtime.mode_config = Some(config);
+        let snapshot = crate::tray::presence_snapshot_for(
+            Some(0),
+            &crate::tray::ControlState::default_full(),
+            now_ms(),
+        );
+        std::fs::write(&presence, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+        let bounds = runtime.bounds(2, 1_000_000_000);
+        assert_eq!(bounds.static_cpu, 6_000);
+        assert_eq!(bounds.static_memory, 24u64 << 30);
+        assert_eq!(
+            admission_refusal(&bounds, &DeclaredWork::default(), "soak", 6_001, 1, 1),
+            Some("background-cpu")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn split_admission_matrix() {
         let b = AdmissionBounds {

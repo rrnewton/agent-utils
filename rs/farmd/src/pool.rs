@@ -1028,17 +1028,15 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
     // past the quotes around it. The ready list is what matching
     // judges; the unready one, `name:code` each, is the operator's.
     let (ready, unready, ready_observed) = readiness_ad(cfg, observed);
-    let budget_pct = presence_budget.as_ref().map_or(100, |b| b.percent);
-    let env_cpus = if vetoed {
-        0
+    let (env_milli, env_memory) = if vetoed {
+        (0, 0)
+    } else if let Some(ref budget) = presence_budget {
+        budget.cpu_and_memory_caps(millicores, cfg.memory_bytes)
     } else {
-        (millicores.saturating_mul(budget_pct) / 100) / 1000
+        (millicores, cfg.memory_bytes)
     };
-    let env_mem_mib = if vetoed {
-        0
-    } else {
-        (cfg.memory_bytes.saturating_mul(budget_pct) / 100) >> 20
-    };
+    let env_cpus = env_milli / 1000;
+    let env_mem_mib = env_memory >> 20;
     let mut extra = String::new();
     if let Some(ref b) = presence_budget {
         extra.push_str(&format!(
@@ -1050,7 +1048,9 @@ fn capacity_ad_from(cfg: &WorkerConfig, observed: u64) -> String {
         let free_gpu = if vetoed {
             0
         } else {
-            total_gpu.saturating_mul(budget_pct) / 100
+            presence_budget
+                .as_ref()
+                .map_or(total_gpu, |budget| budget.free_gpu_bytes(total_gpu))
         };
         extra.push_str(&format!(
             "FarmGpuMemoryBytes = {total_gpu}\nFarmFreeGpuMemoryBytes = {free_gpu}\n"
@@ -1135,7 +1135,7 @@ pub(crate) fn start_expr(slot: &str, tier: &str, staleness: u64, governed: bool)
         // launcher's soak refusal -- concurrency, cap, shared base,
         // shared disk -- and an absent cap is undefined, so a missing
         // or cap-failed fact matches nothing.
-        return format!("{common} && FarmBackgroundConcurrency >= 1 && FarmDeclaredBackgroundSlots < FarmBackgroundConcurrency && {bg_mem} + FarmDeclaredBackgroundBytes <= FarmSoakMemoryCapBytes && {bg_mem} + FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= FarmBaseMemoryBytes && {disk} + FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes");
+        return format!("{common} && TARGET.RequestCpus <= FarmEnvelopeCpus && FarmBackgroundConcurrency >= 1 && FarmDeclaredBackgroundSlots < FarmBackgroundConcurrency && {bg_mem} + FarmDeclaredBackgroundBytes <= FarmSoakMemoryCapBytes && {bg_mem} + FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= min({{FarmBaseMemoryBytes, FarmEnvelopeMemoryMiB * 1048576}}) && {disk} + FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes");
     }
     // Governed foreground mirrors `admission_refusal` term for term,
     // apart from the host reserve only the launcher can read. Two jobs
@@ -1946,15 +1946,7 @@ impl Launcher {
         // the runtime wiring below is what that proof will exercise.
         startd_attrs_from(&cfg, &self.node)?;
         let governor = match &cfg.governor {
-            Some(g) => Some(governor::start(
-                g.resolve()?,
-                &cfg.state_dir,
-                cfg.millicores(),
-                cfg.memory_bytes,
-                cfg.cpuset_wanted(),
-                cfg.disk_bytes,
-                cfg.slots,
-            )?),
+            Some(g) => Some(governor::start(g.resolve()?, &cfg)?),
             None => None,
         };
         std::fs::create_dir_all(&self.execute_root).map_err(|e| e.to_string())?;
@@ -4754,8 +4746,9 @@ mod tests {
             "FarmBackgroundMemoryMilli <= 1000",
             "<= FarmSoakMemoryCapBytes",
             "FarmDeclaredBackgroundSlots < FarmBackgroundConcurrency",
-            "+ FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= FarmBaseMemoryBytes",
+            "+ FarmDeclaredMemoryBytes + FarmDeclaredBackgroundBytes <= min({FarmBaseMemoryBytes, FarmEnvelopeMemoryMiB * 1048576})",
             "+ FarmDeclaredDiskBytes <= FarmEnvelopeDiskBytes",
+            "TARGET.RequestCpus <= FarmEnvelopeCpus",
         ] {
             assert!(s.contains(want), "background missing {want}:\n{s}");
         }
@@ -4826,7 +4819,8 @@ mod tests {
         );
         assert!(
             memory(5).contains("<= FarmSoakMemoryCapBytes")
-                && memory(5).contains("<= FarmBaseMemoryBytes"),
+                && memory(5)
+                    .contains("<= min({FarmBaseMemoryBytes, FarmEnvelopeMemoryMiB * 1048576})"),
             "{}",
             memory(5)
         );
@@ -6138,7 +6132,7 @@ done < "$dir/names"
         .unwrap();
         let cfg = worker::load_config(&cfg_file).unwrap();
 
-        // Idle + Full -> 100% CPU, full 16 GiB GPU, not vetoed
+        // Full applies the configured envelope rather than all hardware.
         let idle = tray::presence_snapshot_for(
             Some(10 * 60 * 1000),
             &tray::ControlState::default_full(),
@@ -6147,7 +6141,11 @@ done < "$dir/names"
         std::fs::write(&pfile, serde_json::to_vec(&idle).unwrap()).unwrap();
         let ad_idle = capacity_ad_from(&cfg, observed);
         assert!(ad_idle.contains("FarmVetoed = False\n"), "{ad_idle}");
-        assert!(ad_idle.contains("FarmEnvelopeCpus = 16\n"), "{ad_idle}");
+        assert!(ad_idle.contains("FarmEnvelopeCpus = 12\n"), "{ad_idle}");
+        assert!(
+            ad_idle.contains("FarmEnvelopeMemoryMiB = 49152\n"),
+            "{ad_idle}"
+        );
         assert!(ad_idle.contains("FarmBudgetPercent = 100\n"), "{ad_idle}");
         assert!(
             ad_idle.contains("FarmBudgetReason = \"desktop-idle\"\n"),
@@ -6158,11 +6156,12 @@ done < "$dir/names"
             "{ad_idle}"
         );
         assert!(
-            ad_idle.contains(&format!("FarmFreeGpuMemoryBytes = {gpu_16g}\n")),
+            ad_idle.contains(&format!("FarmFreeGpuMemoryBytes = {}\n", 14u64 << 30)),
             "{ad_idle}"
         );
 
-        // Active + Full -> 50% CPU (8), 8 GiB GPU
+        // Active uses the Light envelope and advertises no runnable GPU
+        // capacity when that policy freezes GPU jobs.
         let active = tray::presence_snapshot_for(
             Some(5_000),
             &tray::ControlState::default_full(),
@@ -6171,7 +6170,11 @@ done < "$dir/names"
         std::fs::write(&pfile, serde_json::to_vec(&active).unwrap()).unwrap();
         let ad_active = capacity_ad_from(&cfg, observed);
         assert!(ad_active.contains("FarmVetoed = False\n"), "{ad_active}");
-        assert!(ad_active.contains("FarmEnvelopeCpus = 8\n"), "{ad_active}");
+        assert!(ad_active.contains("FarmEnvelopeCpus = 6\n"), "{ad_active}");
+        assert!(
+            ad_active.contains("FarmEnvelopeMemoryMiB = 24576\n"),
+            "{ad_active}"
+        );
         assert!(
             ad_active.contains("FarmBudgetPercent = 50\n"),
             "{ad_active}"
@@ -6181,7 +6184,7 @@ done < "$dir/names"
             "{ad_active}"
         );
         assert!(
-            ad_active.contains(&format!("FarmFreeGpuMemoryBytes = {}\n", gpu_16g / 2)),
+            ad_active.contains("FarmFreeGpuMemoryBytes = 0\n"),
             "{ad_active}"
         );
 

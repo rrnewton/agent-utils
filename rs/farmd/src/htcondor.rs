@@ -1746,12 +1746,13 @@ impl HtCondorScheduler {
             (self.cfg.upload_quota_bytes + self.cfg.log_cap_bytes + input_bytes + (64 << 20))
                 .div_ceil(1024)
         };
-        let priority = priority.unwrap_or(match s.class.as_str() {
+        let default = match s.class.as_str() {
             "ci" => 20,
             "benchmark" => 10,
             "batch" => 0,
             _ => -10,
-        });
+        };
+        let priority = placement_priority(s.background(), priority.unwrap_or(default));
         format!(
             "universe = vanilla\n\
              executable = farmd-placeholder\n\
@@ -1841,6 +1842,19 @@ impl HtCondorScheduler {
                 ""
             },
         )
+    }
+}
+
+// JobPrio orders a submitter's eligible jobs. The separate startd placement
+// and the host launcher's reclaim enforce priority across simultaneous matches
+// and different submitters, where a numeric JobPrio alone cannot.
+const BACKGROUND_MAX_PRIORITY: i32 = -1000;
+
+fn placement_priority(background: bool, priority: i32) -> i32 {
+    if background {
+        priority.min(BACKGROUND_MAX_PRIORITY)
+    } else {
+        priority.max(BACKGROUND_MAX_PRIORITY + 1)
     }
 }
 
@@ -3844,6 +3858,11 @@ impl Scheduler for HtCondorScheduler {
                 Some("condor_release")
             }
             QueueControl::Reorder(priority) => {
+                if placement_priority(rec.job.spec.background(), priority) != priority {
+                    return Err(format!(
+                        "priority-outside-placement: background priority is at most {BACKGROUND_MAX_PRIORITY}, foreground is higher"
+                    ));
+                }
                 // condor_prio uses -n, not the -name used by hold/release.
                 if let Some(schedd) = &self.cfg.schedd {
                     args = vec!["-n".into(), schedd.clone()];

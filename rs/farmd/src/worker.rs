@@ -1794,15 +1794,7 @@ pub fn run_with_token_file(
     // spawned inside the work directory.
     cfg.state_dir = std::fs::canonicalize(&cfg.state_dir).map_err(|e| format!("state_dir: {e}"))?;
     let governor = match &cfg.governor {
-        Some(g) => Some(governor::start(
-            g.resolve()?,
-            &cfg.state_dir,
-            cfg.millicores(),
-            cfg.memory_bytes,
-            cfg.cpuset_wanted(),
-            cfg.disk_bytes,
-            cfg.slots,
-        )?),
+        Some(g) => Some(governor::start(g.resolve()?, &cfg)?),
         None => None,
     };
     let bundles = Arc::new(BundleCache::new(

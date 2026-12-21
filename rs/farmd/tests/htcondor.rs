@@ -4349,6 +4349,43 @@ fn resubmission_retries_only_what_provably_did_not_happen() {
 }
 
 #[test]
+fn background_priority_stays_below_foreground_after_reordering() {
+    let farm = Farm::background("background-priority");
+    let mut args = farm.bg_args("foreground", "2");
+    let placement = args.iter().position(|arg| arg == "--placement").unwrap() + 1;
+    args[placement] = "foreground".into();
+    let (ok, output, error) = farm.submit_bg_raw(&args);
+    assert!(ok, "{error}");
+    let foreground: Value = serde_json::from_str(&output).unwrap();
+    let foreground = foreground["job"]["id"].as_str().unwrap();
+    let background = farm.submit_bg("background", "2");
+    let fake = farm.fake();
+    for (id, expected) in [
+        (foreground, "priority = 0"),
+        (&background, "priority = -1000"),
+    ] {
+        let cluster = farm.cluster(id).to_string();
+        let spool = fake["jobs"][cluster]["spool"].as_str().unwrap();
+        let submit = std::fs::read_to_string(Path::new(spool).join("job.sub")).unwrap();
+        assert!(
+            submit.lines().any(|line| line == expected),
+            "{id}: {expected}"
+        );
+    }
+    for (id, priority) in [(foreground, "-1000"), (&background, "1000")] {
+        let (ok, _, error) = farm.cli(&["reorder", "--job", id, "--priority", priority]);
+        assert!(
+            !ok && error.contains("priority-outside-placement"),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        farm.ok(&["reorder", "--job", &background, "--priority", "-1001"])["priority"],
+        -1001
+    );
+}
+
+#[test]
 fn sixteen_evictions_end_the_job_and_the_wrapper_holds_the_allowance() {
     // The ceiling counts evicted starts job-wide, while consumed starts
     // stay inside max_attempts. Sixteen reclaims therefore buy fifteen

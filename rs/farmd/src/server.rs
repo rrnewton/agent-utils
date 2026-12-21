@@ -1106,8 +1106,8 @@ fn soak_reclaim_requested(all: &[Job], workers: &[WorkerRecord], worker: &str, j
         .filter(|j| j.state == "running" && j.attempts.last().is_some_and(|a| a.worker == worker))
         .collect();
     let b = governor::AdmissionBounds {
-        band_cpu: g.envelope_cpu_millicores,
-        band_memory: g.envelope_memory_bytes,
+        band_cpu: g.envelope_cpu_millicores.min(s.static_cpu_millicores),
+        band_memory: g.envelope_memory_bytes.min(s.static_memory_bytes),
         static_cpu: s.static_cpu_millicores,
         static_memory: s.static_memory_bytes,
         disk: ad.disk_bytes,
