@@ -3068,6 +3068,7 @@ impl Launcher {
         scratch: &Path,
         risk: &Path,
         stream: &std::os::unix::net::UnixStream,
+        state: &Mutex<BTreeMap<PathBuf, Declared>>,
     ) -> Option<(i32, String, String, String)> {
         let why = self
             .judge_readiness(cfg, &transfer.job.spec.profile, profile, stream)
@@ -3167,8 +3168,7 @@ impl Launcher {
                         }
                     }
                 }
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &e);
-                return (rc, String::new(), e, String::new());
+                return refuse_unless_declared(&scratch, &self.node, &e, "", state);
             }
         };
         // The whole transfer and this box's config, before custody,
@@ -3180,8 +3180,7 @@ impl Launcher {
         let transfer = match crate::htcondor::read_transfer(&scratch) {
             Ok(t) => t,
             Err(why) => {
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                return (rc, String::new(), why, String::new());
+                return refuse_unless_declared(&scratch, &self.node, &why, "", state);
             }
         };
         let job = transfer.job.id.clone();
@@ -3190,8 +3189,7 @@ impl Launcher {
         // an extra start refuses by its own name, before any claim
         // check could turn it into a giveback.
         if let Err(why) = crate::htcondor::validate_transfer_start(&transfer, generation) {
-            let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-            return (rc, String::new(), why, job);
+            return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
         }
         let judged = crate::htcondor::wrapper_admission(&cfg, &transfer.job)
             .and_then(|profile| declared(&transfer, profile).map(|want| (profile, want)));
@@ -3252,8 +3250,7 @@ impl Launcher {
             // the file is unproven custody, and this scratch keeps
             // its envelope in `state` beside the refusal.
             let why = "container-custody-unproven: spawn risk from an earlier attempt still stands, so nothing runs here".to_string();
-            let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-            return (rc, String::new(), why, job);
+            return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
         }
         // The input, verified before anything is displaced. A missing
         // or hash-mismatched bundle used to surface in wrapper setup,
@@ -3266,8 +3263,7 @@ impl Launcher {
                 let why =
                     "bundle-hash-mismatch: the transferred input isn't the bundle the record names"
                         .to_string();
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                return (rc, String::new(), why, job);
+                return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
             }
         }
         // The pinned claim, after the bundle and before the wait:
@@ -3304,8 +3300,7 @@ impl Launcher {
             // marks no victims and spawns nothing.
             if client_gone(stream) {
                 let why = "launcher-vacated: the wrapper client is gone".to_string();
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                return (rc, String::new(), why, job);
+                return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
             }
             if state.lock().unwrap().contains_key(&scratch) {
                 return (
@@ -3318,8 +3313,7 @@ impl Launcher {
             // A veto created during the wait counts too.
             if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
                 let why = "vetoed: the local veto file exists".to_string();
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                return (rc, String::new(), why, job);
+                return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
             }
             // Readiness again, from the latest file, before this
             // pass can mark victims or declare: the wait can run
@@ -3344,8 +3338,7 @@ impl Launcher {
             {
                 Ok(b) => b,
                 Err(why) => {
-                    let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                    return (rc, String::new(), why, job);
+                    return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
                 }
             };
             let refusal = {
@@ -3435,8 +3428,7 @@ impl Launcher {
             };
             let Some((why, wait)) = refusal else { break };
             if !wait || Instant::now() >= wait_until || client_gone(stream) {
-                let rc = crate::htcondor::refuse_scratch(&scratch, &self.node, &why);
-                return (rc, String::new(), why, job);
+                return refuse_unless_declared(&scratch, &self.node, &why, &job, state);
             }
             std::thread::sleep(Duration::from_millis(100));
         }
