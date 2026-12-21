@@ -3619,6 +3619,9 @@ def test_node_scripts_run_every_consumer(
         assert live <= chosen, (path, sorted(live - chosen))
         assert not any(tag.startswith(("python-lifecycle.", "packages.", "cross."))
                        for tag in chosen)
+        if path.endswith("provision-node22"):
+            assert "python.repository-infrastructure.test" in chosen
+    assert "provision-node22" in (REPO_ROOT / "scripts/validate_pin_set.py").read_text()
     for path in ("validation/editions.json", "validation/editions.tsv",
                  "validation/python-tools.txt"):
         assert validate.selection_for([path])[0] == validate.ALL_GROUPS
@@ -3675,3 +3678,22 @@ def test_makefile_observers_are_an_inventory() -> None:
     for name, job in workflow["jobs"].items():  # type: ignore[attr-defined]
         if any(re.search(r"(?m)^\s*make ", run) for run in _runs(job)):
             assert "python" in str(job.get("if", "")), name
+
+
+def test_vibe_makefile_runs_its_targets_not_the_suite(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    validate = _validate_module()
+    steps, _ = validate.selected_graph(frozenset(), frozenset(), all_contract=True)
+    assert {t for t, s in steps.items()
+            if "cd vibe-talk &&" in str(s.get("cmd"))
+            and re.search(r"\bmake\b", str(s.get("cmd")))} == {
+        "vibe-talk.check.contract", "vibe-talk.check.scripts"}
+    monkeypatch.setattr(validate, "changed_paths", lambda _b: ["vibe-talk/Makefile"])
+    monkeypatch.setattr(validate, "changed_file_diffs", lambda _b, _p: {})
+    assert validate.main(["--base", "pinned", "--list"]) == 0
+    chosen = {line.split()[-1] for line in capsys.readouterr().out.splitlines()
+              if "  STEP  " in line}
+    assert {"vibe-talk.check.contract", "vibe-talk.check.scripts",
+            "python.repository-infrastructure.validation-graph"} <= chosen
+    assert not any("browser" in tag for tag in chosen)
