@@ -611,6 +611,15 @@ def path_steps(
     beside every cargo test; the graph already says who invokes what."""
     tags = {tag for path in paths for tag in PATH_STEPS.get(path, ())}
     scripts = [p for p in paths if "/" in p]
+    # A module a command script imports is that command's input too:
+    # private_tmp wraps wrkslots through with-private-tmp.
+    for path in list(scripts):
+        if path.startswith("scripts/") and path.endswith(".py"):
+            module = path[8:-3]
+            scripts += [f"scripts/{f.name}" for f in (REPO_ROOT / "scripts").iterdir()
+                        if f.is_file() and re.search(
+                            rf"(?m)^(?:import|from) {module}\b",
+                            f.read_text(errors="ignore"))]
     tags |= {tag for tag, step in steps.items()
              if any(re.search(rf"(?:(?<![\w./-])|\.\./){re.escape(p)}(?![\w./-])",
                               str(step.get("cmd", ""))) for p in scripts)}
