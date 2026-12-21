@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.47.7] - 2026-12-21
+
+### Fixed
+
+- Takeover drops three needless borrows that clippy under the newer compiler refuses.
+
 ## [0.47.6] - 2026-12-21
 
 ### Fixed
