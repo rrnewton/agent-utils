@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **agentctl**
+- agentctl 0.48.3: fence Antigravity stream timeouts, accept nonconsecutive success counts, and check the native writer during turnover.
 - agentctl 0.48.2: install standalone headless units without requiring Herdr.
 - agentctl 0.48.1: terminate Antigravity headless input messages with a newline.
 - agentctl 0.48.0: run Antigravity over a supervised headless stream with durable conversation binding.

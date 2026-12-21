@@ -1523,10 +1523,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         adapter
             .validate_arguments(&options.arguments)
             .map_err(fail)?;
-        // #1822 (coordb): headless Claude has no bypass carve-out; the
-        // launch's own harness args must carry it, alongside the wrapper's
-        // --permission-prompts mediation.
-        if options.harness == "claude" {
+        // #1822 (coordb): Claude and Antigravity require the approved
+        // bypass argument in the launch, including ad-hoc starts.
+        if matches!(options.harness.as_str(), "claude" | "agy") {
             crate::profiles::require_permission_bypass(
                 &format!("agent {agent_name:?} launch"),
                 &options.harness,
@@ -2542,7 +2541,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         config.unset_env = boxed_unset_env(self.profile_unset_env(&record), slot.is_some());
         // #1822 (coordb): a wrapper (re)launch — run-headless, restart,
         // revive — refuses when the recorded harness args lack the bypass.
-        if record.harness == "claude" {
+        if matches!(record.harness.as_str(), "claude" | "agy") {
             crate::profiles::require_permission_bypass(
                 &format!("agent {agent_name:?} launch"),
                 &record.harness,

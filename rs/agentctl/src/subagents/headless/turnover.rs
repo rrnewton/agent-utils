@@ -958,6 +958,32 @@ enum Mark {
     Ours,
 }
 
+fn prove_no_session_writers(
+    name: &str,
+    harness: &str,
+    directory: &Path,
+    session: &str,
+    scan: impl FnOnce(&str) -> Vec<wrapper::SessionWriter>,
+) -> Result<()> {
+    let adapter = hl::adapter::adapter_for(harness)
+        .ok_or_else(|| fail(format!("unknown headless harness {harness:?}")))?;
+    let adapter = adapter
+        .for_run(directory, session)
+        .map_err(|error| fail(format!("configure {name} conversation binding: {error}")))?
+        .unwrap_or(adapter);
+    let (native, _) = adapter
+        .launch_session(session, false)
+        .map_err(|error| fail(format!("read {name} conversation binding: {error}")))?;
+    let writers = scan(&native);
+    if !writers.is_empty() {
+        return Err(fail(format!(
+            "process(es) {} still run {harness} on session {native}; rerun agentctl turnover {name} once they exit",
+            wrapper::describe_writers(&writers)
+        )));
+    }
+    Ok(())
+}
+
 /// Set or clear the takeover mark, refusing a record whose headless spec is
 /// not an object instead of the silent no-op a damaged spec once made of
 /// both writes (#3041).
@@ -1912,12 +1938,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     failure.error
                 )));
             }
-            let writers = wrapper::session_processes(&old_session);
-            if !writers.is_empty() {
-                return Err(fail(format!(
-                    "process(es) {writers:?} still run Claude Code on session {old_session}; rerun agentctl turnover {name} once they exit"
-                )));
-            }
+            prove_no_session_writers(
+                name,
+                &record.harness,
+                &directory,
+                &old_session,
+                wrapper::session_writers,
+            )?;
             read_handoff(journal)?;
             let _lock = self.lock(name)?;
             let mut switching = self.load(name)?;
@@ -2130,6 +2157,27 @@ mod tests {
         ));
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn turnover_checks_the_bound_antigravity_writer() {
+        let directory = scratch("agy-writer");
+        let adapter = hl::adapter::adapter_for("agy").unwrap();
+        let adapter = adapter.for_run(&directory, OLD).unwrap().unwrap();
+        adapter.record_init_session(NEW).unwrap();
+
+        let error = prove_no_session_writers("agy-test", "agy", &directory, OLD, |session| {
+            assert_eq!(session, NEW);
+            vec![wrapper::SessionWriter {
+                pid: 123,
+                program: "agy".to_owned(),
+            }]
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("123 (agy)") && error.contains(NEW), "{error}");
+        prove_no_session_writers("agy-test", "agy", &directory, OLD, |_| Vec::new()).unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
