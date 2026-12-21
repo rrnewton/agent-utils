@@ -1,36 +1,37 @@
 //! A warm persistent Codex (`codex app-server`) session as a summariser.
 //!
-//! Keeps a pool of `codex app-server` JSON-RPC stdio processes warm across turns, following the
-//! same `initialize` / `initialized` handshake that `agent_usage::codex::probe_app_server` uses,
-//! then running `thread/start` (ephemeral, read-only sandbox, approvals never) and `turn/start`
-//! per request. Defaults to Codex's cheapest model (`gpt-5.4-mini`) with per-kind overrides via
-//! `[summaries.llm.models]`. Sessions recycle after `recycle_turns` or `recycle_tokens` and
-//! respawn on death.
+//! Uses [`super::session_pool::SessionPoolSummarizer`] and reuses
+//! [`agent_usage::codex::app_server_initialize_messages`] and
+//! [`agent_usage::codex::stop_process_group`] rather than duplicating the handshake or teardown.
+//!
+//! Disables shell, exec, multi-agent, sleep, MCP, and web-search tools via CLI flags and starts
+//! threads with `sandbox: "read-only"`, `approvalPolicy: "never"`, `ephemeral: true`, in an empty
+//! non-writable working directory.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::Arc;
+use std::os::unix::process::CommandExt;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Semaphore};
 
-use crate::config::{LlmConfig, SummaryKind};
+use crate::config::LlmConfig;
 
-use super::threads::{parse_thread_answer, ThreadNaming, ThreadRequest, THREAD_RULE, THREAD_STYLE};
-use super::{Summarizer, Summary, SummaryError, SummaryRequest, PROMPT};
+use super::session_pool::{empty_sandbox_dir, SessionFactory, SessionPoolSummarizer, WarmSession};
+use super::SummaryError;
 
 /// The slug this backend contributes to the cache key.
 pub const BACKEND: &str = "codex_session";
 
-struct CodexSession {
+/// One warm `codex app-server` process.
+pub struct CodexSession {
     program: String,
     model: String,
     effort: Option<String>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    stdout_rx: Option<Receiver<String>>,
     next_id: i64,
     thread_id: Option<String>,
     turns: u64,
@@ -38,20 +39,25 @@ struct CodexSession {
 }
 
 impl CodexSession {
-    fn spawn(program: String, model: String, effort: Option<String>) -> Result<Self, SummaryError> {
+    fn spawn(
+        program: String,
+        model: String,
+        effort: Option<String>,
+        timeout: Duration,
+    ) -> Result<Self, SummaryError> {
         let mut session = Self {
             program,
             model,
             effort,
             child: None,
             stdin: None,
-            stdout: None,
+            stdout_rx: None,
             next_id: 1,
             thread_id: None,
             turns: 0,
             tokens: 0,
         };
-        session.start()?;
+        session.start(timeout)?;
         Ok(session)
     }
 
@@ -73,22 +79,36 @@ impl CodexSession {
             })
     }
 
-    fn read_json(&mut self) -> Result<Value, SummaryError> {
-        let stdout = self
-            .stdout
-            .as_mut()
-            .ok_or_else(|| SummaryError::Transport("codex app-server stdout closed".to_owned()))?;
-        let mut raw = String::new();
+    fn read_json(&mut self, deadline: Instant, timeout: Duration) -> Result<Value, SummaryError> {
         loop {
-            raw.clear();
-            let read = stdout.read_line(&mut raw).map_err(|error| {
-                SummaryError::Transport(format!("codex app-server read failed: {error}"))
-            })?;
-            if read == 0 {
-                return Err(SummaryError::Transport(
-                    "codex app-server ended mid-turn".to_owned(),
-                ));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.stop();
+                return Err(SummaryError::Transport(format!(
+                    "codex app-server timed out after {}s",
+                    timeout.as_secs()
+                )));
             }
+            let raw = {
+                let rx = self.stdout_rx.as_ref().ok_or_else(|| {
+                    SummaryError::Transport("codex app-server stdout closed".to_owned())
+                })?;
+                match rx.recv_timeout(remaining) {
+                    Ok(line) => line,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.stop();
+                        return Err(SummaryError::Transport(format!(
+                            "codex app-server timed out after {}s",
+                            timeout.as_secs()
+                        )));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(SummaryError::Transport(
+                            "codex app-server ended mid-turn".to_owned(),
+                        ));
+                    }
+                }
+            };
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 continue;
@@ -99,9 +119,14 @@ impl CodexSession {
         }
     }
 
-    fn wait_for_reply(&mut self, target_id: i64) -> Result<Value, SummaryError> {
+    fn wait_for_reply(
+        &mut self,
+        target_id: i64,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Value, SummaryError> {
         loop {
-            let msg = self.read_json()?;
+            let msg = self.read_json(deadline, timeout)?;
             if msg.get("id").and_then(Value::as_i64) != Some(target_id) {
                 continue;
             }
@@ -119,9 +144,32 @@ impl CodexSession {
         }
     }
 
-    fn start(&mut self) -> Result<(), SummaryError> {
+    fn start(&mut self, timeout: Duration) -> Result<(), SummaryError> {
+        let deadline = Instant::now() + timeout;
         let mut child = Command::new(&self.program)
-            .args(["app-server"])
+            .args([
+                "app-server",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "multi_agent",
+                "--disable",
+                "sleep_tool",
+                "--disable",
+                "defer_goal_tools",
+                "--disable",
+                "tool_suggest",
+                "--disable",
+                "mcp_connection_sharing",
+                "-c",
+                "mcp_servers={}",
+                "-c",
+                "web_search=\"disabled\"",
+            ])
+            .current_dir(empty_sandbox_dir())
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -131,29 +179,45 @@ impl CodexSession {
                     format!("summaries.llm.codex_program ({error})").into_boxed_str(),
                 ))
             })?;
-        self.stdin = child.stdin.take();
-        self.stdout = child.stdout.take().map(BufReader::new);
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
         self.child = Some(child);
         self.thread_id = None;
-        if self.stdin.is_none() || self.stdout.is_none() {
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+            self.stop();
             return Err(SummaryError::Transport(
                 "codex app-server closed stdio at startup".to_owned(),
             ));
-        }
-        // Same JSON-RPC handshake as `agent_usage::codex::probe_app_server`.
-        let init_id = self.alloc_id();
-        self.send_json(&json!({
-            "method": "initialize",
-            "id": init_id,
-            "params": {
-                "clientInfo": {
-                    "name": "vibe-talk",
-                    "version": env!("CARGO_PKG_VERSION"),
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
                 }
             }
-        }))?;
-        let _ = self.wait_for_reply(init_id)?;
-        self.send_json(&json!({"method": "initialized"}))?;
+        });
+        self.stdin = Some(stdin);
+        self.stdout_rx = Some(rx);
+
+        // Reuse `agent_usage::codex::app_server_initialize_messages`.
+        let init_id = self.alloc_id();
+        let init_msgs = agent_usage::codex::app_server_initialize_messages(
+            "vibe-talk",
+            env!("CARGO_PKG_VERSION"),
+            init_id,
+        );
+        self.send_json(&init_msgs[0])?;
+        let _ = self.wait_for_reply(init_id, deadline, timeout)?;
+        self.send_json(&init_msgs[1])?;
 
         let thread_start_id = self.alloc_id();
         let mut params = json!({
@@ -170,7 +234,7 @@ impl CodexSession {
             "id": thread_start_id,
             "params": params,
         }))?;
-        let result = self.wait_for_reply(thread_start_id)?;
+        let result = self.wait_for_reply(thread_start_id, deadline, timeout)?;
         let thread_id = result
             .pointer("/thread/id")
             .or_else(|| result.get("threadId"))
@@ -192,10 +256,22 @@ impl CodexSession {
         }
     }
 
-    fn complete(&mut self, prompt: &str) -> Result<String, SummaryError> {
+    fn stop(&mut self) {
+        self.stdin.take();
+        self.stdout_rx.take();
+        self.thread_id = None;
+        if let Some(mut child) = self.child.take() {
+            agent_usage::codex::stop_process_group(&mut child);
+        }
+    }
+}
+
+impl WarmSession for CodexSession {
+    fn complete(&mut self, prompt: &str, timeout: Duration) -> Result<String, SummaryError> {
+        let deadline = Instant::now() + timeout;
         if !self.alive() || self.thread_id.is_none() {
             self.stop();
-            self.start()?;
+            self.start(timeout)?;
         }
         let thread_id = self
             .thread_id
@@ -213,7 +289,7 @@ impl CodexSession {
         let mut text = String::new();
         let mut deltas = String::new();
         loop {
-            let msg = self.read_json()?;
+            let msg = self.read_json(deadline, timeout)?;
             if msg.get("id").and_then(Value::as_i64) == Some(turn_id) {
                 if let Some(err) = msg.get("error") {
                     let message = err
@@ -297,14 +373,12 @@ impl CodexSession {
         }
     }
 
-    fn stop(&mut self) {
-        self.stdin.take();
-        self.stdout.take();
-        self.thread_id = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    fn turns(&self) -> u64 {
+        self.turns
+    }
+
+    fn tokens(&self) -> u64 {
+        self.tokens
     }
 }
 
@@ -314,169 +388,49 @@ impl Drop for CodexSession {
     }
 }
 
-struct Pool {
-    config: LlmConfig,
-    slots: Semaphore,
-    idle: Mutex<HashMap<String, Vec<CodexSession>>>,
+/// Factory spawning warm `codex app-server` sessions.
+pub struct CodexFactory {
+    program: String,
+    effort: Option<String>,
 }
 
-impl Pool {
-    async fn complete(&self, model: &str, prompt: &str) -> Result<String, SummaryError> {
-        let _permit = self
-            .slots
-            .acquire()
-            .await
-            .map_err(|_| SummaryError::Transport("codex session pool closed".to_owned()))?;
-        let pooled = {
-            let mut idle = self.idle.lock().await;
-            idle.get_mut(model).and_then(Vec::pop)
-        };
-        let program = self.config.codex_program.clone();
-        let model_owned = model.to_owned();
-        let effort = self.config.effort.clone();
-        let prompt = prompt.to_owned();
-        let (session, result) = tokio::task::spawn_blocking(move || {
-            let mut session = match pooled {
-                Some(session) => session,
-                None => match CodexSession::spawn(program, model_owned, effort) {
-                    Ok(session) => session,
-                    Err(error) => return (None, Err(error)),
-                },
-            };
-            let result = session.complete(&prompt);
-            (Some(session), result)
-        })
-        .await
-        .map_err(|error| SummaryError::Transport(format!("codex session task failed: {error}")))?;
-        let text = result?;
-        if let Some(session) = session {
-            let recycle = session.turns >= self.config.recycle_turns
-                || session.tokens >= self.config.recycle_tokens;
-            if !recycle {
-                self.idle
-                    .lock()
-                    .await
-                    .entry(model.to_owned())
-                    .or_default()
-                    .push(session);
-            }
-        }
-        Ok(text)
-    }
-}
+impl SessionFactory for CodexFactory {
+    type Session = CodexSession;
 
-/// The `codex_session` summariser: a warm pool of `codex app-server` sessions behind [`Summarizer`].
-pub struct CodexSessionSummarizer {
-    config: LlmConfig,
-    pool: Arc<Pool>,
-    policy: String,
-    health: Arc<super::health::SummarizerHealth>,
-}
-
-impl CodexSessionSummarizer {
-    /// Build the summariser; processes start lazily on first use per model.
-    #[must_use]
-    pub fn new(config: LlmConfig) -> Self {
-        let policy = format!(
-            "{PROMPT}\nbackend={BACKEND}\nmodel={}\neffort={}",
-            config.model,
-            config.effort.as_deref().unwrap_or("")
-        );
-        let pool = Arc::new(Pool {
-            slots: Semaphore::new(config.pool_size as usize),
-            idle: Mutex::new(HashMap::new()),
-            config: config.clone(),
-        });
-        let health = Arc::new(super::health::SummarizerHealth::new(
-            std::time::Duration::from_secs(config.fallback_cooldown_seconds),
-        ));
-        Self {
-            config,
-            pool,
-            policy,
-            health,
-        }
-    }
-
-    async fn complete(&self, kind: SummaryKind, prompt: &str) -> Result<String, SummaryError> {
-        let chain = self.config.chain_for(kind);
-        let order = self.health.order(kind, &chain, std::time::Instant::now());
-        let mut last: Option<SummaryError> = None;
-        for (index, model) in order.iter().enumerate() {
-            match self.pool.complete(model, prompt).await {
-                Ok(text) => {
-                    self.health
-                        .record_success(kind, model, std::time::Instant::now());
-                    return Ok(text);
-                }
-                Err(error) => {
-                    self.health.cool(kind, model, std::time::Instant::now());
-                    if let Some(next) = order.get(index + 1) {
-                        self.health.note_switch(kind, model, next, &error);
-                    }
-                    last = Some(error);
-                }
-            }
-        }
-        let error = last.unwrap_or(SummaryError::NotConfigured("summaries.llm.models"));
-        self.health
-            .record_all_failed(kind, &error, std::time::Instant::now());
-        Err(error)
-    }
-}
-
-#[async_trait]
-impl Summarizer for CodexSessionSummarizer {
-    fn summarizer_health(&self) -> Option<super::health::SummarizerHealthReport> {
-        Some(self.health.report(std::time::Instant::now()))
-    }
-
-    fn attach_health_listener(&self, listener: super::health::HealthListener) {
-        self.health.set_listener(listener);
+    fn backend(&self) -> &'static str {
+        BACKEND
     }
 
     fn describe(&self) -> &'static str {
         "Codex session"
     }
 
-    fn backend(&self) -> &'static str {
-        BACKEND
+    fn spawn(&self, model: &str, timeout: Duration) -> Result<Self::Session, SummaryError> {
+        CodexSession::spawn(
+            self.program.clone(),
+            model.to_owned(),
+            self.effort.clone(),
+            timeout,
+        )
     }
+}
 
-    fn policy_input(&self) -> &str {
-        &self.policy
-    }
+/// The `codex_session` summariser: a warm pool of `codex app-server` sessions behind [`super::Summarizer`].
+pub type CodexSessionSummarizer = SessionPoolSummarizer<CodexFactory>;
 
-    fn names_threads(&self) -> bool {
-        true
-    }
-
-    async fn name_thread(&self, request: &ThreadRequest<'_>) -> Result<ThreadNaming, SummaryError> {
-        let prompt = format!(
-            "{THREAD_RULE}\n{THREAD_STYLE}\nKeep the sentence under {} characters.\n\n{}",
-            request.sentence_chars,
-            request.prompt()
-        );
-        let reply = self.complete(SummaryKind::ThreadName, &prompt).await?;
-        parse_thread_answer(&reply, request.sentence_chars)
-    }
-
-    async fn complete_prompt(&self, system: &str, prompt: &str) -> Result<String, SummaryError> {
-        let combined = format!("{system}\n\n{prompt}");
-        self.complete(SummaryKind::SideAgent, &combined).await
-    }
-
-    async fn summarize(&self, request: &SummaryRequest<'_>) -> Result<Summary, SummaryError> {
-        let text = self
-            .complete(SummaryKind::Message, request.prompt())
-            .await?;
-        let (text, cut_at) = super::agent::plain_uncut(&text, request.target_chars);
-        Ok(Summary { text, cut_at })
-    }
+/// Build a [`CodexSessionSummarizer`] from `[summaries.llm]`.
+#[must_use]
+pub fn new(config: LlmConfig) -> CodexSessionSummarizer {
+    let factory = CodexFactory {
+        program: config.codex_program.clone(),
+        effort: config.effort.clone(),
+    };
+    SessionPoolSummarizer::new(config, factory)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Summarizer, SummaryRequest};
     use super::*;
 
     fn config(program: String) -> LlmConfig {
@@ -521,7 +475,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_program_names_the_setting() {
-        let summarizer = CodexSessionSummarizer::new(config("/nonexistent/codex".to_owned()));
+        let summarizer = new(config("/nonexistent/codex".to_owned()));
         let error = summarizer
             .summarize(&SummaryRequest::new(&sample_message(), &[], 160))
             .await
@@ -565,7 +519,7 @@ mod tests {
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod");
         }
-        let summarizer = CodexSessionSummarizer::new(config(script.to_string_lossy().into_owned()));
+        let summarizer = new(config(script.to_string_lossy().into_owned()));
         let first = summarizer
             .summarize(&SummaryRequest::new(&sample_message(), &[], 160))
             .await

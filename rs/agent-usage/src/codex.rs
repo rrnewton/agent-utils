@@ -139,6 +139,19 @@ pub fn parse_rate_limits(result: &Value) -> Result<(Vec<Meter>, Option<String>),
     Ok((meters, plan))
 }
 
+/// The two JSON-RPC handshake messages every `codex app-server` client sends first.
+pub fn app_server_initialize_messages(
+    client_name: &str,
+    client_version: &str,
+    id: i64,
+) -> [Value; 2] {
+    [
+        json!({"method": "initialize", "id": id,
+               "params": {"clientInfo": {"name": client_name, "version": client_version}}}),
+        json!({"method": "initialized"}),
+    ]
+}
+
 /// Run `codex app-server` and ask for the rate limits. Returns the `result` object.
 pub fn probe_app_server(binary: &str, timeout: Duration) -> Result<Value, String> {
     let mut child = Command::new(binary)
@@ -160,10 +173,10 @@ pub fn probe_app_server(binary: &str, timeout: Duration) -> Result<Value, String
             }
         }
     });
+    let init = app_server_initialize_messages("agent-usage", env!("CARGO_PKG_VERSION"), 1);
     let messages = [
-        json!({"method": "initialize", "id": 1,
-               "params": {"clientInfo": {"name": "agent-usage", "version": env!("CARGO_PKG_VERSION")}}}),
-        json!({"method": "initialized"}),
+        init[0].clone(),
+        init[1].clone(),
         json!({"method": "account/rateLimits/read", "id": 2,
                "params": {"excludeResetCreditDetails": true}}),
     ];
@@ -215,9 +228,13 @@ pub fn probe_app_server(binary: &str, timeout: Duration) -> Result<Value, String
     outcome
 }
 
-/// Stop the app-server and anything it started: it runs in its own process group, and a launcher
+/// Stop an app-server and anything it started: it runs in its own process group, and a launcher
 /// in front of the real binary would otherwise leave the server orphaned. Its stdin is already
 /// closed, which makes a well-behaved server exit by itself; SIGTERM after 2 s, SIGKILL after 3 s.
+pub fn stop_process_group(child: &mut std::process::Child) {
+    stop_group(child);
+}
+
 fn stop_group(child: &mut std::process::Child) {
     let pgid = child.id() as libc::pid_t;
     let waited = |child: &mut std::process::Child, ms: u64| {

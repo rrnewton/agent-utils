@@ -6,7 +6,10 @@
 //! which reads [`Session::turns`] and [`Session::tokens`] and drops the session.
 
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -15,7 +18,7 @@ use crate::protocol;
 /// How to start one session process.
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
-    /// The `claude` program (a path, for tests and non-default installs).
+    /// The harness program (a path, for tests and non-default installs).
     pub program: String,
     /// Model passed as `--model`, when set.
     pub model: Option<String>,
@@ -23,6 +26,12 @@ pub struct SessionConfig {
     pub effort: Option<String>,
     /// Extra operator arguments, validated against [`protocol::RESERVED_ARGUMENTS`].
     pub arguments: Vec<String>,
+    /// Optional explicit full argv override (for stream-json harnesses such as `agy` whose
+    /// CLI flags differ from `claude`'s). When `Some`, `program` is invoked with these exact
+    /// arguments instead of `protocol::protocol_arguments()` + `--tools ""`.
+    pub raw_argv: Option<Vec<String>>,
+    /// Optional working directory for the child process (e.g. an empty sandbox directory).
+    pub working_dir: Option<PathBuf>,
 }
 
 impl Default for SessionConfig {
@@ -32,6 +41,8 @@ impl Default for SessionConfig {
             model: None,
             effort: None,
             arguments: Vec::new(),
+            raw_argv: None,
+            working_dir: None,
         }
     }
 }
@@ -56,16 +67,21 @@ pub enum Error {
     Refused(String),
     /// The harness output could not be understood.
     Shape(String),
+    /// The turn did not finish within the configured deadline.
+    Timeout(Duration),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Spawn(error) => write!(formatter, "claude session could not start: {error}"),
-            Self::Died => write!(formatter, "claude session ended mid-turn"),
-            Self::Refused(message) => write!(formatter, "claude session refused: {message}"),
+            Self::Spawn(error) => write!(formatter, "session could not start: {error}"),
+            Self::Died => write!(formatter, "session ended mid-turn"),
+            Self::Refused(message) => write!(formatter, "session refused: {message}"),
             Self::Shape(message) => {
-                write!(formatter, "claude session answered unusably: {message}")
+                write!(formatter, "session answered unusably: {message}")
+            }
+            Self::Timeout(limit) => {
+                write!(formatter, "session timed out after {}s", limit.as_secs())
             }
         }
     }
@@ -79,7 +95,7 @@ pub struct Session {
     session_id: String,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
-    stdout: Option<BufReader<ChildStdout>>,
+    stdout_rx: Option<Receiver<String>>,
     turns: u64,
     tokens: u64,
 }
@@ -92,14 +108,16 @@ impl Session {
     /// [`Error::Spawn`] when the program cannot be started, or a plain message when the
     /// configured arguments are reserved.
     pub fn spawn(config: SessionConfig) -> Result<Self, Error> {
-        protocol::validate_arguments(&config.arguments).map_err(Error::Shape)?;
+        if config.raw_argv.is_none() {
+            protocol::validate_arguments(&config.arguments).map_err(Error::Shape)?;
+        }
         let session_id = protocol::random_uuid().map_err(Error::Spawn)?;
         let mut session = Self {
             config,
             session_id,
             child: None,
             stdin: None,
-            stdout: None,
+            stdout_rx: None,
             turns: 0,
             tokens: 0,
         };
@@ -108,33 +126,68 @@ impl Session {
     }
 
     fn start(&mut self) -> Result<(), Error> {
-        let mut argv = protocol::protocol_arguments();
-        argv.extend(protocol::effective_arguments(&self.config.arguments, false));
-        // A summariser session never runs tools: an empty tool list, always.
-        argv.push("--tools".to_owned());
-        argv.push(String::new());
-        if let Some(model) = &self.config.model {
-            argv.push("--model".to_owned());
-            argv.push(model.clone());
-        }
-        if let Some(effort) = &self.config.effort {
-            argv.push("--effort".to_owned());
-            argv.push(effort.clone());
-        }
-        let mut child = Command::new(&self.config.program)
-            .args(&argv)
+        let argv = if let Some(raw) = &self.config.raw_argv {
+            raw.clone()
+        } else {
+            let mut argv = protocol::protocol_arguments();
+            argv.extend(protocol::effective_arguments(&self.config.arguments, false));
+            // A summariser session never runs tools: an empty tool list, always.
+            argv.push("--tools".to_owned());
+            argv.push(String::new());
+            if let Some(model) = &self.config.model {
+                argv.push("--model".to_owned());
+                argv.push(model.clone());
+            }
+            if let Some(effort) = &self.config.effort {
+                argv.push("--effort".to_owned());
+                argv.push(effort.clone());
+            }
+            argv
+        };
+        let mut cmd = Command::new(&self.config.program);
+        cmd.args(&argv)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(Error::Spawn)?;
-        self.stdin = child.stdin.take();
-        self.stdout = child.stdout.take().map(BufReader::new);
-        self.child = Some(child);
-        if self.stdin.is_none() || self.stdout.is_none() {
-            return Err(Error::Died);
+            .stderr(Stdio::null());
+        if let Some(dir) = &self.config.working_dir {
+            cmd.current_dir(dir);
         }
+        let mut child = cmd.spawn().map_err(Error::Spawn)?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        self.child = Some(child);
+        let (Some(stdin), Some(stdout)) = (stdin, stdout) else {
+            self.kill();
+            return Err(Error::Died);
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if tx.send(line.clone()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        self.stdin = Some(stdin);
+        self.stdout_rx = Some(rx);
         Ok(())
+    }
+
+    fn kill(&mut self) {
+        self.stdin.take();
+        self.stdout_rx.take();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     /// Whether the process is still running.
@@ -164,7 +217,21 @@ impl Session {
     /// [`Error`] when the process cannot run or the turn fails; a dead process fails the
     /// in-flight turn as [`Error::Died`] rather than silently replaying it.
     pub fn complete(&mut self, prompt: &str) -> Result<Turn, Error> {
+        self.complete_with_timeout(prompt, None)
+    }
+
+    /// Run one turn with an optional wall-clock timeout; kills the child on timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] if the turn does not complete within `timeout`.
+    pub fn complete_with_timeout(
+        &mut self,
+        prompt: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Turn, Error> {
         if !self.alive() {
+            self.kill();
             self.start()?;
         }
         let uuid = protocol::random_uuid().map_err(Error::Spawn)?;
@@ -173,16 +240,31 @@ impl Session {
         stdin.write_all(line.as_bytes()).map_err(|_| Error::Died)?;
         stdin.flush().map_err(|_| Error::Died)?;
 
+        let deadline = timeout.map(|limit| Instant::now() + limit);
         let mut text = String::new();
         let mut tokens = None;
-        let stdout = self.stdout.as_mut().ok_or(Error::Died)?;
-        let mut raw = String::new();
         loop {
-            raw.clear();
-            let read = stdout.read_line(&mut raw).map_err(|_| Error::Died)?;
-            if read == 0 {
-                return Err(Error::Died);
-            }
+            let raw = {
+                let rx = self.stdout_rx.as_ref().ok_or(Error::Died)?;
+                match deadline {
+                    Some(end) => {
+                        let remaining = end.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            self.kill();
+                            return Err(Error::Timeout(timeout.unwrap_or_default()));
+                        }
+                        match rx.recv_timeout(remaining) {
+                            Ok(line) => line,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                self.kill();
+                                return Err(Error::Timeout(timeout.unwrap_or_default()));
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(Error::Died),
+                        }
+                    }
+                    None => rx.recv().map_err(|_| Error::Died)?,
+                }
+            };
             let Ok(value) = serde_json::from_str::<Value>(raw.trim()) else {
                 continue;
             };
@@ -205,12 +287,26 @@ impl Session {
                 }
                 Some("result") => {
                     if let Some(usage) = value.get("usage") {
-                        let sum = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-                        tokens = Some(sum("input_tokens") + sum("output_tokens"));
+                        let total = usage.get("total_tokens").and_then(Value::as_u64);
+                        tokens = total.or_else(|| {
+                            let sum =
+                                |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+                            Some(sum("input_tokens") + sum("output_tokens"))
+                        });
                     }
-                    if value.get("subtype").and_then(Value::as_str) == Some("success") {
+                    let is_error = value
+                        .get("is_error")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let subtype = value.get("subtype").and_then(Value::as_str);
+                    let ok = !is_error && (subtype == Some("success") || subtype.is_none());
+                    if ok {
                         if text.is_empty() {
-                            if let Some(result) = value.get("result").and_then(Value::as_str) {
+                            if let Some(result) = value
+                                .get("result")
+                                .or_else(|| value.get("response"))
+                                .and_then(Value::as_str)
+                            {
                                 text = result.to_owned();
                             }
                         }
@@ -222,6 +318,16 @@ impl Session {
                     }
                     let message = value
                         .get("result")
+                        .or_else(|| value.get("error"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("error result")
+                        .to_owned();
+                    return Err(Error::Refused(message));
+                }
+                Some("error") => {
+                    let message = value
+                        .get("message")
+                        .or_else(|| value.get("error"))
                         .and_then(Value::as_str)
                         .unwrap_or("error result")
                         .to_owned();
@@ -235,9 +341,6 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.kill();
     }
 }
