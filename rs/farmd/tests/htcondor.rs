@@ -5599,11 +5599,11 @@ fn a_reorder_survives_a_giveback_and_a_manual_hold_doesnt_free_the_node() {
     f.give_back(&id, 1);
     let st = f.ok(&["status", "--job", &id]);
     assert_eq!(st["job"]["state"], "queued", "{st}");
-    assert_eq!(
-        attempt_shapes(&st),
-        json!([[1, "given_back"], [2, "given_back"]]),
-        "{st}"
-    );
+    // Only the newest giveback attempt stays, as the shared
+    // validator allows one; the count is what keeps the first one
+    // visible.
+    assert_eq!(attempt_shapes(&st), json!([[2, "given_back"]]), "{st}");
+    assert_eq!(st["job"]["givebacks"], 2, "{st}");
     assert_eq!(st["priority"], 37, "{st}");
     assert!(sub(&f).contains("priority = 37\n"), "{}", sub(&f));
     assert!(sub(&f).contains(&term(&f)), "{}", sub(&f));
