@@ -682,7 +682,7 @@ def test_config_locations_chain_and_links(h: Harness) -> None:
     with pytest.raises(ScratchError):
         check_directory_chain(h.tmp, owner=0)
     if Path("/usr/bin/sudo").is_file():
-        check_file_ancestry(Path("/usr/bin/sudo"), owner=0)
+        check_file_ancestry(Path("/usr/bin/sudo").resolve(), owner=0)
     with pytest.raises(ScratchError):
         check_file_ancestry(real, owner=0)
 
