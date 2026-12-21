@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.60.8] - 2026-12-21
+
+### Fixed
+
+- The readiness gate takes one `LaunchArrival` — scratch, spawn risk, client and declarations — instead of eight loose parameters, which clippy refused after the state recheck added the eighth. Nothing about the gate's answer changes.
+
+
 ## [0.60.7] - 2026-12-20
 
 ### Fixed

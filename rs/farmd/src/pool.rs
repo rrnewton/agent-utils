@@ -2472,6 +2472,16 @@ pub struct Launcher {
     manifests: ManifestResolver,
 }
 
+/// One arrival at the launcher, as the gates judge it: where its
+/// scratch and spawn risk stand, the client that has to stay alive,
+/// and the declarations another arrival could have joined meanwhile.
+struct LaunchArrival<'a> {
+    scratch: &'a Path,
+    risk: &'a Path,
+    stream: &'a std::os::unix::net::UnixStream,
+    state: &'a Mutex<BTreeMap<PathBuf, Declared>>,
+}
+
 impl Launcher {
     /// A launcher for one node, running this binary as its wrapper.
     pub fn new(
@@ -3057,28 +3067,29 @@ impl Launcher {
         cfg: &WorkerConfig,
         transfer: &crate::htcondor::Transfer,
         profile: &worker::Profile,
-        scratch: &Path,
-        risk: &Path,
-        stream: &std::os::unix::net::UnixStream,
-        state: &Mutex<BTreeMap<PathBuf, Declared>>,
+        arrival: &LaunchArrival<'_>,
     ) -> Option<(i32, String, String, String)> {
         let why = self
-            .judge_readiness(cfg, &transfer.job.spec.profile, profile, stream)
+            .judge_readiness(cfg, &transfer.job.spec.profile, profile, arrival.stream)
             .err()?;
         let job = &transfer.job.id;
         if let Some(out) = manifest_refusal(
-            scratch,
+            arrival.scratch,
             &self.node,
-            risk,
-            stream,
+            arrival.risk,
+            arrival.stream,
             job,
-            state,
+            arrival.state,
             crate::htcondor::manifest_mismatch(cfg, transfer, &*self.manifests),
         ) {
             return Some(out);
         }
         Some(refuse_unless_declared(
-            scratch, &self.node, &why, job, state,
+            arrival.scratch,
+            &self.node,
+            &why,
+            job,
+            arrival.state,
         ))
     }
 
@@ -3231,9 +3242,17 @@ impl Launcher {
         // the shared helper below gives a pinned claim the box
         // can't prove back typed. What the gate saves either way is
         // everything the host would have done first.
-        if let Some(out) =
-            self.readiness_answer(&cfg, &transfer, profile, &scratch, &risk, stream, state)
-        {
+        if let Some(out) = self.readiness_answer(
+            &cfg,
+            &transfer,
+            profile,
+            &LaunchArrival {
+                scratch: &scratch,
+                risk: &risk,
+                stream,
+                state,
+            },
+        ) {
             return out;
         }
         let timeout_secs = transfer.job.spec.timeout_secs;
@@ -3314,9 +3333,17 @@ impl Launcher {
             // this candidate queues. A correction landing after a
             // pass already marked victims can't unmark them, but
             // it still stops the declaration they were marked for.
-            if let Some(out) =
-                self.readiness_answer(&cfg, &transfer, profile, &scratch, &risk, stream, state)
-            {
+            if let Some(out) = self.readiness_answer(
+                &cfg,
+                &transfer,
+                profile,
+                &LaunchArrival {
+                    scratch: &scratch,
+                    risk: &risk,
+                    stream,
+                    state,
+                },
+            ) {
                 return out;
             }
             // The runtime's live bounds where there is one, since
