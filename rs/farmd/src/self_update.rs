@@ -841,12 +841,17 @@ pub fn check_and_apply(
     Ok(Some(rec))
 }
 
-/// Replace the running Unix process image with the newly swapped binary using
-/// the exact same CLI arguments (`execv`). Only returns on error.
+/// Replace the running Unix process image with the newly swapped binary
+/// (`execv`), carrying the CLI's resolved replay form rather than what
+/// was typed: a prefix may not be unique in the newer binary, and an old
+/// alias may have retired there. Only returns on error.
 #[cfg(not(windows))]
 pub fn reexec_self(exe: &Path) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = match crate::cli::replay_args() {
+        Some(args) => args.into_iter().map(Into::into).collect(),
+        None => std::env::args_os().skip(1).collect(),
+    };
     let err = std::process::Command::new(exe).args(&args).exec();
     Err(format!("reexec {}: {err}", exe.display()))
 }

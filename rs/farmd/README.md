@@ -19,8 +19,15 @@ container job; image must already be local, farmd never pulls),
 the reference server already has for that submitter), and
 `htcondor-demo.py` (one container job on a loopback IDTOKENS pool).
 
+The top level is the job verbs and running a machine, while the
+operator commands — the daemons, tokens, tray, governor, storage,
+HTCondor's operator half — live flat under `farmd adv`, with hidden
+byte-quiet aliases keeping every old spelling working. Protocol
+that other programs start, the HTCondor wrapper included, didn't
+move at all, and neither did anything farmd renders this cycle.
+
 Honest scope: loopback or Unix socket, optionally forwarded by SSH
-stream-local units (`farmd unit-templates`). One bounded
+stream-local units (`farmd adv unit-templates`). One bounded
 second-machine trial ran 4/4 jobs on farmd 0.2.0 over an existing
 interactive SSH master — ungoverned, a 300 s deadline rather than the
 30 s default, without strict host keys, units, or linger, so the

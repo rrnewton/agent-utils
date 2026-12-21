@@ -27,7 +27,7 @@ installed by hand, not this runbook, an upgrade, or a watcher proven.
 ## Transport choice
 
 Shared boxes use a Unix socket carried by SSH stream-local forwarding:
-`farmd serve --state DIR --listen unix:/run/user/UID/farmd/farmd.sock`
+`farmd adv serve --state DIR --listen unix:/run/user/UID/farmd/farmd.sock`
 (substitute the state directory and UID; own mode-700 parent),
 forwarded into an own mode-700 directory on the worker. Other local users
 can neither squat nor connect, and no loopback signing oracle is exposed.
@@ -111,14 +111,14 @@ rather than guessed at.
    (above). Move a worker token by SSH stdin, never argv or a shared
    filesystem; save it mode 600 on the worker in
    `~/.local/state/farmd/credentials/` (mode 700, likewise verified),
-   never `~/.config`. Pin `farmd identity --state "$STATE"` output
+   never `~/.config`. Pin `farmd adv identity --state "$STATE"` output
    out of band.
 2. Write the worker config with a non-empty `allowed_submitters`, local
    state, the veto file present, and (for a donor box) a governor profile
    whose base is the machine. Worker totals are asserted in config, not
    detected, so set values the machine can really give. Keep the veto
    until doctor and ping pass.
-3. `farmd unit-templates` prints server, tunnel, and worker user units;
+3. `farmd adv unit-templates` prints server, tunnel, and worker user units;
    edit absolute binary/config/state/socket paths and `PATH`, install by
    hand. The tunnel wants `BatchMode`, `ExitOnForwardFailure=yes`,
    `StreamLocalBindUnlink=yes`, server-alive, strict host keys. Do not
@@ -140,7 +140,7 @@ rather than guessed at.
    under `state_dir`, creates an absent root mode 700 as the worker
    would, and names an existing wider one `state-permissions` with a
    nonzero verdict, neither chmodding nor probing under it, so this
-   doctor-then-worker order is safe on purpose — then `farmd ping --server
+   doctor-then-worker order is safe on purpose — then `farmd adv ping --server
    unix:/abs/path --server-key HEX --token-file FILE` with the worker
    token (claims nothing; substitute the forwarded socket, pinned key,
    and token file), then remove the veto and submit one small job.
@@ -152,13 +152,13 @@ journal has no attempt still reporting. A vetoed worker still polls and
 advertises, so the queue can say it is vetoed. There is no SIGTERM drain
 or config reload — every config, token, image-profile, or binary change
 below is a restart — so an abrupt stop abandons attempts to lease expiry.
-Revocation (`farmd token revoke --state DIR --id ID`) refuses new
+Revocation (`farmd adv token revoke --state DIR --id ID`) refuses new
 requests at once but does not stop a running attempt (its later report
 refuses); rotation is drain, revoke, mint again — revocation removes
 the record,
 so the same ID may be re-minted, to a fresh destination file, never
-over the old one — and restart with the new file. Check `farmd token
-list --state DIR` first rather than guessing an ID's state. There are no token
+over the old one — and restart with the new file. Check `farmd adv
+token list --state DIR` first rather than guessing an ID's state. There are no token
 expiries, capacity bindings, enrollment ledger, or server-key rotation
 command; a leaked worker token can lie about static capacity, and one
 token per box is what makes revoking one box possible at all. Keep the
@@ -173,13 +173,26 @@ print-only and the sequence is the operator's, so treat the first
 standing box as the trial that proves or corrects this section, and
 record every departure.
 
-`farmd unit-templates` prints three user units; pass the real values
+`farmd adv unit-templates` prints three user units; pass the real values
 (`--binary`, `--state`, `--config`, `--socket`, `--remote-socket`,
 `--ssh-host`, `--token-file`, `--server-key`) instead of editing
 placeholders by eye, then split the output by hand into
 `~/.config/systemd/user/farmd-server.service` on the server box and
 `farmd-tunnel.service` plus `farmd-worker.service` on each worker.
-Never install all three everywhere. Points the templates cannot decide:
+Never install all three everywhere.
+
+The printed units keep the old spelling in `ExecStart`, `farmd serve`
+and `farmd worker`, and that's deliberate for this cycle rather
+than something to correct by hand. A print-only template names
+whatever binary the operator gave it, an installed unit outlives an
+upgrade and a downgrade alike, and the hidden alias is byte-quiet,
+so the unit's output doesn't change and no note appears where stderr
+isn't a terminal. The portal, which upgrades separately from the
+binary it was pointed at, and installer-written units and launchers
+keep the old spelling for the same reason. Commands in this runbook
+that a person types use `farmd adv ...`; units, templates and other
+machine argv don't, and a unit somebody already installed needs no
+edit at all for the tiering. Points the templates cannot decide:
 
 - One `--socket` spells both the server's listening path and the
   worker's forwarded path, each on its own box (the default `%t` is
@@ -189,7 +202,7 @@ Never install all three everywhere. Points the templates cannot decide:
   specifier. Add the worker-side unlink `ExecStartPre` from enrollment
   step 3 — the template does not carry it.
 - The server unit carries no quota flags, so the printed unit runs
-  every `serve` default (disk section below). A standing farm that
+  every `adv serve` default (disk section below). A standing farm that
   wants other bounds writes them into `ExecStart` explicitly and
   records them; a default nobody chose is still a decision.
 - Only the worker unit sets `PATH` (`/usr/local/bin:/usr/bin:/bin`).
@@ -250,7 +263,7 @@ described and scheduled as exactly that.
 First start, in order, with the veto file present throughout: install
 the units, `systemctl --user daemon-reload`, enable and start the server
 on the server box, then on the worker `farmd doctor --config FILE`,
-start the tunnel, `farmd ping` through the forwarded socket with the
+start the tunnel, `farmd adv ping` through the forwarded socket with the
 worker token, and only then enable and start the worker. Confirm in
 `farmd queue` that the worker advertises as vetoed with the capacity and
 profiles its config asserts — asserted, not detected — then remove the
@@ -261,7 +274,7 @@ a unit started but not enabled silently does not come back, so check
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now farmd-tunnel.service   # worker, after doctor
-# ping through the forwarded socket here, veto still present
+# farmd adv ping through the forwarded socket here, veto still present
 systemctl --user enable --now farmd-worker.service
 systemctl --user status farmd-tunnel.service farmd-worker.service
 ```
@@ -409,7 +422,11 @@ state records are one prototype's, so the unit of upgrade is the whole
 farm at once, drained. A worker left on the old binary is not a canary;
 it is an untested combination, and the passive install named at the top
 — an old binary put there by hand — is exactly the state this section
-exists to leave deliberately rather than drift into.
+exists to leave deliberately rather than drift into. The `adv`
+tiering isn't an exception that needs its own step in either
+direction, because every moved command kept a byte-quiet top-level
+alias and nothing farmd renders changed spelling, so an installed
+unit runs on the new binary and would still run if you rolled back.
 
 1. Record what is running: `farmd --version` on the server and every
    worker (a checkout install names its commit; an archive or plain
@@ -478,7 +495,7 @@ is not monitoring. Name the watcher in the
 enrollment record — the person or roster a degraded farm is reported to
 — before the first timer is enabled.
 
-The tray and `tray --stream` keep the poll contract themselves, with
+The tray and `adv tray --stream` keep the poll contract themselves, with
 the dashboard single-flighting its tabs behind the same floor, so
 they're not a reason to write a second poller at a tighter cadence.
 Installing one doesn't start it, and status proves managed files
@@ -508,7 +525,7 @@ admin token. Health is submitter-or-admin — a worker token refuses —
 and storage and limits are admin-only, so polling from a worker means
 putting an admin credential on every worker to save one hop. Do not.
 The local governor section needs `--config` on the worker itself; read
-that box with `farmd governor status --config FILE` when diagnosing it,
+that box with `farmd adv governor status --config FILE` when diagnosing it,
 instead of widening the credential the standing poll carries.
 
 ```bash
@@ -568,7 +585,7 @@ mode 700.
 
 Budget each box in writing before it fills, because the wired bounds
 cover less than their names suggest, and the unwired one covers nothing.
-Defaults here are the shipped ones (`farmd help serve`, USER_GUIDE);
+Defaults here are the shipped ones (`farmd help adv serve`, USER_GUIDE);
 a standing unit that changes one says so in `ExecStart`.
 
 **Server.** `--max-state-bytes` (64 GiB by default) bounds committed
@@ -638,7 +655,7 @@ configured and the cache off (`attempts/` onto `state_dir` would put
 is ordinary, and an unresolvable tree with no store to judge stays
 doctor's unreadable finding.
 
-`farmd storage audit [--state DIR] [--config FILE]` is how you size
+`farmd adv storage audit [--state DIR] [--config FILE]` is how you size
 what a farm actually holds before changing any of those numbers. It
 walks each named tier under an entry cap that charges enumeration as
 well as visits, attempts sharing one budget across every listing and

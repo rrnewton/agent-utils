@@ -4864,6 +4864,18 @@ fn a_capped_pool_generates_and_a_dead_fact_fails_closed() {
     ] {
         assert!(t.contains(want), "missing {want}:\n{t}");
     }
+    // Rendered protocol keeps its spelling, since the templates name an
+    // operator-chosen binary (#3353 farmd-cli-slice2): the launcher
+    // unit, the in-container launch shim and the capacity cron all
+    // carry the old form, and none of them learned adv.
+    for want in [
+        "htcondor launcher",
+        "htcondor launch",
+        "htcondor capacity-ad",
+    ] {
+        assert!(t.contains(want), "missing {want}:\n{t}");
+    }
+    assert!(!t.contains("adv htcondor"), "{t}");
     // Governed identity is static, so a fact that vanished or turned
     // invalid reads not-ready rather than as an ungoverned box.
     let (mut fg, mut bg) = governed_ads("ep1");
