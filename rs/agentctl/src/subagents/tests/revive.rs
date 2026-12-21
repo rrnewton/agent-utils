@@ -5565,6 +5565,9 @@ fn public_revive_stops_a_wrapper_without_naming_its_session() {
     let x = "11111111-1111-1111-1111-111111111111";
     for goal in [None, Some("22222222-2222-2222-2222-222222222222")] {
         let (fixture, mut old) = recoverable("codex", true);
+        // Every harness start can launch has an adapter now, so the
+        // wrapper this build can't run is a future harness's record.
+        old.harness = "a-future-harness".to_owned();
         no_sessions(&mut old);
         old.goal_session_id = goal.map(str::to_owned);
         old.adapter = "harness-wrapper".to_owned();
@@ -5572,7 +5575,7 @@ fn public_revive_stops_a_wrapper_without_naming_its_session() {
         old.backend = "none".to_owned();
         old.extra.insert(
             "headless".to_owned(),
-            json!({"schema": "agentctl-headless/v1", "harness": "codex", "session": x}),
+            json!({"schema": "agentctl-headless/v1", "harness": "a-future-harness", "session": x}),
         );
         fixture.manager().save(&old).unwrap();
         let refused = fixture

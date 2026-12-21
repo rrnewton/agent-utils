@@ -321,6 +321,10 @@ this repository's agentctl reference documentation
 (#1561 harness-support-matrix). If your change adds or removes support
 for one harness, update that matrix in the same commit.
 
+Headless Codex runs under the wrapper like Claude, Muse, Pi and Antigravity, but one
+`codex exec` per turn means it can't be steered mid-turn, and approvals,
+turnover and takeover refuse by name.
+
 `agentctl set-model NAME MODEL --live` changes an idle local Muse pane
 without restart and records it only after Muse's answer and footer prove
 the switch. Other harnesses and AgentCloud refuse by name; check the matrix.

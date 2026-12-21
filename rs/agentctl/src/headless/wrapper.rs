@@ -193,6 +193,13 @@ pub trait Hooks {
     /// restart/stop decision. The default does nothing; tests block here to act while
     /// exit handling is provably in progress (#2695).
     fn harness_exit_gate(&self) {}
+    /// The harness named the session it minted itself, for an adapter
+    /// that adopts one (#1233 headless-codex): persist it to the record
+    /// before the turn settles, or an error the wrapper logs while the
+    /// lane keeps running on the thread its relay holds.
+    fn session_discovered(&self, _session: &str) -> std::result::Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Hooks that record nothing.
@@ -2257,6 +2264,31 @@ impl Wrapper {
                         .adapter
                         .record_init_session(&session)
                         .map_err(|error| io_fail("bind harness conversation", error))?;
+                    // A harness that mints its own session names it here
+                    // (#1233): the record learns the real thread before
+                    // anything else reads the turn, and a record that
+                    // can't be written now is logged and asked again on
+                    // the next turn's init, never silently kept pending.
+                    if self.config.adapter.adopts_discovered_session()
+                        && !session.is_empty()
+                        && session != self.config.session
+                        && self.config.adapter.valid_session_id(&session)
+                    {
+                        match hooks.session_discovered(&session) {
+                            Ok(()) => {
+                                self.config.session = session.clone();
+                                self.writer.set_session(Some(session.clone()));
+                            }
+                            Err(message) => {
+                                self.emit(
+                                    "error",
+                                    None,
+                                    json!({"class": "record_session_identity",
+                                           "session": session, "message": message}),
+                                )?;
+                            }
+                        }
+                    }
                     let first = self
                         .harness
                         .as_mut()
@@ -3969,7 +4001,12 @@ pub fn end_processes(pids: &[u32], grace: Duration) {
 }
 
 /// Whether `argv` runs a harness on `session`: the session ID right after `--resume`, `-r`,
-/// `--session-id`, Pi's `--session`, or Antigravity's `--conversation`, including `=` forms.
+/// `--session-id`, Pi's `--session`, or Antigravity's `--conversation`, joined to them
+/// with `=`, or right
+/// after Codex's `resume` subcommand (`codex resume <id>` and the relay's
+/// `codex exec resume <id>`). The Codex form needs its subcommand shape,
+/// so a bare `resume <id>` in some other program's arguments proves
+/// nothing.
 #[must_use]
 pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
     argv.windows(2).any(|pair| {
@@ -3986,7 +4023,16 @@ pub fn argv_names_session(argv: &[&str], session: &str) -> bool {
         ]
         .iter()
         .any(|flag| argument.strip_prefix(flag) == Some(session))
-    })
+    }) || argv
+        .windows(3)
+        .any(|words| words[0] == "exec" && words[1] == "resume" && words[2] == session)
+        || (argv.len() >= 3
+            && Path::new(argv[0])
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "codex" || name == "codex.real")
+            && argv[1] == "resume"
+            && argv[2] == session)
 }
 
 /// One process running Claude Code on a session, with the program its

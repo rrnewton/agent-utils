@@ -5,7 +5,7 @@ priority: 2
 issue_type: task
 assignee: mu-rsctl
 created_at: 2026-11-10T17:56:00.000000000+00:00
-updated_at: 2026-11-10T17:56:00.000000000+00:00
+updated_at: 2026-12-21T00:00:00.000000000+00:00
 ---
 
 # Description
@@ -32,3 +32,46 @@ Conformance (to fill in against the epic's table): turn acceptance vs completion
 # Notes
 
 Filed 2026-11-10 with #1232 (issues only; no code yet). Related: #1216 agentctl-effort-option (declared effort on every launch path), #1223 bridge-raw-headless (raw turns), #670 agentctl-console.
+
+## Progress
+
+[galaxy-preview] The adapter is implemented in agentctl 0.49.0
+(`rs/agentctl/src/headless/codex.rs` plus the hidden
+`headless-codex-exec-relay`), and this stays open because no live turn
+has completed under it yet. The transport went the other way from this
+issue's suggestion: one `codex exec --json` per turn, the prompt on
+stdin and `codex exec resume <thread>` after that, following the Muse
+exec relay. That's the smallest robust transport, since the wrapper's
+queue, recovery and slot rules have already survived it, while an
+app-server would add a persistent lifecycle and a crash story of its
+own. App-server stays goals-only. The queue, event log, `tail`,
+`console`, `status`, interrupt, cancel, revive and restore are generic,
+so the first acceptance criterion holds by construction and by the
+scripted fake, rather than by a live run.
+
+The capability declaration matches the transport by claiming less, not
+more. `approvals: false`, with the bypass flag required at start and at
+every wrapper launch and approvals, sandbox and trust arguments refused
+by name; no steering, so a mid-turn input is acknowledged as queued and
+runs next; interrupt ends the exec process group with SIGTERM;
+`/compact` is only a prompt. Slots are cgroup only, takeover and
+handback have no form, and turnover refuses because its journal names a
+caller-chosen session while Codex mints its thread. The profile shape
+didn't move either, so a lane starts from an interactive profile with
+`--mode headless` or ad-hoc, and a profile carrying `env` can't run
+headless at all. The matrix carries the Codex cells with those limits in
+their rows, which is the conformance table this issue asked for, though
+it comes from the fake rather than from observed live behaviour.
+
+The live smoke is the reason for the caution. On 2026-12-21, with
+codex-cli 0.178.0 in a scratch directory, a fresh exec emitted
+`thread.started` and `turn.started` and a resume repeated the same
+`thread.started`, but the gateway never answered within 120 s or 180 s.
+Both runs ended on a timeout SIGTERM, and the rollout shows
+`task_started` and `turn_aborted` with no `user_message`. Thread
+identity and the resume spelling have live evidence; tool events,
+usage, a failed turn, rollout recovery and the slot box don't.
+Following #3128 agentctl-pi-headless, this issue stays open for a
+disposable wrapper with a real model turn and a live slot drill, and
+the second acceptance criterion's parenthetical isn't satisfied in its
+own terms, since there's no real server and approvals aren't claimed.

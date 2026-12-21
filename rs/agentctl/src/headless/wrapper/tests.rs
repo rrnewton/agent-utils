@@ -6587,3 +6587,114 @@ fn agy_stream_keeps_fifo_and_recovers_its_bound_conversation() {
             .any(|pair| pair[0] == "--conversation" && pair[1] == native));
     }
 }
+
+/// A stand-in for the Codex exec relay (`#1233 headless-codex`): no init
+/// until the first turn mints the thread, then the relay's lines for one
+/// exec a turn. It records its argv, so the test can see that the wrapper
+/// launched a pending relay.
+const FAKE_CODEX_RELAY: &str = r#"
+import json, os, sys
+with open(os.environ["FAKE_CODEX_LOG"], "a") as log:
+    log.write(json.dumps(sys.argv[1:]) + "\n")
+thread = "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2"
+def out(value):
+    sys.stdout.write(json.dumps(value) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    instruction = json.loads(line)
+    if instruction.get("relay") == "interrupt":
+        out({"codex_relay": "control", "id": instruction["id"],
+             "error": "no codex exec process is running"})
+        continue
+    if instruction.get("relay") != "turn":
+        continue
+    turn = instruction["id"]
+    out({"codex_relay": "queued", "id": turn})
+    out({"codex_relay": "init", "session": thread, "model": "model-a"})
+    out({"codex_relay": "started", "id": turn})
+    out({"codex_relay": "tool_started", "id": turn + "-i1", "tool": "Bash",
+         "summary": "cargo test", "command": "cargo test"})
+    out({"codex_relay": "tool_completed", "id": turn + "-i1", "ok": True,
+         "output": "ok\n"})
+    out({"codex_relay": "text", "text": "fake codex: " + instruction["text"]})
+    out({"codex_relay": "completed", "id": turn, "terminal": "completed",
+         "duration_ms": 5, "usage": {"input_tokens": 2, "output_tokens": 1},
+         "reason": ""})
+"#;
+
+#[test]
+fn a_codex_turn_mints_the_thread_the_wrapper_then_owns() {
+    // #1233: a pending lane takes its first prompt with no init
+    // standing, learns the thread from that turn, persists it through
+    // the hooks before the turn settles, and reports it as its session.
+    struct RecordHooks {
+        discovered: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Hooks for RecordHooks {
+        fn harness_spawned(&self, _pid: u32) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn session_discovered(&self, session: &str) -> std::result::Result<(), String> {
+            self.discovered.lock().unwrap().push(session.to_owned());
+            Ok(())
+        }
+    }
+    let mut fixture = Fixture::new("codex-echo", "normal");
+    let script = fixture.root.join("fake_codex_relay.py");
+    fs::write(&script, FAKE_CODEX_RELAY).unwrap();
+    fixture.config.command = vec![
+        "env".to_owned(),
+        format!(
+            "FAKE_CODEX_LOG={}",
+            fixture.root.join("codex.log").display()
+        ),
+        "python3".to_owned(),
+        script.display().to_string(),
+    ];
+    fixture.config.adapter = std::sync::Arc::new(crate::headless::codex::CodexHarness::new(true));
+    fixture.config.config_directory = Some(fixture.root.join("codex-home"));
+    fixture.config.approvals = false;
+    let discovered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hooks = RecordHooks {
+        discovered: Arc::clone(&discovered),
+    };
+    let config = fixture.config.clone();
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &hooks));
+    fixture.wait("socket", || {
+        control::socket_path(&fixture.agent_directory).exists()
+    });
+    fixture.enqueue("m1", "hello codex", json!({}));
+    fixture.enqueue("m2", "and again", json!({}));
+    fixture.wait("both processed", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+            && fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    fixture.wait("assistant text", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("and again"))
+        })
+    });
+    assert!(fixture.has_event("tool.started", |_| true));
+    assert_eq!(
+        discovered.lock().unwrap().as_slice(),
+        ["01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2"],
+        "the thread was persisted once, not on every turn's init"
+    );
+    let status = fixture.request("status");
+    assert_eq!(
+        status["session"], "01a29a1c-a248-7ab1-aa49-1c3f61e5dbd2",
+        "{status}"
+    );
+    let argv: Vec<String> = serde_json::from_str(
+        fs::read_to_string(fixture.root.join("codex.log"))
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(argv.contains(&"--pending-session".to_owned()), "{argv:?}");
+    fixture.stop(handle);
+}

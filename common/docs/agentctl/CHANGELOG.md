@@ -7,6 +7,45 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-21
+
+### Added
+
+- Codex joins the headless wrapper in the Rust edition
+  (#1233 headless-codex, under #1232 headless-harness-adapters), so
+  `agentctl start NAME --mode headless --harness codex` gets the same
+  queue, event log, `tail`, `console`, `status`, interrupt, cancel,
+  revive and restore as the other wrapper lanes. The adapter runs one
+  `codex exec --json` per turn through a hidden relay, with the prompt on
+  stdin and `codex exec resume <thread>` after that, following the Muse
+  exec relay rather than opening a second persistent lifecycle beside
+  the app-server client goals already use. Codex mints its thread, so a
+  fresh record holds a pending session until the first
+  `thread.started` — `status` says null with `session_pending: true`
+  until then — and the wrapper persists the real thread before the turn
+  settles. Tool items, assistant text, normalised usage and a typed
+  failed turn all land in the event log the watcher already reads.
+
+  The limits refuse by name instead of hanging. There's no steering, so
+  an input that arrives mid-turn is acknowledged as queued and runs
+  next; there's no approval surface, so the bypass flag is required at
+  start and at every wrapper launch while approvals, a sandbox and
+  trust arguments refuse; `/compact` is only a prompt; and takeover,
+  handback and turnover refuse, the last because its journal names a
+  session the caller chose. Slots are cgroup only, with userns, root and
+  masked paths refused. The profile shape didn't move, so a lane starts
+  from an interactive profile with `--mode headless` or from an ad-hoc
+  start, and a profile carrying `env` still can't run headless at all.
+
+  No live turn has completed under it yet. The 2026-12-21 smoke saw a
+  thread start and a resume repeat it while the gateway stayed silent
+  past 120 s and 180 s, so the rest rests on a scripted fake and #1233
+  stays open for the live turn and a slot drill, as #3128 does for Pi.
+  The Python edition's headless Codex is still its turn-runner, and its
+  help and refusals now say so where a caller would assume the wrapper;
+  its loader refuses a wrapper record to any command that names one,
+  while scans, `doctor` and the session census still read them.
+
 ## [0.48.3] - 2026-12-21
 
 ### Fixed

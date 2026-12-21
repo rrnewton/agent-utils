@@ -371,12 +371,12 @@ enum Commands {
     Pacing(Pacing),
     /// Continue a headless agent in a fresh harness session: ask it for one self-contained handoff, stop its wrapper at a turn boundary, switch the record to a new session, queue the handoff as the new session's first input, and start the wrapper again; same name, token, queue and slot
     #[command(
-        after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover: a lost request is repaired under its recorded identifier, a cancelled or\nfailed one is named with its remedies, and --no-ask or --handoff-file in the asking phase cancels\nthat request and writes a different handoff number. One turnover per agent runs at a time (a\nkept old name resolves first), state the journal cannot prove, a paused or drifted record, and a\nchanged handoff are refused with the journal intact, and the turnover mark stands until the\nhandoff prompt does. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
+        after_help = "Examples:\n  agentctl turnover cl-foo\n  agentctl turnover cl-foo --handoff-timeout 1800\n  agentctl turnover cl-foo --no-ask            # the harness is wedged: a mechanical handoff\n  agentctl turnover cl-foo --handoff-file notes.md\n  agentctl turnover cl-foo --abort\n\nThe agent writes its handoff to REGISTRY/.lineage/NAME/handoffs/<n>.md, ending with the nonce line\nthe request gives; the turnover continues once that line is there and the agent is idle. Messages\nsent meanwhile wait in the queue and reach the new session after the handoff. The journal\nREGISTRY/.lineage/NAME/turnover.json records the phase, so rerunning the same command continues an\ninterrupted turnover: a lost request is repaired under its recorded identifier, a cancelled or\nfailed one is named with its remedies, and --no-ask or --handoff-file in the asking phase cancels\nthat request and writes a different handoff number. One turnover per agent runs at a time (a\nkept old name resolves first), state the journal cannot prove, a paused or drifted record, and a\nchanged handoff are refused with the journal intact, and the turnover mark stands until the\nhandoff prompt does. The lineage records the old session as ended (turned-over) and the new one\nwith relation turnover and the handoff (agentctl history NAME). Headless agents only in this build, and a headless Codex lane refuses it by name, because Codex mints its own thread.\nExit 0 when turned over (or aborted), 75 when no handoff arrived in time (the agent is unchanged)."
     )]
     Turnover(Turnover),
-    /// Run a headless agent's wrapper in the foreground: one persistent harness process (Claude Code or Antigravity stream-json, Muse serve, or Pi RPC) that is the only drainer of the agent's queue; normally run by a systemd user unit
+    /// Run a headless agent's wrapper in the foreground: one harness process (Claude Code or Antigravity stream-json, Muse serve or its exec relay, Pi RPC, or the Codex exec relay) that is the only drainer of the agent's queue; normally run by a systemd user unit
     #[command(
-        after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when Claude Code has a transcript for it,\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit. A slotted lane's wrapper refuses to run inside a mount view (a coordinator box or a slot box) before it writes anything or asks the slot manager, since nothing can leave a user namespace from inside it and a cgroup lane would keep the caller's view with every slot writable; run it under its systemd user unit, which the refusal names. Profile environment entries refuse every headless relaunch by name, slotted or not, because the wrapper would set them on the whole child it spawns, slot manager included; the profile file itself is the one start recorded as configuration_root, never a file in the lane's slot, and a slotted lane started before its v2-slot stamp takes that stamp here, before anything spawns."
+        after_help = "Examples:\n  agentctl run-headless coordinator\n  agentctl install-units --headless coordinator --dest ~/.config/systemd/user\n\nThe wrapper resumes the agent's recorded session when the harness has a transcript for it (a Codex lane whose thread is still pending mints it on its first turn),\nrecovers inputs a previous wrapper left in flight from that transcript, writes the event log,\nand serves REGISTRY/agents/NAME/control.sock. SIGTERM closes the harness's input, waits up to 60 s for\nit to finish, and exits 0. An unexpected harness exit restarts it with --resume (backoff, at\nmost 5 in 10 minutes), then exits 1. Exit 75 when another wrapper already serves NAME. A recorded stop (stop-requested.json in the agent directory, written by a control stop or by agentctl stop finding no wrapper) makes the next wrapper start exit 0 at once without starting the harness, consuming the record; an explicit start or relaunch clears it without that exit. A slotted lane's wrapper refuses to run inside a mount view (a coordinator box or a slot box) before it writes anything or asks the slot manager, since nothing can leave a user namespace from inside it and a cgroup lane would keep the caller's view with every slot writable; run it under its systemd user unit, which the refusal names. Profile environment entries refuse every headless relaunch by name, slotted or not, because the wrapper would set them on the whole child it spawns, slot manager included; the profile file itself is the one start recorded as configuration_root, never a file in the lane's slot, and a slotted lane started before its v2-slot stamp takes that stamp here, before anything spawns."
     )]
     RunHeadless(RunHeadless),
     /// Record a new reasoning effort for a Claude Code, Muse, Codex, agy or Pi agent, headless or in a terminal (#1216 agentctl-effort-option). Another harness, or a level that harness doesn't take, is refused by name; headless agents apply it from the next wrapper launch, terminal agents at a safe point or on restart --resume, and a mid-turn agent is never interrupted without --urgent
@@ -426,13 +426,16 @@ enum Commands {
     /// Internal: the headless Muse exec transport's relay (one `muse exec` per prompt, behind the wrapper)
     #[command(hide = true, name = "headless-muse-exec-relay")]
     HeadlessMuseExecRelay(MuseExecRelay),
+    /// Internal: the headless Codex transport's relay (one `codex exec` per prompt, behind the wrapper)
+    #[command(hide = true, name = "headless-codex-exec-relay")]
+    HeadlessCodexExecRelay(CodexExecRelay),
     /// Internal: the coordinator-lean PreToolUse hook a lean launch's settings run before every tool call (#2322); reads the hook input on stdin, prints a deny decision or nothing
     #[command(hide = true, name = "lean-hook")]
     LeanHook(LeanHook),
     /// Internal: the command-guard PreToolUse hook a guarded launch's settings run before Bash and file calls (#2994); reads the hook input on stdin, prints a deny decision or nothing
     #[command(hide = true, name = "command-guard-hook")]
     CommandGuardHook(CommandGuardHook),
-    /// Queue /compact for a headless agent; it runs when the current turn ends and the log records compact.started and compact.completed with token counts
+    /// Queue /compact for a headless agent; it runs when the current turn ends, and the log records compact.started and compact.completed where the harness compacts (a Codex exec takes it as an ordinary prompt, and Antigravity refuses it by name)
     #[command(after_help = "Example: agentctl compact coordinator")]
     Compact(Named),
     /// Ask every drain not to deliver a queued prompt: write its tombstone without waiting for any lock, and report where the prompt is
@@ -1475,7 +1478,7 @@ struct InstallUnits {
     #[arg(long)]
     force: bool,
     /// Write only agentctl-headless-NAME.service, which runs `agentctl run-headless NAME` for
-    /// the headless agent NAME, instead of the restore units; the unit gets this shell's PATH, the recorded harness's own binary as PATH finds it (nothing pinned when no headless record stands yet), and CLAUDE_CONFIG_DIR when set for a Claude Code lane
+    /// the headless agent NAME, instead of the restore units; the unit gets this shell's PATH, the recorded harness's own binary as PATH finds it (nothing pinned when no headless record stands yet), and CLAUDE_CONFIG_DIR when set for a Claude Code lane or CODEX_HOME for a Codex lane
     #[arg(long, value_name = "NAME", conflicts_with_all = ["bridge_unit", "bridge"])]
     headless: Option<String>,
     /// Write only agentctl-bridge-NAME.service, the persistent user unit that runs the chat
@@ -1764,6 +1767,25 @@ struct MuseExecRelay {
     /// The relay runs inside a slot box or mask namespace: each exec runs the runtime with its own sandbox off
     #[arg(long)]
     disable_sandbox: bool,
+}
+
+#[derive(Args)]
+struct CodexExecRelay {
+    /// The recorded session: a thread to resume, or a placeholder while --pending-session stands
+    #[arg(long, value_name = "UUID")]
+    session: String,
+    /// The session is still pending, so the first turn mints the thread
+    #[arg(long)]
+    pending_session: bool,
+    /// Codex executable
+    #[arg(long, value_name = "PATH", default_value = "codex")]
+    codex_bin: String,
+    /// Model passed to each `codex exec`
+    #[arg(long, value_name = "ID")]
+    model: Option<String>,
+    /// Harness arguments both `codex exec` and `codex exec resume` take, after `--`
+    #[arg(last = true, allow_hyphen_values = true, value_name = "ARG")]
+    arguments: Vec<String>,
 }
 
 #[derive(Args)]
@@ -2635,7 +2657,7 @@ struct Start {
     /// the variable and a profile that sets it
     #[arg(long)]
     profile: Option<String>,
-    /// Execution mode; headless workers require an installation with the worker extension
+    /// Execution mode; this build runs Claude Code, Muse, Pi, Antigravity and Codex headless (Codex over one codex exec per turn and Antigravity over a serial stream, approvals off for both), and headless workers require an installation with the worker extension
     #[arg(long, value_parser = ["interactive", "headless"])]
     mode: Option<String>,
     /// Terminal host for the new record: herdr or tmux; when given it also selects that terminal backend for this start (default: the backend selected by --term-backend, environment, or profile config)
@@ -2699,7 +2721,7 @@ struct Start {
     /// Box the agent to this wrkslots agent slot (plain-worktree, image-backed, or Eden), with per-slot slice limits and, except with cgroup isolation, a confined file-system view; the agent's cwd is the slot directory, or an Eden slot's mount (its alias with --slot-checkout-alias). An interactive pane's shell is replaced by the line `wrkslots shell-command SLOT` prints before the harness starts. A headless lane (#3328) boxes only the wrapper's harness child, through `wrkslots run`, because the wrapper needs the queue, control socket and event log the box binds read-only; the slot lives in the record, so the unit, console, restore, revive and turnover all re-enter it, and each spawned harness binds as the slot's owner. A headless start also records which profile file governs the lane and refuses one inside the slot or its landing directory, and the lane carries a wrapper schema an older agentctl refuses rather than runs unboxed, so refresh the units before starting slotted lanes. A manager only the starting shell supplied is recorded on the lane, a configured one isn't, and a relaunch keeps a proved unit's environment and harness pin rather than a timer's. Wrkslots supplies the slot type from its record, and a validate slot refuses by name with the routes that stand, because a lane bound to one couldn't finish its lifecycle. Root isolation refuses an Eden slot and a headless lane. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted, so the variable needs a path with a slash in it; a relative one is judged from where the command stands, after any -C, rather than in the project directory the manager runs in)
     #[arg(long, value_name = "SLOT")]
     slot: Option<String>,
-    /// With --slot: userns = limits plus the file-system view in a user namespace; root = the same view built through sudo -n, for harness launchers that need a setuid step (interactive claude, codex and muse only: the boxed harness runs behind sudo's terminal relay, so agentctl launches it itself and reads its state from Herdr's screen rules; prompts go through screen verification for claude and codex, while a relayed muse can't receive send yet, and goals are unavailable); cgroup = limits only. A headless lane refuses root, since sudo would stay the wrapper's child with the harness below a monitor, and headless claude refuses userns too, since its binary can't enter one — cgroup is its form, while muse gets the full view through its runtime (default: the project's configuration.sandbox.isolation, else userns)
+    /// With --slot: userns = limits plus the file-system view in a user namespace; root = the same view built through sudo -n, for harness launchers that need a setuid step (interactive claude, codex and muse only: the boxed harness runs behind sudo's terminal relay, so agentctl launches it itself and reads its state from Herdr's screen rules; prompts go through screen verification for claude and codex, while a relayed muse can't receive send yet, and goals are unavailable); cgroup = limits only. A headless lane refuses root, since sudo would stay the wrapper's child with the harness below a monitor, and headless claude and codex refuse userns too, since their launchers can't enter one — cgroup is their form, as it is Pi's, while muse gets the full view through its runtime (default: the project's configuration.sandbox.isolation, else userns)
     #[arg(long, value_name = "MODE", value_parser = ["userns", "cgroup", "root"], requires = "slot")]
     slot_isolation: Option<String>,
     /// With --slot: wrkslots project root (default: the nearest .wrkslots.yml root holding the slot, discovered upward from the slot directory; the slot directory itself is refused)
@@ -8479,11 +8501,17 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     .is_none_or(|harness| harness == "claude")
                     .then(|| std::env::var("CLAUDE_CONFIG_DIR").ok())
                     .flatten();
+                let codex_home = harness
+                    .as_deref()
+                    .is_none_or(|harness| harness == "codex")
+                    .then(|| std::env::var("CODEX_HOME").ok())
+                    .flatten();
                 let wrkslots = crate::subagents::wrkslots_executable();
                 let environment = crate::units::headless_unit_environment(
                     &cwd,
                     path.as_deref(),
                     claude_config.as_deref(),
+                    codex_home.as_deref(),
                     wrkslots.as_deref(),
                 );
                 let unit = crate::units::HeadlessUnit {
@@ -10346,6 +10374,15 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 value.disable_sandbox,
             ));
         }
+        Commands::HeadlessCodexExecRelay(value) => {
+            return Ok(crate::headless::codex::run_exec_relay(
+                &value.session,
+                value.pending_session,
+                &value.codex_bin,
+                value.model.as_deref(),
+                &value.arguments,
+            ));
+        }
         // Dispatched before any setup at the top of `run`.
         Commands::LeanHook(value) => {
             return run_lean_hook(&args.registry, &args.herdr_bin, &value);
@@ -12204,7 +12241,28 @@ fn add_capabilities(value: &mut serde_json::Value) {
         value["capabilities"] = if adapter == Some("agentcloud") {
             json!(CLOUD_CAPABILITIES)
         } else if adapter == Some(crate::headless::ADAPTER) {
-            json!(HEADLESS_CAPABILITIES)
+            // Approvals, compaction and interrupt aren't every
+            // harness's: a Codex exec refuses approvals-on and takes
+            // /compact as a prompt, Pi asks nothing before tool calls,
+            // and Antigravity's positional stream has no approval,
+            // compaction or interrupt surface at all.
+            let harness = launch["harness"]
+                .as_str()
+                .or_else(|| value["harness"].as_str())
+                .map(str::to_owned);
+            let harness = harness.as_deref();
+            let mut capabilities: Vec<&str> = HEADLESS_CAPABILITIES.to_vec();
+            if matches!(harness, Some("codex" | "pi" | "agy")) {
+                capabilities
+                    .retain(|capability| !matches!(*capability, "approvals" | "approve" | "deny"));
+            }
+            if matches!(harness, Some("codex" | "agy")) {
+                capabilities.retain(|capability| *capability != "compact");
+            }
+            if harness == Some("agy") {
+                capabilities.retain(|capability| *capability != "interrupt");
+            }
+            json!(capabilities)
         } else if matches!(
             adapter,
             Some(
@@ -12342,11 +12400,11 @@ mod tests {
         ));
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for name in ["claude", "muse", "pi", "agy"] {
+        for name in ["claude", "muse", "pi", "agy", "codex"] {
             std::fs::write(bin.join(name), "").unwrap();
         }
         let path = bin.display().to_string();
-        for harness in ["claude", "muse", "pi", "agy"] {
+        for harness in ["claude", "muse", "pi", "agy", "codex"] {
             assert_eq!(
                 headless_unit_binary(Some(harness), Some(&path), &root),
                 Some(bin.join(harness)),
@@ -12357,7 +12415,7 @@ mod tests {
         // installer pins nothing rather than guessing Claude Code.
         assert_eq!(headless_unit_binary(None, Some(&path), &root), None);
         assert_eq!(
-            headless_unit_binary(Some("codex"), Some(&path), &root),
+            headless_unit_binary(Some("a-future-harness"), Some(&path), &root),
             None
         );
         assert_eq!(

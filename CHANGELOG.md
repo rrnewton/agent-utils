@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **agentctl**
+- agentctl 0.49.0: Codex runs headless under the Rust wrapper, one `codex exec --json` per turn through a hidden relay with the prompt on stdin and resume by the thread Codex minted, because exec+resume is the smallest transport that has already survived the wrapper's queue, recovery and slot rules where an app-server would have brought a second lifecycle beside the goals client; the queue, event log, `tail`, `console`, `status`, interrupt, cancel, revive and restore are the generic ones, tool items and normalised usage land as typed events, and the limits refuse by name — no mid-turn steering, approvals and trust off with the bypass required, `/compact` only a prompt, takeover and turnover refused, slots cgroup only. Nobody has seen a live turn complete yet, since the 2026-12-21 smoke got a thread and a resume that repeated it while the gateway stayed silent, so the rest rests on a scripted fake and the issue stays open for the live turn and a slot drill; the Python edition's headless Codex remains its turn-runner, and its help and refusals now name that boundary (#1233 headless-codex, under #1232 headless-harness-adapters).
 - agentctl 0.48.3: fence Antigravity stream timeouts, accept nonconsecutive success counts, and check the native writer during turnover.
 - agentctl 0.48.2: install standalone headless units without requiring Herdr.
 - agentctl 0.48.1: terminate Antigravity headless input messages with a newline.

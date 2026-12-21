@@ -118,6 +118,7 @@ pub(crate) const SUBCOMMANDS: &[&str] = &[
     "goal",
     "handback",
     "handover",
+    "headless-codex-exec-relay",
     "headless-muse-exec-relay",
     "health",
     "history",

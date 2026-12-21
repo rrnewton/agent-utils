@@ -242,18 +242,52 @@ fn mount_view_slot_refusal(
     ))
 }
 
-/// Why masked paths can't join a Claude Code slot, when they can't
-/// (#3328 review). Claude's headless slots are cgroup-only precisely
-/// because its binary can't enter a user namespace, and the mask wrap
-/// puts it in one unconditionally: the combination would die on every
-/// spawn and read as a crash loop rather than a refusal.
+/// Why masked paths can't join a headless launch, when they can't
+/// (#3328 review, #1233 headless-codex). Claude's headless slots are
+/// cgroup-only precisely because its binary can't enter a user
+/// namespace, and the mask wrap puts it in one unconditionally: the
+/// combination would die on every spawn and read as a crash loop rather
+/// than a refusal. Codex's launcher has the same failure, and its relay
+/// would hide it better — the wrapper would bind the slot and look alive
+/// while every turn died — so a headless Codex refuses masked paths
+/// outright, slotted or not.
 fn masked_slot_refusal(harness: &str, slotted: bool, masked: &[String]) -> Option<String> {
-    (harness == "claude" && slotted && !masked.is_empty()).then(|| {
+    if masked.is_empty() {
+        return None;
+    }
+    if harness == "codex" {
+        return Some(
+            "masked paths don't apply to a headless Codex lane (#1233 headless-codex): the \
+             mask wrap puts the relay in a user namespace Codex's launcher can't enter, so \
+             every turn would die inside a wrapper that looks alive. Drop the masked paths \
+             for this lane, or give it to a harness that takes the confined view"
+                .to_owned(),
+        );
+    }
+    (harness == "claude" && slotted).then(|| {
         "masked paths don't combine with a headless Claude Code slot (#3328): the slot is \
          cgroup-only because Claude Code can't enter a user namespace, and the mask wrap \
          puts it in one on every spawn. Drop the masked paths for this lane, or give the \
          slot to a harness that takes the confined view"
             .to_owned()
+    })
+}
+
+/// Why a headless Codex launch that asks the owner can't run, when it
+/// asks (#1233 headless-codex). A nonzero approval timeout is what asks:
+/// `codex exec` has no approval wire and the launch already requires the
+/// bypass flag, so a timeout would promise a prompt nothing can raise.
+/// The refusal names where the timeout came from, because a registry
+/// default blocks every Codex lane until a profile sets 0.
+fn codex_approvals_refusal(timeout_s: u64, source: &str) -> Option<String> {
+    (timeout_s > 0).then(|| {
+        format!(
+            "approvals are on for this headless Codex lane (approval_timeout_s={timeout_s} \
+             from {source}), and a headless Codex takes no approvals (#1233 \
+             headless-codex): codex exec has no approval wire, so nothing could raise the \
+             prompt the timeout waits for. Set approval_timeout_s to 0 for this profile, or \
+             run the lane in a pane"
+        )
     })
 }
 
@@ -266,6 +300,7 @@ fn binary_harness(name: &str) -> Option<&'static str> {
         "muse" | "muse.real" => Some("muse"),
         "pi" => Some("pi"),
         "agy" => Some("agy"),
+        "codex" | "codex.real" => Some("codex"),
         _ => None,
     }
 }
@@ -1106,9 +1141,24 @@ impl AgentRecord {
     /// a real wrapper record's valid `headless.session`, never a
     /// stray `headless` key on another adapter.
     pub(super) fn recorded_headless_session(&self) -> Option<&str> {
-        self.is_headless()
+        // A pending session is a placeholder agentctl minted for a
+        // harness that mints its own (#1233): no census may count it as
+        // a conversation, and no stop may wait for its writers.
+        (self.is_headless() && !self.headless_session_pending())
             .then(|| self.valid_headless_session())
             .flatten()
+    }
+
+    /// Whether the recorded session is still pending: Codex hasn't named
+    /// its thread yet, so the spec's session is only a placeholder.
+    pub(super) fn headless_session_pending(&self) -> bool {
+        self.is_headless()
+            && self
+                .extra
+                .get("headless")
+                .and_then(|spec| spec.get("session_pending"))
+                .and_then(Value::as_bool)
+                == Some(true)
     }
 
     /// Drop the wrapper's session, keeping its spec's shape (#2731).
@@ -1224,6 +1274,34 @@ impl<A: ManagedApi + ?Sized> wrapper::Hooks for RecordIdentity<'_, '_, A> {
             }
         }
         Ok(())
+    }
+
+    fn session_discovered(&self, session: &str) -> std::result::Result<(), String> {
+        // The thread Codex minted becomes the lane's session in every
+        // form the record carries (#1233), before the wrapper settles
+        // the turn that named it. A record that already names a real,
+        // different thread refuses: two threads can't both be this lane.
+        self.with_record(|record| {
+            if !record.headless_session_pending()
+                && record.valid_headless_session() != Some(session)
+            {
+                return Err(format!(
+                    "the record already names session {:?}, not the discovered {session}",
+                    record.valid_headless_session()
+                ));
+            }
+            record.clear_session_selectors_differing_from(Some(session));
+            if let Some(spec) = record
+                .extra
+                .get_mut("headless")
+                .and_then(Value::as_object_mut)
+            {
+                spec.insert("session".to_owned(), json!(session));
+                spec.remove("session_pending");
+            }
+            record.set_observed_native_session(session);
+            Ok(())
+        })
     }
 }
 
@@ -1523,9 +1601,41 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         adapter
             .validate_arguments(&options.arguments)
             .map_err(fail)?;
-        // #1822 (coordb): Claude and Antigravity require the approved
-        // bypass argument in the launch, including ad-hoc starts.
-        if matches!(options.harness.as_str(), "claude" | "agy") {
+        // A transport this harness doesn't take refuses before any
+        // directory exists, like every other start refusal.
+        let transport = match options.transport.as_deref() {
+            Some(transport) => {
+                let parsed = hl::muse::Transport::parse(transport).ok_or_else(|| {
+                    fail(format!(
+                        "headless Muse transport is \"serve\" or \"exec\", not {transport:?}"
+                    ))
+                })?;
+                if options.harness != "muse" {
+                    return Err(fail(
+                        "--transport applies only to a headless Muse (--harness muse)".to_owned(),
+                    ));
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        if let Some(refusal) = masked_slot_refusal(
+            &options.harness,
+            options.slot.is_some(),
+            &crate::masked::effective_masked_paths(
+                &options.masked_paths,
+                options.masked_paths_override.as_deref(),
+            ),
+        ) {
+            return Err(fail(refusal));
+        }
+        // #1822 (coordb): headless Claude has no bypass carve-out; the
+        // launch's own harness args must carry it, alongside the wrapper's
+        // --permission-prompts mediation. Codex and Antigravity have
+        // none either (#1233): neither stream gives the wrapper an
+        // approval prompt it can hold, so the bypass is what keeps a
+        // turn from parking on a prompt nobody can answer.
+        if matches!(options.harness.as_str(), "claude" | "codex" | "agy") {
             crate::profiles::require_permission_bypass(
                 &format!("agent {agent_name:?} launch"),
                 &options.harness,
@@ -1550,6 +1660,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         } else {
             crate::profiles::configuration_root_if_present(&cwd, &self.registry)?
         };
+        // Approvals-on refuses at start for Codex (#1233), before any
+        // record or unit: a unit that refused on launch would burn its
+        // whole start limit saying so. A policy that can't be read
+        // leaves the built-in default, as the wrapper launch does.
+        if options.harness == "codex" {
+            let policy = configuration_root
+                .as_ref()
+                .and_then(|root| {
+                    crate::profiles::permission_policy_at(root, options.profile.as_deref()).ok()
+                })
+                .unwrap_or_default();
+            if let Some(refusal) =
+                codex_approvals_refusal(policy.approval_timeout_s, &policy.source)
+            {
+                return Err(fail(refusal));
+            }
+        }
         // #3015: the cap preflight, unlocked, before any slot query,
         // record or queue.
         self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
@@ -1725,18 +1852,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             SPEC_SCHEMA
         };
         let mut spec = json!({"schema": schema, "harness": options.harness, "session": session});
-        if let Some(transport) = options.transport.as_deref() {
-            let parsed = hl::muse::Transport::parse(transport).ok_or_else(|| {
-                fail(format!(
-                    "headless Muse transport is \"serve\" or \"exec\", not {transport:?}"
-                ))
-            })?;
-            if options.harness != "muse" {
-                return Err(fail(
-                    "--transport applies only to a headless Muse (--harness muse)".to_owned(),
-                ));
-            }
-            spec["transport"] = json!(parsed.as_str());
+        if options.harness == "codex" && !resumed {
+            // Codex mints its thread on the first turn (#1233): this
+            // session is only a placeholder until the wrapper records
+            // the real thread, and no census may count it.
+            spec["session_pending"] = json!(true);
+        }
+        if let Some(transport) = transport {
+            spec["transport"] = json!(transport.as_str());
         }
         if let Some(wrkslots_bin) = &wrkslots_bin {
             spec[slot::WRKSLOTS_BIN_KEY] = json!(wrkslots_bin.display().to_string());
@@ -1930,6 +2053,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &cwd,
             std::env::var("PATH").ok().as_deref(),
             std::env::var("CLAUDE_CONFIG_DIR").ok().as_deref(),
+            std::env::var("CODEX_HOME").ok().as_deref(),
             wrkslots.as_deref(),
         );
         // Only the base file is read, and only a relaunch may keep
@@ -2054,7 +2178,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// The harness a registered headless lane records, when the record
     /// stands and is headless: what a unit installer scopes its pinned
-    /// binary to, so it never pins Claude Code into a Muse or Pi unit
+    /// binary to, so it never pins Claude Code into another harness's unit
     /// (#3328 review). A name with no record yet answers `None`, and
     /// the installer pins nothing rather than guessing.
     pub(crate) fn recorded_headless_harness(&self, agent_name: &str) -> Option<String> {
@@ -2088,23 +2212,41 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         } else {
             named.to_owned()
         };
-        let recorded_transport = record
-            .extra
-            .get("headless")
-            .and_then(|spec| spec["transport"].as_str())
-            .and_then(hl::muse::Transport::parse);
-        if recorded_transport != Some(hl::muse::Transport::Exec) {
+        // The transport is Muse's alone, judged with the harness: a
+        // record of another harness that somehow carries one must not
+        // run Muse's relay under its own adapter.
+        let recorded_transport = (record.harness == "muse")
+            .then(|| {
+                record
+                    .extra
+                    .get("headless")
+                    .and_then(|spec| spec["transport"].as_str())
+                    .and_then(hl::muse::Transport::parse)
+            })
+            .flatten();
+        let relay = if record.harness == "codex" {
+            // Every Codex turn is its own exec, so the relay is always
+            // the wrapper's harness and the named binary rides as its
+            // --codex-bin. Boxed, the relay is the slot owner and each
+            // exec inherits the box.
+            Some(("headless-codex-exec-relay", "--codex-bin"))
+        } else if recorded_transport == Some(hl::muse::Transport::Exec) {
+            Some(("headless-muse-exec-relay", "--muse-bin"))
+        } else {
+            None
+        };
+        let Some((relay, binary_flag)) = relay else {
             return Ok(vec![harness_bin]);
-        }
+        };
         let executable = std::env::current_exe()
             .map_err(|error| fail(format!("locate this agentctl: {error}")))?;
         let mut command = vec![
             executable.display().to_string(),
-            "headless-muse-exec-relay".to_owned(),
-            "--muse-bin".to_owned(),
+            relay.to_owned(),
+            binary_flag.to_owned(),
             harness_bin,
         ];
-        if in_namespace {
+        if in_namespace && record.harness == "muse" {
             command.push("--disable-sandbox".to_owned());
         }
         Ok(command)
@@ -2483,11 +2625,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // (selected at start, never switched at runtime): the wrapper's
         // harness process is this binary's internal relay, which drives
         // one `muse exec --json` per prompt behind the same adapter.
-        let recorded_transport = record
-            .extra
-            .get("headless")
-            .and_then(|spec| spec["transport"].as_str())
-            .and_then(hl::muse::Transport::parse);
+        let recorded_transport = (record.harness == "muse")
+            .then(|| {
+                record
+                    .extra
+                    .get("headless")
+                    .and_then(|spec| spec["transport"].as_str())
+                    .and_then(hl::muse::Transport::parse)
+            })
+            .flatten();
+        if record.harness == "codex" {
+            // Whether the recorded session is a thread or only the
+            // placeholder a fresh lane starts with (#1233).
+            config.adapter = std::sync::Arc::new(hl::codex::CodexHarness::new(
+                record.headless_session_pending(),
+            ));
+        }
+        if let Some(deadline) = config.adapter.ack_deadline() {
+            config.ack_deadline = deadline;
+        }
         if recorded_transport == Some(hl::muse::Transport::Exec) {
             let relay = hl::muse::MuseHarness::exec();
             named = relay.default_binary().to_owned();
@@ -2541,7 +2697,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         config.unset_env = boxed_unset_env(self.profile_unset_env(&record), slot.is_some());
         // #1822 (coordb): a wrapper (re)launch — run-headless, restart,
         // revive — refuses when the recorded harness args lack the bypass.
-        if matches!(record.harness.as_str(), "claude" | "agy") {
+        if matches!(record.harness.as_str(), "claude" | "codex" | "agy") {
             crate::profiles::require_permission_bypass(
                 &format!("agent {agent_name:?} launch"),
                 &record.harness,
@@ -2584,6 +2740,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             crate::profiles::PermissionPolicy::default()
         });
         config.approval_timeout = Duration::from_secs(policy.approval_timeout_s);
+        let mut approval_source = policy.source.clone();
+        if approvals
+            .as_ref()
+            .is_some_and(|approvals| approvals.timeout.is_some())
+        {
+            approval_source = "--approval-timeout".to_owned();
+        }
         if let Some(approvals) = approvals {
             config.approvals = approvals.enabled;
             if let Some(timeout) = approvals.timeout {
@@ -2597,6 +2760,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // agentctl-pi-headless). Approvals stay off however the
             // profile or command line spelled them, because the
             // default unit passes no --no-approvals and must still run.
+            config.approvals = false;
+            config.approval_timeout = Duration::ZERO;
+        }
+        if record.harness == "codex" {
+            // Approvals-on refuses by name (#1233), where Pi's are coerced
+            // off: Codex in a pane really does prompt, so a timeout here
+            // is an operator asking for something exec can't give them.
+            // A zero timeout asks nobody and runs, with approvals off.
+            if config.approvals {
+                if let Some(refusal) =
+                    codex_approvals_refusal(config.approval_timeout.as_secs(), &approval_source)
+                {
+                    return Err(fail(refusal));
+                }
+            }
             config.approvals = false;
             config.approval_timeout = Duration::ZERO;
         }
@@ -2940,6 +3118,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .map_err(fail)?;
         }
 
+        if record.harness == "codex" {
+            // The one seam both the wrapper launch and the console
+            // relaunch pass through (#1233): approvals-on, trust and a
+            // missing bypass refuse here too, so a hand-edited record
+            // can't sail through a relaunch start would have refused.
+            hl::codex::CodexHarness::default()
+                .validate_arguments(&arguments)
+                .map_err(fail)?;
+            crate::profiles::require_permission_bypass(
+                &format!("agent {:?} launch", record.name),
+                &record.harness,
+                &arguments,
+            )?;
+        }
         // The namespace half lives here, with the rest of the rendering
         // (#3328 review): a console /model or /effort sends these fresh
         // arguments to a running wrapper, and rendering them anywhere
@@ -3571,7 +3763,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let mut detail = json!({
-            "session": session,
+            "session": record.recorded_headless_session(),
+            "session_pending": record.headless_session_pending(),
             "harness": record.harness,
             "lifecycle": record.lifecycle,
             "paused": record.paused,
@@ -3811,7 +4004,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )
             .apply_to(&mut result);
         }
-        result["session"] = json!(record.headless_session().ok());
+        // A pending Codex session is a placeholder, not a thread
+        // (#1233): status says so instead of naming one nobody has.
+        result["session"] = json!(record.recorded_headless_session());
+        if record.headless_session_pending() {
+            result["session_pending"] = json!(true);
+        }
         Ok(result)
     }
 
@@ -4783,5 +4981,14 @@ mod tests {
         assert!(masked_slot_refusal("claude", true, &[]).is_none());
         assert!(masked_slot_refusal("claude", false, &masked).is_none());
         assert!(masked_slot_refusal("muse", true, &masked).is_none());
+        // Codex refuses outright, slotted or not (#1233).
+        assert!(masked_slot_refusal("codex", true, &masked).is_some());
+        assert!(masked_slot_refusal("codex", false, &masked).is_some());
+        assert!(masked_slot_refusal("codex", false, &[]).is_none());
+        // Approvals-on is a nonzero timeout, and the refusal names it.
+        assert!(codex_approvals_refusal(0, "the profile").is_none());
+        let refusal = codex_approvals_refusal(600, "the registry default").unwrap();
+        assert!(refusal.contains("approval_timeout_s=600"), "{refusal}");
+        assert!(refusal.contains("registry default"), "{refusal}");
     }
 }
