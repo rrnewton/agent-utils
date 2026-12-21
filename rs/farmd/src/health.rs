@@ -203,6 +203,10 @@ pub(crate) struct Workers {
     /// `jobs.by_state.running`; `_reported` is the honesty.
     pub(crate) running_reported: u64,
     pub(crate) capacity_fresh: Capacity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allocated_fresh_cpu_millicores: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) allocated_fresh_memory_bytes: Option<u64>,
     pub(crate) items: Vec<WorkerItem>,
     pub(crate) items_omitted: u64,
 }
@@ -499,6 +503,8 @@ pub(crate) fn workers_rollup(
         frozen: 0,
         running_reported: 0,
         capacity_fresh: Capacity::default(),
+        allocated_fresh_cpu_millicores: None,
+        allocated_fresh_memory_bytes: None,
         items: Vec::new(),
         items_omitted: 0,
     };
@@ -1373,6 +1379,8 @@ mod tests {
                 frozen: 0,
                 running_reported: 0,
                 capacity_fresh: Capacity::default(),
+                allocated_fresh_cpu_millicores: None,
+                allocated_fresh_memory_bytes: None,
                 items: vec![WorkerItem {
                     id: "w1".into(),
                     age_ms: 0,

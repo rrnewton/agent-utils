@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.3] - 2026-12-20
+
+### Fixed
+
+- Show farm CPU and memory allocations independently from the current offer, and use the machine's running jobs in the install completion summary.
+
 ## [0.54.2] - 2026-12-20
 
 ### Fixed

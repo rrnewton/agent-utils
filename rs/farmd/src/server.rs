@@ -1693,6 +1693,28 @@ fn health_sections(
             )
         })
         .collect();
+    let mut fleet = health::workers_rollup(workers, now, |w| fresh(cfg, w, now));
+    let online: HashSet<&str> = workers
+        .iter()
+        .filter(|w| fresh(cfg, w, now))
+        .map(|w| w.id.as_str())
+        .collect();
+    let (cpu, ram) = all
+        .iter()
+        .filter(|j| j.state == "running" && expired_state(cfg, j, now).is_none())
+        .filter(|j| {
+            j.attempts
+                .last()
+                .is_some_and(|a| online.contains(a.worker.as_str()))
+        })
+        .fold((0u64, 0u64), |(cpu, ram), job| {
+            (
+                cpu.saturating_add(job.spec.resources.millicores()),
+                ram.saturating_add(job.spec.resources.memory_bytes),
+            )
+        });
+    fleet.allocated_fresh_cpu_millicores = Some(cpu);
+    fleet.allocated_fresh_memory_bytes = Some(ram);
     Ok(health::BackendSections {
         backend: health::Backend {
             kind: "reference".into(),
@@ -1721,7 +1743,7 @@ fn health_sections(
             ),
             None,
         ),
-        workers: health::workers_rollup(workers, now, |w| fresh(cfg, w, now)),
+        workers: fleet,
         storage: if admin {
             health::storage_scan(
                 "reference-blobs",

@@ -987,6 +987,23 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         let mut online_parts: Vec<String> = Vec::new();
         let mut desktop_worker: Option<&crate::health::WorkerItem> = None;
 
+        let local_row_cpu = d.jobs_worker.as_ref().and_then(|id| {
+            let mut found = false;
+            let sum = d
+                .job_rows
+                .iter()
+                .filter(|j| j.state == "running" && j.worker.as_deref() == Some(id.as_str()))
+                .try_fold(0u64, |sum, j| {
+                    found = true;
+                    Some(sum.saturating_add(j.cpu_millicores?))
+                });
+            if found {
+                sum
+            } else {
+                None
+            }
+        });
+
         for item in w.items.iter().filter(|i| !i.stale) {
             let pct = item.budget_percent.unwrap_or(100).min(100);
             let w_off_cpu = if item.vetoed {
@@ -1005,11 +1022,14 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
                     .map_or(item.memory_bytes * pct / 100, |cap| cap.memory_bytes)
                     .max(item.free_memory_bytes)
             };
-            let w_alloc_cpu = if item.running == 0 {
-                0
-            } else {
-                w_off_cpu.saturating_sub(item.free_cpu_millicores)
-            };
+            let w_alloc_cpu =
+                if d.jobs_worker.as_deref() == Some(item.id.as_str()) && local_row_cpu.is_some() {
+                    local_row_cpu.unwrap_or(0)
+                } else if item.running == 0 {
+                    0
+                } else {
+                    w_off_cpu.saturating_sub(item.free_cpu_millicores)
+                };
             let w_alloc_mem = if item.running == 0 {
                 0
             } else {
@@ -1045,6 +1065,9 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             };
         }
 
+        alloc_cpu_milli = w.allocated_fresh_cpu_millicores.unwrap_or(alloc_cpu_milli);
+        alloc_mem = w.allocated_fresh_memory_bytes.unwrap_or(alloc_mem);
+
         if let Some(dw) = desktop_worker {
             let pct = dw.budget_percent.unwrap_or(100).min(100);
             let dw_off_cpu = if dw.vetoed {
@@ -1055,18 +1078,13 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
                     .map_or(dw.cpu_millicores * pct / 100, |cap| cap.cpu_millicores)
                     .max(dw.free_cpu_millicores)
             };
-            let dw_alloc_cpu =
-                if d.jobs_worker.as_deref() == Some(dw.id.as_str()) && !d.job_rows.is_empty() {
-                    d.job_rows
-                        .iter()
-                        .filter(|j| j.state == "running")
-                        .filter_map(|j| j.cpu_millicores)
-                        .sum()
-                } else if dw.running == 0 {
+            let dw_alloc_cpu = local_row_cpu.unwrap_or_else(|| {
+                if dw.running == 0 {
                     0
                 } else {
                     dw_off_cpu.saturating_sub(dw.free_cpu_millicores)
-                };
+                }
+            });
             let gpu_bit = match (
                 &dw.mode_offer,
                 dw.free_gpu_memory_bytes,
@@ -1097,11 +1115,16 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             } else {
                 format!("{pct}% cap")
             };
+            let above_offer = if dw_alloc_cpu > dw_off_cpu {
+                format!(" · {running} jobs running above the current offer")
+            } else {
+                String::new()
+            };
             metrics.push_str(&format!(
                 "<div class=\"metric-box\">\
-                 <div class=\"metric-head\"><span>This machine (<code>{}</code>) — job CPUs allocated</span>\
-                 <strong>{} / {} offered</strong></div>\
-                 {}<div class=\"metric-sub\">Offering {} of {} ({cap_label}){gpu_bit}</div></div>",
+                 <div class=\"metric-head\"><span>This machine (<code>{}</code>)</span>\
+                 <strong>{} allocated · {} offered</strong></div>\
+                 {}<div class=\"metric-sub\">Offering {} of {} ({cap_label}){gpu_bit}{above_offer}</div></div>",
                 esc(&dw.id),
                 cores_decimal(dw_alloc_cpu),
                 cores_decimal(dw_off_cpu),
@@ -1121,11 +1144,16 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
                 online_parts.join(" + ")
             )
         };
+        let farm_above_offer = if alloc_cpu_milli > offered_cpu_milli {
+            " · running allocations exceed the current offer"
+        } else {
+            ""
+        };
         metrics.push_str(&format!(
             "<div class=\"metric-box\">\
-             <div class=\"metric-head\"><span>Farm job CPUs allocated</span>\
-             <strong>{} / {} offered</strong></div>\
-             {}<div class=\"metric-sub\">{} total configured · {breakdown}</div></div>",
+             <div class=\"metric-head\"><span>Farm job CPUs</span>\
+             <strong>{} allocated · {} offered</strong></div>\
+             {}<div class=\"metric-sub\">{} total configured · {breakdown}{farm_above_offer}</div></div>",
             cores_decimal(alloc_cpu_milli),
             cores_decimal(offered_cpu_milli),
             bar(alloc_cpu_milli, offered_cpu_milli),
@@ -2687,6 +2715,45 @@ mod tests {
     }
 
     #[test]
+    fn light_mode_does_not_clamp_running_allocations_to_the_smaller_offer() {
+        let mut d = fixture_doc("busy");
+        let w = d.health.workers.as_mut().unwrap();
+        w.items.truncate(1);
+        let worker = w.items.first_mut().unwrap();
+        worker.stale = false;
+        worker.vetoed = false;
+        worker.running = 4;
+        worker.cpu_millicores = 16000;
+        worker.free_cpu_millicores = 0;
+        worker.budget_percent = Some(50);
+        w.allocated_fresh_cpu_millicores = Some(16000);
+        d.jobs_worker = Some(worker.id.clone());
+        d.job_rows = (0..4)
+            .map(|i| JobRow {
+                id: format!("job-{i}"),
+                label: "stage 2".into(),
+                profile: "compute".into(),
+                class: "batch".into(),
+                state: "running".into(),
+                worker: d.jobs_worker.clone(),
+                running_ms: None,
+                progress: None,
+                why: None,
+                cpu_millicores: Some(4000),
+            })
+            .collect();
+        let page = render(&d);
+        assert!(
+            page.contains("16.0 CPUs allocated · 8.0 CPUs offered"),
+            "{page}"
+        );
+        assert!(
+            page.contains("running allocations exceed the current offer"),
+            "{page}"
+        );
+    }
+
+    #[test]
     fn wsl_live_totals_parse_vm_memtotal() {
         assert_eq!(
             wsl_memory_gib(
@@ -2773,6 +2840,8 @@ MemAvailable: 1248 kB"
             governed: 0,
             frozen: 0,
             running_reported: 0,
+            allocated_fresh_cpu_millicores: None,
+            allocated_fresh_memory_bytes: None,
             capacity_fresh: crate::health::Capacity {
                 slots: 17,
                 cpu_millicores: 17_000,

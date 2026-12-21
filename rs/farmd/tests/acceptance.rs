@@ -855,6 +855,9 @@ fn bound_desktop_sees_only_its_workers_job_metadata() {
         "w1",
     ]);
     assert!(bound.status.success());
+    let health = f.call("desktop", "health", json!({}), &[]).unwrap().0;
+    assert_eq!(health["workers"]["allocated_fresh_cpu_millicores"], 2000);
+    assert_eq!(health["jobs"]["by_state"]["running"], 0);
     let visible = view();
     assert_eq!(visible["worker_id"], "w1");
     let rows = visible["jobs"].as_array().unwrap();

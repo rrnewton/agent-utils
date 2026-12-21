@@ -1151,6 +1151,15 @@ pub(crate) fn apply_local_running_count(health: &mut Health, running: u64) {
     }
     if matches!(health.tray.icon.as_str(), "idle" | "busy") {
         health.tray.icon = if running == 0 { "idle" } else { "busy" }.into();
+        let status = match running {
+            0 => "idle".into(),
+            1 => "running 1 job".into(),
+            n => format!("running {n} jobs"),
+        };
+        health.tray.summary = health.workers.as_ref().map_or_else(
+            || status.clone(),
+            |w| format!("{status}, {} of {} workers online", w.fresh, w.total),
+        );
     }
 }
 

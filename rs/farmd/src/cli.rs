@@ -3823,7 +3823,7 @@ fn check_installed_health(request: &install::Request) -> Result<health::Health, 
             .into_owned()],
     );
     let res = live_source(&o)
-        .and_then(|(timeout, cfg, choice)| Ok(fetch_health(&choice, cfg.as_ref(), timeout)?.0));
+        .and_then(|(timeout, cfg, choice)| fetch_tray_health(&choice, cfg.as_ref(), timeout));
     if let Some(mut child) = temp_tunnel {
         let _ = child.kill();
         let _ = child.wait();
