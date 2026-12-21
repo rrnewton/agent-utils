@@ -613,13 +613,17 @@ def path_steps(
     scripts = [p for p in paths if "/" in p]
     # A module a command script imports is that command's input too:
     # private_tmp wraps wrkslots through with-private-tmp.
-    for path in list(scripts):
+    pending = list(scripts)
+    while pending:
+        path = pending.pop()
         if path.startswith("scripts/") and path.endswith(".py"):
             module = path[8:-3]
-            scripts += [f"scripts/{f.name}" for f in (REPO_ROOT / "scripts").iterdir()
-                        if f.is_file() and re.search(
-                            rf"(?m)^(?:import|from) {module}\b",
-                            f.read_text(errors="ignore"))]
+            for f in (REPO_ROOT / "scripts").iterdir():
+                name = f"scripts/{f.name}"
+                if f.is_file() and name not in scripts and re.search(
+                        rf"(?m)^(?:import|from) {module}\b",
+                        f.read_text(errors="ignore")):
+                    scripts.append(name); pending.append(name)
     tags |= {tag for tag, step in steps.items()
              if any(re.search(rf"(?:(?<![\w./-])|\.\./){re.escape(p)}(?![\w./-])",
                               str(step.get("cmd", ""))) for p in scripts)}
