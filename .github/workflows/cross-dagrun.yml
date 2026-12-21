@@ -30,7 +30,7 @@ jobs:
       python: ${{ steps.select.outputs.python }}
       rust: ${{ steps.select.outputs.rust }}
       contract: ${{ steps.select.outputs.contract }}
-      crates: ${{ steps.select.outputs.crates }}
+      msrv_shards: ${{ steps.select.outputs.msrv_shards }}
     steps:
       # Every job tests the pull request's head, not GitHub's merge commit.
       # That means a pull request passing alone can still break once main's
@@ -74,44 +74,49 @@ jobs:
     needs: plan
     if: needs.plan.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    # With its test step (30 runs, 2026-09-21..25) this job took 2.9-25.1 min in its 21 green
-    # runs, median 6.8; the longest of 9 red runs took 30.0. 45 bounds a hang, not a slow build.
+    # Check took 2:42 in 50742502371, but registry was skipped and
+    # packages/rebuilds every crate. Keep 45 until measured.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      # Several Rust interoperability tests execute the real Python recovery fixtures.  They
-      # import pytest even though this job's primary toolchain is Rust, so install that explicit
-      # test dependency instead of depending on the runner image's ambient Python packages.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: check the declared Rust 1.85 MSRV
+        run: cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml
+      - name: verify registry artifacts on the declared MSRV
+        if: ${{ !cancelled() }}
+        run: python3 scripts/check_rust_packages.py
+  rust-msrv-tests:
+    needs: plan
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    # One full job compiled in 8:13, ran 175 binaries for about 34
+    # minutes, and timed out before seven crates (50742502371). The plan
+    # emits six explicit crate shards for full scope, nonempty ones only
+    # for scoped changes. Keep 45 until a shard itself proves otherwise.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.msrv_shards) }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: install Python fixture dependencies
         run: python -m pip install pytest
       - uses: dtolnay/rust-toolchain@1.85.0
-      - name: check the declared Rust 1.85 MSRV
-        run: cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml
-      # rs/Cargo.toml declares rust-version 1.85. Compiling the tests on it does not show that they
-      # pass on it: the selected graph runs them only on the stable toolchain. --no-fail-fast, so
-      # the first failing test binary does not hide the others.
-      - name: test all targets on the declared MSRV
-        id: msrv-tests
-        # The check above stays workspace-wide, since it's cheap beside
-        # testing and catches cross-crate breakage. Tests run for the
-        # crates the plan names; an empty scope means the whole workspace.
+      - name: test ${{ matrix.name }} targets on the declared MSRV
         env:
-          CRATES: ${{ needs.plan.outputs.crates }}
-        run: |
-          if [[ -n "$CRATES" ]]; then
-            cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
-          else
-            cargo test --locked --no-fail-fast --workspace --all-targets --manifest-path rs/Cargo.toml
-          fi
-      - name: verify registry artifacts on the declared MSRV
-        # Also runs when only the test step failed, so a test failure does not hide this result.
-        if: ${{ !cancelled() && (success() || steps.msrv-tests.outcome == 'failure') }}
-        run: python3 scripts/check_rust_packages.py
+          CRATES: ${{ matrix.crates }}
+        run: cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
 
   validate:
     # The same selector and the same flattened graph as `make validate` locally. Compatibility

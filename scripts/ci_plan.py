@@ -10,10 +10,30 @@ from __future__ import annotations
 
 import json
 import sys
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # Python 3.10: the tomli package provides the same API
+    import tomli as tomllib
 from pathlib import Path
 
 PYTHON_GROUPS = {"python", "python-component-tests", "pytest-shards",
                  "python-packages", "workspace"}
+# Full MSRV tests in one job timed out at 45 minutes before seven crates
+# ran (50742502371). Groups are explicit, never everything-else: a new
+# workspace member must fail the contract until someone places it.
+MSRV_SHARDS = (
+    ("agentctl", ("agentctl",)),
+    ("merge-queue", ("merge-queue",)),
+    ("wrkslotsd", ("wrkslotsd",)),
+    ("viz-planning", ("wrkviz", "tick-hub", "pr-landing-planner")),
+    ("dagrun", ("dagrun", "dagrun-model", "testrun-core")),
+    ("small", ("build-stamp", "herdr-run", "agent-queue", "agent-harness",
+               "claude-stream-session", "term-backend", "chat-subscription",
+               "chat-subscription-plugin", "chat-subscription-fake",
+               "chat-subscription-slack", "chat-subscription-discord",
+               "gh-paced", "agent-usage", "agent-teams", "change-classifier",
+               "local-ci-hub", "dirsize", "farmd")),
+)
 
 
 def _strings(value: object) -> list[str]:
@@ -39,6 +59,12 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
                   if isinstance(g, dict) and g.get("state") == "run"}
     crates = {p for tag in steps for p in _strings(_object(graph.get(tag)).get("packages"))}
     full = bool(plan.get("all_contract")) or not crates
+    known = {c for _, group in MSRV_SHARDS for c in group}
+    if crates - known:
+        raise SystemExit(f"ci_plan: ungrouped MSRV crates {sorted(crates - known)}")
+    shards = [{"name": name, "crates": " ".join(f"-p {c}" for c in group
+                                                 if full or c in crates)}
+              for name, group in MSRV_SHARDS if full or set(group) & crates]
     return {
         "browser": str(bool(needs.get("browser"))).lower(),
         "rust": str(bool(needs.get("rs_workspace"))).lower(),
@@ -47,15 +73,25 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
         # Python steps shouldn't buy six shards.
         "python": str(bool(run_groups & PYTHON_GROUPS)).lower(),
         "contract": str("vibe-talk.check.contract" in steps).lower(),
-        "crates": "" if full else " ".join(f"-p {c}" for c in sorted(crates)),
-        "full": str(full).lower(),
+        "msrv_shards": json.dumps(shards),
     }
+
+
+def check_partition(manifest: Path | None = None) -> None:
+    path = manifest or Path(__file__).resolve().parents[1] / "rs/Cargo.toml"
+    members = tomllib.loads(path.read_text(encoding="utf-8"))["workspace"]["members"]
+    grouped = [c for _, group in MSRV_SHARDS for c in group]
+    if sorted(grouped) != sorted(members) or len(grouped) != len(set(grouped)):
+        raise SystemExit("ci_plan: MSRV shards don't partition workspace members; "
+                         f"missing={sorted(set(members)-set(grouped))} "
+                         f"extra={sorted(set(grouped)-set(members))}")
 
 
 def main(argv: list[str]) -> int:
     if len(argv) != 1:
         print("usage: ci_plan.py PLAN.json", file=sys.stderr)
         return 2
+    check_partition()
     plan: object = json.loads(Path(argv[0]).read_text(encoding="utf-8"))
     if not isinstance(plan, dict):
         print("ci_plan: the plan isn't an object", file=sys.stderr)
