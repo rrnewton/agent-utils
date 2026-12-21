@@ -3823,25 +3823,16 @@ def test_vibe_readers_are_derived_from_the_tests() -> None:
     tracked = subprocess.run(
         ["git", "ls-files", "vibe-talk"], cwd=REPO_ROOT, capture_output=True,
         text=True, check=True).stdout.splitlines()
-    code = [n for n in tracked if (REPO_ROOT / n).is_file()
-            and n.rsplit(".", 1)[-1] in {"py", "rs", "sh", "mjs", "js"}]
-    mentions = {path: {n for n in code
-                       if path.rsplit("/", 1)[-1] in (REPO_ROOT / n).read_text(errors="ignore")}
+    texts = {n: (REPO_ROOT / n).read_text(errors="ignore") for n in tracked
+             if (REPO_ROOT / n).is_file() and (
+                 n.rsplit(".", 1)[-1] in {"py", "rs", "sh", "mjs", "js", "ts",
+                                          "mk", "yaml", "yml", "toml", "json"}
+                 or n == "vibe-talk/Makefile")}
+    mentions = {path: {n for n, text in texts.items()
+                       if path.rsplit("/", 1)[-1] in text}
                 for path in exempt if path != "vibe-talk/Makefile"}
-    assert mentions["vibe-talk/Containerfile"] == {
-        "vibe-talk/scripts/run.sh", "vibe-talk/scripts/test-run-sh.sh",
-        "vibe-talk/src/clock.rs", "vibe-talk/tests/containerfile.rs",
-        "vibe-talk/tests/page_prebuilt.rs"}
-    assert mentions["vibe-talk/SETUP.md"] == {"vibe-talk/src/doctor.rs"}
-    assert mentions["vibe-talk/docs/ui-rules.md"] == {
-        "vibe-talk/tests/boot_guard_browser.py"}
-    assert not mentions["vibe-talk/RELATED_WORK.md"]
-    assert not mentions["vibe-talk/AGENTS.md"]
-    assert not mentions["vibe-talk/systemd/vibe-talk-local-tts.service.example"]
-    assert "vibe-talk/tests/root_page.rs" in mentions["vibe-talk/QUICKSTART.md"]
-    assert "vibe-talk/tests/js/view/settings.test.mjs" in mentions["vibe-talk/CHANGELOG.md"]
-    assert {"vibe-talk/tests/js/page/call.mjs",
-            "vibe-talk/tests/js/page/settings.mjs"} <= mentions["vibe-talk/README.md"]
+    assert mentions == {'vibe-talk/Containerfile': {'vibe-talk/Cargo.toml', 'vibe-talk/tests/page_prebuilt.rs', 'vibe-talk/tests/containerfile.rs', 'vibe-talk/scripts/run.sh', 'vibe-talk/src/clock.rs', 'vibe-talk/scripts/test-run-sh.sh'}, 'vibe-talk/README.md': {'vibe-talk/tests/cache_bench.rs', 'vibe-talk/tests/link_url_chip_browser.py', 'vibe-talk/vibe-talk.example.toml', 'vibe-talk/scripts/run.sh', 'vibe-talk/tests/js/page/call.mjs', 'vibe-talk/src/documents.rs', 'vibe-talk/tests/root_page.rs', 'vibe-talk/tests/app_name.rs', 'vibe-talk/src/speakable.rs', 'vibe-talk/tests/js/page/links.mjs', 'vibe-talk/src/store/sqlite.rs', 'vibe-talk/build.rs', 'vibe-talk/tests/range_reads.rs', 'vibe-talk/tests/js/view/documents.test.mjs', 'vibe-talk/src/link_labels.rs', 'vibe-talk/src/catchup.rs', 'vibe-talk/src/render.rs', 'vibe-talk/tests/llm_summaries.rs', 'vibe-talk/tests/js/page/settings.mjs'}, 'vibe-talk/SETUP.md': {'vibe-talk/src/doctor.rs', 'vibe-talk/web/src/view/shell/welcome.ts'}, 'vibe-talk/CHANGELOG.md': {'vibe-talk/tests/js/view/documents.test.mjs', 'vibe-talk/tests/js/view/settings.test.mjs'}, 'vibe-talk/RELATED_WORK.md': set(), 'vibe-talk/QUICKSTART.md': {'vibe-talk/scripts/verify-deployment.sh', 'vibe-talk/tests/root_page.rs'}, 'vibe-talk/AGENTS.md': set(), 'vibe-talk/docs/ui-rules.md': {'vibe-talk/tests/boot_guard_browser.py'}, 'vibe-talk/systemd/vibe-talk-local-tts.service.example': set(), 'vibe-talk/vibe-talk.example.toml': {'vibe-talk/tests/root_page.rs', 'vibe-talk/tests/app_name.rs', 'vibe-talk/tests/llm_summaries.rs', 'vibe-talk/src/config.rs', 'vibe-talk/tests/slack_live_ingest.rs', 'vibe-talk/tests/slack_deployment.rs'}, 'vibe-talk/vibe-talk.env.example': {'vibe-talk/tests/root_page.rs', 'vibe-talk/scripts/test-run-sh.sh', 'vibe-talk/scripts/run.sh'}}
+
 
 def test_embed_runs_its_dependents(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
