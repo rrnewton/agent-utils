@@ -12,9 +12,9 @@ updated_at: 2026-12-18T21:40:00Z
 
 # Description
 
-[galaxy-preview] Daily turnover on 2026-12-18 rolled back the hermit
+[galaxy-preview] Daily turnover on 2026-12-18 rolled back a consumer's chat
 bridge and exited 1, and it'll repeat every night. An enabled
-persistent copy of `agentctl-slack-449-hermit.service` was installed
+persistent copy of the bridge's service unit was installed
 on 2026-12-17 while the transient bridge kept running. Discovery
 classifies the live unit as transient, the refresh stops it, and
 systemd keeps the name loaded from the persistent definition, so
