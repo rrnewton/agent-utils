@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.54.4] - 2026-12-20
+
+### Fixed
+
+- Load dashboard mode hints from the machine policy, give the local CPU meter an accessible name, and show the basis of the development reserve using live WSL totals when available.
+- Prefer the bound worker roster for connection summaries and show the fleet's reported running count when the connection has no worker view.
+
 ## [0.54.3] - 2026-12-20
 
 ### Fixed

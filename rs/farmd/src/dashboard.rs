@@ -99,6 +99,8 @@ pub(crate) struct Dashboard {
     pub(crate) server_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) control: Option<crate::tray::ControlState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode_policy: Option<crate::policy::ModePolicy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) job_rows: Vec<JobRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +409,7 @@ pub(crate) fn build(
         },
         server_target: None,
         control: None,
+        mode_policy: None,
         job_rows: Vec::new(),
         jobs_worker: None,
         last_update: None,
@@ -731,12 +734,19 @@ fn utc(ms: u64) -> String {
 /// A bar where a denominator really exists, and nothing where one
 /// doesn't. A bar against an invented total is worse than a number.
 fn bar(used: u64, total: u64) -> String {
+    labeled_bar(used, total, None)
+}
+
+fn labeled_bar(used: u64, total: u64, label: Option<&str>) -> String {
     if total == 0 {
         return String::new();
     }
     let percent = (u128::from(used) * 100 / u128::from(total)).min(100) as u64;
     let hot = if percent >= 90 { " class=\"hot\"" } else { "" };
-    format!("<progress{hot} max=\"100\" value=\"{percent}\">{percent}%</progress>")
+    let label = label.map_or_else(String::new, |label| {
+        format!(" aria-label=\"{}\"", esc(label))
+    });
+    format!("<progress{hot}{label} max=\"100\" value=\"{percent}\">{percent}%</progress>")
 }
 
 fn rows(pairs: &[(&str, String)]) -> String {
@@ -864,15 +874,19 @@ fn human_problem(code: &str, detail: &str) -> (String, String) {
     }
 }
 
-fn control_buttons(ctrl: &crate::tray::ControlState, health: &Health, now: u64) -> String {
+fn control_buttons(
+    ctrl: &crate::tray::ControlState,
+    policy: &crate::policy::ModePolicy,
+    now: u64,
+) -> String {
     let eff = ctrl.effective(now);
     let active = |cond: bool| if cond { " active" } else { "" };
-    let light_desc = crate::tray::light_limit_summary(Some(health));
+    let light_desc = crate::tray::light_limit_summary_for(policy);
     let mut out =
         String::from("<div class=\"ctrl-group\" role=\"group\" aria-label=\"Farm mode controls\">");
     out.push_str("<span class=\"ctrl-label\">When you're away:</span>");
     out.push_str(&format!(
-        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"full\" title=\"Use 100% of configured capacity while you are away; drops to Light while you are active\">Full</button>",
+        "<button type=\"button\" class=\"ctrl-btn{}\" data-mode=\"full\" title=\"Use Full while you are away; drops to Light while you are active\">Full</button>",
         active(eff.mode == "full")
     ));
     out.push_str(&format!(
@@ -1120,15 +1134,24 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
             } else {
                 String::new()
             };
+            let machine = if dw.id.is_empty() {
+                "This machine".to_string()
+            } else {
+                format!("This machine (<code>{}</code>)", esc(&dw.id))
+            };
+            let alloc_label = if dw.id.is_empty() {
+                "This machine — job CPUs allocated".to_string()
+            } else {
+                format!("This machine ({}) — job CPUs allocated", dw.id)
+            };
             metrics.push_str(&format!(
                 "<div class=\"metric-box\">\
-                 <div class=\"metric-head\"><span>This machine (<code>{}</code>)</span>\
+                 <div class=\"metric-head\"><span>{machine}</span>\
                  <strong>{} allocated · {} offered</strong></div>\
                  {}<div class=\"metric-sub\">Offering {} of {} ({cap_label}){gpu_bit}{above_offer}</div></div>",
-                esc(&dw.id),
                 cores_decimal(dw_alloc_cpu),
                 cores_decimal(dw_off_cpu),
-                bar(dw_alloc_cpu, dw_off_cpu),
+                labeled_bar(dw_alloc_cpu, dw_off_cpu, Some(&alloc_label)),
                 cores_decimal(dw_off_cpu),
                 cores(dw.cpu_millicores),
             ));
@@ -1196,7 +1219,13 @@ fn hero_card(d: &Dashboard, ctrl: &crate::tray::ControlState, now: u64) -> Strin
         esc(&effective_pill),
         esc(&headline),
         presence_line,
-        control_buttons(&eff, h, now),
+        control_buttons(
+            &eff,
+            d.mode_policy
+                .as_ref()
+                .unwrap_or(&crate::policy::ModePolicy::default()),
+            now
+        ),
     )
 }
 
@@ -2369,8 +2398,15 @@ pub(crate) fn serve_with_controls(
                 let wsl = crate::policy::read_wslconfig_summary();
                 let farm_slice = crate::policy::read_farm_slice_status();
                 let (live_cpus, live_mem_gb) = live_wsl_totals();
-                let host_cpus = wsl.processors.or(live_cpus).unwrap_or(16);
-                let host_mem = wsl.memory_gb.or(live_mem_gb).unwrap_or(72);
+                let host_cpus = live_cpus.or(wsl.processors).unwrap_or(16);
+                let host_mem = live_mem_gb.or(wsl.memory_gb).unwrap_or(72);
+                let reserve_basis = match (live_cpus, live_mem_gb) {
+                    (Some(_), Some(_)) => "live WSL",
+                    (None, None) if wsl.processors.is_some() && wsl.memory_gb.is_some() => {
+                        ".wslconfig"
+                    }
+                    _ => "available WSL totals and defaults",
+                };
                 let (full_rc, full_rm) =
                     crate::policy::dev_agent_reserve(host_cpus, host_mem, &pol.full);
                 let (light_rc, light_rm) =
@@ -2384,6 +2420,9 @@ pub(crate) fn serve_with_controls(
                         "live_wsl": { "cpus": live_cpus, "memory_gb": live_mem_gb },
                         "farm_slice": farm_slice,
                         "dev_agent_reserve": {
+                            "basis": reserve_basis,
+                            "host_cpus": host_cpus,
+                            "host_memory_gb": host_mem,
                             "full": { "cpus": full_rc, "memory_gb": full_rm },
                             "light": { "cpus": light_rc, "memory_gb": light_rm },
                         },
@@ -2751,6 +2790,17 @@ mod tests {
             page.contains("running allocations exceed the current offer"),
             "{page}"
         );
+    }
+
+    #[test]
+    fn light_button_uses_machine_policy() {
+        let mut doc = fixture_doc("busy");
+        let mut policy = crate::policy::ModePolicy::default();
+        policy.light.cpus = 8;
+        policy.light.gpu_memory_gb = 8;
+        policy.light.gpu_compute_percent = 50;
+        doc.mode_policy = Some(policy);
+        assert!(render(&doc).contains("max 8 CPUs / 24 GB RAM / 8 GB GPU @ 50%"));
     }
 
     #[test]

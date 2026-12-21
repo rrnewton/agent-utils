@@ -288,8 +288,8 @@ let lastHostBudget = { cpus: 16, memory_gb: 72 };
 
 function updateReserveReadout() {
   const byId = (id) => typeof document.getElementById === "function" ? document.getElementById(id) : null;
-  const hostCpus = Number((byId("set-wsl-cpus") && byId("set-wsl-cpus").value) || lastHostBudget.cpus) || lastHostBudget.cpus;
-  const hostMem = Number((byId("set-wsl-mem") && byId("set-wsl-mem").value) || lastHostBudget.memory_gb) || lastHostBudget.memory_gb;
+  const hostCpus = lastHostBudget.cpus;
+  const hostMem = lastHostBudget.memory_gb;
   const fmt = (c, m) => Math.max(0, hostCpus - c) + " CPUs / " + Math.max(0, hostMem - m) + " GB";
   const rf = byId("res-full");
   const rl = byId("res-light");
@@ -324,10 +324,10 @@ async function openSettingsDialog() {
     const live = data.live_wsl || {};
     const pol = data.policy || {};
     const slice = data.farm_slice || {};
-    lastHostBudget = {
-      cpus: wsl.processors || live.cpus || 16,
-      memory_gb: wsl.memory_gb || live.memory_gb || 72,
-    };
+    const reserve = data.dev_agent_reserve;
+    lastHostBudget = { cpus: reserve.host_cpus, memory_gb: reserve.host_memory_gb };
+    const reserveHeading = byId("reserve-heading");
+    if (reserveHeading) reserveHeading.textContent = "Dev-agent reserve (" + reserve.basis + ")";
     const wslSum = byId("wsl-summary");
     if (wslSum) {
       const cfgText = (wsl.processors ? wsl.processors + " CPUs" : "default CPUs") + " / " +

@@ -1365,18 +1365,21 @@ fn fetch_live_jobs(
         return (Vec::new(), None);
     };
     let left = Duration::from_millis(timeout);
-    let response = request_with_deadline(
-        addr,
-        key,
-        Some(&token),
-        "queue",
-        json!({"limit": 100, "offset": 0}),
-        &[],
-        left,
-    )
-    .or_else(|_| {
-        request_with_deadline(addr, key, Some(&token), "worker-jobs", json!({}), &[], left)
-    });
+    let scoped =
+        request_with_deadline(addr, key, Some(&token), "worker-jobs", json!({}), &[], left);
+    let response = match scoped {
+        Ok((ref view, _)) if view["worker_id"].is_string() => scoped,
+        _ => request_with_deadline(
+            addr,
+            key,
+            Some(&token),
+            "queue",
+            json!({"limit": 100, "offset": 0}),
+            &[],
+            left,
+        )
+        .or(scoped),
+    };
     let Ok((v, _)) = response else {
         return (Vec::new(), None);
     };
@@ -1480,6 +1483,13 @@ fn fetch_tray_health(
                 })
                 .count() as u64;
             tray::apply_local_running_count(&mut health, local_running);
+        } else if let Some(reported) = health
+            .workers
+            .as_ref()
+            .map(|workers| workers.running_reported)
+            .filter(|&count| count > 0)
+        {
+            tray::apply_running_summary(&mut health, reported, true);
         }
     }
     Ok(health)
@@ -1585,6 +1595,9 @@ fn dashboard_provider_with_controls(
                 control.lock().unwrap().effective(now)
             };
             d.control = Some(cur_ctrl);
+            d.mode_policy = control_path
+                .as_deref()
+                .map(crate::policy::ModePolicy::load_beside_control);
             if let Some(record_dir) = control_path.as_deref().and_then(Path::parent) {
                 d.last_update = crate::self_update::load_recent_update_record(record_dir, now)
                     .filter(|rec| rec.to_version == env!("CARGO_PKG_VERSION"));

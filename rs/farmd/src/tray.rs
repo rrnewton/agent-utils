@@ -837,12 +837,6 @@ pub(crate) fn sync_veto_file(veto_file: &Path, control: &ControlState, now_ms: u
     }
 }
 
-/// Explain what `Light` caps in concrete local numbers from the active mode
-/// policy (e.g. `max 6 CPUs / 24 GB RAM / GPU frozen (4 GB max)`).
-pub(crate) fn light_limit_summary(_health: Option<&Health>) -> String {
-    light_limit_summary_for(&crate::policy::ModePolicy::default())
-}
-
 pub(crate) fn light_limit_summary_for(policy: &crate::policy::ModePolicy) -> String {
     let l = &policy.light;
     let gpu_bit = if l.gpu_compute_percent == 0 {
@@ -1149,17 +1143,30 @@ pub(crate) fn apply_local_running_count(health: &mut Health, running: u64) {
             .saturating_add(running);
         jobs.by_state.running = running;
     }
+    apply_running_summary(health, running, false);
+}
+
+pub(crate) fn apply_running_summary(health: &mut Health, running: u64, fleet: bool) {
+    if !health.backend.reachable {
+        return;
+    }
     if matches!(health.tray.icon.as_str(), "idle" | "busy") {
         health.tray.icon = if running == 0 { "idle" } else { "busy" }.into();
-        let status = match running {
-            0 => "idle".into(),
-            1 => "running 1 job".into(),
-            n => format!("running {n} jobs"),
-        };
-        health.tray.summary = health.workers.as_ref().map_or_else(
-            || status.clone(),
-            |w| format!("{status}, {} of {} workers online", w.fresh, w.total),
-        );
+    }
+    let mut status = match running {
+        0 => "idle".into(),
+        1 => "running 1 job".into(),
+        n => format!("running {n} jobs"),
+    };
+    if fleet {
+        status.push_str(" across the farm");
+    }
+    health.tray.summary = health.workers.as_ref().map_or_else(
+        || status.clone(),
+        |w| format!("{status}, {} of {} workers online", w.fresh, w.total),
+    );
+    if let Some(problem) = health.problems.iter().find(|p| p.severity == "degraded") {
+        health.tray.summary.push_str(&format!("; {}", problem.code));
     }
 }
 
@@ -1618,6 +1625,31 @@ mod tests {
             state_with_control_and_presence(&health, &ControlState::default_full(), None, None, 0);
         assert_eq!(state.color, "green");
         assert!(state.tooltip.contains("4 jobs"));
+    }
+
+    #[test]
+    fn degraded_summary_keeps_the_scoped_count_and_health_notice() {
+        let mut health =
+            crate::dashboard::fixture(include_bytes!("../tests/fixtures/dashboard-busy.json"))
+                .unwrap()
+                .health;
+        health.tray.icon = "degraded".into();
+        health.problems.push(crate::health::Problem {
+            code: "workers-stale".into(),
+            severity: "degraded".into(),
+            detail: String::new(),
+        });
+        apply_local_running_count(&mut health, 4);
+        assert_eq!(health.tray.icon, "degraded");
+        assert!(health.tray.summary.contains("running 4 jobs"));
+        assert!(health.tray.summary.contains("workers-stale"));
+        let scoped_count = health.jobs.as_ref().unwrap().by_state.running;
+        apply_running_summary(&mut health, 7, true);
+        assert!(health
+            .tray
+            .summary
+            .contains("running 7 jobs across the farm"));
+        assert_eq!(health.jobs.unwrap().by_state.running, scoped_count);
     }
 
     #[test]
