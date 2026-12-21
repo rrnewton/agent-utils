@@ -256,3 +256,15 @@ def test_workflow_wiring_cannot_skip_lanes() -> None:
     assert len(json.loads(ci_plan.decide(both)["msrv_shards"])) == 6
     named = ci_plan.decide(plan({"x": {"packages": ["farmd"], "unnamed_crates": False}}))
     assert named["rust"] == "true" and json.loads(named["msrv_shards"]) == [{"name": "small", "crates": "-p farmd"}]
+
+
+def test_graph_jobs_have_history_and_locked_deps() -> None:
+    import yaml
+    root = Path(__file__).resolve().parents[2]
+    ci = yaml.safe_load((root/".github/workflows/cross-dagrun.yml").read_text())["jobs"]
+    nightly = yaml.safe_load((root/".github/workflows/nightly-all.yml").read_text())["jobs"]
+    for job in (ci["validate"], ci["python-minimum-tests"], nightly["contract"]):
+        checkout = next(s for s in job["steps"] if s.get("uses") == "actions/checkout@v5")
+        assert checkout["with"]["fetch-depth"] == 0
+    for job in (ci["validate"], nightly["contract"]):
+        assert any(s.get("run") == "cargo fetch --locked --manifest-path rs/Cargo.toml" for s in job["steps"])
