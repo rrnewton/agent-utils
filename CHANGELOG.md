@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **agentctl**
+- agentctl 0.48.2: install standalone headless units without requiring Herdr.
 - agentctl 0.48.1: terminate Antigravity headless input messages with a newline.
 - agentctl 0.48.0: run Antigravity over a supervised headless stream with durable conversation binding.
 - agentctl 0.47.7: takeover drops three needless borrows that clippy under the newer compiler refuses (#3328 headless-slot-box).

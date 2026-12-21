@@ -8389,7 +8389,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             let absolute = |path: &Path| {
                 std::path::absolute(path).map_err(|error| Failure::Usage(error.to_string()))
             };
-            let herdr = unit_herdr_path(&args.herdr_bin)?;
+            // The headless template does not run Herdr. Its optional console
+            // uses the PATH saved by the installer when Herdr is available.
+            let herdr = if value.headless.is_some() {
+                args.herdr_bin.clone()
+            } else {
+                unit_herdr_path(&args.herdr_bin)?
+            };
             // The daily timer is an inactive oneshot no turnover ever
             // refreshes (#3072), so it must run the global binary a
             // turnover moves last, never the snapshot installing it.
@@ -12299,6 +12305,29 @@ mod tests {
     use super::*;
     use crate::agent;
     use clap::CommandFactory;
+
+    #[test]
+    fn headless_unit_install_does_not_resolve_herdr() {
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-headless-install-{}-{}",
+            std::process::id(),
+            crate::headless::claude::random_uuid().unwrap()
+        ));
+        let args = [
+            OsString::from("agentctl"),
+            OsString::from("--registry"),
+            root.join("registry").into_os_string(),
+            OsString::from("--herdr-bin"),
+            OsString::from("missing-herdr-for-headless-unit-test"),
+            OsString::from("install-units"),
+            OsString::from("--headless"),
+            OsString::from("reviewer"),
+            OsString::from("--dest"),
+            root.join("units").into_os_string(),
+            OsString::from("--dry-run"),
+        ];
+        assert_eq!(main_with_environment(args, &|_| None), 0);
+    }
 
     #[test]
     fn a_manual_headless_unit_pins_the_recorded_harness_binary() {
