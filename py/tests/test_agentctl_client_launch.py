@@ -1107,9 +1107,9 @@ def test_custom_muse_launch_rides_out_transient_identity_looks(
     # a failed launch. The bound still ends a launch whose identity
     # never settles, naming that last look rather than the composer.
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
+    shutil.copyfile(sys.executable, executable)
     executable.chmod(0o700)
-    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    process = subprocess.Popen([str(executable), "-c", "import time;time.sleep(30)"], start_new_session=True)
     try:
         while os.readlink(f"/proc/{process.pid}/exe") != str(executable):
             time.sleep(0.01)
@@ -1756,9 +1756,9 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
+    shutil.copyfile(sys.executable, executable)
     executable.chmod(0o700)
-    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    process = subprocess.Popen([str(executable), "-c", "import time;time.sleep(30)"], start_new_session=True)
     try:
         foreground: dict[str, object] = {
             "pid": process.pid, "name": "untrusted-name", "cmdline": "untrusted-command", "argv": None,
