@@ -288,7 +288,10 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
             and not timings.get("problems") and not records.get("runtime_skips")
             and isinstance(commit,str) and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
             and records.get("commit")==commit and records.get("dirty") is False)
-        well = structural and (records.get("verdict")!="partial" or partial_clean)
+        participating = bool(owed or cross_passed)
+        bound = (cross_ok and isinstance(commit,str) and re.fullmatch(r"[0-9a-f]{40}",commit) is not None
+            and records.get("commit")==commit and records.get("dirty") is False) if participating and commit else True
+        well = structural and bound and (records.get("verdict")!="partial" or partial_clean)
         red.update(failed_tags)
         lanes.append({
             "name": name,
@@ -313,7 +316,7 @@ def report(evidence: list[str], previous: str | None, commit: str | None = None)
     before: set[str] = set()
     all_owed={(x[0],x[1]) for l in lanes for x in l["cross_owed"]}  # type: ignore[attr-defined]
     all_passed={(x[0],x[1]) for l in lanes for x in l["cross_passed"]}  # type: ignore[attr-defined]
-    measured = (not all_owed or commit is not None) and all_owed <= all_passed and not any(l["failed"] and l["cross_passed"] for l in lanes) and bool(lanes) and all(
+    measured = (not all_owed or commit is not None) and all_owed <= all_passed and bool(lanes) and all(
         bool(lane["well"]) and (bool(lane["complete"]) or lane["verdict"]=="partial") and bool(lane["failed_steps_known"]) for lane in lanes)
     comparable = False
     reason = "no previous report"
