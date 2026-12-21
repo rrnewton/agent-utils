@@ -2023,6 +2023,7 @@ class CrossCoverage(NamedTuple):
     measured: tuple[str, ...] = ()
     obligations: tuple[tuple[str,str,str], ...] = ()
     passed: tuple[tuple[str,str], ...] = ()
+    recorded: tuple[str, ...] = ()
 
 
 #: The skip kind a ``cross/differential.py --only-kind`` record can measure: the live
@@ -2186,7 +2187,7 @@ def cross_coverage_report(directory: Path, expected_nodes: Sequence[str]) -> Cro
         unreadable,
         missing,
         tuple(sorted(by_kind.items())),
-        tuple(measured_lines), tuple(obligations), tuple(passed),
+        tuple(measured_lines), tuple(obligations), tuple(passed), tuple(sorted(recorded_nodes)),
     )
 
 
