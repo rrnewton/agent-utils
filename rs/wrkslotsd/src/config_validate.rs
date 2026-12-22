@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.26.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.26.4";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// The release whose readers understand `planned.attach_existing` in a
@@ -32,6 +32,26 @@ pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// instead of calling the branch unrecorded (#1124). Ordinary create
 /// journals carry neither the field nor the floor.
 pub(crate) const CREATE_ATTACH_MIN_VERSION: &str = "0.24.1";
+
+/// The caller's environment, with non-UTF-8 entries passed through.
+///
+/// `std::env::vars` panics on the first entry that isn't UTF-8, so one
+/// stray variable in a caller's environment took down every command that
+/// copies the environment for git. Names that aren't UTF-8 can't match a
+/// filter here and ride along untouched.
+pub(crate) fn caller_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().collect()
+}
+
+/// Whether a string filter matches an environment name.
+///
+/// A name that isn't UTF-8 matches nothing, rather than matching a
+/// lossy rendering of itself: replacement characters could collide
+/// with another name, and `GIT_<invalid>` could suddenly read as a
+/// git variable the caller never set.
+pub(crate) fn env_key_matches(key: &std::ffi::OsStr, filter: impl FnOnce(&str) -> bool) -> bool {
+    key.to_str().is_some_and(filter)
+}
 /// Untracked per-host override beside the tracked configuration
 /// (#3081 wrkslots-host-override), as the Python edition names it.
 /// Only the host keys below may differ per host.
@@ -2549,8 +2569,8 @@ fn refuse_tracked_local_override(root: &Path, local: &Path) -> Result<()> {
             LOCAL_CONFIG_NAME,
         ])
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -3467,6 +3487,32 @@ mod tests {
         let shared = settings["home_shared"].as_array().expect("list");
         assert!(shared.iter().any(|v| v == ".gemini/antigravity-cli"));
         assert!(!shared.iter().any(|v| v == ".gemini"));
+    }
+
+    #[test]
+    fn a_non_utf8_environment_entry_rides_along_untouched() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let stray = std::ffi::OsString::from_vec(b"GIT_\xff".to_vec());
+        assert!(!env_key_matches(&stray, |name| name.starts_with("GIT_")));
+        assert!(env_key_matches(std::ffi::OsStr::new("GIT_DIR"), |name| {
+            name.starts_with("GIT_")
+        }));
+        // The child sees the exact name and value bytes, so nothing
+        // renamed the entry on its way through the filter.
+        let entries = [
+            (stray, std::ffi::OsString::from_vec(b"v\xff".to_vec())),
+            ("GIT_DIR".into(), "dropped".into()),
+        ];
+        let mut command = std::process::Command::new("/usr/bin/env");
+        command.env_clear();
+        for (key, value) in entries {
+            if !env_key_matches(&key, |name| name.starts_with("GIT_")) {
+                command.env(key, value);
+            }
+        }
+        let out = command.output().expect("env runs");
+        assert_eq!(out.stdout, b"GIT_\xff=v\xff\n");
     }
 
     #[test]

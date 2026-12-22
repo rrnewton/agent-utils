@@ -27,7 +27,20 @@ def main(argv: list[str] | None = None) -> int:
     if arguments == ["--userguide"]:
         print(importlib.resources.files("agentctl").joinpath("FOREIGN_USER_GUIDE.md").read_text(), end="")
         return 0
-    parser = argparse.ArgumentParser(description="Manage persistent foreign-harness workers.")
+    parser = argparse.ArgumentParser(
+        prog="herdr-subagents",
+        description=(
+            "Manage persistent foreign-harness workers.\n"
+            "\n"
+            "This is a compatibility surface for workers that already run this way,\n"
+            "not where new work goes. It still owns the turn-runner worker registry\n"
+            "and runtime state, keeper, migrate and the internal __runner entry\n"
+            "included, that agentctl turn-runner records point at. Its down is\n"
+            "still how a live turn runner stops, when agentctl stop asks for it;\n"
+            "rerun that stop afterwards, so the record doesn't outlive its runtime.\n"
+            "Start and manage named agents, headless lanes included, with agentctl."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=COMMANDS)
     if not arguments or arguments[0] in ("-h", "--help"):
         parser.print_help()

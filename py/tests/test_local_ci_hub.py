@@ -392,3 +392,18 @@ def test_land_run_executes_under_lock(tmp_path: Path) -> None:
     assert r.returncode == 0 and (repo / "landed.txt").exists()
     # lock was released afterwards
     assert run_cli(repo, "land", "acquire", "--holder", "b").returncode == 0
+
+
+def test_land_separator_only_splits_a_landing_command(tmp_path: Path) -> None:
+    """The Python 3.10 separator split can't eat another command's line."""
+    repo = toy_repo(tmp_path)
+    documented = run_cli(repo, "land", "run", "--holder", "a", "--", "echo", "documented-form")
+    assert documented.returncode == 0 and "documented-form" in documented.stdout
+    # Words before the separator belong to the command, so this runs
+    # echo rather than trying to run its argument.
+    prefix = run_cli(repo, "land", "run", "--holder", "a", "echo", "--", "prefix-form")
+    assert prefix.returncode == 0 and "prefix-form" in prefix.stdout
+    # An option value that reads "land" isn't the subcommand, and the
+    # junk after the separator still reaches argparse.
+    other = run_cli(repo, "--config", "land", "health", "--", "junk")
+    assert other.returncode == 2 and "junk" in other.stderr

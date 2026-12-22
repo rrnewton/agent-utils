@@ -129,3 +129,22 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+def normalized_argparse(text: str) -> str:
+    """One argparse error with its choice quoting erased.
+
+    Python 3.10 quotes every choice and 3.12 doesn't, while the Rust
+    edition can only print one form. The differential cares that both
+    editions refuse the same value with the same choices, not which
+    interpreter's quoting they borrowed, so only invalid-choice lines
+    lose their quotes and everything else compares exactly.
+    """
+
+    import re
+
+    return re.sub(
+        r"(invalid choice: )'(.*?)'( \(choose from )([^)]*)(\))",
+        lambda m: m.group(1) + m.group(2) + m.group(3) + m.group(4).replace("'", "") + m.group(5),
+        text,
+    )

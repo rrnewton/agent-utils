@@ -72,6 +72,11 @@ def test_the_opening_matches_the_rust_drain() -> None:
 
 
 def test_the_stamp_uses_calendar_arithmetic_under_a_leap_second_zone(monkeypatch: pytest.MonkeyPatch) -> None:
+    if not Path("/usr/share/zoneinfo/right/UTC").is_file():
+        # Without the zone file the C library reads right/UTC as a zone
+        # named right at offset zero, so there's no leap-second zone here
+        # for the arithmetic to be judged under.
+        pytest.skip("no right/UTC zone file on this host")
     monkeypatch.setenv("TZ", "right/UTC")
     time.tzset()
     assert prompt_time.opening("2017-01-01T00:00:00Z", at(1_483_228_800)) == "Sent 2017.01.01:00:00 UTC. "

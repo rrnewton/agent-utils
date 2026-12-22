@@ -7,6 +7,90 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.2] - 2026-12-22
+
+### Fixed
+
+- A `--` in command position keeps its meaning on the Python floor. The parser drops it only where a command word follows, so an option after it is still refused rather than reopening the globals the separator ended.
+
+## [0.50.1] - 2026-12-21
+
+### Fixed
+
+- A `--` in command position works on Python 3.10, because the prescan drops the separator before argparse can read it as the subcommand.
+
+## [0.50.0] - 2026-12-21
+
+### Added
+
+- Bare `agentctl status` answers "what's running in this project?" in
+  both editions, while `status NAME` hasn't moved at all
+  (#3354 agentctl-cli-slice3). The glance summarises the rows `list`
+  already probes, so the probe bounds, the owner ordering and the
+  record-error rows can't drift into a second fleet probe. Human text
+  is the default, since no caller could be parsing an invocation that
+  used to exit as a usage error; `--json` prints
+  `agentctl-project-status/v1` with the registry, counts by
+  `agent_status`, `tab_hygiene`, and one compact row per agent. A
+  row's `queue` is `{pending, inflight, failed}` only where the probe
+  proved all three counts, and `null` otherwise, because a cloud,
+  timed-out or unreadable row doesn't have an empty queue, it has an
+  unknown one. Exit 1 still means a record error and nothing else, and
+  `--message` or `--show-argv` without a name exits 2 in the same
+  sentence in both editions.
+- Doctor says what to do about each finding (#3354
+  agentctl-cli-slice3). Every record row gains `fixes`, one
+  `{finding, command, note}` per finding in the same order, and
+  registry, workspace, shared-terminal and native-session-duplicate
+  entries gain `command` and `note` directly; `findings`, `clean` and
+  the exit code stay as they were. Where an exact command exists,
+  doctor prints it copyably, with the registry, the Herdr this run
+  probed through and `--term-backend=herdr` pinned in front of the
+  `adv` spelling, so a copied command can't resolve to another
+  backend from the environment or the registry's profiles. The mapping
+  reads the whole row, so the two doctor repairs appear only under
+  their own all-findings rules, `revive` is withheld where the row
+  already proves a refusal, and an incomplete rename's rerun spells
+  the binding flag exactly as its journal recorded it. A good third
+  of the findings have no fixing command at all, and those answer
+  `command: null` with the reason rather than a plausible-looking
+  guess: identity mismatches, duplicate claims, an orphaned process
+  group, and the `anchor --replace` that would rebind a pane nobody
+  has inspected all belong there. Tmux and cloud records answer null
+  too, since the manager doesn't know the binary, socket or endpoint
+  it would have to pin, although a cloud record's missing pane gets
+  the local-interactive reason instead, because revive refuses cloud
+  outright; Python names the Rust edition wherever a
+  printed command is one it doesn't run. A recorded stop withholds
+  revive, handback and the viewer repair alike, a standing rename
+  withholds those and the failed listing and the owed slot bind as
+  well, anchor needs a running record and a Herdr name that still
+  owns its pane, and an unreadable
+  rename journal directory withholds every command and stops the
+  repairs, since it isn't an empty directory. The tests derive each
+  edition's emitted findings from its emitter sources and hold the
+  lists to them, so a new finding fails until somebody decides what
+  doctor says about it in both editions.
+
+### Changed
+
+- The three compatibility entry points say what they still own
+  (#3354 agentctl-cli-slice3). None of `herdr-agent`,
+  `herdr-subagents` or `herdr-chat` is a drop-in alias, so each
+  top-level help now names the state that entry point owns and points
+  new work at `agentctl`, and the guide's compatibility table stops
+  mapping commands across as if they were interchangeable.
+  `herdr-chat` in particular is named as the Python-only Google Chat
+  transport, a different bridge with different verbs from Rust
+  `agentctl chat`. Python's `replace` refusal drops its stale
+  same-pane sentence in the same pass, since profile environment
+  normally forces a fresh tab and the slot is what survives. No name
+  is retired or renamed, no alias is removed, and no state moves; the
+  issue closes `read --since-send` on evidence, because the delivery
+  record carries no transcript offset, turn number or event sequence
+  to slice on, and it carries the retirement proposal for the owner
+  instead of the code assuming one.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed

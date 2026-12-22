@@ -196,7 +196,7 @@ fn git_scrubbed_output(
         .arg("-c")
         .arg("core.untrackedCache=false");
     for (key, _value) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
+        if crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env_remove(&key);
         }
     }

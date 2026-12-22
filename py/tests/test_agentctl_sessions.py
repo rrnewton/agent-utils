@@ -3203,6 +3203,139 @@ def test_status_and_its_receipt_carry_their_own_schemas_under_json(
     assert document["alias"]["old"] == "worker"
 
 
+def test_the_project_glance_keeps_only_what_each_row_proved() -> None:
+    # #3354 agentctl-cli-slice3: the rows list probes, in every shape
+    # it can return. A probed interactive row carries queue arrays, a
+    # headless row counts, and a cloud, timed-out or unreadable row
+    # neither, which has to stay null rather than become a zero
+    # nobody proved. The Rust edition asserts the same document and
+    # the same human lines for these rows.
+    rows: list[dict[str, object]] = [
+        {"name": "alice", "agent_status": "idle", "lifecycle": "running",
+         "launch": {"harness": "muse", "adapter": "herdr"}, "slot": "lane-a",
+         "pending": ["x"], "inflight": [], "failed": []},
+        {"name": "head", "agent_status": "working", "lifecycle": "running",
+         "harness": "claude", "adapter": "harness-wrapper",
+         "queue_state": {"pending": 2, "inflight": 1, "failed": 0}},
+        {"name": "cloud", "agent_status": "idle", "lifecycle": "running",
+         "harness": "claude", "adapter": "agentcloud"},
+        {"name": "slow", "agent_status": "unknown", "lifecycle": "running",
+         "harness": "codex", "adapter": "herdr", "probe_timed_out": True,
+         "pending": []},
+        {"name": "broken", "agent_status": "unknown", "record_error": True},
+        {"name": "quiet", "lifecycle": "stopped"},
+    ]
+    document = cli._project_status(rows, "/r", {"state": "on"})
+    assert document["schema"] == "agentctl-project-status/v1"
+    assert document["counts"] == {
+        "total": 6, "by_agent_status": {"idle": 2, "unknown": 3, "working": 1}}
+    agents = cast(list[dict[str, object]], document["agents"])
+    # A nested record keeps its harness and adapter under launch.
+    assert agents[0] == {
+        "name": "alice", "agent_status": "idle", "lifecycle": "running",
+        "harness": "muse", "adapter": "herdr", "slot": "lane-a",
+        "queue": {"pending": 1, "inflight": 0, "failed": 0},
+        "record_error": False}
+    assert agents[1]["queue"] == {"pending": 2, "inflight": 1, "failed": 0}
+    assert all(agent["queue"] is None for agent in agents[2:])
+    assert agents[4]["record_error"] is True and agents[4]["lifecycle"] is None
+    # No usable status is unknown, which is what the probe proved.
+    assert agents[5]["agent_status"] == "unknown"
+    assert cli._project_status_text(document) == (
+        "registry: /r\n"
+        "agents: 6 (idle 2, unknown 3, working 1)\n"
+        "alice idle lifecycle=running harness=muse adapter=herdr slot=lane-a queue=pending:1,inflight:0,failed:0\n"
+        "head working lifecycle=running harness=claude adapter=harness-wrapper queue=pending:2,inflight:1,failed:0\n"
+        "cloud idle lifecycle=running harness=claude adapter=agentcloud queue=unknown\n"
+        "slow unknown lifecycle=running harness=codex adapter=herdr queue=unknown\n"
+        "broken unknown queue=unknown record-error\n"
+        "quiet unknown lifecycle=stopped queue=unknown\n")
+    empty = cli._project_status([], "/r", {})
+    assert empty["counts"] == {"total": 0, "by_agent_status": {}}
+    assert cli._project_status_text(empty) == "registry: /r\nagents: 0\n"
+
+
+def test_bare_status_is_the_project_glance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # No caller can be parsing an invocation that used to be a usage
+    # error, so bare status answers in short human text and keeps the
+    # versioned document for --json. Status NAME is held whole above.
+    sessions, _fake = _json_agent(tmp_path, monkeypatch)
+
+    code, out, err = _cli_capture(capsys, ["status", "--json"])
+    assert code == 0
+    document = _pretty(out)
+    assert isinstance(document, dict)
+    assert document["schema"] == "agentctl-project-status/v1"
+    assert document["registry"] == str(sessions.registry)
+    assert document["counts"] == {"total": 1, "by_agent_status": {"idle": 1}}
+    assert document["agents"] == [{
+        "name": "worker", "agent_status": "idle", "lifecycle": "running",
+        "harness": "codex", "adapter": "herdr", "slot": None,
+        "queue": {"pending": 0, "inflight": 0, "failed": 0},
+        "record_error": False}]
+    assert isinstance(document["tab_hygiene"], dict)
+    code, human, err = _cli_capture(capsys, ["status"])
+    assert code == 0
+    assert human == (
+        f"registry: {sessions.registry}\nagents: 1 (idle 1)\n"
+        "worker idle lifecycle=running harness=codex adapter=herdr "
+        "queue=pending:0,inflight:0,failed:0\n")
+    # Tab hygiene warns on standard error, once, and only when off.
+    hygiene = cast(dict[str, object], document["tab_hygiene"])
+    assert err.count("tab hygiene is off") == (1 if hygiene["state"] == "off" else 0)
+
+    # An empty registry is an answer, not a failure.
+    code, out, _err = _cli_capture(
+        capsys, ["--registry", str(tmp_path / "empty"), "status"])
+    assert code == 0
+    assert out == f"registry: {tmp_path / 'empty'}\nagents: 0\n"
+
+    # An unreadable record keeps its row and the exit code list gives
+    # it, in both modes.
+    broken = sessions.registry / "agents" / "broken"
+    broken.mkdir(mode=0o700)
+    (broken / "agent.json").write_text("{}", encoding="utf-8")
+    (broken / "agent.json").chmod(0o600)
+    for arguments in (["status"], ["status", "--json"], ["list", "--json"]):
+        code, _out, _err = _cli_capture(capsys, arguments)
+        assert code == 1, arguments
+    code, out, _err = _cli_capture(capsys, ["status", "--json"])
+    document = json.loads(out)
+    row = next(item for item in document["agents"] if item["name"] == "broken")
+    assert row["record_error"] is True and row["queue"] is None
+    assert document["counts"]["total"] == 2
+
+    # The flags that name one agent's launch spec or one queued
+    # prompt refuse without a name, in words and in JSON.
+    for arguments, message in (
+        (["status", "--message", "m1"], "status --message requires NAME"),
+        (["status", "--show-argv"], "status --show-argv requires NAME"),
+    ):
+        code, out, err = _cli_capture(capsys, arguments)
+        assert (code, out, err) == (2, "", f"agentctl: {message}\n")
+        code, out, err = _cli_capture(capsys, [*arguments, "--json"])
+        assert code == 2
+        assert json.loads(out) == {
+            "schema": "agentctl-error/v1", "command": "status",
+            "error": message, "exit_code": 2}
+
+    # An empty name isn't a missing one: validation refuses it, as
+    # the Rust edition's Some("") does, rather than glancing.
+    code, out, err = _cli_capture(capsys, ["status", ""])
+    assert code == 75 and out == "" and "agent name must start" in err
+
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["status", "--help"])
+    assert stopped.value.code == 0
+    # Flattened, as the neighbours have it: the parser chooses the
+    # wrap points, and a phrase split across lines is still the help.
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "[NAME]" in help_text and "agentctl-project-status/v1" in help_text
+    assert "project glance" in help_text
+
+
 def test_doctor_documents_print_themselves_at_their_own_exit_codes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -3311,7 +3444,7 @@ def test_a_malformed_profiles_file_and_a_parse_error_stay_distinct_under_json(
 
     # Parse errors stay prose, because --json can just as easily be a
     # prompt or a brief filename somewhere else in the command line.
-    for arguments in (["status", "--json"], ["list", "--json", "--bogus"],
+    for arguments in (["list", "--json", "--bogus"],
                       ["read", "worker", "--json=true"]):
         with pytest.raises(SystemExit) as stopped:
             cli.main(arguments)
@@ -3603,6 +3736,61 @@ def test_the_tier_table_is_the_parsers_exactly() -> None:
     assert getattr(legacy, "_hidden_commands") == ()
     assert _chat_listed(legacy.format_help()) == chat_registered
     assert "herdr-chat launch" in legacy.format_help()
+
+
+def test_the_legacy_trio_points_at_agentctl(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # #3354 agentctl-cli-slice3: each compatibility surface says what
+    # it still owns and where new work goes, in the words the Rust
+    # edition prints where it has the same surface.
+    from agentctl import chat as chat_module
+    from agentctl.foreign import cli as foreign_cli
+
+    flat = " ".join(legacy_cli._parser().format_help().split())
+    for exact in (
+        "This is a compatibility surface, not where new work goes.",
+        "the queue for a Herdr pane that was never registered as a named agent "
+        "(the --pane commands, with --queue), which agentctl can't express",
+        "the .herdr-agents registry and .herdr-agent queue defaults",
+        "Start and manage named agents with agentctl, whose registry is .agentctl",
+    ):
+        assert exact in flat, exact
+
+    assert foreign_cli.main(["--help"]) == 0
+    flat = " ".join(capsys.readouterr().out.split())
+    for exact in (
+        "This is a compatibility surface for workers that already run this way, "
+        "not where new work goes.",
+        "the turn-runner worker registry and runtime state, keeper, migrate and "
+        "the internal __runner entry included",
+        "Its down is still how a live turn runner stops, when agentctl stop asks for it",
+        "Start and manage named agents, headless lanes included, with agentctl.",
+    ):
+        assert exact in flat, exact
+
+    legacy = chat_module._cli_parser(prog="herdr-chat", default_state=Path(".herdr-chat"))
+    flat = " ".join(legacy.format_help().split())
+    for exact in (
+        "This is the Python-only Google Chat transport",
+        "It isn't the Rust edition's agentctl chat",
+        "different verbs, so a command from one help won't run in the other.",
+        "New chat work goes to agentctl chat.",
+    ):
+        assert exact in flat, exact
+    # This edition's own chat help doesn't claim to be the legacy one.
+    assert "Python-only Google Chat transport" not in " ".join(
+        chat_module._cli_parser().format_help().split())
+
+    # The replace stub used to promise the same pane and tab, which
+    # is the case profile environment rules out.
+    with pytest.raises(SystemExit):
+        cli.main(["replace", "--help"])
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "relaunch it in its slot" in flat
+    assert "always gets a fresh tab and the old pane closes" in flat
+    assert "same pane, tab and slot" not in flat
+    assert "no same-pane reuse" not in flat
 
 
 def test_adv_listings_and_every_help_form(
@@ -4025,6 +4213,22 @@ def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
     code, out, err = _run_cli(capsys, ["--", "adv", "ops", "watch"])
     assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
 
+
+def test_a_separator_in_command_position_ends_the_globals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The Python floor drop can't turn an option into a global again."""
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    registry = str(project / ".agentctl")
+
+    code, out, _err = _run_cli(capsys, ["--", "list", "--json", "--registry", registry])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    code, out, _err = _run_cli(capsys, ["--registry", registry, "--", "list", "--json"])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    # --json isn't a global here. It's where the command belongs, and
+    # every supported interpreter refuses it there.
+    code, out, err = _run_cli(capsys, ["--", "--json", "list"])
+    assert (code, out) == (2, "") and err
 
 def test_adv_chat_keeps_bridge_state_and_the_herdr_bin_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
