@@ -1,0 +1,823 @@
+"""The farm reaper harvests first, keeps live and mounted folders whole,
+and only ever deletes a finished folder's tree beside intact receipts."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from pathlib import Path
+from types import ModuleType
+from typing import Protocol, cast
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+RECIPE = REPO_ROOT / "scripts" / "disposable-farm"
+ENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+       "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+
+
+def load(name: str) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        f"_{name}_under_test", RECIPE / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def fr(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    module = load("farm_reaper")
+    # A quiet host by default; each test adds back the one hazard it judges.
+    monkeypatch.setattr(module, "mounts", list)
+    monkeypatch.setattr(module, "loop_sources", list)
+    monkeypatch.setattr(module, "units", dict)
+    monkeypatch.setattr(module, "farm_procs", dict)
+    return module
+
+
+def folder(tmp_path: Path, name: str = "farm-x-12345678", done: bool = True,
+           git: bool = True) -> Path:
+    d = tmp_path / name
+    (d / "tree").mkdir(parents=True)
+    (d / "logs").mkdir()
+    (d / "tree" / "big.bin").write_bytes(b"x" * 4096)
+    (d / "tree.tar.gz").write_bytes(b"tar")
+    (d / "summary.txt").write_text("rc=0\n")
+    (d / "logs" / "farm.log").write_text("pass\n")
+    if done:
+        (d / "DONE").write_text("0\n")
+    if git:
+        subprocess.run(["git", "init", "-q", str(d / "tree")], check=True, env=ENV)
+        subprocess.run(["git", "-C", str(d / "tree"), "add", "-A"],
+                       check=True, env=ENV)
+        subprocess.run(["git", "-C", str(d / "tree"), "commit", "-qm", "x"],
+                       check=True, env=ENV)
+    return d
+
+
+def test_finished_folder_loses_only_the_disposable_parts(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "bin").mkdir()
+    (d / "bin" / "python3").symlink_to(sys.executable)
+    row = fr.reap(d, apply=True)
+    assert row["reaped_bytes"] > 4096 and row["head"]
+    assert not (d / "tree").exists() and not (d / "tree.tar.gz").exists()
+    assert (d / "summary.txt").read_text() == "rc=0\n"
+    assert (d / "DONE").is_file() and (d / "logs" / "farm.log").is_file()
+    retention = (d / "RETENTION.txt").read_text()
+    assert "deleted tree/ and tree.tar.gz only" in retention
+    assert str(row["head"]) in retention and "kept symlink" in retention
+    for line in (d / "PRESERVED.sha256").read_text().splitlines():
+        digest, rel = line.split("  ")
+        assert hashlib.sha256((d / rel).read_bytes()).hexdigest() == digest
+
+
+def test_dry_run_deletes_nothing_and_runs_no_harvest(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.py").write_text("raise SystemExit(3)\n")
+    row = fr.reap(d, apply=False)
+    assert row["applied"] is False and (d / "tree").is_dir()
+    assert not (d / "RETENTION.txt").exists()
+
+
+@pytest.mark.parametrize("hazard", [
+    "no-done", "keep-tree", "unit", "scope", "process", "cwd", "mount",
+    "eden-inside", "eden-parent", "loop", "symlink", "tar-symlink",
+    "not-git", "empty-harvest"])
+def test_every_hazard_keeps_the_folder_whole(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        hazard: str) -> None:
+    d = folder(tmp_path, done=hazard != "no-done", git=hazard != "not-git")
+    if hazard == "keep-tree":
+        (d / "KEEP-TREE").touch()
+    elif hazard == "unit":
+        monkeypatch.setattr(fr, "units", lambda: {
+            f"{d.name}.service": {"active": "active", "sub": "running",
+                                  "desc": ""}})
+    elif hazard == "scope":
+        # The dagrun scope's name says nothing; its description names the tree.
+        monkeypatch.setattr(fr, "units", lambda: {
+            "dagrun-1131099.scope": {
+                "active": "active", "sub": "running",
+                "desc": f"[systemd-run] {d}/tree/dagrun run --dag x"}})
+    elif hazard == "process":
+        monkeypatch.setattr(fr, "farm_procs",
+                            lambda: {4242: (f"bash {d}/run-farm.sh", "/")})
+    elif hazard == "cwd":
+        monkeypatch.setattr(fr, "farm_procs",
+                            lambda: {4242: ("cargo test", str(d / "tree"))})
+    elif hazard == "mount":
+        monkeypatch.setattr(fr, "mounts", lambda: [
+            ("/dev/loop3", str(d / "tree"), "ext4")])
+    elif hazard == "eden-inside":
+        monkeypatch.setattr(fr, "mounts", lambda: [
+            ("edenfs:", str(d / "tree" / "checkout"), "fuse.edenfs")])
+    elif hazard == "eden-parent":
+        monkeypatch.setattr(fr, "mounts", lambda: [
+            ("edenfs:", str(tmp_path), "fuse.edenfs")])
+    elif hazard == "loop":
+        monkeypatch.setattr(fr, "loop_sources",
+                            lambda: [str(d / "slot.img")])
+    elif hazard == "symlink":
+        subprocess.run(["rm", "-rf", str(d / "tree")], check=True)
+        (d / "tree").symlink_to(tmp_path)
+    elif hazard == "tar-symlink":
+        (d / "tree.tar.gz").unlink()
+        (d / "tree.tar.gz").symlink_to(d / "summary.txt")
+    elif hazard == "empty-harvest":
+        (d / "harvest.tar.gz").touch()
+    row = fr.reap(d, apply=True)
+    assert "kept" in row and "reaped_bytes" not in row, row
+    assert (d / "tree").exists() and (d / "tree.tar.gz").exists()
+    assert not (d / "RETENTION.txt").exists()
+
+
+def test_a_normal_parent_mount_and_a_sibling_do_not_block(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = folder(tmp_path)
+    monkeypatch.setattr(fr, "mounts", lambda: [
+        ("/dev/nvme0n1", str(tmp_path), "btrfs"),
+        ("edenfs:", str(tmp_path / "elsewhere"), "fuse.edenfs")])
+    monkeypatch.setattr(fr, "farm_procs", lambda: {
+        4242: (f"bash {tmp_path}/{d.name}-auto-reap.sh", "/"),
+        4243: (f"bash {tmp_path}/{d.name}5/run-farm.sh", "/")})
+    monkeypatch.setattr(fr, "units", lambda: {
+        f"{d.name}.service": {"active": "active", "sub": "exited", "desc": ""}})
+    assert fr.blockers(d) == []
+
+
+def test_own_harvest_runs_first_and_its_failure_keeps_everything(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    # The harvest can only succeed while the tree is still there, which
+    # is what proves the order rather than asserting it.
+    (d / "harvest.py").write_text(
+        "import pathlib\n"
+        "b = pathlib.Path(__file__).parent\n"
+        "assert (b / 'tree' / 'big.bin').is_file()\n"
+        "(b / 'harvest.tar.gz').write_bytes(b'harvested')\n")
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row
+    assert (d / "harvest.tar.gz").read_bytes() == b"harvested"
+    assert "harvest.tar.gz" in (d / "PRESERVED.sha256").read_text()
+
+    for name, body in (("farm-y-87654321", "raise SystemExit(3)\n"),
+                       ("farm-z-87654322", "pass\n")):
+        e = folder(tmp_path, name)
+        (e / "harvest.py").write_text(body)
+        row = fr.reap(e, apply=True)
+        assert "kept" in row and (e / "tree").is_dir(), row
+
+
+def test_a_blocker_that_appears_during_the_harvest_still_refuses(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.py").write_text(
+        "import pathlib\n"
+        "b = pathlib.Path(__file__).parent\n"
+        "(b / 'harvest.tar.gz').write_bytes(b'h')\n"
+        "(b / 'KEEP-TREE').touch()\n")  # a rerun claimed it meanwhile
+    row = fr.reap(d, apply=True)
+    assert "kept" in row and (d / "tree").is_dir()
+
+
+def test_dirty_tracked_tree_saves_staged_and_unstaged_alike(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    t = d / "tree"
+    (t / "big.bin").write_bytes(b"staged\n")
+    subprocess.run(["git", "-C", str(t), "add", "big.bin"], check=True, env=ENV)
+    (t / "big.bin").write_bytes(b"staged then edited\n")
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row and row["dirty"]
+    diff = (d / "reap-tree-dirty.diff").read_text()
+    assert "+staged then edited" in diff
+    assert "reap-tree-dirty.diff" in (d / "PRESERVED.sha256").read_text()
+
+
+def test_untracked_and_tar_only_folders_stay_whole(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "tree" / "only-here.txt").write_text("evidence\n")
+    assert "kept" in fr.reap(d, apply=True)
+    assert (d / "tree" / "only-here.txt").is_file()
+
+    e = folder(tmp_path, "farm-t-11112222")
+    subprocess.run(["rm", "-rf", str(e / "tree")], check=True)
+    assert "kept" in fr.reap(e, apply=True) and (e / "tree.tar.gz").exists()
+
+
+def test_grace_waits_for_the_newest_receipt(fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    old = time.time() - 7200
+    for p in (d / "DONE", d / "summary.txt", d / "logs" / "farm.log",
+              d / "tree.tar.gz"):
+        os.utime(p, (old, old))
+    assert fr.wait_terminal(d, grace=3600, bound=1) == []
+    (d / "RERUN-DONE").write_text("0\n")  # a rerun earns a fresh hour
+    why = fr.wait_terminal(d, grace=3600, bound=0.2, poll=0.05)
+    assert why and "grace" in why[0]
+
+
+def test_wait_ends_at_once_without_done(fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path, done=False)
+    assert "no DONE" in fr.wait_terminal(d, grace=0, bound=60)[0]
+
+
+def test_detach_honours_keep_tree_env(fr: ModuleType, tmp_path: Path,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FARM_KEEP_TREE", "1")
+    assert fr.detach("farm-x-12345678", tmp_path, 3600) == 0
+
+
+def test_named_refusals_exit_two_and_a_sweep_does_not(
+        fr: ModuleType, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    folder(tmp_path, "farm-live-00000001", done=False)
+    assert fr.main(["--root", str(tmp_path), "--apply",
+                    "--only", "farm-live-00000001"]) == 2
+    assert "no DONE" in capsys.readouterr().out
+    assert fr.main(["--root", str(tmp_path), "--apply"]) == 0
+    assert fr.main(["--root", str(tmp_path), "--only", "../farm-x"]) == 2
+    assert fr.main(["--root", str(tmp_path), "--detach", "not-a-farm"]) == 2
+
+
+def test_pins_name_exactly_what_a_leg_runs() -> None:
+    run_leg = load("run_leg")
+    pins = run_leg.load_pins(RECIPE / "pins.json")
+    assert pins["farmd"]["commit"] and len(str(pins["farmd"]["commit"])) == 40
+    assert pins["leg"]["network"] == "none"
+    cfg = run_leg.worker_config("leg-a", "/usr/local/bin/cargo-focused",
+                                ["farmd", "-"], Path("/w/farm"), Path("/s"), pins)
+    profile = cfg["profiles"]["leg-a"]
+    assert profile["argv"] == ["/usr/local/bin/cargo-focused", "farmd", "-"]
+    assert profile["executor"]["image"] == pins["image"]
+    assert profile["executor"]["storage_root"] == "/s/podman"
+    # The recipe doesn't track the product crate, in either script.
+    for script in ("run_leg.py", "farm_reaper.py"):
+        assert "rs/farmd" not in (RECIPE / script).read_text()
+
+
+def test_driver_refuses_an_unpinned_farmd(tmp_path: Path) -> None:
+    run_leg = load("run_leg")
+    pins = run_leg.load_pins(RECIPE / "pins.json")
+    fake = tmp_path / "farmd"
+    fake.write_text("#!/bin/sh\necho 'farmd 9.9.9'\necho 'commit deadbeef'\n")
+    fake.chmod(0o755)
+    with pytest.raises(SystemExit, match="refusing"):
+        run_leg.check_farmd(str(fake), pins)
+    fake.write_text("#!/bin/sh\necho 'farmd %s'\necho 'commit %s'\n"
+                    % (pins["farmd"]["version"], pins["farmd"]["commit"]))
+    run_leg.check_farmd(str(fake), pins)  # the pinned one passes
+    bad = tmp_path / "pins.json"
+    bad.write_text(json.dumps({**pins, "image": "localhost/x:latest"}))
+    with pytest.raises(SystemExit, match="digest"):
+        run_leg.load_pins(bad)
+
+
+def git(tree: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(tree), *args], check=True,
+                          env=ENV, capture_output=True, text=True).stdout.strip()
+
+
+def commit(tree: Path, message: str = "more") -> None:
+    git(tree, "add", "-A")
+    git(tree, "commit", "-qm", message)
+
+
+def kept(row: dict[str, object], d: Path) -> str:
+    assert "kept" in row and "reaped_bytes" not in row, row
+    assert (d / "tree").is_dir() and (d / "tree.tar.gz").exists()
+    why = row["kept"]
+    assert isinstance(why, list)
+    return "; ".join(str(x) for x in why)
+
+
+def fail_command(fr: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                 needle: tuple[str, ...]) -> None:
+    """Make one external command fail, in text and bytes alike."""
+    def hit(args: tuple[str, ...]) -> bool:
+        return any(args[i:i + len(needle)] == needle
+                   for i in range(len(args) - len(needle) + 1))
+
+    real = fr.run
+    monkeypatch.setattr(fr, "run", lambda *a: subprocess.CompletedProcess(
+        a, 128, "", "boom") if hit(a) else real(*a))
+    real_bytes = getattr(fr, "run_bytes", None)
+    if real_bytes is not None:
+        monkeypatch.setattr(fr, "run_bytes", lambda *a: subprocess.CompletedProcess(
+            a, 128, b"", b"boom") if hit(a) else real_bytes(*a))
+
+
+def test_a_corrupt_index_does_not_read_as_a_clean_tree(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "tree" / ".git" / "index").write_bytes(b"garbage")
+    (d / "tree" / "big.bin").write_bytes(b"dirty and only here\n")
+    assert subprocess.run(["git", "-C", str(d / "tree"), "status",
+                           "--porcelain"], capture_output=True).returncode != 0
+    assert "git" in kept(fr.reap(d, apply=True), d)
+    assert (d / "tree" / "big.bin").read_bytes() == b"dirty and only here\n"
+
+
+@pytest.mark.parametrize("needle", [
+    ("rev-parse", "HEAD"), ("rev-parse", "HEAD^{tree}"), ("status",),
+    ("diff", "--raw"), ("diff", "--binary"), ("ls-tree",),
+    ("bundle", "create"), ("bundle", "verify"), ("bundle", "list-heads"),
+    ("--is-shallow-repository",), ("config", "--list"), ("ls-files",),
+    ("--git-common-dir",), ("du",)])
+def test_every_failed_command_a_decision_rests_on_keeps_the_folder(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        needle: tuple[str, ...]) -> None:
+    d = folder(tmp_path)
+    (d / "tree" / "big.bin").write_bytes(b"dirty\n")
+    fail_command(fr, monkeypatch, needle)
+    assert kept(fr.reap(d, apply=True), d)
+    assert not (d / "RETENTION.txt").exists()
+
+
+@pytest.mark.parametrize("tool", ["systemctl", "losetup"])
+def test_a_down_host_list_is_not_a_quiet_host(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        tool: str) -> None:
+    fresh = load("farm_reaper")  # the real readers, not the fixture's quiet host
+    d = folder(tmp_path)
+    monkeypatch.setattr(fresh, "mounts", list)
+    monkeypatch.setattr(fresh, "farm_procs", dict)
+    if tool == "systemctl":
+        monkeypatch.setattr(fresh, "loop_sources", list)
+    else:
+        monkeypatch.setattr(fresh, "units", dict)
+    fail_command(fresh, monkeypatch, (tool,))
+    why = fresh.blockers(d)
+    assert any(tool in w for w in why), why
+    assert kept(fresh.reap(d, apply=True), d)
+
+
+def test_an_unreadable_mount_list_keeps_the_folder(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fresh = load("farm_reaper")
+    d = folder(tmp_path)
+    real_mounts = fresh.mounts
+    monkeypatch.setattr(fresh, "mounts",
+                        lambda: real_mounts(tmp_path / "no-such-mounts"))
+    monkeypatch.setattr(fresh, "loop_sources", list)
+    monkeypatch.setattr(fresh, "units", dict)
+    monkeypatch.setattr(fresh, "farm_procs", dict)
+    assert any("mount" in w for w in fresh.blockers(d))
+    assert kept(fresh.reap(d, apply=True), d)
+
+
+
+class _Run(Protocol):
+    def __call__(self, *a: str) -> subprocess.CompletedProcess[str]: ...
+
+
+HARVEST = ("import os, pathlib, subprocess, sys\n"
+           "b = pathlib.Path(__file__).parent\n"
+           "(b / 'harvest.tar.gz').write_bytes(b'h')\n")
+
+
+@pytest.mark.parametrize("mutation", [
+    "(b / 'tree/big.bin').write_bytes(b'changed by harvest')\n",
+    "(b / 'tree/new.txt').write_text('untracked after')\n",
+    "(b / 'DONE').write_text('0\\n'); os.utime(b / 'DONE', (2e9, 2e9))\n",
+    "(b / 'tree.tar.gz').write_bytes(b'a different tarball')\n",
+    ("subprocess.run(['git', '-C', str(b / 'tree'), 'commit', '-q',"
+     " '--allow-empty', '-m', 'rerun'], check=True, env={**os.environ,"
+     " 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t',"
+     " 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@t'})\n"),
+])
+def test_a_folder_that_moves_during_its_harvest_stays_whole(
+        fr: ModuleType, tmp_path: Path, mutation: str) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.py").write_text(HARVEST + mutation)
+    why = kept(fr.reap(d, apply=True), d)
+    assert "changed" in why, why
+
+
+def test_a_dirty_file_edited_again_during_the_harvest_stays_whole(
+        fr: ModuleType, tmp_path: Path) -> None:
+    # Status alone reads the same before and after; the diff is the identity.
+    d = folder(tmp_path)
+    (d / "tree" / "big.bin").write_bytes(b"dirty before\n")
+    before = git(d / "tree", "status", "--porcelain")
+    (d / "harvest.py").write_text(
+        HARVEST + "(b / 'tree/big.bin').write_bytes(b'dirty after')\n")
+    assert "changed" in kept(fr.reap(d, apply=True), d)
+    assert git(d / "tree", "status", "--porcelain") == before
+    assert (d / "tree" / "big.bin").read_bytes() == b"dirty after"
+
+
+@pytest.mark.parametrize("target", ["tree", "receipt", "done"])
+def test_a_folder_that_moves_while_hashing_stays_whole(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        target: str) -> None:
+    d = folder(tmp_path)
+    real = cast(Callable[[Path], tuple[int, list[str]]], fr.preserve_hashes)
+
+    def hashing_then_moving(folder_path: Path) -> tuple[int, list[str]]:
+        out = real(folder_path)
+        if target == "tree":
+            (folder_path / "tree" / "big.bin").write_bytes(b"rerun edit")
+        elif target == "receipt":
+            (folder_path / "summary.txt").write_text("rc=1 rerun\n")
+        else:
+            os.utime(folder_path / "DONE", (2e9, 2e9))
+        return out
+
+    monkeypatch.setattr(fr, "preserve_hashes", hashing_then_moving)
+    assert "changed" in kept(fr.reap(d, apply=True), d)
+    assert not (d / "RETENTION.txt").exists()
+
+
+def test_an_existing_harvest_is_refreshed_not_trusted(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.tar.gz").write_bytes(b"old")
+    (d / "harvest.py").write_text(
+        HARVEST.replace("b'h'", "b'new'"))
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row
+    assert (d / "harvest.tar.gz").read_bytes() == b"new"
+
+
+@pytest.mark.parametrize("script", ["pass\n", "raise SystemExit(3)\n"])
+def test_a_harvest_that_does_not_refresh_keeps_the_old_one_and_the_tree(
+        fr: ModuleType, tmp_path: Path, script: str) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.tar.gz").write_bytes(b"old")
+    (d / "harvest.py").write_text(script)
+    assert "harvest" in kept(fr.reap(d, apply=True), d)
+    assert (d / "harvest.tar.gz").read_bytes() == b"old"
+
+
+def test_an_empty_harvest_with_a_script_is_harvested_again(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.tar.gz").touch()
+    (d / "harvest.py").write_text(HARVEST)
+    assert "reaped_bytes" in fr.reap(d, apply=True)
+    assert (d / "harvest.tar.gz").read_bytes() == b"h"
+
+
+def test_a_stale_harvest_no_script_can_refresh_keeps_the_folder(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.tar.gz").write_bytes(b"from an earlier run")
+    old = time.time() - 7200
+    os.utime(d / "harvest.tar.gz", (old, old))  # DONE and the receipts are newer
+    why = kept(fr.reap(d, apply=True), d)
+    assert "harvest.tar.gz" in why and "older" in why, why
+    fresh = time.time() + 60
+    os.utime(d / "harvest.tar.gz", (fresh, fresh))
+    assert "reaped_bytes" in fr.reap(d, apply=True)
+
+
+def test_mount_blockers_come_before_the_filesystem_is_touched(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The folder doesn't exist, so any stat of KEEP-TREE or DONE would add
+    # its own reason, and asking the host lists would be work done too late.
+    d = tmp_path / "farm-e-44444444"
+    monkeypatch.setattr(fr, "mounts", lambda: [
+        ("edenfs:", str(tmp_path), "fuse.edenfs")])
+
+    def forbidden() -> dict[str, object]:
+        raise AssertionError("host lists read after a mount blocker")
+
+    monkeypatch.setattr(fr, "units", forbidden)
+    monkeypatch.setattr(fr, "farm_procs", forbidden)
+    why = fr.blockers(d)
+    assert len(why) == 1 and "Eden" in why[0], why
+    # The wait and the grace paths don't read receipts under a mount either.
+    assert fr.wait_terminal(d, grace=3600, bound=0.1, poll=0.02) == why
+
+
+def test_a_symlinked_root_does_not_hide_an_eden_checkout(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    real = tmp_path / "eden"
+    real.mkdir()
+    d = folder(real, "farm-e-44444444")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+    monkeypatch.setattr(fr, "mounts", lambda: [
+        ("edenfs:", str(real), "fuse.edenfs")])
+    assert any("Eden" in w for w in fr.blockers(link / d.name))
+    for argv in (["--only", d.name], ["--only", d.name, "--grace-seconds", "3600"],
+                 ["--only", d.name, "--wait-terminal", "0.1"]):
+        assert fr.main(["--root", str(link), "--apply", *argv]) == 2
+        assert "Eden" in capsys.readouterr().out
+    assert (d / "tree").is_dir()
+
+
+def test_a_sweep_refuses_an_eden_root_before_listing_it(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    d = folder(tmp_path)
+    monkeypatch.setattr(fr, "mounts", lambda: [
+        ("edenfs:", str(tmp_path), "fuse.edenfs")])
+
+    def forbidden_glob(self: Path, pattern: str) -> object:
+        raise AssertionError("the sweep listed a mounted root")
+
+    monkeypatch.setattr(Path, "glob", forbidden_glob)
+    assert fr.main(["--root", str(tmp_path), "--apply"]) == 2
+    assert "Eden" in capsys.readouterr().out
+    assert (d / "tree").is_dir()
+
+
+def test_path_boundaries_cover_quoting_and_punctuation(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = folder(tmp_path)
+    for text in (f"bash '{d}'", f"tool --dir={d}", f"tool {d},x",
+                 f'tool "{d}/tree"', f"tool {d}:x", f"tool ({d})",
+                 f"tool {d};x"):
+        assert fr._names(d, text), text
+    for text in (f"bash {tmp_path}/{d.name}-auto-reap.sh",
+                 f"bash {tmp_path}/{d.name}5/run.sh",
+                 f"bash {tmp_path}/{d.name}_old/run.sh",
+                 f"bash {tmp_path}/{d.name}.bak/run.sh"):
+        assert not fr._names(d, text), text
+    monkeypatch.setattr(fr, "farm_procs",
+                        lambda: {4242: (f"bash '{d}'", "/")})
+    assert any("process" in w for w in fr.blockers(d))
+
+
+def test_the_bundle_keeps_a_commit_no_remote_ever_saw(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    tree = d / "tree"
+    (tree / "big.bin").write_bytes(b"reset away\n")
+    commit(tree, "lost")
+    lost = git(tree, "rev-parse", "HEAD")
+    git(tree, "reset", "-q", "--hard", "HEAD^")
+    head = git(tree, "rev-parse", "HEAD")
+    other = git(tree, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "side")
+    git(tree, "update-ref", "refs/heads/side", other)
+    (tree / "big.bin").write_bytes(b"stashed work\n")
+    git(tree, "stash", "push", "-qm", "keep me")
+    git(tree, "checkout", "-q", "--detach")
+    git(tree, "commit", "-q", "--allow-empty", "-m", "farmed, never pushed")
+    head = git(tree, "rev-parse", "HEAD")  # detached, and no ref names it
+    assert git(tree, "status", "--porcelain") == ""
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row, row
+    bundle = d / "reap-head.bundle"
+    assert bundle.stat().st_size > 0
+    assert "reap-head.bundle" in (d / "PRESERVED.sha256").read_text()
+    heads = subprocess.run(["git", "bundle", "list-heads", str(bundle)],
+                           check=True, capture_output=True, text=True).stdout
+    assert head in heads and other in heads and "refs/stash" in heads
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(bundle), str(clone)],
+                   check=True, env=ENV)
+    assert git(clone, "rev-parse", "HEAD") == head
+    assert git(clone, "cat-file", "-t", other) == "commit"
+    assert git(clone, "cat-file", "-t", lost) == "commit"  # the reflog rode along
+
+
+def add_submodule(tmp_path: Path, d: Path, ignore: bool = False) -> str:
+    src = tmp_path / "sub-src"
+    src.mkdir()
+    (src / "s.txt").write_text("only in the submodule\n")
+    subprocess.run(["git", "init", "-q", str(src)], check=True, env=ENV)
+    commit(src, "sub")
+    git(d / "tree", "-c", "protocol.file.allow=always",
+        "submodule", "add", "-q", str(src), "ext/sub")
+    if ignore:
+        # A superproject may be configured to say nothing about its
+        # submodules, so the reaper has to look at them itself.
+        git(d / "tree", "config", "-f", ".gitmodules",
+            "submodule.ext/sub.ignore", "all")
+    commit(d / "tree", "submodule")
+    return git(src, "rev-parse", "HEAD")
+
+
+def test_a_clean_submodule_gets_its_own_bundle(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    sub_head = add_submodule(tmp_path, d)
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row, row
+    bundle = d / "reap-submodule-bundles" / "ext" / "sub.bundle"
+    assert bundle.stat().st_size > 0
+    clone = tmp_path / "sub-clone"
+    subprocess.run(["git", "clone", "-q", str(bundle), str(clone)],
+                   check=True, env=ENV)
+    assert git(clone, "rev-parse", "HEAD") == sub_head
+    assert (clone / "s.txt").read_text() == "only in the submodule\n"
+
+
+@pytest.mark.parametrize("damage", ["dirty", "untracked", "moved"])
+def test_an_ignored_submodule_still_keeps_the_folder(
+        fr: ModuleType, tmp_path: Path, damage: str) -> None:
+    d = folder(tmp_path)
+    add_submodule(tmp_path, d, ignore=True)
+    raw = git(d / "tree", "diff", "--raw", "HEAD")
+    # Each case is invisible from the superproject in this configuration.
+    if damage == "dirty":
+        (d / "tree/ext/sub/s.txt").write_text("edited\n")
+    elif damage == "untracked":
+        (d / "tree/ext/sub/new.txt").write_text("new\n")
+    else:
+        git(d / "tree/ext/sub", "commit", "-q", "--allow-empty", "-m", "ahead")
+    assert git(d / "tree", "diff", "--raw", "HEAD") == raw
+    assert "submodule" in kept(fr.reap(d, apply=True), d)
+
+
+def test_retention_is_written_before_anything_is_deleted(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = folder(tmp_path)
+    seen: list[str] = []
+    real = cast(_Run, fr.run)
+
+    def failing_rm(*a: str) -> subprocess.CompletedProcess[str]:
+        if "rm" in a:
+            seen.append((d / "RETENTION.txt").read_text())
+            return subprocess.CompletedProcess(a, 1, "", "rm refused")
+        return real(*a)
+
+    monkeypatch.setattr(fr, "run", failing_rm)
+    assert kept(fr.reap(d, apply=True), d)
+    assert seen and "why-safe" in seen[0] and "reap-head.bundle" in seen[0]
+    assert "failed" in (d / "RETENTION.txt").read_text()
+
+
+def test_ignored_files_are_disposable_and_the_docs_say_so(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "tree/.gitignore").write_text("build/\n")
+    commit(d / "tree", "ignore")
+    (d / "tree/build").mkdir()
+    (d / "tree/build/out.bin").write_bytes(b"build output")
+    assert "reaped_bytes" in fr.reap(d, apply=True)
+    assert "ignored" in (d / "RETENTION.txt").read_text()
+    readme = (RECIPE / "README.md").read_text()
+    assert "ignored means disposable" in readme
+    assert "open file" in readme  # the process check's blind spot, stated
+
+
+def test_a_non_utf8_dirty_diff_moves_as_bytes(
+        fr: ModuleType, tmp_path: Path) -> None:
+    d = folder(tmp_path)
+    (d / "tree/f.txt").write_bytes(b"\xff\xfe original\n")
+    commit(d / "tree", "latin")
+    (d / "tree/f.txt").write_bytes(b"\x80\x81 changed\n")
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row, row
+    assert b"\x80\x81 changed" in (d / "reap-tree-dirty.diff").read_bytes()
+    # The receipt still reproduces the tree: clone the bundle, apply the diff.
+    clone = tmp_path / "again"
+    subprocess.run(["git", "clone", "-q", str(d / "reap-head.bundle"),
+                    str(clone)], check=True, env=ENV)
+    diff = (d / "reap-tree-dirty.diff").read_bytes()
+    (tmp_path / "change.diff").write_bytes(diff[diff.index(b"diff --git"):])
+    git(clone, "apply", str(tmp_path / "change.diff"))
+    assert (clone / "f.txt").read_bytes() == b"\x80\x81 changed\n"
+
+
+def test_hashing_a_large_receipt_does_not_load_it(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = folder(tmp_path)
+    (d / "harvest.tar.gz").write_bytes(b"y" * (3 * 1024 * 1024))
+
+    def forbidden(self: Path) -> bytes:
+        raise AssertionError("preserve_hashes loaded a whole file")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    hashed, _links = fr.preserve_hashes(d)
+    monkeypatch.undo()
+    assert hashed >= 3
+    assert hashlib.sha256(b"y" * (3 * 1024 * 1024)).hexdigest() in \
+        (d / "PRESERVED.sha256").read_text()
+
+
+def test_a_rerun_after_a_refused_reap_does_not_keep_a_stale_diff(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    d = folder(tmp_path)
+    (d / "tree/big.bin").write_bytes(b"dirty then\n")
+    real = cast(Callable[[Path], tuple[int, list[str]]], fr.preserve_hashes)
+    monkeypatch.setattr(fr, "preserve_hashes", lambda p: (
+        real(p), (p / "KEEP-TREE").touch())[0])
+    assert kept(fr.reap(d, apply=True), d)
+    assert (d / "reap-tree-dirty.diff").exists()
+    monkeypatch.undo()
+    (d / "KEEP-TREE").unlink()
+    git(d / "tree", "checkout", "-q", "--", "big.bin")
+    assert "reaped_bytes" in fr.reap(d, apply=True)
+    assert not (d / "reap-tree-dirty.diff").exists()
+    assert "reap-tree-dirty.diff" not in (d / "PRESERVED.sha256").read_text()
+
+
+def test_a_shallow_tree_stays_whole(fr: ModuleType, tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    subprocess.run(["git", "init", "-q", str(src)], check=True, env=ENV)
+    for i in range(3):
+        (src / "f").write_text(str(i))
+        commit(src, str(i))
+    d = tmp_path / "farm-s-12345678"
+    d.mkdir()
+    subprocess.run(["git", "clone", "-q", "--depth", "1", f"file://{src}",
+                    str(d / "tree")], check=True, env=ENV)
+    (d / "tree.tar.gz").write_bytes(b"tar")
+    (d / "DONE").write_text("0\n")
+    (d / "summary.txt").write_text("rc=0\n")
+    assert "shallow" in kept(fr.reap(d, apply=True), d)
+
+
+@pytest.mark.parametrize("damage,said", [
+    ("partial", "partial"), ("assume-unchanged", "assume-unchanged"),
+    ("lfs", "LFS"), ("conflict", "unmerged")])
+def test_a_tree_a_bundle_cannot_carry_stays_whole(
+        fr: ModuleType, tmp_path: Path, damage: str, said: str) -> None:
+    d = folder(tmp_path)
+    tree = d / "tree"
+    if damage == "partial":
+        git(tree, "config", "extensions.partialclone", "origin")
+    elif damage == "assume-unchanged":
+        git(tree, "update-index", "--assume-unchanged", "big.bin")
+        (tree / "big.bin").write_bytes(b"status says nothing\n")
+        assert git(tree, "status", "--porcelain") == ""
+    elif damage == "lfs":
+        objects = tree / ".git/lfs/objects/ab"
+        objects.mkdir(parents=True)
+        (objects / "object").write_bytes(b"large")
+    else:
+        branch = git(tree, "branch", "--show-current")
+        git(tree, "branch", "theirs")
+        (tree / "big.bin").write_bytes(b"ours\n")
+        commit(tree, "ours")
+        git(tree, "checkout", "-q", "theirs")
+        (tree / "big.bin").write_bytes(b"theirs\n")
+        commit(tree, "theirs")
+        git(tree, "checkout", "-q", branch)
+        subprocess.run(["git", "-C", str(tree), "merge", "theirs"],
+                       capture_output=True, env=ENV)
+        assert "UU" in git(tree, "status", "--porcelain")
+    assert said in kept(fr.reap(d, apply=True), d)
+
+
+def test_a_sweep_judges_a_mountpoint_folder_before_statting_it(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    d = folder(tmp_path)
+    (tmp_path / "farm-reaper.log").write_text("not a folder\n")
+    monkeypatch.setattr(fr, "mounts", lambda: [
+        ("/dev/loop3", str(d), "ext4")])
+    real_is_dir, real_is_link = Path.is_dir, Path.is_symlink
+
+    def guarded(real: Callable[[Path], bool]) -> Callable[[Path], bool]:
+        def check(self: Path) -> bool:
+            if self == d:
+                raise AssertionError("the sweep statted a mountpoint")
+            return real(self)
+        return check
+
+    monkeypatch.setattr(Path, "is_dir", guarded(real_is_dir))
+    monkeypatch.setattr(Path, "is_symlink", guarded(real_is_link))
+    assert fr.main(["--root", str(tmp_path), "--apply"]) == 0
+    out = capsys.readouterr().out
+    assert "mountpoint" in out and "farm-reaper.log" not in out
+
+
+def test_a_mount_or_down_bus_that_arrives_mid_reap_still_refuses(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name, arrive in (
+            ("farm-m-11111111", "mount"), ("farm-n-22222222", "bus")):
+        d = folder(tmp_path, name)
+        real = cast(Callable[[Path], tuple[int, list[str]]], fr.preserve_hashes)
+
+        def hashing_then_arriving(p: Path, arrive: str = arrive,
+                                  d: Path = d) -> tuple[int, list[str]]:
+            out = real(p)
+            if arrive == "mount":
+                monkeypatch.setattr(fr, "mounts", lambda: [
+                    ("/dev/loop3", str(d / "tree"), "ext4")])
+            else:
+                def down() -> dict[str, dict[str, str]]:
+                    raise fr._HostListUnavailable(
+                        "systemctl --user list-units failed rc=1")
+                monkeypatch.setattr(fr, "units", down)
+            return out
+
+        monkeypatch.setattr(fr, "preserve_hashes", hashing_then_arriving)
+        why = kept(fr.reap(d, apply=True), d)
+        assert "mountpoint" in why or "systemctl" in why, why
+        assert not (d / "RETENTION.txt").exists()
+        monkeypatch.undo()
+        monkeypatch.setattr(fr, "mounts", list)
+        monkeypatch.setattr(fr, "loop_sources", list)
+        monkeypatch.setattr(fr, "units", dict)
+        monkeypatch.setattr(fr, "farm_procs", dict)

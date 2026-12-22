@@ -1481,7 +1481,9 @@ it only reports records without a profile (owner rule 257).
   is `turnover`, except on Codex, where turnover itself refuses by name
   (its journal names a session the caller chose, and Codex mints its
   own thread).
-  The Python edition refuses `replace`, because it has no same-pane reuse.
+  The Python edition refuses `replace`; it has no replace at all, and the
+  Rust one isn't a same-pane promise either, since profile environment
+  normally forces a fresh tab and the slot is what survives.
 
 ### Effort control
 

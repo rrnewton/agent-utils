@@ -5757,6 +5757,12 @@ def _cli_parser(*, prog: str = "agentctl chat",
             "Message a Codex or Claude coordinator in Herdr from one Google Chat space.\n"
             "Authorized messages enter a durable queue and receive a configurable reaction ACK\n"
             "(default: 🤖). Bracketed final replies are harvested from terminal output and sent durably."
+            + ("\n\nThis is the Python-only Google Chat transport, kept for deployments\n"
+               "that still run it. It isn't the Rust edition's agentctl chat: that\n"
+               "bridge speaks to other transports through plugins and carries\n"
+               "different verbs, so a command from one help won't run in the other.\n"
+               "New chat work goes to agentctl chat."
+               if prog == "herdr-chat" else "")
         ),
     epilog=f"""Examples:
   {admin} launch --config chat.json --model gpt-6-astra

@@ -260,7 +260,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl progress lane-a --file status.md --matching 'crashes recorded' --hours 6\n  agentctl progress lane-a --command 'ls results/*.json | wc -l' --hours 4\n  agentctl progress lane-a\n  agentctl progress lane-a --clear\n\nThe declaration is REGISTRY/.progress/NAME.json (schema agentctl-progress/v1). A relative --file is read from the agent's\nworking directory; --command runs there with sh -c, for at most 30 s, once per watch-agents pass, and its standard output is\nthe metric (a failing command is no evidence of change). A dispatcher declares the metric right after `agentctl start`.\nPrints {name, progress} (null when none is declared) or, with --clear, {name, cleared} as JSON; --clear exits 1 when there\nwas nothing to clear. The Rust edition only."
     )]
     Progress(Progress),
-    /// Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source, and report under registry a bridged team that does not link the agentctl-chat skill in .agents/skills and .claude/skills or at user level (#3136). Read-only unless --repair-labels, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0
+    /// Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source, and report under registry a bridged team that does not link the agentctl-chat skill in .agents/skills and .claude/skills or at user level (#3136). Every record row also carries fixes, one {finding, command, note} per finding in the same order (a clean row has fixes: []), and registry, workspace, shared-terminal and native-session-duplicate entries carry command and note directly (#3354 agentctl-cli-slice3): command is the exact copyable agentctl command, with this registry, its Herdr and --term-backend=herdr pinned in the globals, where one honestly fixes or inspects the finding, and null with the reason where none does; an unreadable rename journal withholds every command. Read-only unless --repair-labels, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0
     #[command(
         after_help = "Examples:\n  agentctl doctor\n  agentctl doctor --archived-native-sessions"
     )]
@@ -319,9 +319,9 @@ enum Commands {
         after_help = "Example: agentctl list --registry .agentctl\n\nEvery row carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`; --no-probe rows leave them null). A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838: Muse's last per-run model configuration, Claude Code's last own assistant model, Codex's last turn-context model) as resolved_model and effective_model, in the row only and with no record write; model_source still names the declared model's source, and an unreadable transcript, a timed-out or unprobed row, and cloud, headless and unknown agents keep the stored fields. Rows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending.\n\nEvery row also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on. Every row also carries unchecked_bridges (#3085): journal-bearing bridges the ordering could not judge, ranked for nobody and named rather than skipped; where no row stands, stderr names each one."
     )]
     List(ListArgs),
-    /// Show durable metadata, queue state, and the live runtime probe
+    /// Show one agent in detail, or the project at a glance with no name. With NAME, `status [NAME]` shows durable metadata, queue state, and the live runtime probe exactly as it always has; bare `status` summarises the rows `list` probes, in short human text or as agentctl-project-status/v1 under --json
     #[command(
-        after_help = "Examples:\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nThe report carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`). A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838: Muse's last per-run model configuration, Claude Code's last own assistant model, Codex's last turn-context model) as resolved_model and effective_model, in the row only and with no record write; model_source still names the declared model's source, and an unreadable transcript, a timed-out or unprobed row, and cloud, headless and unknown agents keep the stored fields. With --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own.\n\nThe report also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
+        after_help = "Examples:\n  agentctl status\n  agentctl status --json\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nWith no name, status is the project glance (#3354 agentctl-cli-slice3): the registry, counts by agent_status, and one compact line per agent in the owner ordering, built from the same bounded rows list probes so an unreadable record keeps its own row. --json prints {schema: agentctl-project-status/v1, registry, counts: {total, by_agent_status}, tab_hygiene, agents: [{name, agent_status, lifecycle, harness, adapter, slot, queue, record_error}]}; queue is {pending, inflight, failed} only where the probed row proved all three counts, and null for a cloud, timed-out, failed or unreadable row rather than a fabricated zero. The glance exits 1 only when a row has record_error, exactly as list does, its tab-gardening warning stays on standard error once, and --message or --show-argv without a name is a usage error (exit 2).\n\nWith NAME, the report carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`). A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838: Muse's last per-run model configuration, Claude Code's last own assistant model, Codex's last turn-context model) as resolved_model and effective_model, in the row only and with no record write; model_source still names the declared model's source, and an unreadable transcript, a timed-out or unprobed row, and cloud, headless and unknown agents keep the stored fields. With --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own.\n\nThe report also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
     )]
     Status(StatusArgs),
     /// Print deterministic idle measurement and the visible turn-end timeline as JSON
@@ -557,20 +557,25 @@ struct Named {
 
 #[derive(Args)]
 struct StatusArgs {
-    /// Registered agent name (1-32 lowercase letters, digits, and hyphens)
-    name: String,
-    /// Show full launch argument values in the launch spec (default: flag names only, values elided)
+    /// Registered agent name (1-32 lowercase letters, digits, and hyphens); omit it for the
+    /// project glance, `status [NAME]`, which summarises the rows `list` probes
+    name: Option<String>,
+    /// With NAME, show full launch argument values in the launch spec (default: flag names
+    /// only, values elided); without a name it's a usage error, because the glance carries
+    /// no launch spec
     #[arg(long)]
     show_argv: bool,
-    /// Print only the definite state of this queued prompt (what `agentctl receipt NAME ID`
-    /// prints, with its exit status), for a sender script following one send (#2874)
+    /// With NAME, print only the definite state of this queued prompt (what
+    /// `agentctl receipt NAME ID` prints, with its exit status), for a sender script
+    /// following one send (#2874); without a name it's a usage error
     #[arg(long, value_name = "MESSAGE_ID")]
     message: Option<String>,
-    /// Print one JSON document carrying "schema": "agentctl-status/v1", or
+    /// Print one JSON document: with NAME it carries "schema": "agentctl-status/v1", or
     /// "agentctl-receipt/v1" with --message (the status row's own record schema gives way to
-    /// it and nothing else differs, and the exit status doesn't change; a failure then prints
-    /// an agentctl-error/v1 document on standard output beside the message on standard
-    /// error)
+    /// it and nothing else differs, and the exit status doesn't change); with no name it's the
+    /// glance as "agentctl-project-status/v1", where the default is short human text. A
+    /// failure then prints an agentctl-error/v1 document on standard output beside the
+    /// message on standard error
     #[arg(long)]
     json: bool,
 }
@@ -4747,6 +4752,162 @@ fn absolute_lexical(path: &Path) -> PathBuf {
     )
 }
 
+/// The project glance bare `status` prints (#3354
+/// agentctl-cli-slice3), built from the rows `list` already probed.
+///
+/// Reusing those rows is the whole point: the probe bounds, the owner
+/// ordering and the record-error rows can't drift into a second fleet
+/// probe here. Counts cover the statuses that actually stand, in name
+/// order, and each compact row keeps only what its probed row proved.
+/// Queue counts are one object or `null`, never a fabricated zero: a
+/// probed interactive row carries the three identifier arrays, a
+/// headless row carries `queue_state` counts, and a cloud,
+/// timed-out, failed or unreadable row carries neither in full. A
+/// nested record keeps its harness and adapter under `launch`, so the
+/// glance looks there when the top level doesn't name them. A row
+/// with no usable `agent_status` is `unknown`, which is what the
+/// probe proved, while every other missing field stays `null`.
+fn project_status(rows: &[Value], registry: &str, tab_hygiene: Value) -> Value {
+    fn field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+        row.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    }
+    fn launch_field<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
+        field(row, key).or_else(|| row.get("launch").and_then(|launch| field(launch, key)))
+    }
+    fn queue(row: &Value) -> Value {
+        let arrays = ["pending", "inflight", "failed"]
+            .into_iter()
+            .map(|key| {
+                row.get(key)
+                    .and_then(Value::as_array)
+                    .map(|items| items.len() as u64)
+            })
+            .collect::<Option<Vec<u64>>>();
+        let counts = arrays.or_else(|| {
+            let state = row.get("queue_state")?;
+            ["pending", "inflight", "failed"]
+                .into_iter()
+                .map(|key| state.get(key).and_then(Value::as_u64))
+                .collect::<Option<Vec<u64>>>()
+        });
+        match counts.as_deref() {
+            Some([pending, inflight, failed]) => json!({
+                "pending": pending,
+                "inflight": inflight,
+                "failed": failed,
+            }),
+            _ => Value::Null,
+        }
+    }
+    let agents = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "name": field(row, "name"),
+                "agent_status": field(row, "agent_status").unwrap_or("unknown"),
+                "lifecycle": field(row, "lifecycle"),
+                "harness": launch_field(row, "harness"),
+                "adapter": launch_field(row, "adapter"),
+                "slot": field(row, "slot"),
+                "queue": queue(row),
+                "record_error": row.get("record_error").and_then(Value::as_bool) == Some(true),
+            })
+        })
+        .collect::<Vec<Value>>();
+    let mut by_agent_status = std::collections::BTreeMap::new();
+    for agent in &agents {
+        let status = agent["agent_status"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        *by_agent_status.entry(status).or_insert(0_usize) += 1;
+    }
+    json!({
+        "schema": "agentctl-project-status/v1",
+        "registry": registry,
+        "counts": {
+            "total": agents.len(),
+            "by_agent_status": by_agent_status,
+        },
+        "tab_hygiene": tab_hygiene,
+        "agents": agents,
+    })
+}
+
+/// [`project_status`] as the short human text bare `status` prints by
+/// default. The renderer reads the document itself, after the same
+/// token redaction the JSON form gets, so the two modes can't
+/// describe different rows. That redaction masks only what it
+/// recognises — tokens the document carries and token-bearing path
+/// contexts like `archive/` — and the glance drops the tokens, so
+/// it promises no more masking than the JSON form does. Both
+/// editions render these exact lines for the same document.
+fn project_status_text(document: &Value) -> String {
+    let empty = Vec::new();
+    let agents = document["agents"].as_array().unwrap_or(&empty);
+    let total = document["counts"]["total"]
+        .as_u64()
+        .unwrap_or(agents.len() as u64);
+    let mut by_agent_status = document["counts"]["by_agent_status"]
+        .as_object()
+        .map(|counts| {
+            counts
+                .iter()
+                .filter_map(|(status, count)| count.as_u64().map(|count| (status, count)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    by_agent_status.sort_by_key(|(status, _)| *status);
+    let mut lines = vec![format!(
+        "registry: {}",
+        document["registry"].as_str().unwrap_or("-")
+    )];
+    if by_agent_status.is_empty() {
+        lines.push(format!("agents: {total}"));
+    } else {
+        let counts = by_agent_status
+            .iter()
+            .map(|(status, count)| format!("{status} {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("agents: {total} ({counts})"));
+    }
+    for agent in agents {
+        let mut parts = vec![
+            agent["name"].as_str().unwrap_or("-").to_owned(),
+            agent["agent_status"]
+                .as_str()
+                .unwrap_or("unknown")
+                .to_owned(),
+        ];
+        for key in ["lifecycle", "harness", "adapter", "slot"] {
+            if let Some(value) = agent[key].as_str() {
+                parts.push(format!("{key}={value}"));
+            }
+        }
+        let queue = &agent["queue"];
+        parts.push(
+            match (
+                queue["pending"].as_u64(),
+                queue["inflight"].as_u64(),
+                queue["failed"].as_u64(),
+            ) {
+                (Some(pending), Some(inflight), Some(failed)) => {
+                    format!("queue=pending:{pending},inflight:{inflight},failed:{failed}")
+                }
+                _ => "queue=unknown".to_owned(),
+            },
+        );
+        if agent["record_error"] == true {
+            parts.push("record-error".to_owned());
+        }
+        lines.push(parts.join(" "));
+    }
+    format!("{}\n", lines.join("\n"))
+}
+
 /// Run the canonical CLI with arguments excluding the executable name.
 pub fn main<I: IntoIterator<Item = OsString>>(arguments: I) -> i32 {
     main_with_environment(arguments, &|name| std::env::var(name).ok())
@@ -8750,11 +8911,16 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
     // send branch and applied after the shared printing below.
     let mut send_exit = 0;
     // The two `--json` documents the shared tail below finishes, remembered
-    // before the match takes the command apart. `status --message` returns
-    // from its own arm, so it isn't one of them.
+    // before the match takes the command apart. `status --message` and the
+    // bare-`status` glance return from their own arm, so neither is one of
+    // them: the tail would stamp agentctl-status/v1 over the glance's own
+    // schema and read its exit code off a bare array that isn't there.
     let list_json = matches!(&command, Commands::List(value) if value.json);
-    let status_json =
-        matches!(&command, Commands::Status(value) if value.json && value.message.is_none());
+    let status_json = matches!(
+        &command,
+        Commands::Status(value)
+            if value.json && value.name.is_some() && value.message.is_none()
+    );
     let mut result = match command {
         Commands::KillPid(value) => {
             match crate::kill_pid::run_kill_pid(
@@ -9840,13 +10006,70 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             json!(rows)
         }
         Commands::Status(value) => {
+            let Some(name) = &value.name else {
+                // The project glance (#3354 agentctl-cli-slice3). No
+                // caller can be parsing an invocation that used to be
+                // a usage error, so it answers in short human text and
+                // keeps the versioned document for --json, while
+                // `status NAME` below doesn't move a byte.
+                if value.message.is_some() {
+                    return Err(Failure::Usage("status --message requires NAME".to_owned()));
+                }
+                if value.show_argv {
+                    return Err(Failure::Usage(
+                        "status --show-argv requires NAME".to_owned(),
+                    ));
+                }
+                let rows = manager.list_showing(false)?;
+                let registry = manager.registry().to_owned();
+                let health = crate::restore::default_watch_health_path();
+                let (_, verdict, object) = crate::tab_gardening::status_for(
+                    &registry,
+                    &crate::restore::SystemHost,
+                    health.as_deref(),
+                );
+                if let Some(warning) = crate::tab_gardening::off_warning(&verdict) {
+                    eprintln!("{warning}");
+                }
+                if rows.is_empty() {
+                    // As `list` has it (#3085): no row stands to carry
+                    // the ordering facts, so a journal-bearing bridge
+                    // still gets said, on standard error.
+                    for bridge in crate::tab_order::journal_unchecked_for_registry(&registry) {
+                        eprintln!("agentctl: unchecked bridge: {bridge}");
+                    }
+                }
+                let document = project_status(
+                    &rows,
+                    &absolute_lexical(&registry).display().to_string(),
+                    object,
+                );
+                // Exit 1 only for an unreadable record, exactly as
+                // `list` does; blocked and unknown are answers.
+                let incomplete = document["agents"]
+                    .as_array()
+                    .is_some_and(|agents| agents.iter().any(|agent| agent["record_error"] == true));
+                if value.json {
+                    write_json(&document).map_err(Failure::Output)?;
+                } else {
+                    // The text renders the document after the same
+                    // redaction the JSON form gets, no more and no
+                    // less.
+                    let mut shown = document;
+                    if !tokens_shown() {
+                        redact_token_value_tree(&mut shown);
+                    }
+                    write_text(&project_status_text(&shown)).map_err(Failure::Output)?;
+                }
+                return Ok(i32::from(incomplete));
+            };
             if let Some(message_id) = &value.message {
-                let (document, code) = manager.receipt(&value.name, message_id)?;
+                let (document, code) = manager.receipt(name, message_id)?;
                 write_json(&with_schema(document, "agentctl-receipt/v1", value.json))
                     .map_err(Failure::Output)?;
                 return Ok(code);
             }
-            let mut status = manager.status_showing(&value.name, value.show_argv)?;
+            let mut status = manager.status_showing(name, value.show_argv)?;
             let registry = manager.registry().to_owned();
             let health = crate::restore::default_watch_health_path();
             let (_, verdict, object) = crate::tab_gardening::status_for(
@@ -17770,7 +17993,7 @@ fn ordinary_session_control_does_not_discover_plugins() {
         json: false,
     })));
     assert!(!plugin_discovery_required(&Commands::Status(StatusArgs {
-        name: "worker".to_owned(),
+        name: Some("worker".to_owned()),
         show_argv: false,
         message: None,
         json: false,
@@ -18220,4 +18443,81 @@ fn pacing_parses_reads_no_registry_writer_and_documents_its_limits() {
     ] {
         assert!(flat.contains(needle), "pacing help lacks {needle}: {flat}");
     }
+}
+
+#[test]
+fn the_project_glance_keeps_only_what_each_row_proved() {
+    // #3354 agentctl-cli-slice3: the rows `list` probes, in every
+    // shape it can return. A probed interactive row carries queue
+    // arrays, a headless row counts, and a cloud, timed-out or
+    // unreadable row neither, which has to stay null rather than
+    // become a zero nobody proved.
+    let rows = vec![
+        json!({
+            "name": "alice", "agent_status": "idle", "lifecycle": "running",
+            "launch": {"harness": "muse", "adapter": "herdr"}, "slot": "lane-a",
+            "pending": ["x"], "inflight": [], "failed": [],
+        }),
+        json!({
+            "name": "head", "agent_status": "working", "lifecycle": "running",
+            "harness": "claude", "adapter": "harness-wrapper",
+            "queue_state": {"pending": 2, "inflight": 1, "failed": 0},
+        }),
+        json!({
+            "name": "cloud", "agent_status": "idle", "lifecycle": "running",
+            "harness": "claude", "adapter": "agentcloud",
+        }),
+        json!({
+            "name": "slow", "agent_status": "unknown", "lifecycle": "running",
+            "harness": "codex", "adapter": "herdr", "probe_timed_out": true,
+            "pending": [],
+        }),
+        json!({"name": "broken", "agent_status": "unknown", "record_error": true}),
+        json!({"name": "quiet", "lifecycle": "stopped"}),
+    ];
+    let document = project_status(&rows, "/r", json!({"state": "on"}));
+    assert_eq!(document["schema"], "agentctl-project-status/v1");
+    assert_eq!(document["registry"], "/r");
+    assert_eq!(
+        document["counts"],
+        json!({"total": 6, "by_agent_status": {"idle": 2, "unknown": 3, "working": 1}})
+    );
+    assert_eq!(document["tab_hygiene"], json!({"state": "on"}));
+    // A nested record keeps its harness and adapter under launch.
+    assert_eq!(
+        document["agents"][0],
+        json!({
+            "name": "alice", "agent_status": "idle", "lifecycle": "running",
+            "harness": "muse", "adapter": "herdr", "slot": "lane-a",
+            "queue": {"pending": 1, "inflight": 0, "failed": 0},
+            "record_error": false,
+        })
+    );
+    assert_eq!(
+        document["agents"][1]["queue"],
+        json!({"pending": 2, "inflight": 1, "failed": 0})
+    );
+    for index in 2..6 {
+        assert_eq!(document["agents"][index]["queue"], Value::Null, "{index}");
+    }
+    assert_eq!(document["agents"][4]["record_error"], true);
+    assert_eq!(document["agents"][4]["lifecycle"], Value::Null);
+    // No usable status is unknown, which is what the probe proved.
+    assert_eq!(document["agents"][5]["agent_status"], "unknown");
+    // The human text, line for line: the Python edition asserts the
+    // same lines for the same rows.
+    assert_eq!(
+        project_status_text(&document),
+        "registry: /r\n\
+         agents: 6 (idle 2, unknown 3, working 1)\n\
+         alice idle lifecycle=running harness=muse adapter=herdr slot=lane-a queue=pending:1,inflight:0,failed:0\n\
+         head working lifecycle=running harness=claude adapter=harness-wrapper queue=pending:2,inflight:1,failed:0\n\
+         cloud idle lifecycle=running harness=claude adapter=agentcloud queue=unknown\n\
+         slow unknown lifecycle=running harness=codex adapter=herdr queue=unknown\n\
+         broken unknown queue=unknown record-error\n\
+         quiet unknown lifecycle=stopped queue=unknown\n"
+    );
+    let empty = project_status(&[], "/r", json!({}));
+    assert_eq!(empty["counts"], json!({"total": 0, "by_agent_status": {}}));
+    assert_eq!(project_status_text(&empty), "registry: /r\nagents: 0\n");
 }

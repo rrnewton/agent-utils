@@ -121,6 +121,18 @@ fn crash_rename(fixture: &Fixture) {
     assert_eq!(journal_count(fixture), 1);
 }
 
+fn fixes(report: &Value, agent_name: &str) -> Vec<Value> {
+    report["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == agent_name)
+        .unwrap_or_else(|| panic!("no doctor row for {agent_name}: {report}"))["fixes"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
 fn findings(report: &Value, agent_name: &str) -> Vec<String> {
     report["records"]
         .as_array()
@@ -1774,6 +1786,7 @@ fn doctor_reports_drift_read_only_and_repairs_only_presentation() {
     fixture.start(None);
     let report = fixture.manager().doctor(false).unwrap();
     assert_eq!(report["clean"], true, "{report}");
+    assert!(fixes(&report, "worker").is_empty(), "{report}");
     fixture
         .client
         .labels
@@ -1784,12 +1797,26 @@ fn doctor_reports_drift_read_only_and_repairs_only_presentation() {
     assert_eq!(report["clean"], false);
     assert_eq!(findings(&report, "worker"), ["label-mismatch"]);
     assert_eq!(
+        fixes(&report, "worker")[0]["command"],
+        format!(
+            "agentctl --registry={} --herdr-bin=herdr --term-backend=herdr doctor --repair-labels",
+            registry(&fixture).display()
+        ),
+        "{report}"
+    );
+    assert_eq!(
         label(&fixture, "tab"),
         "retitled-by-hand",
         "read-only by default"
     );
     let repaired = fixture.manager().doctor(true).unwrap();
     assert_eq!(repaired["records"][0]["repaired"], true, "{repaired}");
+    // A row this run already repaired prints no command back.
+    assert_eq!(fixes(&repaired, "worker")[0]["command"], Value::Null);
+    assert!(fixes(&repaired, "worker")[0]["note"]
+        .as_str()
+        .unwrap()
+        .contains("already repaired"));
     assert_eq!(repaired["clean"], true);
     assert_eq!(label(&fixture, "tab"), "worker");
 
@@ -1812,6 +1839,54 @@ fn doctor_reports_drift_read_only_and_repairs_only_presentation() {
     assert_eq!(found, ["harness-replaced", "label-mismatch"]);
     assert!(report["records"][0].get("repaired").is_none(), "{report}");
     assert_eq!(label(&fixture, "tab"), "retitled-by-hand");
+    // The repair wouldn't act, and the replaced harness earns no
+    // anchor --replace, so neither finding prints a command.
+    assert!(
+        fixes(&report, "worker")
+            .iter()
+            .all(|fix| fix["command"] == Value::Null),
+        "{report}"
+    );
+}
+
+#[test]
+fn doctor_withholds_every_command_while_the_rename_journals_cant_be_read() {
+    // #3354 review: an unreadable journal directory used to read
+    // as an empty one, so the repair claimed no rename was standing
+    // and this run would even have made it.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert("tab".to_owned(), "retitled-by-hand".to_owned());
+    let renames = registry(&fixture).join(".renames");
+    if !renames.exists() {
+        DirBuilder::new().mode(0o700).create(&renames).unwrap();
+    }
+    fs::write(renames.join("not-a-journal.txt"), "standing rename?\n").unwrap();
+
+    let report = fixture.manager().doctor(true).unwrap();
+    assert_eq!(
+        report["registry"][0]["finding"], "rename-journal-unreadable",
+        "{report}"
+    );
+    assert_eq!(findings(&report, "worker"), ["label-mismatch"]);
+    assert!(
+        report["records"][0].get("repaired").is_none(),
+        "the repair ran without knowing whether a rename stands: {report}"
+    );
+    assert_eq!(label(&fixture, "tab"), "retitled-by-hand");
+    assert_eq!(fixes(&report, "worker")[0]["command"], Value::Null);
+    assert!(
+        fixes(&report, "worker")[0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("couldn't read the rename journals"),
+        "{report}"
+    );
 }
 
 #[test]
@@ -1915,12 +1990,20 @@ fn doctor_names_a_terminal_shared_with_another_registry() {
     assert_eq!(shared.len(), 1, "{report}");
     assert_eq!(shared[0]["agent"], "worker");
     assert_eq!(shared[0]["other_agent"], "bridge-coordinator");
+    assert_eq!(shared[0]["command"], Value::Null);
+    assert!(shared[0]["note"]
+        .as_str()
+        .unwrap()
+        .contains("reported rather than a fault"));
     assert_eq!(report["clean"], true, "reported, not a fault: {report}");
 
     let status = fixture.manager().status("worker").unwrap();
     let shared = status["shared_terminals"].as_array().unwrap();
     assert_eq!(shared.len(), 1, "{status}");
     assert_eq!(shared[0]["other_agent"], "bridge-coordinator");
+    // A single agent's status doesn't move: no fix fields there.
+    assert!(shared[0].get("command").is_none(), "{status}");
+    assert!(shared[0].get("note").is_none(), "{status}");
 }
 
 #[test]
@@ -1964,9 +2047,37 @@ fn doctor_finds_missing_panes_legacy_records_and_unmanaged_tabs() {
     let report = fixture.manager().doctor(false).unwrap();
     assert_eq!(findings(&report, "worker"), ["pane-missing"], "{report}");
     assert_eq!(findings(&report, "legacy"), ["unanchored"], "{report}");
-    assert!(report["workspace"].as_array().unwrap().contains(
-        &json!({"finding": "unmanaged-tab", "tab_id": "hand-tab", "label": "hand-made"})
-    ));
+    let unmanaged = report["workspace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["tab_id"] == "hand-tab")
+        .unwrap();
+    assert_eq!(unmanaged["finding"], "unmanaged-tab");
+    assert_eq!(unmanaged["label"], "hand-made");
+    assert_eq!(unmanaged["command"], Value::Null);
+    assert!(unmanaged["note"]
+        .as_str()
+        .unwrap()
+        .contains("reported rather than a fault"));
+    // The missing pane earns an exact revive and the unanchored
+    // legacy record an exact anchor, globals pinned before adv.
+    assert_eq!(
+        fixes(&report, "worker")[0]["command"],
+        format!(
+            "agentctl --registry={} --herdr-bin=herdr --term-backend=herdr revive worker",
+            registry(&fixture).display()
+        ),
+        "{report}"
+    );
+    assert_eq!(
+        fixes(&report, "legacy")[0]["command"],
+        format!(
+            "agentctl --registry={} --herdr-bin=herdr --term-backend=herdr adv session anchor legacy",
+            registry(&fixture).display()
+        ),
+        "{report}"
+    );
     assert_eq!(report["clean"], false);
 }
 

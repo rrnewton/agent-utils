@@ -272,7 +272,12 @@ that adds or removes support for one harness.
 
 ## Supervise
 
-- `agentctl status NAME` and `agentctl read NAME` show progress; the agent's reply in
+- Bare `agentctl status` glances at the whole project in one short line per agent
+  (`--json` for the versioned form; an unproved queue stays unknown, never zero), so start
+  there rather than reading every record. `agentctl doctor` pairs each finding with the
+  exact command that fixes it, or a null command and the reason none exists — don't invent
+  a repair around a null. `agentctl status NAME` and `agentctl read NAME` show progress;
+  the agent's reply in
   `agentctl read` is what says it finished. `agentctl wait NAME` reports readiness for input, not
   completion. A successful `start` or `send` proves delivery, not completion.
 - If prompt delivery is uncertain (agentctl exit 76), inspect before resending. Never resubmit a
