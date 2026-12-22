@@ -198,11 +198,37 @@ def click_centre(page: Page, locator: Locator, touch: bool, what: str) -> None:
     hit = handle.evaluate(
         "(el, [x, y]) => document.elementFromPoint(x, y) === el || el.contains(document.elementFromPoint(x, y))",
         [x, y])
-    check(hit is True, f"the centre of {what} is covered by something else")
+    if hit is not True:
+        # Name what covers the point, so a red reads as state, not luck
+        # (browser_waits.click_when_clear's idiom).
+        stack = page.evaluate(
+            """([x, y]) => document.elementsFromPoint(x, y).slice(0, 5)
+              .map((n) => n.id || n.className || n.tagName)""", arg=[x, y])
+        check(False, f"the centre of {what} is covered by {stack!r} at ({x:.0f}, {y:.0f}), box {box}")
     if touch:
         page.touchscreen.tap(x, y)
     else:
         page.mouse.click(x, y)
+
+
+def scroll_body_to_centre(locator: Locator, fraction: float = 0.5) -> None:
+    """Bring a document-body target to the scroller's centre before tapping it.
+
+    `scroll_into_view_if_needed` is not enough here: a paragraph already
+    inside the viewport but under a desk's floating read strip counts as
+    in view, so nothing scrolls and the tap's centre stays covered by the
+    navigator. A reader scrolls the words clear first; centring does that
+    in one act, and the document's foot room for the strip means even its
+    last blocks can come clear. A target whose centre is already hittable
+    is left exactly where it stands, so a playing read's follow is never
+    fought for nothing.
+    """
+    locator.evaluate(
+        """(el, fraction) => {
+          const r = el.getBoundingClientRect();
+          const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height * fraction);
+          if (!at || (at !== el && !el.contains(at))) el.scrollIntoView({ block: 'center' });
+        }""", arg=fraction, timeout=20_000)
 
 
 TABLE_DOC = """# Table notes
@@ -460,6 +486,20 @@ def walk_canary(page: Page, touch: bool, card_name: str, label: str, voice: str)
     tick_texts = page.evaluate(
         "() => [...document.querySelectorAll('#doc-nav .doc-nav-chunk')].map((el) => el.textContent)")
     check(all(text == "" for text in tick_texts), f"canary ticks carry numbers: {tick_texts!r}")
+    if not touch:
+        padding = page.evaluate("""() => {
+          const main = document.getElementById('screen-main');
+          const read = () => getComputedStyle(document.getElementById('scroll-area')).scrollPaddingBottom;
+          const before = read();
+          main.setAttribute('data-searching', '');
+          main.setAttribute('data-react-steer', '');
+          const after = read();
+          main.removeAttribute('data-searching');
+          main.removeAttribute('data-react-steer');
+          return [before, after];
+        }""")
+        check(padding[0] == padding[1],
+              f"searching took the reader's strip clearance: {padding!r}")
     count = str(page.evaluate("() => document.getElementById('read-steer-count')?.textContent || ''"))
     check(count.endswith(" of 9"), f"the {voice} count {count!r} does not count the 9 drawn blocks")
 
@@ -468,7 +508,7 @@ def walk_canary(page: Page, touch: bool, card_name: str, label: str, voice: str)
     lit_at = lit_marker(page)
     marker = spoken_marker(page, voice)
     para = page.locator("#doc-body > p", has_text=f"TARGET-{label}-BETA-2").first
-    para.scroll_into_view_if_needed(timeout=20_000)
+    scroll_body_to_centre(para)
     click_centre(page, para, touch, "the BETA-2 paragraph")
     wait_first_lit(page, lit_at, f"TARGET-{label}-BETA-2", "tapping the BETA-2 paragraph")
     wait_said(page, voice, marker, f"TARGET-{label}-BETA-2")
@@ -606,7 +646,7 @@ def walk_taps(page: Page) -> None:
     # No read standing: the tap only marks its block.
     said_at = len(sidecar_texts())
     para = page.locator("#doc-body > p", has_text="TARGET-taps-BETA-2").first
-    para.scroll_into_view_if_needed(timeout=20_000)
+    scroll_body_to_centre(para)
     click_centre(page, para, False, "the BETA-2 paragraph (marking tap)")
     marked = page.evaluate(
         "() => document.querySelector('[data-read-start=\"true\"]')?.textContent || ''")
@@ -626,7 +666,7 @@ def walk_taps(page: Page) -> None:
     page.wait_for_function("() => readAloudOwner().nowPlaying?.paused === true", timeout=20_000)
     lit_at = lit_marker(page)
     beta1 = page.locator("#doc-body > p", has_text="TARGET-taps-BETA-1").first
-    beta1.scroll_into_view_if_needed(timeout=20_000)
+    scroll_body_to_centre(beta1)
     click_centre(page, beta1, False, "the BETA-1 paragraph (paused tap)")
     wait_first_lit(page, lit_at, "TARGET-taps-BETA-1", "the paused tap")
     check(page.evaluate("() => readAloudOwner().nowPlaying?.paused === true") is True,
@@ -640,7 +680,7 @@ def walk_taps(page: Page) -> None:
     lit_at = lit_marker(page)
     marker = len(sidecar_texts())
     cell = page.locator("#doc-body td", has_text="ROW-GAMMA-taps").first
-    cell.scroll_into_view_if_needed(timeout=20_000)
+    scroll_body_to_centre(cell)
     click_centre(page, cell, False, "the ROW-GAMMA cell")
     wait_first_lit(page, lit_at, "ROW-GAMMA-taps", "tapping the table row")
     wait_said(page, "cloud", marker, "ROW-GAMMA-taps")
@@ -648,7 +688,7 @@ def walk_taps(page: Page) -> None:
     # A tap deep in a long paragraph starts at its sentence's piece,
     # and the reader's scroll does not move for it.
     long_para = page.locator("#doc-body > p", has_text="LONGtapsSTART").first
-    long_para.scroll_into_view_if_needed(timeout=20_000)
+    scroll_body_to_centre(long_para, 0.8)
     # Let follow-scroll settle: the top holds still across three looks.
     before = scroll_top()
     stable = 0

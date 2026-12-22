@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.2 — 2026-12-21
+
+A document's last blocks can scroll clear of a desk's floating read strip. The reader kept no foot room for the chips or the strip, so the navigator could cover the end of a document for good and a tap meant for a paragraph landed on it instead. The document now keeps their measured room underneath, and the reading light's keep-in-view treats a block under the strip as out of view and lifts it clear.
+
 ## 0.13.1 — 2026-12-21
 
 A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.

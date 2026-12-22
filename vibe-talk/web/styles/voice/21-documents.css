@@ -455,8 +455,21 @@
    message column's `--reading-width` — the grip's contract is the message
    column, and it is gated away above. */
 #doc-body {
-  padding: 0 4px 24px;
+  /* The chips and, on a desk, the floating read strip stand over the
+     scroller's foot, so the document keeps their measured room under
+     itself as every composer does (`#194`, `#433`): without it the last
+     blocks could never scroll clear of the strip, and a tap meant for
+     one landed on the navigator instead. On a phone the strip is a row
+     the list ends at, and its clearance is nothing (15-dock.css). */
+  padding: 0 4px calc(24px + var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px));
   overflow-wrap: break-word;
+}
+/* The same room as the scroller's own inset while Documents shows, so a
+   landing — the reading light's keep-in-view, an outline jump — never
+   puts its block under what floats over the foot (`#1862`, for the strip
+   React alone kept; the full strip floats on a desk too). */
+:root[data-pane="docs"] #screen-main #scroll-area {
+  scroll-padding-bottom: calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px));
 }
 /* The fetch behind a first paint, said in place (`#2852
    documents-held-first-paint`): quiet words over the held copy, or alone

@@ -3066,6 +3066,34 @@ test("documents reader: Read starts at the first meaningful visible block, witho
   });
 });
 
+test("documents reader: a lit block under the floating strip is scrolled clear, a clear one is left put", async () => {
+  await withReader({ content: LIST_DOC, outline: [] }, async ({ reader, els, reads }) => {
+    const { heading, items, closing } = drawnListBody(els);
+    const place = (el, top, bottom) => { el.getBoundingClientRect = () => ({ top, bottom }); };
+    els["scroll-area"].getBoundingClientRect = () => ({ top: 0, bottom: 600 });
+    place(heading, 0, 50);
+    place(items[0], 50, 150);
+    place(items[1], 150, 250);
+    place(items[2], 250, 350);
+    // Inside the scroller, but in the 140px its scroll padding keeps for
+    // the chips and a desk's floating read strip: not in view.
+    place(closing, 500, 560);
+    const saved = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = () => ({ scrollPaddingBottom: "140px" });
+    try {
+      reader.readAloud();
+      const report = reads[0].onReadingBlock;
+      report(2);
+      assert.deepEqual(items[1].scrolls, [], "a block standing clear was scrolled anyway");
+      report(4);
+      assert.deepEqual(closing.scrolls, [{ block: "nearest" }],
+        "the lit block stayed under the strip");
+    } finally {
+      if (saved === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = saved;
+    }
+  });
+});
+
 test("documents reader: a tap on a block reads from that block only while reading (#1505, #1543)", async () => {
   await withReader({ content: LIST_DOC, outline: [] }, async ({ reader, els, reads, readFroms }) => {
     const { items } = drawnListBody(els);

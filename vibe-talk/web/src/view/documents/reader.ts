@@ -1234,8 +1234,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   }
 
   /**
-   * Keep `el` in the scroller's view: centred where it stands outside it, by
-   * the reader's own scroll act (as a heading jump and a search hit land).
+   * Keep `el` in the scroller's view, by the reader's own scroll act (as a
+   * heading jump and a search hit land). The view ends where the scroller's
+   * scroll padding says it does: in Documents that padding is the room the
+   * chips and a desk's floating read strip take over the foot, so a block
+   * standing in the scroller but under the strip is not in view, and the
+   * nearest landing (which honours the same padding) lifts it clear.
    * Where boxes cannot be measured, nothing scrolls and nothing throws.
    */
   function keepBlockInView(el: HTMLElement): void {
@@ -1250,7 +1254,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         typeof el.getBoundingClientRect === "function") {
       const view = root.getBoundingClientRect();
       const box = el.getBoundingClientRect();
-      if (box.top >= view.top && box.bottom <= view.bottom) return;
+      let foot = view.bottom;
+      try {
+        const room = typeof getComputedStyle === "function"
+          ? Number.parseFloat(getComputedStyle(root).scrollPaddingBottom) : 0;
+        if (Number.isFinite(room) && room > 0) foot -= room;
+      } catch {
+        // No computed style on this host: the scroller's own foot is the view's.
+      }
+      if (box.top >= view.top && box.bottom <= foot) return;
     }
     deps.intoView(el, "nearest");
   }
