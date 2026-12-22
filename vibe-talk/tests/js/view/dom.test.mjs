@@ -1026,9 +1026,9 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.menus = ["menu:dismissed"];
   assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
     "Ctrl+/ left Settings over sign-in, or closed its pop-out on the way");
-  state.menus = [];
   screen = "help";
-  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true], "Ctrl+/ left Help over sign-in");
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ left Help over sign-in, or closed its pop-out on the way");
   beforeSettings = "main";
   state.searchInSight = false;
   screen = "settings";
@@ -1047,13 +1047,45 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   assert.deepStrictEqual(run(() => keys.searchFromAnywhere()),
     [true, "closed menu:dismissed", "close settings", "search true", "field focus", "field select"],
     "Ctrl+/ in the call's view didn't close the pop-out and then open the search");
-  state.major = "discord";
+  // Welcome and sign-in themselves refuse it too (`#3359`), whatever view
+  // stands behind them: the covering check only knew Settings and Help, so
+  // a Go to message box left open on the way to Welcome — and the pace and
+  // row menus beside it — went down before `openSearch` found no main
+  // screen. The search closes no menu there itself. The mode popup is the
+  // one exception on the real page, and it isn't this code's: the selector
+  // dismisses its own list on any chord.
   state.searchInSight = true;
   state.search = false;
-  screen = "call";
-  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ searched off the main screen");
-  state.menus = ["menu:pace", "menu:row"];
-  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true, "closed menu:pace", "closed menu:row"], "Ctrl+/ left a menu open, or was not taken off the main screen");
+  for (const off of ["welcome", "signin"]) {
+    for (const major of ["discord", "voice", "docs"]) {
+      screen = off;
+      state.major = major;
+      state.menus = ["menu:pace", "menu:row", "menu:goto"];
+      assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], `/ searched on ${off} over ${major}`);
+      assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+        `Ctrl+/ on ${off} over ${major} wasn't taken, or closed a menu for a search it refused`);
+    }
+  }
+  // Documents hides the channel's bar in the stylesheet, so the bar's own
+  // keys refuse there (`#3359`): Ctrl+/ used to lose the outline to a
+  // search nobody could see, a bare / opened that hidden bar, and Settings
+  // or Help over Documents left for it. Where the chord ought to go
+  // instead — the view has a search field of its own — is #3362
+  // documents-search-chord's decision, not this guard's.
+  state.major = "docs";
+  screen = "main";
+  state.menus = ["menu:outline", "menu:actions"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ in Documents wasn't taken, or closed the outline for the channel's hidden bar");
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ opened the channel's hidden bar in Documents");
+  for (const covering of ["settings", "help"]) {
+    screen = covering;
+    state.menus = ["menu:outline", "menu:dismissed"];
+    assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+      `Ctrl+/ left ${covering} over Documents, or closed a menu on the way`);
+    assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], `/ left ${covering} over Documents`);
+  }
+  state.major = "discord";
   // `#2927 goto-message`: the chord closes menus (not its own box), leaves Settings, and opens the box.
   screen = "main";
   state.menus = ["menu:actions", "menu:goto"];
@@ -1063,18 +1095,39 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.menus = [];
   assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "close settings", "goto opened"],
     "the Go to message chord did not leave Settings for the box");
-  screen = "signin";
-  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true], "the Go to message chord was not taken on sign-in");
+  // Welcome and sign-in themselves refuse it as well (`#3359`): it closed
+  // every menu but its own box there and then opened nothing, since the
+  // box needs the main screen. Its sign-in case used to run with no menus
+  // up, which is why nobody saw it.
+  for (const off of ["welcome", "signin"]) {
+    screen = off;
+    state.menus = ["menu:pace", "menu:row", "menu:goto"];
+    assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
+      `the Go to message chord on ${off} wasn't taken, or closed a menu for a box it didn't open`);
+  }
   // `#3359`: and Settings or Help over sign-in stays standing for it, as for the search.
   beforeSettings = "signin";
   screen = "settings";
   state.menus = ["menu:dismissed"];
   assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
     "Go to message left Settings over sign-in, or closed its pop-out on the way");
-  state.menus = [];
   screen = "help";
-  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true], "Go to message left Help over sign-in");
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
+    "Go to message left Help over sign-in, or closed its pop-out on the way");
   beforeSettings = "main";
+  // Documents is the search's view guard, not this chord's: the box stands
+  // in the main screen and shows there, so go-to still closes the outline
+  // and opens, and Settings over Documents still leaves for it.
+  state.major = "docs";
+  screen = "main";
+  state.menus = ["menu:outline"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "closed menu:outline", "goto opened"],
+    "Go to message in Documents lost the box to the search's view guard");
+  screen = "settings";
+  state.menus = ["menu:outline"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "closed menu:outline", "close settings", "goto opened"],
+    "Go to message didn't leave Settings over Documents for the box");
+  state.major = "discord";
   screen = "main";
   state.menus = ["menu:goto", "menu:pace"];
   assert.deepStrictEqual(run(() => keys.onEscape({}, {})), [true, "closed menu:goto"],
