@@ -1514,7 +1514,30 @@ def test_only_wrkslots_processes_of_this_project_can_hold_a_seal_open(tmp_path: 
 
 
 _EARLIER_BOOT = "earlier-boot-before-reboot"
-_RENUMBERED_DEV = 1048744  # an anonymous (major 0) device, unlike any live one
+_RENUMBERED_DEV = 1048744  # an anonymous (major 0) device
+_LIVE_ANONYMOUS_DEV = 1048743  # another anonymous device, for the unit rules
+_BLOCK_DEV = 64512  # major 252, the hosted runner's disk in CI 50850395178
+
+
+def _require_anonymous_device(path: Path) -> None:
+    """Skip a recovery that can only happen on an anonymous device.
+
+    The cross-boot relaxation (#1764
+    wrkslots-seal-identity-st-dev-after-reboot) requires both devices
+    anonymous: that is the subvolume renumbering the design covers,
+    and a non-anonymous device is doubt the product refuses. So
+    rewriting one side to an anonymous number on a block-device host
+    fakes a journal recovery was never meant to accept.
+    The rules themselves stay covered everywhere by
+    test_private_cleanup_identity_matches_cross_boot_rules, which
+    synthesizes both devices.
+    """
+    major = os.major(path.stat().st_dev)
+    if major != 0:
+        pytest.skip(
+            "cross-boot seal recovery needs an anonymous (major 0) device; "
+            f"{path} is on major {major}"
+        )
 
 
 def _crash_sealed(project: Path, seal: Path) -> dict[str, object]:
@@ -1571,6 +1594,7 @@ def test_cross_boot_seal_with_renumbered_device_recovers(
     id) whose actor ran in an earlier boot and whose target device was
     renumbered by the reboot; recover must restore the sealed mode.
     """
+    _require_anonymous_device(tmp_path)
     project, target, seal = _prepare(tmp_path, monkeypatch)
     original = target.stat().st_mode & 0o777
     payload = _crash_sealed(project, seal)
@@ -1596,6 +1620,7 @@ def test_cross_boot_seal_with_recorded_fs_id_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A new journal's recorded filesystem id proves the same filesystem."""
+    _require_anonymous_device(tmp_path)
     project, target, seal = _prepare(tmp_path, monkeypatch)
     original = target.stat().st_mode & 0o777
     payload = _crash_sealed(project, seal)
@@ -1686,10 +1711,16 @@ def test_earlier_boot_actor_is_orphaned_regardless_of_pid(
 
 
 def test_private_cleanup_identity_matches_cross_boot_rules(tmp_path: Path) -> None:
-    """The relaxed match needs inode, handle and filesystem, never device."""
+    """The relaxed match needs inode, handle and filesystem, never device.
+
+    Both devices are synthesized, because the host running the case
+    may keep its seals on a block device (the hosted runner does).
+    Only the inode, handle and filesystem come from the real target.
+    """
     target = tmp_path / "slot"
     target.mkdir()
-    live = wrkslots._stable_directory_identity(target, "slot")
+    real = wrkslots._stable_directory_identity(target, "slot")
+    live = (_LIVE_ANONYMOUS_DEV, real[1], real[2], real[3])
     recorded = (_RENUMBERED_DEV, live[1], live[2], live[3])
     assert wrkslots._private_cleanup_identity_matches(
         target, live, recorded,
@@ -1716,6 +1747,22 @@ def test_private_cleanup_identity_matches_cross_boot_rules(tmp_path: Path) -> No
         target, live, recorded,
         cross_boot=True, recorded_fs_id=None, fs_anchor=tmp_path,
     )
+    # A block device on either side is doubt, and doubt refuses: this
+    # is the exact hosted shape, live major 252 against a journal
+    # rewritten to an anonymous number.
+    for block_live, block_recorded in (
+        ((_BLOCK_DEV, live[1], live[2], live[3]), recorded),
+        (live, (_BLOCK_DEV, live[1], live[2], live[3])),
+    ):
+        assert not wrkslots._private_cleanup_identity_matches(
+            target, block_live, block_recorded,
+            cross_boot=True, recorded_fs_id=wrkslots._filesystem_id(target),
+            fs_anchor=None,
+        )
+        assert not wrkslots._private_cleanup_identity_matches(
+            target, block_live, block_recorded,
+            cross_boot=True, recorded_fs_id=None, fs_anchor=tmp_path,
+        )
 
 def _adopt_target(project: Path) -> int:
     config = wrkslots._load_config(str(project), "testhost")
