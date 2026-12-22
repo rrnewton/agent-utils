@@ -62164,15 +62164,20 @@ def test_release_frozen_incomplete_dry_run_changes_nothing(
     assert not (control_directory(project) / "wrkslots-salvage").exists()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize("unpushed", (False, True))
 def test_release_frozen_incomplete_removes_after_salvage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], unpushed: bool,
+    capsys: pytest.CaptureFixture[str], request: pytest.FixtureRequest, unpushed: bool,
 ) -> None:
+    # The censuses are stubbed and the coordinator is this process, so
+    # nothing here needs host-visible processes. The journaled removal's
+    # root-owned exclusion runs as mapped namespace root through the
+    # fixture, instead of reaching real sudo on the host (#2685).
+    require_host_temp_exclusion_view(tmp_path)
     project, source, checkout, record, _sidecar = prepare_current_incomplete_frozen_checkout(
         tmp_path, monkeypatch, unpushed_target=unpushed
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     target = git(checkout, "rev-parse", "HEAD").stdout.strip()
     reason = "the result was lost to a fixed parser defect"
     assert run_frozen_release(project, source, checkout, record, "--yes", reason=reason) == 0
