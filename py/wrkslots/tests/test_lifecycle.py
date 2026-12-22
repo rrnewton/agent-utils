@@ -47208,21 +47208,25 @@ ABSENT_AGENT_MODULE_HOLDER = textwrap.dedent(
 )
 
 
-#: The exact lines unshare(1) may print, under LC_ALL=C, when a host
-#: won't grant the PID-namespace holder its user namespace, and no
-#: others. The unshare itself carries EPERM, ENOSYS, EINVAL and the
-#: namespace count limits ENOSPC and EUSERS; setgroups and both id
-#: maps carry only a permission refusal, since anything else there is
-#: unshare's own
-#: format. A fork failure, ENOMEM or EIO stays red, because that's host
-#: trouble worth seeing rather than a capability the runner lacks, and
-#: the holder script's own traceback can never spell one of these lines
-#: alone, since unshare prints its refusal and exits before the script
-#: starts. The pinning case holds this table by equality.
+#: The lines unshare(1) may print, under LC_ALL=C, when a host won't
+#: grant the PID-namespace holder its user namespace. The unshare
+#: itself carries EACCES, EPERM, ENOSYS, EINVAL and the namespace
+#: count limits ENOSPC and EUSERS. Setgroups and both id maps carry
+#: only a permission refusal, whether the policy bites at opening the
+#: file or at writing it, since the test doesn't get to choose where
+#: a restrictive policy lands. Fork, exec and missing-/proc failures
+#: are deliberately outside the table, and so are ENOMEM and EIO: a
+#: missing id map is a broken harness, an invalid one is unshare's
+#: own format, and the rest is host trouble worth seeing rather than
+#: a capability the runner lacks. The holder script's own traceback
+#: can never spell one of these lines alone, either, since unshare
+#: prints its refusal and exits before the script starts. The pinning
+#: case holds this table by equality.
 _PIDNS_UNSHARE_REFUSALS: frozenset[str] = frozenset(
     {
         f"unshare: unshare failed: {message}"
         for message in (
+            "Permission denied",
             "Operation not permitted",
             "Function not implemented",
             "Invalid argument",
@@ -47231,7 +47235,8 @@ _PIDNS_UNSHARE_REFUSALS: frozenset[str] = frozenset(
         )
     }
     | {
-        f"unshare: write failed /proc/self/{name}: {message}"
+        f"unshare: {step} /proc/self/{name}: {message}"
+        for step in ("cannot open", "write failed")
         for name in ("setgroups", "uid_map", "gid_map")
         for message in ("Permission denied", "Operation not permitted")
     }
@@ -47380,11 +47385,18 @@ def test_pidns_holder_skips_only_unshares_own_refused_namespace(
 
     assert _PIDNS_UNSHARE_REFUSALS == frozenset(
         {
+            "unshare: unshare failed: Permission denied",
             "unshare: unshare failed: Operation not permitted",
             "unshare: unshare failed: Function not implemented",
             "unshare: unshare failed: Invalid argument",
             "unshare: unshare failed: No space left on device",
             "unshare: unshare failed: Too many users",
+            "unshare: cannot open /proc/self/setgroups: Permission denied",
+            "unshare: cannot open /proc/self/setgroups: Operation not permitted",
+            "unshare: cannot open /proc/self/uid_map: Permission denied",
+            "unshare: cannot open /proc/self/uid_map: Operation not permitted",
+            "unshare: cannot open /proc/self/gid_map: Permission denied",
+            "unshare: cannot open /proc/self/gid_map: Operation not permitted",
             "unshare: write failed /proc/self/setgroups: Permission denied",
             "unshare: write failed /proc/self/setgroups: Operation not permitted",
             "unshare: write failed /proc/self/uid_map: Permission denied",
@@ -47418,24 +47430,28 @@ def test_pidns_holder_skips_only_unshares_own_refused_namespace(
         )
 
     hosted = "unshare: write failed /proc/self/uid_map: Operation not permitted"
-    with pytest.raises(pytest.skip.Exception) as skipped:
-        holder_with("hosted", refuses(f"{hosted}\n"))
-    assert "capability missing: a user+PID namespace" in str(skipped.value)
-    assert hosted in str(skipped.value)
-
-    for name, stderr, returncode in (
-        # Host trouble and our own bugs keep failing by name: a fork that
-        # couldn't allocate, an id map judged invalid, a refusal with a
-        # traceback beside it, the hosted line at another exit code, and
-        # an exit that said nothing at all.
-        ("fork", "unshare: fork failed: Cannot allocate memory\n", 1),
-        ("format", "unshare: write failed /proc/self/uid_map: Invalid argument\n", 1),
-        ("traceback", f"{hosted}\nTraceback (most recent call last):\n", 1),
-        ("code", f"{hosted}\n", 2),
-        ("silent", "", 1),
+    # The hosted line is one landing, not the only one. A restrictive
+    # policy may refuse the unshare call itself, or bite when the child
+    # opens an id map rather than when it writes one, and the wiring
+    # has to accept those forms too, not merely list them above.
+    for name, refusal in (
+        ("hosted", hosted),
+        ("syscall", "unshare: unshare failed: Permission denied"),
+        ("open", "unshare: cannot open /proc/self/uid_map: Permission denied"),
     ):
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            holder_with(name, refuses(f"{refusal}\n"))
+        assert "capability missing: a user+PID namespace" in str(skipped.value)
+        assert refusal in str(skipped.value)
+
+    def must_fail(
+        name: str,
+        start: Callable[[], AbsentAgentModuleHolder],
+        stderr: str,
+        returncode: int,
+    ) -> None:
         try:
-            holder_with(name, refuses(stderr, returncode))
+            holder = start()
         except pytest.skip.Exception as unexpected:
             raise AssertionError(f"{name} skipped: {unexpected}") from unexpected
         except AssertionError as failed:
@@ -47443,7 +47459,56 @@ def test_pidns_holder_skips_only_unshares_own_refused_namespace(
             if stderr:
                 assert stderr.splitlines()[0] in str(failed)
         else:
+            holder.close()
             raise AssertionError(f"{name} neither skipped nor failed")
+
+    for name, stderr, returncode in (
+        # Host trouble and our own bugs keep failing by name: a fork that
+        # couldn't allocate, an id map judged invalid, an id map that
+        # isn't there at all, a payload that wouldn't exec, a refusal
+        # with a traceback beside it, the hosted line at another exit
+        # code, and an exit that said nothing at all.
+        ("fork", "unshare: fork failed: Cannot allocate memory\n", 1),
+        ("format", "unshare: write failed /proc/self/uid_map: Invalid argument\n", 1),
+        (
+            "missing-proc",
+            "unshare: cannot open /proc/self/uid_map: No such file or directory\n",
+            1,
+        ),
+        (
+            "exec",
+            "unshare: failed to execute /nonexistent: No such file or directory\n",
+            127,
+        ),
+        ("traceback", f"{hosted}\nTraceback (most recent call last):\n", 1),
+        ("code", f"{hosted}\n", 2),
+        ("silent", "", 1),
+    ):
+        must_fail(
+            name,
+            lambda: holder_with(name, refuses(stderr, returncode)),
+            stderr,
+            returncode,
+        )
+
+    # The kind guard is what keeps the other five holders from ever
+    # skipping, so it needs a case of its own. A non-pidns holder whose
+    # script ends with the hosted line at exit 1 hasn't lost a
+    # capability it never asked for, and it stays red.
+    home = tmp_path / "other-kind"
+    home.mkdir()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            sys.modules[__name__],
+            "ABSENT_AGENT_MODULE_HOLDER",
+            refuses(f"{hosted}\n"),
+        )
+        must_fail(
+            "other-kind",
+            lambda: AbsentAgentModuleHolder(home, "process-fd", home),
+            f"{hosted}\n",
+            1,
+        )
 
     monkeypatch.setattr(shutil, "which", lambda _command, path=None: None)
     with pytest.raises(pytest.skip.Exception) as missing:
