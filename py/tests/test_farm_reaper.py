@@ -9,6 +9,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -1088,7 +1089,7 @@ def test_controls_rearm_through_a_loaded_reap_unit(
         unit = state / f"reap-{d.name}.service"
         old = (f"python3 {d}/farm_reaper.py --apply "
                f"--root {tmp_path.resolve()} --grace-seconds 3600.0 "
-               f"--wait-terminal 25200.0 --only {d.name}")
+               f"--wait-terminal 25200.0 --waiter-loop --only {d.name}")
         unit.write_text(old)
         if seed == "exiting":
             (state / "exiting").touch()
@@ -1323,6 +1324,33 @@ def _age_receipts(d: Path, seconds: float = 7200) -> None:
             os.utime(p, (old, old))
 
 
+def _write_real_harvest(d: Path, before: str = "") -> None:
+    """The shape every real custom harvest has, not the default's.
+
+    It deletes ``harvest/`` whole, writes an invocation record that
+    differs on every run, copies the receipts and logs in, and only
+    then tars the directory. A harvest that writes the tarball
+    directly, as the template's default does, can't show whether
+    the reaper reads its own rebuilt directory as a rerun.
+    """
+    (d / "harvest.py").write_text(
+        "import os, pathlib, shutil, subprocess, tarfile, time\n"
+        "b = pathlib.Path(__file__).parent\n"
+        + before +
+        "h = b / 'harvest'\n"
+        "if h.exists(): shutil.rmtree(h)\n"
+        "h.mkdir()\n"
+        "(h / 'harvest-invocation.txt').write_text(\n"
+        "    f'at={time.time_ns()} pid={os.getpid()}\\n')\n"
+        "for n in ('summary.txt', 'DONE', 'CONTROLS-DONE'):\n"
+        "    if (b / n).exists(): shutil.copy2(b / n, h / n)\n"
+        "if (b / 'logs').exists(): shutil.copytree(b / 'logs', h / 'logs')\n"
+        "with tarfile.open(b / 'harvest.tar.gz', 'w:gz') as tar:\n"
+        "    tar.add(h, arcname='harvest')\n"
+        "print('harvest bytes', sum(p.stat().st_size\n"
+        "      for p in h.rglob('*') if p.is_file()))\n")
+
+
 def test_controls_finishing_during_the_harvest_earn_a_fresh_wait(
         st: ModuleType, fr: ModuleType, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1340,19 +1368,17 @@ def test_controls_finishing_during_the_harvest_earn_a_fresh_wait(
     unit = state / f"reap-{d.name}.service"
     waiter = (f"python3 {d}/farm_reaper.py --apply "
               f"--root {tmp_path.resolve()} --grace-seconds 2.0 "
-              f"--wait-terminal 3.0 --only {d.name}")
+              f"--wait-terminal 3.0 --waiter-loop --only {d.name}")
     unit.write_text(waiter)  # this very process, as systemd reports it
-    (d / "harvest.py").write_text(
-        "import pathlib, subprocess\n"
-        "b = pathlib.Path(__file__).parent\n"
+    # The real harvest shape, rebuilding harvest/ whole on every run,
+    # so the reaper's own output can't be what keeps the loop going.
+    _write_real_harvest(
+        d,
         "with (b.parent / 'harvests.log').open('a') as f:\n"
         "    f.write('harvest\\n')\n"
         "if not (b / 'CONTROLS-DONE').exists():\n"
         "    subprocess.run(['bash', str(b / 'run-controls.sh')],"
-        " check=True)\n"
-        "log = (b / 'logs' / 'control.log')\n"
-        "(b / 'harvest.tar.gz').write_bytes(\n"
-        "    b'harvest:' + (log.read_bytes() if log.exists() else b''))\n")
+        " check=True)\n")
     _age_receipts(d)
     monkeypatch.setenv("PATH", env["PATH"])
     monkeypatch.delenv("FARM_KEEP_TREE", raising=False)
@@ -1366,7 +1392,9 @@ def test_controls_finishing_during_the_harvest_earn_a_fresh_wait(
         ["harvest", "harvest"]
     assert not (d / "tree").exists()
     assert (d / "CONTROLS-DONE").is_file()
-    assert b"control" in (d / "harvest.tar.gz").read_bytes()
+    with tarfile.open(d / "harvest.tar.gz") as tar:
+        log = tar.extractfile("harvest/logs/control.log")
+        assert log is not None and b"control" in log.read()
     assert not (d / "KEEP-TREE").exists()
     assert not (d / "REAPER-FAILED").exists()
     assert unit.read_text() == waiter  # no second waiter was armed
@@ -1485,7 +1513,7 @@ def test_a_loaded_unit_proves_a_waiter_only_with_its_own_argv(
     name = "farm-unit-8"
     good = (f"/usr/bin/python3 {root}/{name}/farm_reaper.py --apply "
             f"--root {root} --grace-seconds 3600.0 "
-            f"--wait-terminal 25200.0 --only {name}")
+            f"--wait-terminal 25200.0 --waiter-loop --only {name}")
     shown = {"argv": good, "active": "active", "sub": "running"}
 
     def show(*_a: str) -> subprocess.CompletedProcess[str]:
@@ -1499,6 +1527,9 @@ def test_a_loaded_unit_proves_a_waiter_only_with_its_own_argv(
     monkeypatch.setattr(fr, "run", show)
     assert fr._unit_is_waiter(f"reap-{name}.service", name, root)
     for argv in (good.replace(" --apply", ""),
+                 # A waiter from before the loop existed: its argv was
+                 # otherwise identical, and it won't poll again.
+                 good.replace(" --waiter-loop", ""),
                  good.replace(" --wait-terminal 25200.0", ""),
                  good.replace("--wait-terminal 25200.0",
                               "--wait-terminal 0"),
@@ -1528,3 +1559,131 @@ def test_a_done_the_wrapper_cant_restore_gets_a_named_keep(
     assert "DONE" in (d / "UNIDENTIFIED").read_text()
     assert "DONE restored" not in r.stdout
     assert not (state / f"reap-{d.name}.service").exists()
+
+
+def test_a_real_harvest_rebuilds_its_directory_without_reading_as_a_rerun(
+        fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Every real custom harvest deletes harvest/ whole, writes an
+    # invocation record that differs each run, and tars it. Leaving
+    # only harvest.tar.gz out of the pre-harvest snapshot therefore
+    # made every folder with such a harvest unreapable: a manual
+    # sweep kept it, and a waiter rewrote the harvest under all
+    # eight attempts before leaving REAPER-FAILED. The default
+    # harvest writes the tarball directly, which is why it passed.
+    d = folder(tmp_path, "farm-harvest-1")
+    _write_real_harvest(d)
+    row = fr.reap(d, apply=True)
+    assert "reaped_bytes" in row, row
+    assert not (d / "tree").exists()
+    assert (d / "harvest" / "harvest-invocation.txt").is_file()
+    assert "harvest/harvest-invocation.txt" in \
+        (d / "PRESERVED.sha256").read_text()
+    with tarfile.open(d / "harvest.tar.gz") as tar:
+        assert "harvest/logs/farm.log" in tar.getnames()
+
+    # A waiter whose harvest/ already exists and is aged whole gets
+    # the same answer on its first attempt, not a fresh hour per
+    # rebuilt directory.
+    e = folder(tmp_path, "farm-harvest-2")
+    _write_real_harvest(e)
+    subprocess.run([sys.executable, str(e / "harvest.py")], check=True,
+                   capture_output=True)
+    _age_receipts(e)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", e.name,
+                    "--grace-seconds", "1",
+                    "--wait-terminal", "2"]) == 0
+    assert not (e / "tree").exists()
+    assert not (e / "REAPER-FAILED").exists()
+
+    # The directory returns for the preservation check, though. It
+    # is harvest output only while the harvest is running; a copy
+    # that moves while the folder is being hashed means somebody
+    # else has the folder, so the waiter judges it again.
+    f = folder(tmp_path, "farm-harvest-3")
+    _write_real_harvest(f)
+    real = cast(Callable[[Path], tuple[int, list[str]]], fr.preserve_hashes)
+    calls = 0
+
+    def hashing_then_moving(folder_path: Path) -> tuple[int, list[str]]:
+        nonlocal calls
+        calls += 1
+        out = real(folder_path)
+        if calls == 1:
+            (folder_path / "harvest" / "harvest-invocation.txt") \
+                .write_text("someone else\n")
+        return out
+
+    monkeypatch.setattr(fr, "preserve_hashes", hashing_then_moving)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", f.name,
+                    "--grace-seconds", "0",
+                    "--wait-terminal", "1"]) == 0
+    assert calls == 2 and not (f / "tree").exists()
+
+
+def test_the_controls_wrapper_believes_no_backup_it_didnt_verify(
+        st: ModuleType, tmp_path: Path) -> None:
+    # Comparing DONE against the backup file trusted both files. A
+    # body that replaced DONE with a link to the backup read as
+    # unchanged, and removing the backup then left a dangling link,
+    # no keep and no reaper; a body that rewrote only the backup got
+    # its code restated as the run's. The wrapper remembers what
+    # DONE held instead, so it can tell all of these apart.
+    cases = (
+        ("farm-link-1", 'rm "$B/DONE"; ln -s "$A"/DONE.controls.* "$B/DONE"\n'),
+        ("farm-bakgone-2", 'rm -f "$A"/DONE.controls.*\n'),
+        ("farm-bakrewrite-3",
+         'for f in "$A"/DONE.controls.*; do echo 9 > "$f"; done\n'),
+    )
+    for name, body in cases:
+        d = stamped(st, tmp_path, name, done="3\n", controls="expected")
+        state, env = stub_systemd(tmp_path, name)
+        (d / "controls-body.sh").write_text(body)
+        r = run_wrapper(d, "run-controls.sh", env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert not (d / "DONE").is_symlink(), name
+        assert (d / "DONE").read_text() == "3\n", name
+        assert not (d / "KEEP-TREE").exists(), name
+        assert not (d / "UNIDENTIFIED").exists(), name
+        assert (state / f"reap-{d.name}.service").exists(), name
+
+    # DONE gone and a backup that no longer holds what DONE held is
+    # the unrecoverable case, and it still gets the named keep
+    # rather than the body's invented code.
+    d = stamped(st, tmp_path, "farm-both-4", done="3\n",
+                controls="expected")
+    state, env = stub_systemd(tmp_path, "both")
+    (d / "controls-body.sh").write_text(
+        'rm "$B/DONE"; for f in "$A"/DONE.controls.*; do echo 9 > "$f"; done\n')
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (d / "DONE").exists()
+    assert (d / "KEEP-TREE").exists() and (d / "UNIDENTIFIED").exists()
+    assert not (state / f"reap-{d.name}.service").exists()
+
+
+def test_late_controls_refresh_the_shipped_code_they_rely_on(
+        st: ModuleType, tmp_path: Path) -> None:
+    # Controls stamped by a newer template into an older folder
+    # promised the new terminal path while the folder still held the
+    # old reaper, which doesn't wait again and doesn't leave a
+    # marker. One folder gets one version of the shipped code; the
+    # custom harvest stays, since that one is the lane's.
+    d = stamped(st, tmp_path, "farm-late-5", controls="expected")
+    (d / "farm_reaper.py").write_text("# an older reaper, no waiter loop\n")
+    (d / "stage_template.py").write_text("# an older template\n")
+    (d / "harvest.py").write_text("# the lane's own harvest\n")
+    body = tmp_path / "late-controls.sh"
+    body.write_text('echo control > "$B/logs/control.log"\n')
+    st.stamp_controls(d, body)
+    for shipped in ("farm_reaper.py", "stage_template.py"):
+        assert (d / shipped).read_bytes() == \
+            (RECIPE / shipped).read_bytes(), shipped
+        assert os.access(d / shipped, os.X_OK), shipped
+    assert (d / "harvest.py").read_text() == "# the lane's own harvest\n"
+    state, env = stub_systemd(tmp_path, "late")
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "logs" / "control.log").is_file()
+    assert not (d / "KEEP-TREE").exists()
+    assert "--waiter-loop" in (state / f"reap-{d.name}.service").read_text()

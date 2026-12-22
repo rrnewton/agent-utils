@@ -82,20 +82,27 @@ and a rerun's fresh markers earn another hour. `--controls expected` stamps
 when it finishes, so controls may arrive long after the grace hour; their
 own trap then arms the reaper again, and the harvest carries their receipts.
 That rearm doesn't get to fail quietly. Controls refuse a folder without
-`DONE`, since it hasn't finished, and the wrapper restores `DONE` if their
-body moves it, verifies the restore, and rechecks the shipped files before
-it exits. The first waiter may also still be loaded when controls finish,
-and it may not be polling at all: fast controls can run to completion
+`DONE`, since it hasn't finished. The wrapper remembers a hash of what
+`DONE` held, because comparing the file against its backup trusted both: a
+link to the backup read as unchanged and then dangled, while a rewritten
+backup got its code restated as the run's. It restores only from a backup
+that still hashes the same, and it rechecks the shipped files before it
+exits. Stamping controls into an older folder refreshes the shipped reaper
+and template as well, so a new wrapper never promises a terminal path the
+folder's old code can't keep. The first waiter may also still be loaded
+when controls finish, and it may not be polling at all: fast controls can run to completion
 inside its harvest and remove their own keep there, which an active unit
 says nothing about. So `--detach` retries while a collected unit clears
 and then believes a collision only when the unit's argv is the waiter it
-launches itself, for this root and this folder. The loop carries the rest,
-because the reap snapshots the receipts before it does any slow work and
-judges grace again at that moment. A folder that changed under the reap
-sends the waiter back to waiting on a fresh bound, while one that waiting
-can't fix gets `REAPER-FAILED` naming the reason, as does one that moves
-under every attempt. The
-waiter it arms only ends its wait early for the markers themselves,
+launches itself, `--waiter-loop` included, for this root and this folder. A
+waiter armed before the loop existed carries an otherwise identical command,
+and refreshing the folder's reaper on disk doesn't change the code that
+process already loaded. The loop carries the rest, because the reap
+snapshots the receipts before it does any slow work and judges grace again
+at that moment. A folder that changed under the reap sends the waiter back
+to waiting on a fresh bound, while one that waiting can't fix gets
+`REAPER-FAILED` naming the reason, as does one that moves under every
+attempt. The waiter it arms only ends its wait early for the markers themselves,
 never for their names in blocker text: a process blocker quotes a
 command line, and the shell that launches controls guards on
 `KEEP-TREE` before it sleeps, so fast controls used to leave their
@@ -116,8 +123,11 @@ markers.
 Before anything goes, the folder's own harvest runs again — an existing
 tarball may describe an earlier run, so the script has to rewrite it, and
 a harvest older than the receipts with no script to refresh it keeps the
-folder. The reaper then saves `reap-head.bundle` for every ref and the
-reflog, a bundle per initialized submodule under
+folder. A harvest may rebuild `harvest/` whole before it tars it, as every
+real one does, so the reaper leaves that output out of the snapshot it takes
+beforehand and puts it back for the preservation check. Anything else a
+harvest writes still reads as somebody else having the folder. The reaper
+then saves `reap-head.bundle` for every ref and the reflog, a bundle per initialized submodule under
 `reap-submodule-bundles/`, and any dirty tracked diff, and it hashes
 every kept file into `PRESERVED.sha256`. Farm folders often hold tips
 nobody pushed, so the bundle is what makes the receipt reproducible; a

@@ -49,11 +49,18 @@ the grace hour with its receipts, bundle and diff preserved.
 the controls wrapper removes the pair when it finishes, and its own
 trap then arms the reaper the first ``KEEP-TREE`` turned away. That
 rearm can't fail silently. Controls need ``DONE`` before their body
-runs, because a folder without it is staged, live, or crashed, and
-the wrapper restores ``DONE`` if the body moves it and verifies the
-restore, rechecks the shipped files it checked at preflight, and
-leaves a named keep rather than a folder nobody will reap. The
-reaper answers the remaining case itself. A reap unit that's still
+runs, because a folder without it is staged, live, or crashed. The
+wrapper remembers a hash of what ``DONE`` held, since comparing it
+against the backup file trusted both: a link to the backup read as
+unchanged and then dangled, and a rewritten backup got its code
+restated as the run's. It restores only from a backup that still
+hashes the same, rechecks the shipped files it checked at preflight,
+and leaves a named keep rather than a folder nobody will reap.
+Stamping controls into an older folder refreshes the shipped reaper
+and template too, so the new wrapper doesn't promise a terminal
+path the folder's old code can't keep; a waiter that process already
+loaded is the reaper's argv check to refuse, since no file on disk
+changes it. The reaper answers the remaining case itself. A reap unit that's still
 loaded may be a waiter on its way out, or a live one that's inside
 its harvest while fast controls finish, so ``--detach`` retries and
 then believes only its own waiter argv for this root and folder. That
@@ -256,7 +263,17 @@ if [ ! -f "$B/DONE" ]; then
   say "controls refused: $B has no DONE, so the run hasn't finished (staged, live, or crashed); classify it or run a fresh farm, because controls can't rearm a reaper for a folder that isn't terminal"
   exit 2
 fi
-cp "$B/DONE" "$A/DONE.controls.$$"
+# The wrapper remembers what DONE held, rather than believing either
+# file afterwards. Comparing DONE against the backup trusted both: a
+# link to the backup read as unchanged and then dangled when the
+# backup went, and a rewritten backup got its code restated as the
+# run's. A hash in this shell is the one copy the body can't reach.
+farm_done_sha() { local h; h=$(sha256sum -- "$1" 2>/dev/null) || return 1; printf '%s' "${h%% *}"; }
+DONE_SHA=$(farm_done_sha "$B/DONE")
+if [ -z "$DONE_SHA" ] || ! cp "$B/DONE" "$A/DONE.controls.$$"; then
+  say "controls refused: DONE couldn't be read and backed up, so the wrapper can't prove it can restore the terminal marker afterwards"
+  exit 2
+fi
 case "${FARM_KEEP_TREE:-}" in ""|0) ;; *) touch "$B/KEEP-TREE"; rm -f "$B/CONTROLS-EXPECTED"; say "FARM_KEEP_TREE set; bare KEEP-TREE stamped for the operator, so these controls won't remove it or leave the folder without a marker";; esac
 # A control protects itself even when nobody planned it; a bare
 # KEEP-TREE without CONTROLS-EXPECTED is an operator's and stays.
@@ -265,14 +282,21 @@ rm -f "$B/CONTROLS-DONE" "$B/FAILED-CONTROLS"
 ''' + _run_body_bash("controls-body.sh") + '''
 if [ "$rc" != 0 ]; then echo "rc=$rc at=$(date -Is) body=controls-body.sh" > "$B/FAILED-CONTROLS"; fi
 echo "$rc" > "$B/.CONTROLS-DONE.tmp.$$" && mv "$B/.CONTROLS-DONE.tmp.$$" "$B/CONTROLS-DONE"
-# The wrapper owns DONE through the body: a body that deletes or
-# rewrites it can't turn the trap off or restate the run's code. The
-# restore verifies itself, since a body that also clobbers the backup
-# under $A would otherwise leave cp failing, a cheerful "restored",
-# the keep pair removed, and a trap that arms nobody.
-if ! cmp -s "$A/DONE.controls.$$" "$B/DONE"; then
-  cp "$A/DONE.controls.$$" "$B/DONE" 2>/dev/null || true
-  if cmp -s "$A/DONE.controls.$$" "$B/DONE"; then
+# The wrapper owns DONE through the body: a body that deletes it,
+# links it elsewhere or rewrites it can't turn the trap off or
+# restate the run's code. DONE that still hashes as it did needs no
+# backup at all, however the body treated the one under $A. Anything
+# else is restored only from a backup that still holds the original,
+# since a body that clobbered both would otherwise leave an invented
+# code, the keep pair removed, and a trap that arms nobody.
+if [ ! -f "$B/DONE" ] || [ -L "$B/DONE" ] || [ "$(farm_done_sha "$B/DONE")" != "$DONE_SHA" ]; then
+  if [ -f "$A/DONE.controls.$$" ] && [ ! -L "$A/DONE.controls.$$" ] && [ "$(farm_done_sha "$A/DONE.controls.$$")" = "$DONE_SHA" ]; then
+    rm -f "$B/DONE"
+    # A directory where DONE was isn't removed here; the check below
+    # names it instead of copying the backup inside it.
+    if [ ! -e "$B/DONE" ] && [ ! -L "$B/DONE" ]; then cp "$A/DONE.controls.$$" "$B/DONE" 2>/dev/null || true; fi
+  fi
+  if [ -f "$B/DONE" ] && [ ! -L "$B/DONE" ] && [ "$(farm_done_sha "$B/DONE")" = "$DONE_SHA" ]; then
     say "DONE restored: the controls body moved it, and the wrapper owns the terminal marker"
   else
     say "UNIDENTIFIED at terminal: DONE couldn't be restored from the wrapper's backup, so the trap can't arm a reaper and KEEP-TREE stays"
@@ -331,6 +355,22 @@ def _body(source: Path) -> str:
     return text
 
 
+def _ship(folder: Path) -> None:
+    """One version of the shipped code in the folder, this one.
+
+    A link where a shipped file belongs goes first, because copying
+    through it would refresh whatever it points at and leave the
+    folder exactly as drifted as it was.
+    """
+    for shipped in ("farm_reaper.py", "stage_template.py"):
+        source, dest = HERE / shipped, folder / shipped
+        if dest.is_symlink():
+            dest.unlink()
+        if source.resolve() != dest.resolve():
+            shutil.copy2(source, dest)
+        dest.chmod(0o755)
+
+
 def stamp(folder: Path, run: Path, commit: str, body: Path,
           controls_body: Path | None = None, controls: str = "none",
           harvest: Path | None = None, label: str = "") -> dict[str, object]:
@@ -366,11 +406,7 @@ def stamp(folder: Path, run: Path, commit: str, body: Path,
             raise SystemExit(f"{existing} names a different farm; refusing "
                              "to restamp one folder as another")
     (folder / "logs").mkdir(parents=True, exist_ok=True)
-    for shipped in ("farm_reaper.py", "stage_template.py"):
-        source = HERE / shipped
-        if source.resolve() != (folder / shipped).resolve():
-            shutil.copy2(source, folder / shipped)
-        (folder / shipped).chmod(0o755)
+    _ship(folder)
     _write(folder / "harvest.py", harvest_text)
     _write(folder / "farm-body.sh", body_text)
     _write(folder / "run-farm.sh", runner_bash(run))
@@ -385,13 +421,25 @@ def stamp(folder: Path, run: Path, commit: str, body: Path,
 
 
 def stamp_controls(folder: Path, body: Path) -> dict[str, object]:
-    """Add controls to a stamped folder, however late they were decided."""
+    """Add controls to a stamped folder, however late they were decided.
+
+    The shipped reaper and template come along, because a folder
+    stamped by an older template otherwise gets a wrapper that
+    promises the current terminal path beside code that can't keep
+    it -- a reaper with no waiter loop, most consequentially. The
+    lane's harvest stays, and so does the runner, which a live run
+    may still be reading. A waiter already in flight keeps the code
+    it loaded whatever lands here, so ``--detach`` believes a
+    collision only when that process's argv carries the loop.
+    """
     if not (folder / IDENTITY).exists():
         raise SystemExit(f"{folder} has no {IDENTITY}; controls don't get "
                          "stamped into an unidentified folder")
     ident = _identity(folder)
     run = Path(str(ident["run_folder"]))
-    _write(folder / "controls-body.sh", _body(body))
+    controls_text = _body(body)  # judged before anything is written
+    _ship(folder)
+    _write(folder / "controls-body.sh", controls_text)
     _write(folder / "run-controls.sh", controls_bash(run))
     return ident
 

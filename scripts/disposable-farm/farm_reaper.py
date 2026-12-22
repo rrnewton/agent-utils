@@ -38,9 +38,12 @@ Safety, rechecked after the harvest and again before the deletion:
   head, tree, status, binary diff, and submodules have to read exactly
   as they did before the harvest. The receipts are snapshotted before
   any of that work and can't change afterwards either, apart from the
-  harvest the reaper itself rewrites, because fast controls that leave
-  the commit alone move receipts and nothing else. A rerun that starts
-  during a long harvest keeps its folder whole.
+  harvest output the reaper itself rewrites -- ``harvest/`` and
+  ``harvest.tar.gz``, since a real harvest rebuilds the directory
+  whole before it tars it -- because fast controls that leave the
+  commit alone move receipts and nothing else. That output returns
+  for the preservation check, when nobody should be rewriting it. A
+  rerun that starts during a long harvest keeps its folder whole.
 - ``DONE`` present and no ``KEEP-TREE`` marker.
 - No running systemd user unit naming the folder (an exited
   ``RemainAfterExit`` unit is fine) and no process outside the reaper's
@@ -102,8 +105,10 @@ out, or a live one that isn't polling at all, since fast controls can
 finish inside its harvest and remove their own keep there. So
 ``--detach`` retries while a collected unit clears, then accepts a
 collision only when the unit's argv is the waiter it launches itself,
-for this root and this folder. The argv proves what the process is;
-the waiter loop carries the rest. A folder that changed, went live or
+``--waiter-loop`` included, for this root and this folder. That flag
+matters because a waiter armed before the loop existed carries an
+otherwise identical command, and no file refreshed on disk changes
+the code it already loaded. A folder that changed, went live or
 hasn't served its grace since the wait sends that process back to
 waiting on a fresh bound, and a folder waiting can't fix gets
 ``REAPER-FAILED`` naming the reason, because a journal nobody can
@@ -146,6 +151,13 @@ DISPOSABLE = ("tree", "tree.tar.gz")
 # stale, and writing it can't count as the folder moving under the reap.
 GENERATED = {"PRESERVED.sha256", "RETENTION.txt", "reap-tree-dirty.diff",
              "reap-head.bundle", "reap-submodule-bundles", "REAPER-FAILED"}
+# What harvest.py may rewrite when the reaper runs it. Every real
+# custom harvest deletes harvest/ whole, writes an invocation record
+# that differs on every run, copies the receipts in and only then
+# tars it, so the directory is harvest output just as much as the
+# tarball beside it. Anything else a harvest writes still reads as
+# the folder moving, because that's the check fast controls need.
+HARVEST_OUTPUT = {"harvest", "harvest.tar.gz"}
 RUNNING = {"running", "activating", "deactivating", "reloading",
            "start-pre", "start-post", "mounted"}
 NAME = re.compile(r"farm-[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -445,15 +457,18 @@ def _receipt_fingerprint(
 
     The reaper's own output is left out, since writing a bundle between
     the two looks isn't the folder moving. The snapshot taken before
-    the harvest leaves ``harvest.tar.gz`` out as well, because the
-    reaper itself rewrites that file; the later snapshot puts it back,
-    so a harvest that moves during preservation still shows.
+    the harvest leaves the harvest output out as well -- ``harvest/``
+    and ``harvest.tar.gz``, because a real harvest rebuilds the
+    directory whole before it tars it, and leaving only the tarball
+    out made every such folder unreapable. The later snapshot puts
+    both back, so a harvest that moves during preservation, when
+    nobody should be rewriting it, still shows.
     """
     rows = []
     for p in _receipts(d):
         rel = p.relative_to(d)
         if rel.parts[0] in GENERATED or \
-                (not harvest and rel.parts == ("harvest.tar.gz",)):
+                (not harvest and rel.parts[0] in HARVEST_OUTPUT):
             continue
         rows.append((str(rel), *_stat_key(p.lstat()),
                      os.readlink(p) if p.is_symlink() else ""))
@@ -659,7 +674,8 @@ def _harvest_blocker(d: Path) -> str | None:
         return "harvest.tar.gz is empty; nothing was harvested"
     candidates = [p for p in _receipts(d)
                   if p != harvest and not p.is_symlink()
-                  and p.relative_to(d).parts[0] not in GENERATED]
+                  and p.relative_to(d).parts[0] not in GENERATED
+                  and p.relative_to(d).parts[0] not in HARVEST_OUTPUT]
     if (d / "tree.tar.gz").is_file():
         candidates.append(d / "tree.tar.gz")
     if not candidates:
@@ -881,7 +897,8 @@ def reap(d: Path, apply: bool, grace: float = 0.0) -> dict[str, object]:
                 return _kept(d, why, actions, rewait=True)
             preserved = _receipt_fingerprint(d)
             if tuple(r for r in preserved
-                     if r[0] != "harvest.tar.gz") != receipts:
+                     if str(r[0]).split("/", 1)[0]
+                     not in HARVEST_OUTPUT) != receipts:
                 return _kept(d, ["a receipt changed after the reap began, "
                                  "during the identity, the sizing or the "
                                  "harvest; a rerun may own the folder now, "
@@ -976,7 +993,7 @@ def newest_receipt_mtime(d: Path, own: bool = True) -> float:
         found = []
         for e in here.iterdir():
             if top and not own and (e.name in GENERATED
-                                    or e.name == "harvest.tar.gz"):
+                                    or e.name in HARVEST_OUTPUT):
                 continue
             st = e.lstat()
             if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
@@ -1044,10 +1061,13 @@ def _unit_is_waiter(unit: str, name: str, root: Path) -> bool:
     root. The unit has to be up and not exited, and its argv has to
     be the one ``detach`` itself launches -- applying, waiting a
     real bound, for this root and this folder -- before a collision
-    counts as a reaper already armed. Even that only proves what the
-    process is. What makes the collision safe is the waiter loop,
-    which polls again whenever the folder changes under its reap and
-    leaves a marker when it can't.
+    counts as a reaper already armed. What makes the collision safe
+    is the waiter loop, which polls again whenever the folder
+    changes under its reap and leaves a marker when it can't, so
+    ``--waiter-loop`` is part of that argv rather than a comment
+    about it. A waiter armed before the loop existed carries an
+    otherwise identical command, and refreshing the folder's reaper
+    on disk doesn't change the code that process already loaded.
     """
     r = run("systemctl", "--user", "show", unit,
             "--property=LoadState,ActiveState,SubState,ExecStart")
@@ -1069,7 +1089,8 @@ def _unit_is_waiter(unit: str, name: str, root: Path) -> bool:
     m = re.search(
         r"(?:^|[\s/])farm_reaper\.py --apply --root " + re.escape(str(root)) +
         r" --grace-seconds " + number +
-        r" --wait-terminal (" + number + r") --only " + re.escape(name) +
+        r" --wait-terminal (" + number + r") --waiter-loop --only "
+        + re.escape(name) +
         r"(?=$|[\s;])", argv)
     return m is not None and float(m.group(1)) > 0
 
@@ -1164,7 +1185,8 @@ def detach(name: str, root: Path, grace: float) -> int:
            "--description=farm reaper", "--nice=19", sys.executable,
            str(Path(__file__).resolve()), "--apply", "--root", str(root),
            "--grace-seconds", str(grace),
-           "--wait-terminal", str(grace + 6 * 3600), "--only", name]
+           "--wait-terminal", str(grace + 6 * 3600), "--waiter-loop",
+           "--only", name]
     # Controls rearm into a unit that's often still loaded, and the
     # two ways that happens need opposite answers. A waiter that saw
     # the controls' KEEP-TREE ended its wait and is being collected,
@@ -1215,6 +1237,11 @@ def main(argv: list[str] | None = None) -> int:
                          "(default 3600 detached, 0 manual)")
     ap.add_argument("--wait-terminal", type=float, default=0.0, metavar="SECONDS",
                     help="wait this long for blockers and grace to clear")
+    ap.add_argument("--waiter-loop", action="store_true",
+                    help="the detached waiter's own marker: this process "
+                         "waits again when the folder changes under its "
+                         "reap, which is what --detach checks before it "
+                         "believes a collision")
     args = ap.parse_args(argv)
     root = _resolved_root(str(Path(args.root)))
     if args.detach:
