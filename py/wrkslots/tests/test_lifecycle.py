@@ -27757,6 +27757,87 @@ def test_write_handoff_refuses_stale_ancestor_git_marker(
     assert not wrkslots._handoff_sidecar_path(config, "slot01", 1).exists()
 
 
+def _git_answering(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, returncode: int = 128
+) -> None:
+    def answering_git(
+        _repository: Path,
+        _args: Sequence[str],
+        *,
+        check: bool = True,
+        input_text: str | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        del check, input_text, env_overrides
+        return subprocess.CompletedProcess(["git"], returncode, "", stderr)
+
+    monkeypatch.setattr(wrkslots._GitVcs, "_run", staticmethod(answering_git))
+
+
+@pytest.mark.parametrize(
+    "stderr",
+    [
+        # Git through 2.53 names the directory the gitfile pointed at.
+        "fatal: not a git repository: /definitely/missing/handoff-source-gitdir\n",
+        # The hosted runner's Git 2.56.1 names the gitfile itself. The case
+        # above failed there in nightly 50794774776, because provenance
+        # recognised only the first spelling and fell through to its generic
+        # refusal, which never says a marker was rejected.
+        "fatal: gitfile does not point to a valid repository: {marker}\n",
+    ],
+)
+def test_handoff_provenance_recognises_every_git_spelling_of_a_stale_gitfile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str
+) -> None:
+    external = tmp_path / "stale-source"
+    external.mkdir()
+    source = external / "HANDOFF.md"
+    source.write_text("slot-specific continuation\n", encoding="utf-8")
+    marker = external / ".git"
+    marker.write_text(
+        "gitdir: /definitely/missing/handoff-source-gitdir\n", encoding="utf-8"
+    )
+    _git_answering(monkeypatch, stderr.format(marker=marker))
+
+    with pytest.raises(
+        wrkslots.Refusal, match=re.escape(f"Git rejected ancestor marker {marker}")
+    ):
+        wrkslots._git_worktree_root_for_handoff_source(source, "handoff input")
+    # Registration asks the same question of a registry-named directory, and
+    # a stale gitfile is an answer there too, not an indeterminate probe
+    # that would refuse admission.
+    assert wrkslots._repository_membership(wrkslots._GitVcs(), external) == (
+        "not-a-repository"
+    )
+
+
+def test_handoff_provenance_without_a_marker_keeps_its_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "HANDOFF.md"
+    source.write_text("slot-specific continuation\n", encoding="utf-8")
+    assert wrkslots._ancestor_git_marker(source, "handoff input") is None
+
+    _git_answering(
+        monkeypatch,
+        "fatal: not a git repository (or any of the parent directories): .git\n",
+    )
+    assert wrkslots._git_worktree_root_for_handoff_source(source, "handoff input") is None
+    # A rejected gitfile with no marker standing on either side of the probe
+    # means the tree moved while Git looked, so it proves nothing about the
+    # source being outside a worktree.
+    _git_answering(
+        monkeypatch,
+        f"fatal: gitfile does not point to a valid repository: {tmp_path / '.git'}\n",
+    )
+    with pytest.raises(wrkslots.Refusal, match="gitfile does not point"):
+        wrkslots._git_worktree_root_for_handoff_source(source, "handoff input")
+    # Any other fatal stays indeterminate, marker or no.
+    _git_answering(monkeypatch, "fatal: detected dubious ownership in repository\n")
+    with pytest.raises(wrkslots.Refusal, match="dubious ownership"):
+        wrkslots._git_worktree_root_for_handoff_source(source, "handoff input")
+
+
 def test_historical_unprovenanced_read_is_manual_only_when_legacy_absent(
     tmp_path: Path,
 ) -> None:
@@ -34016,7 +34097,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.26.1\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.26.2\ncommit ")
 
     repaired = _repair(project)
 

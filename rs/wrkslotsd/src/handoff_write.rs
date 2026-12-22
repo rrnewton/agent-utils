@@ -31,7 +31,34 @@ type Result<T> = std::result::Result<T, String>;
 
 const LIMIT: usize = 1024 * 1024;
 
-fn git_toplevel(directory: &Path) -> Result<Option<PathBuf>> {
+/// Git's answer that discovery found no repository, mirroring Python's
+/// `_git_discovery_refusal`. `RejectedGitfile` carries Git's own words,
+/// because a caller with no marker standing has nothing else to report.
+#[derive(Debug, PartialEq)]
+enum GitDiscovery {
+    Root(PathBuf),
+    NoRepository,
+    RejectedGitfile(String),
+}
+
+fn git_discovery_refusal(stderr: &str) -> Option<GitDiscovery> {
+    // Through 2.53 Git named the directory a stale gitfile pointed at
+    // under the long-standing spelling; by the hosted runner's 2.56.1 it
+    // names the gitfile itself, so recognising only the first spelling
+    // read a stale gitfile as an indeterminate probe. The fatal line
+    // decides, wherever Git put a warning around it.
+    for line in stderr.lines() {
+        if line.starts_with("fatal: not a git repository") {
+            return Some(GitDiscovery::NoRepository);
+        }
+        if line.starts_with("fatal: gitfile does not point to a valid repository") {
+            return Some(GitDiscovery::RejectedGitfile(stderr.to_string()));
+        }
+    }
+    None
+}
+
+fn git_toplevel(directory: &Path) -> Result<GitDiscovery> {
     let mut command = Command::new("git");
     command
         .args([
@@ -71,10 +98,12 @@ fn git_toplevel(directory: &Path) -> Result<Option<PathBuf>> {
                 root.display()
             ));
         }
-        return Ok(Some(root));
+        return Ok(GitDiscovery::Root(root));
     }
-    if output.status.code() == Some(128) && stderr.starts_with("fatal: not a git repository") {
-        return Ok(None);
+    if output.status.code() == Some(128) && stdout.is_empty() {
+        if let Some(discovery) = git_discovery_refusal(&stderr) {
+            return Ok(discovery);
+        }
     }
     Err(format!(
         "cannot determine Git provenance: git rev-parse failed: {stderr}"
@@ -110,18 +139,26 @@ fn ancestor_git_marker(source: &Path) -> Result<Option<PathBuf>> {
 
 pub(crate) fn assert_external(source: &Path) -> Result<()> {
     let parent = source.parent().unwrap_or(Path::new("."));
-    let marker = ancestor_git_marker(source)?;
-    let root = git_toplevel(parent)?;
-    if root.is_none() && marker.is_some() {
+    let marker_before = ancestor_git_marker(source)?;
+    let discovery = git_toplevel(parent)?;
+    if let GitDiscovery::Root(root) = discovery {
+        return Err(format!(
+            "handoff input is inside Git working tree {}: {}; copy intentionally authored handoff bytes to an external regular file and retry",
+            root.display(),
+            source.display()
+        ));
+    }
+    if ancestor_git_marker(source)?.or(marker_before).is_some() {
         return Err(format!(
             "cannot determine Git provenance for handoff input {}: Git rejected the ancestor marker",
             source.display()
         ));
     }
-    if let Some(root) = root {
+    if let GitDiscovery::RejectedGitfile(stderr) = discovery {
+        // No marker stood on either side of the probe, so the tree moved
+        // while Git looked and the answer proves nothing about the source.
         return Err(format!(
-            "handoff input is inside Git working tree {}: {}; copy intentionally authored handoff bytes to an external regular file and retry",
-            root.display(),
+            "cannot determine Git provenance for handoff input {}: {stderr}",
             source.display()
         ));
     }
@@ -490,7 +527,7 @@ pub(crate) fn write_noreplace(path: &Path, payload: &Value) -> Result<()> {
 
 pub(crate) fn committed_project_file(path: &Path) -> bool {
     let parent = path.parent().unwrap_or(Path::new("."));
-    let Ok(Some(root)) = git_toplevel(parent) else {
+    let Ok(GitDiscovery::Root(root)) = git_toplevel(parent) else {
         return false;
     };
     let Ok(relative) = path
@@ -1117,4 +1154,46 @@ pub(crate) fn write_handoff(
         "sha256": digest,
         "path": path.to_string_lossy(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{git_discovery_refusal, GitDiscovery};
+
+    #[test]
+    fn discovery_recognises_every_git_spelling_of_a_stale_gitfile() {
+        // Git through 2.53, and the no-repository case on every version.
+        assert_eq!(
+            git_discovery_refusal(
+                "fatal: not a git repository: /definitely/missing/handoff-source-gitdir"
+            ),
+            Some(GitDiscovery::NoRepository)
+        );
+        assert_eq!(
+            git_discovery_refusal(
+                "fatal: not a git repository (or any of the parent directories): .git"
+            ),
+            Some(GitDiscovery::NoRepository)
+        );
+        // The hosted runner's 2.56.1 names the gitfile itself; its words
+        // travel with the verdict for a caller with no marker standing.
+        let stale = "fatal: gitfile does not point to a valid repository: /x/.git";
+        assert_eq!(
+            git_discovery_refusal(stale),
+            Some(GitDiscovery::RejectedGitfile(stale.to_string()))
+        );
+        // A warning around the fatal line doesn't change the answer, and
+        // any other fatal stays indeterminate.
+        assert_eq!(
+            git_discovery_refusal(&format!("warning: unable to access config\n{stale}")),
+            Some(GitDiscovery::RejectedGitfile(format!(
+                "warning: unable to access config\n{stale}"
+            )))
+        );
+        assert_eq!(
+            git_discovery_refusal("fatal: detected dubious ownership in repository"),
+            None
+        );
+        assert_eq!(git_discovery_refusal(""), None);
+    }
 }

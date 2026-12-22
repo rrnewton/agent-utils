@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- A stale `.git` file refuses by name on a current Git again, in both
+  editions (#2895 hosted-recovery-gate). Through 2.53, Git reported a
+  gitfile pointing at a missing directory as `fatal: not a git
+  repository: <that directory>`; the hosted runner's 2.56.1 names the
+  gitfile itself, `fatal: gitfile does not point to a valid
+  repository: <gitfile>`, and provenance recognised only the first
+  spelling. `write-handoff` therefore fell through to its generic
+  refusal instead of saying Git had rejected the ancestor marker, and
+  registration read the same directory as an indeterminate probe
+  rather than a directory that isn't a repository. One classifier
+  now judges the fatal line wherever Git put a warning around it,
+  while a rejected gitfile with no marker on either side of the probe
+  still refuses, since the tree moved while Git looked, and any
+  other fatal stays indeterminate.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

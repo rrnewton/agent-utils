@@ -11988,6 +11988,28 @@ def _ancestor_git_marker(path: Path, label: str) -> Path | None:
     return None
 
 
+def _git_discovery_refusal(stderr: str) -> str | None:
+    """Classify Git's answer that discovery found no repository.
+
+    ``"no-repository"`` is the long-standing spelling, whether nothing
+    stood above the directory or a gitfile pointed at a directory that
+    isn't a repository. ``"rejected-gitfile"`` is what newer Git says for
+    the second case alone: through 2.53 it named the directory the
+    gitfile pointed at under the first spelling, and by the hosted
+    runner's 2.56.1 it names the gitfile itself instead. Callers that
+    recognised only the first spelling therefore read a stale gitfile as
+    an indeterminate probe on a current Git. The fatal line decides,
+    wherever Git put a warning around it, and any other answer is None.
+    """
+
+    for line in stderr.splitlines():
+        if line.startswith("fatal: not a git repository"):
+            return "no-repository"
+        if line.startswith("fatal: gitfile does not point to a valid repository"):
+            return "rejected-gitfile"
+    return None
+
+
 def _git_worktree_root_for_handoff_source(path: Path, label: str) -> Path | None:
     """Return the containing Git worktree, refusing an indeterminate probe."""
 
@@ -12025,11 +12047,8 @@ def _git_worktree_root_for_handoff_source(path: Path, label: str) -> Path | None
                 f"Git returned an unsafe worktree root {root}"
             )
         return root
-    if (
-        result.returncode == 128
-        and not stdout
-        and stderr.startswith("fatal: not a git repository")
-    ):
+    discovery = _git_discovery_refusal(stderr)
+    if result.returncode == 128 and not stdout and discovery is not None:
         marker_after = _ancestor_git_marker(path, label)
         marker = marker_after or marker_before
         if marker is not None:
@@ -12037,7 +12056,11 @@ def _git_worktree_root_for_handoff_source(path: Path, label: str) -> Path | None
                 f"cannot determine Git provenance for {label} {path}: Git rejected "
                 f"ancestor marker {marker}; preserve the input and repair Git metadata"
             )
-        return None
+        if discovery == "no-repository":
+            return None
+        # A rejected gitfile with no marker on either side of the probe
+        # means the tree moved while Git looked. That proves nothing
+        # about the source, so it refuses below with Git's own words.
     detail = stderr or stdout or f"Git exited {result.returncode} without diagnostics"
     raise Refusal(f"cannot determine Git provenance for {label} {path}: {detail}")
 
@@ -89826,7 +89849,7 @@ def _repository_membership(vcs: _GitVcs, repository: Path) -> str:
     try:
         bare = vcs._run(repository, ["rev-parse", "--is-bare-repository"], check=False)
         if bare.returncode != 0:
-            if "not a git repository" in (bare.stderr or ""):
+            if _git_discovery_refusal(bare.stderr or "") is not None:
                 return "not-a-repository"
             return f"git rev-parse exited {bare.returncode}: {(bare.stderr or '').strip()[:200]}"
         if bare.stdout.strip() == "true":
