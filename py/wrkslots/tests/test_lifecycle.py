@@ -3887,13 +3887,18 @@ def test_direct_historical_projection_cannot_use_batch_only_nonblocking_result(
     assert not (control_directory(project) / "ACTIVE.testhost.journal").exists()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize("schema", (1, 2, 3))
 def test_direct_frozen_recovery_preserves_proofless_legacy_schemas(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
     schema: int,
 ) -> None:
+    # The canonical parser and the censuses are stubbed and the
+    # coordinator is this process, so no schema needs host-visible
+    # processes or the pinned parser's trust check. The root-owned
+    # exclusion runs as mapped namespace root instead of real sudo
+    # (#2685).
     project, repository, _remote = make_project(tmp_path)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
         project,
@@ -3911,6 +3916,9 @@ def test_direct_frozen_recovery_preserves_proofless_legacy_schemas(
         monkeypatch, label="direct legacy frozen validation fixture"
     )
     stub_validate_batch_censuses(monkeypatch)
+    # After prepare_*, which points the exclusion roots at /tmp; the
+    # fixture replaces that with its own trusted 01777 root.
+    install_validation_exclusion_fixture(project, monkeypatch, request)
 
     recovered = wrkslots.main(
         [
@@ -3931,6 +3939,7 @@ def test_direct_frozen_recovery_preserves_proofless_legacy_schemas(
 
     assert recovered == 0
     assert not checkout.exists()
+    assert list(control_directory(project).glob("*.journal")) == []
 
 
 @pytest.mark.ordinary_environment
