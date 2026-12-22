@@ -422,6 +422,23 @@ fn chat_event(record: &Map<String, Value>) -> Result<TailRecord, TailError> {
             if let Some(thread) = &thread_ts {
                 raw.insert("thread_ts".to_owned(), Value::from(thread.clone()));
             }
+            // The parent the bridge proved, as the metadata its Slack post
+            // also carried. Reads through the shim can't return another
+            // poster's metadata, so the record is where this edge survives;
+            // a damaged or foreign parent refuses at most the edge.
+            if let Ok(Some(parent_ts)) =
+                resource_ts(record, "replied_to_message_id", conversation, "messages")
+            {
+                if let Some(parent) = ids::message_id_from_ts(&parent_ts) {
+                    raw.insert(
+                        "metadata".to_owned(),
+                        serde_json::json!({
+                            "event_type": super::client::OP_KEY_EVENT_TYPE,
+                            "event_payload": {"reply_to": parent.0},
+                        }),
+                    );
+                }
+            }
             Ok(TailRecord::Message {
                 sequence: None,
                 conversation: conversation.to_owned(),
@@ -997,6 +1014,28 @@ mod tests {
             parse(&bridge_post(json!({"name": "bridge"}), None)),
             Ok(TailRecord::Unapplied { .. })
         ));
+    }
+
+    #[test]
+    fn a_bridge_reply_carries_the_exact_message_it_answered() {
+        let mut reply = bridge_post(
+            json!({"id": "UBRIDGE001"}),
+            Some("C0000MAIN1/threads/1792637000.000100"),
+        );
+        reply["replied_to_message_id"] = json!("C0000MAIN1/messages/1792637100.000200");
+        let Ok(TailRecord::Message { raw, .. }) = parse(&reply) else {
+            panic!("a message");
+        };
+        assert_eq!(
+            crate::slack::reply_to_of(&raw),
+            ids::message_id_from_ts("1792637100.000200"),
+        );
+        // A parent from another conversation loses only its edge.
+        reply["replied_to_message_id"] = json!("C0000OTHR2/messages/1792637100.000200");
+        let Ok(TailRecord::Message { raw, .. }) = parse(&reply) else {
+            panic!("a message");
+        };
+        assert_eq!(crate::slack::reply_to_of(&raw), None);
     }
 
     #[test]

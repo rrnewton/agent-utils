@@ -98,6 +98,7 @@ mod threads;
 mod timeline;
 
 pub use client::{HttpSlackClient, SLACK_MAX_TEXT_CHARS};
+pub(crate) use client::reply_to_of;
 pub use ids::{message_id_from_ts, parse_source, ts_from_message_id};
 pub use live::{LIVE_FAILED_READS, LIVE_LAG_READS, LIVE_THREAD_READS, LIVE_TRANSIENT_FAILED_READS};
 pub use timeline::{FLAT_UPSTREAM_THREADS, THREAD_SCAN_KEEP};

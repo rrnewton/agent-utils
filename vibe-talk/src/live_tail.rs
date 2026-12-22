@@ -301,6 +301,7 @@ pub async fn ingest(
             thread_ts,
             broadcast,
             raw,
+            bridge,
             ..
         } => {
             let thread = thread_ts.clone().unwrap_or_else(|| ts.clone());
@@ -320,6 +321,28 @@ pub async fn ingest(
             }
             let mut outcome = TailOutcome::Ignored;
             let id = crate::slack::ids::message_id_from_ts(&ts);
+            // A bridge record's parent is filed before anything can skip the
+            // message as history. Later provider reads can't hand back
+            // another poster's metadata, so the pointer store is what keeps
+            // the arrow through reconciliation and restarts.
+            if bridge {
+                if let (Some(id), Some(parent)) =
+                    (&id, crate::slack::reply_to_of(&raw))
+                {
+                    state.reply_pointers.note(id, &parent);
+                    if let Some((channel, _)) = targets.first() {
+                        let _ = state
+                            .store
+                            .keep_reply_pointer(
+                                &channel.id,
+                                id,
+                                &parent,
+                                crate::store::now_ms(),
+                            )
+                            .await;
+                    }
+                }
+            }
             for (channel, reply) in targets {
                 // History is told by the id alone, before the provider normalizes anything: a
                 // stream replaying what a page has already read costs no author lookup.

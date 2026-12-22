@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.1 — 2026-12-21
+
+A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.
+
 ## 0.13.0 — 2026-12-21
 
 Add a warm Codex (`codex_session`, default `gpt-5.4-mini`) summarizer backend beside `claude_session` (which now also serves Discuss), and add ordered multi-harness failover (`[[summaries.llm.backends]]`) with shared rate-limited/timeout-bounded session pooling that marks quota-exhausted backends out of rotation until their reset time (via `agent-usage`) and surfaces an all-exhausted notice in the UI.

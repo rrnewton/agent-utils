@@ -2287,7 +2287,7 @@ pub(super) fn post_metadata(
 /// The message a reply vibe-talk posted answers, as its metadata names it, if any. `#934
 /// voice-page-reply-parent-arrow`. Metadata another app filed under another `event_type` is not
 /// ours and is ignored.
-pub(super) fn reply_to_of(value: &Value) -> Option<MessageId> {
+pub(crate) fn reply_to_of(value: &Value) -> Option<MessageId> {
     let metadata = value.get("metadata")?;
     if metadata.get("event_type").and_then(Value::as_str) != Some(OP_KEY_EVENT_TYPE) {
         return None;
