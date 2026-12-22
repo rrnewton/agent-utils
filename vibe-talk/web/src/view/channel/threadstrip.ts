@@ -208,6 +208,11 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
   }
 
   function clearAllThreadFocus(): boolean {
+    // All stands in the left column, so only that column's Escape lets its thread go
+    // (`#3359`): coming back to Main to judge it, as the sight check must, would
+    // otherwise spend the right column's Escape on a strip beside it. The mark's own
+    // × runs in the left column, where the mark stands, and keeps working.
+    if (deps.side()) return false;
     return deps.inColumn(deps.mainColumn(), () => {
       if (!deps.channelOnScreen() || !deps.channelInSight() || deps.layoutThreadList() || deps.pinsOnly() || deps.selection().view !== "flat") return false;
       const channel = String(deps.selectedChannelId());

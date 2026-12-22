@@ -9,7 +9,7 @@ import { moduleForTests } from "../../../web/build.mjs";
 
 import { cycleView, CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
-  chooseMode, cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
+  chooseMode, nameTranscriptDay, openTranscriptDay, cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
   replyInStream, rowMore,
   rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
@@ -2790,4 +2790,43 @@ test("`#3359 vibe-talk-mode-popup`: Escape closes Transcripts rather than the li
   await press(page, page.el("scroll-area"), "Escape");
   await page.settle();
   assert.deepStrictEqual(linkedIds(page), [], "Escape didn't put out the mark back in sight");
+});
+
+test("`#3359 vibe-talk-mode-popup`: Escape in a transcript day leaves a linked card beside it marked, and the cards' own Escape puts it out", async () => {
+  // The mark stands in plain sight on the right, which used to be enough: Escape
+  // in the day spent itself on it instead of going back to the index. A linked
+  // root is the case with a card in it, since the card holds its thread's first
+  // message — and two columns' cards don't cycle, which had made that card
+  // invisible to Escape altogether.
+  const data = threadData();
+  const page = newPage(new Map(), SCRIPT, (p) => {
+    p.enableHistory();
+    p.setAddress({ search: "?c=1110000000000000001&v=thread&t=spaces%2FA%2Fthreads%2Fanother" +
+      "&m=discord%3A1110000000000000001%3A203%3Aspaces%252FA%252Fthreads%252Fanother" });
+  });
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  nameTranscriptDay(page);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await untilDeepLink(page, () => rowWithId(page, "203")?.getAttribute("data-landed") === "true");
+  await twoColumns(page);
+  await page.el("side-close").click();
+  await page.settle();
+  const marked = () => page.el("side-cards").children
+    .filter((li) => li.getAttribute("data-linked") === "true").map((li) => li.getAttribute("data-id"));
+  assert.deepStrictEqual(marked(), ["spaces/A/threads/another"], "fixture: the linked root's card isn't marked");
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  await openTranscriptDay(page);
+  await press(page, page.el("scroll-area"), "Escape");
+  await page.settle();
+  assert.equal(page.el("transcripts-day").hidden, true, "Escape in the day spent itself on the linked card beside it");
+  assert.equal(page.el("transcripts-view").hidden, false, "Escape in the day skipped the index");
+  assert.deepStrictEqual(marked(), ["spaces/A/threads/another"], "Escape in the day took the right column's mark away");
+  await openTranscriptDay(page);
+  await press(page, page.el("side-scroll"), "Escape");
+  await page.settle();
+  assert.deepStrictEqual(marked(), [], "the cards' own Escape didn't put their mark out");
+  assert.equal(page.el("transcripts-day").hidden, false, "the right column's Escape closed the day");
 });

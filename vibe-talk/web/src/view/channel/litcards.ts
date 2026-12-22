@@ -51,6 +51,8 @@ export interface LitCardsDependencies {
   selectionView(): string;
   pinsOnly(): boolean;
   paneFor(target: unknown): LitCardPane | null;
+  /** Whether the keys are in the right column: Escape is that column's, as Back is (`#277`, `#3359`). */
+  inSide(): boolean;
   nodeWithin(root: unknown, node: unknown): boolean;
   keyRow(target: unknown): HTMLElement | null;
   rowInView(pane: LitCardPane, row: HTMLElement): boolean;
@@ -353,9 +355,19 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
     return row && row.hasAttribute("data-card") && deps.rowInView(deps.sidePane(), row) ? row : null;
   }
 
-  /** Esc: the highlighted card on screen put out. Whether there was one. */
+  /**
+   * Esc: the highlighted card of the column the keys are in, put out. Whether there
+   * was one. In sight isn't enough (`#3359`): a lit card beside a transcript day is
+   * plainly visible, and Escape in the day spent itself putting that card out instead
+   * of going back to the index. Escape does its own column's work all the way down —
+   * the reply, these cards, All's strip, the linked mark and then Back (`#277`) — so
+   * the right column's cards answer only the right column's Escape, and the Threads
+   * list in one column only the left's. The plain thread list dispatches in the right
+   * column, since its cards are the only column the keys can reach, and keeps its Esc.
+   */
   function putOutLitCard(): boolean {
     const list = cardsOnScreen();
+    if (list && (list === deps.leftById("side-cards")) !== deps.inSide()) return false;
     const lit = litCard();
     const row = list && lit !== null
       ? ([...list.children] as HTMLElement[]).find((one) => cardThread(one) === lit && deps.rowShown(one)) : undefined;

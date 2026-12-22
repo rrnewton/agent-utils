@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.4 — 2026-12-22
+
+A key with the focus on the body acts in the column you last used, so a right thread beside Transcripts keeps PgUp, `h`, the search chords and Escape after the focus goes, and its heading and chips claim it just as its list does. Ctrl+/ searches from Settings and Help again — over a plain thread list, and over a right thread beside a day — while still refusing cards Transcripts covers. Escape in a day goes back to the index rather than spending itself on a lit or linked card beside it, which the cards' own Escape still puts out. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.3 — 2026-12-22
 
 The keys no pane owns don't reach the channel Transcripts covers either. The left arrow used to leave a hidden thread and move its history, Escape cleared All's invisible thread selection, and the bookmark, fold steps, read mode, filters and search all acted unseen; each now asks whether the column it changes is in sight, so the right thread beside Transcripts keeps its own fold, read-mode, search and way back while the left column's bookmark and filters stay refused from either side. A live reply also can't light that right column, hand it a focus you lost in a day, or let `c` copy from it, because the pane in use is the one you last used while the view stands, and a poll no longer clears the selection under it. The channel's box stands at Transcripts' foot unless a reply is open among the covered cards, since an open reply hides both column boxes and has nowhere in sight to go. (#3359 vibe-talk-mode-popup)

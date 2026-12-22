@@ -4919,6 +4919,7 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
   let sideUp = true;
   let listLayout = false;
   let transcripts = false;
+  let inSide = true;
   let selection = "flat";
   const owner = createLitCards({
     cardsCycle: () => cycle, selectedChannelId: () => channel,
@@ -4934,7 +4935,7 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
     threadListOnScreen: () => listLayout, threadListInSight: () => listLayout && !transcripts,
     transcriptsOpen: () => transcripts,
     inMainColumn: (act) => act(), selectionView: () => selection, pinsOnly: () => false,
-    paneFor: () => null, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
+    paneFor: () => null, inSide: () => inSide, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
   });
   assert.equal(owner.litCard(), null, "a card started highlighted");
   owner.toggleLitCard("t1", cardA);
@@ -4969,6 +4970,14 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
   owner.toggleLitCard("t1", cardA);
   transcripts = true;
   assert.equal(owner.cardsOnScreen(), sideCards, "Transcripts on the left took the right column's cards away");
+  // In sight isn't enough: Escape in the day must go back to the index, not spend
+  // itself on the lit card beside it, and the cards' own Escape still puts it out.
+  inSide = false;
+  assert.equal(owner.putOutLitCard(), false, "a lit card beside a day swallowed the day's Escape");
+  assert.equal(owner.litCard(), "t1");
+  inSide = true;
+  assert.equal(owner.putOutLitCard(), true, "the right column's Escape didn't put its own card out");
+  owner.toggleLitCard("t1", cardA);
   listLayout = true;
   assert.equal(owner.cardsOnScreen(), null, "cards under Transcripts still counted as on screen");
   assert.equal(owner.putOutLitCard(), false, "an invisible lit card swallowed the first Escape");
@@ -4980,6 +4989,8 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
   assert.equal(owner.putOutLitCard(), false, "a lit card in a hidden list swallowed Escape");
   transcripts = false;
   assert.equal(owner.cardsOnScreen(), threadList);
+  assert.equal(owner.putOutLitCard(), false, "the right column's Escape put out the left list's card");
+  inSide = false;
   assert.equal(owner.putOutLitCard(), true, "Esc didn't put out the lit card back in sight");
   sideUp = true;
   selection = "flat";
@@ -5013,7 +5024,7 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: the binding marker and the open
       sideMode: () => "list", channelOnScreen: () => true, sideColumnUp: () => true,
       threadListOnScreen: () => false, threadListInSight: () => false, transcriptsOpen: () => false,
       inMainColumn: (act) => act(), selectionView: () => "flat", pinsOnly: () => false,
-      paneFor: () => null, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
+      paneFor: () => null, inSide: () => false, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
     });
     const pinned = { agent: "fake-agent", state: "pinned", source: "root", supersededBy: null };
     const marker = owner.bindingMarker("side-card", pinned);
