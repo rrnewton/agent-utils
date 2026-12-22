@@ -981,7 +981,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_release_frozen_incomplete_dry_run_changes_nothing",
         "test_release_frozen_incomplete_refusals_preserve_checkout",
         "test_release_frozen_incomplete_refuses_a_recorded_result",
-        "test_release_frozen_incomplete_removes_after_salvage",
         "test_release_frozen_incomplete_resumes_from_its_journal",
         "test_release_frozen_incomplete_with_submodules_on_their_remotes",
         "test_remove_agent_batch_refuses_a_detached_holder_of_an_image_slot_after_its_fence",
