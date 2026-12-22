@@ -171,10 +171,10 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
     fitted: Element | null; fittedHeight: number; settling: boolean; generation: number; readerMoved: boolean;
     inset: number; lastFit: { target: number; moved: number; field: string } | null;
     fittedArea: HTMLElement | null; fittedRoom: number; inputDue: boolean;
-    cornerField: Element | null; cornerShown: boolean; settledAt: string;
+    cornerField: Element | null; cornerShown: boolean; settledAt: string; geometrySeen: boolean;
   } = { up: false, shown: false, tallest: new Map(), width: -1, turnedAt: null, fitted: null,
     fittedHeight: 0, settling: false, generation: 0, readerMoved: false, inset: 0, lastFit: null,
-    fittedArea: null, fittedRoom: 0, inputDue: false, cornerField: null, cornerShown: false, settledAt: "" };
+    fittedArea: null, fittedRoom: 0, inputDue: false, cornerField: null, cornerShown: false, settledAt: "", geometrySeen: false };
 
   /** Whether the readout is drawn; see `showKeyboardDebug`. */
   let keyboardDebug = false;
@@ -215,9 +215,15 @@ export function createOnScreenKeyboard(deps: OnScreenKeyboardDependencies): OnSc
       onScreenKeyboard.turnedAt = null;
     }
     const virtual = deps.virtualKeyboard();
-    const reported = Boolean(virtual && virtual.boundingRect && virtual.boundingRect.height > 0);
+    // Zero means dismissal only after this session saw real geometry;
+    // without overlaysContent Chrome may report zero forever, and then
+    // viewport shrink remains the signal.
+    if (virtual?.boundingRect && virtual.boundingRect.height > 0) onScreenKeyboard.geometrySeen = true;
+    const reported = onScreenKeyboard.geometrySeen && virtual?.boundingRect
+      ? virtual.boundingRect.height > 0 : null;
+    if (reported === false) onScreenKeyboard.turnedAt = null;
     const shrunk = visible > 0 && tallest - visible >= least(tallest);
-    const up = typing && (reported || shrunk || onScreenKeyboard.turnedAt !== null);
+    const up = typing && (reported ?? (shrunk || onScreenKeyboard.turnedAt !== null));
     // `#567 pace-stepper`. The pace box raises the keyboard too, but what is being used then is its
     // popover and the bar it stands on: neither goes, as they do for a message being written.
     const shown = up && field !== deps.el("read-speed-box");

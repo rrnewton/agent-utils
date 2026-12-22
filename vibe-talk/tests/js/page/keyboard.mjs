@@ -207,10 +207,25 @@ test("`#429 keyboard-hides-bar`: where the browser reports the keyboard (the Vir
   await signIn(page);
   await showDiscord(page, [message({ id: "1000000000000000001" })]);
   await focusOn(page, page.el("channel-compose-text"));
+  await page.resizeViewport({ visual: 480, layout: 480 });
+  assert.equal(keyboardSaid(page), "open", "zero geometry suppressed a real viewport shrink");
+  await page.resizeViewport({ visual: 852, layout: 852 });
   await page.setVirtualKeyboard(320);
   assert.equal(keyboardSaid(page), "open", "a keyboard the browser reported went unheard");
   await page.setVirtualKeyboard(0);
   assert.equal(keyboardSaid(page), "closed", "the bars stayed away after the browser reported the keyboard gone");
+  // Android dismissal while focused: shrink latches, geometry says zero,
+  // then scrolling must not poison the bar back away.
+  await page.resizeViewport({ visual: 480, layout: 480 });
+  await page.setVirtualKeyboard(320);
+  assert.equal(keyboardSaid(page), "open");
+  await page.setVirtualKeyboard(0);
+  assert.equal(keyboardSaid(page), "closed", "dismissal while focused kept bars hidden");
+  page.el("scroll-area").scrollTop = 120;
+  await page.el("scroll-area").dispatch("scroll");
+  await page.settle();
+  assert.equal(keyboardSaid(page), "closed", "scrolling revived a stale shrink latch");
+  assert.equal(keyboardSaid(page), "closed", "stylesheet still hides control bar");
   // Reported with nothing focused, it is not the reader writing here.
   await focusOn(page, null);
   await page.setVirtualKeyboard(320);
