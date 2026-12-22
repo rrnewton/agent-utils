@@ -99,6 +99,8 @@ def test_abort_own_explicit_owner_pid_refuses_a_guessed_live_pid(
         sleeper.terminate()
         sleeper.wait(timeout=10)
 
+    foreign.kill()
+    foreign.wait()
     assert denied != 0
     assert journal.is_file()
     assert checkout(project).exists()
@@ -230,9 +232,11 @@ def test_abort_without_coordinator_refuses_a_foreign_journal(
     journal = create_journal_path(project)
     assert journal.is_file()
 
-    # Rewrite the recorded owner to a process identity not in the
-    # invoking process ancestry: the caller must not be able to pass.
-    owner = wrkslots._read_process_identity(999999 % 4096 + 1)
+    # Rewrite the recorded owner to a live process the caller doesn't
+    # descend from, spawned here rather than guessed from a pid number
+    # another host may not have running.
+    foreign = subprocess.Popen(["sleep", "60"])
+    owner = wrkslots._read_process_identity(foreign.pid)
     import json
 
     raw = json.loads(journal.read_text(encoding="utf-8"))
