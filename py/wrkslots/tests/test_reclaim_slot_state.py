@@ -87,9 +87,9 @@ def _census_burning_cpu(
     census of ``home`` has run, so nothing else in the removal can
     spend the budget first and host speed can't decide the verdict.
     The wall clock stays real, because bounded commands and scans
-    poll it while they wait. Returns the paths whose census was
-    charged, so a removal that skips the home can't pass by refusing
-    for some other reason.
+    poll it while they wait. Returns a list holding the home once its
+    census has been charged, so a removal that skips the home can't
+    pass by refusing for some other reason.
     """
 
     census = wrkslots_cli._stray_live_uses
@@ -150,8 +150,17 @@ def test_remove_refuses_when_a_slow_census_spends_the_lock_budget(
     # sampled beside the injected clock and no git child burns 60 s.
     if wrkslots_cli._lsof_executable() is None:
         pytest.skip("the item budget applies only where lsof is available")
-    root = _fixture(tmp_path / "case")
-    home = _home(root)
+    # The root arrives through a symlinked ancestor on purpose:
+    # _discover_root accepts that spelling and resolves it, so production
+    # censuses the canonical home and the wrapper has to compare against
+    # that spelling. Pinned pytest resolves tmp_path itself, so the link
+    # has to live inside it for the case to prove anything.
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    root = _fixture(link / "case")
+    home = _home(root).resolve()
     monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_ITEM_SECONDS", 60.0)
     charged = _census_burning_cpu(monkeypatch, home, 90.0)
     with pytest.raises(wrkslots_cli.Refusal) as refused:
