@@ -47208,6 +47208,50 @@ ABSENT_AGENT_MODULE_HOLDER = textwrap.dedent(
 )
 
 
+#: The exact lines unshare(1) may print, under LC_ALL=C, when a host
+#: won't grant the PID-namespace holder its user namespace, and no
+#: others. The unshare itself carries EPERM, ENOSYS, EINVAL and the
+#: namespace count limits ENOSPC and EUSERS; setgroups and both id
+#: maps carry only a permission refusal, since anything else there is
+#: unshare's own
+#: format. A fork failure, ENOMEM or EIO stays red, because that's host
+#: trouble worth seeing rather than a capability the runner lacks, and
+#: the holder script's own traceback can never spell one of these lines
+#: alone, since unshare prints its refusal and exits before the script
+#: starts. The pinning case holds this table by equality.
+_PIDNS_UNSHARE_REFUSALS: frozenset[str] = frozenset(
+    {
+        f"unshare: unshare failed: {message}"
+        for message in (
+            "Operation not permitted",
+            "Function not implemented",
+            "Invalid argument",
+            "No space left on device",
+            "Too many users",
+        )
+    }
+    | {
+        f"unshare: write failed /proc/self/{name}: {message}"
+        for name in ("setgroups", "uid_map", "gid_map")
+        for message in ("Permission denied", "Operation not permitted")
+    }
+)
+
+
+def _pidns_holder_refusal(returncode: int, stderr: str) -> str | None:
+    """The capability refusal unshare printed, or None for any other exit.
+
+    unshare(1) refuses with exit 1 and that one line, so a second line,
+    another exit code, or a refusal the table doesn't list for its step
+    is a real failure rather than a missing capability.
+    """
+
+    lines = [line for line in stderr.splitlines() if line]
+    if returncode == 1 and len(lines) == 1 and lines[0] in _PIDNS_UNSHARE_REFUSALS:
+        return lines[0]
+    return None
+
+
 class AbsentAgentModuleHolder:
     """Run ABSENT_AGENT_MODULE_HOLDER on a repository."""
 
@@ -47215,25 +47259,76 @@ class AbsentAgentModuleHolder:
         script = tmp_path / "module-holder.py"
         script.write_text(ABSENT_AGENT_MODULE_HOLDER, encoding="utf-8")
         command = [sys.executable, str(script), kind, str(repository), str(tmp_path)]
+        environment: dict[str, str] | None = None
         if kind.startswith("pidns-"):
             # In a user and PID namespace of its own, where no process census
             # outside could see it.
             unshare = shutil.which("unshare")
-            assert unshare is not None
+            if unshare is None:
+                pytest.skip("capability missing: the unshare(1) program is not installed")
             command = [unshare, "--user", "--map-root-user", "--pid", "--fork", *command]
+            # The refusal table above spells the C locale's messages, so
+            # the classification can't depend on the runner's locale.
+            environment = dict(os.environ, LC_ALL="C")
+        # A file, not a pipe: nothing here may deadlock on a holder that
+        # writes more to stderr than a pipe holds while the case waits
+        # for its next reply, and an exit can always name what it said.
+        self._stderr = (tmp_path / "module-holder.stderr").open("w+", encoding="utf-8")
         self.process = subprocess.Popen(
             command,
             cwd=tmp_path,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
+            stderr=self._stderr,
+            env=environment,
             text=True,
         )
-        assert self.receive() == "ready"
+        assert self.process.stdout is not None
+        line = self.process.stdout.readline()
+        if not line:
+            returncode, stderr = self._exited()
+            refusal = (
+                _pidns_holder_refusal(returncode, stderr)
+                if kind.startswith("pidns-")
+                else None
+            )
+            if refusal is not None:
+                # A PID namespace needs CAP_SYS_ADMIN in a user namespace
+                # of its own, so a runner that won't map the id can't run
+                # this variant at all (nightly 50794774776, where the
+                # other five holders passed). Only unshare's own named
+                # refusal before the holder said ready skips; once a
+                # host grants the namespace, every later failure is real.
+                pytest.skip(
+                    "capability missing: a user+PID namespace with a root id map "
+                    f"({refusal}); this holder's writes can't run here, so that "
+                    "coverage comes from local validation"
+                )
+            raise AssertionError(f"the holder exited (rc {returncode}): {stderr.strip()}")
+        assert json.loads(line) == "ready"
+
+    def _exited(self) -> tuple[int, str]:
+        """Reap a holder whose stdout ended, and say what it printed."""
+
+        assert self.process.stdin is not None and self.process.stdout is not None
+        self.process.stdin.close()
+        try:
+            returncode = self.process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            returncode = self.process.wait()
+        self.process.stdout.close()
+        self._stderr.seek(0)
+        stderr = self._stderr.read()
+        self._stderr.close()
+        return returncode, stderr
 
     def receive(self) -> object:
         assert self.process.stdout is not None
         line = self.process.stdout.readline()
-        assert line, "the holder exited"
+        if not line:
+            returncode, stderr = self._exited()
+            raise AssertionError(f"the holder exited (rc {returncode}): {stderr.strip()}")
         answer: object = json.loads(line)
         return answer
 
@@ -47267,6 +47362,122 @@ class AbsentAgentModuleHolder:
             self.process.kill()
             self.process.wait()
         self.process.stdout.close()
+        self._stderr.close()
+
+
+def test_pidns_holder_skips_only_unshares_own_refused_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The skip can't quietly eat the PID-namespace holder on a host that grants it.
+
+    Classifying synthetic lines can't hold that alone, so this runs the
+    real holder against a fake unshare(1) that refuses, fails in ways a
+    missing capability never does, and finally records its arguments
+    and runs the holder it was given. A scenario that must not skip
+    turns an unexpected skip into a failure, since a skip that escaped
+    would make this pin itself a skip and the suite would stay green.
+    """
+
+    assert _PIDNS_UNSHARE_REFUSALS == frozenset(
+        {
+            "unshare: unshare failed: Operation not permitted",
+            "unshare: unshare failed: Function not implemented",
+            "unshare: unshare failed: Invalid argument",
+            "unshare: unshare failed: No space left on device",
+            "unshare: unshare failed: Too many users",
+            "unshare: write failed /proc/self/setgroups: Permission denied",
+            "unshare: write failed /proc/self/setgroups: Operation not permitted",
+            "unshare: write failed /proc/self/uid_map: Permission denied",
+            "unshare: write failed /proc/self/uid_map: Operation not permitted",
+            "unshare: write failed /proc/self/gid_map: Permission denied",
+            "unshare: write failed /proc/self/gid_map: Operation not permitted",
+        }
+    )
+    real_which = shutil.which
+
+    def holder_with(name: str, body: str) -> AbsentAgentModuleHolder:
+        home = tmp_path / name
+        home.mkdir()
+        repository = home / "repository"
+        repository.mkdir()
+        fake = home / "unshare"
+        fake.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+        fake.chmod(0o755)
+
+        def which(command: str, path: str | None = None) -> str | None:
+            return str(fake) if command == "unshare" else real_which(command, path=path)
+
+        monkeypatch.setattr(shutil, "which", which)
+        return AbsentAgentModuleHolder(home, "pidns-fd", repository)
+
+    def refuses(stderr: str, returncode: int = 1) -> str:
+        return (
+            "import sys\n"
+            f"sys.stderr.write({stderr!r})\n"
+            f"raise SystemExit({returncode})\n"
+        )
+
+    hosted = "unshare: write failed /proc/self/uid_map: Operation not permitted"
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        holder_with("hosted", refuses(f"{hosted}\n"))
+    assert "capability missing: a user+PID namespace" in str(skipped.value)
+    assert hosted in str(skipped.value)
+
+    for name, stderr, returncode in (
+        # Host trouble and our own bugs keep failing by name: a fork that
+        # couldn't allocate, an id map judged invalid, a refusal with a
+        # traceback beside it, the hosted line at another exit code, and
+        # an exit that said nothing at all.
+        ("fork", "unshare: fork failed: Cannot allocate memory\n", 1),
+        ("format", "unshare: write failed /proc/self/uid_map: Invalid argument\n", 1),
+        ("traceback", f"{hosted}\nTraceback (most recent call last):\n", 1),
+        ("code", f"{hosted}\n", 2),
+        ("silent", "", 1),
+    ):
+        try:
+            holder_with(name, refuses(stderr, returncode))
+        except pytest.skip.Exception as unexpected:
+            raise AssertionError(f"{name} skipped: {unexpected}") from unexpected
+        except AssertionError as failed:
+            assert f"the holder exited (rc {returncode})" in str(failed)
+            if stderr:
+                assert stderr.splitlines()[0] in str(failed)
+        else:
+            raise AssertionError(f"{name} neither skipped nor failed")
+
+    monkeypatch.setattr(shutil, "which", lambda _command, path=None: None)
+    with pytest.raises(pytest.skip.Exception) as missing:
+        home = tmp_path / "missing"
+        home.mkdir()
+        AbsentAgentModuleHolder(home, "pidns-fd", home)
+    assert "unshare(1) program is not installed" in str(missing.value)
+
+    # A granted namespace runs the holder with exactly these arguments,
+    # in the locale the refusal table spells. The fake drops the flags
+    # and execs the payload, so the real holder script opens the
+    # repository and says ready; the real namespace itself is the case
+    # below, wherever the host grants one.
+    granted = holder_with(
+        "granted",
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path(sys.argv[0]).with_name('unshare-argv.json').write_text(\n"
+        "    json.dumps([sys.argv[1:], os.environ.get('LC_ALL')])\n"
+        ")\n"
+        "os.execv(sys.argv[5], sys.argv[5:])\n",
+    )
+    try:
+        recorded = json.loads(
+            (tmp_path / "granted" / "unshare-argv.json").read_text(encoding="utf-8")
+        )
+        arguments, locale = recorded
+        assert locale == "C"
+        assert arguments[:4] == ["--user", "--map-root-user", "--pid", "--fork"]
+        assert arguments[4] == sys.executable
+        assert arguments[5].endswith("/module-holder.py")
+        assert arguments[6] == "pidns-fd"
+    finally:
+        granted.close()
 
 
 @pytest.mark.parametrize(
