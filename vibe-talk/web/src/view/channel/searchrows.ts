@@ -7,7 +7,7 @@
 
 import type { ScrollCause } from "./scrollkeep.ts";
 import type { Message } from "../../contract/index.ts";
-import { linksIn, mergeLinks } from "../../foundation/index.ts";
+import { linksIn, mergeLinks, searchTermMatches } from "../../foundation/index.ts";
 import { searchScopeWords } from "../../present/notices/index.ts";
 import { LINK_KINDS, seamPlan } from "../../present/rows/index.ts";
 import { dayClock, dayKeyOf, messageTimeLabel } from "../../present/time/index.ts";
@@ -352,7 +352,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
 
   /** Whether every term is in a message's links, in the standing mode (`#1895`, `#211`). */
   const messageLinkMatch = (message: Message, terms: readonly string[]): boolean =>
-    terms.length > 0 && terms.every((term) => messageLinkText(message, !urlsOnly() || includeLinkText()).includes(term));
+    terms.length > 0 && terms.every((term) => searchTermMatches(messageLinkText(message, !urlsOnly() || includeLinkText()), term));
 
   function messageSubject(message: Message): unknown {
     let subject = subjectByMessage.get(message);
@@ -455,7 +455,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     const text = (row as SearchRow).linkText;
     if (typeof text !== "string") return false;
     const folded = foldedLinks(linksIn(text), !urlsOnly() || includeLinkText());
-    return terms.every((term) => folded.includes(term));
+    return terms.every((term) => searchTermMatches(folded, term));
   }
 
   function rowHasLink(row: Element): boolean {
@@ -637,7 +637,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         let hit = true;
         if (typed && exact) {
           const folded = (row as SearchRow).foldedSearch ?? text;
-          hit = terms.every((term) => folded.includes(term));
+          hit = terms.every((term) => searchTermMatches(folded, term));
         }
         hide(row as SearchRow, !hit);
         if (hit) standing += 1;
@@ -1258,11 +1258,11 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     const outlined = (anchorsAmong(parts as never) as Element[]).filter((anchor) => {
       const href = String(anchor.getAttribute("href") || "").toLowerCase();
       const words = (anchor.childNodes.length ? renderedText(anchor as HTMLElement) : String(anchor.textContent)).toLowerCase();
-      return terms.some((term) => href.includes(term) && !words.includes(term));
+      return terms.some((term) => searchTermMatches(href, term) && !searchTermMatches(words, term));
     });
     for (const anchor of outlined) setClassWord(anchor as never, SEARCH_HIT_LINK_CLASS, true);
     const marks = parts.flatMap((part) => markHitsIn(part, terms));
-    const named = author && terms.some((term) => String(author.textContent).toLowerCase().includes(term)) ? author : null;
+    const named = author && terms.some((term) => searchTermMatches(String(author.textContent).toLowerCase(), term)) ? author : null;
     if (named) named.setAttribute("data-search-hit", "");
     const entry = row.foldEntry;
     const excerpt = entry ? searchExcerpt(excerptSource(row), terms) : null;

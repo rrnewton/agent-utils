@@ -78,9 +78,11 @@ export function createSearchHistory(deps: SearchHistoryDependencies): SearchHist
   return {
     entries: () => [...terms],
     remember(term) {
-      const text = term.trim();
+      // `#3364`: ` fused` and `fused` are different searches, so the entry keeps
+      // its edge spaces; only a blank field remembers nothing.
+      const text = term;
       at = -1;
-      if (!text) return;
+      if (!text.trim()) return;
       terms = [text, ...terms.filter((held) => held !== text)].slice(0, limit);
       save();
     },

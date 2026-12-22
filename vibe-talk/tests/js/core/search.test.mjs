@@ -387,6 +387,14 @@ test("`#1816 vibe-talk-search-history-up-arrow`: the history holds runs newest f
   assert.equal(history.newer(), "runner");
   assert.equal(history.newer(), "", "Down past the newest did not give the draft back");
   assert.equal(history.newer(), null, "Down kept walking after the draft came back");
+  // `#3364`: an edge space is part of the search, so ` fused` and `fused` are
+  // different entries and neither comes back trimmed.
+  history.remember(" fused");
+  history.remember("fused");
+  assert.deepStrictEqual(history.entries().slice(0, 2), ["fused", " fused"]);
+  assert.equal(history.older(""), "fused");
+  assert.equal(history.older("fused"), " fused", "history trimmed a boundary away");
+  history.reset();
   // A typed draft is held word for word, spaces and all.
   history.remember("alpha");
   assert.equal(history.older("  half typed "), "alpha");
@@ -399,7 +407,7 @@ test("`#1816 vibe-talk-search-history-up-arrow`: the history holds runs newest f
   assert.equal(history.newer(), "edited");
   // A fresh instance reads what the device kept; a corrupt value is ignored.
   const reloaded = createSearchHistory({ storage });
-  assert.deepStrictEqual(reloaded.entries(), ["alpha", "runner", "mac runner"]);
+  assert.deepStrictEqual(reloaded.entries(), ["alpha", "fused", " fused", "runner", "mac runner"]);
   store.set(SEARCH_HISTORY_KEY, "{not json");
   assert.deepStrictEqual(createSearchHistory({ storage }).entries(), []);
   store.set(SEARCH_HISTORY_KEY, JSON.stringify(["ok", 7, "  ", "ok"]));

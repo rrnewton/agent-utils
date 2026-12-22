@@ -85,6 +85,32 @@ test("A QUOTED PHRASE IS ONE TERM, AND HAS TO BE FOUND WHOLE", async () => {
   );
 });
 
+test("`#3364 search-spaces`: an edge space asks for a word boundary, and the marks follow it", async () => {
+  const page = newPage();
+  await signIn(page);
+  const rows = await showDiscord(page, [
+    message({ id: "1", content: "the gate refused it" }),
+    message({ id: "2", content: "refused first, then (fused) at last" }),
+    message({ id: "3", content: "fusedness everywhere" }),
+    message({ id: "4", content: "the coordinator wrote the handoff" }),
+  ]);
+  const standing = () => rows.filter((li) => !li.hasClass("search-hidden")).map((li) => li.getAttribute("data-id"));
+  await typeAndPause(page, "fused");
+  assert.deepStrictEqual(standing(), ["1", "2", "3"], "a plain term stopped matching substrings");
+  // Adding the leading space has to re-judge and re-mark: the tree carries the
+  // space, so neither the server key nor the mark key can reuse the old answer.
+  await typeAndPause(page, " fused");
+  assert.deepStrictEqual(standing(), ["2", "3"], "a leading space still let refused through");
+  assert.deepStrictEqual(hitsIn(rows[1]), ["fused"], "the marks painted the refused the search rejected");
+  await typeAndPause(page, " fused ");
+  assert.deepStrictEqual(standing(), ["2"], "both edges together did not ask for the whole word");
+  await typeAndPause(page, '" fused"');
+  assert.deepStrictEqual(standing(), ["2", "3"], "a space just inside the quotes was trimmed away");
+  // Internal spaces keep their meaning: two substrings, both required.
+  await typeAndPause(page, "coord andoff");
+  assert.deepStrictEqual(standing(), ["4"], "an internal space suddenly demanded a boundary");
+});
+
 test("THE COUNT NAMES ITS DENOMINATOR, BECAUSE THE SCREEN IS ONLY A SUFFIX OF THE RECORD", async () => {
   // The honesty clause, and `#128 transcript-history` is what made it necessary: the transcript on
   // screen is a bounded window onto a much longer record, so "no matches" and "never said" are
@@ -2925,11 +2951,20 @@ test("`#605 server-side-search`: a pause in the typing searches the server's cop
   assert.match(page.el("search-scope").textContent,
     /^No upstream search · this page: back to .+ · server: back to .+ \(still expanding\) · 125 messages searched$/);
   // The same search again asks nothing; a change of search asks again.
-  await page.el("search-field").setValue("kestrel ");
+  await page.el("search-field").setValue("KESTREL");
   await page.settle();
   page.expireTimers(SERVER_SEARCH_DELAY_MS);
   await page.settle();
   assert.equal(page.serverSearchCalls.length, 1, "the same search was asked twice");
+  // `#3364`: a trailing space isn't the same search any more — it asks for a
+  // word boundary, the tree carries it, and the server has to be asked again
+  // with the space encoded in the query.
+  await page.el("search-field").setValue("kestrel ");
+  await page.settle();
+  page.expireTimers(SERVER_SEARCH_DELAY_MS);
+  await page.settle();
+  assert.equal(page.serverSearchCalls.length, 2, "an edge space reused the unbounded answer");
+  assert.equal(new URL(page.serverSearchCalls[1], "http://fixture.test").searchParams.get("q"), "kestrel ");
   // Closed, the section goes, and nothing more is asked.
   await page.el("search-toggle").click();
   await page.settle();

@@ -105,8 +105,9 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
   }
 
   async function search(query: string): Promise<void> {
-    const text = query.trim();
-    if (text === "") return;
+    // `#3364`: edge spaces are part of the search, so only blankness is trimmed away.
+    const text = query;
+    if (text.trim() === "") return;
     const mine = ++ticket;
     try {
       const answer = await deps.api(
@@ -188,8 +189,8 @@ export function createDocumentsSearch(deps: DocumentsSearchDependencies): Docume
           // Full text takes over: the whole list returns, and words already
           // typed search the downloaded text at once.
           deps.onFilter?.("");
-          const words = (field.value ?? "").trim();
-          if (words !== "") void search(words);
+          const words = field.value ?? "";
+          if (words.trim() !== "") void search(words);
           else clearServerResults();
         } else {
           applyLocal(field);
