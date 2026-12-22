@@ -133,9 +133,27 @@ def _start(tmp_path: Path, *args: str) -> subprocess.Popen[str]:
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
 
 
+def _held_command(release: Path, then: str = "") -> str:
+    """A gate command that runs until the test touches `release`, then
+    runs `then`. A holder on a fixed sleep can finish before a waiter
+    even enqueues -- identity, the preflight and the toolchain probe all
+    run first, with no bound under load -- and the waiter's ticket is
+    then granted the moment it lands, so no poll ever sees it queued
+    ("gate ticket did not queue", with the waiter already exited 0).
+    Holding the holder on the test's own condition makes the queued
+    state last until the test has observed it."""
+    return (f"import os, time\nwhile not os.path.exists({str(release)!r}): time.sleep(0.05)\n"
+            + then)
+
+
 def _wait_for_runs(tmp_path: Path, count: int) -> None:
+    # The bound is a hang backstop, not a timing assumption (owner rule
+    # 346, as in the rerun test's wait_queued for #1494): everything a
+    # gate does before it enqueues can take longer than 10 s under load,
+    # and the holders here wait on a release file, so the condition
+    # can't expire while this polls for it.
     runs = tmp_path / "admission" / "runs"
-    deadline = time.time() + 10
+    deadline = time.time() + 120
     while time.time() < deadline:
         if runs.exists() and len(list(runs.glob("*.json"))) >= count:
             return
@@ -277,14 +295,20 @@ def test_gate_children_do_not_inherit_the_host_readers_optin(tmp_path: Path) -> 
 
 
 def test_shared_gates_run_up_to_the_cap_and_queue_the_rest(tmp_path: Path) -> None:
-    sleepers = [_start(tmp_path, "--slots", "3", "--", PY, "-c", "import time; time.sleep(4)") for _ in range(3)]
-    _wait_for_runs(tmp_path, 3)
-    fourth = _start(tmp_path, "--", PY, "-c", "pass")
-    out, _ = fourth.communicate(timeout=30)
+    release = tmp_path / "release"
+    holders = [_start(tmp_path, "--slots", "3", "--", PY, "-c", _held_command(release))
+               for _ in range(3)]
+    try:
+        _wait_for_runs(tmp_path, 3)
+        fourth = _start(tmp_path, "--", PY, "-c", "pass")
+        _wait_for_queue(tmp_path, 1)  # the cap really queued it; now let the box drain
+    finally:
+        release.touch()
+    out, _ = fourth.communicate(timeout=120)
     assert "queued at position 1" in out
     assert "admitted after" in out
-    for proc in sleepers:
-        proc.communicate(timeout=30)
+    for proc in holders:
+        proc.communicate(timeout=120)
 
 
 def test_the_host_slots_file_caps_every_waiter_and_is_reread_while_queued(tmp_path: Path) -> None:
@@ -292,18 +316,22 @@ def test_the_host_slots_file_caps_every_waiter_and_is_reread_while_queued(tmp_pa
     queued waiter at once, without re-queueing, while the first still runs."""
     cap = tmp_path / "gate-slots.toml"
     cap.write_text("slots = 1\n")
-    holder = _start(tmp_path, "--slots", "3", "--", PY, "-c", "import time; time.sleep(8)")
-    _wait_for_runs(tmp_path, 1)
-    second = _start(tmp_path, "--slots", "3", "--", PY, "-c", "pass")
-    _wait_for_queue(tmp_path, 1)
-    time.sleep(1.5)
-    assert second.poll() is None  # held by the cap, not by its own --slots 3
-    cap.unlink()
-    out, _ = second.communicate(timeout=30)
-    assert holder.poll() is None, "the second gate should start beside the first once the cap lifts"
+    release = tmp_path / "release"
+    holder = _start(tmp_path, "--slots", "3", "--", PY, "-c", _held_command(release))
+    try:
+        _wait_for_runs(tmp_path, 1)
+        second = _start(tmp_path, "--slots", "3", "--", PY, "-c", "pass")
+        _wait_for_queue(tmp_path, 1)
+        time.sleep(1.5)  # past a grant poll: the cap, not timing, is what holds it
+        assert second.poll() is None  # held by the cap, not by its own --slots 3
+        cap.unlink()
+        out, _ = second.communicate(timeout=120)
+        assert holder.poll() is None, "the second gate should start beside the first once the cap lifts"
+    finally:
+        release.touch()
     assert "queued at position 1" in out
     assert "admitted after" in out
-    holder.communicate(timeout=30)
+    holder.communicate(timeout=120)
 
 
 def test_a_malformed_host_slots_file_caps_at_one_and_says_why(tmp_path: Path) -> None:
@@ -327,9 +355,11 @@ def test_a_malformed_host_slots_file_caps_at_one_and_says_why(tmp_path: Path) ->
 
 def _wait_for_queue(tmp_path: Path, count: int) -> None:
     """Wait for `count` queued tickets, each whole JSON (#1954): a ticket
-    file only counts once its body parses."""
+    file only counts once its body parses. The bound only catches a
+    hang: a waiter still in its pre-enqueue startup after 10 s is slow,
+    not stuck, and its holder doesn't leave until the test releases it."""
     queue = tmp_path / "admission" / "queue"
-    deadline = time.time() + 10
+    deadline = time.time() + 120
     while time.time() < deadline:
         if queue.exists() and len(_raw_tickets(queue)[0]) >= count:
             return
@@ -338,16 +368,24 @@ def _wait_for_queue(tmp_path: Path, count: int) -> None:
 
 
 def test_an_exclusive_run_waits_for_an_empty_box_and_blocks_new_gates(tmp_path: Path) -> None:
-    holder = _start(tmp_path, "--slots", "3", "--", PY, "-c", "import time; time.sleep(4)")
-    _wait_for_runs(tmp_path, 1)
-    exclusive = _start(tmp_path, "--exclusive", "--", PY, "-c", "pass")
-    # Start the shared gate only once the exclusive ticket is durably queued
-    # ahead of it; starting both at once races their enqueue order.
-    _wait_for_queue(tmp_path, 1)
-    shared = _start(tmp_path, "--", PY, "-c", "pass")
-    shared_out, _ = shared.communicate(timeout=30)
-    exclusive_out, _ = exclusive.communicate(timeout=30)
-    holder.communicate(timeout=30)
+    release = tmp_path / "release"
+    holder = _start(tmp_path, "--slots", "3", "--", PY, "-c", _held_command(release))
+    try:
+        _wait_for_runs(tmp_path, 1)
+        exclusive = _start(tmp_path, "--exclusive", "--", PY, "-c", "pass")
+        # Start the shared gate only once the exclusive ticket is durably queued
+        # ahead of it; starting both at once races their enqueue order.
+        _wait_for_queue(tmp_path, 1)
+        shared = _start(tmp_path, "--", PY, "-c", "pass")
+        # And release the holder only once the shared gate queues behind
+        # the exclusive ticket, or slow startup could let both finish
+        # before it enqueues and it would never queue at all.
+        _wait_for_queue(tmp_path, 2)
+    finally:
+        release.touch()
+    shared_out, _ = shared.communicate(timeout=120)
+    exclusive_out, _ = exclusive.communicate(timeout=120)
+    holder.communicate(timeout=120)
     # The shared gate queued behind the exclusive ticket ahead of it.
     assert "queued at position" in shared_out
     assert "class=exclusive" in exclusive_out
@@ -357,20 +395,29 @@ def test_a_nested_exclusive_gate_releases_its_parent_and_waits_for_other_gates(
     tmp_path: Path,
 ) -> None:
     order = tmp_path / "order.txt"
+    release = tmp_path / "release"
     holder = _start(
         tmp_path, "--", PY, "-c",
-        f"import time; time.sleep(3); open({str(order)!r}, 'a').write('holder\\n')",
+        _held_command(release, f"open({str(order)!r}, 'a').write('holder\\n')"),
     )
-    _wait_for_runs(tmp_path, 1)
-    nested_script = (
-        "import subprocess, sys\n"
-        f"done = subprocess.run([sys.executable, {str(GATE)!r}, '--exclusive', '--', "
-        f"sys.executable, '-c', \"open({str(order)!r}, 'a').write('nested\\\\n')\"])\n"
-        "sys.exit(done.returncode)\n"
-    )
-    outer = _start(tmp_path, "--", PY, "-c", nested_script)
-    outer_out, _ = outer.communicate(timeout=60)
-    holder.communicate(timeout=30)
+    try:
+        _wait_for_runs(tmp_path, 1)
+        nested_script = (
+            "import subprocess, sys\n"
+            f"done = subprocess.run([sys.executable, {str(GATE)!r}, '--exclusive', '--', "
+            f"sys.executable, '-c', \"open({str(order)!r}, 'a').write('nested\\\\n')\"])\n"
+            "sys.exit(done.returncode)\n"
+        )
+        outer = _start(tmp_path, "--", PY, "-c", nested_script)
+        # The nested exclusive phase is durably queued behind the holder
+        # before the holder may leave; on a fixed sleep the holder could
+        # finish during the outer gate's startup, and the phase would
+        # never have to wait for anything.
+        _wait_for_queue(tmp_path, 1)
+    finally:
+        release.touch()
+    outer_out, _ = outer.communicate(timeout=120)
+    holder.communicate(timeout=120)
     assert outer.returncode == 0
     # The nested exclusive phase ran alone: after the unrelated holder gate
     # finished, never beside it, and without deadlocking on its own parent.
@@ -867,7 +914,7 @@ def _phase_scenario(tmp_path: Path, env: dict[str, str]) -> tuple[list[str], dic
     )
     outer = _start_env(tmp_path, env, "--", PY, "-c", nested_script)
     queue = tmp_path / "admission" / "queue"
-    deadline = time.time() + 20
+    deadline = time.time() + 120  # hang backstop; the holder is release-held
     ticket: dict[str, object] = {}
     while not ticket and time.time() < deadline:
         for path in queue.glob("*.json"):
@@ -982,41 +1029,49 @@ def test_the_phase_mark_requires_a_live_parent(tmp_path: Path) -> None:
     """A stale parent runs/ file left behind (dead pid) plus the leaked env
     var is not a nested phase: no mark, even with the switch on."""
     env = {**_env(tmp_path), "GATE_PHASE_PRIORITY": "1"}
+    release = tmp_path / "release"
     holder = _start_env(tmp_path, env, "--exclusive", "--", PY, "-c",
-                        "import time; time.sleep(6)")
-    _wait_for_runs(tmp_path, 1)
-    runs = tmp_path / "admission" / "runs"
-    (runs / "stale-parent.json").write_text(json.dumps(
-        {"id": "stale-parent", "pid": 99999999, "class": "shared", "queued_at": 0}))
-    stale = _start_env(tmp_path, {**env, "GATE_ADMISSION_RUN_ID": "stale-parent"},
-                       "--exclusive", "--", PY, "-c", "pass")
-    _wait_for_queue(tmp_path, 1)
-    [ticket_path] = list((tmp_path / "admission" / "queue").glob("*.json"))
-    ticket = json.loads(ticket_path.read_text())
-    assert ticket["rerun"] is False and ticket["nested_phase"] is False
-    assert ticket["phase_priority"] is None
-    out, _ = stale.communicate(timeout=30)
+                        _held_command(release))
+    try:
+        _wait_for_runs(tmp_path, 1)
+        runs = tmp_path / "admission" / "runs"
+        (runs / "stale-parent.json").write_text(json.dumps(
+            {"id": "stale-parent", "pid": 99999999, "class": "shared", "queued_at": 0}))
+        stale = _start_env(tmp_path, {**env, "GATE_ADMISSION_RUN_ID": "stale-parent"},
+                           "--exclusive", "--", PY, "-c", "pass")
+        _wait_for_queue(tmp_path, 1)
+        [ticket_path] = list((tmp_path / "admission" / "queue").glob("*.json"))
+        ticket = json.loads(ticket_path.read_text())
+        assert ticket["rerun"] is False and ticket["nested_phase"] is False
+        assert ticket["phase_priority"] is None
+    finally:
+        release.touch()
+    out, _ = stale.communicate(timeout=120)
     assert stale.returncode == 0, out
-    holder.communicate(timeout=30)
+    holder.communicate(timeout=120)
 
 
 def test_a_leaked_run_id_alone_gives_no_phase_mark(tmp_path: Path) -> None:
     """GATE_ADMISSION_RUN_ID leaked into an unrelated child, with no runs/
     file behind it at all, is not a nested phase: no mark, switch on."""
     env = {**_env(tmp_path), "GATE_PHASE_PRIORITY": "1"}
+    release = tmp_path / "release"
     holder = _start_env(tmp_path, env, "--exclusive", "--", PY, "-c",
-                        "import time; time.sleep(6)")
-    _wait_for_runs(tmp_path, 1)
-    leaked = _start_env(tmp_path, {**env, "GATE_ADMISSION_RUN_ID": "no-such-run"},
-                        "--exclusive", "--", PY, "-c", "pass")
-    _wait_for_queue(tmp_path, 1)
-    [ticket_path] = list((tmp_path / "admission" / "queue").glob("*.json"))
-    ticket = json.loads(ticket_path.read_text())
-    assert ticket["rerun"] is False and ticket["nested_phase"] is False
-    out, _ = leaked.communicate(timeout=30)
+                        _held_command(release))
+    try:
+        _wait_for_runs(tmp_path, 1)
+        leaked = _start_env(tmp_path, {**env, "GATE_ADMISSION_RUN_ID": "no-such-run"},
+                            "--exclusive", "--", PY, "-c", "pass")
+        _wait_for_queue(tmp_path, 1)
+        [ticket_path] = list((tmp_path / "admission" / "queue").glob("*.json"))
+        ticket = json.loads(ticket_path.read_text())
+        assert ticket["rerun"] is False and ticket["nested_phase"] is False
+    finally:
+        release.touch()
+    out, _ = leaked.communicate(timeout=120)
     assert leaked.returncode == 0, out
     assert "rerun tier" not in out
-    holder.communicate(timeout=30)
+    holder.communicate(timeout=120)
 
 
 def test_a_malformed_switch_file_is_off_and_never_blocks(tmp_path: Path) -> None:
@@ -2948,7 +3003,7 @@ def _defer_env(tmp_path: Path, bindir: Path, **overrides: str) -> dict[str, str]
 
 def _wait_for_deferred(tmp_path: Path) -> None:
     deferred = tmp_path / "admission" / "deferred"
-    deadline = time.time() + 10
+    deadline = time.time() + 120  # hang backstop, not a startup budget
     while time.time() < deadline:
         if deferred.exists() and list(deferred.glob("*.json")):
             return
