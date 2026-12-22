@@ -46,12 +46,21 @@ fn git_discovery_refusal(stderr: &str) -> Option<GitDiscovery> {
     // under the long-standing spelling; by the hosted runner's 2.56.1 it
     // names the gitfile itself, so recognising only the first spelling
     // read a stale gitfile as an indeterminate probe. Only the first
-    // fatal line decides, wherever Git put a warning around it: Git
-    // prints paths raw, so a newline in a directory name can put a
-    // second fatal-shaped line under the fatal it exited on, and that
-    // line is the path's own words rather than an answer.
+    // non-blank line decides, and anything else there is None. Git
+    // prints paths raw in warnings as well as in the fatal it exited
+    // on, so a newline in a directory name can put a fatal-shaped line
+    // of the path's own words either under that fatal or -- when an
+    // unreadable config in a separate git directory warns first --
+    // above it. Parsing that tolerates text before the fatal can't
+    // tell that continuation from a genuine answer, so it fails closed
+    // instead of guessing. That gives up only a warning before either
+    // recognised answer, and nothing shows Git producing that shape
+    // under the scrubbed environment: hints follow a no-repository
+    // answer, a stale gitfile's fatal is the whole answer, and an
+    // unreadable config fatals on the config. An answer nobody foresaw
+    // refuses as indeterminate instead.
     for line in stderr.lines() {
-        if !line.starts_with("fatal:") {
+        if line.trim().is_empty() {
             continue;
         }
         if line.starts_with("fatal: not a git repository") {
@@ -1189,13 +1198,12 @@ mod tests {
             git_discovery_refusal(stale),
             Some(GitDiscovery::RejectedGitfile(stale.to_string()))
         );
-        // A warning around the fatal line doesn't change the answer, and
-        // any other fatal stays indeterminate.
+        // Text before the fatal fails closed -- a warning can carry a
+        // raw path whose words imitate a recognised answer -- and any
+        // other fatal stays indeterminate.
         assert_eq!(
             git_discovery_refusal(&format!("warning: unable to access config\n{stale}")),
-            Some(GitDiscovery::RejectedGitfile(format!(
-                "warning: unable to access config\n{stale}"
-            )))
+            None
         );
         assert_eq!(
             git_discovery_refusal("fatal: detected dubious ownership in repository"),
@@ -1205,7 +1213,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_judges_only_the_first_fatal() {
+    fn discovery_judges_only_the_first_line() {
         // Git prints paths raw, so a newline in a directory name can put
         // a second fatal-shaped line under the fatal Git exited on. The
         // path's own words must not lend that fatal a verdict it never
@@ -1222,12 +1230,36 @@ mod tests {
             ),
             None
         );
-        // Hints after the fatal don't move the verdict either, and a
-        // genuine answer at a newline-bearing path still decides by its
-        // own first line.
+        // A warning can carry a raw path too, and then the path's words
+        // arrive before Git's own fatal. This is what this host's Git
+        // really says when a gitfile points at a repository under such
+        // a directory and its config is unreadable -- with the config
+        // readable again the same probe exits 0, so this is a real
+        // repository. Text before the fatal therefore fails closed,
+        // however genuine the recognised-looking line appears.
+        assert_eq!(
+            git_discovery_refusal(concat!(
+                "warning: unable to access '/x/a\n",
+                "fatal: not a git repository: x/gd/config': Permission denied\n",
+                "warning: unable to access '/x/a\n",
+                "fatal: not a git repository: x/gd/config': Permission denied\n",
+                "fatal: unable to access '/x/a\n",
+                "fatal: not a git repository: x/gd/config': Permission denied\n",
+            )),
+            None
+        );
         assert_eq!(
             git_discovery_refusal(
                 "warning: unable to access config\nfatal: not a git repository: /x/a\nfatal: invalid gitfile format: x/.git\nhint: see the documentation\n"
+            ),
+            None
+        );
+        // Blank lines and hints after a genuine answer don't move the
+        // verdict, and a genuine answer at a newline-bearing path still
+        // decides by its own first line.
+        assert_eq!(
+            git_discovery_refusal(
+                "\nfatal: not a git repository: /x/a\nfatal: invalid gitfile format: x/.git\nhint: see the documentation\n"
             ),
             Some(GitDiscovery::NoRepository)
         );
@@ -1236,5 +1268,6 @@ mod tests {
             git_discovery_refusal(stale),
             Some(GitDiscovery::RejectedGitfile(stale.to_string()))
         );
+        assert_eq!(git_discovery_refusal(" \n\n"), None);
     }
 }

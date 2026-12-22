@@ -11998,15 +11998,24 @@ def _git_discovery_refusal(stderr: str) -> str | None:
     gitfile pointed at under the first spelling, and by the hosted
     runner's 2.56.1 it names the gitfile itself instead. Callers that
     recognised only the first spelling therefore read a stale gitfile as
-    an indeterminate probe on a current Git. Only the first fatal line
-    decides, wherever Git put a warning around it: Git prints paths raw,
-    so a newline in a directory name can put a second fatal-shaped line
-    under the fatal it exited on, and that line is the path's own words
-    rather than an answer. Any other first fatal is None.
+    an indeterminate probe on a current Git. Only the first non-blank
+    line decides, and anything else there is None. Git prints paths raw
+    in warnings as well as in the fatal it exited on, so a newline in a
+    directory name can put a fatal-shaped line of the path's own words
+    either under that fatal or -- when an unreadable config in a
+    separate git directory warns first -- above it. Line-wise parsing
+    that tolerates text before the fatal can't tell that continuation
+    from a genuine answer, so it fails closed instead of guessing, as
+    the local-override check's ``startswith`` already does. That gives
+    up only a warning before either recognised answer, and nothing
+    shows Git producing that shape under the scrubbed environment:
+    hints follow a no-repository answer, a stale gitfile's fatal is the
+    whole answer, and an unreadable config fatals on the config. An
+    answer nobody foresaw refuses as indeterminate instead.
     """
 
     for line in stderr.splitlines():
-        if not line.startswith("fatal:"):
+        if not line.strip():
             continue
         if line.startswith("fatal: not a git repository"):
             return "no-repository"

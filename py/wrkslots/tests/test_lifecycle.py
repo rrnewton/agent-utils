@@ -27838,7 +27838,7 @@ def test_handoff_provenance_without_a_marker_keeps_its_boundaries(
         wrkslots._git_worktree_root_for_handoff_source(source, "handoff input")
 
 
-def test_git_discovery_judges_only_the_first_fatal(
+def test_git_discovery_judges_only_the_first_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Git prints paths raw, so a newline in a directory name can put a
@@ -27858,12 +27858,44 @@ def test_git_discovery_judges_only_the_first_fatal(
         )
         is None
     )
-    # Warnings before the fatal and hints after it don't move the verdict,
+    # A warning can carry a raw path too, and then the path's words arrive
+    # before Git's own fatal. This is what this host's Git really says
+    # when a gitfile points at a repository under such a directory and its
+    # config is unreadable -- with the config readable again the same
+    # probe exits 0, so this is a real repository, not an absent one. Text
+    # before the fatal therefore fails closed, whichever spelling the
+    # recognised-looking line imitates and however genuine it appears.
+    warning_first = (
+        "warning: unable to access '/x/a\n"
+        "fatal: not a git repository: x/gd/config': Permission denied\n"
+        "warning: unable to access '/x/a\n"
+        "fatal: not a git repository: x/gd/config': Permission denied\n"
+        "fatal: unable to access '/x/a\n"
+        "fatal: not a git repository: x/gd/config': Permission denied\n"
+    )
+    assert wrkslots._git_discovery_refusal(warning_first) is None
+    assert (
+        wrkslots._git_discovery_refusal(
+            "warning: unable to access config\n"
+            "fatal: not a git repository: /x/a\n"
+            "fatal: invalid gitfile format: x/.git\n"
+            "hint: see the documentation\n"
+        )
+        is None
+    )
+    assert (
+        wrkslots._git_discovery_refusal(
+            "warning: unable to access config\n"
+            "fatal: gitfile does not point to a valid repository: /x/.git\n"
+        )
+        is None
+    )
+    # Blank lines and hints after a genuine answer don't move the verdict,
     # and a genuine answer at a newline-bearing path still decides by its
     # own first line.
     assert (
         wrkslots._git_discovery_refusal(
-            "warning: unable to access config\n"
+            "\n"
             "fatal: not a git repository: /x/a\n"
             "fatal: invalid gitfile format: x/.git\n"
             "hint: see the documentation\n"
@@ -27877,6 +27909,7 @@ def test_git_discovery_judges_only_the_first_fatal(
         )
         == "rejected-gitfile"
     )
+    assert wrkslots._git_discovery_refusal(" \n\n") is None
     # Registration hasn't got provenance's marker backstop, so the
     # borrowed verdict is where it bites: strict admission would skip an
     # indeterminate probe instead of refusing on it.
@@ -27884,6 +27917,10 @@ def test_git_discovery_judges_only_the_first_fatal(
     membership = wrkslots._repository_membership(wrkslots._GitVcs(), tmp_path)
     assert membership != "not-a-repository"
     assert "invalid gitfile format" in membership
+    _git_answering(monkeypatch, warning_first)
+    membership = wrkslots._repository_membership(wrkslots._GitVcs(), tmp_path)
+    assert membership != "not-a-repository"
+    assert "warning: unable to access" in membership
 
 
 def test_historical_unprovenanced_read_is_manual_only_when_legacy_absent(
@@ -34145,7 +34182,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.26.3\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.26.4\ncommit ")
 
     repaired = _repair(project)
 
