@@ -536,8 +536,13 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     for (const seen of place.seen) {
       // A message inside a collapsed run of read messages is on screen as the run's line. `#221 read-modes`.
       const row = deps.shownRowFor(rows.find((candidate) => deps.idsOf(candidate).some((id) => seen.ids.includes(id))));
+      // A row this list draws with no box — a filter hides it here — is
+      // no common row at all (`#3359` review, `#2507`'s guard beside
+      // it): its top reads 0, and a later row in sight may still stand.
       if (!row) continue;
-      deps.nudge(deps.el("scroll-area"), row.getBoundingClientRect().top - seen.top);
+      const box = row.getBoundingClientRect();
+      if (box.bottom <= box.top) continue;
+      deps.nudge(deps.el("scroll-area"), box.top - seen.top);
       deps.renderJumpNewest();
       return true;
     }

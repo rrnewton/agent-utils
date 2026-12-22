@@ -9243,7 +9243,10 @@ doesn't blur a box still in sight, and Discuss's follow-up keeps them either way
 keys keep their box, while a box the reader already left doesn't: the first Escape leaves it for the list
 and the second returns the reply over its kept draft. Every layout that settles asks once, so Escape to
 Main gives a waiting reply back at once rather than leaving it for a poll, while Voice, Documents and
-Ctrl+1 to Ctrl+3 put it down for good. The chord is
+Ctrl+1 to Ctrl+3 put it down for good. A thread from the picker or a sent transcript card's chip keeps it
+waiting through the transition and asks in the thread that drew, since no list on the way — Main redrawn
+in sight as the thread list goes — may dock it first; two columns ask once the layout stands, a window too
+narrow to move it included. The chord is
 heard at the window before any element's own listener, as the search's is, so where dispatch hears it no listener on the page
 can keep it from a box that waits or let the browser's Save page open; the glossary and composition stand-down above comes first. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the

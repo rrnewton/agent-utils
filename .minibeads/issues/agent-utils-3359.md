@@ -159,15 +159,30 @@ drawing the message gives it back at once rather than leaving it
 for a poll, while an explicit mode or non-columns view — Voice,
 Documents, Ctrl+1 to Ctrl+3, the picker — puts a waiting reply down
 with the docked one, whichever Main setting it waited under. A
-thread still asks, because `#410 inline-reply-editor` promises the
-reply again as soon as its message is drawn. Transcripts also keeps
+thread and two columns keep it waiting through the transition
+instead, because `#410 inline-reply-editor` promises the reply again
+as soon as its message is drawn: it isn't ready for any list on the
+way — leaving the thread list redraws Main in sight before a thread
+is shown, and that transient ask docked the reply there for the
+thread to put away — and the destination asks once it has drawn,
+a narrow Ctrl+4 that never moves the layout and a sent card's Thread
+chip included. Transcripts also keeps
 the left column's own place now: the view shares `#scroll-area` with
 the lists it covers and captured nothing, so a tall day's offset was
 simply what a label or Channel in the popup came back at. Opening
-captures the left list's anchor before anything hides it, and
-closing restores it once the lists are drawn again, before a
-returning reply or a label's filter reads where the reader is; the
-cards and the right column have scrollers of their own. A Settings label isn't a key
+captures the left list's anchor and the rows in sight before
+anything hides it, and closing restores the anchor deliberately once
+the lists are drawn again, before a returning reply or a label's
+filter reads where the reader is: a fling still standing in the day
+doesn't queue the return behind its momentum. The layout can move
+under the day, though, and Ctrl+\\ puts a Main that doesn't draw
+All's thread reply on the left, so only a mark naming no row standing
+falls through — to the first row that was in sight and the list now
+standing also draws, and with no row in common to the offset the
+reader left, clamped to that list. A channel chosen under the day
+is #3360 transcripts-shared-controls' decision, and neither the old
+mark nor its offset belongs in it. The cards and the right column
+have scrollers of their own. A Settings label isn't a key
 to refuse at all, and it was a search opener the keyboard census
 couldn't see — the glass over Transcripts, which #3360
 transcripts-shared-controls owns, is another: the callback
@@ -295,14 +310,20 @@ toggle semantics were rewritten to the popup contract instead.
   their box while a box already left doesn't, Escape to Main gives a
   waiting reply back at once, and Voice, Documents and Ctrl+1 to
   Ctrl+3 put it down for good with Main on and off alike, no poll
-  reviving it. A Settings label jumps
+  reviving it. A thread from the picker or a sent card's chip, and
+  two columns narrow or wide, keep it waiting through the transition
+  and ask in the destination that drew, so its own thread and the
+  way back to a list drawing it give it back in either Main setting. A Settings label jumps
   to the filtered channel from the Documents reader, Voice and
   Transcripts over the list — the cards in sight filtered too — with
   an entry read only where the channel actually enters, a tall channel
   already up keeping the reader's place whether they had left it or
   not, and a tall day scrolled in the shared scroller giving the left
-  column's anchor back to the label and to Channel in the popup alike,
-  and it stays in Settings over sign-in.
+  column's anchor back to the label and to Channel in the popup alike
+  — mid-fling too, and where Ctrl+\\ under the day left a Main that
+  doesn't draw All's reply, the first row both lists show or the
+  clamped offset the reader left — and it stays in Settings over
+  sign-in.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

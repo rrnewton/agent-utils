@@ -873,6 +873,26 @@ test("`#2507` guard (a): with nothing drawn below a boxless anchor, the list is 
   assert.equal(area.scrollTop, 500, "a boxless anchor with nothing below it still moved the list");
 });
 
+test("`#3359` review: an anchor gone altogether takes the row drawn below it, at that row's own top", () => {
+  const { area, log, keep, below } = guardList();
+  assert.equal(below.getBoundingClientRect().top, 150);
+  // Deleted, or a reply the view now standing doesn't draw: no node, and
+  // no row put back for its message either. The guard used to return
+  // before its row-below fallback here, so a shared scroller kept
+  // whatever offset the other view had left in it.
+  keep.preservingScroll(() => {
+    log.children[12].parentNode = null;
+    log.children.splice(12, 1);
+  });
+  assert.equal(below.getBoundingClientRect().top, 150,
+    "the row below a missing anchor did not keep its own place");
+  assert.equal(area.scrollTop, 460);
+  // And a mark naming nothing standing says so, for a caller with a
+  // wider place to fall back on.
+  assert.equal(keep.restoreScroll({ pinned: false, anchor: null, anchorId: "gone", top: 0 }), false,
+    "a mark with no row standing claimed the place");
+});
+
 test("`#2422 search-hits-vanish-after-redraw`: a redraw keeps the placed search results in time order, and drops one whose own row it now draws", () => {
   const { patchRows } = CHANNEL_VIEW;
   const list = {
@@ -6221,6 +6241,29 @@ test("`#3322`: a keeper correction deferred through a fling clamps at the end th
   fire("scroll");
   settle();
   assert.equal(top(), 600, "a deferred correction within the list was dropped");
+});
+
+test("`#3359` review: a deliberate restore ends a standing fling before it measures, and nothing queued lands after it", () => {
+  const { keep, area, rows, fire, settle, top } = handKeeper();
+  // The anchor's box moves with the scroll, as a drawn row's does, so a
+  // correction flushed before the restore is measured is one the
+  // restore already accounts for.
+  rows[2].getBoundingClientRect = () => ({ top: 300 - area.scrollTop, bottom: 340 - area.scrollTop });
+  const mark = { ...keep.captureScroll(), inputAt: undefined, composerTop: null };
+  fire("touchstart");
+  fire("touchmove");
+  area.scrollTop = 500;
+  fire("scroll");
+  // A redraw's correction waits for the momentum, as `#3302` has it.
+  keep.holdRowAt(area, rows[2], 100);
+  assert.equal(top(), 500, "fixture: the correction wasn't queued through the fling");
+  // The reader's own way back doesn't wait: whoever asked is about to
+  // read where the reader is, so the queued correction lands first and
+  // this write stands at the mark at once.
+  assert.equal(keep.restoreScroll(mark, { deliberate: true }), true);
+  assert.equal(top(), 300, "the deliberate restore queued behind the fling, or measured before its correction");
+  settle();
+  assert.equal(top(), 300, "a correction queued through the fling landed after the deliberate restore");
 });
 
 /** `#2545`: run `body` against a fresh keeper with no `scrollend` (Safari before 26.2), a frame clock and a held clock. */
