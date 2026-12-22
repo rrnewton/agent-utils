@@ -385,7 +385,13 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
   function apply(tokens: readonly string[]): void {
     const standing = standingNow();
     const rest = without(deps.query(), standing.tokens);
-    const text = [rest, ...tokens].filter((part) => part !== "").join(" ");
+    const joined = [rest, ...tokens].filter((part) => part !== "").join(" ");
+    // `#3364`: picking dates shouldn't eat the boundary a leading or trailing
+    // space asked for, so the original edges go back around a text that still
+    // holds words of its own. (A phrase's own edge spaces survive `without`,
+    // which only closes whitespace runs up to one space.)
+    const text = rest === "" ? joined
+      : `${/^\s/.test(deps.query()) ? " " : ""}${joined}${/\s$/.test(deps.query()) ? " " : ""}`;
     setOpen(false);
     if (text !== deps.query()) deps.applyText(text);
     sync();

@@ -55,7 +55,15 @@
 //!   group runs to the end.
 //! - A quote ends the word it touches: `a"b c"` is the word `a` and the phrase `b c`.
 //! - A lone `-` is a word; `--x` is `x`. A `-` before nothing (an empty phrase, `()`) is dropped.
-//! - Phrases and field values are trimmed of spaces after folding (only spaces: U+FEFF is text).
+//! - `#3364 search-spaces`: a phrase keeps the boundary its edge spaces ask for. Whitespace just
+//!   inside the quotes, on either side, says that side must sit on a word boundary when it
+//!   matches; folding turns any run of whitespace into one space, so several spaces ask for the
+//!   same thing as one. Whitespace at the very start or end of the whole search says the same for
+//!   the first or last word or phrase (` fused` finds "fused" but not "refused"), whichever
+//!   fields, groups or negations stand around it. Internal spaces keep their meaning — they
+//!   separate terms, and inside a phrase they hold its words together — and field values are
+//!   still trimmed of spaces after folding (only spaces: U+FEFF is text). A search with no word
+//!   or phrase gives its edge spaces nothing to bind, and spaces alone are still no search.
 //! - A field whose value is not valid is an ordinary word, as Gmail treats an unknown operator:
 //!   `from:` needs a value; `in:` takes `thread` or `main`; `has:` takes `link`; `before:` and
 //!   `after:` take a calendar date `YYYY-MM-DD`, `YYYY/MM/DD` or `MM/DD/YYYY`.
@@ -69,7 +77,11 @@
 //! # Matching ([`Query::matches`])
 //!
 //! - A word or phrase matches when its folded text is a substring of the folded haystack: the
-//!   author's display name, the text the message draws, and every link address, one a line.
+//!   author's display name, the text the message draws, and every link address, one a line. A
+//!   side that carried a space (`#3364`) must also sit on a word boundary there: the edge of the
+//!   haystack, or a neighbour that isn't alphanumeric, read directly off the folded text (the
+//!   language has no regular expressions). Punctuation counts, a digit or an accented letter
+//!   doesn't, and `_` isn't alphanumeric, as [`word_aligned`] already has it.
 //! - `from:x` matches when `x` is the author's id exactly, or its folded form is a substring of the
 //!   author's folded display name.
 //! - `in:thread` matches a reply; `in:main` a message that is not one.
@@ -342,13 +354,136 @@ pub enum Place {
     Main,
 }
 
+/// A word or phrase's folded text, and whether either side must sit on a word boundary
+/// (`#3364 search-spaces`: the space just inside a phrase's quotes, or at the very edge of the
+/// whole search). The text itself stays clean, with no edge spaces, so an index or an upstream
+/// service can be asked for it and only ever return a superset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Term {
+    /// The folded text, trimmed of spaces.
+    pub text: String,
+    /// A space stood before it, so a match can't begin inside a word.
+    pub boundary_before: bool,
+    /// A space stood after it, so a match can't end inside a word.
+    pub boundary_after: bool,
+}
+
+impl Term {
+    /// A term with no boundary on either side: a plain substring.
+    #[must_use]
+    pub fn new(text: String) -> Self {
+        Self {
+            text,
+            boundary_before: false,
+            boundary_after: false,
+        }
+    }
+
+    /// The term as the corpus and the positive-terms lists write it: one space at each bound
+    /// edge, the folded form of what was typed there.
+    #[must_use]
+    pub fn marked(&self) -> String {
+        format!(
+            "{}{}{}",
+            if self.boundary_before { " " } else { "" },
+            self.text,
+            if self.boundary_after { " " } else { "" }
+        )
+    }
+
+    /// Whether this term occurs in folded (or lower-cased) `text`, boundaries honoured.
+    #[must_use]
+    pub fn matches_in(&self, text: &str) -> bool {
+        term_range_from(
+            text,
+            &self.text,
+            self.boundary_before,
+            self.boundary_after,
+            0,
+        )
+        .is_some()
+    }
+}
+
+/// Where a term written as [`Term::marked`] writes it occurs in `text`, as byte ranges of the
+/// term itself: one space at either edge of `marked` asks for a word boundary there (`#3364`),
+/// and the spaces aren't part of any range. Overlapping occurrences all count, so a rejected
+/// one never steps over a hit that starts inside it. Snippets, the cache-only search CLI and
+/// highlighting all read the matcher's own test through here, rather than painting a substring
+/// the matcher rejected.
+#[must_use]
+pub fn term_ranges(text: &str, marked: &str) -> Vec<(usize, usize)> {
+    let before = marked.starts_with(' ');
+    let after = marked.len() > 1 && marked.ends_with(' ');
+    term_ranges_of(text, marked.trim_matches(' '), before, after)
+}
+
+/// Whether a term written as [`Term::marked`] writes it occurs in `text`.
+#[must_use]
+pub fn term_matches(text: &str, marked: &str) -> bool {
+    let before = marked.starts_with(' ');
+    let after = marked.len() > 1 && marked.ends_with(' ');
+    term_range_from(text, marked.trim_matches(' '), before, after, 0).is_some()
+}
+
+fn term_ranges_of(text: &str, term: &str, before: bool, after: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some((at, end)) = term_range_from(text, term, before, after, from) {
+        out.push((at, end));
+        // One character on, never a whole term, so overlapping hits all count.
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        if from >= text.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// The first accepted occurrence at or after `from`. The matcher stops here rather
+/// than collecting every occurrence in every message it judges.
+fn term_range_from(
+    text: &str,
+    term: &str,
+    before: bool,
+    after: bool,
+    mut from: usize,
+) -> Option<(usize, usize)> {
+    if term.is_empty() {
+        return None;
+    }
+    while let Some(found) = text[from..].find(term) {
+        let at = from + found;
+        let end = at + term.len();
+        let left = !before
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric());
+        let right = !after
+            || text[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric());
+        if left && right {
+            return Some((at, end));
+        }
+        // One character on, never a whole term: `aa ` in "aaa" fails at 0 and hits at 1.
+        from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        if from >= text.len() {
+            return None;
+        }
+    }
+    None
+}
+
 /// One node of a parsed query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
     /// A word, folded.
-    Word(String),
+    Word(Term),
     /// A quoted phrase, folded.
-    Phrase(String),
+    Phrase(Term),
     /// `from:`: the value as typed (for an exact id) and folded (for the name).
     From {
         /// As typed, compared with the author's id.
@@ -380,8 +515,8 @@ impl Node {
     pub fn to_json(&self) -> serde_json::Value {
         use serde_json::json;
         match self {
-            Self::Word(text) => json!(["word", text]),
-            Self::Phrase(text) => json!(["phrase", text]),
+            Self::Word(term) => json!(["word", term.marked()]),
+            Self::Phrase(term) => json!(["phrase", term.marked()]),
             Self::From { folded, .. } => json!(["from", folded]),
             Self::In(Place::Thread) => json!(["in", "thread"]),
             Self::In(Place::Main) => json!(["in", "main"]),
@@ -610,12 +745,14 @@ impl Query {
         (after, before)
     }
 
-    /// Every positive word and phrase, folded, in order: what an index can be asked for.
+    /// Every positive word and phrase, folded, in order, one space at each bound edge
+    /// (`#3364`, [`Term::marked`]): what highlighting and snippets paint, through
+    /// [`term_ranges`]. An index wants the clean text instead (see `cache::search`).
     #[must_use]
     pub fn positive_terms(&self) -> Vec<String> {
         fn walk(node: &Node, out: &mut Vec<String>) {
             match node {
-                Node::Word(t) | Node::Phrase(t) => out.push(t.clone()),
+                Node::Word(t) | Node::Phrase(t) => out.push(t.marked()),
                 Node::And(children) | Node::Or(children) => {
                     children.iter().for_each(|c| walk(c, out));
                 }
@@ -632,7 +769,7 @@ impl Query {
 
 fn node_matches(node: &Node, subject: &Subject, day_start_ms: &dyn Fn(Day) -> i64) -> bool {
     match node {
-        Node::Word(term) | Node::Phrase(term) => subject.text.contains(term.as_str()),
+        Node::Word(term) | Node::Phrase(term) => term.matches_in(&subject.text),
         Node::From { raw, folded } => {
             subject.author_id == *raw || subject.author.contains(folded.as_str())
         }
@@ -694,12 +831,19 @@ fn tokens(query: &str, today: Option<Day>) -> Vec<Token> {
             i += 1;
         } else if c == '"' {
             let (text, next) = phrase_at(&chars, i);
-            let text = folded_value(&text);
+            // `#3364`: the folded phrase carries one space for any whitespace run just inside
+            // the quotes; that space is the boundary, and the text keeps none of it.
+            let folded = fold(&text);
+            let text = folded.trim_matches(' ').to_owned();
             i = next;
             out.push(if text.is_empty() {
                 Token::Empty
             } else {
-                Token::Atom(Node::Phrase(text))
+                Token::Atom(Node::Phrase(Term {
+                    boundary_before: folded.starts_with(' '),
+                    boundary_after: folded.ends_with(' '),
+                    text,
+                }))
             });
         } else if c == '(' {
             depth += 1;
@@ -735,10 +879,28 @@ fn tokens(query: &str, today: Option<Day>) -> Vec<Token> {
                 out.push(if word.is_empty() {
                     Token::Empty
                 } else {
-                    Token::Atom(Node::Word(word))
+                    Token::Atom(Node::Word(Term::new(word)))
                 });
             }
             out.extend(std::iter::repeat_n(Token::Close, closes));
+        }
+    }
+    // `#3364`: whitespace at the very edge of the whole search binds the first or last word or
+    // phrase, whatever fields, groups or negations stand around it. Internal whitespace was a
+    // separator above and stays one.
+    let textual = |token: &Token| matches!(token, Token::Atom(Node::Word(_) | Node::Phrase(_)));
+    if chars.first().is_some_and(|c| is_space(*c)) {
+        if let Some(Token::Atom(Node::Word(term) | Node::Phrase(term))) =
+            out.iter_mut().find(|t| textual(t))
+        {
+            term.boundary_before = true;
+        }
+    }
+    if chars.last().is_some_and(|c| is_space(*c)) {
+        if let Some(Token::Atom(Node::Word(term) | Node::Phrase(term))) =
+            out.iter_mut().rev().find(|t| textual(t))
+        {
+            term.boundary_after = true;
         }
     }
     out
@@ -1034,12 +1196,13 @@ pub fn upstream_plan(query: &Query) -> UpstreamPlan {
     }
 }
 
-/// The positive terms of each alternative of `node` in disjunctive normal form, or `None` past
+/// The positive terms of each alternative of `node` in disjunctive normal form, clean of their
+/// edge spaces (`#3364`: candidates only, so a superset is right), or `None` past
 /// `cap` alternatives. A negation or a field contributes no term (it is true for the purpose of
 /// finding candidates).
 fn dnf(node: &Node, cap: usize) -> Option<Vec<Vec<String>>> {
     match node {
-        Node::Word(t) | Node::Phrase(t) => Some(vec![vec![t.clone()]]),
+        Node::Word(t) | Node::Phrase(t) => Some(vec![vec![t.text.clone()]]),
         Node::Or(children) => {
             let mut out = Vec::new();
             for child in children {

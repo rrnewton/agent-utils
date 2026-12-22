@@ -3448,6 +3448,12 @@ test("documents search: hits render with the searched count; a result opens at i
     assert.ok(hit.textContent.includes("Alpha"), "the result does not name its document");
     dispatchClick(hit);
     assert.deepEqual(opened, [["doc-a", ["final"]]], "the result did not open its document at the match");
+    // `#3364`: full text runs the shared language, so edge spaces reach the
+    // server encoded rather than being trimmed at the field.
+    field.value = " fused ";
+    dispatchClick(go);
+    await flush([]);
+    assert.ok(paths[1].includes("q=%20fused%20"), `the search trimmed its edges: ${paths[1]}`);
     search.unmount();
   } finally {
     globalThis.document = savedDocument;
@@ -3565,6 +3571,14 @@ test("documents reader highlight: terms are marked and the first mark is returne
     const marks = para.childNodes.filter((kid) => kid.tagName === "MARK");
     assert.equal(marks.length, 2, "every occurrence is marked");
     assert.equal(highlightSearchTerms(body, []), null, "no terms, no marks");
+    // `#3364`: a term with an edge space marks only the hits the matcher accepted.
+    const other = mkEl("p");
+    other.appendChild(mkText("refused, then (fused) and fusedness"));
+    const doc = mkEl("div");
+    doc.appendChild(other);
+    highlightSearchTerms(doc, [" fused "]);
+    assert.deepEqual(other.childNodes.filter((kid) => kid.tagName === "MARK").map((kid) => kid.textContent),
+      ["fused"], "the reader marked a refused or a longer word");
   } finally {
     globalThis.document = savedDocument;
   }

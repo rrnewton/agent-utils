@@ -55,3 +55,46 @@ export function channelsAlphabetical<T extends { id: unknown }>(
   });
 }
 
+/**
+ * `#3364 search-spaces`: where a search term occurs in `text`, as `[start, end]` pairs in
+ * `text`'s own offsets. A term arrives folded (or against lower-cased text, as highlighting
+ * has it), and one space at either edge asks for a word boundary there — the edge of the
+ * text, or a neighbour that isn't alphanumeric (`\p{Alphabetic}` or `\p{N}`, the same set
+ * the server's `char::is_alphanumeric` and the language's word-aligned test use; `_` isn't
+ * in it). The spaces aren't part of any range. Overlapping occurrences all count, since a
+ * rejected one must never step over a hit that starts inside it (`aa ` fails at 0 in "aaa"
+ * and hits at 1). The test lives here, below both the search language and the views that
+ * paint its hits, so the matcher, the typing fast pass, link checks and every marker read
+ * the one rule instead of drifting apart; the language itself has no regular expressions.
+ */
+const SEARCH_WORD_CHARACTER = /[\p{Alphabetic}\p{N}]/u;
+
+function searchTermRangeFrom(text: string, marked: string, from: number): [number, number] | null {
+  const before = marked.startsWith(" ");
+  const after = marked.length > 1 && marked.endsWith(" ");
+  const term = marked.replace(/^ +| +$/g, "");
+  if (term === "") return null;
+  for (let at = text.indexOf(term, from); at >= 0; at = text.indexOf(term, at + 1)) {
+    const end = at + term.length;
+    const left = at === 0 ? undefined : Array.from(text.slice(Math.max(0, at - 2), at)).pop();
+    const right = end >= text.length ? undefined : String.fromCodePoint(text.codePointAt(end) as number);
+    if ((!before || left === undefined || !SEARCH_WORD_CHARACTER.test(left)) &&
+      (!after || right === undefined || !SEARCH_WORD_CHARACTER.test(right))) {
+      return [at, end];
+    }
+  }
+  return null;
+}
+
+export function searchTermRanges(text: string, marked: string): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (let range = searchTermRangeFrom(text, marked, 0); range; range = searchTermRangeFrom(text, marked, range[0] + 1)) {
+    out.push(range);
+  }
+  return out;
+}
+
+/** Whether a search term (`searchTermRanges`) occurs in `text` at all; stops at the first hit, since the matcher and the typing fast pass ask it of every row. */
+export function searchTermMatches(text: string, marked: string): boolean {
+  return searchTermRangeFrom(text, marked, 0) !== null;
+}

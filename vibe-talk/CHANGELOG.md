@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.0 — 2026-12-22
+
+A space at the edge of a search asks for a word boundary on that side, so ` fused` finds "fused" without every "refused", and a trailing space drops longer words that merely start with the term. A space just inside a phrase's quotes does the same wherever the phrase stands; internal spaces, field values and plain substring matching didn't change. Loaded rows, the server's copy, full-text Documents search, highlighting and the search commands all read the one rule, where before the parser trimmed those spaces away and there was no way to ask. (#3364 search-spaces)
+
 ## 0.13.1 — 2026-12-21
 
 A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.

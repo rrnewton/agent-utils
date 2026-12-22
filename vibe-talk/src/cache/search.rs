@@ -110,15 +110,18 @@ pub fn fts_query(terms: &[String]) -> String {
 /// (`#604 server-side-search`): the query's own word or phrase, or those among its top-level AND,
 /// each of three characters or more (a trigram index has nothing for a shorter one) and without
 /// `%` or `_`, which `LIKE` would read as wildcards. Empty when there is none: the search scans.
+/// The clean text only (`#3364 search-spaces`): an edge space in a `LIKE` would miss a match
+/// after punctuation or at the end of the stored text, while the clean term returns a
+/// superset that the exact re-match in `test_rows` narrows.
 #[must_use]
 pub fn required_terms(query: &Query) -> Vec<String> {
     let indexable = |term: &String| term.chars().count() >= 3 && !term.contains(['%', '_']);
     let terms: Vec<String> = match query.root() {
-        Some(Node::Word(term) | Node::Phrase(term)) => vec![term.clone()],
+        Some(Node::Word(term) | Node::Phrase(term)) => vec![term.text.clone()],
         Some(Node::And(children)) => children
             .iter()
             .filter_map(|child| match child {
-                Node::Word(term) | Node::Phrase(term) => Some(term.clone()),
+                Node::Word(term) | Node::Phrase(term) => Some(term.text.clone()),
                 _ => None,
             })
             .collect(),
@@ -552,6 +555,10 @@ mod tests {
         let terms = |q: &str| required_terms(&crate::search_query::parse(q));
         assert_eq!(terms("Café Zebra"), ["cafe", "zebra"]);
         assert_eq!(terms("\"hand off\" -x from:ada"), ["hand off"]);
+        // `#3364`: edge spaces never reach the index; a short bound term stays short.
+        assert_eq!(terms(" fused "), ["fused"]);
+        assert_eq!(terms("\" fused gate \""), ["fused gate"]);
+        assert_eq!(terms(" xy "), Vec::<String>::new());
         assert_eq!(
             terms("ca zebra zebra"),
             ["zebra"],

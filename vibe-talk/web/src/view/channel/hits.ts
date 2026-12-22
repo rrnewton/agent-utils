@@ -2,6 +2,7 @@
 // into view/channel; `#249 search-highlight`): the ranges of a text the terms cover, the runs of text a
 // row draws, the parts of a row a search reads, and the links among them.
 
+import { searchTermRanges } from "../../foundation/index.ts";
 import { classWords } from "../dom/index.ts";
 
 /** One piece of a run of text: a text node, or an element standing for its own text (`own`). */
@@ -17,12 +18,9 @@ const TEXT_BLOCKS = new Set([
  * and touching hits of different terms joined into one.
  */
 function hitRanges(lower: string, terms: readonly string[]): Array<[number, number]> {
-  const found: Array<[number, number]> = [];
-  for (const term of terms) {
-    for (let at = lower.indexOf(term); at >= 0; at = lower.indexOf(term, at + term.length)) {
-      found.push([at, at + term.length]);
-    }
-  }
+  // `#3364`: the matcher's own test, edge spaces and all, so a marker never paints
+  // the "refused" a ` fused` search rejected (and never steps over an overlapping hit).
+  const found: Array<[number, number]> = terms.flatMap((term) => searchTermRanges(lower, term));
   found.sort((a, b) => a[0] - b[0]);
   const joined: Array<[number, number]> = [];
   for (const range of found) {

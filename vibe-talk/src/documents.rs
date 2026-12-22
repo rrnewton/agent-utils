@@ -3498,7 +3498,9 @@ impl Service {
             let (snippet, snippet_start) = snippet_of(&doc.content, &terms);
             let folded_title = crate::search_query::fold(&doc.title);
             hits.push(DocSearchHit {
-                title_match: terms.iter().any(|t| folded_title.contains(t.as_str())),
+                title_match: terms
+                    .iter()
+                    .any(|t| crate::search_query::term_matches(&folded_title, t)),
                 key: doc.key,
                 title: doc.title,
                 kind: doc.kind,
@@ -3816,12 +3818,11 @@ fn snippet_of(content: &str, terms: &[String]) -> (String, usize) {
     let lower = content.to_lowercase();
     let mut best: Option<(usize, usize)> = None;
     for term in terms {
-        if term.is_empty() {
-            continue;
-        }
-        if let Some(at) = lower.find(term.as_str()) {
+        // `#3364`: the snippet centres on a hit the matcher accepted, so a document
+        // that matched a proper "fused" doesn't show an earlier "refused".
+        if let Some(&(at, end)) = crate::search_query::term_ranges(&lower, term).first() {
             if best.is_none_or(|(old, _)| at < old) {
-                best = Some((at, term.len()));
+                best = Some((at, end - at));
             }
         }
     }
@@ -3864,6 +3865,17 @@ mod tests {
 
     fn prefixes() -> Vec<String> {
         vec!["https://paste.example/".to_owned()]
+    }
+
+    #[test]
+    fn a_snippet_centres_on_a_hit_the_matcher_accepted() {
+        // `#3364 search-spaces`: " fused" matched the second word, so the
+        // snippet must not centre on the earlier "refused".
+        let content = format!("refused {} then the gate fused at last", "x ".repeat(80));
+        let (snippet, start) = snippet_of(&content, &[" fused".to_owned()]);
+        assert!(start > 0, "{snippet}");
+        assert!(snippet.contains("gate fused"), "{snippet}");
+        assert!(!snippet.starts_with("refused"), "{snippet}");
     }
 
     #[test]
