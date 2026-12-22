@@ -1568,7 +1568,7 @@ def test_entry_compares_the_masks_again_from_the_spec_it_writes(
 ) -> None:
     """A mask list that changes after the first comparison is refused before the spec is written."""
 
-    home, target, cgroup, _log = _in_scope_host(tmp_path, monkeypatch)
+    home, target, cgroup, log = _in_scope_host(tmp_path, monkeypatch)
     alias = tmp_path / "late-alias"
     calls: list[int] = []
 
@@ -1577,6 +1577,17 @@ def test_entry_compares_the_masks_again_from_the_spec_it_writes(
         return [path] if len(calls) <= 2 else [path, alias]  # print, first check; then drift
 
     monkeypatch.setattr(sandbox, "path_aliases", aliases)
+    # The sudo probe sits between the two mask comparisons, and the
+    # test-run guard (#2685) refuses it even with a fake sudo first on
+    # PATH, so record the probe in-process instead. That leaves the
+    # real state preparation and spec rebuild -- the steps the second
+    # comparison exists to judge -- in play, and runs no sudo at all.
+    probed: list[int | None] = []
+
+    def check_sudo(*, deadline_ns: int | None = None) -> None:
+        probed.append(deadline_ns)
+
+    monkeypatch.setattr(sandbox, "check_sudo", check_sudo)
     view = _slot_view(tmp_path)
     settings = _closed_settings(target)
     request = _policy_request(cgroup)
@@ -1598,6 +1609,10 @@ def test_entry_compares_the_masks_again_from_the_spec_it_writes(
         )
     assert written == []
     assert len(calls) == 3
+    # One probe, after the first comparison passed: the refusal really
+    # came from judging the rebuilt spec, and sudo never ran.
+    assert probed == [None]
+    assert not any(line.startswith("sudo") for line in _calls(log))
 
 
 @pytest.mark.parametrize(
