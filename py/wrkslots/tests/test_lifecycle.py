@@ -48050,19 +48050,33 @@ def bind_mount(source: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error), str(destination))
 
 
-def run_in_private_mount_namespace(
-    tmp_path: Path, action: Callable[[], int]
-) -> tuple[int, str]:
-    """Run ``action`` in a child process with a user and mount namespace of its own.
-
-    There a bind mount needs no privilege, and every mount the child makes
-    goes when it exits, so nothing stays mounted below ``tmp_path``.
-    Returns the child's exit status, the result of ``action``, and what it
-    wrote to standard error.
-    """
+def _enter_private_mount_namespace(
+    mark: Callable[[str], None] | None = None,
+) -> None:
+    # ``mark`` names each step before it runs, so the probe can say which
+    # step a refusal came from; the case itself doesn't pass one.
+    def at(step: str) -> None:
+        if mark is not None:
+            mark(step)
 
     uid, gid = os.geteuid(), os.getegid()
-    errors = tmp_path / "private-mount-namespace.stderr"
+    libc = ctypes.CDLL(None, use_errno=True)
+    clone_newns, clone_newuser = 0x00020000, 0x10000000
+    at("unshare")
+    if libc.unshare(clone_newuser | clone_newns) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), "unshare")
+    at("setgroups")
+    Path("/proc/self/setgroups").write_text("deny", encoding="ascii")
+    at("uid_map")
+    Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1", encoding="ascii")
+    at("gid_map")
+    Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1", encoding="ascii")
+
+
+def _run_in_forked_child(
+    errors: Path, action: Callable[[], int], *, timeout: float | None = None
+) -> tuple[int, str]:
     child = os.fork()
     if child == 0:
         returncode = 255
@@ -48070,22 +48084,348 @@ def run_in_private_mount_namespace(
             sink = errors.open("w", encoding="utf-8")
             os.dup2(sink.fileno(), 2)
             sys.stderr = sink
-            libc = ctypes.CDLL(None, use_errno=True)
-            clone_newns, clone_newuser = 0x00020000, 0x10000000
-            if libc.unshare(clone_newuser | clone_newns) != 0:
-                error = ctypes.get_errno()
-                raise OSError(error, os.strerror(error), "unshare")
-            Path("/proc/self/setgroups").write_text("deny", encoding="ascii")
-            Path("/proc/self/uid_map").write_text(f"{uid} {uid} 1", encoding="ascii")
-            Path("/proc/self/gid_map").write_text(f"{gid} {gid} 1", encoding="ascii")
             returncode = action()
         except BaseException:
             traceback.print_exc()
         finally:
             sys.stderr.flush()
             os._exit(returncode)
+    if timeout is not None:
+        deadline = time.monotonic() + timeout
+        while True:
+            done, status = os.waitpid(child, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status), errors.read_text(
+                    encoding="utf-8"
+                )
+            if time.monotonic() >= deadline:
+                os.kill(child, signal.SIGKILL)
+                os.waitpid(child, 0)
+                raise AssertionError(
+                    f"the forked child didn't finish within {timeout:g} seconds"
+                )
+            time.sleep(0.01)
     _pid, status = os.waitpid(child, 0)
     return os.waitstatus_to_exitcode(status), errors.read_text(encoding="utf-8")
+
+
+#: The errors a host that won't grant a step answers with, by step. The
+#: step matters as much as the errno, since EINVAL from unshare can mean
+#: the kernel won't give us a user namespace while EINVAL from the mount
+#: usually means our flags or options are wrong. The unshare row carries
+#: the namespace count limits (ENOSPC, EUSERS) that the strict probe's
+#: table carries too; the two probes share this policy, and neither one
+#: should drift from it on its own. ELOOP has no honest source at any
+#: step, because the probe's directories are fresh, empty and distinct.
+#: Anything the table doesn't list is a bug in the probe or in this
+#: host's setup, and it fails by name instead of reading as a missing
+#: capability.
+_PRIVATE_MOUNT_CAPABILITY_ERRNOS: Mapping[str, frozenset[int]] = {
+    "unshare": frozenset(
+        {errno.EPERM, errno.ENOSYS, errno.EINVAL, errno.ENOSPC, errno.EUSERS}
+    ),
+    "setgroups": frozenset({errno.EACCES, errno.EPERM}),
+    "uid_map": frozenset({errno.EACCES, errno.EPERM}),
+    "gid_map": frozenset({errno.EACCES, errno.EPERM}),
+    "bind": frozenset({errno.EPERM, errno.EACCES}),
+    "overlay": frozenset({errno.EPERM, errno.EACCES, errno.ENODEV, errno.EOPNOTSUPP}),
+}
+
+_PRIVATE_MOUNT_PROBE_TIMEOUT = 60.0
+
+
+def _private_mount_probe_refusal(returncode: int, stderr: str) -> str | None:
+    """The named refusal from a probe run, None when the probe proved the
+    mount, and an error for anything else. A probe that exits 0 without
+    its token has proved nothing."""
+
+    if returncode == 0 and "PRIVATE-MOUNT-OK" in stderr.splitlines():
+        return None
+    if returncode == 90:
+        for line in stderr.splitlines():
+            refused = re.fullmatch(
+                r"PRIVATE-MOUNT-REFUSED step=([a-z_]+) errno=(\d+) (.+)", line
+            )
+            if refused is not None and int(refused.group(2)) in (
+                _PRIVATE_MOUNT_CAPABILITY_ERRNOS.get(refused.group(1), frozenset())
+            ):
+                return (
+                    f"step={refused.group(1)} errno={refused.group(2)} "
+                    f"{refused.group(3)}"
+                )
+    raise AssertionError(
+        f"the private mount namespace probe failed unexpectedly (rc {returncode}): "
+        f"{stderr.strip()}"
+    )
+
+
+def _require_private_mount_namespace(tmp_path: Path, mount: str) -> None:
+    """Skip by name a case whose real mount this host won't grant.
+
+    The probe makes the case's own entry below ``tmp_path`` -- unshare,
+    setgroups, both id maps, then one bind or overlay mount, whichever
+    the case needs -- because asking whether unshare failed isn't
+    asking enough. A hosted runner lets the unshare through and then
+    refuses the setgroups write with EACCES, so every recovery case
+    sharing this helper failed there instead of skipping (nightly
+    50794774776). Only the probe's named refusal skips: once the probe
+    has proved this host, a case that still can't enter or mount is a
+    real failure.
+    """
+
+    if mount not in ("bind", "overlay"):
+        raise AssertionError(f"unknown private mount kind {mount!r}")
+    probe = tmp_path / "private-mount-namespace-probe"
+    try:
+        for name in ("source", "target", "lower", "upper", "work"):
+            (probe / name).mkdir(parents=True)
+
+        def prove() -> int:
+            # A missing libc isn't a capability this host withholds, so
+            # loading it sits outside the refusal path below.
+            ctypes.CDLL(None, use_errno=True)
+            step = "probe"
+
+            def mark(name: str) -> None:
+                nonlocal step
+                step = name
+
+            try:
+                _enter_private_mount_namespace(mark)
+                mark(mount)
+                if mount == "overlay":
+                    mount_overlay(
+                        probe / "target", probe / "lower", probe / "upper", probe / "work"
+                    )
+                else:
+                    bind_mount(probe / "source", probe / "target")
+            except OSError as exc:
+                print(
+                    f"PRIVATE-MOUNT-REFUSED step={step} errno={exc.errno} "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+                return 90
+            print("PRIVATE-MOUNT-OK", file=sys.stderr)
+            return 0
+
+        returncode, stderr = _run_in_forked_child(
+            tmp_path / "private-mount-namespace-probe.stderr",
+            prove,
+            timeout=_PRIVATE_MOUNT_PROBE_TIMEOUT,
+        )
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+    refusal = _private_mount_probe_refusal(returncode, stderr)
+    if refusal is not None:
+        shown = (
+            "a bind's shared identity isn't"
+            if mount == "bind"
+            else "an overlay's layers aren't"
+        )
+        pytest.skip(
+            "capability missing: an unprivileged user+mount namespace with an id "
+            f"map and a real {mount} mount below tmp_path ({refusal}); this "
+            f"recovery case needs that mount itself, and {shown} something "
+            "a mount table a test writes can give it, so it runs only on a real "
+            "host that grants it, as local validation does. The mount-table rules "
+            "still run everywhere, in "
+            "test_refuse_mounts_below_administration_reads_resolved_mount_points"
+        )
+
+
+def run_in_private_mount_namespace(
+    tmp_path: Path, action: Callable[[], int], *, mount: str | None
+) -> tuple[int, str]:
+    """Run ``action`` in a child process with a user and mount namespace of its own.
+
+    There a bind mount needs no privilege, and every mount the child makes
+    goes when it exits, so nothing stays mounted below ``tmp_path``.
+    Returns the child's exit status, the result of ``action``, and what it
+    wrote to standard error.
+
+    ``mount`` names what the case actually mounts, "bind" or "overlay",
+    and a host that won't grant it skips the case by name
+    (_require_private_mount_namespace). A case that only makes symbolic
+    links passes None: it needs the child, which is where its patches
+    live, but no namespace at all, so it runs on every host. There's no
+    default, because a new caller has to classify itself rather than
+    inherit a bind probe that may not be what it mounts.
+    """
+
+    errors = tmp_path / "private-mount-namespace.stderr"
+    if mount is None:
+        return _run_in_forked_child(errors, action)
+    _require_private_mount_namespace(tmp_path, mount)
+
+    def entered() -> int:
+        _enter_private_mount_namespace()
+        return action()
+
+    return _run_in_forked_child(errors, entered)
+
+
+def test_private_mount_probe_names_a_refused_id_map_and_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The skip can't quietly eat local coverage: only the probe's own
+    # named refusal counts, in the hosted shape (unshare through, the
+    # setgroups write refused) as much as any other, while a proved
+    # mount runs the case, a broken probe fails by name, and a case that
+    # only makes symbolic links never asks for a namespace.
+    assert _private_mount_probe_refusal(0, "PRIVATE-MOUNT-OK\n") is None
+    hosted = (
+        "PRIVATE-MOUNT-REFUSED step=setgroups errno=13 PermissionError: "
+        "[Errno 13] Permission denied: '/proc/self/setgroups'\n"
+    )
+    assert _private_mount_probe_refusal(90, hosted) == (
+        "step=setgroups errno=13 PermissionError: [Errno 13] Permission "
+        "denied: '/proc/self/setgroups'"
+    )
+    # The table is the policy, so the pin is exact in both directions at
+    # every step. Widening a row by ENOMEM, letting the mount step back
+    # in with EINVAL or ELOOP, or narrowing a row all turn this red,
+    # and so does a step the table doesn't name.
+    allowed = {
+        "unshare": {errno.EPERM, errno.ENOSYS, errno.EINVAL, errno.ENOSPC, errno.EUSERS},
+        "setgroups": {errno.EACCES, errno.EPERM},
+        "uid_map": {errno.EACCES, errno.EPERM},
+        "gid_map": {errno.EACCES, errno.EPERM},
+        "bind": {errno.EPERM, errno.EACCES},
+        "overlay": {errno.EPERM, errno.EACCES, errno.ENODEV, errno.EOPNOTSUPP},
+        "probe": set(),
+    }
+    for step, errnos in allowed.items():
+        for code in errno.errorcode:
+            line = (
+                f"PRIVATE-MOUNT-REFUSED step={step} errno={code} "
+                f"OSError: {os.strerror(code)}\n"
+            )
+            if code in errnos:
+                assert _private_mount_probe_refusal(90, line) == (
+                    f"step={step} errno={code} OSError: {os.strerror(code)}"
+                )
+            else:
+                with pytest.raises(AssertionError, match="failed unexpectedly"):
+                    _private_mount_probe_refusal(90, line)
+    for returncode, stderr in (
+        (0, ""),  # exits 0 without proving anything
+        (0, "PRIVATE-MOUNT-OKAY\n"),  # a near miss isn't the token
+        (90, "something else\n"),
+        (90, "PRIVATE-MOUNT-REFUSED errno=13 PermissionError: no step\n"),
+        (255, "Traceback (most recent call last):\n  RuntimeError: probe bug\n"),
+    ):
+        with pytest.raises(AssertionError, match="failed unexpectedly"):
+            _private_mount_probe_refusal(returncode, stderr)
+
+    # The children record what they were asked to do, because the probe
+    # has to mount, and it has to mount the kind the case asked for. A
+    # host that grants the namespace but refuses overlays is exactly
+    # the host the per-kind probe was built for.
+    calls = tmp_path / "calls"
+    calls.write_text("", encoding="utf-8")
+    mount_errno: int | None = None
+
+    def note(line: str) -> None:
+        with calls.open("a", encoding="utf-8") as sink:
+            sink.write(line + "\n")
+
+    def fake_bind(source: Path, destination: Path) -> None:
+        assert source.is_dir() and destination.is_dir()
+        note(f"bind {source.name} {destination.name}")
+        if mount_errno is not None:
+            raise OSError(mount_errno, os.strerror(mount_errno), str(destination))
+
+    def fake_overlay(target: Path, lower: Path, upper: Path, work: Path) -> None:
+        assert all(path.is_dir() for path in (target, lower, upper, work))
+        note(f"overlay {target.name} {lower.name} {upper.name} {work.name}")
+        if mount_errno is not None:
+            raise OSError(mount_errno, os.strerror(mount_errno), str(target))
+
+    monkeypatch.setitem(globals(), "bind_mount", fake_bind)
+    monkeypatch.setitem(globals(), "mount_overlay", fake_overlay)
+
+    def refused_id_map(mark: Callable[[str], None] | None = None) -> None:
+        assert mark is not None
+        mark("unshare")
+        mark("setgroups")
+        note("entered")
+        raise PermissionError(13, "Permission denied", "/proc/self/setgroups")
+
+    monkeypatch.setitem(globals(), "_enter_private_mount_namespace", refused_id_map)
+
+    def never_runs() -> int:
+        raise AssertionError("the case ran anyway")
+
+    for mount in ("bind", "overlay"):
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            run_in_private_mount_namespace(tmp_path, never_runs, mount=mount)
+        assert "capability missing" in str(skipped.value)
+        assert f"real {mount} mount" in str(skipped.value)
+        assert "step=setgroups errno=13" in str(skipped.value)
+        assert "/proc/self/setgroups" in str(skipped.value)
+        assert "runs only on a real host that grants it" in str(skipped.value)
+        assert not (tmp_path / "private-mount-namespace-probe").exists()
+    assert calls.read_text(encoding="utf-8") == "entered\nentered\n"
+
+    def link_only() -> int:
+        print("the link case ran", file=sys.stderr)
+        return 3
+
+    assert run_in_private_mount_namespace(tmp_path, link_only, mount=None) == (
+        3,
+        "the link case ran\n",
+    )
+    assert calls.read_text(encoding="utf-8") == "entered\nentered\n"
+
+    def enter(mark: Callable[[str], None] | None = None) -> None:
+        if mark is not None:
+            for step in ("unshare", "setgroups", "uid_map", "gid_map"):
+                mark(step)
+        note("entered")
+
+    monkeypatch.setitem(globals(), "_enter_private_mount_namespace", enter)
+
+    # The entry succeeds and the mount itself answers EINVAL, in the
+    # hosted refusal's own clothing. That's our flags or options, not
+    # a capability the host withholds, so both kinds fail by name.
+    mount_errno = errno.EINVAL
+    calls.write_text("", encoding="utf-8")
+    for mount in ("bind", "overlay"):
+        with pytest.raises(AssertionError) as refused:
+            run_in_private_mount_namespace(tmp_path, never_runs, mount=mount)
+        assert "failed unexpectedly" in str(refused.value)
+        assert f"step={mount} errno={errno.EINVAL}" in str(refused.value)
+        assert not (tmp_path / "private-mount-namespace-probe").exists()
+    assert calls.read_text(encoding="utf-8") == (
+        "entered\nbind source target\nentered\noverlay target lower upper work\n"
+    )
+
+    # And a proved host enters twice for each kind, once for the probe
+    # and once for the case, whose own status and error text come back
+    # whole. The probe mounts exactly what the case asked for.
+    mount_errno = None
+    calls.write_text("", encoding="utf-8")
+    for mount in ("bind", "overlay"):
+        assert run_in_private_mount_namespace(tmp_path, link_only, mount=mount) == (
+            3,
+            "the link case ran\n",
+        )
+    assert calls.read_text(encoding="utf-8") == (
+        "entered\nbind source target\nentered\n"
+        "entered\noverlay target lower upper work\nentered\n"
+    )
+
+    # A probe that hangs fails by name at its own limit instead of
+    # waiting for the shard's.
+    def hang(mark: Callable[[str], None] | None = None) -> None:
+        time.sleep(30)
+
+    monkeypatch.setitem(globals(), "_enter_private_mount_namespace", hang)
+    monkeypatch.setitem(globals(), "_PRIVATE_MOUNT_PROBE_TIMEOUT", 0.05)
+    with pytest.raises(AssertionError, match="didn't finish within"):
+        run_in_private_mount_namespace(tmp_path, never_runs, mount="bind")
+    assert not (tmp_path / "private-mount-namespace-probe").exists()
 
 
 def absent_agent_administration(
@@ -48140,7 +48480,7 @@ def test_recover_absent_agent_row_refuses_a_mount_below_the_administrative_direc
         bind_directory(source, mounted)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="bind")
     assert returncode == 3, stderr
     assert (
         f"mount point {os.path.realpath(mounted)} lies below the Git administrative directory"
@@ -48194,7 +48534,7 @@ def test_recover_absent_agent_row_refuses_a_mount_made_after_the_census(
         monkeypatch.setattr(wrkslots, "_assert_absent_agent_storage", mount_then_check)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="bind")
     assert returncode == 3, stderr
     assert mounted.is_dir()
     assert (
@@ -48242,7 +48582,7 @@ def test_recover_absent_agent_row_refuses_a_mount_made_once_the_repositories_are
         monkeypatch.setattr(wrkslots, "_retain_worktree_modules", retain_then_mount)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="bind")
     assert returncode == 3, stderr
     assert (
         f"mount point {os.path.realpath(mounted)} lies below the Git administrative directory"
@@ -48452,7 +48792,9 @@ def test_recover_absent_agent_row_refuses_borrowed_storage_reaching_the_administ
                 (store / "ab").symlink_to(source / "ab", target_is_directory=True)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(
+        tmp_path, recover, mount=None if alias == "link" else "bind"
+    )
     assert returncode == 3, stderr
     assert expected in stderr
     assert tree_snapshot(modules) == before
@@ -48501,7 +48843,7 @@ def test_recover_absent_agent_row_retains_repositories_borrowing_through_an_outs
         absent_agent_module_git(tmp_path, kept, "fsck", "--full", "--strict")
         return returncode
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="bind")
     assert returncode == 0, stderr
     assert not administration.exists()
     assert tree_snapshot(objects) == stored
@@ -48600,7 +48942,7 @@ def test_recover_absent_agent_row_refuses_borrowed_storage_on_any_overlay(
             upper.mkdir()
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="overlay")
     assert returncode == 3, stderr
     assert f"it is on the overlay mount at {os.path.realpath(store)}" in stderr
     assert "so which directories they are now cannot be shown" in stderr
@@ -48640,7 +48982,7 @@ def test_recover_absent_agent_row_refuses_salvage_archives_on_any_overlay(
             upper.mkdir(mode=0o700)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="overlay")
     assert returncode == 3, stderr
     assert "cannot be shown to outlive the removal of a registration" in stderr
     assert f"it is on the overlay mount at {os.path.realpath(archives)}" in stderr
@@ -48883,7 +49225,7 @@ def test_recover_absent_agent_row_keeps_salvage_archives_only_where_they_outlive
         bind_directory(source, archives)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="bind")
     if storage == "administration":
         assert returncode == 3, stderr
         assert "cannot be shown to outlive the removal of a registration" in stderr
@@ -49035,7 +49377,9 @@ def test_recover_absent_agent_row_refuses_keeping_repositories_where_the_adminis
             container.symlink_to(storage, target_is_directory=True)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(
+        tmp_path, recover, mount="bind" if alias == "bind" else None
+    )
     assert returncode == 3, stderr
     assert "nothing was removed" in stderr
     assert_absent_agent_row_and_registration_stand(project, repository, record)
@@ -49110,11 +49454,13 @@ def test_recover_absent_agent_row_checks_borrowed_storage_again_once_the_reposit
         return identity
 
     def recover() -> int:
-        # Patched only in the child, whose mount namespace the mount is in.
+        # Patched only in the child, where the late alias is made.
         monkeypatch.setattr(wrkslots, "_retain_worktree_modules", retain_then_alias)
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(
+        tmp_path, recover, mount=None if late == "retained-link" else "bind"
+    )
     assert returncode == 3, stderr
     assert expected in stderr
     assert f"stay at {retained / 'modules'}" in stderr
@@ -49201,12 +49547,14 @@ def test_recover_absent_agent_row_refuses_a_retained_store_moved_once_the_reposi
         return identity
 
     def recover() -> int:
-        # Patched only in the child, whose mount namespace the mount is in.
+        # Patched only in the child, where the late alias is made.
         monkeypatch.setattr(wrkslots, "_retain_worktree_modules", retain_then_move)
         return run_absent_agent_recovery(project, record, apply=True)
 
     try:
-        returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+        returncode, stderr = run_in_private_mount_namespace(
+            tmp_path, recover, mount="bind" if alias == "bind-from-administration" else None
+        )
         assert returncode == 3, stderr
         if alias == "bind-from-administration":
             expected = (
@@ -49727,7 +50075,7 @@ def test_recover_absent_agent_row_refuses_a_rescue_remote_bound_from_the_adminis
             bind_directory(doomed / "objects", remote / "objects")
         return run_absent_agent_recovery(project, record, apply=True)
 
-    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover)
+    returncode, stderr = run_in_private_mount_namespace(tmp_path, recover, mount="bind")
     assert returncode == 3, stderr
     assert f"where {where[0]} is {where[1]} under another name" in stderr
     assert "a rescue ref there would preserve nothing" in stderr
