@@ -1,75 +1,105 @@
 /* ------------------------------------------------------- the Documents view --------- */
 /*
- * `documents-view-client`: the third view's list and reader, and the view selector's
- * tab row. The row hangs directly off the switch so tapping through reads as moving
- * between tabs: Voice | Channel | Documents, the landed view's cell lit (`#1078
- * bottom-bar-switcher`). It is a moment's signpost, never a cover over the list: the
- * selector takes it away 600ms after the last press, and says so on the switch.
+ * `documents-view-client`: the third view's list and reader, and the mode popup
+ * (`#3359 vibe-talk-mode-popup`). The lower-right button opens the modes as a vertical
+ * menu above itself, the current one checked, and the list stays until the reader
+ * chooses a row or puts it away — there's no timer on it any more, because a menu
+ * shouldn't vanish while somebody's deciding.
  */
 
-/* The three views as one horizontal row, off the switch's edge of the bar. */
+/* The modes as one vertical list, off the button's edge of the bar. */
 #control-bar {
   position: relative;
 }
-.view-cards {
+.mode-popup {
   position: absolute;
-  bottom: calc(100% + 6px);
-  /* Inside the viewport, right-aligned with the switch (polish on
+  bottom: calc(100% + 8px);
+  /* Inside the viewport, right-aligned with the button (polish on
      #1022 documents-view-client: on a phone the stack ran off the right edge). */
   right: 8px;
-  width: min(26rem, calc(100vw - 16px));
+  width: min(17rem, calc(100vw - 16px));
+  /* A short window — a split screen, a low desktop window — gets the neighbouring
+     popovers' cap rather than Voice clipped off the top: the panel stops at 60vh
+     and the rows scroll inside it, and the selector scrolls the focused row into
+     that panel when the arrows move. */
+  max-height: 60vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
   display: flex;
-  flex-direction: row;
-  gap: 4px;
+  flex-direction: column;
+  gap: 8px;
   z-index: var(--z-menu);
   /* Its own framed panel (`#1166 switcher-frame-panel`): opaque, bordered and
-     lifted off what it floats over, as the trays and the pace popover are. Bare,
-     the selected cell bled straight into the Talk button under it. */
-  padding: 6px;
+     lifted off what it floats over, as the trays and the pace popover are. */
+  padding: 8px;
   background: var(--dock);
   border: 1px solid var(--edge);
   border-radius: 12px;
   box-shadow: 0 0.5rem 1.5rem color-mix(in srgb, var(--shadow) 35%, transparent);
-  /* The frame itself takes no tap: the panel is taller than the bare row was, and
-     over the reader controls above the bar its padding ate the taps meant for
-     them (the pace and read browser walks). Only its cells are buttons. */
-  pointer-events: none;
 }
-/* With the bar in the header the row opens downward, as the trays do: upward there
+/* With the bar in the header the list opens downward, as the trays do: upward there
    would put it off the top of the screen. */
-#control-bar[data-placement="top"] .view-cards {
-  top: calc(100% + 6px);
+#control-bar[data-placement="top"] .mode-popup {
+  top: calc(100% + 8px);
   bottom: auto;
 }
-.view-cards[hidden] {
+.mode-popup[hidden] {
   display: none;
 }
-/* While a call can be hung up the row is a signpost only: it hangs over the pane's row, and
-   the way out of sound is never under it, even in the settle after a switch press. Choosing
-   a view from a cell remains where no call is live. */
-:root[data-call] .view-cards,
-:root[data-call] .view-card {
-  pointer-events: none;
-}
-.view-card {
-  pointer-events: auto;
-  flex: 1 1 0;
-  min-width: 0;
-  padding: 6px 4px;
-  font-size: 0.85em;
+/* One mode: a whole 48px target (UI rule R9, which clears the 44px floor), its check
+   column kept whether it's checked or not so the words line up down the list. The
+   popup covers the controls under it while it stands, a live call's included: the
+   reader opened it on purpose, and any tap outside puts it away. */
+.mode-option {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 48px;
+  /* The panel's own air stays around a row the keys scrolled into a short window. */
+  scroll-margin-block: 8px;
+  box-sizing: border-box;
+  padding: 0 12px;
   border: 1px solid var(--edge, currentColor);
   border-radius: 8px;
   background: var(--panel, Canvas);
   color: var(--ink, CanvasText);
   white-space: nowrap;
-  text-align: center;
   cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
 }
-/* The view the last press landed on. A tint over the cell's own ground with the
-   accent as its border and bar, and ordinary ink for its word (`#1166
-   switcher-frame-panel`): the solid accent fill it had was Talk's own blue, and
-   the two merged wherever the row floated over that button. */
-.view-card-current {
+.mode-check {
+  flex: none;
+  width: 20px;
+  text-align: center;
+  color: var(--accent, Highlight);
+  font-weight: 700;
+}
+.mode-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Why a row can't be chosen, in the row itself: Shell has no backend yet (`#2865`). */
+.mode-note {
+  flex: none;
+  color: var(--muted, CanvasText);
+  font-size: 0.8em;
+}
+.mode-option[aria-disabled="true"] {
+  color: var(--muted, CanvasText);
+  cursor: default;
+}
+/* The mode you're in. A tint over the row's own ground with the accent as its border
+   and bar, and ordinary ink for its word (`#1166 switcher-frame-panel`): a solid
+   accent fill is Talk's own blue, and the two merged wherever the list floats over
+   that button. The check says it too, so the state doesn't rest on colour alone. */
+.mode-option-current {
   background: color-mix(in srgb, var(--accent, Highlight) 22%, var(--panel, Canvas));
   border-color: var(--accent, Highlight);
   box-shadow:
@@ -78,7 +108,7 @@
   color: var(--ink, CanvasText);
   font-weight: 700;
 }
-.view-card:focus-visible {
+.mode-option:focus-visible {
   outline: 2px solid var(--accent, Highlight);
   outline-offset: 2px;
 }
@@ -349,7 +379,7 @@
   bottom: auto;
 }
 /* The Fetch since… prompt (`#1308 doc-fetch-since-prompt`): a framed card
-   above the bar's right end, in the popovers' dress (the tab row's opaque
+   above the bar's right end, in the popovers' dress (the mode popup's opaque
    dock ground, edge and lift). It used to be a plain row at the top of the
    list inside the scroller — off-screen wherever the list was scrolled to
    its newest end, so choosing the menu item visibly did nothing. Anchored

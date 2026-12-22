@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HTML, HTML_CODE, LINE_PX,
+import { cycleView, CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HTML, HTML_CODE, LINE_PX,
   PAGE_CODE, RUN_TAIL, SCRIPT, SCRIPT_CODE, THREADS_MAIN_STORAGE, TWO_COLUMN_QUERY, UI_STATE_KEY,
   assertCurrent, assertMarkupContains, backlog, brokenModule, brokenScript, brokenScriptEach,
   builtSince, cardIds, cardOf, cardPart, cardRow, cardsListed, cardsUp, chooseReadMode, cssBlock,
@@ -219,7 +219,7 @@ test("`#229 desktop-two-column`: the layout button is a toggle in the bar, offer
   const page = await threadPage();
   assert.equal(page.el("column-toggle").hidden, false, "not offered on a channel whose provider has threads");
   assert.equal(page.el("column-toggle").getAttribute("aria-pressed"), "false");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.el("column-toggle").hidden, true, "offered over the call's transcript");
   const flat = newPage();

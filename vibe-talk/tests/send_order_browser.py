@@ -413,7 +413,7 @@ def main() -> int:
                 page.goto(f"http://127.0.0.1:{port}/", wait_until="load")
                 browser_waits.sign_in(page, WRITE_TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
                 if not page.is_visible("#channel-compose-text"):
-                    page.click("#view-switch")
+                    browser_waits.cycle_view(page)
                 page.wait_for_selector("#channel-compose-text", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
                 page.evaluate(COUNTDOWN_RECORDER_JS)
 

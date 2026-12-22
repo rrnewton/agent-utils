@@ -315,25 +315,30 @@
     max-width: 14rem;
   }
 
-  /* `#1355 phone-bar-discuss-slot`: tighter phone spacing and a narrower switch word,
-     so the channel name keeps more than twice the picker's 2.75rem with the fixed
-     Discuss icon in the pack and nothing scrolling sideways. Phone only. */
+  /* `#1355 phone-bar-discuss-slot`, repriced by `#3359 vibe-talk-mode-popup`: the
+     channel name keeps more than twice the picker's 2.75rem with the fixed Discuss
+     icon in the pack and nothing scrolling sideways, and the mode button is one box
+     in every mode. The longest word needs the full 5.5rem floor on a phone too — the
+     narrower word this used to state let "Transcripts" grow the pill and squeeze the
+     channel name beside it — so the room comes from the bar's own spacing, its edge
+     padding and the pill's side padding, never from a 44px target. Phone only. */
   #control-bar {
-    gap: 0.2rem;
+    gap: 0.1rem;
   }
 
   #bar-pack {
-    gap: 0.2rem;
+    gap: 0.1rem;
   }
 
   #control-bar[data-placement="bottom"] {
-    padding: 0.1rem calc(0.4rem + env(safe-area-inset-right))
+    padding: 0.1rem calc(0.25rem + env(safe-area-inset-right))
       calc(0.35rem + env(safe-area-inset-bottom))
-      calc(0.4rem + env(safe-area-inset-left));
+      calc(0.25rem + env(safe-area-inset-left));
   }
 
-  .switch-word {
-    min-width: 4.25rem;
+  .switch {
+    padding-right: 0.1rem;
+    padding-left: 0.1rem;
   }
 
   #bar-pack > #discord-channel {

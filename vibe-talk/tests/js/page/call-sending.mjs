@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { CALL, CAPTURE_RESUME_MS, CHANNEL, CLEAR_ARMED_MS, DEFAULT_POST_PREFIX, HTML, HTML_CODE,
+import { cycleView, CALL, CAPTURE_RESUME_MS, CHANNEL, CLEAR_ARMED_MS, DEFAULT_POST_PREFIX, HTML, HTML_CODE,
   MINTED, OTHER_CHANNEL, PAGE_CODE, PAGE_ELEMENTS, RECORD_EPOCH, REDRAFT_WAIT_MS, REPLAY_PREAMBLE,
   PRESENT_CALL, SCRIPT, SEAM_DETAIL_MAX_WORDS, SEAM_DETAIL_MIN_WORDS, SETTINGS, SHIPPED_SYSTEM_PROMPT,
   SPOKEN_SETTLE_MS, TRANSCRIPT_PAGE_LIMIT, assistantSays, backFacts, boundaryLines, boundaryWords,
@@ -235,7 +235,7 @@ test("`#269 approval-card-inline`: the card is the next message under the transc
   assert.equal(card.nextSibling, page.el("channel-composer"), "the card is not just above the channel's box");
   assert.equal(card.getAttribute("data-place"), "channel");
   assert.equal(card.hidden, false);
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(card.parentNode, page.el("pane-voice"), "the card did not come back to the call");
 
@@ -1069,7 +1069,7 @@ const sentOpenButton = (page) => {
 
 test("`#580 open-in-chat-jump`: Open in channel on the call's view switches channel, lands in All lit on the message, and one Back returns to the call's view", async () => {
   const page = await sentElsewherePage();
-  const length = page.history.length;
+  const index = page.history.index;
   await sentOpenButton(page).click();
   await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
   assert.equal(page.tab(), "discord", "Open in channel did not open the channel's view");
@@ -1078,7 +1078,7 @@ test("`#580 open-in-chat-jump`: Open in channel on the call's view switches chan
   assert.equal(page.el("thread-heading").hidden, true, "All was asked for, and a thread was opened");
   assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the message was not lit");
   assert.doesNotMatch(statusText(page), /choose it in the channel picker/);
-  assert.equal(page.history.length - length, 1, "the jump did not push exactly one entry");
+  assert.equal(page.history.index - index, 1, "the jump did not push exactly one entry");
   assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" });
 
   await page.browserBack();
@@ -2639,7 +2639,7 @@ test("`#264 voice-send-approval`: a chat message read aloud cannot stand in for 
   const socket = await readBackDuringACall(page, { pending });
   // The owner does not answer the read-back; a chat message arrives and is relayed in full.
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "full");
@@ -2676,7 +2676,7 @@ test("`#264 voice-send-approval`: a chat message relayed between the read-back a
   const page = newPage();
   const socket = await readBackDuringACall(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "full");
@@ -2712,7 +2712,7 @@ test("`#264 voice-send-approval`: a text turn of the page's own ends the read-ba
   const page = newPage();
   const socket = await readBackDuringACall(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "full");
@@ -3028,7 +3028,7 @@ test("`#264 voice-send-approval`: a relayed chat message that asks its own quest
   const page = newPage();
   const socket = await readBackDuringACall(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "full");

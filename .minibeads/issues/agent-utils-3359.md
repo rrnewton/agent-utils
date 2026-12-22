@@ -1,0 +1,104 @@
+---
+title: 'vibe-talk-mode-popup: the lower-right button opens a checked list of modes instead of cycling'
+status: open
+priority: 0
+issue_type: feature
+assignee: mu-debloat
+labels:
+- vibe-talk
+- owner-ui
+created_at: 2026-12-22T11:18:54+00:00
+updated_at: 2026-12-22T11:18:54+00:00
+---
+
+# Description
+
+[galaxy-preview mu-debloat] The owner asked for this at priority 0. The
+lower-right button cycles Voice, Channel and Documents today, and the
+horizontal tab row it flashes (`#1078 bottom-bar-switcher`) only explains
+where the press already took you. That made each press a commitment
+before it was a choice, and Transcripts wasn't in the rotation at all
+because it lives in the channel's thread picker. The button now opens
+a vertical popup above itself, with a check beside the mode you're in,
+and nothing changes until you pick a row.
+
+The list is Voice, Channel, Documents and Transcripts, plus Shell
+standing disabled on a write-scope page. Shell has no backend yet
+(`#2865 vibe-talk-shell-terminal-view` is an approved plan, not a
+started one), so the row says it isn't available rather than pretending
+to open something. A read-scope page doesn't see the row at all, which
+is the standing rule from that plan: a read token never learns a shell
+exists. Transcripts joins the top level properly here, since its index
+is cross-channel and was only in the thread picker by accident of
+where it was built; the picker entry stays, and both ways in keep the
+button's word in step.
+
+# Design
+
+The popup is a real menu, not a signpost with a timer. It carries
+`role="menu"` and checked `menuitemradio` rows of at least 48px
+(UI rule R9, which clears the 44px floor), it opens with the focus on
+the current mode, and arrows, Home, End, Enter and Space work the way
+a menu's keys should. Escape and the back gesture close the popup
+alone, because it's a menu level like the others. A tap outside, a
+second press, Tab, or a view chord dismisses it too, and none of those
+change the mode. The 600ms settle goes away with the tab row, since a
+menu the reader opened shouldn't vanish while they're deciding.
+
+Choosing a mode runs the same entry work the cycle ran, through
+`chooseMajorView`. Entering the channel re-reads it, leaving it stops
+the poll, and Documents follows its deep link. Transcripts enters the
+channel pane first and then opens its view, while every other choice
+closes Transcripts, so Channel always means the channel and never the
+overlay that happened to be up underneath. Direct Back jumps still use
+`showView` and keep their old behaviour.
+
+Chords and deep links keep working, and Ctrl+7 (Cmd+7 on a Mac) joins
+them for Transcripts, since Ctrl+6 is reserved for Shell and 8 already
+toggles Discuss. The selector dismisses the popup before a chord acts,
+so a chord never chooses a view underneath an open list. Existing
+channel places and `?v=docs` weren't touched, and I deliberately
+didn't invent `?v=transcripts` here: the address still names a channel
+place, so a half-wired link would be overwritten by the next sync.
+That link wants its own change through visits and places.
+
+Transcripts is a history level over the channel's place as well, because
+a top-level mode can't be something Back looks through. One gesture,
+Escape, or the place key leaves Transcripts and finds the thread, list or
+reply it opened over still there; forward doesn't walk the channel
+underneath it. The button is one box in every mode on a phone too, with
+the bar's spacing paying for the longest word rather than the channel
+name, and a short window caps the popup and scrolls it instead of
+clipping the top rows.
+
+One trade is accepted knowingly. The old tab row took no pointer events
+during a live call, so the way out of sound was never under it; the menu
+does take them, and on a 412px phone it covers most of the hang-up and
+Talk columns while it stands. The reader opened the menu on purpose, a
+tap on the exposed edge still puts it away, and making a menu
+tap-through would be worse than the cover. If the owner dislikes it in
+use, that's a new issue with a smaller panel in it, not a reason to hold
+this one.
+
+The test migration is the bulk of the diff, even though it isn't the
+point. Around 250 page and browser tests pressed the switch to cycle,
+and each of those presses carried an intent worth keeping exactly.
+Two shared helpers now open the popup and choose the next mode in the
+old rotation, or choose a named mode where a walk says which one it
+wants. Tests that asserted the cycle itself, the tab row, or the
+toggle semantics were rewritten to the popup contract instead.
+
+# Acceptance Criteria
+
+- Pressing the lower-right button changes no pane, no mode and no read
+  until a row is chosen; the popup stands vertically above the button
+  with exactly one checked row.
+- Rows are at least 44px tall in a real browser, Transcripts can be
+  entered and left through the popup, and dismissal by outside tap,
+  second press, Escape, Back and Tab each leave the mode alone. Space on
+  a row chooses it, the disabled Shell row still navigates, a short
+  window scrolls the panel, and Back over a thread closes the popup and
+  then Transcripts before the thread.
+- Shell is disabled with no backend behind it, absent on read scope,
+  and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
+  still land where they should.

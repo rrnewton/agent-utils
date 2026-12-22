@@ -215,8 +215,8 @@ export interface KeyboardCompositionDependencies<
   writeClipboardText(text: string): Promise<boolean>;
   // Views, filters and channels.
   closeSettings(): void;
-  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
-  showMajorView(view: "voice" | "discord" | "docs"): void;
+  /** Show the major view `view` — the call's, the channel's, Documents or Transcripts (`chooseMajorView`). */
+  showMajorView(view: "voice" | "discord" | "docs" | "transcripts"): void;
   chooseView(which: "main" | "flat" | "threads" | "columns"): void;
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
@@ -371,6 +371,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly voiceFromKeyboard: ViewKeys["voiceFromKeyboard"];
   readonly viewFromKeyboard: ViewKeys["viewFromKeyboard"];
   readonly docsFromKeyboard: ViewKeys["docsFromKeyboard"];
+  readonly transcriptsFromKeyboard: ViewKeys["transcriptsFromKeyboard"];
   readonly readModeFromKeyboard: ViewKeys["readModeFromKeyboard"];
   readonly filterFromKeyboard: ViewKeys["filterFromKeyboard"];
   readonly undoFromKeyboard: ViewKeys["undoFromKeyboard"];
@@ -739,7 +740,7 @@ export function createKeyboardComposition<
     currentChannelId: () => deps.currentChannelId(),
     undoBookmarkRemoval: () => deps.undoBookmarkRemoval(),
   });
-  const { voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
+  const { voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, transcriptsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
 
   const writeKeys = createWriteKeys<KeyPane, Column>({
     byId: (id) => deps.el(id),
@@ -800,6 +801,8 @@ export function createKeyboardComposition<
     selectionView: () => deps.selectionView(),
     sideShowsCards: () => deps.inSide() && deps.sideColumn().mode === "list",
     leaveThread: () => leaveThread(),
+    transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
+    closeTranscripts: () => { if (deps.closeTranscripts) deps.closeTranscripts(); },
     keyContext: (target) => keyContext(target),
     selectRow: (pane, row, bring) => selectRow(pane, row, bring),
     settleFocus: () => settleFocus(),
@@ -866,6 +869,7 @@ export function createKeyboardComposition<
     viewFromKeyboard: (view, repeat) => viewFromKeyboard(view, repeat ?? false),
     voiceFromKeyboard: (repeat) => voiceFromKeyboard(repeat ?? false),
     docsFromKeyboard: (repeat) => docsFromKeyboard(repeat ?? false),
+    transcriptsFromKeyboard: (repeat) => transcriptsFromKeyboard(repeat ?? false),
     readModeFromKeyboard: () => readModeFromKeyboard(),
     filterFromKeyboard: (name) => filterFromKeyboard(name),
     undoFromKeyboard: () => undoFromKeyboard(),
@@ -963,7 +967,7 @@ export function createKeyboardComposition<
     openFromKeyboard, pressRowButton, threadFromKeyboard, leaveThread, threadOutFromKeyboard, columnFromKeyboard,
     replyFromKeyboard, menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard,
     highlightCopy, COPY_REFUSED, selectedText, channelOnScreen, viewKeys,
-    voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
+    voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, transcriptsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
     writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
     screenKeys, searchFromKeyboard, searchFromAnywhere, gotoMessageFromKeyboard, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
     KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,

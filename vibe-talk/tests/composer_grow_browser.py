@@ -323,8 +323,8 @@ def resting(found: Json, rest: Json, where: str) -> None:
 def sign_in(page: Page, url: str) -> None:
     page.goto(url, wait_until="load")
     browser_waits.sign_in_if_asked(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
-    if page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
-        page.click("#view-switch")
+    if page.evaluate("() => document.getElementById('view-switch').getAttribute('data-mode')") == "voice":
+        browser_waits.cycle_view(page)
     page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
 
 
@@ -519,11 +519,11 @@ def space_from_up_the_list(desk: Desk) -> None:
 
 def call_tick_after_paste(desk: Desk) -> None:
     """`tick_after_paste` in the call's box, on the call's view."""
-    desk.page.click("#view-switch")
-    desk.page.click("#view-switch")
+    browser_waits.cycle_view(desk.page)
+    browser_waits.cycle_view(desk.page)
     desk.page.wait_for_selector(f"#{VOICE_PARTS[1]}", state="visible", timeout=10_000)
     tick_after_paste(desk, VOICE_PARTS, TEN)
-    desk.page.click("#view-switch")
+    browser_waits.cycle_view(desk.page)
     desk.page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
 
 
@@ -554,8 +554,8 @@ def call_box_with_recap(desk: Desk) -> None:
     """The call's box with its recap line shown above it: the line across the composer, Grow left of Send on its row."""
     page = desk.page
     where = f"{desk.label}, the call's box under its recap line"
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector(f"#{VOICE_PARTS[1]}", state="visible", timeout=10_000)
     # What `renderCallRecap` draws once the voice service has taken a recap; no call is needed to lay it out.
     page.evaluate("""() => {
@@ -592,7 +592,7 @@ def call_box_with_recap(desk: Desk) -> None:
       line.removeAttribute('data-recap');
       line.hidden = true;
     }""")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     page.wait_for_selector(FIRST_ROW, state="visible", timeout=10_000)
     desk.notes.append(f"{desk.label}: the call's recap line spanned its composer above the box, Grow left of Send on "
                       "Send's row")

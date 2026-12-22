@@ -1,61 +1,39 @@
-// The three-way view selector for the main screen's switch (`#view-switch`): the button names the
-// view being shown, a press cycles Voice -> Channel -> Documents -> Voice, and a horizontal row
-// of three cells in `#view-cards` (Voice | Channel | Documents, `#1078 bottom-bar-switcher`)
-// shows the rotation as tabs while the reader taps through, the landed view's cell highlighted.
-// Each cell also chooses its view directly. The row takes itself away shortly after the last
-// press (see `VIEW_CARDS_SETTLE_MS`). Construction performs no effects: no element is looked up,
-// no listener is added and no timer is started until `sync`, `cycle`, `toggleCards` or `mount` is called.
+// The mode popup for the main screen's lower-right button (`#view-switch`, `#3359
+// vibe-talk-mode-popup`): the button names the mode being shown, and a press opens a vertical
+// menu above it — Voice, Channel, Documents and Transcripts, with a check beside the current
+// one — instead of cycling to the next view the way `#1078 bottom-bar-switcher` did. Nothing
+// changes until a row is chosen. Shell stands in the list disabled where the page may know
+// about it, because `#2865 vibe-talk-shell-terminal-view` has a plan and no backend yet.
+// Construction performs no effects: no element is looked up and no listener is added until
+// `sync`, `togglePopup` or `mount` is called.
 
 import { createListening } from "../dom/index.ts";
 import type { Listening } from "../dom/index.ts";
 
-/** The three views the switch rotates through. */
-export type DocViewName = "voice" | "discord" | "docs";
+/** The modes a reader can choose. Shell isn't one until it has a backend (`#2865`). */
+export type ModeName = "voice" | "discord" | "docs" | "transcripts";
 
-/** The views in rotation order: Voice, then Channel, then Documents, then Voice again. */
-export const VIEW_ORDER: readonly DocViewName[] = Object.freeze(["voice", "discord", "docs"]);
+/** The modes in the popup's order, top to bottom. */
+export const MODE_ORDER: readonly ModeName[] = Object.freeze(["voice", "discord", "docs", "transcripts"]);
 
-/** The word shown for each view: on the switch for the current view, and on a cell for each. */
-export const VIEW_LABELS: Readonly<Record<DocViewName, string>> = Object.freeze({
+/** The word shown for each mode: on the button for the current one, and on a row for each. */
+export const MODE_LABELS: Readonly<Record<ModeName, string>> = Object.freeze({
   voice: "Voice",
   discord: "Channel",
   docs: "Documents",
+  transcripts: "Transcripts",
 });
-
-/**
- * How long the tab row stays up after the last press, in ms: the delay the stacked cards had,
- * kept. It used to be a stylesheet animation from the first show, which neither restarted on a
- * further press (so the row could vanish mid-tap-through) nor told the switch's `aria-expanded`
- * that the row had gone; the selector times it from the last press instead, and hiding says so.
- */
-export const VIEW_CARDS_SETTLE_MS = 600;
-
-/** The view after `current` in the rotation: voice -> discord -> docs -> voice. */
-export function nextView(current: DocViewName): DocViewName {
-  const index = VIEW_ORDER.indexOf(current);
-  return VIEW_ORDER[(index + 1) % VIEW_ORDER.length] ?? "voice";
-}
-
-/**
- * The two views that are not `current`, in the order they come next when rotating: for Voice,
- * Channel then Documents; and so on around the rotation. Kept for callers that name what comes
- * next; the tab row itself shows all three views in `VIEW_ORDER`.
- */
-export function otherViews(current: DocViewName): [DocViewName, DocViewName] {
-  const next = nextView(current);
-  return [next, nextView(next)];
-}
 
 /** What the selector needs from the page. */
 export interface ViewSelectorDependencies {
-  /** An element of the page by id: `view-switch`, `view-switch-label` and `view-cards`. */
+  /** An element of the page by id: `view-switch`, `view-switch-label` and `mode-popup`. */
   byId(id: string): HTMLElement;
-  /** The view being shown now. */
-  current(): DocViewName;
-  /** Settle the kept UI state before a view switch (`uiState.settle`). */
+  /** The mode being shown now, Transcripts included where its view is up. */
+  current(): ModeName;
+  /** Settle the kept UI state before a mode change (`uiState.settle`). */
   settleUiState(): void;
-  /** Show `view`, the page's own view switch (`showView`). */
-  showView(view: DocViewName): void;
+  /** Show a pane, the page's own view switch (`showView`). Transcripts stands in the channel's. */
+  showView(view: "voice" | "discord" | "docs"): void;
   /** Read the channel just entered (`readEnteredChannel`). */
   readEnteredChannel(restored: boolean): unknown;
   /** Whether the view's scroll place was restored (`viewScroll.restored`). */
@@ -64,42 +42,50 @@ export interface ViewSelectorDependencies {
   stopDiscordPolling(): void;
   /** Show the Documents view, opening `key` where one is named (`documentsView.show`). */
   showDocuments(key?: string): Promise<void>;
+  /** Open the Transcripts view over the channel pane (`openTranscripts`). Unwired, it isn't offered work. */
+  openTranscripts?(): void;
+  /** Leave the Transcripts view (`closeTranscripts`), as every other mode choice does. */
+  closeTranscripts?(): void;
+  /**
+   * Whether this page may know a shell exists: a write-scope page only (`#2865`, whose rule is
+   * that a read-scope page never shows the Shell view). Unwired or unknown, the row stays away.
+   */
+  shellOffered?(): boolean;
+  /** The popup opened or closed: the page syncs its back levels, where the popup is a menu. */
+  onPopupChange?(): void;
+  /** Give the focus to the list on screen after a choice the pane didn't change for. */
+  settleFocus?(): void;
   /** The address's query part (`window.location.search`). */
   locationSearch(): string;
   /** The document its document-level listeners go on, or null where there is none. */
   documentTarget(): EventTarget | null;
-  /** Arm the settle timer; the page's own timers where given, the platform's otherwise. */
-  setTimer?(run: () => void, ms: number): unknown;
-  /** Forget a settle timer armed by `setTimer`. */
-  clearTimer?(handle: unknown): void;
-  /** The settle delay in ms; `VIEW_CARDS_SETTLE_MS` where not given. */
-  settleMs?: number;
 }
 
-/** The view selector, once created. */
+/** The mode selector, once created. */
 export interface ViewSelector {
   /**
-   * Draw the selector for `current()`: the switch's word, title and accessible state, and the
-   * three tab cells with the current view's marked. The row is hidden unless it has been shown
-   * (see `cycle` and `toggleCards`). The first call also wires the cells' clicks.
+   * Draw the selector for `current()`: the button's word, mode, title and accessible state, and
+   * the popup's rows with the current mode checked. The popup is hidden unless it has been
+   * opened (see `togglePopup`).
    */
   sync(): void;
-  /** Choose the next view in the rotation, show the tab row, and restart its settle. */
-  cycle(): void;
-  /** Show the tab row if it is hidden (restarting its settle), and hide it if it is shown. */
-  toggleCards(): void;
-  /** Hide the tab row and forget its settle (the page calls this once it has been seen). */
-  hideCards(): void;
+  /** Open the popup with the focus on the current mode, or close it. The mode doesn't change. */
+  togglePopup(): void;
+  /** Close the popup, choosing nothing. */
+  hidePopup(): void;
+  /** Whether the popup is up, as the page's back levels read it. */
+  popupOpen(): boolean;
   /**
-   * Wire the document-level listeners: any key or tap away from the switch puts the tab
-   * cards away. Ctrl/Cmd+5 and +9 choose Documents from the keymap, not from here, so the
-   * list of keys and the hover hints read the same binding dispatch does. Idempotent.
+   * Wire the document-level listeners: a tap away from the button and its popup puts the popup
+   * away, and so does a key the popup doesn't answer itself, view chords included — a chord
+   * must never choose a view underneath an open list. Escape and Back are the page's, through
+   * its menu levels. Idempotent.
    */
   mount(): void;
-  /** Take down every listener and timer the selector added. */
+  /** Take down every listener the selector added. */
   unmount(): void;
-  /** Show major view `view`, with each view's entry work. */
-  chooseMajorView(view: DocViewName): void;
+  /** Show mode `view`, with each mode's entry work. */
+  chooseMajorView(view: ModeName): void;
   /** One `?name=value` of the address, decoded; null when absent. */
   documentsQueryValue(name: string): string | null;
   /** The document key `?v=docs&d=KEY` names, or undefined for the list. */
@@ -134,134 +120,210 @@ function appendChild(parent: HTMLElement, child: HTMLElement): void {
   if (typeof parent.append === "function") parent.append(child);
 }
 
-/** Create the view selector. No effects happen here; they wait for an explicit call. */
+/** Whether `event` landed on the button or in its popup, walked up by parent and id. */
+function onSelector(event: { target?: unknown }): boolean {
+  let node = event.target as { id?: unknown; parentNode?: unknown } | null;
+  while (node !== null && typeof node === "object") {
+    if (node.id === "mode-popup" || node.id === "view-switch") return true;
+    node = (node.parentNode as { id?: unknown; parentNode?: unknown } | null) ?? null;
+  }
+  return false;
+}
+
+/** Create the mode selector. No effects happen here; they wait for an explicit call. */
 export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector {
   let mounted = false;
-  let cardsShown = false;
+  let shown = false;
   let listening: Listening | null = null;
-  let settle: unknown = null;
-
-  const setTimer = deps.setTimer ?? ((run: () => void, ms: number): unknown => setTimeout(run, ms));
-  const clearTimer = deps.clearTimer ?? ((handle: unknown): void => {
-    clearTimeout(handle as ReturnType<typeof setTimeout>);
-  });
-  const settleMs = deps.settleMs ?? VIEW_CARDS_SETTLE_MS;
 
   const ensureListening = (): Listening => {
     if (!listening) listening = createListening();
     return listening;
   };
 
-  /** Forget the settle, if one is armed. */
-  function clearSettle(): void {
-    if (settle === null) return;
-    clearTimer(settle);
-    settle = null;
+  /** The rows a reader can land on, as last drawn: the enabled ones, in order. */
+  let rows: HTMLElement[] = [];
+
+  function focusRow(row: HTMLElement | undefined): void {
+    if (!row || typeof row.focus !== "function") return;
+    row.focus({ preventScroll: true });
+    // A short window caps the popup and scrolls it inside (`21-documents.css`), so the
+    // focused row is brought into that scroll itself: `preventScroll` alone kept the
+    // page still and left Home and End landing on rows clipped out of the panel.
+    if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: "nearest" });
   }
 
-  /** (Re)arm the settle from now: the row goes `settleMs` after the last press that showed it. */
-  function armSettle(): void {
-    clearSettle();
-    settle = setTimer(() => {
-      settle = null;
-      hideCards();
-    }, settleMs);
-  }
-
-  function cycle(): void {
-    chooseMajorView(nextView(deps.current()));
-    cardsShown = true;
-    sync();
-    armSettle();
+  /** The row holding the focus inside the popup, by its view; null where the focus is elsewhere. */
+  function standingView(): string | null {
+    const button = deps.byId("view-switch");
+    const doc = button.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+    const active = doc?.activeElement;
+    const container = deps.byId("mode-popup");
+    return active && [...(container.children ?? [])].includes(active as Element)
+      ? ((active as HTMLElement).getAttribute?.("data-view") ?? null)
+      : null;
   }
 
   function sync(): void {
     const current = deps.current();
-    const label = VIEW_LABELS[current];
+    const label = MODE_LABELS[current];
     const button = deps.byId("view-switch");
 
     const labelElement = deps.byId("view-switch-label");
     labelElement.textContent = label;
 
-    const title = `Showing ${label}. Press to show ${VIEW_LABELS[nextView(current)]}.`;
+    // A menu button, not a toggle: the old `aria-pressed` said whether Voice was up, and a
+    // press doesn't press anything now. `data-mode` carries that fact for the stylesheet's
+    // lit Voice (`#845 voice-toggle-colours`), and the name says the mode outright.
+    const title = `Mode: ${label}. Press to choose another.`;
     button.title = title;
     setAttributeIfPresent(button, "title", title);
-    // The accessible name stays "Voice view" in every view, as the two-way switch kept it:
-    // a name that changed with the view would hear "Channel, not pressed" as the channel off.
-    setAttributeIfPresent(button, "aria-expanded", String(cardsShown));
-    setAttributeIfPresent(button, "aria-controls", "view-cards");
+    setAttributeIfPresent(button, "aria-label", `Mode: ${label}`);
+    setAttributeIfPresent(button, "aria-haspopup", "menu");
+    removeAttributeIfPresent(button, "aria-pressed");
+    setAttributeIfPresent(button, "data-mode", current);
+    if (button.dataset) button.dataset.mode = current;
+    setAttributeIfPresent(button, "aria-expanded", String(shown));
+    setAttributeIfPresent(button, "aria-controls", "mode-popup");
 
-    // The button's own press is the page's (`pressViewSwitch` in voice.js, wired by
-    // the reply-box mount after `#624` batch 78); it calls `cycle()`. Wiring it here
-    // too would cycle twice per press, so only the cells are wired here.
+    // The button's own press is the page's (`pressViewSwitch`, wired by the reply-box mount
+    // after `#624` batch 78); it calls `togglePopup()`. Wiring it here too would open and
+    // close the popup in one press, so only the rows are wired here.
     const { listen } = ensureListening();
 
-    const container = deps.byId("view-cards");
-    container.hidden = !cardsShown;
-    clearChildren(container);
-
+    const container = deps.byId("mode-popup");
     const doc = button.ownerDocument ?? (typeof document !== "undefined" ? document : null);
+    // A redraw while the list stands — a client-config answer landing with another
+    // scope is the one that matters — replaces the focused row, which would drop the
+    // focus on nothing. Remember the row that held it, and give it back below.
+    const standing = shown ? standingView() : null;
+    container.hidden = !shown;
+    clearChildren(container);
+    rows = [];
+
     if (!doc) return;
 
-    for (const view of VIEW_ORDER) {
-      // A cell, not a <button>: the bar's own buttons are counted and laid out as the
-      // dock's controls, and these three are a pop-up over it, not members of it.
-      const card = doc.createElement("div");
-      card.className = "view-card";
-      if (typeof card.classList?.add === "function") card.classList.add("view-card");
-      setAttributeIfPresent(card, "role", "button");
-      // Not a tab stop: the dock's tab walk is the bar's own, and the switch itself
-      // (plus Ctrl+5) is the keyboard's way here. The cell stays click- and
-      // programmatic-focus-reachable.
-      setAttributeIfPresent(card, "tabindex", "-1");
-      setAttributeIfPresent(card, "data-view", view);
-      if (card.dataset) card.dataset.view = view;
-      const cardLabel = VIEW_LABELS[view];
-      card.textContent = cardLabel;
-      const isCurrent = view === current;
-      if (isCurrent) {
-        if (typeof card.classList?.add === "function") card.classList.add("view-card-current");
-        else card.className = `${card.className} view-card-current`.trim();
-        setAttributeIfPresent(card, "aria-current", "true");
-        setAttributeIfPresent(card, "title", `Showing ${cardLabel}`);
-        setAttributeIfPresent(card, "aria-label", `Showing ${cardLabel}`);
-      } else {
-        removeAttributeIfPresent(card, "aria-current");
-        setAttributeIfPresent(card, "title", `Show ${cardLabel}`);
-        setAttributeIfPresent(card, "aria-label", `Show ${cardLabel}`);
+    const part = (className: string, text: string, hidden = false): HTMLElement => {
+      const span = doc.createElement("span");
+      span.className = className;
+      if (typeof span.classList?.add === "function") span.classList.add(className);
+      if (hidden) setAttributeIfPresent(span, "aria-hidden", "true");
+      span.textContent = text;
+      return span;
+    };
+
+    const drawRow = (view: string, words: string, pick: (() => void) | null, note = ""): HTMLElement => {
+      // A row, not a <button>: the bar's own buttons are counted and laid out as the dock's
+      // controls, and these are a menu over it, not members of it.
+      const row = doc.createElement("div");
+      row.className = "mode-option";
+      if (typeof row.classList?.add === "function") row.classList.add("mode-option");
+      setAttributeIfPresent(row, "role", "menuitemradio");
+      // One tab stop for the button; the menu's own arrows move inside it, as a menu's should.
+      setAttributeIfPresent(row, "tabindex", "-1");
+      setAttributeIfPresent(row, "data-view", view);
+      if (row.dataset) row.dataset.view = view;
+      const checked = view === current;
+      setAttributeIfPresent(row, "aria-checked", String(checked));
+      if (checked) {
+        if (typeof row.classList?.add === "function") row.classList.add("mode-option-current");
+        else row.className = `${row.className} mode-option-current`.trim();
       }
+      if (pick === null) setAttributeIfPresent(row, "aria-disabled", "true");
+      // The check keeps its column on every row, checked or not, so the words line up.
+      appendChild(row, part("mode-check", checked ? "✓" : "", true));
+      appendChild(row, part("mode-label", words));
+      if (note) appendChild(row, part("mode-note", note));
+      if (pick !== null) listen(row, "click", () => pick());
+      // Every row navigates, the disabled one included: a click can focus Shell, and
+      // the arrows, Home, End and Tab have to work from where the reader then stands.
+      // Only activation is gated, in `rowKey`.
+      listen(row, "keydown", (event: KeyboardEvent) => rowKey(event, row, pick));
+      appendChild(container, row);
+      return row;
+    };
+
+    for (const view of MODE_ORDER) {
       const pick = (): void => {
-        // The current cell only dismisses: choosing the view already up is no choice.
-        if (!isCurrent) chooseMajorView(view);
-        hideCards();
+        hidePopup();
+        // The current row only dismisses: choosing the mode already up is no choice, and
+        // re-entering it would re-read the channel or reopen a day for nothing.
+        if (view !== current) chooseMajorView(view);
+        // `showView` settles the focus where the pane changed. Transcripts and the channel
+        // share a pane, so a choice between them would otherwise leave the focus on a row
+        // the popup just hid.
+        deps.settleFocus?.();
       };
-      listen(card, "click", () => pick());
-      listen(card, "keydown", (event: KeyboardEvent) => {
-        if (event.key === "Enter" || event.key === " ") {
-          event.preventDefault();
-          pick();
-        }
-      });
-      appendChild(container, card);
+      rows.push(drawRow(view, MODE_LABELS[view], pick));
     }
-    container.hidden = !cardsShown;
+    if (deps.shellOffered?.()) {
+      // `#2865`: planned, with no backend behind it. The row is honest about that rather
+      // than absent, so the list the owner asked for is the list that stands — and it
+      // can't be chosen until a server fact says otherwise. The arrows from a choosable
+      // row wrap past it, while a reader a click landed on it can still key away.
+      drawRow("shell", "Shell", null, "Not available yet");
+    }
+    container.hidden = !shown;
+    if (standing) {
+      // The same row where it's still one a reader can land on; the current row where
+      // it isn't, as when the scope that offered Shell is the thing that changed.
+      focusRow(([...(container.children ?? [])] as HTMLElement[])
+        .find((row) => row.getAttribute?.("data-view") === standing)
+        ?? rows[MODE_ORDER.indexOf(current)] ?? rows[0]);
+    }
   }
 
-  function toggleCards(): void {
-    if (cardsShown) {
-      hideCards();
+  /**
+   * A key on a row: the menu's own, refused so the page doesn't also act on it. The
+   * disabled row navigates as the rest do — down wraps to the first choosable row and
+   * up goes to the last, since it stands after them all — and only choosing it is
+   * refused, quietly, with the list left standing as a tap on it leaves it.
+   */
+  function rowKey(event: KeyboardEvent, row: HTMLElement, pick: (() => void) | null): void {
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    const at = rows.indexOf(row);
+    const move = (to: number): void => {
+      event.preventDefault();
+      focusRow(rows[(to + rows.length) % rows.length]);
+    };
+    if (event.key === "ArrowDown") move(at < 0 ? 0 : at + 1);
+    else if (event.key === "ArrowUp") move(at < 0 ? rows.length - 1 : at - 1);
+    else if (event.key === "Home") move(0);
+    else if (event.key === "End") move(rows.length - 1);
+    else if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      pick?.();
+    } else if (event.key === "Tab") {
+      // Tab leaves the menu, as it should: close it, stand on the button, and let the
+      // browser's own Tab move on from there.
+      hidePopup();
+      focusRow(deps.byId("view-switch"));
+    }
+  }
+
+  function togglePopup(): void {
+    if (shown) {
+      hidePopup();
       return;
     }
-    cardsShown = true;
+    shown = true;
     sync();
-    armSettle();
+    deps.onPopupChange?.();
+    focusRow(rows[MODE_ORDER.indexOf(deps.current())] ?? rows[0]);
   }
 
-  function hideCards(): void {
-    clearSettle();
-    if (!cardsShown) return;
-    cardsShown = false;
+  function hidePopup(): void {
+    if (!shown) return;
+    // The redraw replaces every row, so a focus inside the popup would land on
+    // nothing — a chord that chooses nowhere new (Ctrl+0 on Voice) or no binding
+    // at all (Ctrl+6) left the reader on the body. Where the focus stood inside,
+    // it goes back to the button; a choice or a chord that does act settles the
+    // focus on its own list from there, and a focus elsewhere isn't touched.
+    const standing = standingView();
+    shown = false;
     sync();
+    if (standing) focusRow(deps.byId("view-switch"));
+    deps.onPopupChange?.();
   }
 
   function mount(): void {
@@ -270,36 +332,53 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     if (!target) return;
     mounted = true;
     const { listen } = ensureListening();
-    // Ctrl+5 and Ctrl+9 (Cmd on a Mac) choose Documents from the keymap (`docsFromKeyboard`),
-    // beside Ctrl+0 for the call's view: one binding source for dispatch, the list of keys
-    // and the hover hints (`#2107 vibe-talk-shortcut-hover-hints`).
-    // Keys are the reader at work (reading, stepping): put the cards away at once.
-    listen(target, "keydown", () => hideCards(), { capture: true });
-    // A tap anywhere but the switch or its cards puts the cards away at once.
+    // The view chords are the keymap's (`#2107 vibe-talk-shortcut-hover-hints`), so the
+    // selector never takes a key here; it only gets out of the way first. A chord, or any
+    // key landing outside the popup, dismisses it in the capture phase, before dispatch.
+    // Escape stays the page's, which closes the popup through its menu levels and puts the
+    // focus back on the button.
+    listen(target, "keydown", (event: KeyboardEvent) => {
+      if (!shown || event.key === "Escape") return;
+      if (event.ctrlKey || event.metaKey || !onSelector(event)) hidePopup();
+    }, { capture: true });
+    // A tap anywhere but the button or its popup puts the popup away, and the tap itself
+    // still lands where it was aimed.
     listen(target, "pointerdown", (event: PointerEvent) => {
-      const hit = event.target as { closest?: (selector: string) => unknown } | null;
-      if (hit && typeof hit.closest === "function" && (hit.closest("#view-cards") || hit.closest("#view-switch"))) return;
-      hideCards();
+      if (shown && !onSelector(event)) hidePopup();
     }, { capture: true });
   }
 
   function unmount(): void {
     mounted = false;
-    clearSettle();
     if (listening) listening.unmount();
     listening = null;
   }
 
-  /** Show major view `view` (voice/discord/docs), with each view's entry work. */
-  function chooseMajorView(view: DocViewName): void {
+  /** Show mode `view`, with each mode's entry work. */
+  function chooseMajorView(view: ModeName): void {
     deps.settleUiState();
-    deps.showView(view);
-    if (view === "discord") {
-      deps.readEnteredChannel(deps.restored());
+    if (view === "transcripts") {
+      // Its view stands in the channel pane (`#1608`), so the pane comes up first, with the
+      // channel's entry read and poll, and the overlay opens over a channel that's current.
+      const now = deps.current();
+      if (now !== "discord" && now !== "transcripts") {
+        deps.showView("discord");
+        deps.readEnteredChannel(deps.restored());
+      }
+      deps.openTranscripts?.();
+      sync();
       return;
     }
-    deps.stopDiscordPolling();
-    if (view === "docs") void deps.showDocuments(documentsDeepLinkKey());
+    // Channel means the channel, and Voice or Documents leaving Transcripts up underneath
+    // would bring the overlay back on a later return the reader didn't ask for.
+    deps.closeTranscripts?.();
+    deps.showView(view);
+    if (view === "discord") deps.readEnteredChannel(deps.restored());
+    else {
+      deps.stopDiscordPolling();
+      if (view === "docs") void deps.showDocuments(documentsDeepLinkKey());
+    }
+    sync();
   }
 
   /** One `?name=value` of the address, decoded; null when absent. */
@@ -321,5 +400,8 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     if (documentsQueryValue("v") !== "docs") return undefined;
     return documentsQueryValue("d") || undefined;
   }
-  return { sync, cycle, toggleCards, hideCards, unmount, mount, chooseMajorView, documentsQueryValue, documentsDeepLinkKey };
+  return {
+    sync, togglePopup, hidePopup, popupOpen: () => shown, unmount, mount,
+    chooseMajorView, documentsQueryValue, documentsDeepLinkKey,
+  };
 }

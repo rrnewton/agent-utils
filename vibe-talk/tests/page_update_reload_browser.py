@@ -96,11 +96,11 @@ def walk(page: Page, base: str, label: str, doc_key: str) -> None:
     # `#1781`: a token-seeded first run meets the Welcome; dismiss it, then to the call view.
     browser_waits.enter_main(page, browser_waits.SetupWatch(page))
     page.wait_for_selector("#screen-main:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#pane-voice:not([hidden])", timeout=20_000)
     assert_bar(page, f"{label} call view", pane=True)
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#pane-discord:not([hidden])", timeout=20_000)
     assert_bar(page, f"{label} channel before the chip", pane=True)
     # Shown as a timeline read would show it (see the docstring), then

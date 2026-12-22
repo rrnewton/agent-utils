@@ -33,7 +33,8 @@ function isTextField(node: unknown): boolean {
 }
 
 /**
- * Whether `node` keeps the arrow keys for itself: a picker, a slider, the reading-width handle. A
+ * Whether `node` keeps the arrow keys for itself: a picker, a slider, the reading-width handle, a
+ * mode popup row (`#3359`, whose arrows move the menu). A
  * single key on one of those is the control's too: a picker's type-to-find, a slider's step.
  */
 function keepsOwnKeys(node: unknown): boolean {
@@ -43,7 +44,7 @@ function keepsOwnKeys(node: unknown): boolean {
   if (tag === "SELECT") return true;
   if (tag === "INPUT" && String(target.type || "").toLowerCase() === "range") return true;
   const role = typeof target.getAttribute === "function" ? (target as Element).getAttribute("role") : null;
-  return role === "separator" || role === "slider" || role === "spinbutton";
+  return role === "separator" || role === "slider" || role === "spinbutton" || role === "menuitemradio";
 }
 
 /** The controls a Space presses, toggles or opens. On one of them Space is the control's own. */
