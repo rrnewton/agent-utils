@@ -232,7 +232,7 @@ def test_a_herdr_run_skip_counts_like_any_other_tool(
     differential = _differential()
     herdr = SimpleNamespace(
         checks=3,
-        failures=[],
+        failures=[], results=[("a", True), ("b", True), ("c", True)], groups=[],
         notes=["a note"],
         skipped=[("e2e/all", "c-compiler", "no C compiler (cc, gcc, or clang) is on PATH")],
     )
@@ -1629,6 +1629,7 @@ def test_each_verdict_leaves_a_record_naming_the_node_that_ran_it(
             {"label": "boxed", "kind": "boxing", "reason": "no box", "allowed": True},
             {"label": "pinned", "kind": "hard-cpuset", "reason": "refused", "allowed": False},
         ],
+        "passed": ["ran"],
     }
 
 
@@ -1688,7 +1689,8 @@ def test_validate_summarises_only_records_that_skipped(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    lines, skipped, unreadable, missing, by_kind, measured = validate.cross_coverage_report(
+    (lines, skipped, unreadable, missing, by_kind, measured, obligations, passed,
+     recorded, problems) = validate.cross_coverage_report(
         tmp_path,
         [
             "cross.tick-hub.differential",
@@ -1700,16 +1702,23 @@ def test_validate_summarises_only_records_that_skipped(tmp_path: Path) -> None:
     assert skipped == 4
     assert measured == ()
     assert by_kind == (("boxing", 1), ("delegated-live-scope", 2), ("malformed", 1))
-    assert unreadable == 2
-    assert missing == []
-    assert len(lines) == 4
+    assert unreadable == 3  # truncated, wrong shape, mixed malformed
+    # A malformed record satisfies no node and carries no labels, so the
+    # valid partial's obligations are the only ones that travel.
+    assert missing == ["cross.dagrun.differential"]
+    assert obligations == (("cpuset-alloc", "run:signal-status", "delegated-live-scope"),
+                           ("cpuset-alloc", "interop:py-then-rs", "delegated-live-scope"))
+    assert passed == () and problems == ()
+    assert recorded == ("cross.dagrun.cpuset-differential", "cross.tick-hub.differential")
+    assert len(lines) == 6
     assert lines[0] == (
         "  cross.dagrun.cpuset-differential (cpuset-alloc, PARTIAL): 53 check(s) ran; 2 skipped "
         "[delegated-live-scope 2]: run:signal-status, interop:py-then-rs"
     )
     assert lines[1].startswith("  unreadable cross coverage record truncated.json:")
-    assert lines[2] == "  malformed cross coverage record wrong-shape.json: []"
-    assert lines[3] == (
+    assert lines[2] == "  malformed cross coverage record wrong-shape.json: not an object"
+    assert lines[3] == "  malformed cross coverage record zz-mixed.json: bad skipped"
+    assert lines[4] == (
         "  cross.dagrun.differential (dagrun, PARTIAL): 17 check(s) ran; 2 skipped "
         "[boxing 1, malformed 1]: profile-timeseries, 'not-a-dict'"
     )
@@ -1977,23 +1986,19 @@ def test_a_failed_dag_still_prints_coverage_and_keeps_its_code(
         monkeypatch,
         skips=1,
         code=7,
+        expected=["cross.dagrun.cpuset-differential", "cross.dagrun.live-scope",
+                  "cross.dagrun.differential"],
         extra_records=[
-            {
-                "tool": "cpuset-alloc",
-                "node": "cross.dagrun.live-scope",
-                "verdict": "OK",
-                "checks": 1,
-                "skipped": [],
-                "only_kind": "delegated-live-scope",
-                "passed": ["run:signal-status"],
-            },
-            {
-                "tool": "dagrun",
-                "node": "cross.dagrun.differential",
-                "verdict": "PARTIAL",
-                "checks": 2,
-                "skipped": [{"label": "profile", "kind": "boxing"}],
-            },
+            {"schema": 1, "tool": "cpuset-alloc", "node": "cross.dagrun.live-scope",
+             "verdict": "OK", "checks": 1, "skipped": [],
+             "only_kind": "delegated-live-scope", "passed": ["run:signal-status"]},
+            {"schema": 1, "tool": "dagrun", "node": "cross.dagrun.live-scope",
+             "verdict": "OK", "checks": 1, "skipped": [],
+             "only_kind": "delegated-live-scope", "passed": ["live"]},
+            {"schema": 1, "tool": "dagrun", "node": "cross.dagrun.differential",
+             "verdict": "PARTIAL", "checks": 2, "passed": ["ran"],
+             "skipped": [{"label": "profile", "kind": "boxing", "reason": "x",
+                          "allowed": True}]},
         ],
     )
     assert validate.main(["--all"]) == 7
@@ -2377,7 +2382,7 @@ def test_an_ordinary_run_writes_no_live_scope_fields(
 
     (path,) = tmp_path.glob("*.json")
     record = json.loads(path.read_text(encoding="utf-8"))
-    assert "only_kind" not in record and "passed" not in record
+    assert "only_kind" not in record and record["passed"] == ["ran"]
 
 
 def _record(
@@ -2548,6 +2553,9 @@ def test_validate_says_ok_when_the_live_scope_node_measured_every_delegated_skip
         live = differential.Report()
         live.ok("run:signal-status")
         assert differential.coverage_verdict("cpuset-alloc", live, "1", frozenset()) == 0
+        other = differential.Report()
+        other.ok("live")
+        assert differential.coverage_verdict("dagrun", other, "1", frozenset()) == 0
         return 0
 
     monkeypatch.setattr(validate, "run", fake_run)
@@ -2781,3 +2789,29 @@ def test_missing_executable_gets_a_scratch_ledger(
         isinstance(env, dict) and "cpuset-cross-" in str(env.get("DAGRUN_CORE_LEDGER"))
         for env in popens
     ), popens
+
+
+def test_cross_constants_match_the_producers() -> None:
+    """The reader's kinds, tools and verdicts can't drift from differential."""
+    import ast
+    validate = _validate()
+    def literal(path: Path, name: str) -> object:
+        for node in ast.parse(path.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                    and node.target.id == name and node.value is not None:
+                return ast.literal_eval(node.value) if name != "SKIP_KINDS" else {
+                    key.value for key in node.value.keys if isinstance(key, ast.Constant)}  # type: ignore[attr-defined]
+            if isinstance(node, ast.Assign) and any(
+                    isinstance(t, ast.Name) and t.id == name for t in node.targets):
+                return ast.literal_eval(node.value)
+        raise AssertionError(name)
+    cross = REPO_ROOT / "cross"
+    kinds = literal(cross / "differential.py", "SKIP_KINDS") | literal(cross / "herdr_differential.py", "SKIP_KINDS")  # type: ignore[operator]
+    assert validate.CROSS_SKIP_KINDS == kinds
+    assert validate.CROSS_TOOLS == literal(cross / "differential.py", "DIFFERENTIAL_TOOLS")
+    assert validate.CROSS_VERDICTS == literal(cross / "differential.py", "COVERAGE_VERDICTS")
+    # A list kind is malformed evidence, never a validate traceback.
+    assert validate._cross_record_problem(
+        {"tool": "dagrun", "verdict": "PARTIAL",
+         "skipped": [{"label": "box", "kind": ["boxing"]}]},
+        bound=False, planned=None, expected_tools=None) == "kind"
