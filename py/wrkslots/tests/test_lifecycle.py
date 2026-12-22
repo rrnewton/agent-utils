@@ -50021,9 +50021,20 @@ def test_recover_absent_agent_row_accepts_existing_remote_ref_containing_head(
     )
     head = record.checkouts[0].head
     descendant = child_commit(repository, head, "published on top of the agent commit")
-    # A push by URL updates no remote-tracking ref, so no local ref proves
-    # the remote holds the commit; only the remote itself can.
     git(repository, "push", str(remote), f"{descendant}:refs/heads/feature/kept")
+    # No local ref may prove the remote holds the commit; only the remote
+    # itself can. A push by path doesn't leave that state by itself on every
+    # Git: 2.52 updates no remote-tracking ref, while the hosted 2.56.1
+    # recognises the path as the configured remote and writes one. Drop
+    # exactly that ref (deleting an absent ref is a no-op) so the premise
+    # below is the test's, not the host Git's, and local_before then still
+    # catches recovery recreating it.
+    git(
+        repository,
+        "update-ref",
+        "-d",
+        f"refs/remotes/{record.checkouts[0].remote}/feature/kept",
+    )
     assert (
         git(repository, "for-each-ref", "--contains", head, "refs/remotes/").stdout == ""
     )
