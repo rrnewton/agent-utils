@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.5 — 2026-12-22
+
+Resizing the window behind Settings or Help rebuilds the layout from the left column again, whichever column's key closes the screen. Narrowing used to put All into the hidden right column and leave Main standing, because a key under Settings knows its column now and the layout went on in it; widening from the thread list could bring back a thread you'd deselected. The Newest jumps of the lists shown are decided again on return too, so a held thread that redraws nothing still offers its way to the foot. The search chord also leaves Settings and Help standing over sign-in, where closing either screen goes back to nothing to search. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.4 — 2026-12-22
 
 A key with the focus on the body acts in the column you last used, so a right thread beside Transcripts keeps PgUp, `h`, the search chords and Escape after the focus goes, and its heading and chips claim it just as its list does. Ctrl+/ searches from Settings and Help again — over a plain thread list, and over a right thread beside a day — while still refusing cards Transcripts covers. Escape in a day goes back to the index rather than spending itself on a lit or linked card beside it, which the cards' own Escape still puts out. (#3359 vibe-talk-mode-popup)
