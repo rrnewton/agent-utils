@@ -4011,6 +4011,26 @@ fn planted_settled_config_cannot_undo_the_profile() {
 
 const IDENTITY_TMPDIR_CHILD: &str = "FARMD_IDENTITY_TMPDIR_TEST_CHILD";
 
+/// One small traversable directory under `/tmp`, for the reason the
+/// unit probe test names. The suite's own ancestry can't serve either
+/// identity case: it isn't traversable, so it can't be the positive
+/// one, and the probe names the first directory the kernel would meet,
+/// so a closed ancestor up there would speak before a fixture's own
+/// and the case would judge the host instead. The caller removes it.
+fn traversable_scratch(label: &str) -> PathBuf {
+    let scratch = Path::new("/tmp").join(format!(
+        "farmd-identity-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&scratch).unwrap();
+    std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    scratch
+}
+
 /// Run one identity test again in a child whose `TMPDIR` the caller
 /// chose. `TMPDIR` is process environment, and this suite's own is
 /// the private run root at mode 700 (#2383 private-run-tmpdir) --
@@ -4047,20 +4067,9 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
         return;
     }
     if std::env::var_os(IDENTITY_TMPDIR_CHILD).is_none() {
-        // One small traversable directory under /tmp, for the reason
-        // the unit probe test names: the private run root can't be
-        // the positive case. The child's whole farm lives in it and
-        // this removes it afterwards.
-        let scratch = Path::new("/tmp").join(format!(
-            "farmd-identity-argv-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&scratch).unwrap();
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The child's whole farm lives in the scratch, and this
+        // removes it afterwards.
+        let scratch = traversable_scratch("argv");
         run_identity_child(
             "identity_argv_is_the_subordinate_mapping_and_default_is_unchanged",
             &scratch,
@@ -4386,8 +4395,12 @@ fn identity_private_tmpdir_refuses_by_name_and_plain_still_plans() {
         return;
     }
     if std::env::var_os(IDENTITY_TMPDIR_CHILD).is_none() {
-        let farm = Farm::new("identitytmpdir");
-        let private = farm.dir.join("private");
+        // Under the scratch, not under the suite's own farm: on a
+        // hosted runner the home directory above the run root is
+        // mode 750, and the probe quite rightly named that first
+        // closed ancestor rather than this fixture's private one.
+        let scratch = traversable_scratch("tmpdir");
+        let private = scratch.join("private");
         std::fs::create_dir(&private).unwrap();
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
         let below = private.join("below");
@@ -4397,6 +4410,7 @@ fn identity_private_tmpdir_refuses_by_name_and_plain_still_plans() {
             "identity_private_tmpdir_refuses_by_name_and_plain_still_plans",
             &below,
         );
+        let _ = std::fs::remove_dir_all(&scratch);
         return;
     }
     let identity = farmd::executor::Identity {
@@ -4408,7 +4422,12 @@ fn identity_private_tmpdir_refuses_by_name_and_plain_still_plans() {
         // Ranges speak first, so a box without them has no mapping
         // for a temp directory to spoil.
         Err(e) if e.starts_with("identity-tmpdir-ancestry:") => {
-            assert!(e.contains("is mode 0700"), "{e}");
+            // The fixture's own private directory by name, resolved
+            // the way the probe resolves it, so a closed ancestor
+            // belonging to the host can't satisfy this case either.
+            let below = std::fs::canonicalize(std::env::var_os("TMPDIR").unwrap()).unwrap();
+            let private = below.parent().unwrap();
+            assert!(e.contains(&format!("{private:?} is mode 0700")), "{e}");
         }
         Err(e) => {
             eprintln!("SKIP identity TMPDIR: {e}");
