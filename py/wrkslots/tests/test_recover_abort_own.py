@@ -230,31 +230,37 @@ def test_abort_without_coordinator_refuses_a_foreign_journal(
     journal = create_journal_path(project)
     assert journal.is_file()
 
-    # Rewrite the recorded owner to a process identity not in the
-    # invoking process ancestry: the caller must not be able to pass.
-    owner = wrkslots._read_process_identity(999999 % 4096 + 1)
-    import json
+    # Rewrite the recorded owner to a live process the caller doesn't
+    # descend from, spawned here rather than guessed from a pid number
+    # another host may not have running.
+    foreign = subprocess.Popen(["sleep", "60"])
+    try:
+        owner = wrkslots._read_process_identity(foreign.pid)
+        import json
 
-    raw = json.loads(journal.read_text(encoding="utf-8"))
-    raw["owner"] = {
-        "pid": owner.pid,
-        "start_ticks": owner.start_ticks,
-        "boot_id": owner.boot_id,
-        "host_id": owner.host_id,
-        "cgroup_path": owner.cgroup_path,
-    }
-    journal.write_text(json.dumps(raw))
+        raw = json.loads(journal.read_text(encoding="utf-8"))
+        raw["owner"] = {
+            "pid": owner.pid,
+            "start_ticks": owner.start_ticks,
+            "boot_id": owner.boot_id,
+            "host_id": owner.host_id,
+            "cgroup_path": owner.cgroup_path,
+        }
+        journal.write_text(json.dumps(raw))
 
-    denied = wrkslots.main(
-        [
-            "--project-root",
-            str(project),
-            "recover",
-            "--slot",
-            "slot01",
-            "--abort-create",
-        ]
-    )
+        denied = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "recover",
+                "--slot",
+                "slot01",
+                "--abort-create",
+            ]
+        )
+    finally:
+        foreign.terminate()
+        foreign.wait(timeout=10)
     assert denied != 0
     assert journal.is_file()
     assert checkout(project).exists()

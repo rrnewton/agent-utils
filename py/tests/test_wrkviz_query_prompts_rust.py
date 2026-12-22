@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.wrkviz_rust_binary import rust_wrkvizd
+from tests.wrkviz_rust_binary import normalized_argparse, rust_wrkvizd
 
 AU_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_WRKVIZ = AU_ROOT / "py" / "bin" / "wrkviz"
@@ -40,7 +40,7 @@ def _check(args: list[str]) -> subprocess.CompletedProcess[str]:
     assert oracle.returncode == 0, oracle.stderr
     assert result.returncode == oracle.returncode, (result.stderr, oracle.stderr)
     assert result.stdout == oracle.stdout, args
-    assert result.stderr == oracle.stderr, args
+    assert normalized_argparse(result.stderr) == normalized_argparse(oracle.stderr), args
     return oracle
 
 
@@ -50,7 +50,7 @@ def _check_error(args: list[str]) -> subprocess.CompletedProcess[str]:
     assert oracle.returncode == 2, oracle.stdout
     assert result.returncode == oracle.returncode, (result.stderr, oracle.stderr)
     assert result.stdout == oracle.stdout == ""
-    assert result.stderr == oracle.stderr, (args, result.stderr, oracle.stderr)
+    assert normalized_argparse(result.stderr) == normalized_argparse(oracle.stderr), (args, result.stderr, oracle.stderr)
     return oracle
 
 
@@ -240,4 +240,4 @@ def test_prompts_messages_errors_match_python(tmp_path: Path) -> None:
         result = _cli(args, rust=True)
         assert result.returncode == oracle.returncode, (args, result.stderr, oracle.stderr)
         assert result.stdout == oracle.stdout, args
-        assert result.stderr == oracle.stderr, args
+        assert normalized_argparse(result.stderr) == normalized_argparse(oracle.stderr), args

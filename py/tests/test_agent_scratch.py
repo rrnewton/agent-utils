@@ -681,8 +681,11 @@ def test_config_locations_chain_and_links(h: Harness) -> None:
     check_directory_chain(Path("/etc"), owner=0)
     with pytest.raises(ScratchError):
         check_directory_chain(h.tmp, owner=0)
-    if Path("/usr/bin/sudo").is_file():
-        check_file_ancestry(Path("/usr/bin/sudo"), owner=0)
+    # A plain root-owned file under an owned chain. Sudo won't do: some
+    # systems install it as a symlink, which this check rightly refuses,
+    # so the case would judge the host rather than the ancestry rule.
+    if Path("/etc/passwd").is_file() and not Path("/etc/passwd").is_symlink():
+        check_file_ancestry(Path("/etc/passwd"), owner=0)
     with pytest.raises(ScratchError):
         check_file_ancestry(real, owner=0)
 

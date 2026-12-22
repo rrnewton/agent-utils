@@ -1188,10 +1188,10 @@ def _eden_layout(tmp_path: Path, *, make_slot: bool = True, make_mount: bool = T
     slot = project / "worktrees/slots/eden-slot"
     mount = tmp_path / "mounts/eden-slot"
     project.mkdir(parents=True, exist_ok=True)
-    (project / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
+    (project / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     if make_slot:
         slot.mkdir(parents=True)
-        (slot / ".wrkslots.yml").write_text("slot copy\n", encoding="utf-8")
+        (slot / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     if make_mount:
         mount.mkdir(parents=True)
     return _EdenLayout(project.resolve(), slot.resolve(), mount.resolve())
@@ -1398,9 +1398,9 @@ def test_discovered_slot_project_finds_the_holding_root_never_the_slot_itself(tm
     project = tmp_path / "project"
     slot = project / "worktrees/slots/s1"
     slot.mkdir(parents=True)
-    (slot / ".wrkslots.yml").write_text("slot copy\n", encoding="utf-8")
+    (slot / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     assert discovered_slot_project(slot) is None
-    (project / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
+    (project / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     assert discovered_slot_project(slot) == str(project.resolve())
 
 
@@ -2981,7 +2981,7 @@ def _visible_commands(root: object) -> tuple[object, list[str]]:
 def test_the_grouped_top_level_is_the_parser_exactly() -> None:
     # The tables hold names and headings and the parser holds everything
     # else, so they have to agree exactly: the top level lists 39 of the
-    # 57 registered commands plus adv, the 18 moved ones sit in the adv
+    # 60 registered commands plus adv, the 21 moved ones sit in the adv
     # table, and no command is in both places or neither. This is what
     # keeps the next command from landing in no tier.
     _commands, visible = _visible_commands(cli.parser())
@@ -2991,8 +2991,8 @@ def test_the_grouped_top_level_is_the_parser_exactly() -> None:
     assert grouped[-1] == "adv" and "adv" not in visible
     assert sorted(grouped[:-1] + moved) == sorted(visible)
     assert len(grouped) == len(set(grouped)) == 40
-    assert len(moved) == len(set(moved)) == 18
-    assert len(visible) == 57
+    assert len(moved) == len(set(moved)) == 21
+    assert len(visible) == 60
     assert not set(grouped) & set(moved)
 
 
@@ -3203,6 +3203,139 @@ def test_status_and_its_receipt_carry_their_own_schemas_under_json(
     assert document["alias"]["old"] == "worker"
 
 
+def test_the_project_glance_keeps_only_what_each_row_proved() -> None:
+    # #3354 agentctl-cli-slice3: the rows list probes, in every shape
+    # it can return. A probed interactive row carries queue arrays, a
+    # headless row counts, and a cloud, timed-out or unreadable row
+    # neither, which has to stay null rather than become a zero
+    # nobody proved. The Rust edition asserts the same document and
+    # the same human lines for these rows.
+    rows: list[dict[str, object]] = [
+        {"name": "alice", "agent_status": "idle", "lifecycle": "running",
+         "launch": {"harness": "muse", "adapter": "herdr"}, "slot": "lane-a",
+         "pending": ["x"], "inflight": [], "failed": []},
+        {"name": "head", "agent_status": "working", "lifecycle": "running",
+         "harness": "claude", "adapter": "harness-wrapper",
+         "queue_state": {"pending": 2, "inflight": 1, "failed": 0}},
+        {"name": "cloud", "agent_status": "idle", "lifecycle": "running",
+         "harness": "claude", "adapter": "agentcloud"},
+        {"name": "slow", "agent_status": "unknown", "lifecycle": "running",
+         "harness": "codex", "adapter": "herdr", "probe_timed_out": True,
+         "pending": []},
+        {"name": "broken", "agent_status": "unknown", "record_error": True},
+        {"name": "quiet", "lifecycle": "stopped"},
+    ]
+    document = cli._project_status(rows, "/r", {"state": "on"})
+    assert document["schema"] == "agentctl-project-status/v1"
+    assert document["counts"] == {
+        "total": 6, "by_agent_status": {"idle": 2, "unknown": 3, "working": 1}}
+    agents = cast(list[dict[str, object]], document["agents"])
+    # A nested record keeps its harness and adapter under launch.
+    assert agents[0] == {
+        "name": "alice", "agent_status": "idle", "lifecycle": "running",
+        "harness": "muse", "adapter": "herdr", "slot": "lane-a",
+        "queue": {"pending": 1, "inflight": 0, "failed": 0},
+        "record_error": False}
+    assert agents[1]["queue"] == {"pending": 2, "inflight": 1, "failed": 0}
+    assert all(agent["queue"] is None for agent in agents[2:])
+    assert agents[4]["record_error"] is True and agents[4]["lifecycle"] is None
+    # No usable status is unknown, which is what the probe proved.
+    assert agents[5]["agent_status"] == "unknown"
+    assert cli._project_status_text(document) == (
+        "registry: /r\n"
+        "agents: 6 (idle 2, unknown 3, working 1)\n"
+        "alice idle lifecycle=running harness=muse adapter=herdr slot=lane-a queue=pending:1,inflight:0,failed:0\n"
+        "head working lifecycle=running harness=claude adapter=harness-wrapper queue=pending:2,inflight:1,failed:0\n"
+        "cloud idle lifecycle=running harness=claude adapter=agentcloud queue=unknown\n"
+        "slow unknown lifecycle=running harness=codex adapter=herdr queue=unknown\n"
+        "broken unknown queue=unknown record-error\n"
+        "quiet unknown lifecycle=stopped queue=unknown\n")
+    empty = cli._project_status([], "/r", {})
+    assert empty["counts"] == {"total": 0, "by_agent_status": {}}
+    assert cli._project_status_text(empty) == "registry: /r\nagents: 0\n"
+
+
+def test_bare_status_is_the_project_glance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # No caller can be parsing an invocation that used to be a usage
+    # error, so bare status answers in short human text and keeps the
+    # versioned document for --json. Status NAME is held whole above.
+    sessions, _fake = _json_agent(tmp_path, monkeypatch)
+
+    code, out, err = _cli_capture(capsys, ["status", "--json"])
+    assert code == 0
+    document = _pretty(out)
+    assert isinstance(document, dict)
+    assert document["schema"] == "agentctl-project-status/v1"
+    assert document["registry"] == str(sessions.registry)
+    assert document["counts"] == {"total": 1, "by_agent_status": {"idle": 1}}
+    assert document["agents"] == [{
+        "name": "worker", "agent_status": "idle", "lifecycle": "running",
+        "harness": "codex", "adapter": "herdr", "slot": None,
+        "queue": {"pending": 0, "inflight": 0, "failed": 0},
+        "record_error": False}]
+    assert isinstance(document["tab_hygiene"], dict)
+    code, human, err = _cli_capture(capsys, ["status"])
+    assert code == 0
+    assert human == (
+        f"registry: {sessions.registry}\nagents: 1 (idle 1)\n"
+        "worker idle lifecycle=running harness=codex adapter=herdr "
+        "queue=pending:0,inflight:0,failed:0\n")
+    # Tab hygiene warns on standard error, once, and only when off.
+    hygiene = cast(dict[str, object], document["tab_hygiene"])
+    assert err.count("tab hygiene is off") == (1 if hygiene["state"] == "off" else 0)
+
+    # An empty registry is an answer, not a failure.
+    code, out, _err = _cli_capture(
+        capsys, ["--registry", str(tmp_path / "empty"), "status"])
+    assert code == 0
+    assert out == f"registry: {tmp_path / 'empty'}\nagents: 0\n"
+
+    # An unreadable record keeps its row and the exit code list gives
+    # it, in both modes.
+    broken = sessions.registry / "agents" / "broken"
+    broken.mkdir(mode=0o700)
+    (broken / "agent.json").write_text("{}", encoding="utf-8")
+    (broken / "agent.json").chmod(0o600)
+    for arguments in (["status"], ["status", "--json"], ["list", "--json"]):
+        code, _out, _err = _cli_capture(capsys, arguments)
+        assert code == 1, arguments
+    code, out, _err = _cli_capture(capsys, ["status", "--json"])
+    document = json.loads(out)
+    row = next(item for item in document["agents"] if item["name"] == "broken")
+    assert row["record_error"] is True and row["queue"] is None
+    assert document["counts"]["total"] == 2
+
+    # The flags that name one agent's launch spec or one queued
+    # prompt refuse without a name, in words and in JSON.
+    for arguments, message in (
+        (["status", "--message", "m1"], "status --message requires NAME"),
+        (["status", "--show-argv"], "status --show-argv requires NAME"),
+    ):
+        code, out, err = _cli_capture(capsys, arguments)
+        assert (code, out, err) == (2, "", f"agentctl: {message}\n")
+        code, out, err = _cli_capture(capsys, [*arguments, "--json"])
+        assert code == 2
+        assert json.loads(out) == {
+            "schema": "agentctl-error/v1", "command": "status",
+            "error": message, "exit_code": 2}
+
+    # An empty name isn't a missing one: validation refuses it, as
+    # the Rust edition's Some("") does, rather than glancing.
+    code, out, err = _cli_capture(capsys, ["status", ""])
+    assert code == 75 and out == "" and "agent name must start" in err
+
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["status", "--help"])
+    assert stopped.value.code == 0
+    # Flattened, as the neighbours have it: the parser chooses the
+    # wrap points, and a phrase split across lines is still the help.
+    help_text = " ".join(capsys.readouterr().out.split())
+    assert "[NAME]" in help_text and "agentctl-project-status/v1" in help_text
+    assert "project glance" in help_text
+
+
 def test_doctor_documents_print_themselves_at_their_own_exit_codes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -3311,7 +3444,7 @@ def test_a_malformed_profiles_file_and_a_parse_error_stay_distinct_under_json(
 
     # Parse errors stay prose, because --json can just as easily be a
     # prompt or a brief filename somewhere else in the command line.
-    for arguments in (["status", "--json"], ["list", "--json", "--bogus"],
+    for arguments in (["list", "--json", "--bogus"],
                       ["read", "worker", "--json=true"]):
         with pytest.raises(SystemExit) as stopped:
             cli.main(arguments)
@@ -3542,8 +3675,8 @@ def _chat_listed(text: str) -> list[str]:
 def test_the_tier_table_is_the_parsers_exactly() -> None:
     from agentctl import chat as chat_module
 
-    # The table itself, exact: a recount at this base found 57 top-level
-    # commands, 18 of which move, plus four names refused by name.
+    # The table itself, exact: 60 top-level commands, 21 of which
+    # move, plus four names refused by name.
     assert [(group.name, group.heading, group.commands, group.refused)
             for group in cli._ADV_GROUPS] == [
         ("delivery", "Delivery evidence",
@@ -3552,7 +3685,8 @@ def test_the_tier_table_is_the_parsers_exactly() -> None:
          ("anchor", "promote", "bind-session", "bind-profile"), ()),
         ("ops", "Operations",
          ("watch", "watch-agents", "tabs", "services", "install-units", "redact",
-          "kill-pid", "migrate", "migrate-layout"), ("tabs", "services")),
+          "kill-pid", "migrate", "migrate-layout", "strict-check",
+          "strict-resume", "trampoline"), ("tabs", "services")),
         ("recovery", "Recovery",
          ("restore", "restore-teams", "team", "reset", "repair"), ("team",)),
         ("chat", "Chat administration",
@@ -3603,6 +3737,61 @@ def test_the_tier_table_is_the_parsers_exactly() -> None:
     assert getattr(legacy, "_hidden_commands") == ()
     assert _chat_listed(legacy.format_help()) == chat_registered
     assert "herdr-chat launch" in legacy.format_help()
+
+
+def test_the_legacy_trio_points_at_agentctl(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # #3354 agentctl-cli-slice3: each compatibility surface says what
+    # it still owns and where new work goes, in the words the Rust
+    # edition prints where it has the same surface.
+    from agentctl import chat as chat_module
+    from agentctl.foreign import cli as foreign_cli
+
+    flat = " ".join(legacy_cli._parser().format_help().split())
+    for exact in (
+        "This is a compatibility surface, not where new work goes.",
+        "the queue for a Herdr pane that was never registered as a named agent "
+        "(the --pane commands, with --queue), which agentctl can't express",
+        "the .herdr-agents registry and .herdr-agent queue defaults",
+        "Start and manage named agents with agentctl, whose registry is .agentctl",
+    ):
+        assert exact in flat, exact
+
+    assert foreign_cli.main(["--help"]) == 0
+    flat = " ".join(capsys.readouterr().out.split())
+    for exact in (
+        "This is a compatibility surface for workers that already run this way, "
+        "not where new work goes.",
+        "the turn-runner worker registry and runtime state, keeper, migrate and "
+        "the internal __runner entry included",
+        "Its down is still how a live turn runner stops, when agentctl stop asks for it",
+        "Start and manage named agents, headless lanes included, with agentctl.",
+    ):
+        assert exact in flat, exact
+
+    legacy = chat_module._cli_parser(prog="herdr-chat", default_state=Path(".herdr-chat"))
+    flat = " ".join(legacy.format_help().split())
+    for exact in (
+        "This is the Python-only Google Chat transport",
+        "It isn't the Rust edition's agentctl chat",
+        "different verbs, so a command from one help won't run in the other.",
+        "New chat work goes to agentctl chat.",
+    ):
+        assert exact in flat, exact
+    # This edition's own chat help doesn't claim to be the legacy one.
+    assert "Python-only Google Chat transport" not in " ".join(
+        chat_module._cli_parser().format_help().split())
+
+    # The replace stub used to promise the same pane and tab, which
+    # is the case profile environment rules out.
+    with pytest.raises(SystemExit):
+        cli.main(["replace", "--help"])
+    flat = " ".join(capsys.readouterr().out.split())
+    assert "relaunch it in its slot" in flat
+    assert "always gets a fresh tab and the old pane closes" in flat
+    assert "same pane, tab and slot" not in flat
+    assert "no same-pane reuse" not in flat
 
 
 def test_adv_listings_and_every_help_form(
@@ -3765,8 +3954,8 @@ def test_prefixes_work_only_inside_adv_and_an_exact_name_wins(
 
 @pytest.mark.parametrize("group,verb,prefix", (
     ("delivery", "pacing", "pac"),
-    ("ops", "tabs", "t"),
-    ("ops", "services", "s"),
+    ("ops", "tabs", "ta"),
+    ("ops", "services", "se"),
     ("recovery", "team", "t"),
 ))
 def test_a_name_refused_by_name_refuses_identically_under_adv(
@@ -4026,6 +4215,22 @@ def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
     assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
 
 
+def test_a_separator_in_command_position_ends_the_globals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The Python floor drop can't turn an option into a global again."""
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    registry = str(project / ".agentctl")
+
+    code, out, _err = _run_cli(capsys, ["--", "list", "--json", "--registry", registry])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    code, out, _err = _run_cli(capsys, ["--registry", registry, "--", "list", "--json"])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    # --json isn't a global here. It's where the command belongs, and
+    # every supported interpreter refuses it there.
+    code, out, err = _run_cli(capsys, ["--", "--json", "list"])
+    assert (code, out) == (2, "") and err
+
 def test_adv_chat_keeps_bridge_state_and_the_herdr_bin_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -4086,3 +4291,186 @@ def test_harness_verbs_name_their_harness_or_mode_first(
         code, out, err = _run_cli(capsys, arguments)
         assert (code, out) == (2, ""), arguments
         assert "implemented only by the Rust edition" in err
+
+
+def _strict_project(tmp_path: Path, config: str = "strict_disk: true\n") -> tuple[Path, Path]:
+    project = tmp_path / "project"
+    registry = project / ".agentctl"
+    registry.mkdir(parents=True)
+    (project / ".wrkslots.yml").write_text(config, encoding="utf-8")
+    return project, registry
+
+
+def test_the_strict_declaration_is_parsed_not_scanned(tmp_path: Path) -> None:
+    from agentctl import strict_disk
+
+    project, registry = _strict_project(tmp_path)
+    # The identical table the Rust edition pins, because a spelling
+    # one edition refuses can't launch unboxed in the other. The old
+    # regular expression read the first four of these as strict and
+    # missed the escaped key entirely.
+    for config, expected in (
+        ("schema: 2\n", strict_disk.Declaration.ABSENT),
+        ("# strict_disk: true\nschema: 2\n", strict_disk.Declaration.ABSENT),
+        ('notes: "strict_disk: true"\n', strict_disk.Declaration.ABSENT),
+        ("nested:\n  strict_disk: true\n", strict_disk.Declaration.ABSENT),
+        ("", strict_disk.Declaration.ABSENT),
+        ("strict_disk: false # true\n", strict_disk.Declaration.OFF),
+        ("strict_disk: FALSE\n", strict_disk.Declaration.OFF),
+        ("strict_disk: true\n", strict_disk.Declaration.ON),
+        ("strict_disk: True # on purpose\n", strict_disk.Declaration.ON),
+        ("'strict_disk': TRUE\n", strict_disk.Declaration.ON),
+        ('"strict\\u005fdisk": true\n', strict_disk.Declaration.ON),
+        ('{"strict_disk": true}\n', strict_disk.Declaration.ON),
+    ):
+        (project / ".wrkslots.yml").write_text(config, encoding="utf-8")
+        assert strict_disk.declaration(registry, project) == (project, expected), config
+    for config in (
+        "strict_disk: yes\n",
+        'strict_disk: "true"\n',
+        "strict_disk: null\n",
+        "strict_disk: 1\n",
+        "strict_disk: true\nstrict_disk: false\n",
+        "- strict_disk\n",
+        "strict_disk: [true\n",
+    ):
+        (project / ".wrkslots.yml").write_text(config, encoding="utf-8")
+        with pytest.raises(AgentDeliveryError):
+            strict_disk.declaration(registry, project)
+    # Bytes that aren't UTF-8 refuse by name, as the Rust edition's
+    # read does, rather than escaping as a bare decode traceback.
+    (project / ".wrkslots.yml").write_bytes(b"strict_disk: true\n\xff\xfe\n")
+    with pytest.raises(AgentDeliveryError, match="isn't valid UTF-8") as caught:
+        strict_disk.declaration(registry, project)
+    assert str(project / ".wrkslots.yml") in str(caught.value)
+
+
+def test_a_slot_copy_cant_defeat_the_python_strict_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, registry = _strict_project(tmp_path)
+    slot = project / "worktrees" / "slots" / "s1"
+    slot.mkdir(parents=True)
+    sessions, _fake, calls = setup(tmp_path, monkeypatch)
+    sessions.registry = registry
+    for copy in ("schema: 2\n", "strict_disk: false\n"):
+        (slot / ".wrkslots.yml").write_text(copy, encoding="utf-8")
+        with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+            sessions.start_session(
+                "lane", cwd=str(slot), mode="headless", harness="codex")
+        with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+            sessions.start("lane", cwd=str(slot))
+    assert calls == [], "a worker ran in a strict workspace"
+    assert not (registry / "agents" / "lane").exists()
+    # The converse: a copy can't invent strict mode either.
+    from agentctl import strict_disk
+
+    (project / ".wrkslots.yml").write_text("strict_disk: false\n", encoding="utf-8")
+    (slot / ".wrkslots.yml").write_text("strict_disk: true\n", encoding="utf-8")
+    assert strict_disk.declaration(registry, slot) == (
+        project, strict_disk.Declaration.OFF)
+
+
+def test_every_python_creation_path_refuses_a_strict_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, registry = _strict_project(tmp_path)
+    sessions, _fake, calls = setup(tmp_path, monkeypatch)
+    sessions.registry = registry
+    record = registry / "agents" / "lane"
+    record.mkdir(parents=True)
+    (record / "agent.json").write_text(
+        json.dumps({"name": "lane", "cwd": str(project)}), encoding="utf-8")
+    paths: list[Callable[[], object]] = [
+        lambda: sessions.start("new", cwd=str(project)),
+        lambda: sessions.start_session(
+            "new", cwd=str(project), mode="headless", harness="agy"),
+        lambda: sessions.adopt(
+            "new", pane_id="w1:p1", expected_workspace="project",
+            expected_cwd=str(project), harness="codex"),
+        lambda: sessions.revive("lane"),
+        lambda: sessions.revive_all(),
+        lambda: sessions.restart("lane"),
+        lambda: sessions.restart_team("lead"),
+        lambda: sessions.runtime_operation("lane", "repair"),
+        lambda: sessions.runtime_operation("lane", "migrate", backend="tmux"),
+    ]
+    for path in paths:
+        with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+            path()
+    assert calls == []
+    # The designated coordinator keeps its one named exception, and a
+    # dry-run revive still plans: neither creates a lane here, so the
+    # guard lets both through to whatever they meet next.
+    from agentctl import strict_disk
+
+    (registry / "coordinator.json").write_text('{"name": "top"}', encoding="utf-8")
+    strict_disk.refuse_strict(registry, project, "top", action="start the agent")
+    with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+        strict_disk.refuse_strict(registry, project, None, action="revive the agents")
+    # The dry runs the comment above promises, exercised rather than
+    # asserted: planning creates nothing, so both reach the ordinary
+    # record load for this malformed lane instead of the strict guard.
+    registry.chmod(0o700)
+    with pytest.raises(Exception) as dry:
+        sessions.revive("lane", dry_run=True)
+    assert "strict_disk" not in str(dry.value)
+    planned = sessions.revive_all(dry_run=True)
+    assert planned["dry_run"] is True and planned["revived"] == 0
+    assert planned["blocked"] == 1 and '"action": "blocked"' in json.dumps(planned)
+    assert "strict_disk" not in json.dumps(planned)
+    # A reset only clears a standing lane's conversation, so it isn't
+    # refused as a creation; it meets the ordinary record load instead.
+    with pytest.raises(Exception) as caught:
+        sessions.runtime_operation("lane", "reset")
+    assert "strict_disk" not in str(caught.value)
+
+
+def test_strict_commands_are_registered_and_refused_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+    for verb in ("strict-check", "strict-resume", "trampoline"):
+        old = _run_cli(capsys, [verb])
+        assert old[0] == 2 and old[1] == ""
+        assert f"agentctl: {verb} is implemented only by the Rust edition" in old[2]
+        assert _run_cli(capsys, ["adv", "ops", verb]) == old
+        # Registered, so its help answers and the listing promises it.
+        code, text, err = _run_cli(capsys, ["adv", "ops", verb, "--help"])
+        assert (code, err) == (0, "") and "Rust edition only" in text
+        assert verb in _listed(_run_cli(capsys, ["adv", "ops"])[1])
+
+
+def test_scope_names_match_the_rust_edition_exactly() -> None:
+    from agentctl.subagents import _agent_scope_unit
+
+    # The differentials erase the scope name from both sides, so they
+    # can't prove the editions name the same scope. These vectors
+    # can: rs/agentctl/src/agent_scope.rs pins the identical table.
+    for registry, agent, token, expected in (
+        ("/work/project/.agentctl", "lane-1", "abc123",
+         "agentctl-agent-f95ea9d1047bba62-lane-1-abc123.scope"),
+        ("/wörk/pro ject/.agentctl", "la/ne_2", "t-1.2.3.4.5.6.7.8.9.0",
+         "agentctl-agent-c386b009f4094a6e-la-ne-2-t1234567890.scope"),
+        ("/a", "lane", "t1", "agentctl-agent-7d66707b49cd92d-lane-t1.scope"),
+        ("relative/.agentctl", "a", "", "agentctl-agent-8baf630805e471f6-a-.scope"),
+    ):
+        assert _agent_scope_unit(Path(registry), agent, token) == expected
+
+
+def test_the_scope_manager_call_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentctl import subagents
+
+    seen: dict[str, object] = {}
+
+    def run(argv: list[str], **options: object) -> CompletedProcess[str]:
+        seen.update(options)
+        return CompletedProcess(argv, 1, "", "manager said no")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    client = type("Client", (), {
+        "process_info": lambda _self, _pane: type("Info", (), {"shell_pid": 424242})(),
+    })()
+    with pytest.raises(RuntimeError, match="manager said no"):
+        subagents._enter_agent_scope(client, "w1:p1", "agentctl-agent-x.scope")
+    assert seen["timeout"] == 60

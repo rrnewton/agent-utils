@@ -410,6 +410,15 @@ pub(crate) fn supersede_handoff(
         object.insert("generation".to_string(), json!(generation + 1));
         object.insert("heartbeat_at".to_string(), json!(utc_now()));
     }
+    let outputs_carry = crate::outputs::prepare_carry(
+        &cfg.control,
+        &selected,
+        slot,
+        generation,
+        &previous_agent,
+        generation + 1,
+        agent,
+    )?;
     let previous_digest = canonical_sha256(&record).map_err(|error| error.to_string())?;
     append_event(
         &cfg,
@@ -453,6 +462,7 @@ pub(crate) fn supersede_handoff(
     }
     let active_path = cfg.control.join(format!("ACTIVE.{selected}.json"));
     atomic_write_json(&active_path, &document)?;
+    outputs_carry.write()?;
     validate_global(root, &cfg)?;
     Ok(format!(
         "superseded slot={slot} agent={agent} generation={} owner_pid={} previous_agent={previous_agent}\n",

@@ -77,8 +77,8 @@ fn git_run_bytes(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
     command.arg(repository);
     command.args(args);
     command.env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }

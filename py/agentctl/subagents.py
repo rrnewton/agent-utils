@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import __version__, _chat_skill_links, agent, launch_spec, registry_layout
+from agentctl import __version__, _chat_skill_links, _doctor_fixes, agent, launch_spec, registry_layout, strict_disk
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -1768,6 +1768,7 @@ def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
             plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
         ).encode("utf-8")).hexdigest()
         if (journal.get("schema") != "agentctl-chat-deregistration/v1"
+                or not isinstance(stage, str)
                 or stage not in ("planned", "queues_done", "renamed",
                                  "claims_removed", "complete")
                 or not _deregistration_hex(journal.get("deregistration_id"), 32)
@@ -1822,7 +1823,7 @@ def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
     except (OSError, RuntimeError, ValueError):
         return ("deregistration_unreadable", "unreadable")
     code = "deregistered" if stage == "complete" else "deregistration_incomplete"
-    return (code, cast(str, stage))
+    return (code, stage)
 
 
 def _deregistration_code(state: Path) -> str | None:
@@ -2333,6 +2334,39 @@ def _latest_confirmed_delivery(queue: Path) -> float | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             latest = float(value) if latest is None else max(latest, float(value))
     return latest
+
+def _agent_scope_unit(registry: Path, agent: str, token: str) -> str:
+    """Name one agent scope exactly as the other edition does."""
+    value = 0xCBF29CE484222325
+    for byte in str(registry).encode():
+        value = ((value ^ byte) * 0x100000001B3) & ((1 << 64) - 1)
+    clean = "".join(c if c.isascii() and (c.isalnum() or c == "-") else "-" for c in agent)
+    generation = "".join(c for c in token if c.isascii() and c.isalnum())[:12]
+    return f"agentctl-agent-{value:08x}-{clean}-{generation}.scope"
+
+
+def _enter_agent_scope(client: object, pane_id: str, unit: str) -> bool:
+    """Move a fresh pane shell into its own transient scope."""
+    if not hasattr(client, "process_info"):
+        return False
+    info = client.process_info(pane_id)
+    pid = info.shell_pid
+    def landed() -> bool:
+        try:
+            return f"/{unit}" in Path(f"/proc/{pid}/cgroup").read_text()
+        except OSError:
+            return False
+    if landed():
+        return True
+    run = subprocess.run(["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "1", "PIDs", "au", "1", str(pid), "0"], capture_output=True, text=True, timeout=60)
+    if run.returncode:
+        raise RuntimeError(run.stderr.strip())
+    for _ in range(100):
+        if landed():
+            return True
+        time.sleep(0.01)
+    raise RuntimeError(f"pid {pid} didn't land in {unit}")
+
 
 @dataclass
 class AgentRecord:
@@ -6624,6 +6658,10 @@ class ManagedAgents:
         _planned_conversation: str | None = None,
     ) -> dict[str, object]:
         """Resume one positively dead owned harness in a fresh tab."""
+        if not dry_run:
+            strict_disk.refuse_strict(
+                self.registry, strict_disk.record_cwd(self.registry, name), name,
+                action="revive the agent")
         from agentctl.revive import _deliver_carried, revive
         result = revive(self, name, dry_run=dry_run, expected_token=expected_token,
                         startup_timeout=startup_timeout,
@@ -6639,6 +6677,9 @@ class ManagedAgents:
         discard_queued_input: bool = False,
     ) -> dict[str, object]:
         """Restart one live agent in its own pane with its recorded session."""
+        strict_disk.refuse_strict(
+            self.registry, strict_disk.record_cwd(self.registry, name), name,
+            action="restart the agent")
         from agentctl.revive import restart
         return restart(self, name, when_idle=when_idle, wait_timeout=wait_timeout,
                        startup_timeout=startup_timeout,
@@ -6650,6 +6691,8 @@ class ManagedAgents:
         wait_timeout: float = 3600.0, startup_timeout: float = 30.0,
     ) -> dict[str, object]:
         """Restart every agent managed by `caller`, workers first."""
+        strict_disk.refuse_strict(
+            self.registry, self.registry.parent, None, action="restart the team")
         from agentctl.revive import restart_team
         return restart_team(self, caller, when_idle=when_idle, wait_timeout=wait_timeout,
                             startup_timeout=startup_timeout)
@@ -6658,6 +6701,9 @@ class ManagedAgents:
         self, *, dry_run: bool = False, startup_timeout: float = 30.0,
     ) -> dict[str, object]:
         """Plan or resume each recoverable generation, preserving failed plans."""
+        if not dry_run:
+            strict_disk.refuse_strict(
+                self.registry, self.registry.parent, None, action="revive the agents")
         from agentctl.revive import revive_all
         return revive_all(self, dry_run=dry_run, startup_timeout=startup_timeout)
 
@@ -6772,6 +6818,8 @@ class ManagedAgents:
         root = str(Path(cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
+        strict_disk.refuse_strict(
+            self.registry, Path(root), name, action="start the agent")
         if not math.isfinite(startup_timeout) or not 0 < startup_timeout <= 300:
             raise AgentDeliveryError("startup timeout must be between 0 and 300 seconds")
         if profile is not None and not _NAME.fullmatch(profile):
@@ -7157,6 +7205,14 @@ class ManagedAgents:
             record, workspace_id, environment, project_workspace
         )
         assert record.pane_id is not None
+        if slot_command is None and relay_command is None and sys.platform == "linux":
+            unit = _agent_scope_unit(self.registry, record.name, record.token)
+            try:
+                if _enter_agent_scope(self.client, record.pane_id, unit):
+                    record._unknown["agent_scope"] = unit
+                    self._save(record)
+            except Exception as exc:
+                print(f"agentctl: warning: {record.name} has no per-agent scope: {exc}; freeze pause won't apply", file=sys.stderr)
         if slot_command is not None:
             self.client.enter_slot_sandbox(
                 record.pane_id, slot_command, timeout=startup_timeout
@@ -7320,6 +7376,8 @@ class ManagedAgents:
         root = str(Path(expected_cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
+        strict_disk.refuse_strict(
+            self.registry, Path(root), name, action="adopt the agent")
         if session is not None and (not session or "\0" in session):
             raise AgentDeliveryError("native session id must be nonempty and contain no NUL")
         target = agent.Target(
@@ -7826,18 +7884,32 @@ class ManagedAgents:
                 return None
         return ["agentctl", f"--registry={registry}", f"--herdr-bin={herdr_bin}"]
 
+    def _printed_command(self, argv: list[str]) -> str | None:
+        """One exact copyable command from the argv after the globals.
+
+        Doctor's fixes (#3354 agentctl-cli-slice3) need commands
+        dead-native recovery never prints, so the prefix renders an
+        arbitrary argv. The promise doesn't move: the registry and
+        the Herdr that was probed through stay pinned and quoted,
+        globals stand before ``adv`` as the tier prescan requires,
+        and a missing prefix or an empty or NUL-bearing word answers
+        ``None`` instead of a bare or lossy approximation. Judging
+        whether the argv itself is honest stays with the caller.
+        """
+        prefix = self._printed_prefix()
+        if prefix is None or not argv or any(not word or "\0" in word for word in argv):
+            return None
+        return shlex.join([*prefix, *argv])
+
     def _dead_native_command(
         self, record: AgentRecord, digest: str, keep_slot: bool,
     ) -> str | None:
-        prefix = self._printed_prefix()
-        if prefix is None:
-            return None
-        argv = [*prefix, "stop", record.name, "--retire-dead-native",
+        argv = ["stop", record.name, "--retire-dead-native",
                 f"--expected-token={token_marker(record.token)}",
                 f"--expected-record-sha256={digest}"]
         if keep_slot:
             argv.append("--keep-slot")
-        return shlex.join(argv)
+        return self._printed_command(argv)
 
     def _add_dead_native_recovery(
         self, record: AgentRecord, result: dict[str, object],
@@ -13993,10 +14065,16 @@ class ManagedAgents:
         """Compare every registry record with live Herdr state; read-only unless repairing labels."""
         rows: list[dict[str, object]] = []
         registry_findings: list[dict[str, object]] = []
+        # An unreadable journal directory isn't an empty one
+        # (#3354 review): the report still lists no journals, but
+        # the repair can't claim none is standing and doctor
+        # withholds every printed command until it can read them.
+        journals_known = True
         try:
             journals = self._rename_journals()
         except AgentDeliveryError as exc:
             journals = []
+            journals_known = False
             registry_findings.append({"finding": "rename-journal-unreadable", "detail": str(exc)})
         journal_names = {str(name) for journal in journals for name in (journal["old"], journal["new"])}
         # #3136: a team a bridge serves links the chat skill where
@@ -14007,6 +14085,20 @@ class ManagedAgents:
         root = _chat_skill_links.team_root(self.registry)
         if root is not None and self._bridge_candidates():
             registry_findings.extend(_chat_skill_links.findings(root))
+        # #3354 agentctl-cli-slice3: the facts a printed fix needs.
+        # The renderer pins this registry and the Herdr this client
+        # probes through, as dead-native recovery does, and the
+        # mapping adds doctor's own --term-backend=herdr after it; a
+        # client with no Herdr binary prints no exact command rather
+        # than a bare one.
+        fix_journals = [_doctor_fixes.Journal(
+            old=cast(str, journal["old"]), new=cast(str, journal["new"]),
+            adapter=cast(str, journal.get("adapter") or ""),
+            bindings_action=(cast(str, journal["bindings_action"])
+                             if isinstance(journal.get("bindings_action"), str) else None))
+            for journal in journals]
+        for entry in registry_findings:
+            _doctor_fixes.stamp_entry(entry)
         records: list[AgentRecord] = []
         if self.registry.exists():
             for other_name in self._registered_names():
@@ -14025,12 +14117,24 @@ class ManagedAgents:
                     if scanned is not None and scanned.adapter == "harness-wrapper":
                         records.append(scanned)
                         continue
-                    if other_name in journal_names:
-                        rows.append({"name": other_name, "findings": ["rename-incomplete"],
-                                     "detail": str(exc)})
-                    else:
-                        rows.append({"name": other_name, "findings": ["record-unreadable"],
-                                     "detail": str(exc)})
+                    finding = ("rename-incomplete" if other_name in journal_names
+                               else "record-unreadable")
+                    # No record stands to read facts from, so a journal
+                    # naming the row contributes only its adapter: a
+                    # tmux rename earns no bare command either.
+                    journal = next((item for item in fix_journals
+                                    if other_name in (item.old, item.new)), None)
+                    rows.append({
+                        "name": other_name, "findings": [finding],
+                        "fixes": _doctor_fixes.record_fixes(_doctor_fixes.Row(
+                            name=other_name,
+                            adapter=journal.adapter if journal is not None else None,
+                            harness=None, lifecycle=None, paused=False, owned_native=False,
+                            findings=(finding,), repaired=None,
+                            repair_labels=repair_labels),
+                            fix_journals if journals_known else None,
+                            self._printed_command),
+                        "detail": str(exc)})
         # Progress (#1944): each Herdr probe is bounded but the total is not;
         # report progress on stderr so a slow registry never hangs silently.
         print(f"agentctl doctor: checking {len(records)} record(s) against live Herdr state", file=sys.stderr) if sys.stderr.isatty() else None
@@ -14071,6 +14175,11 @@ class ManagedAgents:
                 if key is not None:
                     claims.setdefault(key, []).append(record.name)
         shared_terminals = self._shared_terminal_findings(records)
+        # Stamped here rather than in the shared finder, because a
+        # single agent's status carries the same entries and its
+        # document doesn't move.
+        for entry in shared_terminals:
+            _doctor_fixes.stamp_entry(entry)
         for index, record in enumerate(records):
             print(f"agentctl doctor: {index + 1}/{len(records)} {record.name}", file=sys.stderr) if sys.stderr.isatty() else None
             orphaned: dict[str, object] | None = None
@@ -14113,8 +14222,20 @@ class ManagedAgents:
                 row["headless"] = headless_detail
             if (repair_labels and findings
                     and set(findings) <= {"label-mismatch", "herdr-name-mismatch"}
-                    and record.adapter == "herdr" and not journals):
+                    and record.adapter == "herdr" and journals_known and not journals):
                 row["repaired"] = self._repair_presentation(record.name)
+            # Fixes come last, after the repair this run made, so a
+            # row it already repaired doesn't print the same command
+            # back at the operator.
+            repaired = row.get("repaired")
+            row["fixes"] = _doctor_fixes.record_fixes(_doctor_fixes.Row(
+                name=record.name, adapter=record.adapter, harness=record.harness,
+                lifecycle=record.lifecycle, paused=record.paused,
+                owned_native=record.adapter == "herdr",
+                findings=tuple(findings),
+                repaired=repaired if isinstance(repaired, bool) else None,
+                repair_labels=repair_labels),
+                fix_journals if journals_known else None, self._printed_command)
             rows.append(row)
         registered = {record.name for record in records}
         claimed_tabs = {record.tab_id for record in records}
@@ -14131,6 +14252,8 @@ class ManagedAgents:
             else:
                 workspace_findings.append({"finding": "unmanaged-tab", "tab_id": tab_id,
                                            "label": label})
+        for entry in workspace_findings:
+            _doctor_fixes.stamp_entry(entry)
         clean = (not registry_findings
                  and all(not row["findings"]
                          or row["findings"] == ["terminal-shared-across-registries"]

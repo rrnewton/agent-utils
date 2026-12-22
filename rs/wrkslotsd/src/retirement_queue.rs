@@ -375,6 +375,380 @@ fn release_obj(cfg: &Cfg, record: &Value, events: &[Value]) -> Result<Option<Map
     Ok(Some(object))
 }
 
+/// The warm-slot sidecar reader (#3343 warm-slot-timer), mirroring
+/// the Python `wrkslots.warm` strict reader field for field and
+/// word for word. The queue is the one seam the sweep derives from,
+/// so this edition has to block a cache entry inside its deadline in
+/// exactly the words Python uses, and a record nobody can parse
+/// blocks rather than exposing the slot, the way an unreadable hold
+/// already does. Past the deadline the block lifts and nothing here
+/// deletes anything; `warm request` and `warm report` stay in Python.
+const WARM_SCHEMA: &str = "wrkslots/warm-slot/v1";
+const WARM_MAX_DURATION_SECONDS: i64 = 7 * 86_400;
+
+fn warm_name_ok(value: &str) -> bool {
+    // Python NAME_RE: 1-64 of [A-Za-z0-9._-], starting alphanumeric.
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    value.len() <= 64
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+}
+
+fn warm_agent_ok(value: &str) -> bool {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    value.len() <= 32
+        && value != "archive"
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn warm_hex_ok(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, 'a'..='f'))
+}
+
+fn warm_keys_exact(object: &Map<String, Value>, fields: &[&str]) -> bool {
+    object.len() == fields.len() && fields.iter().all(|field| object.contains_key(*field))
+}
+
+/// The Python `repr` of the small JSON values identity errors name.
+fn warm_repr(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => format!("'{text}'"),
+        Some(Value::Bool(true)) => "True".to_string(),
+        Some(Value::Bool(false)) => "False".to_string(),
+        Some(Value::Null) | None => "None".to_string(),
+        Some(other) => other.to_string(),
+    }
+}
+
+fn warm_timestamp(value: Option<&Value>, label: &str) -> Result<i64> {
+    // The writer's one spelling, so both editions judge the same
+    // strings: UTC, second precision, an explicit +00:00.
+    let text = value.and_then(Value::as_str).unwrap_or_default();
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == 25
+        && bytes.iter().enumerate().all(|(index, byte)| match index {
+            4 | 7 => *byte == b'-',
+            10 => *byte == b'T',
+            13 | 16 | 22 => *byte == b':',
+            19 => *byte == b'+',
+            20 | 21 | 23 | 24 => *byte == b'0',
+            _ => byte.is_ascii_digit(),
+        });
+    if !shaped {
+        return Err(format!(
+            "the warm record's {label} isn't a UTC timestamp in the writer's spelling (YYYY-MM-DDTHH:MM:SS+00:00)"
+        ));
+    }
+    crate::schema::parse_timestamp_instant(text, label)
+        .map(|instant| instant.timestamp())
+        .map_err(|_| format!("the warm record's {label} isn't a real time"))
+}
+
+fn warm_duration(value: Option<&Value>) -> Result<i64> {
+    match value.and_then(Value::as_i64) {
+        Some(seconds) if (1..=WARM_MAX_DURATION_SECONDS).contains(&seconds) => Ok(seconds),
+        _ => Err(format!(
+            "a warm duration runs between 1 and {WARM_MAX_DURATION_SECONDS} seconds (a week); there's no default, because nobody has measured a recycle hit rate yet"
+        )),
+    }
+}
+
+fn warm_reason(value: Option<&Value>) -> Result<String> {
+    let Some(text) = value.and_then(Value::as_str) else {
+        return Err("a warm reason is one non-empty line of text".to_string());
+    };
+    let reason = text.trim();
+    if reason.is_empty()
+        || reason.chars().count() > 500
+        || reason
+            .chars()
+            .any(|ch| (ch as u32) < 32 || (ch as u32) == 127)
+    {
+        return Err(
+            "a warm reason is one non-empty line of at most 500 characters, with no control characters"
+                .to_string(),
+        );
+    }
+    Ok(reason.to_string())
+}
+
+struct WarmTerm {
+    requested_at: i64,
+    expires_at: i64,
+    duration_seconds: i64,
+    reason: String,
+}
+
+fn warm_term(value: Option<&Value>, label: &str) -> Result<WarmTerm> {
+    let Some(object) = value.and_then(Value::as_object) else {
+        return Err(format!(
+            "the warm record's {label} doesn't hold exactly requested_at, expires_at, duration_seconds, reason"
+        ));
+    };
+    if !warm_keys_exact(
+        object,
+        &["requested_at", "expires_at", "duration_seconds", "reason"],
+    ) {
+        return Err(format!(
+            "the warm record's {label} doesn't hold exactly requested_at, expires_at, duration_seconds, reason"
+        ));
+    }
+    let term = WarmTerm {
+        requested_at: warm_timestamp(object.get("requested_at"), &format!("{label}.requested_at"))?,
+        expires_at: warm_timestamp(object.get("expires_at"), &format!("{label}.expires_at"))?,
+        duration_seconds: warm_duration(object.get("duration_seconds"))?,
+        reason: warm_reason(object.get("reason"))?,
+    };
+    if term.reason
+        != object
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    {
+        return Err(format!(
+            "the warm record's {label}.reason isn't stored trimmed"
+        ));
+    }
+    if term.expires_at != term.requested_at + term.duration_seconds {
+        return Err(format!(
+            "the warm record's {label} deadline isn't its request plus its duration"
+        ));
+    }
+    Ok(term)
+}
+
+/// One generation's warm block at `now_seconds`, or None when there's
+/// no record or its deadline passed. The identity the caller knows
+/// from the row is checked on every read, and error text carries no
+/// path, so both editions block in the same words.
+fn warm_block(
+    control: &Path,
+    machine: &str,
+    slot: &str,
+    generation: i64,
+    agent: &str,
+    now_seconds: i64,
+) -> Option<String> {
+    let path = control
+        .join("warm")
+        .join(machine)
+        .join(slot)
+        .join(format!("warm.{generation}.json"));
+    let judged = (|| -> Result<Option<(i64, String, String)>> {
+        let info = match std::fs::symlink_metadata(&path) {
+            Ok(info) => info,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                // Python names the bare strerror; drop Rust's suffix.
+                let text = error.to_string();
+                let bare = text.split(" (os error ").next().unwrap_or(&text);
+                return Err(format!("the warm record can't be inspected: {bare}"));
+            }
+        };
+        if !info.is_file() || info.file_type().is_symlink() {
+            return Err("the warm record isn't a regular file".to_string());
+        }
+        if info.len() > 1024 * 1024 {
+            return Err(format!(
+                "the warm record is {} bytes, over the record cap",
+                info.len()
+            ));
+        }
+        let bytes = std::fs::read(&path).map_err(|error| {
+            let text = error.to_string();
+            let bare = text.split(" (os error ").next().unwrap_or(&text);
+            format!("the warm record can't be read: {bare}")
+        })?;
+        let text =
+            String::from_utf8(bytes).map_err(|_| "the warm record isn't UTF-8".to_string())?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| "the warm record isn't valid JSON".to_string())?;
+        let Some(document) = value.as_object() else {
+            return Err("the warm record isn't a JSON object".to_string());
+        };
+        if !warm_keys_exact(
+            document,
+            &[
+                "schema",
+                "machine",
+                "slot",
+                "generation",
+                "agent",
+                "requested_at",
+                "expires_at",
+                "duration_seconds",
+                "reason",
+                "last_used_at",
+                "renewals",
+                "declaration_sha256",
+                "handoff_sha256",
+                "handoff_read_sequence",
+                "checkouts",
+            ],
+        ) {
+            return Err(format!(
+                "the warm record doesn't hold exactly the {WARM_SCHEMA} fields"
+            ));
+        }
+        for (key, want) in [
+            ("schema", json!(WARM_SCHEMA)),
+            ("machine", json!(machine)),
+            ("slot", json!(slot)),
+            ("generation", json!(generation)),
+            ("agent", json!(agent)),
+        ] {
+            if document.get(key) != Some(&want) {
+                return Err(format!(
+                    "the warm record names {key} {}, not {}; a record from another slot, agent, or generation proves nothing about this one",
+                    warm_repr(document.get(key)),
+                    warm_repr(Some(&want))
+                ));
+            }
+        }
+        if !warm_agent_ok(agent) {
+            return Err("the warm record names no usable agent".to_string());
+        }
+        let requested = warm_timestamp(document.get("requested_at"), "requested_at")?;
+        let expires = warm_timestamp(document.get("expires_at"), "expires_at")?;
+        let last_used = warm_timestamp(document.get("last_used_at"), "last_used_at")?;
+        let duration = warm_duration(document.get("duration_seconds"))?;
+        let reason = warm_reason(document.get("reason"))?;
+        if reason
+            != document
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        {
+            return Err("the warm record's reason isn't stored trimmed".to_string());
+        }
+        let Some(raw_renewals) = document.get("renewals").and_then(Value::as_array) else {
+            return Err("the warm record's renewals isn't a list of at most 128".to_string());
+        };
+        if raw_renewals.len() > 128 {
+            return Err("the warm record's renewals isn't a list of at most 128".to_string());
+        }
+        let mut renewals = Vec::new();
+        for (index, entry) in raw_renewals.iter().enumerate() {
+            renewals.push(warm_term(Some(entry), &format!("renewals[{index}]"))?);
+        }
+        // The top level is the current term, so it has to agree with
+        // the last renewal when there is one and with the first
+        // request when there isn't.
+        if let Some(latest) = renewals.last() {
+            if (expires, duration, reason.as_str())
+                != (
+                    latest.expires_at,
+                    latest.duration_seconds,
+                    latest.reason.as_str(),
+                )
+            {
+                return Err(
+                    "the warm record's deadline isn't the one its last renewal set".to_string(),
+                );
+            }
+        } else if expires != requested + duration {
+            return Err(
+                "the warm record's deadline isn't its request plus its duration".to_string(),
+            );
+        }
+        if last_used != requested {
+            return Err(
+                "the warm record's last_used_at isn't seeded at its first request; nothing records a real use yet"
+                    .to_string(),
+            );
+        }
+        let digest_ok = |key: &str| {
+            document
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|text| warm_hex_ok(text, 64))
+        };
+        if !digest_ok("declaration_sha256") || !digest_ok("handoff_sha256") {
+            return Err("the warm record names no declaration and handoff digests".to_string());
+        }
+        match document
+            .get("handoff_read_sequence")
+            .and_then(Value::as_i64)
+        {
+            Some(sequence) if sequence >= 1 => {}
+            _ => return Err("the warm record names no handoff read sequence".to_string()),
+        }
+        let Some(checkouts) = document.get("checkouts").and_then(Value::as_array) else {
+            return Err("the warm record's checkouts isn't a list of 1 to 64".to_string());
+        };
+        if checkouts.is_empty() || checkouts.len() > 64 {
+            return Err("the warm record's checkouts isn't a list of 1 to 64".to_string());
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (index, entry) in checkouts.iter().enumerate() {
+            let Some(object) = entry.as_object() else {
+                return Err(format!(
+                    "the warm record's checkouts[{index}] doesn't hold exactly name, head, landed_ref, start_point"
+                ));
+            };
+            if !warm_keys_exact(object, &["name", "head", "landed_ref", "start_point"]) {
+                return Err(format!(
+                    "the warm record's checkouts[{index}] doesn't hold exactly name, head, landed_ref, start_point"
+                ));
+            }
+            let field = |key: &str| object.get(key).and_then(Value::as_str).unwrap_or_default();
+            let (name, head, landed, start) = (
+                field("name"),
+                field("head"),
+                field("landed_ref"),
+                field("start_point"),
+            );
+            if !warm_name_ok(name)
+                || !warm_hex_ok(head, 40)
+                || !warm_hex_ok(start, 40)
+                || landed.is_empty()
+                || landed.chars().count() > 512
+                || landed
+                    .chars()
+                    .any(|ch| (ch as u32) < 33 || (ch as u32) == 127)
+            {
+                return Err(format!(
+                    "the warm record's checkouts[{index}] doesn't name a checkout, two commit ids, and a landed ref"
+                ));
+            }
+            names.push(name.to_string());
+        }
+        names.sort();
+        if names.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("the warm record names one checkout twice".to_string());
+        }
+        Ok(Some((
+            expires,
+            document
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            reason,
+        )))
+    })();
+    match judged {
+        Err(error) => Some(format!("slot has an unreadable warm record: {error}")),
+        Ok(None) => None,
+        Ok(Some((expires, _text, _reason))) if now_seconds >= expires => None,
+        Ok(Some((_expires, text, reason))) => Some(format!("slot is warm until {text}: {reason}")),
+    }
+}
+
 /// Print the current retirement queue in the Python `human` or
 /// `json` form.
 pub(crate) fn retirement_queue(
@@ -444,6 +818,13 @@ pub(crate) fn retirement_queue(
         record: Value,
     }
     let mut candidates: Vec<Candidate> = Vec::new();
+    // One clock for the whole derivation, as in Python, so two slots
+    // in one queue can't be judged on opposite sides of a deadline
+    // they share.
+    let now_seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
     for record in &slots {
         if record.get("slot_type").and_then(Value::as_str) != Some("agent") {
             continue;
@@ -501,6 +882,27 @@ pub(crate) fn retirement_queue(
                 Err(_) => Some(json!({})),
             }
         };
+        // A warm deadline blocks here (#3343), replacing a handoff
+        // artifact reason the way a hold already does; holds keep
+        // precedence when both apply, because a hold has no deadline
+        // of its own and naming the timer would promise a release the
+        // hold won't allow. Direct remove stays ungated in Python.
+        if let Some(reason) = warm_block(
+            &cfg.control,
+            record
+                .get("machine")
+                .and_then(Value::as_str)
+                .unwrap_or(&selected),
+            &slot,
+            generation,
+            record
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            now_seconds,
+        ) {
+            blocked_reason = Some(reason);
+        }
         if let Some(hold) = &hold {
             let reason = hold.get("reason").and_then(Value::as_str);
             blocked_reason = Some(match reason {

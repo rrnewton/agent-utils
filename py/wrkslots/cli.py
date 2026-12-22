@@ -63,7 +63,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, kachedoctor, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, kachedoctor, outputs, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, warm, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -732,6 +732,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "eden_host_cap",
         "eden_mount_root",
         "eden_in_image_mounts",
+        "strict_disk",
         "eden_mount_protocol",
         "eden_hand_unit_patterns",
         "eden_probe_slice",
@@ -872,6 +873,12 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "stay in the slot directory; only the mount moves. Absent derives a per-host "
         "default under the user's local directory. List the key in ignorable_keys so an "
         "older wrkslots ignores it instead of refusing."
+    ),
+    "strict_disk": (
+        "Strict disk usage for agent creation: every lane needs a registered slot on a "
+        "nested image plus its own build-cache directory, and launchers refuse lanes "
+        "without one. Absent or false keeps historical behaviour. Needs a configured "
+        "build_cache_root. List the key in ignorable_keys so an older wrkslots ignores it."
     ),
     "eden_in_image_mounts": (
         "Mount Eden checkouts inside the worktrees image (#2975 eden-in-image-mounts): "
@@ -1647,10 +1654,11 @@ class _PartialUpdateFound(StateError):
 #: Highest record schema level this build writes (#1788). Level 1 is every
 #: shape written before handoff ignored-file accounting and seal fs_id;
 #: level 2 is those additions; level 3 is the bounded ignored-evidence
-#: summary with its manifest receipt (#1772). A reader that meets unknown
+#: summary with its manifest receipt (#1772); level 4 is the handoff's
+#: collected-outputs accounting (#3344). A reader that meets unknown
 #: keys at load preserves them raw and warns once; only a command acting
 #: on the affected slot refuses, with SchemaSkewRefusal.
-SCHEMA_LEVEL = 3
+SCHEMA_LEVEL = 4
 _WARNED_SKEW_KEYS: set[tuple[str, str]] = set()
 
 
@@ -1928,6 +1936,7 @@ class Config:
     #: create proves Sapling discovery from the host namespace
     #: before it records the slot. Requires worktrees_image.
     eden_in_image_mounts: bool = False
+    strict_disk: bool = False
     #: Eden mount protocol for new slots (#2974): "fuse" or "nfs".
     eden_mount_protocol: str = "fuse"
     #: Hand-made per-slot daemon unit patterns (#2758): unit names with
@@ -2184,6 +2193,10 @@ class Handoff:
     #: Keys a newer writer added, preserved raw at load (#1788).
     unknown_fields: tuple[tuple[str, str], ...] = ()
     ignored_summary: IgnoredEvidenceSummary | None = None
+    #: Declared outputs finish verified in a durable store (#3344,
+    #: level 4), present whenever a declaration exists, ``--none``
+    #: included. None is a legacy slot that never declared.
+    collected_outputs: outputs.CollectedOutputs | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6818,6 +6831,8 @@ def _config_from_raw(
     ):
         raise StateError("configuration.eden_in_image_mounts must be a boolean")
     eden_in_image_mounts = raw.get("eden_in_image_mounts", False) is True
+    if "strict_disk" in raw and not isinstance(raw["strict_disk"], bool):
+        raise StateError("configuration.strict_disk must be a boolean")
     eden_mount_protocol = _as_str(
         raw.get("eden_mount_protocol", "fuse"), "configuration.eden_mount_protocol"
     )
@@ -6911,6 +6926,7 @@ def _config_from_raw(
             )
         ),
         eden_in_image_mounts=eden_in_image_mounts,
+        strict_disk=raw.get("strict_disk", False) is True,
         eden_mount_protocol=eden_mount_protocol,
         eden_hand_unit_patterns=(
             ()
@@ -7200,6 +7216,63 @@ def _slot_build_cache_root(config: "Config", slot: str) -> Path | None:
     if base is None:
         return None
     return base / _build_cache_project_slug(config) / slot
+
+
+def _exact_build_out_link(config: "Config", slot: str, slot_path: Path) -> bool:
+    """Whether ``build-out`` is the exact link strict provisioning makes.
+
+    Only a symlink resolving to this slot's own derived cache root
+    counts, so the name alone allows nothing: a directory, a sibling
+    target, or no derived cache at all still reads as stray contents.
+    Resolution is non-strict ``realpath``, so an exact link whose
+    cache isn't there yet matches. Every copy of the slot-contents
+    rule asks this one function -- the contents check itself, the
+    storage and unregistered-cache censuses, the fenced-removal
+    checks and Eden teardown -- because a copy that only knew the
+    name, or didn't know it at all, is what kept a provisioned slot
+    from finishing. Callers judge the slot type; the link belongs
+    in agent slots only.
+    """
+
+    cache = _slot_build_cache_root(config, slot)
+    link = slot_path / "build-out"
+    return (
+        cache is not None
+        and link.is_symlink()
+        and os.path.realpath(link) == os.path.realpath(cache)
+    )
+
+
+def _dispose_exact_build_out_link(
+    config: "Config", slot: str, slot_type: str, slot_path: Path
+) -> None:
+    """Unlink the exact ``build-out`` link, never following it.
+
+    Removal's directory deleters can't take the link: a plain slot's
+    ``rmdir`` refuses a directory that still holds it, and Eden's
+    teardown passes each entry to ``shutil.rmtree``, which won't
+    take a symlink at all. The link is re-proved exact here, right
+    where it dies, so one that changed after the contents checks
+    refuses instead of riding through on their evidence; ``unlink``
+    then removes the link itself, and the cache behind it stays for
+    removal's own cache cleanup, which deletes it by identity.
+    """
+
+    if slot_type != "agent":
+        return
+    link = slot_path / "build-out"
+    if not os.path.lexists(link):
+        return
+    if not _exact_build_out_link(config, slot, slot_path):
+        raise Refusal(
+            f"{link} isn't slot {slot}'s exact build-cache symlink; "
+            "preserve the slot for inspection"
+        )
+    try:
+        link.unlink()
+    except OSError as exc:
+        raise Refusal(f"cannot remove the build-out link {link}: {exc}") from exc
+    _fsync_directory(slot_path)
 
 
 def _slot_buck_out_root(config: "Config", slot: str) -> Path | None:
@@ -7623,7 +7696,8 @@ def _stale_mount_note(line: str) -> str | None:
 #: Control-directory entries that hold wrkslots storage or locks rather
 #: than being slots: the disk images, the box's per-slot private state,
 #: the default local salvage bundles, the removal proof mirrors (#2449),
-#: and the writer-warming permits (#2835). In the nested layout the
+#: the writer-warming permits (#2835), and the declared-output and
+#: warm-slot records (#3341, #3343). In the nested layout the
 #: control directory is the worktrees directory, so they sit beside the
 #: slot directories and every slot-root scan must skip them -- and no
 #: slot may take one of these names.
@@ -7634,6 +7708,8 @@ _REPRESENTATION_DIRECTORIES = (
     _LOCAL_SALVAGE_DIRECTORY,
     _PROOF_MIRROR_DIRECTORY,
     _WRITER_WARMING_PERMIT_DIRECTORY,
+    "outputs",
+    "warm",
 )
 
 
@@ -11209,6 +11285,10 @@ def _pregather_salvage_facts(
         _assert_handoff_read(
             config, record, _record_slot_directory(config, record)
         )
+        # Nothing is published or bundled early for outputs the store
+        # doesn't hold current (#3344); the locked removal reports the
+        # gate's refusal there, as it reports every refusal dropped here.
+        _assert_outputs_collected(config, record)
         if archive_root is not None:
             # An explicit local archive root has its own remote-recheck
             # refusals under the lock; publishing into it early would
@@ -11617,6 +11697,8 @@ def _handoff_to_obj(handoff: Handoff | None) -> object:
             }
             for item in handoff.ignored_archives
         ]
+    if handoff.collected_outputs is not None:
+        value["collected_outputs"] = handoff.collected_outputs.to_obj()
     for key, encoded in handoff.unknown_fields:
         value[key] = json.loads(encoded)
     return value
@@ -11629,7 +11711,13 @@ def _handoff_from_obj(value: object, label: str) -> Handoff | None:
     unknown_fields = _skew_unknown_fields(
         raw,
         {"recorded_at", "validation", "limitations", "continuation"},
-        {"discarded_unaccounted", "ignored_files", "ignored_archives", "ignored_summary"},
+        {
+            "discarded_unaccounted",
+            "ignored_files",
+            "ignored_archives",
+            "ignored_summary",
+            "collected_outputs",
+        },
         label,
     )
     recorded_at = _as_str(raw["recorded_at"], f"{label}.recorded_at")
@@ -11748,6 +11836,17 @@ def _handoff_from_obj(value: object, label: str) -> Handoff | None:
                     ),
                 ),
             )
+    collected_outputs: outputs.CollectedOutputs | None = None
+    if "collected_outputs" in raw:
+        # Strict, unlike the summary above (#3344): this record decides
+        # what finish verified in the store, so a shape this build can't
+        # judge refuses by name instead of riding along raw.
+        try:
+            collected_outputs = outputs.CollectedOutputs.from_obj(
+                raw["collected_outputs"], f"{label}.collected_outputs"
+            )
+        except outputs.OutputError as exc:
+            raise StateError(str(exc)) from exc
     # A pre-#1772 handoff may list more than the inline limit; history
     # stays readable, only new writers cap the list.
     return Handoff(
@@ -11760,6 +11859,7 @@ def _handoff_from_obj(value: object, label: str) -> Handoff | None:
         tuple(ignored_archives),
         unknown_fields,
         ignored_summary,
+        collected_outputs,
     )
 
 
@@ -17439,6 +17539,37 @@ def _complete_legacy_projection(
     )
 
 
+def _warm_block(
+    config: Config, record: ActiveRecord, now: dt.datetime
+) -> tuple[str, str] | None:
+    """Why this generation's warm deadline blocks a sweep, if it does.
+
+    Returns ``("warm", reason)`` inside the deadline and
+    ``("unreadable", reason)`` for a record nobody can parse strictly,
+    because a malformed record must never expose a slot, exactly as an
+    unreadable hold doesn't. Past the deadline the answer is None and
+    nothing else happens here: the block simply lifts, and ordinary
+    remove re-proves the slot whole (#3343 warm-slot-timer). Warmth
+    covers agent slots only, so a stray file beside a validate row
+    proves nothing and isn't read. One small sidecar read per queued
+    slot, in the class of the hold snapshot beside it, so the shared
+    lock the queue derivation holds never covers slow work.
+    """
+
+    if record.slot_type != "agent":
+        return None
+    location = warm.slot_warm(
+        config.control, record.machine, record.slot, record.generation
+    )
+    try:
+        current = warm.load(location, expected_agent=record.agent)
+    except warm.WarmError as exc:
+        return "unreadable", warm.unreadable_reason(exc)
+    if current is None or current.expired(now):
+        return None
+    return "warm", warm.blocked_reason(current)
+
+
 def _retirement_candidates(
     config: Config,
     state: ActiveState,
@@ -17498,6 +17629,9 @@ def _retirement_candidates(
             else:
                 if snapshot is not None:
                     holds[slot] = snapshot
+    # One clock for the whole derivation, so two slots in one queue
+    # can't be judged on opposite sides of a deadline they share.
+    now = dt.datetime.now(dt.timezone.utc)
     for record in state.slots:
         if record.slot_type != "agent":
             continue
@@ -17536,6 +17670,22 @@ def _retirement_candidates(
         except Refusal as exc:
             blocked_reason = str(exc)
         release, release_void = _owner_release_state(config, record, events, releases)
+        # A warm deadline blocks here and nowhere else in the sweep
+        # (#3343): the queue, retire-pending, and the finisher all
+        # derive from this list, so one named reason keeps a cache
+        # entry out of every bounded batch until its deadline passes,
+        # and then ordinary remove judges it whole, outputs gate
+        # included. A direct remove stays ungated, because a
+        # coordinator evicting a cache on purpose isn't a hazard. The
+        # warm reason replaces a handoff-artifact one the way a hold
+        # already does, since the deadline is why no attempt runs now;
+        # `warm report` carries the fuller recheck. Holds keep
+        # precedence over warmth when both apply: a hold is a hard
+        # human protection with no deadline of its own, so naming the
+        # timer would promise a release the hold won't allow.
+        warm_block = _warm_block(config, record, now)
+        if warm_block is not None:
+            blocked_reason = warm_block[1]
         if hold is not None:
             hold_reason = hold.get("reason")
             if isinstance(hold_reason, str) and hold_reason.strip():
@@ -19312,6 +19462,13 @@ def _registry_storage_inconsistencies(
                     )
                 if record.slot_type == "agent":
                     allowed.add("HANDOFF.md")
+                    # The exact link strict provisioning made (#3333),
+                    # judged as the contents check judges it. This
+                    # census runs first, so without it finish and
+                    # remove refused every provisioned slot as an
+                    # unexpected entry however exact the link was.
+                    if _exact_build_out_link(config, record.slot, slot_path):
+                        allowed.add("build-out")
                 if record.slot_type == "validate":
                     allowed.add("cargo-home")
                 for name in sorted(wanted - actual):
@@ -39383,6 +39540,12 @@ def _ttl_report_rows(
         )
         bundle = str(config.control / "ttl-rescue" / f"{record.slot}.bundle")
         blocked = _ttl_blocked_reason(config, record)
+        if blocked is None:
+            # A warm cache entry isn't an abandoned lane (#3343):
+            # ttl-teardown refuses it by name, so the row says so.
+            warm_block = _warm_block(config, record, now)
+            if warm_block is not None:
+                blocked = ("blocked: warm", warm_block[1])
         blocked_label = blocked[0] if blocked is not None else None
         # Consumer refinement (#1491): a live-owner slot past expiry reads
         # "expired (owner live)" with no ladder next-step — most slots have
@@ -39987,16 +40150,50 @@ def _execute_ttl_slot_rescue(
     }
 
 
-def _assert_ttl_teardown_safe(config: Config, record: ActiveRecord) -> None:
+def _assert_ttl_teardown_safe(
+    config: Config, record: ActiveRecord, *, now: dt.datetime | None = None
+) -> None:
     """Remove-grade gates for TTL teardown (#1576).
 
     Deletion needs more than the #1491 live/held guards: an unread
     handoff and any process still using the tree (cwd, executable,
     descriptors, mappings, mounts, cgroup) refuse exactly as they
-    refuse ``remove``.  Rescue alone keeps only the #1491 guards;
-    it deletes nothing.
+    refuse ``remove``.  Declared outputs the store doesn't hold
+    current refuse the same way (#3344), before the rescue and again
+    under the locks, because a rescue bundle keeps commits and the
+    working tree it staged, not an ignored report.  A warm slot inside
+    its deadline refuses by name too (#3343), and so does a warm record
+    nobody can parse: TTL isn't the warm timer, and a cache entry a
+    coordinator asked to keep shouldn't be rescued as though it were
+    an abandoned lane.  ``now`` is the caller's clock, so a teardown
+    judged with ``--now`` judges warmth at that same moment rather
+    than mixing two clocks in one decision.  Rescue alone keeps only
+    the #1491 guards; it deletes nothing.
     """
     _assert_ttl_not_blocked(config, record)
+    warm_block = _warm_block(
+        config,
+        record,
+        dt.datetime.now(dt.timezone.utc) if now is None else now,
+    )
+    if warm_block is not None:
+        kind, reason = warm_block
+        remedy = (
+            "inspect the warm record under the control directory's warm/ "
+            "tree and repair or remove it by hand, then retry"
+            if kind == "unreadable"
+            else (
+                "let the deadline pass and run retire-pending, which removes "
+                "it through ordinary remove, or evict the cache on purpose "
+                "with a direct remove"
+            )
+        )
+        raise Refusal(
+            f"ttl-teardown refused for slot {record.slot}: {reason}. "
+            "state: REFUSED -- no checkout was rescued or removed. "
+            f"remedy: {remedy}"
+        )
+    _assert_outputs_collected(config, record)
     slot_path = _record_slot_directory(config, record)
     _assert_handoff_read(config, record, slot_path)
     _assert_slot_unused(
@@ -40028,7 +40225,7 @@ def _execute_ttl_slot_teardown(
     ``remove`` refuses. Archiving the registry row stays with the
     removal machinery; this core is proven on fixture projects only.
     """
-    _assert_ttl_teardown_safe(config, record)
+    _assert_ttl_teardown_safe(config, record, now=now)
     stage, _expired_at, _teardown_at = _ttl_slot_stage(record, now, thresholds)
     if stage != "teardown":
         raise Refusal(
@@ -40211,7 +40408,7 @@ def _cmd_ttl_teardown(args: argparse.Namespace) -> int:
         )
     # #1576: deletion also needs the handoff and occupancy gates
     # remove runs; checked again under the locks below.
-    _assert_ttl_teardown_safe(config, before)
+    _assert_ttl_teardown_safe(config, before, now=now)
     hook = (
         _command_ttl_hook(args.rescue_hook_command)
         if args.rescue_hook_command
@@ -40257,7 +40454,7 @@ def _cmd_ttl_teardown(args: argparse.Namespace) -> int:
         # #1491 re-check under the locks: the owner could have appeared
         # or a hold could have been placed while the rescue ran lock-free.
         # #1576: the handoff and occupancy gates re-check with it.
-        _assert_ttl_teardown_safe(config, current)
+        _assert_ttl_teardown_safe(config, current, now=now)
         if current != before:
             raise Refusal(
                 f"slot {args.slot} changed in the registry while its rescue ran; "
@@ -44233,6 +44430,7 @@ def _assert_checkout_safe(
     ignored_mode: _IgnoredMode = "refuse",
     ignored_sink: dict[str, tuple[_IgnoredFile, ...]] | None = None,
     expected_ignored: tuple[_IgnoredFile, ...] | None = None,
+    collected_triples: tuple[tuple[str, int, str], ...] | None = None,
     eden_slot: str | None = None,
     eden_generation: int | None = None,
     eden_created_at: str | None = None,
@@ -44352,32 +44550,14 @@ def _assert_checkout_safe(
     for entry in checkout.provisioned:
         if not _provisioned_unchanged(path, entry):
             raise _provisioned_changed_refusal(checkout.name, entry)
-    if expected_ignored is not None:
-        # A remove recheck of a finish-recorded decision (#1686): the
-        # ignored files must still be exactly what finish recorded.
-        current_ignored = _ignored_files_outside_caches(config, checkout, path, vcs)
-        current_ignored = _finish_ignored_subset(
-            current_ignored,
-            tolerated_provisioned,
-            nested_prefixes,
-            config.provisioned_allowlist,
-        )
-        if _ignored_triples(current_ignored) != _ignored_triples(expected_ignored):
-            raise Refusal(
-                f"checkout {checkout.name} gitignored files changed after finish "
-                f"recorded them: {_ignored_diff(_ignored_triples(expected_ignored), _ignored_triples(current_ignored), path, vcs)}; "
-                "restore the recorded files exactly (path, size "
-                "and sha256 in the handoff) and rerun remove"
-            )
-        status_lines = [
+    if expected_ignored is None and status and ignored_mode != "refuse":
+        # Finish with --archive-ignored/--discard-ignored (#1686): only
+        # ignored lines may remain; tracked or untracked work still
+        # refuses, a collected untracked output included, because
+        # collection replaces the archive for ignored files only.
+        blocking = [
             line for line in status.splitlines() if not line.startswith("! ")
         ]
-        status = "\n".join(status_lines) + ("\n" if status_lines else "")
-    elif status and ignored_mode != "refuse":
-        # Finish with --archive-ignored/--discard-ignored (#1686): only
-        # ignored lines may remain; tracked or untracked work still refuses.
-        lines = status.splitlines()
-        blocking = [line for line in lines if not line.startswith("! ")]
         if blocking:
             raise Refusal(
                 f"checkout {checkout.name} is dirty or has untracked/ignored files "
@@ -44385,13 +44565,66 @@ def _assert_checkout_safe(
                 "gitignored files only: commit intended work and publish it before "
                 "finishing; keep a handoff out of commits (use write-handoff)"
             )
-        collected = _ignored_files_outside_caches(config, checkout, path, vcs)
-        collected = _finish_ignored_subset(
-            collected, tolerated_provisioned, nested_prefixes, config.provisioned_allowlist
+    if (
+        expected_ignored is not None
+        or (
+            collected_triples
+            and any(line.startswith("! ") for line in status.splitlines())
         )
-        if collected and ignored_sink is not None:
-            ignored_sink[checkout.name] = collected
-        status = ""
+        or (status and ignored_mode != "refuse")
+    ):
+        # One inventory judges every ignored decision (#3344). Git may
+        # collapse an ignored directory into one status line, so status
+        # text never decides: exact collected triples leave the
+        # inventory, and the remainder keeps refusing, archiving,
+        # discarding, or matching the finish record exactly as before.
+        # Callers that don't pass triples, recycle and recovery among
+        # them, judge the whole inventory.
+        current_ignored = _ignored_files_outside_caches(config, checkout, path, vcs)
+        current_ignored = _finish_ignored_subset(
+            current_ignored,
+            tolerated_provisioned,
+            nested_prefixes,
+            config.provisioned_allowlist,
+        )
+        current_ignored = _without_collected_outputs(
+            current_ignored, collected_triples
+        )
+        if expected_ignored is not None:
+            # A remove recheck of a finish-recorded decision (#1686): the
+            # ignored files finish judged must still be exactly what it
+            # recorded, beside the outputs the store already holds. The
+            # recorded side drops collected triples too, so a report
+            # archived before the gate existed and collected since
+            # doesn't wedge its slot.
+            expected_ignored = _without_collected_outputs(
+                expected_ignored, collected_triples
+            )
+            if _ignored_triples(current_ignored) != _ignored_triples(expected_ignored):
+                raise Refusal(
+                    f"checkout {checkout.name} gitignored files changed after finish "
+                    f"recorded them: {_ignored_diff(_ignored_triples(expected_ignored), _ignored_triples(current_ignored), path, vcs)}; "
+                    "restore the recorded files exactly (path, size "
+                    "and sha256 in the handoff) and rerun remove"
+                )
+            status_lines = [
+                line for line in status.splitlines() if not line.startswith("! ")
+            ]
+            status = "\n".join(status_lines) + ("\n" if status_lines else "")
+        elif ignored_mode == "refuse":
+            if not current_ignored:
+                status_lines = [
+                    line
+                    for line in status.splitlines()
+                    if not line.startswith("! ")
+                ]
+                status = "\n".join(status_lines) + ("\n" if status_lines else "")
+            # A remainder leaves the status whole, so the refusal below
+            # keeps its established words for an undeclared ignored file.
+        else:
+            if current_ignored and ignored_sink is not None:
+                ignored_sink[checkout.name] = current_ignored
+            status = ""
     if status:
         first = status.splitlines()[0]
         raise Refusal(
@@ -51962,6 +52195,28 @@ def _assert_receipt_ignored_files(
 
     recorded = receipt.get("ignored_files", [])
     current = _ignored_files_outside_caches(config, checkout, path, vcs)
+    if "collected_outputs" in receipt:
+        # The receipt's own collected entries (#3344), parsed strictly,
+        # so this recheck works at a moved fenced path without reading
+        # the declaration again. Subtraction is by exact triple: a
+        # report that changed after salvage stays in the inventory and
+        # refuses below, while the store's copy never has to be archived
+        # a second time to prove it safe.
+        try:
+            collected = outputs.collected_entries_from_obj(
+                receipt["collected_outputs"], "salvage receipt.collected_outputs"
+            )
+        except outputs.OutputError as exc:
+            raise StateError(str(exc)) from exc
+        if not collected or any(item.root != checkout.name for item in collected):
+            raise StateError(
+                "salvage receipt.collected_outputs doesn't name this "
+                f"checkout's collected outputs: {checkout.name}"
+            )
+        current = _without_collected_outputs(
+            current,
+            tuple((item.path, item.size, item.sha256) for item in collected),
+        )
     observed: list[dict[str, object]] = []
     archive = receipt.get("ignored_archive")
     summary_raw = receipt.get("ignored_summary")
@@ -52052,6 +52307,7 @@ def _salvage_agent_slot(
     owner_proven_dead: bool = False,
     archive_private_history: bool = False,
     ignored_mode: _IgnoredMode = "refuse",
+    collected_outputs: outputs.CollectedOutputs | None = None,
 ) -> tuple[dict[str, object], ...]:
     """Salvage every checkout and initialized submodule of an agent slot.
 
@@ -52156,6 +52412,14 @@ def _salvage_agent_slot(
     ignored_by_checkout: dict[str, tuple[_IgnoredFile, ...]] = {}
     for checkout, path, _detached, _drift, _never_push in candidates:
         files = _ignored_files_outside_caches(config, checkout, path, vcs)
+        # Exact collected triples leave the unfiltered inventory first
+        # (#3344), before the recorded-decision comparison and the
+        # refuse/archive/discard branch alike. Finish's decision only
+        # ever covered the remainder, and a submodule candidate's name
+        # is no declaration root, so its files stay whole.
+        files = _without_collected_outputs(
+            files, _collected_triples(collected_outputs, checkout.name)
+        )
         if files:
             ignored_by_checkout[checkout.name] = files
     _assert_record_actable(record, "remove")
@@ -52163,7 +52427,17 @@ def _salvage_agent_slot(
         # A finish-recorded ignored decision (#1686) is enforced here:
         # the files must still match it exactly, and a remove flag that
         # disagrees with it refuses.
-        recorded_ignored = _handoff_ignored_by_checkout(config, record.handoff)
+        recorded_ignored = {
+            name: remainder
+            for name, files in _handoff_ignored_by_checkout(
+                config, record.handoff
+            ).items()
+            if (
+                remainder := _without_collected_outputs(
+                    files, _collected_triples(collected_outputs, name)
+                )
+            )
+        }
         recorded_mode: _IgnoredMode = (
             "archive"
             if record.handoff.ignored_files[0].disposition == "archived"
@@ -52470,6 +52744,21 @@ def _salvage_agent_slot(
                         )
                 if name in ignored_archives:
                     receipt["ignored_archive"] = ignored_archives[name]
+    if collected_outputs is not None:
+        # Each checkout receipt carries that root's collected entries
+        # (#3344), ignored remainder or not, so the recheck after the
+        # fence can subtract exact triples at the moved path. Build-cache
+        # outputs belong to no checkout receipt: they live in the handoff
+        # and the receipt file outside the slot.
+        for receipt in receipts:
+            name = _as_str(receipt.get("checkout"), "salvage receipt.checkout")
+            collected = [
+                item.to_obj()
+                for item in collected_outputs.outputs
+                if item.root == name
+            ]
+            if collected:
+                receipt["collected_outputs"] = collected
     prepared_facts = {
         checkout.name: facts for checkout, _p, _d, _dr, _n, facts in prepared
     }
@@ -53385,6 +53674,10 @@ def _assert_slot_contents_values(
         allowed_names.add(".eden-state")
     if slot_type == "agent":
         allowed_names.add("HANDOFF.md")
+        # Strict disk provisioning links build-out to this slot's exact
+        # cache directory (#3333), and only that symlink is allowed.
+        if _exact_build_out_link(config, slot, slot_path):
+            allowed_names.add("build-out")
     if slot_type == "validate":
         # Consumer-owned build home inside the slot root (#2698); never
         # a storage finding, never a barrier to removal.
@@ -55004,6 +55297,7 @@ def _handoff_preconditions(
     ignored_mode: _IgnoredMode = "refuse",
     ignored_sink: dict[str, tuple[_IgnoredFile, ...]] | None = None,
     expected_ignored: Mapping[str, tuple[_IgnoredFile, ...]] | None = None,
+    collected_outputs: outputs.CollectedOutputs | None = None,
     eden_candidates_since: str | None = None,
     removal_eden: bool = False,
 ) -> tuple[Path, tuple[Checkout, ...]]:
@@ -55022,6 +55316,7 @@ def _handoff_preconditions(
             expected_ignored=(
                 None if expected_ignored is None else expected_ignored.get(item.name, ())
             ),
+            collected_triples=_collected_triples(collected_outputs, item.name),
             eden_slot=record.slot,
             eden_generation=record.generation,
             eden_created_at=record.created_at,
@@ -55046,6 +55341,7 @@ def _remove_preconditions(
     agent_batch: _AgentRemoveBatchContext | None = None,
     ignore_invoking_ancestry: bool = False,
     check_use: bool = True,
+    collected_outputs: outputs.CollectedOutputs | None = None,
 ) -> tuple[Path, tuple[Checkout, ...]]:
     if record.handoff is None:
         raise Refusal(
@@ -55056,6 +55352,12 @@ def _remove_preconditions(
     # still be landed or open. Containing remote refs legitimately move
     # as pull requests land and branches are deleted, so identity is the
     # checkout heads, not the recorded containment.
+    if collected_outputs is None:
+        # The gate reads the declaration again (#3344), so a handoff
+        # that only collected outputs doesn't read as dirt and a receipt
+        # that went missing since finish refuses by name. A legacy slot
+        # answers None here and keeps the existing rules.
+        collected_outputs = _assert_outputs_collected(config, record)
     accounting_sink: list[dict[str, object]] = []
     expected_ignored = (
         _handoff_ignored_by_checkout(config, record.handoff)
@@ -55069,6 +55371,7 @@ def _remove_preconditions(
         accounting=True,
         accounting_sink=accounting_sink,
         expected_ignored=expected_ignored,
+        collected_outputs=collected_outputs,
         eden_candidates_since=record.handoff.recorded_at,
         removal_eden=True,
     )
@@ -55145,6 +55448,20 @@ def _slot_blockers(
                 ),
             }
         )
+    # The output gate (#3344) reads once here: its problems join the
+    # blockers below with their own kinds and details, and a verified
+    # record keeps a collected report from also reading as dirt. A
+    # legacy slot answers None, so it gains no output blocker.
+    checked_outputs: outputs.CheckedOutputs | None = None
+    try:
+        checked_outputs = _output_gate(config, record)
+    except Refusal as exc:
+        blockers.append({"kind": "slot-inconsistent", "detail": str(exc)})
+    collected_outputs = (
+        None
+        if checked_outputs is None or checked_outputs.problems
+        else checked_outputs.collected
+    )
     accounting_sink: list[dict[str, object]] = []
     expected_ignored = (
         _handoff_ignored_by_checkout(config, record.handoff)
@@ -55166,6 +55483,9 @@ def _slot_blockers(
                         None
                         if expected_ignored is None
                         else expected_ignored.get(item.name, ())
+                    ),
+                    collected_triples=_collected_triples(
+                        collected_outputs, item.name
                     ),
                     eden_slot=record.slot,
                     eden_generation=record.generation,
@@ -55221,6 +55541,8 @@ def _slot_blockers(
                     ),
                 }
             )
+    if checked_outputs is not None:
+        blockers.extend(dict(problem) for problem in checked_outputs.problems)
     try:
         _assert_slot_unused(
             slot_path,
@@ -55272,6 +55594,1744 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
             where = f" [{checkout}]" if isinstance(checkout, str) else ""
             print(f"- {blocker['kind']}{where}: {blocker['detail']}")
     return 0
+
+
+
+def _strict_not_on_image(
+    record: ActiveRecord, slot_dir: Path, detail: str
+) -> Refusal:
+    """One provable strict refusal, in the wording agentctl types.
+
+    ``main`` prints every ``Refusal`` as exit 3 with ``REFUSED:``, but
+    agentctl's detector (``rs/agentctl/src/strict_disk.rs``) reads
+    only the provisioning facts it names -- ``isn't on an image
+    mount`` and its siblings in ``PROVISION_REFUSALS`` -- as proof a
+    lane is unprovisioned. A corrupt config or a checker that
+    couldn't answer must never borrow that wording, or a traceback
+    could age into a freeze; those go through
+    :func:`_strict_could_not_check` instead.
+    """
+
+    return Refusal(
+        f"slot {record.slot} at {slot_dir} isn't on an image mount "
+        f"wrkslots recorded for it: {detail}; strict disk mode needs a "
+        "nested image slot, so migrate it with wrkslots migrate or "
+        "recreate it as an image slot"
+    )
+
+
+def _strict_could_not_check(detail: str) -> Refusal:
+    """A strict refusal that proves nothing about the lane itself.
+
+    The mount table wouldn't read, a loop device can't be identified,
+    a record is corrupt or mid-relocation. Creation still fails
+    closed on it, exactly as it does on a corrupt configuration, but
+    the wording names no provisioning fact, so the detector reports
+    a checker to fix rather than a violation to escalate.
+    """
+
+    return Refusal(f"strict-provision couldn't judge this lane: {detail}")
+
+
+def _strict_mount_document(
+    entry: slotimage.MountEntry, kind: str
+) -> dict[str, str]:
+    return {
+        "source": entry.source,
+        "mount_point": str(entry.mount_point),
+        "fstype": entry.fstype,
+        "kind": kind,
+    }
+
+
+def _strict_mount_table() -> list[slotimage.MountEntry]:
+    try:
+        return slotimage.mount_table()
+    except slotimage.ImageError as exc:
+        raise _strict_could_not_check(
+            f"the mount table cannot be read ({exc})"
+        ) from exc
+
+
+def _strict_top_mount(
+    table: Sequence[slotimage.MountEntry],
+    point: Path,
+    record: ActiveRecord,
+    slot_dir: Path,
+    absent: str,
+) -> slotimage.MountEntry:
+    """The visible topmost mount at ``point``, or a typed refusal.
+
+    A listed layer nobody can reach proves nothing, so the stack
+    order and the mount a lookup actually reaches are checked the
+    way the removal census checks them (#2392). A mount hidden under
+    another one is a provable fact about the lane; a stack in no
+    provable order, or a point that can't be opened, isn't.
+    """
+
+    top, why = _topmost_mount_at(table, point)
+    if top is None:
+        if why.startswith("nothing is mounted"):
+            raise _strict_not_on_image(record, slot_dir, absent)
+        raise _strict_could_not_check(why)
+    hidden = _mount_visible_at(top, point)
+    if hidden is not None:
+        if "not the listed mount" in hidden:
+            raise _strict_not_on_image(record, slot_dir, hidden)
+        raise _strict_could_not_check(hidden)
+    return top
+
+
+def _strict_loop_backing(
+    entry: slotimage.MountEntry,
+    image_file: Path,
+    point: Path,
+    record: ActiveRecord,
+    slot_dir: Path,
+) -> None:
+    mismatch = _loop_backing_mismatch(entry.source, image_file, point)
+    if mismatch is None:
+        return
+    if "cannot be compared" in mismatch:
+        raise _strict_could_not_check(mismatch)
+    raise _strict_not_on_image(record, slot_dir, mismatch)
+
+
+def _strict_slot_image_mount(
+    config: Config,
+    record: ActiveRecord,
+    slot_dir: Path,
+    table: Sequence[slotimage.MountEntry],
+) -> dict[str, str]:
+    """The slot's own recorded image mount, and only that one.
+
+    Any loop or fuse mount used to count, which an Eden mount and a
+    slot merely sitting under somebody else's image both satisfied.
+    The machinery already knows the three shapes a slot's storage
+    takes, so each is proved against its own record: a per-slot
+    image by the identity check ``slotimage.mount_state`` runs for
+    every other caller (kernel loop or fuse2fs, this slot's file,
+    its root rather than a bind of part of it); a worktrees-image
+    bind by its recorded subvolume on a loop backed by this
+    project's image file; and the direct layout by the project's
+    image mounted at the slots directory, with the slot reached on
+    that very mount as its own subvolume -- a plain directory inside
+    the image has no quota of its own and doesn't count. No record
+    at all is a plain slot, whatever happens to be mounted over it.
+    """
+
+    try:
+        image = slotimage.load(config.control, record.slot_type, record.slot)
+    except slotimage.ImageError as exc:
+        raise _strict_could_not_check(
+            f"the slot image record cannot be read ({exc})"
+        ) from exc
+    if image is not None:
+        if Path(os.path.abspath(image.location)) != Path(os.path.abspath(slot_dir)):
+            raise _strict_could_not_check(
+                f"slot {record.slot} records its image at {image.location}, "
+                f"not at {slot_dir}; a relocation or removal may hold it"
+            )
+        if image.phase != "ready":
+            raise _strict_could_not_check(
+                f"slot {record.slot} has an image record in phase "
+                f"{image.phase!r}, not a finished image"
+            )
+        top = _strict_top_mount(
+            table,
+            slot_dir,
+            record,
+            slot_dir,
+            f"nothing is mounted there, though the slot records the "
+            f"image {image.slot_image}",
+        )
+        if posixpath.normpath(top.root) != "/":
+            raise _strict_not_on_image(
+                record,
+                slot_dir,
+                f"the mount there shows {top.root} of a file system, "
+                "not the root of this slot's recorded image",
+            )
+        # The topmost layer alone: mount_state's own table reader
+        # takes the last line at a point, and a stacked mount's last
+        # line needn't be the one a lookup reaches.
+        state, detail = slotimage.mount_state(image.slot_image, slot_dir, [top])
+        if state in ("kernel", "fuse"):
+            return _strict_mount_document(top, "slot-image")
+        if state == "unverifiable":
+            raise _strict_could_not_check(detail)
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the mount there is {detail}, which is not this slot's "
+            f"recorded image {image.slot_image}",
+        )
+    settings = config.worktrees_image
+    if settings is None:
+        raise _strict_not_on_image(
+            record, slot_dir, "no per-slot image is recorded for it"
+        )
+    if settings.direct:
+        return _strict_direct_image_mount(config, settings, record, slot_dir, table)
+    try:
+        binds = worktreesimage.load_bind_records(config.control)
+    except worktreesimage.WorktreesImageError as exc:
+        raise _strict_could_not_check(
+            f"the worktrees-image bind records cannot be read ({exc})"
+        ) from exc
+    bind = binds.get(record.slot)
+    if bind is None:
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            "no per-slot image and no worktrees-image bind is recorded "
+            "for it",
+        )
+    subvolume = bind.subvolume
+    if (
+        not subvolume
+        or subvolume in (".", "..")
+        or "/" in subvolume
+        or os.path.isabs(subvolume)
+    ):
+        raise _strict_could_not_check(
+            f"the bind record of slot {record.slot} names an invalid "
+            f"subvolume {subvolume!r}"
+        )
+    if bind.target is not None and Path(os.path.abspath(bind.target)) != Path(
+        os.path.abspath(slot_dir)
+    ):
+        raise _strict_could_not_check(
+            f"slot {record.slot} records its bind at {bind.target}, "
+            f"not at {slot_dir}; a relocation or removal may hold it"
+        )
+    top = _strict_top_mount(
+        table,
+        slot_dir,
+        record,
+        slot_dir,
+        f"nothing is mounted there, though the slot records a bind "
+        f"of subvolume {subvolume}",
+    )
+    if top.fstype != "btrfs" or posixpath.normpath(top.root) != f"/{subvolume}":
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the mount there is {top.fstype} from {top.source} "
+            f"(device {top.device}, root {top.root}), not the slot's "
+            f"own bind of subvolume {subvolume}",
+        )
+    _strict_loop_backing(
+        top, settings.image_file(config.root), slot_dir, record, slot_dir
+    )
+    return _strict_mount_document(top, "worktrees-bind")
+
+
+def _strict_direct_image_mount(
+    config: Config,
+    settings: worktreesimage.WorktreesImageSettings,
+    record: ActiveRecord,
+    slot_dir: Path,
+    table: Sequence[slotimage.MountEntry],
+) -> dict[str, str]:
+    """The direct layout's proof: the project's image, the slot's subvolume.
+
+    No mount stands at the slot itself here, so the image mounted at
+    the slots directory has to be this project's own file -- btrfs,
+    its root, a loop backed by the configured image -- and a lookup
+    of the slot has to reach that very mount, not something mounted
+    inside it. The inode-256 check then keeps a plain directory at
+    the slot's place from counting as the slot's storage, exactly as
+    ``_is_owned_direct_subvolume_root`` judges it for the census.
+    """
+
+    if Path(os.path.abspath(slot_dir)).parent != Path(
+        os.path.abspath(config.worktrees)
+    ):
+        raise _strict_could_not_check(
+            f"slot {record.slot} lives at {slot_dir}, not directly "
+            f"under the slots directory {config.worktrees} the worktrees "
+            "image mounts at"
+        )
+    top = _strict_top_mount(
+        table,
+        config.worktrees,
+        record,
+        slot_dir,
+        f"the worktrees image is not mounted at {config.worktrees}",
+    )
+    if top.fstype != "btrfs" or posixpath.normpath(top.root) != "/":
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the mount at {config.worktrees} is {top.fstype} from "
+            f"{top.source} (device {top.device}, root {top.root}), not "
+            "this project's worktrees image",
+        )
+    _strict_loop_backing(
+        top, settings.image_file(config.root), config.worktrees, record, slot_dir
+    )
+    if top.mount_id is None:
+        raise _strict_could_not_check(
+            f"the mount listed at {config.worktrees} has no mount id "
+            "to compare the slot against"
+        )
+    try:
+        fd = os.open(
+            slot_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except FileNotFoundError:
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            "the slot directory does not exist in the mounted "
+            "worktrees image",
+        ) from None
+    except OSError as exc:
+        raise _strict_could_not_check(
+            f"{slot_dir} cannot be opened to check which mount it "
+            f"reaches ({exc})"
+        ) from exc
+    try:
+        try:
+            reached = _fd_mount_id(fd, str(slot_dir))
+        except Refusal as exc:
+            raise _strict_could_not_check(str(exc)) from exc
+    finally:
+        os.close(fd)
+    if reached != top.mount_id:
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the slot directory reaches mount {reached}, not the "
+            f"worktrees image's mount {top.mount_id}: another mount "
+            "covers the slot",
+        )
+    if not worktreesimage.is_subvolume(slot_dir):
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            "the slot is a plain directory inside the worktrees image, "
+            "not its own subvolume",
+        )
+    return _strict_mount_document(top, "worktrees-direct")
+
+
+def _strict_cache_shape(cache: Path) -> None:
+    """Refuse anything but directories where the cache will stand.
+
+    The configured base may itself be a symlink an operator chose,
+    so it only has to reach a directory. The project, slot and cargo
+    directories under it are wrkslots' own, and a symlink there would
+    send the lane's builds outside the cache the link names, so a
+    file or a link standing in one of those places is a provisioning
+    fact in its own right -- in ``--check`` and in provisioning
+    alike, before anything is created.
+    """
+
+    cargo = cache / "cargo"
+    base = cache.parent.parent
+    if os.path.lexists(base) and not base.is_dir():
+        raise Refusal(
+            f"the cargo directory {cargo} is absent; strict-provision "
+            f"would create it, but {base} is not a directory"
+        )
+    for path in (cache.parent, cache, cargo):
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _strict_could_not_check(
+                f"{path} cannot be inspected ({exc})"
+            ) from exc
+        if stat.S_ISDIR(metadata.st_mode):
+            continue
+        kind = (
+            "symlink"
+            if stat.S_ISLNK(metadata.st_mode)
+            else "file"
+            if stat.S_ISREG(metadata.st_mode)
+            else "non-directory"
+        )
+        raise Refusal(
+            f"the cargo directory {cargo} is absent; strict-provision "
+            f"would create it, but a {kind} stands at {path}"
+        )
+
+
+def _strict_build_cache_mount(
+    cache: Path, table: Sequence[slotimage.MountEntry]
+) -> dict[str, str]:
+    """The image holding the configured build cache, reached for real.
+
+    No record names the centralized build image the way a slot's
+    record names its own, so the configured ``build_cache_root`` is
+    the authority here and this only proves the mount holding it is
+    an image at all: a loop device, or a fuse2fs mount of a regular
+    file. An Eden mount, an sshfs mount and the host file system
+    itself all refuse, which ``fstype.startswith("fuse")`` couldn't
+    say. The nearest existing ancestor has to reach the listed
+    mount too, so a layer hidden under a later mount proves nothing
+    about where the cargo directory would land.
+    """
+
+    target = Path(os.path.realpath(cache))
+    hits = [
+        entry
+        for entry in table
+        if target == entry.mount_point or target.is_relative_to(entry.mount_point)
+    ]
+    if not hits:
+        raise _strict_could_not_check(f"no mount in the table holds {cache}")
+    point = max((entry.mount_point for entry in hits), key=lambda p: len(str(p)))
+    top, why = _topmost_mount_at(table, point)
+    if top is None:
+        raise _strict_could_not_check(why)
+    if top.mount_id is None:
+        raise _strict_could_not_check(
+            f"the mount listed at {point} has no mount id to compare "
+            "the build cache against"
+        )
+    ancestor = target
+    while not ancestor.exists():
+        ancestor = ancestor.parent
+    try:
+        fd = os.open(
+            ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except OSError as exc:
+        raise _strict_could_not_check(
+            f"{ancestor} cannot be opened to check which mount the "
+            f"build cache reaches ({exc})"
+        ) from exc
+    try:
+        try:
+            reached = _fd_mount_id(fd, str(ancestor))
+        except Refusal as exc:
+            raise _strict_could_not_check(str(exc)) from exc
+    finally:
+        os.close(fd)
+    if reached != top.mount_id:
+        raise Refusal(
+            f"build cache {cache} isn't on an image mount wrkslots can "
+            f"reach: {ancestor} reaches mount {reached}, not the listed "
+            f"mount {top.mount_id} at {point}"
+        )
+    if re.fullmatch(r"/dev/loop[0-9]+(p[0-9]+)?", top.source) or (
+        top.fstype == "fuse.ext4" and Path(top.source).is_file()
+    ):
+        return _strict_mount_document(top, "build-cache")
+    raise Refusal(
+        f"build cache {cache} isn't on an image mount: the mount "
+        f"holding it is {top.fstype} from {top.source} at "
+        f"{top.mount_point}; configure build_cache_root inside the "
+        "centralized build image"
+    )
+
+
+def _strict_build_out_link(slot_dir: Path, cache: Path) -> bool:
+    """Whether an exact ``build-out`` link already stands in the slot.
+
+    Judged before anything is created, so a bad link refuses without
+    the cache directory appearing beside it first. The link names
+    exactly this slot's cache directory, so it can't reach a sibling,
+    and a link pointing anywhere else refuses rather than being
+    replaced.
+    """
+
+    link = slot_dir / "build-out"
+    try:
+        metadata = link.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _strict_could_not_check(
+            f"{link} cannot be inspected ({exc})"
+        ) from exc
+    if not stat.S_ISLNK(metadata.st_mode):
+        raise Refusal(f"{link} exists and isn't the build-cache symlink")
+    if os.path.realpath(link) != os.path.realpath(cache):
+        raise Refusal(f"{link} points at {os.readlink(link)}, not {cache}")
+    return True
+
+
+def _cmd_strict_provision(args: argparse.Namespace) -> int:
+    """Prove strict disk mode and provision one slot's build cache.
+
+    Without SLOT it reports whether this workspace declares strict
+    mode, which is how launchers ask without parsing this file. With
+    one, the slot must be an active agent slot standing on the image
+    wrkslots recorded for it, and the configured build cache must
+    sit in an image of its own; then <base>/<slug>/<slot>/cargo is
+    created and linked from the slot as build-out. Validate slots
+    refuse here rather than in every caller: no lane may be boxed
+    into validation storage, and a caller that forgot to ask about
+    the type shouldn't be the difference.
+
+    The registry locks span the record read, both mount proofs, the
+    link judgement and the writes, so no other mutation can remove,
+    recycle or relocate the slot between the proof and the cache
+    landing in it. ``--check`` takes them shared and creates
+    nothing, which means it has to verify the cargo directory it
+    skips creating: a slot with a link and no cache fails its own
+    report instead of passing it.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    document: dict[str, object] = {"strict_disk": config.strict_disk}
+    if args.slot is None:
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    if not config.strict_disk:
+        raise Refusal(
+            "this workspace doesn't declare strict_disk; nothing to provision"
+        )
+    _validate_name(args.slot, "slot")
+    check = bool(getattr(args, "check", False))
+    wait = getattr(args, "wait_lock", None)
+    # Queues without the configuration locks (#2833); the SHA gate
+    # pins the values judged below: strict_disk, build_cache_root and
+    # the image sections the slot's storage is proved against.
+    with _mutation_locks(
+        config, 30.0 if wait is None else float(wait), shared=check
+    ):
+        state = _load_active(config, require_repository=False)
+        record = next((item for item in state.slots if item.slot == args.slot), None)
+        if record is None:
+            raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+        if record.slot_type != "agent":
+            raise Refusal(
+                f"slot {args.slot} is a {record.slot_type} slot, so it "
+                f"is not an active slot on {config.machine} that "
+                "strict-provision can provision for a lane; create an "
+                "agent slot and provision that one"
+            )
+        slot_dir = _record_slot_directory(config, record)
+        if config.build_cache_root is None:
+            raise Refusal("strict_disk needs a configured build_cache_root")
+        cache = _slot_build_cache_root(config, args.slot)
+        assert cache is not None
+        table = _strict_mount_table()
+        mount = _strict_slot_image_mount(config, record, slot_dir, table)
+        # Everything is judged before anything is created, so a bad
+        # link or a cache on the host file system refuses without a
+        # cargo directory appearing first.
+        _strict_cache_shape(cache)
+        cache_mount = _strict_build_cache_mount(cache, table)
+        link_present = _strict_build_out_link(slot_dir, cache)
+        cargo = cache / "cargo"
+        link = slot_dir / "build-out"
+        if check:
+            if not link_present:
+                raise Refusal(f"{link} is absent; strict-provision would create it")
+            if not cargo.is_dir():
+                raise Refusal(f"{cargo} is absent; strict-provision would create it")
+        else:
+            try:
+                cargo.mkdir(parents=True, exist_ok=True)
+                if not link_present:
+                    link.symlink_to(cache)
+            except OSError as exc:
+                raise _strict_could_not_check(
+                    f"provisioning {cargo} and {link} failed ({exc}); "
+                    "fix the cause and retry, because provisioning is "
+                    "idempotent"
+                ) from exc
+            _fsync_directory_may_be_committed(cache, "the cargo directory")
+            if not link_present:
+                _fsync_directory_may_be_committed(slot_dir, "the build-out link")
+            # The writes are re-proved rather than assumed: a success
+            # document naming a cache that isn't there is what the
+            # detector would otherwise have to catch for us.
+            _strict_cache_shape(cache)
+            if not cargo.is_dir() or not _strict_build_out_link(slot_dir, cache):
+                raise _strict_could_not_check(
+                    f"{cargo} or {link} changed while strict-provision "
+                    "was writing them"
+                )
+        document.update(
+            slot=args.slot, slot_dir=str(slot_dir), image_mount=mount,
+            build_cache=str(cache), build_cache_mount=cache_mount,
+            build_out_link=str(link),
+        )
+    print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
+
+
+def _outputs_roots(config: Config, record: ActiveRecord) -> dict[str, Path]:
+    """The roots one slot may declare outputs under (#3341, #3344)."""
+
+    roots: dict[str, Path] = {}
+    for checkout in record.checkouts:
+        if checkout.name == outputs.BUILD_CACHE_ROOT:
+            raise Refusal(
+                f"slot {record.slot} has a checkout named {outputs.BUILD_CACHE_ROOT!r}, "
+                "which outputs reserve for the build cache; rename the checkout"
+            )
+        roots[checkout.name] = _stored_path(config, checkout.path, "checkout path")
+    cache = _slot_build_cache_root(config, record.slot)
+    if cache is not None:
+        roots[outputs.BUILD_CACHE_ROOT] = cache
+    return roots
+
+
+def _slot_output_record(
+    config: Config, record: ActiveRecord
+) -> outputs.SlotOutputs:
+    return outputs.slot_outputs(
+        config.control, record.machine, record.slot, record.generation, record.agent
+    )
+
+
+#: Advances that continue a lane's work, so its output records carry.
+#: `owner-transferred` also covers a same-generation rebind, but only
+#: generation changes enter the history below, and a rename is the one
+#: transfer that changes it.
+_OUTPUTS_CARRY_ACTIONS = frozenset(
+    {
+        "handoff-checkpoint-superseded",
+        "handoff-superseded",
+        "owner-reopened",
+        "owner-transferred",
+    }
+)
+_OUTPUTS_RECYCLE_ACTIONS = frozenset({"slot-recycled", "slot-recycled-by-recovery"})
+
+
+def _outputs_carry_source_from_events(
+    current: outputs.SlotOutputs, events: Sequence[Mapping[str, object]]
+) -> tuple[outputs.SlotOutputs | None, str | None]:
+    """The earlier records a crash left owed to this generation, if any.
+
+    Publishing a carry only after the registry write is the right order
+    for a failed write, but a crash in that window used to leave the
+    new generation looking undeclared, and undeclared slots keep the
+    old removal rules. The event that advanced the generation is
+    already durable when the window opens, though, and its action says
+    exactly what a filename can't: a transfer, reopen or supersede
+    continues the work, while a recycle starts a lane that owes
+    nothing. This folds only the slot's current incarnation, so a
+    reused name can't inherit a removed lane's records either.
+
+    The walk goes back through consecutive carries rather than stopping
+    at the previous generation. A second advance can crash in the same
+    window before any reader runs, and the records are then two
+    generations back; a recycle, a creation or an imported baseline
+    ends the walk, since nothing before it was carried into this lane.
+    An advance this build doesn't recognise returns its reason instead
+    of guessing, because guessing "undeclared" is the failure being
+    fixed here.
+    """
+
+    snapshot: tuple[int, str] | None = None
+    advances: list[tuple[str, tuple[int, str], tuple[int, str]]] = []
+
+    def identity(value: object, label: str) -> tuple[int, str] | None:
+        recorded = _as_mapping(value, label)
+        if recorded.get("slot") != current.slot:
+            return None
+        return (
+            _as_int(recorded.get("generation"), f"{label}.generation", minimum=1),
+            _as_str(recorded.get("agent"), f"{label}.agent"),
+        )
+
+    for event in events:
+        kind = event.get("kind")
+        if kind == "state-imported":
+            payload = _as_mapping(event["payload"], "state-imported payload")
+            imported = _as_mapping(payload.get("active"), "imported active state")
+            snapshot = None
+            advances = []
+            for value in _as_list(imported.get("slots"), "imported active state.slots"):
+                recorded = _as_mapping(value, "imported active state slot")
+                if recorded.get("slot") == current.slot:
+                    snapshot = identity(recorded, "imported active state slot")
+            continue
+        if kind != "active-state-recorded":
+            continue
+        payload = _as_mapping(event["payload"], "active-state-recorded payload")
+        if payload.get("slot") != current.slot:
+            continue
+        raw_record = payload.get("record")
+        if raw_record is None:
+            snapshot = None
+            advances = []
+            continue
+        advanced = identity(raw_record, "active-state-recorded record")
+        if advanced is None:
+            return None, (
+                f"slot {current.slot} registry history records another slot in its "
+                "place, so nobody can tell whether its declared outputs carry"
+            )
+        if snapshot is None:
+            advances = []
+        elif advanced[0] != snapshot[0]:
+            action = payload.get("action")
+            advances.append(
+                (action if isinstance(action, str) else "", snapshot, advanced)
+            )
+        snapshot = advanced
+    if snapshot != (current.generation, current.agent):
+        # No event log, no slot in it, or a record that's moved on since
+        # the caller read it. A real carry crash can't look like any of
+        # these, because the advance ensures the log and appends its
+        # event before the window opens, so legacy and stale records
+        # keep the rules they already had.
+        return None, None
+    for action, previous, _advanced in reversed(advances):
+        if action in _OUTPUTS_RECYCLE_ACTIONS:
+            return None, None
+        if action not in _OUTPUTS_CARRY_ACTIONS or previous[0] >= _advanced[0]:
+            return None, (
+                f"slot {current.slot} generation {_advanced[0]} arrived by "
+                f"{action!r} from generation {previous[0]}, which doesn't say "
+                "whether its declared outputs carry; the earlier declaration "
+                "stays in force until somebody reconciles it"
+            )
+        source = outputs.SlotOutputs(
+            directory=current.directory,
+            machine=current.machine,
+            slot=current.slot,
+            generation=previous[0],
+            agent=previous[1],
+        )
+        if outputs.declaration_present(source):
+            return source, None
+    return None, None
+
+
+def _owed_outputs_carry(
+    config: Config, record: ActiveRecord
+) -> tuple[outputs.PreparedCarry | None, str | None]:
+    """Records a crash left owed to this generation, judged and ready.
+
+    Only a missing current declaration beside an earlier one needs the
+    history, so an ordinary undeclared slot never loads the event log
+    for this, and the event memo still serves a slot that does. A
+    source that can't be judged comes back as a reason rather than an
+    exception, because `slot-blockers` needs it as a blocker and cache
+    cleaning needs it as a reason to keep every tree.
+    """
+
+    current = _slot_output_record(config, record)
+    if outputs.declaration_present(current) or not outputs.earlier_declaration_present(
+        current
+    ):
+        return None, None
+    source, unresolved = _outputs_carry_source_from_events(
+        current, _load_events(config, record.machine)
+    )
+    if source is None:
+        return None, unresolved
+    try:
+        prepared = outputs.prepare_carry(source, current)
+    except outputs.OutputError as exc:
+        return None, (
+            f"slot {record.slot} generation {record.generation} is owed the "
+            f"output records of generation {source.generation}, and they "
+            f"can't be judged: {exc}"
+        )
+    if prepared.declaration is None:
+        return None, None
+    return prepared, None
+
+
+def _recover_owed_outputs(config: Config, record: ActiveRecord) -> None:
+    """Publish a carry a crash interrupted, for a caller that may write.
+
+    Declare, collect and the next advance all hold the outputs lock and
+    have already proved the record current, so they can finish the
+    interrupted carry before they judge anything. Without this a fresh
+    `--none` would quietly replace a declaration the lane still owed,
+    and a second advance would carry the absence forward. Readers use
+    `_owed_outputs_carry` in memory instead, which keeps them read-only.
+    """
+
+    prepared, unresolved = _owed_outputs_carry(config, record)
+    if unresolved is not None:
+        raise Refusal(unresolved)
+    if prepared is None:
+        return
+    try:
+        prepared.write()
+    except outputs.OutputError as exc:
+        raise Refusal(str(exc)) from exc
+
+
+@contextlib.contextmanager
+def _outputs_carry(
+    config: Config, record: ActiveRecord, advanced: ActiveRecord
+) -> Iterator[Callable[[], None]]:
+    """Carry output records across an advance, around the registry write.
+
+    The caller wraps its state write in this and calls the yielded
+    commit right after it. Judging the records first means a malformed
+    declaration or receipt refuses the advance by name, with nothing
+    changed, instead of escaping as a traceback; writing them only
+    once the new generation is durable means a failed state write
+    can't strand a declaration for a generation that never happened.
+    The outputs lock spans both halves, so a declaration can't land
+    in between under either generation's name. Recycle doesn't use
+    this at all, which is the whole distinction: its new lane starts
+    undeclared, and a reader that finds no current declaration asks
+    this advance's durable event rather than inferring one from
+    filenames (`_outputs_carry_source_from_events`).
+    """
+
+    if record.slot_type != "agent" or advanced.generation == record.generation:
+        yield lambda: None
+        return
+    old = _slot_output_record(config, record)
+    new = _slot_output_record(config, advanced)
+    with outputs.locked(old):
+        # An earlier crash may have left this generation's own carry
+        # unpublished. Finishing it first keeps this advance from
+        # carrying an absence forward as though nobody had declared.
+        _recover_owed_outputs(config, record)
+        try:
+            prepared = outputs.prepare_carry(old, new)
+        except outputs.OutputError as exc:
+            raise Refusal(str(exc)) from exc
+
+        def commit() -> None:
+            try:
+                prepared.write()
+            except outputs.OutputError as exc:
+                raise Refusal(str(exc)) from exc
+
+        yield commit
+
+
+def _output_gate(
+    config: Config, record: ActiveRecord
+) -> outputs.CheckedOutputs | None:
+    """One gate read, or None for a slot the gate doesn't cover (#3344).
+
+    Validate slots aren't gated, and neither is an agent slot nobody
+    declared outputs for: it never opted in, so the existing rules
+    judge it exactly as before. A missing current file isn't quite
+    that answer on its own, though, since a crash between a carry's
+    registry write and its publication leaves exactly that shape. The
+    gate reconstructs those records from the durable advance and
+    judges them in memory, which keeps read-only callers read-only,
+    while a recycle or an imported baseline owes nothing and stays
+    legacy. The declaration decides before the roots do, because a
+    legacy slot with a checkout named like the reserved build-cache
+    root must not start refusing over a declaration it never made. A
+    malformed declaration still counts as present, and its problem
+    refuses by name.
+
+    The undeclared path costs three stats of the current file and one
+    listing attempt of a directory that usually isn't there; the
+    repeated stat is deliberate, since a declaration can land while
+    the history is being read. It loads no event history, resolves no roots, hashes nothing and builds no
+    ignored inventory, so removal keeps exactly the work it had apart
+    from those probes and the outputs lock an advance or a cache
+    cleaning takes on purpose.
+    """
+
+    if record.slot_type != "agent":
+        return None
+    slot_outputs = _slot_output_record(config, record)
+    if not outputs.declaration_present(slot_outputs):
+        prepared, unresolved = _owed_outputs_carry(config, record)
+        if unresolved is not None:
+            return outputs.CheckedOutputs(
+                True,
+                ({"kind": "outputs-carry-incomplete", "detail": unresolved},),
+            )
+        if prepared is not None:
+            return prepared.check(_outputs_roots(config, record))
+        if not outputs.declaration_present(slot_outputs):
+            return None
+        # A declaration landed while the history was being read, so
+        # the current file below is the one to judge.
+    checked = outputs.check_collected(
+        slot_outputs, _outputs_roots(config, record)
+    )
+    return checked if checked.declaration_present else None
+
+
+def _output_refusal(
+    record: ActiveRecord,
+    problems: Sequence[Mapping[str, object]],
+    state: str,
+) -> Refusal:
+    """The gate's refusal, in the words both editions share (#3344)."""
+
+    named = "; ".join(
+        f"{problem['kind']}: {problem['detail']}" for problem in problems
+    )
+    return Refusal(
+        f"slot {record.slot} declared outputs aren't collected and "
+        f"current: {named}. state: REFUSED -- {state}. remedy: collect "
+        "the declared outputs again with "
+        f"'wrkslots outputs collect {record.slot} --store-plugin PLUGIN', "
+        "then rerun"
+    )
+
+
+def _assert_outputs_collected(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    state: str = "nothing was removed",
+) -> outputs.CollectedOutputs | None:
+    """Refuse a declared slot whose outputs aren't collected and current.
+
+    Returns the verified record for a declared slot and None for a
+    legacy or validate one. Nothing here spawns the store plugin: the
+    coordinator collects first, and the command that would delete the
+    slot only rehashes what the receipt names.
+    """
+
+    checked = _output_gate(config, record)
+    if checked is None:
+        return None
+    if checked.problems:
+        raise _output_refusal(record, checked.problems, state)
+    assert checked.collected is not None
+    return checked.collected
+
+
+def _collected_triples(
+    collected: outputs.CollectedOutputs | None, root: str
+) -> tuple[tuple[str, int, str], ...] | None:
+    """One checkout's collected (path, bytes, sha256) triples, or None.
+
+    None means the caller didn't ask for the carve-out, which is how
+    recycle and recovery keep judging ignored files whole. An empty
+    tuple is a declared slot with nothing collected under this root.
+    """
+
+    if collected is None:
+        return None
+    return tuple(
+        (item.path, item.size, item.sha256)
+        for item in collected.outputs
+        if item.root == root
+    )
+
+
+def _without_collected_outputs(
+    files: tuple[_IgnoredFile, ...],
+    triples: Sequence[tuple[str, int, str]] | None,
+) -> tuple[_IgnoredFile, ...]:
+    """The ignored inventory minus exact collected triples (#3344).
+
+    Exact means path, size, and sha256 together, so a changed report
+    and an undeclared sibling in the same collapsed ignored directory
+    both stay for the existing rules to judge. A symlink never leaves
+    this way either: its triple hashes a target string, and a collected
+    output is a regular file the gate rehashed without following links.
+    """
+
+    if not triples:
+        return files
+    collected = set(triples)
+    return tuple(
+        item
+        for item in files
+        if item.link_target is not None
+        or (item.path, item.size, item.sha256) not in collected
+    )
+
+
+def _outputs_record(
+    args: argparse.Namespace,
+) -> tuple[Config, ActiveRecord, outputs.SlotOutputs, dict[str, Path]]:
+    """The slot one outputs command names, with the roots it may declare.
+
+    Roots are the slot's checkouts and its build cache, since those are the
+    two places a slot's work lands. A checkout named like the reserved
+    build-cache root refuses by name rather than leaving a declaration
+    ambiguous.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    _validate_name(args.slot, "slot")
+    state = _load_active(config, require_repository=False)
+    record = next((item for item in state.slots if item.slot == args.slot), None)
+    if record is None:
+        raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+    if record.slot_type != "agent":
+        raise Refusal(
+            f"slot {record.slot} has type {record.slot_type}, and declared outputs "
+            "cover agent slots only for now; a validation slot's evidence already "
+            "lives outside it (#3341 slot-output-collection)"
+        )
+    expected = getattr(args, "expected_generation", None)
+    if expected is not None and record.generation != expected:
+        raise Refusal(
+            f"slot {args.slot} generation {record.generation} does not match "
+            f"--expected-generation {expected}"
+        )
+    return (
+        config,
+        record,
+        _slot_output_record(config, record),
+        _outputs_roots(config, record),
+    )
+
+
+def _outputs_still_current(
+    config: Config, before: ActiveRecord, *, action: str = "collect"
+) -> None:
+    """Refuse when the slot moved while outputs were being written.
+
+    Collection runs a store plugin with no registry lock held, as slow work
+    here always does, so the generation it read has to be re-proved before
+    a receipt can name it. Declare re-proves it under the outputs lock for
+    the same reason: an advance holds that lock across its registry write
+    and its carry, so a declaration queued behind one must refuse the
+    generation it read rather than write into the old lane's records.
+    """
+
+    state = _load_active(config, require_repository=False)
+    current = next((item for item in state.slots if item.slot == before.slot), None)
+    if current is None or (current.generation, current.agent) != (
+        before.generation,
+        before.agent,
+    ):
+        if action == "declare":
+            raise Refusal(
+                f"slot {before.slot} changed in the registry while its outputs "
+                "were being declared; no declaration was written for a "
+                "generation that isn't current. Retry declare"
+            )
+        raise Refusal(
+            f"slot {before.slot} changed in the registry while its outputs were "
+            "being collected; the stored objects are harmless, but no receipt was "
+            "written for a generation that isn't current. Retry collect"
+        )
+
+
+def _cmd_outputs(args: argparse.Namespace) -> int:
+    """Declare, collect, or judge one slot's outputs (#3341).
+
+    ``check`` is the teardown readiness question in full: whether the
+    slot's declared outputs reached a durable store, beside every blocker
+    remove would raise for its commits, checkouts, handoff, and live
+    processes. Remove enforces a declared slot's outputs now (#3344
+    output-removal-gate), so those problems appear in both lists.
+    ``output_problems`` stays the full readiness list, because it alone
+    carries ``outputs-not-declared``: an undeclared slot keeps the
+    existing removal rules, and readiness still asks somebody to say
+    what the slot owed.
+    """
+
+    config, record, slot_outputs, roots = _outputs_record(args)
+    try:
+        if args.outputs_command == "declare":
+            added = [
+                outputs.parse_output(text, required=True) for text in args.output or ()
+            ] + [
+                outputs.parse_output(text, required=False)
+                for text in args.optional_output or ()
+            ]
+            with outputs.locked(slot_outputs):
+                _outputs_still_current(config, record, action="declare")
+                _recover_owed_outputs(config, record)
+                declared = outputs.declare(
+                    slot_outputs, added, roots, none=bool(args.none)
+                )
+            document: dict[str, object] = {
+                "slot": record.slot,
+                "generation": record.generation,
+                "agent": record.agent,
+                "declaration": str(slot_outputs.declaration_path),
+                "outputs": [
+                    {"root": item.root, "path": item.path, "required": item.required}
+                    for item in declared
+                ],
+            }
+            print(json.dumps(document, indent=2, sort_keys=True))
+            return 0
+        if args.outputs_command == "collect":
+            environment: dict[str, str] = {}
+            for text in args.store_env or ():
+                key, separator, value = text.partition("=")
+                if not separator or not key:
+                    raise Refusal(f"invalid --store-env {text!r}: name one as KEY=VALUE")
+                environment[key] = value
+            plugin = outputs.StorePlugin(
+                [args.store_plugin, *(args.store_plugin_arg or ())],
+                environment,
+                timeout_seconds=args.store_timeout_seconds,
+            )
+            with outputs.locked(slot_outputs):
+                _outputs_still_current(config, record)
+                _recover_owed_outputs(config, record)
+                receipt = outputs.collect(
+                    slot_outputs,
+                    roots,
+                    plugin,
+                    collected_at=_utc_now(),
+                    before_write=lambda: _outputs_still_current(config, record),
+                )
+            print(json.dumps(receipt, indent=2, sort_keys=True))
+            return 0
+    except outputs.OutputError as exc:
+        raise Refusal(str(exc)) from exc
+    # The gate reconstructs a carry a crash interrupted; only a slot it
+    # calls legacy still needs the plain check, which is what names it
+    # `outputs-not-declared` for readiness.
+    checked = _output_gate(config, record)
+    problems = (
+        [dict(problem) for problem in checked.problems]
+        if checked is not None
+        else outputs.check(slot_outputs, roots)
+    )
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    with _remote_containment_scope(mirror_root):
+        blockers = _slot_blockers(config, record, _GitVcs())
+    ready = not problems and not blockers
+    document = {
+        "slot": record.slot,
+        "generation": record.generation,
+        "agent": record.agent,
+        "ready_for_teardown": ready,
+        "output_problems": problems,
+        "remove_blockers": blockers,
+        "removal_enforces_outputs": True,
+    }
+    if args.json:
+        print(json.dumps(document, indent=2, sort_keys=True))
+    elif ready:
+        print(
+            f"slot {record.slot}: ready for teardown; its commits are accounted "
+            "for and its declared outputs are in a durable store"
+        )
+    else:
+        print(f"slot {record.slot}: not ready for teardown")
+        for problem in problems:
+            print(f"- output {problem['kind']}: {problem['detail']}")
+        for blocker in blockers:
+            print(f"- remove {blocker['kind']}: {blocker['detail']}")
+        print(
+            "note: remove enforces a declared slot's outputs, while an "
+            "undeclared slot keeps the existing rules"
+        )
+    return 0 if ready else 1
+
+
+def _warm_hold_reason(
+    config: Config,
+    record: ActiveRecord,
+    events: Sequence[Mapping[str, object]],
+) -> str | None:
+    """The hold blocking this slot, in the queue's words, or None.
+
+    Holds replay from the events when the log exists and read the
+    snapshot otherwise, which is ``_load_hold``'s rule. An unreadable
+    snapshot still holds, because it must never expose the slot.
+    """
+
+    try:
+        hold = _load_hold(config, record.slot, record.machine, events=events)
+    except Refusal:
+        return "slot is held: hold record is unreadable"
+    if hold is None:
+        return None
+    reason = hold.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return f"slot is held: {reason}"
+    return "slot is held: hold record is unreadable"
+
+
+def _warm_handoff_read(
+    config: Config,
+    record: ActiveRecord,
+    events: Sequence[Mapping[str, object]],
+) -> tuple[_HandoffRead | None, str | None]:
+    """The matching enqueued handoff read, or why there isn't one.
+
+    Warmth needs the exact state the retirement queue derives from: a
+    handoff artifact whose provenance matches the latest coordinator
+    read, with retirement enqueued. That read hands the record its
+    artifact digest and event sequence cleanly, so both ride along.
+    A corrupt event log still raises, as it does in the queue; only an
+    ordinary refusal becomes a named problem here.
+    """
+
+    latest = _latest_handoff_read(record, events)
+    try:
+        artifact = _resolve_handoff_artifact(
+            config, record, _record_slot_directory(config, record), events=events
+        )
+    except StateError:
+        raise
+    except Refusal as exc:
+        return None, str(exc)
+    if artifact is None:
+        return None, (
+            f"slot {record.slot} has no handoff artifact, so no coordinator "
+            "read can queue it for retirement"
+        )
+    if latest is None or not _handoff_read_matches_artifact(latest, artifact):
+        return None, (
+            f"slot {record.slot} contains a handoff no matching coordinator "
+            "read covers; run read-handoff and read its output first"
+        )
+    if not latest.retirement_enqueued:
+        return None, (
+            f"slot {record.slot}'s handoff was read but not queued for "
+            "retirement; run read-handoff again so the sweep owns it"
+        )
+    return latest, None
+
+
+def _warm_checkouts(record: ActiveRecord) -> tuple[warm.WarmCheckout, ...]:
+    return tuple(
+        warm.WarmCheckout(
+            name=checkout.name,
+            head=checkout.head,
+            landed_ref=checkout.landed_ref,
+            start_point=checkout.start_point,
+        )
+        for checkout in record.checkouts
+    )
+
+
+def _warm_now(args: argparse.Namespace) -> dt.datetime:
+    # --now follows ttl-report's precedent, so tests and operators can
+    # judge a deadline at a named moment instead of sleeping.
+    return (
+        _parse_timestamp(args.now, "--now")
+        if args.now is not None
+        else dt.datetime.now(dt.timezone.utc)
+    )
+
+
+def _cmd_warm_request(args: argparse.Namespace) -> int:
+    """Keep one finished slot as a cache entry, or renew its deadline.
+
+    Eligibility is the plan's definition of a cache entry, judged in
+    an order that names the real cause first: an agent slot with a
+    finish handoff, declared outputs collected and current, no hold,
+    a matching enqueued handoff read, and no checkout blocker other
+    than live processes. The outputs rule is stricter than the removal
+    gate on purpose, because an undeclared slot keeps the existing
+    removal rules while nobody can tell its results from its internal
+    state, and that isn't a cache entry. Live processes don't refuse:
+    a coordinator naturally asks right after reading the handoff while
+    the lane is still exiting, so the owner needn't be dead and the
+    report classifies the live use instead.
+    """
+
+    _require_coordinator_authorized(args, "keeping a slot warm")
+    if args.coordinator_pid is not None:
+        _capture_caller_process(args.coordinator_pid, "coordinator")
+    config = _load_config(args.project_root, args.machine)
+    _validate_name(args.slot, "slot")
+    state = _load_active(config, require_repository=False)
+    record = next((item for item in state.slots if item.slot == args.slot), None)
+    if record is None:
+        raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+    if record.generation != args.expected_generation:
+        raise Refusal(
+            f"slot {args.slot} generation {record.generation} does not match "
+            f"--expected-generation {args.expected_generation}"
+        )
+    if record.slot_type != "agent":
+        raise Refusal(
+            f"slot {record.slot} has type {record.slot_type}, and warm slots "
+            "cover agent slots only; a validation slot's evidence already "
+            "lives outside it, and its checkout isn't a cache a later lane "
+            "starts from (#3343 warm-slot-timer). state: REFUSED -- no warm "
+            "record was written"
+        )
+    try:
+        term = warm.make_term(
+            _warm_now(args), args.duration_seconds, args.reason
+        )
+    except warm.WarmError as exc:
+        raise Refusal(
+            f"{exc}. state: REFUSED -- no warm record was written"
+        ) from exc
+    if record.handoff is None:
+        raise Refusal(
+            f"slot {record.slot} has no finish handoff, so it isn't a cache "
+            "entry; its commits aren't accounted for yet. state: REFUSED -- "
+            "no warm record was written. remedy: finish the slot, read its "
+            "handoff, then ask again"
+        )
+    if not record.checkouts or len(record.checkouts) > warm.MAX_CHECKOUTS:
+        raise Refusal(
+            f"slot {record.slot} records {len(record.checkouts)} checkouts, "
+            f"and a warm record carries 1 to {warm.MAX_CHECKOUTS}; there's "
+            "no checkout state a later lane could start from. state: "
+            "REFUSED -- no warm record was written"
+        )
+    checked = _output_gate(config, record)
+    if checked is None:
+        raise Refusal(
+            f"slot {record.slot} hasn't declared its outputs, so it isn't a "
+            "cache entry; an undeclared slot keeps the existing removal "
+            "rules, but warmth is stricter on purpose, because nobody can "
+            "tell its results from its internal state. state: REFUSED -- no "
+            "warm record was written. remedy: declare its outputs, with "
+            "--none when its commits are the only result, collect them, "
+            "finish and read the handoff, then ask again"
+        )
+    if checked.problems:
+        raise _output_refusal(record, checked.problems, "no warm record was written")
+    assert checked.collected is not None
+    events = _load_events(config, record.machine)
+    hold = _warm_hold_reason(config, record, events)
+    if hold is not None:
+        raise Refusal(
+            f"{hold}; a held slot isn't a cache entry a timer may release. "
+            "state: REFUSED -- no warm record was written. remedy: unhold "
+            "the slot only when the hold is no longer needed, then ask again"
+        )
+    read, problem = _warm_handoff_read(config, record, events)
+    if read is None:
+        raise Refusal(
+            f"{problem}. state: REFUSED -- no warm record was written"
+        )
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    with _remote_containment_scope(mirror_root):
+        blockers = _slot_blockers(config, record, _GitVcs())
+    live = [item for item in blockers if item["kind"] == "live-processes"]
+    other = [item for item in blockers if item["kind"] != "live-processes"]
+    if other:
+        named = "; ".join(f"{item['kind']}: {item['detail']}" for item in other)
+        raise Refusal(
+            f"slot {record.slot} isn't a cache entry yet: {named}. state: "
+            "REFUSED -- no warm record was written. remedy: clear every "
+            "named blocker, then ask again; live processes alone wouldn't "
+            "have refused"
+        )
+    location = warm.slot_warm(
+        config.control, record.machine, record.slot, record.generation
+    )
+    with warm.locked(location):
+        # The census above ran with no lock held, as slow work here
+        # always does, so the row this record names gets re-proved
+        # before the write. A heartbeat may legitimately move while a
+        # lane exits; the generation, agent, handoff, and checkouts
+        # may not, and neither may a hold arrive in the interval.
+        current_state = _load_active(config, require_repository=False)
+        current = next(
+            (item for item in current_state.slots if item.slot == record.slot), None
+        )
+        if current is None or (
+            current.generation,
+            current.agent,
+            current.slot_type,
+            current.handoff,
+            current.checkouts,
+        ) != (
+            record.generation,
+            record.agent,
+            record.slot_type,
+            record.handoff,
+            record.checkouts,
+        ):
+            raise Refusal(
+                f"slot {record.slot} changed in the registry while its warm "
+                "request was being judged. state: REFUSED -- no warm record "
+                "was written. remedy: look at the slot again, then ask again"
+            )
+        if _warm_hold_reason(
+            config, record, _load_events(config, record.machine)
+        ) is not None:
+            raise Refusal(
+                f"slot {record.slot} was held while its warm request was "
+                "being judged. state: REFUSED -- no warm record was written"
+            )
+        try:
+            existing = warm.load(location, expected_agent=record.agent)
+        except warm.WarmError as exc:
+            raise Refusal(
+                f"{warm.unreadable_reason(exc)}; a request won't silently "
+                "replace a record nobody can parse. state: REFUSED -- no "
+                "warm record was written. remedy: inspect "
+                f"{location.path} by hand"
+            ) from exc
+        if existing is not None and len(existing.renewals) >= warm.MAX_RENEWALS:
+            raise Refusal(
+                f"slot {record.slot} already carries {warm.MAX_RENEWALS} "
+                "renewals, and its history won't grow without bound. state: "
+                "REFUSED -- no warm record was written"
+            )
+        # Re-running request is the renewal: it appends this term to
+        # the history and moves the deadline, rather than silently
+        # replacing the record. Nothing else renews a cache, and a
+        # read least of all. The snapshot refreshes to the state this
+        # request just re-proved, while requested_at and last_used_at
+        # stay at the first request.
+        written = warm.WarmRecord(
+            machine=record.machine,
+            slot=record.slot,
+            generation=record.generation,
+            agent=record.agent,
+            requested_at=(
+                term.requested_at if existing is None else existing.requested_at
+            ),
+            expires_at=term.expires_at,
+            duration_seconds=term.duration_seconds,
+            reason=term.reason,
+            last_used_at=(
+                term.requested_at if existing is None else existing.last_used_at
+            ),
+            renewals=() if existing is None else (*existing.renewals, term),
+            declaration_sha256=checked.collected.declaration_sha256,
+            handoff_sha256=read.sha256,
+            handoff_read_sequence=read.sequence,
+            checkouts=_warm_checkouts(record),
+        )
+        warm.write(location, written)
+    document: dict[str, object] = {
+        **written.to_obj(),
+        "record": str(location.path),
+        "renewal": existing is not None,
+        "renewals_count": len(written.renewals),
+        "live_processes": [str(item["detail"]) for item in live],
+        "note": (
+            "the retirement sweep honours this deadline and ordinary "
+            "remove judges the slot whole after it; a direct remove can "
+            "still evict the cache on purpose, and nothing deletes the "
+            "slot unattended"
+        ),
+    }
+    print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
+
+
+_WARM_CLASSIFICATIONS = (
+    "warm",
+    "expired-ready",
+    "expired-blocked",
+    "invalidated",
+    "unreadable",
+    "stale",
+)
+_WARM_REPORT_NOTES = (
+    "nothing evicts a warm slot under disk pressure yet, and no warm "
+    "eviction threshold is configured; the disk signals above are the "
+    "ones that already exist, not a policy",
+    "nothing matches a warm slot to a new lane yet, so last_used_at stays "
+    "seeded at the first request until matchmaking records a real use",
+    "nothing deletes a warm slot unattended: past its deadline the block "
+    "lifts, and a coordinator-run retire-pending or finisher --apply "
+    "removes it through ordinary remove with every guard intact",
+    "direct remove stays ungated, because a coordinator evicting a cache "
+    "on purpose isn't a hazard; the deadline binds the sweep and "
+    "ttl-teardown, not that decision",
+    "requests and renewals are countable now, but recycle hit rates "
+    "aren't measured, so there's still no default duration worth guessing",
+)
+
+
+def _warm_allocated_image_bytes(config: Config, record: ActiveRecord) -> int | None:
+    """Allocated slot and state image bytes, when they're cheap to know.
+
+    Two ``lstat`` calls on the recorded image files, never a tree walk:
+    a report that measures every cache to say which deadline passed
+    would cost more than the question is worth. A slot with no image
+    record, or one this host can't read, answers None rather than a
+    confident zero.
+    """
+
+    try:
+        image = _slot_image_at(config, _record_slot_directory(config, record))
+    except Refusal:
+        return None
+    if image is None:
+        return None
+    total = 0
+    found = False
+    for path in (image.slot_image, image.state_image):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+            total += info.st_blocks * 512
+            found = True
+    return total if found else None
+
+
+def _warm_invalidated_reasons(
+    config: Config,
+    record: ActiveRecord,
+    current: warm.WarmRecord,
+    blockers: Sequence[Mapping[str, object]],
+    events: Sequence[Mapping[str, object]],
+) -> list[str]:
+    """Why this slot stopped being the cache entry somebody asked for.
+
+    Heads, outputs, or the handoff moving after the request all mean
+    the slot holds state the request didn't prove, and eviction should
+    refuse by name rather than treat it as warmth. The output problems
+    come from the blockers the caller already collected, so a large
+    report file isn't rehashed twice for one report; only the small
+    declaration is read again, to compare its digest.
+    """
+
+    reasons: list[str] = []
+    if record.handoff is None:
+        reasons.append("the finish handoff is gone, so the slot isn't finished now")
+    recorded = {item.name: item for item in current.checkouts}
+    present = {item.name: item for item in _warm_checkouts(record)}
+    for name in sorted(set(recorded) | set(present)):
+        before, after = recorded.get(name), present.get(name)
+        if before is None:
+            reasons.append(f"checkout {name} appeared after the warm request")
+        elif after is None:
+            reasons.append(f"checkout {name} vanished after the warm request")
+        elif before != after:
+            reasons.append(
+                f"checkout {name} moved after the warm request: recorded "
+                f"head {before.head} on {before.landed_ref} from "
+                f"{before.start_point}, now head {after.head} on "
+                f"{after.landed_ref} from {after.start_point}"
+            )
+    try:
+        declared = outputs.load_declaration(_slot_output_record(config, record))
+        if declared is None:
+            # A carry a crash interrupted is still this slot's
+            # declaration, so warmth doesn't call it vanished.
+            prepared, unresolved = _owed_outputs_carry(config, record)
+            if unresolved is not None:
+                reasons.append(f"outputs-carry-incomplete: {unresolved}")
+            declared = None if prepared is None else prepared.declared()
+    except outputs.OutputError as exc:
+        reasons.append(f"the output declaration is unreadable: {exc}")
+    else:
+        if declared is None:
+            reasons.append("the output declaration vanished after the warm request")
+        elif outputs.declaration_digest(declared) != current.declaration_sha256:
+            reasons.append("the output declaration changed after the warm request")
+    for blocker in blockers:
+        kind = str(blocker["kind"])
+        if kind.startswith("outputs-") or kind == "heads-changed-since-handoff":
+            reasons.append(f"{kind}: {blocker['detail']}")
+    read, problem = _warm_handoff_read(config, record, events)
+    if read is None:
+        reasons.append(str(problem))
+    elif (read.sha256, read.sequence) != (
+        current.handoff_sha256,
+        current.handoff_read_sequence,
+    ):
+        reasons.append(
+            "the handoff read moved after the warm request: recorded "
+            f"{current.handoff_sha256} at sequence "
+            f"{current.handoff_read_sequence}, now {read.sha256} at "
+            f"sequence {read.sequence}"
+        )
+    return reasons
+
+
+def _cmd_warm_report(args: argparse.Namespace) -> int:
+    """Classify every warm record by rechecking it, changing nothing.
+
+    The record is never trusted: each current slot goes through
+    ``_slot_blockers`` again, beside its hold and its handoff read, so
+    a slot somebody wrote into after asking reads ``invalidated``
+    instead of borrowing the request's clean answer. Expired records
+    come first and the least-recently-used leads inside each group,
+    which is the order a future eviction policy would want; unreadable
+    and stale records close the list, because neither is a candidate
+    and recycle orphaning a record is information, not litter to drop
+    silently. A read never renews anything here.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    now = _warm_now(args)
+    state = _load_active(config, require_repository=False)
+    _assert_validate_root_config_matches_rows(config, [state])
+    events = _load_events(config, state.machine)
+    active = {record.slot: record for record in state.slots}
+    entries: list[tuple[int, str, str, int, dict[str, object]]] = []
+    valid = 0
+    renewals = 0
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    try:
+        locations = warm.discover(config.control, config.machine)
+    except warm.WarmError as exc:
+        raise Refusal(str(exc)) from exc
+    with _remote_containment_scope(mirror_root):
+        for location in locations:
+            try:
+                current = warm.load(location)
+            except warm.WarmError as exc:
+                entries.append(
+                    (
+                        2,
+                        "",
+                        location.slot,
+                        location.generation,
+                        {
+                            "slot": location.slot,
+                            "generation": location.generation,
+                            "classification": "unreadable",
+                            "record": str(location.path),
+                            "reasons": [warm.unreadable_reason(exc)],
+                            "blockers": [],
+                            "hold": None,
+                            "live_processes": False,
+                            "allocated_image_bytes": None,
+                        },
+                    )
+                )
+                continue
+            if current is None:
+                continue
+            valid += 1
+            renewals += len(current.renewals)
+            entry: dict[str, object] = {
+                **current.to_obj(),
+                "record": str(location.path),
+                "renewals_count": len(current.renewals),
+                "blockers": [],
+                "hold": None,
+                "live_processes": False,
+                "allocated_image_bytes": None,
+                "reasons": [],
+            }
+            record = active.get(current.slot)
+            stale: str | None = None
+            if record is None:
+                stale = (
+                    f"slot {current.slot} isn't active on {config.machine} "
+                    "anymore, so this record names a generation nobody holds"
+                )
+            elif record.generation != current.generation:
+                stale = (
+                    f"slot {current.slot} moved to generation "
+                    f"{record.generation} for agent {record.agent}; recycle "
+                    f"orphaned this generation {current.generation} record, "
+                    "which is information rather than a deadline"
+                )
+            elif record.agent != current.agent or record.slot_type != "agent":
+                stale = (
+                    f"slot {current.slot} generation {current.generation} now "
+                    f"belongs to agent {record.agent} as a {record.slot_type} "
+                    f"slot, not agent {current.agent}"
+                )
+            if stale is not None:
+                entry["classification"] = "stale"
+                entry["reasons"] = [stale]
+                entries.append(
+                    (
+                        3,
+                        warm.format_timestamp(current.last_used_at),
+                        current.slot,
+                        current.generation,
+                        entry,
+                    )
+                )
+                continue
+            assert record is not None
+            blockers = _slot_blockers(config, record, _GitVcs())
+            hold = _warm_hold_reason(config, record, events)
+            invalidated = _warm_invalidated_reasons(
+                config, record, current, blockers, events
+            )
+            entry["blockers"] = blockers
+            entry["hold"] = hold
+            entry["live_processes"] = any(
+                item["kind"] == "live-processes" for item in blockers
+            )
+            entry["allocated_image_bytes"] = _warm_allocated_image_bytes(
+                config, record
+            )
+            expired = current.expired(now)
+            if invalidated:
+                entry["classification"] = "invalidated"
+                entry["reasons"] = invalidated
+            elif not expired:
+                entry["classification"] = "warm"
+                entry["reasons"] = [warm.blocked_reason(current)]
+            elif hold is not None or blockers:
+                entry["classification"] = "expired-blocked"
+                entry["reasons"] = [
+                    *([] if hold is None else [hold]),
+                    *(
+                        f"{item['kind']}: {item['detail']}"
+                        for item in blockers
+                    ),
+                ]
+            else:
+                entry["classification"] = "expired-ready"
+                entry["reasons"] = [
+                    "the deadline passed and every removal precondition "
+                    "passes now; retire-pending removes it through ordinary "
+                    "remove"
+                ]
+            entries.append(
+                (
+                    0 if expired else 1,
+                    warm.format_timestamp(current.last_used_at),
+                    current.slot,
+                    current.generation,
+                    entry,
+                )
+            )
+    ordered = [entry[4] for entry in sorted(entries, key=lambda item: item[:4])]
+    document: dict[str, object] = {
+        "schema": "wrkslots/warm-report/v1",
+        "machine": config.machine,
+        "now": warm.format_timestamp(now),
+        "disk": _disk_status(config),
+        "counts": {
+            "records": len(ordered),
+            "initial_requests": valid,
+            "renewals": renewals,
+            "by_classification": {
+                name: sum(
+                    1 for entry in ordered if entry["classification"] == name
+                )
+                for name in _WARM_CLASSIFICATIONS
+            },
+        },
+        "slots": ordered,
+        "notes": list(_WARM_REPORT_NOTES),
+    }
+    if args.json:
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    disk = cast(Mapping[str, object], document["disk"])
+    print(
+        f"warm slots at {document['now']} on {config.machine}: "
+        f"{len(ordered)} record(s), {valid} initial request(s), "
+        f"{renewals} renewal(s)"
+    )
+    print(f"disk: state={disk['state']} free_bytes={disk['free_bytes']}")
+    for entry in ordered:
+        line = (
+            f"- {entry['slot']} generation={entry['generation']} "
+            f"classification={entry['classification']}"
+        )
+        if entry.get("expires_at") is not None:
+            line += (
+                f" expires_at={entry['expires_at']} "
+                f"last_used_at={entry['last_used_at']} "
+                f"renewals={entry['renewals_count']} "
+                f"live_processes={str(entry['live_processes']).lower()} "
+                f"allocated_image_bytes={entry['allocated_image_bytes']} "
+                f"reason={entry['reason']}"
+            )
+        print(line)
+        for reason in cast(Sequence[str], entry["reasons"]):
+            print(f"  {reason}")
+        for blocker in cast(Sequence[Mapping[str, object]], entry["blockers"]):
+            print(f"  blocker {blocker['kind']}: {blocker['detail']}")
+    for note in _WARM_REPORT_NOTES:
+        print(f"note: {note}")
+    return 0
+
+
+def _cmd_warm(args: argparse.Namespace) -> int:
+    """Request or report warm-slot deadlines (#3343)."""
+
+    if args.warm_command == "request":
+        return _cmd_warm_request(args)
+    return _cmd_warm_report(args)
 
 
 def _checkout_registration_gone(vcs: _GitVcs, repository: Path, path: Path) -> bool:
@@ -55363,6 +57423,11 @@ def _reclaim_preconditions(
 
     _assert_record_paths(config, record)
     slot_path = _assert_slot_contents(config, record)
+    # The output gate again, before the fence (#3344): salvage may have
+    # been prepared lock-free, and a report that changed since then
+    # must not ride that stale preparation into deletion. Validate and
+    # legacy slots answer None.
+    collected_outputs = _assert_outputs_collected(config, record)
     # A validate checkout whose Git registration is already gone is at the
     # midpoint of a removal a prepared finish journal proves began (see
     # _prepared_finish_journal): it has no Git left to judge, and its files
@@ -55574,6 +57639,7 @@ def _reclaim_preconditions(
             ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
                 finish, record
             ),
+            collected_outputs=collected_outputs,
         )
     else:
         raise StateError("agent slot reclaim has neither salvage nor an owner handoff")
@@ -60756,6 +62822,10 @@ def _eden_salvage_before_locks(
             "the gated path once the owner is dead"
         )
     proofs: dict[str, _EdenSalvageProof] = {}
+    # The output gate before any Eden archive (#3344), once admission
+    # has had its say: an uncollected report must not be salvaged
+    # around, and the removal would refuse it anyway.
+    _assert_outputs_collected(config, record)
     for checkout, manifest in needed:
         proof = _salvage_eden_checkout(
             config, record, checkout, gate=gate,
@@ -62760,11 +64830,26 @@ def _clean_eden_derived_redirections(
     return tuple(problems)
 
 
-def _assert_eden_slot_entries(record: ActiveRecord, slot_path: Path) -> None:
-    """Refuse an Eden slot entry teardown cannot take, before it starts."""
+def _assert_eden_slot_entries(
+    config: Config, record: ActiveRecord, slot_path: Path
+) -> None:
+    """Refuse an Eden slot entry teardown cannot take, before it starts.
+
+    An agent slot's exact ``build-out`` link is the one entry here
+    that isn't a directory (#3333). Teardown unlinks it by name
+    rather than passing it to ``rmtree``, so the cache behind it is
+    never followed; a directory by that name, a sibling target, or
+    the link in a validate slot still refuses like anything else.
+    """
 
     if slot_path.is_dir() and not slot_path.is_symlink():
         for entry in sorted(slot_path.iterdir()):
+            if (
+                entry.name == "build-out"
+                and record.slot_type == "agent"
+                and _exact_build_out_link(config, record.slot, slot_path)
+            ):
+                continue
             if not (
                 (
                     entry.name in {".eden-state", "checkout"}
@@ -66173,13 +68258,15 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
         )
         if nested:
             evidence["unregistered_nested_worktrees"] = list(nested)
-        _write_active_state(
-            config,
-            _replace_record(state, transferred),
-            action=action,
-            slot=transferred.slot,
-            evidence=evidence,
-        )
+        with _outputs_carry(config, record, transferred) as carry_outputs:
+            _write_active_state(
+                config,
+                _replace_record(state, transferred),
+                action=action,
+                slot=transferred.slot,
+                evidence=evidence,
+            )
+            carry_outputs()
         after_state = _load_active_snapshot(config)
         _assert_local_only_slot_changed(state, after_state, transferred)
         outcome = "reopened" if action == "owner-reopened" else "transferred"
@@ -66238,15 +68325,17 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
         )
         if prepared.nested:
             evidence["unregistered_nested_worktrees"] = list(prepared.nested)
-        _write_active_state(
-            config,
-            _replace_record(state, transferred),
-            action=action,
-            slot=transferred.slot,
-            evidence=evidence,
-            event_writer=None if local is None else local.writer(config),
-            previous=None if local is None else local.active,
-        )
+        with _outputs_carry(config, record, transferred) as carry_outputs:
+            _write_active_state(
+                config,
+                _replace_record(state, transferred),
+                action=action,
+                slot=transferred.slot,
+                evidence=evidence,
+                event_writer=None if local is None else local.writer(config),
+                previous=None if local is None else local.active,
+            )
+            carry_outputs()
         _assert_registry_change_limited_to_slot(
             config, reference, before, args.slot, local
         )
@@ -67817,6 +69906,13 @@ def _recycle_admission(
             refusal_class="owner",
         )
     _assert_no_gate_in_slot(record.slot, slot_path)
+    # Declared outputs the store doesn't hold current refuse here too
+    # (#3344), a preflight included: a clean deletes the ignored report
+    # as surely as a removal does. The archive below isn't partitioned,
+    # so a collected report still rides the recycle tar with the rest of
+    # the cruft. That's wasteful rather than unsafe, and teaching the
+    # clean manifest a second decision belongs with the recycle work.
+    _assert_outputs_collected(config, record)
     if not preflight:
         # Host-wide on purpose: the scoped cgroup census can't see a
         # coordinator shell sitting in the slot, and it reads neither
@@ -70057,26 +72153,28 @@ def _cmd_supersede_handoff(args: argparse.Namespace) -> int:
             generation=record.generation + 1,
             heartbeat_at=_utc_now(),
         )
-        _write_active_state(
-            config,
-            _replace_record(state, superseded),
-            action="handoff-superseded",
-            slot=superseded.slot,
-            evidence={
-                "agent": args.agent,
-                "coordinator": _identity_to_obj(coordinator),
-                "owner": _identity_to_obj(successor),
-                "previous_agent": record.agent,
-                "previous_owner": (
-                    None if record.owner is None else _identity_to_obj(record.owner)
-                ),
-                "reason": args.reason,
-                "slot_use": use,
-                "superseded_handoff_read_sequence": latest.sequence,
-                "superseded_handoff_sha256": latest.sha256,
-                "voided_owner_release": released is not None,
-            },
-        )
+        with _outputs_carry(config, record, superseded) as carry_outputs:
+            _write_active_state(
+                config,
+                _replace_record(state, superseded),
+                action="handoff-superseded",
+                slot=superseded.slot,
+                evidence={
+                    "agent": args.agent,
+                    "coordinator": _identity_to_obj(coordinator),
+                    "owner": _identity_to_obj(successor),
+                    "previous_agent": record.agent,
+                    "previous_owner": (
+                        None if record.owner is None else _identity_to_obj(record.owner)
+                    ),
+                    "reason": args.reason,
+                    "slot_use": use,
+                    "superseded_handoff_read_sequence": latest.sequence,
+                    "superseded_handoff_sha256": latest.sha256,
+                    "voided_owner_release": released is not None,
+                },
+            )
+            carry_outputs()
         after_states, after_archives = _validate_global_state(config)
         _assert_only_slot_changed(
             before,
@@ -72509,22 +74607,24 @@ def _cmd_write_handoff(args: argparse.Namespace) -> int:
                 bumped = dataclasses.replace(
                     record, generation=record.generation + 1
                 )
-                _write_active_state(
-                    config,
-                    _replace_record(
-                        _load_active(config, require_repository=False), bumped
-                    ),
-                    action="handoff-checkpoint-superseded",
-                    slot=bumped.slot,
-                    evidence={
-                        "writer": _identity_to_obj(owner),
-                        "previous_generation": record.generation,
-                        "superseded_sidecar_sha256": existing.sha256,
-                        "superseded_intent_sequence": publication[0],
-                        "reason": str(supersede_reason),
-                    },
-                    require_repository=False,
-                )
+                with _outputs_carry(config, record, bumped) as carry_outputs:
+                    _write_active_state(
+                        config,
+                        _replace_record(
+                            _load_active(config, require_repository=False), bumped
+                        ),
+                        action="handoff-checkpoint-superseded",
+                        slot=bumped.slot,
+                        evidence={
+                            "writer": _identity_to_obj(owner),
+                            "previous_generation": record.generation,
+                            "superseded_sidecar_sha256": existing.sha256,
+                            "superseded_intent_sequence": publication[0],
+                            "reason": str(supersede_reason),
+                        },
+                        require_repository=False,
+                    )
+                    carry_outputs()
                 _interrupt_for_test("after-handoff-checkpoint-superseded")
                 after_states, after_archives = _validate_global_state(
                     config, require_repository=False
@@ -75560,7 +77660,21 @@ def _unregistered_cache_roots(config: Config, slot: str) -> tuple[Path, ...]:
     slot_path = config.worktrees / slot
     if not slot_path.is_dir() or slot_path.is_symlink():
         raise Refusal(f"unregistered slot is missing or unsafe: {slot_path}")
-    candidates = (slot_path,) if config.layout == "flat" else tuple(slot_path.iterdir())
+    # Sorted, because directory order is the filesystem's and the first
+    # entry refused shouldn't depend on it.
+    candidates = (
+        (slot_path,) if config.layout == "flat" else tuple(sorted(slot_path.iterdir()))
+    )
+    if config.layout != "flat" and _exact_build_out_link(config, slot, slot_path):
+        # A provisioned slot that lost its registry row still holds
+        # the exact link (#3333), and this census only reaches agent
+        # slots, so the link isn't a checkout it has to judge, and
+        # nothing here follows it into the cache. Only the one entry
+        # the shared rule proved goes: a sibling target or a
+        # directory by that name still refuses below.
+        candidates = tuple(
+            candidate for candidate in candidates if candidate.name != "build-out"
+        )
     roots: list[Path] = []
     vcs = _GitVcs()
     for candidate in candidates:
@@ -80950,6 +83064,64 @@ def _remove_build_cache_root(root: Path) -> int:
     return freed
 
 
+def _uncollected_output_paths(
+    config: Config, record: ActiveRecord
+) -> tuple[tuple[tuple[Path, str], ...], str | None]:
+    """Present declared outputs no receipt proves stored, for cache cleaning.
+
+    Only this generation's own declaration answers, including one a
+    crash left owed to it, so a stray file, a recycled predecessor, a
+    collected ``--none`` and a repository report outside the cache
+    trees don't exempt build output from cleaning. A declaration that
+    can't be judged returns its reason instead: nobody can say which
+    trees it names, so cleaning keeps them all.
+    """
+
+    slot_outputs = _slot_output_record(config, record)
+    try:
+        if outputs.declaration_present(slot_outputs):
+            roots = _outputs_roots(config, record)
+            uncollected = outputs.uncollected_declared(slot_outputs, roots)
+        else:
+            prepared, unresolved = _owed_outputs_carry(config, record)
+            if unresolved is not None:
+                return (), unresolved
+            if prepared is None:
+                return (), None
+            roots = _outputs_roots(config, record)
+            uncollected = prepared.uncollected(roots)
+    except (outputs.OutputError, Refusal) as exc:
+        return (), str(exc)
+    return (
+        tuple((roots[item.root] / item.path, item.label()) for item in uncollected),
+        None,
+    )
+
+
+def _output_skip_reason(
+    tree: Path,
+    protected_outputs: Sequence[tuple[Path, str]],
+    unreadable_outputs: str | None,
+) -> str | None:
+    """Why one cache tree stays, if a declared output needs it."""
+
+    if unreadable_outputs is not None:
+        return (
+            "the slot's output declaration can't be judged "
+            f"({unreadable_outputs}); collect its outputs before "
+            "cleaning caches"
+        )
+    hits = [
+        label for path, label in protected_outputs if _path_is_within(path, tree)
+    ]
+    if not hits:
+        return None
+    return (
+        f"holds uncollected declared output(s) {', '.join(hits)}; "
+        "collect them before cleaning caches"
+    )
+
+
 def _cmd_clean_caches(args: argparse.Namespace) -> int:
     config = _load_config(args.project_root, args.machine)
     _assert_not_retire_frozen(config, "clean-caches")
@@ -81033,6 +83205,13 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             for record in state.slots
             if record.slot not in absent_slots
             and (not requested or record.slot in requested)
+        }
+        output_records = {
+            record.slot: record
+            for state in states
+            if all_machines or state.machine == config.machine
+            for record in state.slots
+            if record.slot not in absent_slots
         }
         registered_slots = {
             record.slot for candidate in states for record in candidate.slots
@@ -81170,6 +83349,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 else None
             )
             skipped: list[dict[str, object]] = []
+            directory_bytes: dict[Path, int] = {}
             if slot in excluded_set:
                 directories = ()
                 cache_bytes = 0
@@ -81227,6 +83407,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                                 }
                             )
                     directories = tuple(cache for cache, _size in kept)
+                    directory_bytes = {cache.path: size for cache, size in kept}
                     cache_bytes = sum(size for _cache, size in kept)
                 except (Refusal, OSError) as exc:
                     if slot in selected:
@@ -81253,6 +83434,64 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                         action = "SKIPPED"
                     else:
                         action = "REPORT"
+            # Declared outputs protect only the cache trees that hold
+            # bytes no receipt proves stored. EXCLUDED, HELD and
+            # BLOCKED rows already say why nothing is cleaned, so this
+            # doesn't overwrite them. A slot that could enter either
+            # deletion plan takes the outputs lock declare and collect
+            # share, held in the same stack as the mutation locks
+            # until the deletions finish, so a first declaration can't
+            # land between the judgement and the removal. A configured
+            # build root is enough on its own: buck-out bytes alone put
+            # the root in the plan below, and a cargo tree built and
+            # declared after this judgement would otherwise be deleted
+            # by a run that never held the lock.
+            protected_outputs: tuple[tuple[Path, str], ...] = ()
+            unreadable_outputs: str | None = None
+            output_record = output_records.get(slot)
+            if (
+                action not in ("EXCLUDED", "HELD", "BLOCKED")
+                and output_record is not None
+                and output_record.machine == cache_slot.machine
+                and output_record.slot_type == "agent"
+            ):
+                candidate_root = _slot_build_cache_root(config, slot)
+                if (
+                    slot in selected
+                    and slot not in gate_by_slot
+                    and (directories or candidate_root is not None)
+                ):
+                    locks.enter_context(
+                        outputs.locked(_slot_output_record(config, output_record))
+                    )
+                protected_outputs, unreadable_outputs = _uncollected_output_paths(
+                    config, output_record
+                )
+            if protected_outputs or unreadable_outputs is not None:
+                remaining: list[CacheDirectory] = []
+                for cache in directories:
+                    reason = _output_skip_reason(
+                        cache.path, protected_outputs, unreadable_outputs
+                    )
+                    if reason is None:
+                        remaining.append(cache)
+                    else:
+                        skipped.append(
+                            {
+                                "path": str(cache.path),
+                                "reason": reason,
+                                "bytes": directory_bytes.get(cache.path, 0),
+                            }
+                        )
+                directories = tuple(remaining)
+                cache_bytes = sum(
+                    directory_bytes.get(cache.path, 0) for cache in directories
+                )
+                if slot in plans:
+                    if directories:
+                        plans[slot] = directories
+                    else:
+                        plans.pop(slot, None)
             build_root = _slot_build_cache_root(config, slot)
             build_bytes = 0
             cargo_bytes = 0
@@ -81261,9 +83500,32 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                 cargo_bytes = _tree_allocated_bytes(build_root / "cargo")
                 buck_out_bytes = _tree_allocated_bytes(build_root / "buck-out")
                 build_bytes = cargo_bytes + buck_out_bytes
-                if build_bytes and slot in selected and slot not in gate_by_slot:
-                    action = "REMOVED"
+                cargo_reason = (
+                    _output_skip_reason(
+                        build_root / "cargo", protected_outputs, unreadable_outputs
+                    )
+                    if (build_root / "cargo").is_dir()
+                    else None
+                )
+                if cargo_reason is not None:
+                    skipped.append(
+                        {
+                            "path": str(build_root / "cargo"),
+                            "reason": cargo_reason,
+                            "bytes": cargo_bytes,
+                        }
+                    )
+                elif build_bytes and slot in selected and slot not in gate_by_slot:
                     build_plans[slot] = build_root
+            if action not in ("EXCLUDED", "HELD", "BLOCKED"):
+                if slot in gate_by_slot and slot in planned_selected:
+                    action = "SKIPPED"
+                elif slot in selected and (directories or slot in build_plans):
+                    action = "REMOVED"
+                elif slot in selected and skipped:
+                    action = "SKIPPED"
+                else:
+                    action = "REPORT"
             gate = gate_by_slot.get(slot)
             rows.append(
                 {
@@ -91237,7 +93499,7 @@ def _finish_remove_paths_in_policy(
         slot_path = _record_slot_directory(config, record)
         # An entry teardown cannot take refuses while the checkout
         # still stands, never after Eden has taken it (#3076).
-        _assert_eden_slot_entries(record, slot_path)
+        _assert_eden_slot_entries(config, record, slot_path)
 
         def judge_agent_checkout(checkout: Checkout, mount: Path) -> None:
             with _eden_item_stretch("Eden proof"):
@@ -91582,8 +93844,14 @@ def _finish_remove_paths_in_policy(
         # in-slot redirection targets) so the slot directory can go.
         # Anything else refuses and stays for inspection (#1554).
         with _eden_item_stretch("Eden removal"):
-            _assert_eden_slot_entries(record, slot_path)
+            _assert_eden_slot_entries(config, record, slot_path)
             if slot_path.is_dir() and not slot_path.is_symlink():
+                # The link goes first, by unlink (#3333): rmtree won't
+                # take a symlink, and nothing here may follow it into
+                # the slot's build cache.
+                _dispose_exact_build_out_link(
+                    config, record.slot, record.slot_type, slot_path
+                )
                 for entry in sorted(slot_path.iterdir()):
                     shutil.rmtree(entry)
             for checkout in record.checkouts:
@@ -92085,6 +94353,15 @@ def _finish_remove_paths_in_policy(
             expected = {item.name for item in remaining}
             if record.slot_type == "agent" and (fenced_slot / "HANDOFF.md").is_file():
                 expected.add("HANDOFF.md")
+            # The fence moved the slot, not the cache, so the exact
+            # link still resolves to this slot's own root (#3333).
+            # It's judged at the fenced path rather than trusted from
+            # the canonical check, which an interruption may have
+            # separated from this one by days.
+            if record.slot_type == "agent" and _exact_build_out_link(
+                config, record.slot, fenced_slot
+            ):
+                expected.add("build-out")
             if record.slot_type == "validate":
                 actual.discard("cargo-home")
             if actual != expected:
@@ -92453,6 +94730,15 @@ def _finish_remove_paths_in_policy(
     elif fenced_slot.exists():
         remaining_entries = {entry.name for entry in fenced_slot.iterdir()}
         allowed = {"HANDOFF.md"} if record.slot_type == "agent" else set()
+        # A resume finds the checkouts already gone and the exact
+        # link still standing (#3333); it isn't checkout residue, so
+        # it mustn't be archived as some, and the disposal below
+        # unlinks it. Anything else by that name keeps the residue
+        # rules it already had.
+        if record.slot_type == "agent" and _exact_build_out_link(
+            config, record.slot, fenced_slot
+        ):
+            allowed.add("build-out")
         if _is_owned_image_root(fenced_slot):
             # The slot's own image root may keep mkfs residue; destroying the
             # image still refuses anything else it holds.
@@ -92733,6 +95019,15 @@ def _finish_remove_paths_in_policy(
             expected_underlay=_policy_underlay(journal_path, journal),
         )
     else:
+        # Before the directory deleter, and only by unlink (#3333):
+        # a plain slot's rmdir can't take a directory still holding
+        # the link, while an image destroy shouldn't have to be what
+        # disposes of it. The writable and root-owned walks above
+        # never follow symlinks, so the cache stood untouched until
+        # removal's own cleanup deletes it by identity.
+        _dispose_exact_build_out_link(
+            config, record.slot, record.slot_type, fenced_slot
+        )
         _remove_fenced_directory(config, fenced_slot)
     _interrupt_for_test("after-remove-fenced-directory")
     journal["phase"] = "removed"
@@ -93878,6 +96173,28 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 "only; Eden checkouts keep refusing ignored content. "
                 "state: REFUSED -- no handoff was recorded"
             )
+        # The output gate, under the locks and after owner authorization
+        # (#3344). Finish never spawns the store plugin: it's
+        # owner-authenticated, so collecting here would put the store
+        # credential in the agent's ancestry. The coordinator collects
+        # first, and this rehashes the receipt it left. The gate runs
+        # before the prepared accounting can be reused, because that
+        # lock-free gather succeeds for a build-cache-only output, and
+        # the record finish keeps must come from the gate rather than
+        # from an ignored sink that never saw the cache. Neither
+        # ignored flag weakens it, since archiving a report locally
+        # isn't the collection the declaration promised.
+        collected_outputs = _assert_outputs_collected(
+            config, record, state="no handoff was recorded"
+        )
+        if collected_outputs is not None:
+            # Level 4 before any archive side effect (#1788): a discard
+            # bundle or an ignored tar written for a handoff the ceiling
+            # then refuses would be evidence nobody asked the record to
+            # keep, and the older form can't name the outputs anyway.
+            _assert_writer_level(
+                config, 4, "handoff collected-outputs accounting"
+            )
         accounting_sink: list[dict[str, object]] = []
         ignored_sink: dict[str, tuple[_IgnoredFile, ...]] = {}
         vcs = _GitVcs()
@@ -93906,6 +96223,7 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 accounting_sink=accounting_sink,
                 ignored_mode=ignored_mode,
                 ignored_sink=ignored_sink,
+                collected_outputs=collected_outputs,
             )
         ignored_checkouts: dict[str, tuple[Checkout, Path]] = {
             item.name: (item, _stored_path(config, item.path, "checkout path"))
@@ -94137,6 +96455,7 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                 ignored_files=tuple(ignored_entries),
                 ignored_archives=tuple(ignored_archive_entries),
                 ignored_summary=ignored_summary,
+                collected_outputs=collected_outputs,
             ),
         )
         _write_active_state(
@@ -94181,6 +96500,13 @@ def _cmd_finish(args: argparse.Namespace) -> int:
                         }
                         for item in ignored_archive_entries
                     ],
+                    **(
+                        {
+                            "collected_outputs": collected_outputs.to_obj()
+                        }
+                        if collected_outputs is not None
+                        else {}
+                    ),
                 },
             },
         )
@@ -94216,6 +96542,21 @@ def _cmd_finish(args: argparse.Namespace) -> int:
         )
     for ignored_archive in ignored_archive_entries:
         print(f"ignored_archive checkout={ignored_archive.checkout} path={ignored_archive.path}")
+    if collected_outputs is not None:
+        for collected in collected_outputs.outputs:
+            print(
+                f"collected_output root={collected.root} path={collected.path} "
+                f"bytes={collected.size} sha256={collected.sha256} "
+                f"key={collected.key}"
+            )
+        for missing in collected_outputs.missing:
+            print(f"collected_output_missing root={missing.root} path={missing.path}")
+        print(
+            f"collected_outputs count={len(collected_outputs.outputs)} "
+            f"missing={len(collected_outputs.missing)} "
+            f"declaration_sha256={collected_outputs.declaration_sha256} "
+            f"collected_at={collected_outputs.collected_at}"
+        )
     print(
         f"recorded handoff slot={record.slot} generation={record.generation}; "
         "physical storage retained"
@@ -94605,6 +96946,17 @@ def _removal_salvage(
         return (), (
             "slot type validate: authored work is excluded by construction, so salvage was not run",
         ), ()
+    # Nothing is salvaged for outputs the store doesn't hold current
+    # (#3344), however the removal arrived here: ordinary remove, a
+    # batch item, or retire-pending's lock-free preparation. The gate
+    # covers the Eden checkouts below as well, because it judges the
+    # declaration's roots rather than one salvage mechanism.
+    collected_outputs = _assert_outputs_collected(config, record)
+    if collected_outputs is not None and collected_outputs.outputs:
+        # The salvage receipt carries collected triples, a level-4
+        # record like the handoff field, so a pinned project refuses
+        # here rather than gaining one quietly.
+        _assert_writer_level(config, 4, "handoff collected-outputs accounting")
     if not record.checkouts and record.import_source is not None:
         return (), (
             "historical agent slot contains no checkout and its exact contents were "
@@ -94671,6 +97023,7 @@ def _removal_salvage(
         owner_proven_dead=owner_proven_dead,
         archive_private_history=archive_private_history,
         ignored_mode=ignored_mode,
+        collected_outputs=collected_outputs,
     )
     evidence = tuple(
         f"checkout {item['checkout']}: {item['disposition']} commit "
@@ -95538,6 +97891,9 @@ def _prefetch_remote_containment(
         _assert_handoff_read(
             config, record, _record_slot_directory(config, record)
         )
+        # As in the pregather (#3344): no early bundle for a slot whose
+        # declared outputs aren't collected and current.
+        _assert_outputs_collected(config, record)
         archive_root = salvage_archive_root or _default_salvage_archive_root(config)
         vcs = _GitVcs()
         # (checkout, path, facts, drifted, never_push, detached)
@@ -101707,6 +104063,16 @@ def _remove_agent_batch(args: argparse.Namespace) -> dict[str, object]:
                 continue
             ignored_by_checkout: dict[str, tuple[_IgnoredFile, ...]] = {}
             try:
+                # A declared slot's collected triples leave the probe's
+                # inventory the way they leave salvage's (#3344). A slot
+                # whose outputs aren't current is left for removal, which
+                # refuses it by the gate's name rather than as ignored
+                # files this probe happened to see first.
+                checked = _output_gate(config, record)
+                if checked is not None and checked.problems:
+                    uncondemned.append((slot, generation, slot_path))
+                    continue
+                collected = None if checked is None else checked.collected
                 for checkout in record.checkouts:
                     if checkout.vcs == "eden":
                         continue
@@ -101715,6 +104081,9 @@ def _remove_agent_batch(args: argparse.Namespace) -> dict[str, object]:
                         checkout,
                         _stored_path(config, checkout.path, "checkout path"),
                         probe_vcs,
+                    )
+                    files = _without_collected_outputs(
+                        files, _collected_triples(collected, checkout.name)
                     )
                     if files:
                         ignored_by_checkout[checkout.name] = files
@@ -130691,6 +133060,9 @@ Storage and boxing: image (slot disk images), run and shell-command (box a comma
 or agent to a slot, for plain and image slots alike), box (a coordinator box: all slots
 and the registry writable, no slot), sandbox (show or complete the
 configuration's sandbox section), and limits (the machine-wide guard).
+Outputs: outputs declare and collect name a slot's results and store them durably
+outside it, without mutating registry state; outputs check is read-only and exits 1
+when the slot isn't ready to tear down.
 Each slot binds an agent identity, coordinator process generation, and one or more linked Git
 worktrees to durable machine-sharded state. Removal fails closed unless the time-to-live,
 registered running command, process evidence, Git state, salvage evidence, and recovery journal
@@ -131348,7 +133720,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
         description=(
             "deterministic teardown of one slot past its TTL teardown rung (#1293): "
             "rescue every checkout to dated rescue refs (verified bundle fallback), "
-            "archive the registry row, then remove the slot tree"
+            "archive the registry row, then remove the slot tree. A slot inside a "
+            "coordinator's warm deadline refuses by name (#3343), because TTL isn't "
+            "the warm timer and a cache entry shouldn't be rescued as an abandoned lane"
         ),
         help="deterministically tear down one slot past its TTL teardown rung",
     )
@@ -132732,7 +135106,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "retirement-queue",
         description=(
             "Read the current generation-bound retirement queue derived from append-only "
-            "handoff-read events. This command never changes a slot or sidecar."
+            "handoff-read events. A held slot and a warm slot inside its deadline stay "
+            "listed with that reason (#3343). This command never changes a slot or sidecar."
         ),
         help="inspect handoff-read slots awaiting safe retirement",
     )
@@ -132750,7 +135125,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "Attempt one bounded group of handoff-read agent slots. Each target runs the "
             "ordinary remove state machine under its own lock scope; every liveness, hold, "
             "process-use, Git salvage, remote, digest, and path-fence refusal remains active."
-            " A held target is never selected, and a target whose recorded owner is still"
+            " A held target is never selected, and neither is a warm target inside the "
+            "deadline a coordinator requested (#3343); past that deadline ordinary remove "
+            "judges it whole. A target whose recorded owner is still"
             " alive is selected only with --include-owner-consented; only then is it removed,"
             " and only under the owner-consented-handoff conditions documented for remove,"
             " which include --coordinator-authorized and an expired heartbeat."
@@ -132863,7 +135240,8 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "and a coordinator-descended runner applies it. TTL teardown "
             "candidates are reported, never applied by the finisher: "
             "teardown rescues to dated refs under its own policy and "
-            "stays an explicit operator decision."
+            "stays an explicit operator decision. A warm slot inside its deadline "
+            "is skipped with that deadline as its reason (#3343)."
         ),
         help="report (default) or apply bounded scheduled slot retirement",
         formatter_class=_HelpFormatter,
@@ -134088,6 +136466,289 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="print {slot, generation, removable, blockers} as JSON (default: human list)",
     )
     slot_blockers.set_defaults(handler=_cmd_slot_blockers)
+
+    strict_provision = subparsers.add_parser(
+        "strict-provision",
+        help="report strict disk mode, or provision one slot's build cache",
+        description=(
+            "Without SLOT, print whether this workspace declares strict_disk. "
+            "With one, prove the active agent slot stands on the image "
+            "wrkslots recorded for it (its per-slot image, its worktrees-image "
+            "bind, or its subvolume in the direct layout) and that the "
+            "configured build cache sits in an image, create "
+            "<build_cache_root>/<project>/<slot>/cargo, and link the cache "
+            "from the slot as build-out, all under the registry locks. "
+            "Validate slots refuse. --check creates nothing and still "
+            "verifies the link and the cargo directory, so a slot with a "
+            "link and no cache fails its own report. Launchers call this "
+            "before creating a lane, and the detector reads only the named "
+            "provisioning refusals as proof a lane is unprovisioned; a "
+            "corrupt configuration or a mount table that can't be read says "
+            "the checker couldn't judge the lane."
+        ),
+    )
+    strict_provision.add_argument("slot", nargs="?", help="active agent slot name to provision")
+    strict_provision.add_argument("--check", action="store_true", help="report only; create nothing, and verify the link and cargo directory")
+    strict_provision.set_defaults(handler=_cmd_strict_provision)
+    outputs_parser = subparsers.add_parser(
+        "outputs",
+        help="declare, collect, or judge one slot's outputs",
+        description=(
+            "A slot's outputs are the files somebody declared and the infrastructure "
+            "collected to a durable store, with a receipt naming the bytes that left "
+            "the slot; everything else in it is internal state (#3341 "
+            "slot-output-collection). Code still leaves as commits, which finish "
+            "accounts for. Collection speaks farmd's host-store plugin protocol, so one "
+            "operator plugin serves farm jobs and slots alike, and the plugin sees "
+            "content rather than the slot, the agent, or the declared path. Nothing "
+            "here deletes anything. Finish and remove enforce a declared slot's "
+            "outputs (#3344), while an undeclared slot keeps the existing rules."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots outputs declare slot01 --output repo=out/report.json\n"
+            "  wrkslots outputs declare slot01 --none\n"
+            "  wrkslots outputs collect slot01 --store-plugin /opt/store/plugin\n"
+            "  wrkslots outputs check slot01 --json"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    outputs_actions = outputs_parser.add_subparsers(
+        dest="outputs_command", metavar="ACTION", required=True
+    )
+    outputs_declare = outputs_actions.add_parser(
+        "declare",
+        help="name the files this slot owes, or say it owes none",
+        description=(
+            "Grow one slot generation's declaration. ROOT is a checkout name or "
+            "build-cache, RELPATH is one regular file under it with no '..', and a "
+            "directory of results gets archived under one fixed name first. At most "
+            "64 outputs. A later call adds outputs; nothing removes one or turns a "
+            "required output optional. --none records that the slot's commits are "
+            "its only result, which is a different answer from nobody having said."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots outputs declare slot01 --output repo=out/report.json \\\n"
+            "    --optional-output build-cache=bench.json\n"
+            "  wrkslots outputs declare slot01 --none"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    outputs_declare.add_argument("slot", help="active agent slot name")
+    outputs_declare.add_argument(
+        "--output", action="append", metavar="ROOT=RELPATH",
+        help="one required output, which collection refuses to find missing (repeatable)",
+    )
+    outputs_declare.add_argument(
+        "--optional-output", action="append", metavar="ROOT=RELPATH",
+        help="one optional output; a missing one is recorded as missing (repeatable)",
+    )
+    outputs_declare.add_argument(
+        "--none", action="store_true",
+        help="this slot produces no outputs beyond its commits",
+    )
+    outputs_collect = outputs_actions.add_parser(
+        "collect",
+        help="store every declared output and write the receipt",
+        description=(
+            "Stage every declared output into host custody, put it in the durable "
+            "store through the operator's host-store plugin, and write this "
+            "generation's receipt outside the slot. The coordinator or the "
+            "infrastructure runs this, never the agent, because the plugin holds the "
+            "store credential. A symlinked output or parent, a missing required "
+            "output, an output over the store's ceiling, and a receipt naming other "
+            "bytes all refuse, and a failed collection writes no receipt. Stored "
+            "objects are content-addressed, so a retry after a partial transfer "
+            "finishes idempotently. The plugin runs with a cleared environment plus "
+            "exactly the --store-env entries named here; nothing about the slot "
+            "reaches it."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots outputs collect slot01 --store-plugin /opt/store/plugin\n"
+            "  wrkslots outputs collect slot01 --store-plugin /opt/store/plugin \\\n"
+            "    --store-env HOME=/home/operator --store-timeout-seconds 1800"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    outputs_collect.add_argument("slot", help="active agent slot name")
+    outputs_collect.add_argument(
+        "--store-plugin", required=True, metavar="PATH",
+        help="absolute path of the operator's host-store plugin program",
+    )
+    outputs_collect.add_argument(
+        "--store-plugin-arg", action="append", metavar="ARG",
+        help="one argument for the plugin, before the verb it always gets last (repeatable)",
+    )
+    outputs_collect.add_argument(
+        "--store-env", action="append", metavar="KEY=VALUE",
+        help="one environment entry the plugin gets; its environment is otherwise empty (repeatable)",
+    )
+    outputs_collect.add_argument(
+        "--store-timeout-seconds", type=float, default=600.0, metavar="SECONDS",
+        help="deadline for one transfer, after which the plugin's process group is killed (default: 600)",
+    )
+    outputs_check = outputs_actions.add_parser(
+        "check",
+        help="say whether this slot is ready to tear down",
+        description=(
+            "Rehash the slot's declared outputs against its receipt, then report "
+            "those problems beside every blocker remove would raise for its commits, "
+            "checkouts, handoff, and live processes. Ready means both lists are "
+            "empty. Remove enforces a declared slot's outputs (#3344 "
+            "output-removal-gate), so those problems appear in both lists; "
+            "output_problems alone carries outputs-not-declared, because an "
+            "undeclared slot keeps the existing removal rules. Read-only. Exit 0 when the slot is "
+            "ready and 1 when it isn't."
+        ),
+        epilog="examples:\n  wrkslots outputs check slot01\n  wrkslots outputs check slot01 --json",
+        formatter_class=_HelpFormatter,
+    )
+    outputs_check.add_argument("slot", help="active agent slot name")
+    outputs_check.add_argument(
+        "--json", action="store_true",
+        help="print {slot, generation, ready_for_teardown, output_problems, remove_blockers} as JSON (default: human list)",
+    )
+    for _outputs_action in (outputs_declare, outputs_collect, outputs_check):
+        _outputs_action.add_argument(
+            "--expected-generation", type=int, metavar="N",
+            help="refuse unless the slot is still at this generation",
+        )
+        _outputs_action.set_defaults(handler=_cmd_outputs)
+
+    warm_parser = subparsers.add_parser(
+        "warm",
+        help="keep a finished slot as a cache, or report those deadlines",
+        description=(
+            "Teardown at handoff stays the default. A slot kept past handoff is a "
+            "cache entry, so keeping it takes an explicit coordinator request with a "
+            "duration and a reason, and the retirement sweep honours that deadline "
+            "(#3343 warm-slot-timer). When the deadline passes the block simply "
+            "lifts: a coordinator-run retire-pending or finisher --apply removes the "
+            "slot through ordinary remove, with every guard intact and the outputs "
+            "gate included. Nothing here deletes anything, evicts under disk "
+            "pressure, or matches a warm slot to a new lane, and direct remove stays "
+            "ungated because a coordinator evicting a cache on purpose isn't a hazard."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots warm request slot01 --duration-seconds 86400 \\\n"
+            "    --reason 'likely follow-up lane on the same base' \\\n"
+            "    --expected-generation 3 --coordinator-authorized\n"
+            "  wrkslots warm report --json"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    warm_actions = warm_parser.add_subparsers(
+        dest="warm_command", metavar="ACTION", required=True
+    )
+    warm_request = warm_actions.add_parser(
+        "request",
+        help="ask to keep one finished slot warm, or renew its deadline",
+        description=(
+            "Record a generation-bound warm deadline for one agent slot that already "
+            "is a cache entry: a finish handoff, declared outputs collected and "
+            "current, no hold, a matching handoff read queued for retirement, and no "
+            "checkout blocker other than live processes. The outputs rule is stricter "
+            "than the removal gate on purpose, since an undeclared slot isn't a cache "
+            "entry even though removal keeps its existing rules. Live processes don't "
+            "refuse, because a coordinator naturally asks while the lane is still "
+            "exiting; the report classifies the live use. Re-running request is the "
+            "renewal: it re-proves eligibility, appends the term to the history, and "
+            "moves the deadline, while no read ever renews a cache. The record lives "
+            "under control/warm/<machine>/<slot>/, outside the registry and the event "
+            "log, and printing it as JSON is this command's whole output."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots warm request slot01 --duration-seconds 86400 \\\n"
+            "    --reason 'likely follow-up lane on the same base' \\\n"
+            "    --expected-generation 3 --coordinator-authorized \\\n"
+            "    --coordinator-pid \"$COORDINATOR_PID\"\n"
+            "  wrkslots warm request slot01 --duration-seconds 3600 \\\n"
+            "    --reason 'the follow-up is scheduled for this afternoon' \\\n"
+            "    --expected-generation 3 --coordinator-authorized"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    warm_request.add_argument("slot", help="active agent slot name")
+    warm_request.add_argument(
+        "--duration-seconds", type=int, required=True, metavar="SECONDS",
+        help=(
+            f"how long the sweep keeps the slot, {warm.MIN_DURATION_SECONDS} to "
+            f"{warm.MAX_DURATION_SECONDS} seconds (a week); required, with no "
+            "default, because nobody has measured a recycle hit rate yet"
+        ),
+    )
+    warm_request.add_argument(
+        "--reason", required=True, metavar="TEXT",
+        help=(
+            "why this cache is worth keeping, as one non-empty line of at most "
+            f"{warm.MAX_REASON_CHARS} characters; the queue and the report repeat it"
+        ),
+    )
+    warm_request.add_argument(
+        "--expected-generation", type=int, required=True, metavar="N",
+        help="refuse unless the slot is still at this generation",
+    )
+    warm_request.add_argument(
+        "--coordinator-authorized", action="store_true",
+        help=(
+            "record that the coordinator authorized keeping this slot; keeping a "
+            "slot warm is coordinator-owned and refuses without it"
+        ),
+    )
+    warm_request.add_argument(
+        "--coordinator-pid", type=int, metavar="PID",
+        help=(
+            "live coordinator PID in the invoking process ancestry, checked when "
+            "named (default: no process check beyond --coordinator-authorized)"
+        ),
+    )
+    warm_request.add_argument(
+        "--now", metavar="ISO8601", default=None,
+        help=(
+            "timestamp to start the deadline at, with a time zone (default: the "
+            "current UTC time); tests pass a fixed value, as ttl-report allows"
+        ),
+    )
+    warm_report = warm_actions.add_parser(
+        "report",
+        help="classify every warm record by rechecking it, changing nothing",
+        description=(
+            "Recheck each warm record on this machine instead of trusting it: the "
+            "slot's removal blockers, its hold, and its handoff read all run again. "
+            "A record reads warm, expired-ready, expired-blocked with named reasons, "
+            "invalidated when heads, outputs, or the handoff moved after the request, "
+            "unreadable when nobody can parse it strictly, or stale when the "
+            "generation moved on and recycle orphaned it. Expired records come first "
+            "and the least-recently-used leads inside each group. The report carries "
+            "the disk signals that exist, free bytes and disk state plus allocated "
+            "image bytes when two stats can say, without inventing an eviction "
+            "threshold nobody configured. Read-only, and a read never renews a cache."
+        ),
+        epilog=(
+            "examples:\n"
+            "  wrkslots warm report\n"
+            "  wrkslots warm report --json\n"
+            "  wrkslots warm report --now 2026-12-21T09:00:00+00:00"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    warm_report.add_argument(
+        "--now", metavar="ISO8601", default=None,
+        help=(
+            "timestamp to judge the deadlines against, with a time zone (default: "
+            "the current UTC time); tests pass a fixed value, as ttl-report allows"
+        ),
+    )
+    warm_report.add_argument(
+        "--json", action="store_true",
+        help="print {machine, now, disk, counts, slots, notes} as JSON (default: human list)",
+    )
+    for _warm_action in (warm_request, warm_report):
+        _warm_action.set_defaults(handler=_cmd_warm)
 
     capture_remote_proof = subparsers.add_parser(
         "capture-remote-proof",

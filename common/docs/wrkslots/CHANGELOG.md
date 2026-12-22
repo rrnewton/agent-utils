@@ -5,6 +5,43 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.0] - 2026-12-21
+
+### Added
+
+- Declared outputs gate removal, and warmth takes a timer.
+
+## [0.27.0] - 2026-12-21
+
+### Added
+
+- Strict provision reports slot images and build caches, and every copy
+  of both editions' slot-contents rule -- the contents check, the storage
+  and unregistered-cache censuses, fenced removal, registration and Eden
+  teardown -- allows the `build-out` symlink only where it resolves to
+  that agent slot's own derived cache root. A provisioned slot therefore
+  finishes, recycles and leaves, one that lost its registry row still has
+  its caches cleaned and counted, and removal unlinks the link rather
+  than following it.
+
+## [0.26.4] - 2026-12-22
+
+### Fixed
+
+- A non-UTF-8 environment name rides along with its exact bytes, because string filters apply only where the name is UTF-8. A lossy rendering can't collide with another name or read as a git variable the caller never set.
+
+## [0.26.3] - 2026-12-22
+
+### Fixed
+
+- Unregistered audit entries are judged in a sorted order in both editions, because directory order belongs to the filesystem and shouldn't decide which entry an audit refuses first.
+
+## [0.26.2] - 2026-12-21
+
+### Fixed
+
+- The Rust edition no longer panics where a caller's environment carries a non-UTF-8 entry, because every environment copy reads it without assuming UTF-8.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

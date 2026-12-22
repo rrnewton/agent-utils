@@ -459,7 +459,9 @@ fn doctor_quick(
 ) -> Result<String> {
     let started = std::time::Instant::now();
     let (cfg, _selected) = load_cfg(root, machine_override)?;
-    let config = load_config(root, machine_override)?;
+    // The helper that keeps reader_floor and writer_ceiling, which
+    // the quick envelope reports (#3344).
+    let config = crate::recycle_write::load_recycle_config(root, machine_override)?;
     let envelope = parse_doctor(root, machine_override, all_machines)?;
     let mut findings = envelope
         .get("findings")
@@ -540,7 +542,7 @@ fn doctor_quick(
             "active": envelope.get("active").cloned().unwrap_or(json!([])),
             "max_active_slots": envelope.get("max_active_slots").cloned().unwrap_or(Value::Null),
             "reader_floor": config.get("reader_floor").cloned().unwrap_or(json!(1)),
-            "writer_ceiling": config.get("writer_ceiling").cloned().unwrap_or(json!(3)),
+            "writer_ceiling": config.get("writer_ceiling").cloned().unwrap_or(json!(crate::remove_write::SCHEMA_LEVEL)),
             "findings": findings,
             "counts_by_kind": counts,
             "interrupted_journals": reports,
@@ -1137,7 +1139,7 @@ fn effective_git_setting(path: &Path, key: &str) -> EffectiveSetting {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (name, _value) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
+        if crate::config_validate::env_key_matches(&name, |name| name.starts_with("GIT_")) {
             command.env_remove(name);
         }
     }

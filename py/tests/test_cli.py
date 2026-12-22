@@ -926,7 +926,15 @@ def test_allow_cgroup_failure_outer_delegates_a_named_unboxed_nested_run(
             }
         )
     )
-    env = dict(os.environ, CI="1")
+    # The nested command runs this interpreter with -m dagrun, so it
+    # needs the package on its path explicitly. Pytest's rootdir
+    # insertion doesn't reach a child, and a hosted checkout hasn't got
+    # dagrun installed.
+    env = dict(
+        os.environ,
+        CI="1",
+        PYTHONPATH=str(Path(__file__).resolve().parents[1]),
+    )
     for inherited in (
         "DAGRUN_DELEGATED_CGROUP",
         "DAGRUN_DELEGATED_UNBOXED",

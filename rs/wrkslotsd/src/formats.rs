@@ -171,6 +171,53 @@ pub struct HandoffIgnoredArchive {
     pub sha256: String,
 }
 
+/// One declared output a durable store holds, verified at finish (#3344).
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectedOutput {
+    /// Root the output lives under: a checkout name, or the build cache.
+    pub root: String,
+    /// Path relative to that root.
+    pub path: String,
+    /// Whether the slot owed this output.
+    pub required: bool,
+    /// File size in bytes.
+    #[schemars(range(min = 0))]
+    pub bytes: u64,
+    /// SHA-256 of the file bytes the store holds.
+    #[schemars(length(equal = 64))]
+    pub sha256: String,
+    /// The store's content key, derived from the sha256.
+    pub key: String,
+}
+
+/// One optional declared output that wasn't in the slot at collection (#3344).
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MissingOutput {
+    /// Root the output would have lived under.
+    pub root: String,
+    /// Path relative to that root.
+    pub path: String,
+}
+
+/// The collected-outputs accounting finish records for a slot that
+/// declared outputs (#3344, level 4). Both lists ride in declaration
+/// order, and both stay empty when the slot declared it produces none.
+#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollectedOutputs {
+    /// SHA-256 of the declaration the receipt binds.
+    #[schemars(length(equal = 64))]
+    pub declaration_sha256: String,
+    /// When the coordinator collected the outputs.
+    pub collected_at: String,
+    /// Optional outputs that weren't there at collection.
+    pub missing: Vec<MissingOutput>,
+    /// Outputs a durable store holds, by root.
+    pub outputs: Vec<CollectedOutput>,
+}
+
 /// The handoff summary embedded in an active record.
 #[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -195,6 +242,10 @@ pub struct HandoffSummary {
     /// Bounded summary of every recorded ignored file (#1772).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignored_summary: Option<IgnoredEvidenceSummary>,
+    /// Collected declared outputs (#3344); present whenever the slot
+    /// had a declaration, so an empty record still says it declared none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collected_outputs: Option<CollectedOutputs>,
 }
 
 /// Where an imported record came from.

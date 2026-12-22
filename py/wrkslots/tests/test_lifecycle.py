@@ -19669,6 +19669,143 @@ def test_validate_slot_removes_dirty_checkout_without_salvage(tmp_path: Path) ->
 # a missing attribute.
 HELD_CONFIG_LOCK_FD_ENV = "WRKSLOTS_HELD_CONFIG_LOCK_FD"
 
+# prctl(2) and Yama: the option number. The argument is a pid, or 0 to clear.
+_PR_SET_PTRACER = 0x59616D61
+
+
+def _set_ptracer(tracer: int) -> int:
+    """Name who may ptrace-attach to this process anyway; return 0 or an errno."""
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    libc.prctl.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    if int(libc.prctl(_PR_SET_PTRACER, tracer, 0, 0, 0)) == 0:
+        return 0
+    return ctypes.get_errno()
+
+
+@contextlib.contextmanager
+def _ptrace_attach_allowed() -> Iterator[None]:
+    """Let the removal duplicate this coordinator's descriptor, for one command.
+
+    pidfd_getfd(2) needs ptrace-attach permission over the coordinator, and
+    Yama at scope 1 grants that only over the tracer's own descendants. The
+    coordinator is the removal's ancestor, so it never qualifies on its own:
+    the hosted runner refused every case here with "Operation not permitted"
+    (CI 50850395178), while the in-process cases, whose holder is this test's
+    child, passed in the same run. Granting the exception is a precondition
+    of the delegation on such a host, not something wrkslots can arrange, so
+    the fixture supplies it for the one command.
+
+    Naming this process is enough, and it's narrower than
+    PR_SET_PTRACER_ANY: Yama's exception covers the process it names and
+    that process's descendants, and the removal is a direct child this
+    process waits for, so it stays a descendant for the whole command.
+    Clearing with 0 afterwards is what makes the grant temporary. Naming
+    this process again wouldn't clear anything, because the kernel has no
+    special case for self, and every descendant the worker spawned later
+    in the shard would keep the grant. There's no PR_GET_PTRACER, so this
+    clears rather than exactly restoring; an exception set earlier can't
+    be read back or preserved, and nothing else sets one on the worker.
+
+    EINVAL is how a kernel without Yama answers, as on the development
+    hosts, where ordinary ptrace rules already allow a same-user dumpable
+    process and there is nothing to grant or clear. A host that forbids
+    attach outright still refuses the command itself, loudly.
+    """
+
+    error = _set_ptracer(os.getpid())
+    if error == errno.EINVAL:
+        yield
+        return
+    if error:
+        raise OSError(error, f"prctl(PR_SET_PTRACER) failed: {os.strerror(error)}")
+
+    def clear() -> OSError | None:
+        error = _set_ptracer(0)
+        if not error:
+            return None
+        return OSError(
+            error, f"prctl(PR_SET_PTRACER) clear failed: {os.strerror(error)}"
+        )
+
+    try:
+        yield
+    except BaseException as body_error:
+        clear_error = clear()
+        if clear_error is not None:
+            # The leaked grant compromises the rest of the worker, so it
+            # takes precedence, with the command's failure as its cause.
+            raise clear_error from body_error
+        raise
+    clear_error = clear()
+    if clear_error is not None:
+        raise clear_error
+
+
+def test_the_ptrace_attach_exception_is_temporary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exception clears to 0 even when the command fails, and no Yama is a no-op.
+
+    A kernel without Yama can't exercise the real grant, so this pins the
+    sequencing the hosted cases depend on. The exact values matter here:
+    this process grants its descendants, and 0 -- not this process again --
+    is the only argument that clears the exception.
+    """
+
+    calls: list[int] = []
+    errors: list[int] = []
+
+    def fake(tracer: int) -> int:
+        calls.append(tracer)
+        return errors.pop(0)
+
+    monkeypatch.setattr(sys.modules[__name__], "_set_ptracer", fake)
+    errors[:] = [0, 0]
+    with pytest.raises(RuntimeError, match="command failed"):
+        with _ptrace_attach_allowed():
+            raise RuntimeError("command failed")
+    assert calls == [os.getpid(), 0]
+    calls.clear()
+    errors[:] = [0, 0]
+    with pytest.raises(KeyboardInterrupt):
+        with _ptrace_attach_allowed():
+            raise KeyboardInterrupt
+    assert calls == [os.getpid(), 0]
+    calls.clear()
+    errors[:] = [0, errno.EPERM]
+    with pytest.raises(OSError, match="clear failed"):
+        with _ptrace_attach_allowed():
+            pass
+    assert calls == [os.getpid(), 0]
+    calls.clear()
+    errors[:] = [0, errno.EPERM]
+    with pytest.raises(OSError, match="clear failed") as caught:
+        with _ptrace_attach_allowed():
+            raise RuntimeError("command failed")
+    assert calls == [os.getpid(), 0]
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert str(caught.value.__cause__) == "command failed"
+    calls.clear()
+    errors[:] = [errno.EINVAL]
+    with _ptrace_attach_allowed():
+        pass
+    assert calls == [os.getpid()]
+    calls.clear()
+    errors[:] = [errno.EPERM]
+    with pytest.raises(OSError, match="PR_SET_PTRACER"):
+        with _ptrace_attach_allowed():
+            pass
+    assert calls == [os.getpid()]
+
 
 def _validate_complete_removal_args() -> tuple[str, ...]:
     # The test process is the coordinator: it holds the lock and is the removal's ancestor.
@@ -19747,11 +19884,12 @@ def test_validate_complete_removal_adopts_the_configuration_lock_its_coordinator
     held = _open_directory(project)
     try:
         fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        removed = raw_command_with_census_authority_stub(
-            project,
-            *_validate_complete_removal_args(),
-            env={HELD_CONFIG_LOCK_FD_ENV: str(held)},
-        )
+        with _ptrace_attach_allowed():
+            removed = raw_command_with_census_authority_stub(
+                project,
+                *_validate_complete_removal_args(),
+                env={HELD_CONFIG_LOCK_FD_ENV: str(held)},
+            )
         assert removed.returncode == 0, removed.stderr
         assert not tree.exists()
         assert "slot01" not in _active_slot_names(project)
@@ -19796,11 +19934,12 @@ def test_validate_complete_removal_refuses_an_unproven_held_lock(
             "not-a-number": "three",
             "standard-error": "2",
         }.get(case, str(descriptor))
-        refused = raw_command_with_census_authority_stub(
-            project,
-            *_validate_complete_removal_args(),
-            env={HELD_CONFIG_LOCK_FD_ENV: named},
-        )
+        with _ptrace_attach_allowed():
+            refused = raw_command_with_census_authority_stub(
+                project,
+                *_validate_complete_removal_args(),
+                env={HELD_CONFIG_LOCK_FD_ENV: named},
+            )
     finally:
         os.close(descriptor)
 
@@ -19854,11 +19993,12 @@ def test_held_lock_variable_cannot_borrow_another_processs_lock(tmp_path: Path) 
     holder = _hold_configuration_lock_in_another_process(project)
     forged = _open_directory(project)
     try:
-        refused = raw_command_with_census_authority_stub(
-            project,
-            *_validate_complete_removal_args(),
-            env={HELD_CONFIG_LOCK_FD_ENV: str(forged)},
-        )
+        with _ptrace_attach_allowed():
+            refused = raw_command_with_census_authority_stub(
+                project,
+                *_validate_complete_removal_args(),
+                env={HELD_CONFIG_LOCK_FD_ENV: str(forged)},
+            )
     finally:
         os.close(forged)
         terminate_process(holder)
@@ -19909,7 +20049,22 @@ def test_held_configuration_lock_is_reproved_on_every_entry_and_never_released(
 
 
 _REPORTED_LOCK_HOLDER = """
-import fcntl, os, sys
+import ctypes, errno, fcntl, os, sys
+# A sibling removal may duplicate this holder's descriptor: the same
+# ptrace-attach exception _ptrace_attach_allowed grants. Naming the
+# parent test covers that parent and its descendants, which includes
+# the sibling removal, so PR_SET_PTRACER_ANY isn't needed while this
+# process holds the proof pipe. This process is disposable, so nothing
+# clears it. EINVAL is a kernel without Yama, where no exception is
+# needed.
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+_libc.prctl.restype = ctypes.c_int
+ctypes.set_errno(0)
+if _libc.prctl(0x59616D61, os.getppid(), 0, 0, 0) != 0:
+    _error = ctypes.get_errno()
+    if _error != errno.EINVAL:
+        raise OSError(_error, "prctl(PR_SET_PTRACER) failed")
 fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
 if sys.argv[2] == 'locked':
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -19952,8 +20107,17 @@ def _start_reported_lock_holder(
         stderr=subprocess.PIPE,
         pass_fds=pass_fds,
     )
-    assert holder.stdout is not None
-    return holder, int(holder.stdout.readline())
+    assert holder.stdout is not None and holder.stderr is not None
+    reported = holder.stdout.readline()
+    if not reported:
+        # Startup can now fail before it prints, for example a seccomp
+        # EPERM from the prctl. Its stderr says why, where int("") wouldn't.
+        status = holder.wait(timeout=10)
+        raise AssertionError(
+            f"lock holder exited with {status} before reporting its descriptor: "
+            f"{holder.stderr.read().strip() or 'no stderr'}"
+        )
+    return holder, int(reported)
 
 
 def _tell_lock_holder(holder: subprocess.Popen[str], command: str) -> None:
@@ -19961,6 +20125,68 @@ def _tell_lock_holder(holder: subprocess.Popen[str], command: str) -> None:
     holder.stdin.write(command + "\n")
     holder.stdin.flush()
     assert holder.stdout.readline().strip() == "done"
+
+
+def test_the_reported_holder_names_only_its_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The holder's exception stays inside the test's process tree.
+
+    A kernel without Yama answers EINVAL to any argument, so the real
+    holder can't show which pid it named here. Running its source with a
+    recording libc pins the argument the hosted cases depend on, the same
+    way the coordinator's unit case pins its sequence.
+    """
+
+    calls: list[tuple[int, ...]] = []
+
+    def prctl(*args: int) -> int:
+        calls.append(args)
+        return 0
+
+    def load_library(_name: object, *, use_errno: bool) -> types.SimpleNamespace:
+        assert use_errno
+        return types.SimpleNamespace(prctl=prctl)
+
+    def set_errno(_value: int) -> None:
+        pass
+
+    def get_errno() -> int:
+        return 0
+
+    fake_ctypes = types.ModuleType("ctypes")
+    for name, value in {
+        "CDLL": load_library,
+        "c_int": ctypes.c_int,
+        "c_ulong": ctypes.c_ulong,
+        "set_errno": set_errno,
+        "get_errno": get_errno,
+    }.items():
+        setattr(fake_ctypes, name, value)
+    monkeypatch.setitem(sys.modules, "ctypes", fake_ctypes)
+    monkeypatch.setattr(sys, "argv", ["holder", str(tmp_path), "locked"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    namespace: dict[str, object] = {}
+    exec(_REPORTED_LOCK_HOLDER, namespace)
+    descriptor = namespace["fd"]
+    assert isinstance(descriptor, int)
+    os.close(descriptor)
+    assert calls == [(_PR_SET_PTRACER, os.getppid(), 0, 0, 0)]
+
+
+def test_a_lock_holder_that_dies_on_startup_says_why(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prctl refusal surfaces with the holder's stderr, not a bare ValueError."""
+
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_REPORTED_LOCK_HOLDER",
+        "raise OSError(1, 'prctl(PR_SET_PTRACER) failed')\n",
+    )
+    with pytest.raises(AssertionError, match="PR_SET_PTRACER") as caught:
+        _start_reported_lock_holder(tmp_path)
+    assert "exited with 1" in str(caught.value)
 
 
 def _adopt_for_a_child_holder(
@@ -34016,7 +34242,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.26.1\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.28.0\ncommit ")
 
     repaired = _repair(project)
 

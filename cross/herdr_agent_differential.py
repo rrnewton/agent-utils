@@ -3105,7 +3105,7 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
             if isinstance(item, str):
                 # An unknown status carries dead_native_recovery (#3000):
                 # its token marker and record digest are this root's own.
-                return _normalize_recovery_text(item)
+                return __import__("re").sub(r"agentctl-agent-[0-9a-f]{8,16}-[A-Za-z0-9-]+-[A-Za-z0-9]+\.scope", "<AGENT_SCOPE>", _normalize_recovery_text(item))
             if isinstance(item, list):
                 return [clean(entry) for entry in item]
             if isinstance(item, dict):

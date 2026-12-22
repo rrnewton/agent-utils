@@ -77,6 +77,9 @@ pub(crate) const TIERS: &[TierGroup] = &[
             "migrate",
             "migrate-layout",
             "retire-stale-registration",
+            "strict-check",
+            "strict-resume",
+            "trampoline",
         ],
     },
     TierGroup {

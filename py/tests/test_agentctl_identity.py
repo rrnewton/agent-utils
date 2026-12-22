@@ -1,6 +1,7 @@
 """Recipient identity around every input effect, anchors, rename transactions, and doctor."""
 from __future__ import annotations
 
+import ast
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from typing import cast
 import pytest
 
 import agentctl.subagents as subagents
+from agentctl import _doctor_fixes
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -1291,24 +1293,540 @@ def test_adopted_rename_changes_only_the_registry_alias(
 
 # Doctor.
 
+def _fix_row(
+    findings: tuple[str, ...], *, adapter: str | None = "herdr",
+    harness: str | None = "claude", lifecycle: str | None = "running",
+    paused: bool = False, owned_native: bool = True,
+    repaired: bool | None = None, repair_labels: bool = False,
+) -> _doctor_fixes.Row:
+    return _doctor_fixes.Row(
+        name="worker", adapter=adapter, harness=harness, lifecycle=lifecycle,
+        paused=paused, owned_native=owned_native, findings=findings,
+        repaired=repaired, repair_labels=repair_labels)
+
+
+def _emitted_doctor_findings() -> tuple[set[str], set[str]]:
+    """The record and entry findings this edition's doctor emits.
+
+    The sets come out of the emitter sources themselves, through
+    ``ast``, and nothing here knows ``_doctor_fixes``' lists. That
+    separation is the point: the first version of this test compared
+    those lists with copies of themselves, so a new finding appended
+    in an emitter failed nothing.
+
+    The scan is scoped to the functions that build doctor's report,
+    and it fails closed on a form it doesn't know. An append of a
+    variable, a ``findings`` assignment that isn't a list of literals
+    or the missing target, a ``"finding":`` that isn't a literal, a
+    findings helper doctor didn't call before, or an append or
+    finding key anywhere else in these files all stop the test until
+    somebody teaches it the new shape and decides the remedy.
+    """
+    package = Path(__file__).resolve().parents[1] / "agentctl"
+    subagents_tree = ast.parse((package / "subagents.py").read_text(encoding="utf-8"))
+    chat_tree = ast.parse((package / "_chat_skill_links.py").read_text(encoding="utf-8"))
+
+    def only(tree: ast.Module, name: str) -> ast.FunctionDef:
+        found = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.FunctionDef) and node.name == name]
+        assert len(found) == 1, f"the emitter {name} moved or multiplied; teach this scanner"
+        return found[0]
+
+    def literal(node: ast.expr | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    def call_name(node: ast.expr) -> str | None:
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            return node.func.attr
+        return None
+
+    doctor = only(subagents_tree, "doctor")
+    scoped = {
+        "doctor": doctor,
+        "_headless_doctor_findings": only(subagents_tree, "_headless_doctor_findings"),
+        "_doctor_findings": only(subagents_tree, "_doctor_findings"),
+        "_shared_terminal_findings": only(subagents_tree, "_shared_terminal_findings"),
+        "chat findings": only(chat_tree, "findings"),
+    }
+    # Doctor may only gather findings from helpers this scan knows,
+    # so a new emitter can't arrive by being called.
+    calls = {node.func.attr for node in ast.walk(doctor)
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+             and "finding" in node.func.attr}
+    assert calls == {"_doctor_findings", "_headless_doctor_findings",
+                     "_shared_terminal_findings", "findings"}, calls
+
+    record: set[str] = set()
+    entry: set[str] = set()
+    # The one indirect record source beside the functions: the error
+    # codes doctor turns into a missing pane, tab or workspace.
+    for statement in subagents_tree.body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if any(isinstance(target, ast.Name) and target.id == "_MISSING_TARGETS"
+               for target in targets):
+            assert isinstance(statement.value, ast.Dict), "_MISSING_TARGETS changed shape"
+            for value in statement.value.values:
+                name = literal(value)
+                assert name is not None, ast.dump(statement.value)
+                record.add(name)
+    assert record, "_MISSING_TARGETS is gone; teach this scanner where it went"
+
+    scoped_appends = 0
+    scoped_keys = 0
+    # Each entry list and the function that owns it: an entry only
+    # ever arrives as a dictionary built on the spot.
+    entry_lists = {"doctor": ("registry_findings", "workspace_findings"),
+                   "_shared_terminal_findings": ("found",), "chat findings": ("rows",)}
+    for function_name, function in scoped.items():
+        for node in ast.walk(function):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)):
+                variable, verb = node.func.value.id, node.func.attr
+                if variable == "findings":
+                    assert verb == "append" and len(node.args) == 1, ast.dump(node)
+                    scoped_appends += 1
+                    name = literal(node.args[0])
+                    assert name is not None, (
+                        f"a finding is appended in a form this scanner can't read: "
+                        f"{ast.dump(node)}")
+                    record.add(name)
+                elif variable in entry_lists.get(function_name, ()):
+                    if verb == "append":
+                        assert len(node.args) == 1 and isinstance(node.args[0], ast.Dict), (
+                            f"{variable} grows by an entry this scanner can't read: "
+                            f"{ast.dump(node)}")
+                    else:
+                        # The only extend: the chat-skill helper, which
+                        # this scan already reads as its own function.
+                        assert verb == "extend" and variable == "registry_findings" and (
+                            len(node.args) == 1
+                            and call_name(node.args[0]) == "findings"), ast.dump(node)
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if literal(key) == "finding":
+                        scoped_keys += 1
+                        name = literal(value)
+                        assert name is not None, (
+                            f"an entry names its finding in a form this scanner "
+                            f"can't read: {ast.dump(node)}")
+                        entry.add(name)
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == "findings":
+                    assert isinstance(node.value, ast.List) and not node.value.elts, (
+                        ast.dump(node))
+            elif isinstance(node, ast.AugAssign):
+                assert not (isinstance(node.target, ast.Name)
+                            and node.target.id == "findings"), ast.dump(node)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "findings":
+                        assert isinstance(node.value, ast.List), ast.dump(node)
+                        for element in node.value.elts:
+                            name = literal(element)
+                            if name is not None:
+                                record.add(name)
+                            else:
+                                # The missing target, read from
+                                # _MISSING_TARGETS above.
+                                assert isinstance(element, ast.Name) and (
+                                    element.id == "missing"), ast.dump(node)
+                    elif isinstance(target, ast.Name) and target.id == "finding":
+                        # The unreadable record's own finding, chosen
+                        # by whether a journal names it. Every literal
+                        # in the choice is a finding's name.
+                        for part in ast.walk(node.value):
+                            if isinstance(part, ast.Constant) and (
+                                    (name := literal(part)) is not None):
+                                record.add(name)
+                    elif isinstance(target, ast.Tuple) and any(
+                            isinstance(element, ast.Name) and element.id == "findings"
+                            for element in target.elts):
+                        assert call_name(node.value) in (
+                            "_doctor_findings", "_headless_doctor_findings"), ast.dump(node)
+            elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
+                # An early return can hand back its findings outright,
+                # as a missing pane does.
+                if node.value.elts and isinstance(node.value.elts[0], ast.List):
+                    for element in node.value.elts[0].elts:
+                        name = literal(element)
+                        assert name is not None, ast.dump(node)
+                        record.add(name)
+
+    # Nothing outside the scoped functions emits either shape, apart
+    # from the peer-claims row, whose missing target is the same table
+    # read above and isn't doctor's.
+    whole_appends = whole_keys = peer_keys = 0
+    for tree in (subagents_tree, chat_tree):
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "findings" and node.func.attr == "append"):
+                whole_appends += 1
+            elif isinstance(node, ast.Dict):
+                for key, value in zip(node.keys, node.values, strict=True):
+                    if literal(key) == "finding":
+                        whole_keys += 1
+                        peer_keys += isinstance(value, ast.Name) and value.id == "missing"
+    assert whole_appends == scoped_appends, "a finding is appended outside doctor's emitters"
+    assert peer_keys == 1
+    assert whole_keys == scoped_keys + 1, "an entry names a finding outside doctor's emitters"
+    return record, entry
+
+
+def _rust_finding_lists() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The Rust edition's finding lists, read from its mapping.
+
+    The Rust test holds those lists to its own emitters, which emit
+    every finding on them. Holding this edition's lists to the same
+    words is what closes the loop: a finding added over there fails
+    here until this mapping decides what doctor says about it too.
+    """
+    source = (Path(__file__).resolve().parents[2]
+              / "rs/agentctl/src/subagents/doctor_fixes.rs").read_text(encoding="utf-8")
+    lists = []
+    for name in ("RECORD_FINDINGS", "ENTRY_FINDINGS"):
+        start = source.index(f"const {name}:")
+        body = source[start:source.index("];", start)]
+        lists.append(tuple(body.split('"')[1::2]))
+    return lists[0], lists[1]
+
+
+def test_every_doctor_finding_either_edition_emits_has_a_remedy() -> None:
+    # This edition emits the smaller sets. The
+    # findings only Rust emits stand in the lists anyway, since a
+    # registry either build wrote earns the same next step, and
+    # they're named here exactly so one arriving in this edition
+    # can't slip past the remedy check either.
+    record, entry = _emitted_doctor_findings()
+    assert record == set(_doctor_fixes.RECORD_FINDINGS) - {
+        "backend-mismatch", "native-session-ambiguous", "native-session-missing",
+        "record-absent", "viewer-reexecuted", "viewer-stale-tail"}
+    assert entry == set(_doctor_fixes.ENTRY_FINDINGS) - {"native-session-duplicate"}
+    # Name order, no duplicates, and the Rust edition's own words.
+    assert list(_doctor_fixes.RECORD_FINDINGS) == sorted(set(_doctor_fixes.RECORD_FINDINGS))
+    assert list(_doctor_fixes.ENTRY_FINDINGS) == sorted(set(_doctor_fixes.ENTRY_FINDINGS))
+    assert (_doctor_fixes.RECORD_FINDINGS, _doctor_fixes.ENTRY_FINDINGS) == _rust_finding_lists()
+    for finding in _doctor_fixes.RECORD_FINDINGS:
+        _, note = _doctor_fixes._remedy(_fix_row((finding,)), [], finding)
+        assert note != _doctor_fixes.UNKNOWN_NOTE, finding
+        assert note
+    for finding in _doctor_fixes.ENTRY_FINDINGS:
+        command, note = _doctor_fixes.entry_fix(finding)
+        assert command is None, finding  # none of these invents a command
+        assert note != _doctor_fixes.UNKNOWN_NOTE, finding
+    # A registry a newer build wrote shouldn't take doctor down.
+    assert _doctor_fixes._remedy(
+        _fix_row(("finding-from-the-future",)), [], "finding-from-the-future"
+    ) == (None, _doctor_fixes.UNKNOWN_NOTE)
+
+
+def test_printed_doctor_fixes_name_placed_or_rust_only_verbs() -> None:
+    from agentctl.cli import _ADV_GROUPS, _HELP_GROUPS
+
+    printed: list[tuple[list[str], str]] = []
+    for finding in ("label-mismatch", "native-session-ambiguous", "slot-owner-bind-owed",
+                    "unanchored", "pane-missing"):
+        argv, note = _doctor_fixes._remedy(_fix_row((finding,)), [], finding)
+        assert argv is not None, finding
+        printed.append((argv, note))
+    for finding in ("viewer-missing", "viewer-stale-tail", "takeover-needs-handback",
+                    "headless-input-quarantined", "wrapper-not-running"):
+        argv, note = _doctor_fixes._remedy(
+            _fix_row((finding,), adapter="harness-wrapper"), [], finding)
+        assert argv is not None, finding
+        printed.append((argv, note))
+        # This edition runs no wrapper, so every headless fix says
+        # which edition would act.
+        assert "Rust edition" in note, finding
+    journal = _doctor_fixes.Journal("worker", "reviewer", "herdr", None)
+    argv, note = _doctor_fixes._remedy(
+        _fix_row(("rename-incomplete",)), [journal], "rename-incomplete")
+    assert argv is not None
+    printed.append((argv, note))
+    assert len(printed) == 11
+    for argv, note in printed:
+        if argv[0] == "adv":
+            group = next(item for item in _ADV_GROUPS if item.name == argv[1])
+            # A verb this edition didn't place stands only where the
+            # note names the Rust edition that runs it.
+            assert argv[2] in group.commands or "Rust edition" in note, argv
+        else:
+            assert any(argv[0] in verbs for _, verbs in _HELP_GROUPS), argv
+
+
+def test_doctor_repairs_keep_their_all_findings_rules() -> None:
+    labels = ("label-mismatch", "herdr-name-mismatch")
+    assert _doctor_fixes._remedy(_fix_row(labels), [], "label-mismatch")[0] == [
+        "doctor", "--repair-labels"]
+    journal = _doctor_fixes.Journal("other", "renamed", "herdr", None)
+    # One other finding, one journal anywhere, or a record doctor
+    # doesn't own, and the repair wouldn't act, so doctor doesn't
+    # print it.
+    assert _doctor_fixes._remedy(
+        _fix_row(("label-mismatch", "unanchored")), [], "label-mismatch")[0] is None
+    assert _doctor_fixes._remedy(_fix_row(labels), [journal], "label-mismatch")[0] is None
+    assert _doctor_fixes._remedy(_fix_row(
+        labels, adapter="herdr-foreign", owned_native=False), [], "label-mismatch")[0] is None
+    argv, note = _doctor_fixes._remedy(_fix_row(
+        labels, repaired=True, repair_labels=True), [], "label-mismatch")
+    assert argv is None and "already repaired" in note
+    assert _doctor_fixes._remedy(_fix_row(
+        labels, repaired=False, repair_labels=True), [], "label-mismatch")[0] is None
+
+    argv, note = _doctor_fixes._remedy(
+        _fix_row(("native-session-ambiguous",)), [], "native-session-ambiguous")
+    assert argv == ["doctor", "--repair-native-sessions"]
+    assert "never guessed" in note and "Rust edition" in note
+    assert _doctor_fixes._remedy(_fix_row(
+        ("native-session-missing", "label-mismatch")), [],
+        "native-session-missing")[0] is None
+
+
+def test_a_rename_rerun_spells_the_journal_exactly() -> None:
+    findings = ("rename-incomplete",)
+    for action, argv in (
+        (None, ["rename", "worker", "reviewer"]),
+        ("move", ["rename", "worker", "reviewer", "--move-bindings"]),
+        ("end", ["rename", "worker", "reviewer", "--end-bindings"]),
+    ):
+        journal = _doctor_fixes.Journal("worker", "reviewer", "herdr", action)
+        assert _doctor_fixes._remedy(
+            _fix_row(findings), [journal], "rename-incomplete")[0] == argv
+    assert _doctor_fixes._remedy(_fix_row(findings), [], "rename-incomplete")[0] is None
+    journals = [_doctor_fixes.Journal("worker", "reviewer", "herdr", None),
+                _doctor_fixes.Journal("reviewer", "third", "herdr", None)]
+    assert _doctor_fixes._remedy(
+        _fix_row(findings), journals, "rename-incomplete")[0] is None
+
+
+def test_revive_and_anchor_fixes_refuse_what_the_row_proves() -> None:
+    for findings in (("harness-exited", "harness-orphaned"),
+                     ("pane-missing", "rename-incomplete"),
+                     # Doctor can't tell which of two claims on one
+                     # pane is real, so it doesn't relaunch either.
+                     ("pane-missing", "duplicate-claim")):
+        assert _doctor_fixes._remedy(_fix_row(findings), [], findings[0])[0] is None
+    assert _doctor_fixes._remedy(_fix_row(
+        ("pane-missing",), lifecycle="stopped"), [], "pane-missing")[0] is None
+    assert _doctor_fixes._remedy(_fix_row(
+        ("pane-missing",), adapter="turn-runner"), [], "pane-missing")[0] is None
+    assert _doctor_fixes._remedy(_fix_row(
+        ("wrapper-not-running", "stop-requested"), adapter="harness-wrapper"),
+        [], "wrapper-not-running")[0] is None
+    assert _doctor_fixes._remedy(_fix_row(
+        ("wrapper-not-running", "duplicate-claim"), adapter="harness-wrapper"),
+        [], "wrapper-not-running")[0] is None
+    # A recorded stop is the operator's decision on every lane
+    # finding that would undo it. Handback clears the stop marker
+    # before it relaunches, and it ends session writers rather than
+    # refusing while they run, so its note says that plainly.
+    for findings in (("takeover-needs-handback", "stop-requested"),
+                     ("viewer-missing", "stop-requested"),
+                     ("viewer-stale-tail", "stop-requested")):
+        assert _doctor_fixes._remedy(_fix_row(
+            findings, adapter="harness-wrapper"), [], findings[0])[0] is None, findings
+    argv, note = _doctor_fixes._remedy(_fix_row(
+        ("takeover-needs-handback",), adapter="harness-wrapper"),
+        [], "takeover-needs-handback")
+    assert argv is not None
+    assert "ends any session writers" in note and "SIGTERM first, then SIGKILL" in note
+    assert "interactive session still runs" not in note
+    # A failed turn stands beside a dead wrapper often enough that
+    # its note can't claim the wrapper still owns the lane.
+    _, note = _doctor_fixes._remedy(_fix_row(
+        ("headless-turn-failed", "wrapper-not-running"), adapter="harness-wrapper"),
+        [], "headless-turn-failed")
+    assert "still owns" not in note
+    # A standing rename withholds every command that loads the
+    # record, since loading refuses it, and rebind-slot besides.
+    # That last one is the dangerous pairing rather than a wasted
+    # step, because rebind-slot never consults the journals and
+    # could bind the slot to a name that's still moving. Doctor
+    # appends rename-incomplete to any record a journal names, so
+    # each of these rows really occurs.
+    for findings in (("viewer-missing", "rename-incomplete"),
+                     ("viewer-stale-tail", "rename-incomplete"),
+                     ("takeover-needs-handback", "rename-incomplete"),
+                     ("headless-input-quarantined", "rename-incomplete")):
+        argv, note = _doctor_fixes._remedy(
+            _fix_row(findings, adapter="harness-wrapper"), [], findings[0])
+        assert argv is None, findings
+        assert "finish the incomplete rename first" in note, note
+    argv, note = _doctor_fixes._remedy(
+        _fix_row(("slot-owner-bind-owed", "rename-incomplete")), [],
+        "slot-owner-bind-owed")
+    assert argv is None
+    assert "doesn't refuse a standing rename on its own" in note, note
+    # Each one still stands on its own, so the guard is the rename
+    # rather than the finding.
+    for finding in ("viewer-missing", "takeover-needs-handback",
+                    "headless-input-quarantined"):
+        assert _doctor_fixes._remedy(
+            _fix_row((finding,), adapter="harness-wrapper"), [],
+            finding)[0] is not None, finding
+    assert _doctor_fixes._remedy(
+        _fix_row(("slot-owner-bind-owed",)), [], "slot-owner-bind-owed")[0] is not None
+    assert _doctor_fixes._remedy(
+        _fix_row(("unanchored", "cwd-mismatch")), [], "unanchored")[0] is None
+    # Another session in the pane makes anchor's own pane check
+    # refuse, and the two findings really do stand together.
+    assert _doctor_fixes._remedy(
+        _fix_row(("unanchored", "session-mismatch")), [], "unanchored")[0] is None
+    # Herdr's name pointing away from the recorded pane makes that
+    # same check refuse, and the escape needs a pinned harness this
+    # record hasn't got. The all-findings rule can't rescue it either
+    # while unanchored stands, so the row gets the note. A drifted
+    # label alone still earns the pin, since the check doesn't judge
+    # the label.
+    assert _doctor_fixes._remedy(
+        _fix_row(("unanchored", "herdr-name-mismatch")), [], "unanchored")[0] is None
+    assert _doctor_fixes._remedy(
+        _fix_row(("unanchored", "label-mismatch")), [], "unanchored")[0] == [
+            "adv", "session", "anchor", "worker"]
+    # Doctor probes interactive records whatever their lifecycle, and
+    # anchor won't guard its own, so a lane somebody stopped mustn't
+    # come back looking anchored on doctor's say-so.
+    for lifecycle in ("stopped", "launch_failed", "stopping", None):
+        argv, note = _doctor_fixes._remedy(
+            _fix_row(("unanchored",), lifecycle=lifecycle), [], "unanchored")
+        assert argv is None, lifecycle
+        assert "only pins a running record" in note, note
+    # A replaced harness never earns anchor --replace.
+    argv, note = _doctor_fixes._remedy(
+        _fix_row(("harness-replaced",)), [], "harness-replaced")
+    assert argv is None and "anchor --replace" in note
+    assert _doctor_fixes._remedy(_fix_row(
+        ("viewer-missing",), adapter="harness-wrapper", paused=True),
+        [], "viewer-missing")[0] is None
+    # This edition revives Claude, Codex and Muse; an agy lane's
+    # command names the edition that runs it.
+    argv, note = _doctor_fixes._remedy(
+        _fix_row(("pane-missing",), harness="agy"), [], "pane-missing")
+    assert argv == ["revive", "worker"] and "Rust edition" in note
+
+
+def test_printed_doctor_fixes_withhold_what_they_cant_pin() -> None:
+    def render(argv: list[str]) -> str | None:
+        import shlex
+        return shlex.join(["agentctl", "--registry=/tmp/reg istry",
+                           "--herdr-bin=/opt/herdr", *argv])
+
+    fixes = _doctor_fixes.record_fixes(
+        _fix_row(("unanchored", "tab-moved")), [], render)
+    assert [fix["finding"] for fix in fixes] == ["unanchored", "tab-moved"]
+    assert fixes[0]["command"] == (
+        "agentctl '--registry=/tmp/reg istry' --herdr-bin=/opt/herdr "
+        "--term-backend=herdr adv session anchor worker")
+    assert fixes[1]["command"] is None
+    assert _doctor_fixes.record_fixes(_fix_row(()), [], render) == []
+    # A top-level verb carries the same backend pin, before the
+    # verb. Without it the command could resolve to tmux from the
+    # environment or the registry's profiles, which is exactly the
+    # backend doctor didn't probe; the renderer itself doesn't add
+    # it, because dead-native recovery's bytes aren't doctor's.
+    fixes = _doctor_fixes.record_fixes(_fix_row(("pane-missing",)), [], render)
+    assert fixes[0]["command"] == (
+        "agentctl '--registry=/tmp/reg istry' --herdr-bin=/opt/herdr "
+        "--term-backend=herdr revive worker")
+    # Journals doctor couldn't read withhold every command, including
+    # a repair that claims none is standing and a rebind that
+    # wouldn't refuse one on its own. A finding that already had no
+    # command keeps its own reason.
+    fixes = _doctor_fixes.record_fixes(_fix_row(("label-mismatch",)), None, render)
+    assert fixes[0]["command"] is None
+    assert fixes[0]["note"] == _doctor_fixes.JOURNALS_UNKNOWN_NOTE
+    # Even when this run asked for the repair: it never tried one,
+    # so the note can't claim the repair failed.
+    fixes = _doctor_fixes.record_fixes(
+        _fix_row(("label-mismatch",), repair_labels=True), None, render)
+    assert fixes[0]["note"] == _doctor_fixes.JOURNALS_UNKNOWN_NOTE
+    fixes = _doctor_fixes.record_fixes(
+        _fix_row(("slot-owner-bind-owed", "tab-moved")), None, render)
+    assert fixes[0]["command"] is None
+    assert fixes[0]["note"] == _doctor_fixes.JOURNALS_UNKNOWN_NOTE
+    assert fixes[1]["command"] is None
+    assert "another tab" in cast(str, fixes[1]["note"])
+
+    fixes = _doctor_fixes.record_fixes(
+        _fix_row(("pane-missing",), adapter="tmux"), [], render)
+    assert fixes[0]["command"] is None and fixes[0]["note"] == _doctor_fixes.TMUX_NOTE
+    fixes = _doctor_fixes.record_fixes(_fix_row(
+        ("slot-owner-bind-owed", "terminal-shared-across-registries"),
+        adapter="agentcloud", owned_native=False), [], render)
+    assert fixes[0]["note"] == _doctor_fixes.CLOUD_NOTE
+    # A finding that already had no command keeps its own reason.
+    assert fixes[1]["note"] == _doctor_fixes.SHARED_TERMINAL_NOTE
+    # A cloud record's missing pane isn't that case, though. Revive
+    # refuses a cloud record outright, so the endpoint note would
+    # promise a command no pinned global could make real.
+    fixes = _doctor_fixes.record_fixes(_fix_row(
+        ("pane-missing",), adapter="agentcloud", owned_native=False), [], render)
+    assert fixes[0]["command"] is None
+    assert fixes[0]["note"] != _doctor_fixes.CLOUD_NOTE
+    assert "requires a local interactive record" in cast(str, fixes[0]["note"])
+    fixes = _doctor_fixes.record_fixes(
+        _fix_row(("pane-missing",)), [], lambda argv: None)
+    assert fixes[0]["command"] is None
+    assert cast(str, fixes[0]["note"]).startswith(_doctor_fixes.UNPRINTABLE_PREFIX)
+
+
 def test_doctor_reports_drift_and_repairs_only_presentation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, fake, pane = _started(tmp_path, monkeypatch)
-    assert manager.doctor()["clean"] is True
+    clean = manager.doctor()
+    assert clean["clean"] is True and _rows(clean)[0]["fixes"] == []
     tab = manager.get("worker").tab_id or ""
     fake.labels[tab] = "retitled-by-hand"
     report = manager.doctor()
     assert report["clean"] is False
     assert _rows(report)[0]["findings"] == ["label-mismatch"]
+    fixes = cast(list[dict[str, object]], _rows(report)[0]["fixes"])
+    assert [fix["finding"] for fix in fixes] == ["label-mismatch"]
+    assert fixes[0]["command"] == (
+        f"agentctl --registry={manager.registry} --herdr-bin=herdr --term-backend=herdr doctor --repair-labels")
     assert fake.labels[tab] == "retitled-by-hand"  # read-only by default
     repaired = manager.doctor(repair_labels=True)
     assert _rows(repaired)[0]["repaired"] is True and fake.labels[tab] == "worker"
+    # A row this run already repaired prints no command back.
+    fixes = cast(list[dict[str, object]], _rows(repaired)[0]["fixes"])
+    assert fixes[0]["command"] is None and "already repaired" in cast(str, fixes[0]["note"])
     fake.labels[tab] = "retitled-by-hand"
     fake.harness_pids[pane] = 999
     report = manager.doctor(repair_labels=True)
     assert set(_findings(report)["worker"]) == {"label-mismatch", "harness-replaced"}
     assert "repaired" not in _rows(report)[0] and fake.labels[tab] == "retitled-by-hand"
+    fixes = cast(list[dict[str, object]], _rows(report)[0]["fixes"])
+    assert [fix["finding"] for fix in fixes] == _rows(report)[0]["findings"]
+    assert all(fix["command"] is None for fix in fixes)  # the repair wouldn't act
+
+
+def test_doctor_withholds_every_command_while_the_rename_journals_cant_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3354 review: an unreadable journal directory used to read as
+    # an empty one, so the repair claimed no rename was standing and
+    # this run would even have made it.
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    tab = manager.get("worker").tab_id or ""
+    fake.labels[tab] = "retitled-by-hand"
+    renames = manager.registry / ".renames"
+    renames.mkdir(mode=0o700, exist_ok=True)
+    (renames / "not-a-journal.txt").write_text("standing rename?\n", encoding="utf-8")
+
+    report = manager.doctor(repair_labels=True)
+    registry = cast(list[dict[str, object]], report["registry"])
+    assert registry[0]["finding"] == "rename-journal-unreadable"
+    assert _rows(report)[0]["findings"] == ["label-mismatch"]
+    assert "repaired" not in _rows(report)[0]
+    assert fake.labels[tab] == "retitled-by-hand"
+    fixes = cast(list[dict[str, object]], _rows(report)[0]["fixes"])
+    assert fixes[0]["command"] is None
+    assert "couldn't read the rename journals" in cast(str, fixes[0]["note"])
 
 
 def _proc_process(
@@ -1405,8 +1923,19 @@ def test_doctor_finds_missing_panes_legacy_records_and_unmanaged_tabs(
     findings = _findings(report)
     assert findings["worker"] == ["pane-missing"]
     assert findings["legacy"] == ["unanchored"]
-    assert {"finding": "unmanaged-tab", "tab_id": "w1:t77", "label": "hand-made"} in cast(
-        list[dict[str, object]], report["workspace"])
+    workspace = cast(list[dict[str, object]], report["workspace"])
+    unmanaged = next(item for item in workspace if item["tab_id"] == "w1:t77")
+    assert unmanaged["finding"] == "unmanaged-tab" and unmanaged["label"] == "hand-made"
+    assert unmanaged["command"] is None and "reported rather than a fault" in cast(
+        str, unmanaged["note"])
+    # The missing pane earns an exact revive and the unanchored legacy
+    # record an exact anchor, globals pinned before adv.
+    by_name = {str(row["name"]): cast(list[dict[str, object]], row["fixes"])
+               for row in _rows(report)}
+    assert by_name["worker"][0]["command"] == (
+        f"agentctl --registry={manager.registry} --herdr-bin=herdr --term-backend=herdr revive worker")
+    assert by_name["legacy"][0]["command"] == (
+        f"agentctl --registry={manager.registry} --herdr-bin=herdr --term-backend=herdr adv session anchor legacy")
 
 
 def test_doctor_diagnoses_a_wrapper_record_from_its_wrapper(
@@ -1445,8 +1974,14 @@ def test_doctor_diagnoses_a_wrapper_record_from_its_wrapper(
          "data": {"outcome": "error", "error": {"class": "quota",
                   "message": "usage exhausted", "retryable": False}}},
     ]) + "\n")
-    assert _findings(manager.doctor())["lead"] == [
-        "headless-turn-failed", "wrapper-not-running"]
+    report = manager.doctor()
+    assert _findings(report)["lead"] == ["headless-turn-failed", "wrapper-not-running"]
+    fixes = cast(list[dict[str, object]], _rows(report)[0]["fixes"])
+    assert [fix["finding"] for fix in fixes] == _findings(report)["lead"]
+    assert fixes[0]["command"] is None  # no command fixes a failed turn itself
+    assert fixes[1]["command"] == (
+        f"agentctl --registry={manager.registry} --herdr-bin=herdr --term-backend=herdr revive lead")
+    assert "Rust edition" in cast(str, fixes[1]["note"])
 
     server = socket_module.socket(socket_module.AF_UNIX)
     server.bind(str(directory / "control.sock"))

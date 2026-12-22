@@ -1123,8 +1123,11 @@ def test_recycle_clears_a_handoff_and_allows_open_commits(tmp_path: Path) -> Non
 
 
 def test_failed_recycle_hook_recovers_after_the_fix(tmp_path: Path) -> None:
+    # Its own cache globs, since the cache report below shouldn't depend
+    # on whether this host happens to carry a scratch tree.
     project, repository, _remote = make_project(
         tmp_path,
+        cache_globs=("rs/target",),
         post_provision_hooks=(
             'test ! -f "$WRKSLOTS_PROJECT_ROOT/hook-armed"',
         ),

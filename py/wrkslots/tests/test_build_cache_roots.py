@@ -4,19 +4,23 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from wrkslots import cli, sandbox
+from wrkslots import cli, sandbox, slotimage, worktreesimage
 from wrkslots.tests.test_lifecycle import (
+    active_slots,
     command,
     create,
     finish,
     make_project,
     mark_owner_dead,
+    raw_command_with_census_authority_stub,
     remove,
     set_liveness,
 )
@@ -484,3 +488,707 @@ def test_status_reports_root(tmp_path: Path) -> None:
     result = command(project, "status", "--slot", "slot01", "--format", "json")
     assert result.returncode == 0, result.stdout + result.stderr
     assert str(root) in result.stdout
+
+
+def test_nested_slot_allows_only_its_exact_build_out_link(tmp_path: Path) -> None:
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    record = next(item for item in cli._load_active(config).slots if item.slot == "slot01")
+    slot = cli._assert_slot_contents(config, record)
+    cache = cli._slot_build_cache_root(config, "slot01")
+    assert cache is not None
+    (cache / "cargo").mkdir(parents=True)
+    link = slot / "build-out"
+    link.symlink_to(cache)
+    assert cli._assert_slot_contents(config, record) == slot
+    # A sibling target is stray contents, not provisioning.
+    link.unlink()
+    sibling = cache.parent / "slot02"
+    sibling.mkdir()
+    link.symlink_to(sibling)
+    with pytest.raises(cli.Refusal, match="unexpected entries build-out"):
+        cli._assert_slot_contents(config, record)
+    link.unlink()
+    link.mkdir()
+    with pytest.raises(cli.Refusal, match="unexpected entries build-out"):
+        cli._assert_slot_contents(config, record)
+
+
+def test_unregistered_slot_cleans_only_with_its_exact_build_out_link(
+    tmp_path: Path,
+) -> None:
+    # A provisioned slot that lost its registry row (#3333): the
+    # unregistered census used to refuse its exact link as a
+    # non-checkout entry, and a selected slot re-raises, so one
+    # orphan aborted a bulk sweep for the whole project. The sweep
+    # is therefore the case, not just the census function.
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    slot = config.worktrees / "orphan"
+    checkout = slot / "repo"
+    checkout.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(checkout)], check=True)
+    cache = cli._slot_build_cache_root(config, "orphan")
+    assert cache is not None
+    (cache / "cargo").mkdir(parents=True)
+    (cache / "cargo" / "artifact").write_bytes(b"x" * 4096)
+    link = slot / "build-out"
+    link.symlink_to(cache)
+    swept = command(project, "clean-caches", "--yes", "--format", "json")
+    assert swept.returncode == 0, swept.stdout + swept.stderr
+    rows = {row["slot"]: row for row in json.loads(swept.stdout)["slots"]}
+    assert rows["orphan"]["state"] == "unregistered"
+    assert rows["orphan"]["action"] == "REMOVED"
+    assert rows["orphan"]["cache_error"] is None
+    assert not (cache / "cargo").exists()
+    # Cleaning took the derived cache, not the slot or its link.
+    assert (checkout / ".git").is_dir()
+    assert link.is_symlink()
+    # The name alone allows nothing. A sibling target is still a
+    # non-checkout entry, and a directory by that name still
+    # refuses -- through Git where no repository holds it, as a
+    # non-root where one does -- with the cache left standing.
+    (cache / "cargo").mkdir(parents=True)
+    (cache / "cargo" / "artifact").write_bytes(b"x" * 4096)
+    link.unlink()
+    sibling = cache.parent / "slot01"
+    sibling.mkdir(exist_ok=True)
+    link.symlink_to(sibling)
+    refused = command(project, "clean-caches", "--only", "orphan")
+    assert refused.returncode == 3, refused.stdout + refused.stderr
+    assert "cannot clean selected slot orphan" in refused.stderr
+    assert "contains a non-checkout entry" in refused.stderr
+    assert str(link) in refused.stderr
+    link.unlink()
+    link.mkdir()
+    (link / "keep").write_bytes(b"directory")
+    refused = command(project, "clean-caches", "--only", "orphan")
+    assert refused.returncode == 3, refused.stdout + refused.stderr
+    assert "cannot clean selected slot orphan" in refused.stderr
+    assert str(link) in refused.stderr
+    assert (link / "keep").read_bytes() == b"directory"
+    assert (cache / "cargo" / "artifact").is_file()
+
+
+# --- strict disk provisioning (#3333) -----------------------------------
+#
+# The handler tests stand in for the two mount proofs, which the unit
+# tests below judge against real records and mount tables; standing
+# in for them here keeps a plain-worktree fixture from needing sudo
+# or fuse2fs to exercise the lock, the link, and the cargo directory.
+
+
+def _provision_refusals() -> list[str]:
+    """The facts agentctl's detector reads as proof, from its own source.
+
+    Parsed rather than copied, so a wording change on either side
+    that breaks the typed exit-3 ``REFUSED:`` contract fails here
+    instead of turning a provable violation into a checker notice,
+    or a corrupt config into a freeze.
+    """
+
+    source = (
+        Path(__file__).resolve().parents[3]
+        / "rs" / "agentctl" / "src" / "strict_disk.rs"
+    ).read_text(encoding="utf-8")
+    block = source.split("const PROVISION_REFUSALS", 1)[1].split("];", 1)[0]
+    phrases = re.findall(r'"([^"]+)"', block)
+    assert phrases, "agentctl's PROVISION_REFUSALS moved or emptied"
+    return phrases
+
+
+def _strict_known(message: str) -> bool:
+    """Whether agentctl's ``typed_refusal`` would type this refusal."""
+
+    return any(phrase in message for phrase in _provision_refusals()) or (
+        " points at " in message and ", not " in message
+    )
+
+
+def _strict_project(tmp_path: Path) -> tuple[Path, Path]:
+    project, base = _project_with_cache(tmp_path)
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "strict_disk: true\n",
+        encoding="utf-8",
+    )
+    return project, base
+
+
+def _strict_run(
+    project: Path, capsys: pytest.CaptureFixture[str], *args: str
+) -> tuple[int, str, str]:
+    code = cli.main(
+        ["--project-root", str(project), "--machine", "testhost", *args]
+    )
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def _proved_mounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    doc = {"source": "/dev/loop7", "mount_point": "/x", "fstype": "btrfs"}
+    monkeypatch.setattr(cli, "_strict_mount_table", list)
+    monkeypatch.setattr(
+        cli, "_strict_slot_image_mount",
+        lambda *_a: {**doc, "kind": "slot-image"},
+    )
+    monkeypatch.setattr(
+        cli, "_strict_build_cache_mount",
+        lambda *_a: {**doc, "kind": "build-cache"},
+    )
+
+
+def _strict_cache(project: Path, slot: str = "slot01") -> Path:
+    config = cli._load_config(str(project), "testhost")
+    cache = cli._slot_build_cache_root(config, slot)
+    assert cache is not None
+    return cache
+
+
+def test_strict_check_verifies_the_cargo_directory_it_skips_creating(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _base = _strict_project(tmp_path)
+    _proved_mounts(monkeypatch)
+    cache = _strict_cache(project)
+    slot_dir = cli._slot_directory(
+        cli._load_config(str(project), "testhost"), "slot01"
+    )
+    link = slot_dir / "build-out"
+
+    code, _out, err = _strict_run(
+        project, capsys, "strict-provision", "slot01", "--check"
+    )
+    assert code == 3 and err.startswith("REFUSED: ") and _strict_known(err)
+    assert "build-out" in err and "is absent" in err
+    assert not cache.exists() and not link.is_symlink()
+
+    # A link with no cache behind it used to pass its own report,
+    # because --check skipped creating cargo and never looked for it.
+    link.symlink_to(cache)
+    code, _out, err = _strict_run(
+        project, capsys, "strict-provision", "slot01", "--check"
+    )
+    assert code == 3 and _strict_known(err)
+    assert f"{cache / 'cargo'} is absent" in err
+    assert not cache.exists()
+
+    code, out, _err = _strict_run(project, capsys, "strict-provision", "slot01")
+    assert code == 0
+    document = json.loads(out)
+    assert document["strict_disk"] is True
+    assert document["slot"] == "slot01"
+    assert document["build_cache"] == str(cache)
+    assert (cache / "cargo").is_dir() and link.is_symlink()
+    code, _out, _err = _strict_run(
+        project, capsys, "strict-provision", "slot01", "--check"
+    )
+    assert code == 0
+    # Provisioning again is the same answer, not a second link.
+    code, _out, _err = _strict_run(project, capsys, "strict-provision", "slot01")
+    assert code == 0
+
+    # A file where cargo belongs is a provisioning fact, not a
+    # traceback from mkdir, in both modes.
+    (cache / "cargo").rmdir()
+    (cache / "cargo").write_text("not a directory\n", encoding="utf-8")
+    for args in (("strict-provision", "slot01", "--check"),
+                 ("strict-provision", "slot01")):
+        code, _out, err = _strict_run(project, capsys, *args)
+        assert code == 3 and err.startswith("REFUSED: ") and _strict_known(err)
+        assert "a file stands at" in err
+
+
+def test_strict_provision_refuses_validate_slots_and_judges_the_link_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _base = _strict_project(tmp_path)
+    made = create(project, slot="val01", slot_type="validate", branch=None,
+                  agent="validator")
+    assert made.returncode == 0, made.stdout + made.stderr
+    _proved_mounts(monkeypatch)
+    cache = _strict_cache(project)
+
+    # The refusal lives in strict-provision itself, so a caller that
+    # never asked about the type can't box a lane into validation
+    # storage. The proved mounts above would have let it through.
+    for args in (("strict-provision", "val01"),
+                 ("strict-provision", "val01", "--check")):
+        code, _out, err = _strict_run(project, capsys, *args)
+        assert code == 3 and err.startswith("REFUSED: ") and _strict_known(err)
+        assert "val01 is a validate slot" in err
+    assert not _strict_cache(project, "val01").exists()
+
+    code, _out, err = _strict_run(project, capsys, "strict-provision", "ghost")
+    assert code == 3 and _strict_known(err) and "is not an active slot on" in err
+
+    # A link at a sibling refuses before the cache is created, rather
+    # than leaving a cargo directory beside a refused lane.
+    slot_dir = cli._slot_directory(
+        cli._load_config(str(project), "testhost"), "slot01"
+    )
+    sibling = cache.parent / "slot02"
+    sibling.mkdir(parents=True)
+    (slot_dir / "build-out").symlink_to(sibling)
+    code, _out, err = _strict_run(project, capsys, "strict-provision", "slot01")
+    assert code == 3 and _strict_known(err) and " points at " in err
+    assert not cache.exists()
+
+
+def test_strict_provisioning_holds_the_registry_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _base = _strict_project(tmp_path)
+    _proved_mounts(monkeypatch)
+    cache = _strict_cache(project)
+    config = cli._load_config(str(project), "testhost")
+
+    # A mutation holding the registry locks excludes provisioning and
+    # its report alike, so the record a proof judged can't be removed
+    # or recycled before the cache lands. A busy lock names no
+    # provisioning fact, so the detector can't read it as one.
+    with cli._mutation_locks(config, 0.0):
+        for args in (("strict-provision", "slot01"),
+                     ("strict-provision", "slot01", "--check")):
+            code, _out, err = _strict_run(
+                project, capsys, "--wait-lock", "0", *args
+            )
+            assert code == 3 and err.startswith("REFUSED: ")
+            assert "lock is busy" in err and not _strict_known(err), err
+            assert not cache.exists()
+
+    code, _out, _err = _strict_run(project, capsys, "strict-provision", "slot01")
+    assert code == 0 and (cache / "cargo").is_dir()
+
+
+def test_strict_corrupt_config_and_broken_checker_are_not_violations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project, _base = _strict_project(tmp_path)
+    config_path = project / ".wrkslots.yml"
+    good = config_path.read_text(encoding="utf-8")
+
+    config_path.write_text(
+        good.replace("strict_disk: true", 'strict_disk: "yes"'), encoding="utf-8"
+    )
+    code, _out, err = _strict_run(project, capsys, "strict-provision", "slot01")
+    assert code == 3 and err.startswith("REFUSED: ")
+    assert "configuration.strict_disk must be a boolean" in err
+    assert not _strict_known(err)
+
+    config_path.write_text(good, encoding="utf-8")
+
+    def no_table() -> list[slotimage.MountEntry]:
+        raise slotimage.ImageError("mountinfo went away")
+
+    monkeypatch.setattr(slotimage, "mount_table", no_table)
+    code, _out, err = _strict_run(
+        project, capsys, "strict-provision", "slot01", "--check"
+    )
+    assert code == 3 and err.startswith("REFUSED: ")
+    assert "couldn't judge this lane" in err and not _strict_known(err)
+
+
+def _provisioned_slot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[Path, Path, Path, Path]:
+    """One slot provisioned for real, with a cache artifact and a sibling.
+
+    Only the two mount proofs stand in, as they do above: the link,
+    the cargo directory and the record are strict-provision's own,
+    so the lifecycle below judges the shape it actually makes.
+    """
+
+    project, _base = _strict_project(tmp_path)
+    _proved_mounts(monkeypatch)
+    code, _out, err = _strict_run(project, capsys, "strict-provision", "slot01")
+    assert code == 0, err
+    cache = _strict_cache(project)
+    (cache / "cargo" / "artifact").write_bytes(b"built")
+    sibling = cache.parent / "slot02"
+    (sibling / "cargo").mkdir(parents=True)
+    (sibling / "cargo" / "keep").write_bytes(b"sibling")
+    config = cli._load_config(str(project), "testhost")
+    return project, cache, cli._slot_directory(config, "slot01"), sibling
+
+
+def _remove_interrupted(
+    project: Path, point: str
+) -> subprocess.CompletedProcess[str]:
+    return command(
+        project,
+        "remove",
+        "slot01",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": point},
+    )
+
+
+def _recover(project: Path) -> subprocess.CompletedProcess[str]:
+    # Through the census stub, as the other recovery tests run it:
+    # the real absent-slot census reaches for a root helper, which
+    # the test guard refuses, and none of this is about the census.
+    return raw_command_with_census_authority_stub(
+        project,
+        "recover",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        str(os.getpid()),
+    )
+
+
+def test_a_provisioned_slot_finishes_and_is_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The lifecycle, not the contents check alone (#3333). That
+    # check passed while the storage census in front of it still
+    # called build-out an unexpected entry, and the fenced check
+    # behind it required the checkouts exactly, so no provisioned
+    # slot could finish or leave. The interruption is what proves
+    # the disposal: it lands after the fenced directory is gone and
+    # before removal's cache cleanup, so an artifact still standing
+    # there wasn't followed through the link.
+    project, cache, slot_dir, sibling = _provisioned_slot(
+        tmp_path, monkeypatch, capsys
+    )
+    status = command(project, "status", "--format", "json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert json.loads(status.stdout)["registry_storage_inconsistencies"] == []
+
+    # A sibling target still refuses, at the census rather than
+    # later, and leaves the slot exactly as it stood.
+    link = slot_dir / "build-out"
+    link.unlink()
+    link.symlink_to(sibling)
+    refused = finish(project, "slot01", agent="agent-1")
+    assert refused.returncode != 0
+    assert "build-out" in refused.stdout + refused.stderr
+    assert (slot_dir / "product").is_dir()
+    link.unlink()
+    link.symlink_to(cache)
+
+    finished = finish(project, "slot01", agent="agent-1")
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    interrupted = _remove_interrupted(project, "after-remove-fenced-directory")
+    assert interrupted.returncode == 86, interrupted.stdout + interrupted.stderr
+    assert not slot_dir.exists()
+    assert (cache / "cargo" / "artifact").read_bytes() == b"built"
+    assert (sibling / "cargo" / "keep").read_bytes() == b"sibling"
+
+    recovered = _recover(project)
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    assert active_slots(project) == []
+    assert (sibling / "cargo" / "keep").read_bytes() == b"sibling"
+
+
+def test_removal_resumes_over_the_link_the_checkouts_left(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The other fenced copy (#3333): a resume finds every checkout
+    # journaled removed and the link still standing, where it used
+    # to read as unexpected residue. It isn't residue, so recovery
+    # unlinks it and finishes rather than archiving the cache's name.
+    project, cache, slot_dir, sibling = _provisioned_slot(
+        tmp_path, monkeypatch, capsys
+    )
+    finished = finish(project, "slot01", agent="agent-1")
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    interrupted = _remove_interrupted(project, "after-remove-worktree")
+    assert interrupted.returncode == 86, interrupted.stdout + interrupted.stderr
+    fenced = sorted(slot_dir.parent.glob(".slot01.fenced.1.*"))
+    assert len(fenced) == 1, fenced
+    assert {entry.name for entry in fenced[0].iterdir()} == {"build-out"}
+    assert (fenced[0] / "build-out").is_symlink()
+    assert (cache / "cargo" / "artifact").read_bytes() == b"built"
+
+    recovered = _recover(project)
+    assert recovered.returncode == 0, recovered.stdout + recovered.stderr
+    assert active_slots(project) == []
+    assert not fenced[0].exists()
+    assert (sibling / "cargo" / "keep").read_bytes() == b"sibling"
+
+
+def test_a_provisioned_slot_recycles_and_keeps_its_link(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # Recycle shares the contents check and keeps the slot, so the
+    # link and the cache behind it are the next lane's (#3333). The
+    # census stub and the private gate directory are test_recycle's
+    # own arrangement, for its reasons.
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(tmp_path / "gate-admission"))
+    project, cache, slot_dir, _sibling = _provisioned_slot(
+        tmp_path, monkeypatch, capsys
+    )
+    mark_owner_dead(project)
+    recycled = raw_command_with_census_authority_stub(
+        project,
+        "recycle",
+        "slot01",
+        "--agent",
+        "agent-1",
+        "--to-agent",
+        "muse-2",
+        "--task",
+        "task-next",
+        "--purpose",
+        "the next lane's work",
+        "--expected-generation",
+        "1",
+        "--coordinator-authorized",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--json",
+    )
+    assert recycled.returncode == 0, recycled.stdout + recycled.stderr
+    assert json.loads(recycled.stdout)["generation"] == 2
+    assert (slot_dir / "build-out").is_symlink()
+    assert os.path.realpath(slot_dir / "build-out") == os.path.realpath(cache)
+    assert (cache / "cargo" / "artifact").read_bytes() == b"built"
+    status = command(project, "status", "--format", "json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert json.loads(status.stdout)["registry_storage_inconsistencies"] == []
+
+
+def _mount_id(path: Path) -> int:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        return cli._fd_mount_id(fd, str(path))
+    finally:
+        os.close(fd)
+
+
+def _strict_record(project: Path) -> tuple[cli.Config, cli.ActiveRecord, Path]:
+    config = cli._load_config(str(project), "testhost")
+    record = next(
+        item for item in cli._load_active(config).slots if item.slot == "slot01"
+    )
+    return config, record, cli._record_slot_directory(config, record)
+
+
+def test_strict_slot_image_is_the_recorded_one_and_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _base = _strict_project(tmp_path)
+    config, record, slot_dir = _strict_record(project)
+    loop = slotimage.MountEntry(slot_dir, "btrfs", "/dev/loop7", "7:7", "/")
+    eden = slotimage.MountEntry(slot_dir, "fuse.edenfs", "edenfs:", "0:99", "/")
+
+    # No record at all: an unrelated loop and an Eden mount both used
+    # to satisfy the old heuristic, and neither is this slot's image.
+    for table in ([loop], [eden], []):
+        with pytest.raises(cli.Refusal) as caught:
+            cli._strict_slot_image_mount(config, record, slot_dir, table)
+        assert _strict_known(str(caught.value))
+        assert "no per-slot image is recorded" in str(caught.value)
+
+    directory = slotimage.image_directory(config.control, "agent", "slot01")
+    directory.mkdir(parents=True)
+    image = slotimage.SlotImage(
+        directory=directory, slot="slot01", slot_type="agent",
+        location=slot_dir, ceiling_bytes=1024, state_ceiling_bytes=512,
+        backend="fuse", created_at="2026-01-01T00:00:00+00:00", phase="ready",
+    )
+    image.slot_image.write_bytes(b"s" * 1024)
+    slotimage._write_record(image)
+    monkeypatch.setattr(cli, "_mount_visible_at", lambda *_a: None)
+    own = slotimage.MountEntry(
+        slot_dir, "fuse.ext4", str(image.slot_image), "0:42", "/"
+    )
+    proved = cli._strict_slot_image_mount(config, record, slot_dir, [own])
+    assert proved["kind"] == "slot-image" and proved["source"] == str(image.slot_image)
+
+    sibling = tmp_path / "sibling.img"
+    sibling.write_bytes(b"x" * 1024)
+    foreign = [
+        eden,
+        slotimage.MountEntry(slot_dir, "fuse.ext4", str(sibling), "0:43", "/"),
+        slotimage.MountEntry(slot_dir, "tmpfs", "tmpfs", "0:44", "/"),
+        # A bind of part of the slot's own image isn't the slot.
+        dataclasses.replace(own, root="/checkout"),
+        dataclasses.replace(own, mount_point=slot_dir.parent),
+    ]
+    for entry in foreign:
+        # The parent entry is the slot merely sitting under an image.
+        with pytest.raises(cli.Refusal) as caught:
+            cli._strict_slot_image_mount(config, record, slot_dir, [entry])
+        assert _strict_known(str(caught.value)), str(caught.value)
+
+    # A loop nobody can identify, a stack in no provable order, and a
+    # hidden layer: the first two prove nothing about the lane, and
+    # the third proves a lookup doesn't reach its image.
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(
+            config, record, slot_dir,
+            [slotimage.MountEntry(slot_dir, "ext4", "/dev/loop99", "7:99", "/")],
+        )
+    assert not _strict_known(str(caught.value)), str(caught.value)
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(config, record, slot_dir, [own, eden])
+    assert not _strict_known(str(caught.value))
+    monkeypatch.setattr(
+        cli, "_mount_visible_at",
+        lambda *_a: f"{slot_dir} reaches mount 1, not the listed mount 2",
+    )
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(config, record, slot_dir, [own])
+    assert _strict_known(str(caught.value))
+    monkeypatch.setattr(cli, "_mount_visible_at", lambda *_a: None)
+
+    # An unfinished or corrupt record is a checker to fix, however
+    # cleanly the mount itself reads.
+    slotimage._write_record(dataclasses.replace(image, phase="provisioning"))
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(config, record, slot_dir, [own])
+    assert not _strict_known(str(caught.value))
+    image.record_path.write_text("{", encoding="utf-8")
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(config, record, slot_dir, [own])
+    assert not _strict_known(str(caught.value))
+
+
+def test_strict_worktrees_image_bind_and_direct_layouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _base = _strict_project(tmp_path)
+    config, record, slot_dir = _strict_record(project)
+    monkeypatch.setattr(cli, "_mount_visible_at", lambda *_a: None)
+    monkeypatch.setattr(cli, "_loop_backing_mismatch", lambda *_a: None)
+    settings = worktreesimage.WorktreesImageSettings(
+        relative_path="worktrees.img", size_bytes=2 * cli.GIB
+    )
+    bound = dataclasses.replace(config, worktrees_image=settings)
+    own = slotimage.MountEntry(slot_dir, "btrfs", "/dev/loop7", "7:7", "/slot01")
+
+    # The image being configured records nothing for this slot.
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(bound, record, slot_dir, [own])
+    assert _strict_known(str(caught.value))
+    assert "no worktrees-image bind is recorded" in str(caught.value)
+
+    worktreesimage.save_binds(config.control, {"slot01": "slot01"})
+    assert cli._strict_slot_image_mount(bound, record, slot_dir, [own])["kind"] == (
+        "worktrees-bind"
+    )
+    foreign = [
+        dataclasses.replace(own, root="/slot02"),  # a sibling's subvolume
+        dataclasses.replace(own, root="/"),
+        slotimage.MountEntry(slot_dir, "fuse.edenfs", "edenfs:", "0:99", "/"),
+        slotimage.MountEntry(slot_dir, "ext4", "/dev/loop7", "7:7", "/slot01"),
+    ]
+    for entry in foreign:
+        with pytest.raises(cli.Refusal) as caught:
+            cli._strict_slot_image_mount(bound, record, slot_dir, [entry])
+        assert _strict_known(str(caught.value)), str(caught.value)
+    # Another project's image at the same place is provable; a loop
+    # whose backing file can't be compared isn't.
+    monkeypatch.setattr(
+        cli, "_loop_backing_mismatch",
+        lambda *_a: f"the mount at {slot_dir} is backed by /other.img, "
+        f"not by {settings.image_file(config.root)}",
+    )
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(bound, record, slot_dir, [own])
+    assert _strict_known(str(caught.value))
+    monkeypatch.setattr(
+        cli, "_loop_backing_mismatch",
+        lambda *_a: "the backing file of /dev/loop7 cannot be compared (gone)",
+    )
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(bound, record, slot_dir, [own])
+    assert not _strict_known(str(caught.value))
+    monkeypatch.setattr(cli, "_loop_backing_mismatch", lambda *_a: None)
+
+    # Direct: the project's image at the slots directory, reached by
+    # the slot as its own subvolume. A plain directory inside the
+    # image has no quota of its own and doesn't count.
+    direct = dataclasses.replace(
+        config,
+        worktrees_image=dataclasses.replace(
+            settings, mount_at=worktreesimage.MOUNT_AT_WORKTREES_DIR
+        ),
+    )
+    image_mount = slotimage.MountEntry(
+        config.worktrees, "btrfs", "/dev/loop7", "7:7", "/",
+        mount_id=_mount_id(slot_dir),
+    )
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_slot_image_mount(direct, record, slot_dir, [image_mount])
+    assert _strict_known(str(caught.value))
+    assert "plain directory" in str(caught.value)
+    monkeypatch.setattr(worktreesimage, "is_subvolume", lambda _p: True)
+    assert cli._strict_slot_image_mount(
+        direct, record, slot_dir, [image_mount]
+    )["kind"] == "worktrees-direct"
+    covered = dataclasses.replace(
+        image_mount, mount_id=_mount_id(slot_dir) + 999999
+    )
+    for table in ([covered], [], [dataclasses.replace(image_mount, fstype="tmpfs")]):
+        with pytest.raises(cli.Refusal) as caught:
+            cli._strict_slot_image_mount(direct, record, slot_dir, table)
+        assert _strict_known(str(caught.value)), str(caught.value)
+
+
+def test_strict_build_cache_needs_an_image_it_can_reach(tmp_path: Path) -> None:
+    root = Path(os.path.realpath(tmp_path))
+    cache = root / "targets" / "slug" / "slot01"
+    (root / "targets").mkdir()
+    image_file = root / "build.img"
+    image_file.write_bytes(b"x" * 1024)
+
+    def entry(
+        fstype: str, source: str, mount_id: int | None = None
+    ) -> slotimage.MountEntry:
+        return slotimage.MountEntry(
+            root, fstype, source, "7:7", "/",
+            mount_id=_mount_id(root) if mount_id is None else mount_id,
+        )
+
+    assert cli._strict_build_cache_mount(
+        cache, [entry("btrfs", "/dev/loop7")]
+    )["kind"] == "build-cache"
+    assert cli._strict_build_cache_mount(
+        cache, [entry("fuse.ext4", str(image_file))]
+    )["kind"] == "build-cache"
+    # The host file system, Eden, sshfs, a fuse2fs source that isn't
+    # a file, and a listed layer a lookup doesn't reach.
+    foreign = [
+        entry("ext4", "/dev/sda1"),
+        entry("fuse.edenfs", "edenfs:"),
+        entry("fuse.sshfs", "host:/srv"),
+        entry("fuse.ext4", str(root / "missing.img")),
+        entry("btrfs", "/dev/loop7", mount_id=_mount_id(root) + 999999),
+    ]
+    for item in foreign:
+        with pytest.raises(cli.Refusal) as caught:
+            cli._strict_build_cache_mount(cache, [item])
+        assert _strict_known(str(caught.value)), str(caught.value)
+    with pytest.raises(cli.Refusal) as caught:
+        cli._strict_build_cache_mount(
+            cache,
+            [dataclasses.replace(entry("btrfs", "/dev/loop7"), mount_id=None),
+             dataclasses.replace(entry("tmpfs", "tmpfs"), mount_id=None)],
+        )
+    assert not _strict_known(str(caught.value))

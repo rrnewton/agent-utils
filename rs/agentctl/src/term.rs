@@ -1219,6 +1219,13 @@ impl crate::subagents::ManagedApi for TmuxBackend {
         crate::client::MusePretrustReport::default()
     }
 
+    fn enter_agent_scope(&self, pane: &str, unit: &str) -> Result<bool> {
+        let (state, _) = pane_state_and_processes(self, pane)?;
+        crate::agent_scope::place_pid(state.shell_pid, unit)
+            .map(|_| true)
+            .map_err(AdapterError::unavailable)
+    }
+
     fn prepare_launch_shell(
         &self,
         pane: &str,

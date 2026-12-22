@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.26.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.28.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// The release whose readers understand `planned.attach_existing` in a
@@ -32,6 +32,26 @@ pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// instead of calling the branch unrecorded (#1124). Ordinary create
 /// journals carry neither the field nor the floor.
 pub(crate) const CREATE_ATTACH_MIN_VERSION: &str = "0.24.1";
+
+/// The caller's environment, with non-UTF-8 entries passed through.
+///
+/// `std::env::vars` panics on the first entry that isn't UTF-8, so one
+/// stray variable in a caller's environment took down every command that
+/// copies the environment for git. Names that aren't UTF-8 can't match a
+/// filter here and ride along untouched.
+pub(crate) fn caller_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os().collect()
+}
+
+/// Whether a string filter matches an environment name.
+///
+/// A name that isn't UTF-8 matches nothing, rather than matching a
+/// lossy rendering of itself: replacement characters could collide
+/// with another name, and `GIT_<invalid>` could suddenly read as a
+/// git variable the caller never set.
+pub(crate) fn env_key_matches(key: &std::ffi::OsStr, filter: impl FnOnce(&str) -> bool) -> bool {
+    key.to_str().is_some_and(filter)
+}
 /// Untracked per-host override beside the tracked configuration
 /// (#3081 wrkslots-host-override), as the Python edition names it.
 /// Only the host keys below may differ per host.
@@ -54,7 +74,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 43] = [
+const OPTIONAL: [&str; 44] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -65,6 +85,7 @@ const OPTIONAL: [&str; 43] = [
     "eden_hand_unit_patterns",
     "eden_probe_slice",
     "build_cache_root",
+    "strict_disk",
     "kache",
     "kache_store",
     "kache_daemon_unit",
@@ -292,6 +313,20 @@ fn as_int(value: &Value, label: &str, minimum: i64) -> Result<i64> {
     match value.as_i64() {
         Some(number) if !matches!(value, Value::Bool(_)) && number >= minimum => Ok(number),
         _ => Err(format!("{label} must be an integer >= {minimum}")),
+    }
+}
+
+/// `strict_disk` (#3333), typed as the Python loader types it:
+/// absence stays absent, and a present value that isn't a boolean
+/// refuses by name, null included. The neighbouring
+/// `eden_in_image_mounts` reads null as absent in this edition, so
+/// copying that match whole would let the editions disagree about
+/// `strict_disk: null`.
+fn strict_disk_value(raw: &Map<String, Value>) -> Result<Option<Value>> {
+    match raw.get("strict_disk") {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(json!(value))),
+        Some(_) => Err("configuration.strict_disk must be a boolean".to_owned()),
     }
 }
 
@@ -2549,8 +2584,8 @@ fn refuse_tracked_local_override(root: &Path, local: &Path) -> Result<()> {
             LOCAL_CONFIG_NAME,
         ])
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -2861,6 +2896,7 @@ pub(crate) fn load_config_with_sha(
         Some(Value::Bool(value)) => Some(json!(value)),
         Some(_) => return Err("configuration.eden_in_image_mounts must be a boolean".to_owned()),
     };
+    let strict_disk = strict_disk_value(raw)?;
     if eden_in_image_mounts == Some(json!(true))
         && !matches!(raw.get("worktrees_image"), Some(Value::Object(_)))
     {
@@ -3290,6 +3326,12 @@ pub(crate) fn load_config_with_sha(
             .expect("config payload object")
             .insert("build_cache_root".to_owned(), value);
     }
+    if let Some(value) = strict_disk {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("strict_disk".to_owned(), value);
+    }
     if let Some(value) = kache {
         payload
             .as_object_mut()
@@ -3456,6 +3498,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn strict_disk_is_typed_as_python_types_it() {
+        let raw = |value: Option<Value>| {
+            let mut raw = Map::new();
+            if let Some(value) = value {
+                raw.insert("strict_disk".to_owned(), value);
+            }
+            raw
+        };
+        assert_eq!(strict_disk_value(&raw(None)).unwrap(), None);
+        assert_eq!(
+            strict_disk_value(&raw(Some(json!(true)))).unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(
+            strict_disk_value(&raw(Some(json!(false)))).unwrap(),
+            Some(json!(false))
+        );
+        for value in [
+            Value::Null,
+            json!("true"),
+            json!("yes"),
+            json!(1),
+            json!([]),
+        ] {
+            assert_eq!(
+                strict_disk_value(&raw(Some(value.clone()))).unwrap_err(),
+                "configuration.strict_disk must be a boolean",
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
     fn validated_home_shared_default_matches_the_sandbox_default() {
         // The validated-configuration copy and the box's own default must
         // not drift (show-config reads only the latter).
@@ -3467,6 +3542,32 @@ mod tests {
         let shared = settings["home_shared"].as_array().expect("list");
         assert!(shared.iter().any(|v| v == ".gemini/antigravity-cli"));
         assert!(!shared.iter().any(|v| v == ".gemini"));
+    }
+
+    #[test]
+    fn a_non_utf8_environment_entry_rides_along_untouched() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let stray = std::ffi::OsString::from_vec(b"GIT_\xff".to_vec());
+        assert!(!env_key_matches(&stray, |name| name.starts_with("GIT_")));
+        assert!(env_key_matches(std::ffi::OsStr::new("GIT_DIR"), |name| {
+            name.starts_with("GIT_")
+        }));
+        // The child sees the exact name and value bytes, so nothing
+        // renamed the entry on its way through the filter.
+        let entries = [
+            (stray, std::ffi::OsString::from_vec(b"v\xff".to_vec())),
+            ("GIT_DIR".into(), "dropped".into()),
+        ];
+        let mut command = std::process::Command::new("/usr/bin/env");
+        command.env_clear();
+        for (key, value) in entries {
+            if !env_key_matches(&key, |name| name.starts_with("GIT_")) {
+                command.env(key, value);
+            }
+        }
+        let out = command.output().expect("env runs");
+        assert_eq!(out.stdout, b"GIT_\xff=v\xff\n");
     }
 
     #[test]

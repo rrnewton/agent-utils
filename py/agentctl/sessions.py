@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 
-from agentctl import agent, launch_spec
+from agentctl import agent, launch_spec, strict_disk
 from agentctl.client import HerdrClient, _bounded_control_command
 from agentctl.errors import AgentDeliveryError, HerdrRunError
 from agentctl.jsonx import as_mapping
@@ -177,6 +177,8 @@ class Sessions(ManagedAgents):
         root = str(Path(cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
+        strict_disk.refuse_strict(
+            self.registry, Path(root), name, action="start the agent")
         # #3015: an unlocked cap preflight before any further launch
         # effects; the authoritative check runs under the cap lock below.
         self._check_direct_report_cap(name)
@@ -522,6 +524,12 @@ class Sessions(ManagedAgents):
 
     def runtime_operation(self, name: str, action: str, **options: object) -> dict[str, object]:
         """Run a headless capability under the same canonical lifecycle lock."""
+        if action in ("repair", "migrate"):
+            # Both recreate where the harness runs; a reset only
+            # clears the conversation of a lane already standing.
+            strict_disk.refuse_strict(
+                self.registry, strict_disk.record_cwd(self.registry, name), name,
+                action=f"{action} the agent")
         with self._lock(name):
             if action == "repair":
                 self._refuse_rust_only_repair(name)

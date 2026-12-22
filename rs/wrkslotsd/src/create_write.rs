@@ -42,8 +42,8 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -77,8 +77,13 @@ fn git_ssh(
         proxy.apply_args(&mut command);
     }
     command.arg("-C").arg(repo).args(args).env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") && !crate::finish_write::is_caller_proxy_env(&key) {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_"))
+            && !crate::config_validate::env_key_matches(
+                &key,
+                crate::finish_write::is_caller_proxy_env,
+            )
+        {
             command.env(key, value);
         }
     }
@@ -125,8 +130,8 @@ fn git_output(repo: &Path, args: &[&str]) -> (bool, String, String) {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -1144,6 +1149,7 @@ fn create_slot_inner(
                 .to_string(),
         );
     }
+    crate::active_state::assert_slot_name_not_reserved(&cfg, slot, slot_type)?;
     for machine in crate::global_state::discover_machines(&cfg.control)? {
         let archive = crate::archive_state::parse_archive(root, Some(&machine))?;
         if let Some(records) = archive.get("records").and_then(Value::as_array) {

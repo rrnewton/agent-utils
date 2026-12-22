@@ -105,6 +105,7 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         # and marker correctness itself is pinned per edition. The
         # dead_native_recovery command (#3000) likewise embeds its own
         # root's raw-record digest; see _normalize_recovery_text.
+        value = re.sub(r"agentctl-agent-[0-9a-f]{8,16}-[A-Za-z0-9-]+-[A-Za-z0-9]+\.scope", "<AGENT_SCOPE>", value)
         return _normalize_recovery_text(value)
     if isinstance(value, list):
         return [_normalize(item, conversations) for item in value]
@@ -529,7 +530,107 @@ def _orientation(harness: Harness, report: Report) -> None:
                        and isinstance(value.get("error"), str) and bool(value["error"])
                        and outcome.stderr.startswith("agentctl: "),
                        f"the failure wasn't one error document: {outcome!r}")
+    _project_glance(harness, report)
     _adv_orientation(harness, report)
+
+
+def _project_glance(harness: Harness, report: Report) -> None:
+    """#3354 agentctl-cli-slice3: bare `status`, and doctor's fixes beside it.
+
+    The glance is a new contract with no legacy bytes to protect, so
+    both modes are paired whole: the human lines agree exactly, and
+    the JSON document agrees after the usual root and tab-hygiene
+    unit normalization. Doctor rides the same case because its label
+    drift and repair are already whole-document comparisons in the
+    identity group; here the exact command a drifted row prints, and
+    the command a repaired row withholds, are named outright.
+    """
+    case = harness.case("primary-glance")
+    _pair(harness, report, case, "primary/glance-empty", ("status", *_COMMON))
+    _pair(harness, report, case, "primary/glance-empty-json", ("status", "--json", *_COMMON))
+    report.require("primary/glance-empty-observational",
+                   all(not (root / "registry").exists() for root in (case.python_root, case.rust_root)),
+                   "the glance at an absent registry created persistent state")
+    if not _start(harness, report, case, "primary/glance-start", "--harness", "claude"):
+        return
+    human, _rust = _pair(harness, report, case, "primary/glance", ("status", *_COMMON))
+    report.require("primary/glance-lines",
+                   human.stdout == "registry: <ROOT>/registry\nagents: 1 (idle 1)\n"
+                   "worker idle lifecycle=running harness=claude adapter=herdr "
+                   "queue=pending:0,inflight:0,failed:0\n",
+                   f"the glance lines weren't the promised ones: {human!r}")
+    python, _rust = _pair(harness, report, case, "primary/glance-json",
+                          ("status", "--json", *_COMMON))
+    value = _json(python)
+    report.require("primary/glance-document", isinstance(value, dict)
+                   and value.get("schema") == "agentctl-project-status/v1"
+                   and value.get("counts") == {"total": 1, "by_agent_status": {"idle": 1}}
+                   and value.get("agents") == [{
+                       "name": "worker", "agent_status": "idle", "lifecycle": "running",
+                       "harness": "claude", "adapter": "herdr", "slot": None,
+                       "queue": {"pending": 0, "inflight": 0, "failed": 0},
+                       "record_error": False}]
+                   and isinstance(value.get("tab_hygiene"), dict),
+                   f"the glance document wasn't the promised one: {value!r}")
+
+    # Doctor's fixes: a drifted label earns the exact repair, with
+    # the registry, Herdr and --term-backend=herdr pinned, and the
+    # run that repairs it prints no command back.
+    _change(case, {"tab_label": "retitled"})
+    python, _rust = _pair(harness, report, case, "primary/doctor-fixes-drift",
+                          ("doctor", *_COMMON), expected=1)
+    value = _json(python)
+    fixes = value["records"][0]["fixes"] if isinstance(value, dict) else []
+    report.require("primary/doctor-fixes-command",
+                   [fix.get("finding") for fix in fixes] == ["label-mismatch"]
+                   and fixes[0].get("command") == "agentctl --registry=<ROOT>/registry "
+                   "--herdr-bin=<ROOT>/fake-herdr --term-backend=herdr "
+                   "doctor --repair-labels",
+                   f"the drifted row didn't print the exact repair: {value!r}")
+    python, _rust = _pair(harness, report, case, "primary/doctor-fixes-repaired",
+                          ("doctor", "--repair-labels", *_COMMON))
+    value = _json(python)
+    fixes = value["records"][0]["fixes"] if isinstance(value, dict) else []
+    report.require("primary/doctor-fixes-withheld",
+                   bool(fixes) and fixes[0].get("command") is None
+                   and "already repaired" in str(fixes[0].get("note")),
+                   f"a repaired row printed the same command back: {value!r}")
+
+    # An unreadable record keeps its row and the exit code list gives
+    # it. Its detail wording is each edition's own, which is why the
+    # glance -- a compact row with no detail -- is what's paired.
+    for root in (case.python_root, case.rust_root):
+        broken = root / "registry" / "agents" / "broken"
+        broken.mkdir(mode=0o700)
+        (broken / "agent.json").write_text("{}", encoding="utf-8")
+        (broken / "agent.json").chmod(0o600)
+    _pair(harness, report, case, "primary/glance-broken", ("status", *_COMMON), expected=1)
+    python, _rust = _pair(harness, report, case, "primary/glance-broken-json",
+                          ("status", "--json", *_COMMON), expected=1)
+    value = _json(python)
+    agents = value.get("agents", []) if isinstance(value, dict) else []
+    broken_rows = [agent for agent in agents if agent.get("name") == "broken"]
+    report.require("primary/glance-broken-row", isinstance(value, dict)
+                   and value.get("counts", {}).get("total") == 2
+                   and len(broken_rows) == 1
+                   and broken_rows[0].get("record_error") is True
+                   and broken_rows[0].get("queue") is None,
+                   f"the unreadable record lost its row: {value!r}")
+
+    # The flags that name one agent refuse without a name, in the
+    # same sentence in both editions.
+    for arguments, message in ((("status", "--message", "m1", *_COMMON),
+                                "status --message requires NAME"),
+                               (("status", "--show-argv", *_COMMON),
+                                "status --show-argv requires NAME")):
+        for edition, outcome in zip(("python", "rust"), harness.invoke(case, arguments),
+                                    strict=True):
+            report.require(f"primary/glance-refusal/{arguments[1]}/{edition}",
+                           outcome.returncode == 2 and not outcome.stdout
+                           and outcome.stderr == f"agentctl: {message}\n",
+                           f"the refusal wasn't the shared one: {outcome!r}")
+        _pair(harness, report, case, f"primary/glance-refusal-json/{arguments[1]}",
+              (*arguments, "--json"), expected=2)
 
 
 def _adv_orientation(harness: Harness, report: Report) -> None:
@@ -573,7 +674,7 @@ def _adv_orientation(harness: Harness, report: Report) -> None:
          {"anchor", "promote", "bind-session", "bind-profile"}, {"rebind-slot"}),
         ("ops", "Operations",
          {"watch", "watch-agents", "install-units", "redact", "kill-pid", "migrate",
-          "migrate-layout"},
+          "migrate-layout", "strict-check", "strict-resume", "trampoline"},
          {"tabs", "services", "health", "shutdown"}),
         ("recovery", "Recovery", {"restore", "restore-teams", "reset", "repair"},
          {"team", "recovery", "takeover"}),
@@ -4896,7 +4997,11 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
 def _invalid_cli(harness: Harness, report: Report) -> None:
     case = harness.case("primary-invalid-cli")
     for label, arguments in (
-        ("unknown", ("unknown", *FIXTURE_HERDR)), ("missing-name", ("status", *FIXTURE_HERDR)),
+        ("unknown", ("unknown", *FIXTURE_HERDR)),
+        # Bare status is the project glance since #3354, so the
+        # nameless invocation that still refuses is the one naming a
+        # message.
+        ("status-message-missing-name", ("status", "--message", "m1", *FIXTURE_HERDR)),
         ("missing-message", ("send", "worker", *FIXTURE_HERDR)),
         ("empty-message", ("send", "worker", "", *FIXTURE_HERDR)),
         ("blank-message", ("send", "worker", " \n\t", *FIXTURE_HERDR)),

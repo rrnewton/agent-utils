@@ -1,6 +1,6 @@
 //! The strict YAML subset for `.wrkslots.yml`, reader half.
 //!
-//! A port of the document loader the Python edition uses: block mappings and
+//! The document loader the suite uses: block mappings and
 //! sequences nested by spaces, one-line flow collections, quoted and plain
 //! scalars, comments, an optional leading `---`, and JSON documents (first
 //! non-blank character `{`) with duplicate keys refused. Anything outside
@@ -872,7 +872,7 @@ fn is_scalar_value(value: &Value) -> bool {
     )
 }
 
-/// The canonical YAML text of one scalar (the Python `scalar_text`).
+/// The canonical YAML text of one scalar (the shared `scalar_text`).
 pub(crate) fn scalar_text(value: &Value, flow: bool) -> std::result::Result<String, String> {
     match value {
         Value::Null => Ok("null".to_string()),
@@ -939,7 +939,7 @@ fn key_text(key: &str) -> String {
     }
 }
 
-/// Write `value` as literate YAML (the Python `yamlconfig.emit`).
+/// Write `value` as literate YAML (the shared `yamlconfig.emit`).
 pub(crate) fn emit_document(
     value: &Value,
     header: &str,

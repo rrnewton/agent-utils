@@ -108,6 +108,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Skill installation | supported | supported | supported | none | n/a |
 | Boxed launch (`--slot`, userns) | none | none | supported | none | partial (Muse view; Claude, Codex and Pi cgroup; Antigravity unproven) |
 | Headless slot box (`--slot`, #3328) | partial (cgroup) | partial (cgroup; no live slot drill) | supported | none | partial (root refuses) |
+| Strict disk creation (`strict_disk`, #3333) | partial (slot isolation as above) | partial (slot isolation as above) | supported | none (adopt only) | partial (all five; isolation as above, no live strict drill) |
 | Eden slot launch (`--slot`, #3195) | none (unproven) | none (unproven) | partial (hermetic Muse only; no live lane) | none | partial (same resolver; unproven live) |
 | Stop keeping the slot (`--keep-slot`, #3000) | supported | supported | supported | supported | supported (Rust, #3328) |
 | Send from a slot box (host relay, #2935) | supported | supported | supported | supported | supported |
@@ -1481,7 +1482,9 @@ it only reports records without a profile (owner rule 257).
   is `turnover`, except on Codex, where turnover itself refuses by name
   (its journal names a session the caller chose, and Codex mints its
   own thread).
-  The Python edition refuses `replace`, because it has no same-pane reuse.
+  The Python edition refuses `replace`; it has no replace at all, and the
+  Rust one isn't a same-pane promise either, since profile environment
+  normally forces a fresh tab and the slot is what survives.
 
 ### Effort control
 
@@ -2420,6 +2423,37 @@ wrapper to box a child for: it refuses a headless `--slot` naming the
 Rust edition, and it refuses a slotted wrapper record at load before any
 slot judgement, though doctor still diagnoses one over its control
 socket.
+
+### Strict disk creation (`strict_disk`, #3333 strict-agent-creation)
+
+A project declaring `strict_disk: true` gives every created lane a
+registered image slot and its own build cache, through one parsed
+declaration in `rs/agentctl/src/strict_disk.rs` that creation and
+`adv ops strict-check` share. The gate itself knows no harness names: it
+plans the slot, the ordinary resolver proves the directory, and only then
+does wrkslots provision it, so each harness keeps exactly the isolation
+its slot row above already describes and gains no confinement it didn't
+have. Interactive starts and trampoline children take the same path, and
+headless starts cover Claude Code, Codex, Muse, Pi and Antigravity because
+`start_headless_inner` is generic. Hermetic record tests now start a strict
+Codex lane with an explicit slot and a strict Antigravity lane derived from
+inside one, beside a config copy in the slot saying off; nobody has run a
+strict workspace live yet, and no project declares it.
+
+- **Unknown TUI**: none, because such a lane is adopted rather than
+  created, and adoption registers a pane somebody else started.
+- **Cloud**: none. A cloud lane runs on its own node, so creation returns
+  before the gate and the detector treats its record as a named false
+  positive.
+- **Revive, restore and restart**: they replay a slot a record already
+  holds rather than creating one, so the creation gate doesn't judge them.
+  A record made before strict mode, with no slot, therefore still revives
+  unslotted, and `strict-check` is what reports it.
+- **Python edition**: it parses the identical declaration
+  (`py/agentctl/strict_disk.py`) and refuses its own start, adopt, revive,
+  restart and headless repair or migrate paths in a strict workspace,
+  because it can't provision a slot. `strict-check`, `strict-resume` and
+  `trampoline` are registered there and refused by name.
 
 ### Eden slot launch (`--slot`, #3195)
 

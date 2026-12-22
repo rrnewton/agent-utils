@@ -62,21 +62,43 @@ and the team driver) and `chat` (bridge administration; the reply loop,
 lists the groups and a bare group lists only the verbs that edition
 registers, so ask it rather than guessing where a verb went. The old
 spellings are hidden aliases, quiet on stdout, which is why units,
-timers and printed exact commands still spell them the old way; you spell
+timers and persisted exact commands still spell them the old way (doctor's
+fixes are the exception, since their reader is an operator holding the
+binary that just printed them); you spell
 the full `adv` form, never a prefix, since prefixes inside `adv` are for
 a person at a terminal and the lean hook allows only exact full names.
 The core reads keep their default JSON, which scripts
-parse, and `--json` on `list`, `status`, `doctor`, `profiles`,
-`capabilities` or `read` asks for the versioned document instead.
+parse, and `--json` on `list`, `status NAME`, `doctor`, `profiles`,
+`capabilities` or `read` asks for the versioned document instead. Bare
+`agentctl status` is the one new read: a glance at the whole project,
+human text by default and `agentctl-project-status/v1` under `--json`,
+built from the rows `list` probes. Start there when the question is what's
+running, since it's one short line per agent instead of every record in
+full; an unproved queue stays `null` (`queue=unknown` in the text), never
+zero, and exit 1 means an unreadable record and nothing else.
 
 Use the installed command as the authority:
 
 - `agentctl quickstart`
 - `agentctl start --help`
 - `agentctl profiles --cwd WORKDIR`
-- `agentctl status NAME`
+- `agentctl status` (the project glance: counts by `agent_status` and one
+  compact line per agent, `status --json` for the versioned document) and
+  `agentctl status NAME` (one agent's full record, unchanged; `--message`
+  and `--show-argv` need the name and exit 2 without it)
+- `agentctl doctor` when a record and its runtime may have drifted apart.
+  Each finding carries a `fixes` entry, so read that before inventing a
+  repair: `command` is exact and copyable where one honestly exists, with
+  the registry, Herdr and `--term-backend=herdr` pinned in front of the
+  `adv` spelling, while
+  `command: null` plus a note means no command fixes that finding and the
+  note says why. Don't run around a null — identity mismatches, duplicate
+  claims and an orphaned process group need a person or the prose remedy
+  the row names, and doctor deliberately never prints `anchor --replace`.
+  Where a printed command is one this edition doesn't run, the note says
+  which edition does
 - `agentctl send NAME --file PROMPT` (a `queued:` warning means the prompt waits behind a running
-  turn; `status` shows the turn's age and queue, and `send NAME --urgent --file PROMPT` interrupts
+  turn; `status NAME` shows the turn's age and queue, and `send NAME --urgent --file PROMPT` interrupts
   the turn and submits the queued input instead of anyone pressing Escape and Enter by hand; every
   prompt arrives opened with a sender header such as
   `[from cl-foo via agentctl · reply: agentctl send cl-foo]`, which no text shape suppresses:
@@ -93,7 +115,7 @@ Use the installed command as the authority:
   blocking send that the harness can move to its background and leave counted as running after it
   has ended (#2045 agentctl-muse-phantom-background-send). Use the blocking form above when you
   need delivery proof in this turn. Its JSON names the recipient (`agent`, `pane`) and the
-  `receipt` command (printed in the old spelling, as printed commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, failed (with
+  `receipt` command (printed in the old spelling, as persisted commands are); `agentctl adv delivery receipt NAME ID` later says delivered, pending, failed (with
   `reached_pane`: `yes` never resend, `no` resend) or set aside, and the watcher tells you once if
   it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
   no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
@@ -105,7 +127,7 @@ Use the installed command as the authority:
   header; `--to-children` delivers one durable copy to each live agent you manage and prints who
   got it. The caller is proved by process ancestry, as with `agentctl manage`. A send to a
   grandparent or grandchild is marked `skip-level: SENDER -> TARGET via CHAIN` in its header;
-  direct, peer and unrelated sends stay plain. `agentctl list` and `status` show `managed_by` and
+  direct, peer and unrelated sends stay plain. `agentctl list` and `status NAME` show `managed_by` and
   `children_count`)
 - direct-report cap (#3015 agentctl-direct-report-cap): `direct_report_cap` in
   `REGISTRY/settings.json` caps one manager's live effective direct reports in both editions
@@ -337,7 +359,7 @@ ownership is transferred to the new process). Declared profile settings
 apply at that restart — and at a revive or restore — from the profile's
 current definition, not the arguments recorded at launch (#1928); a
 profile edit never restarts a running lane by itself, and `agentctl
-status` shows `profile_drift` while one is pending. Before restarting, have the
+status NAME` shows `profile_drift` while one is pending. Before restarting, have the
 agent finish or stop its background shells, monitors, internal subagents,
 and session crons and note what to re-arm: none of them survive, and the
 restarted agent gets a re-arm notice. A Muse panel still listing a

@@ -93,7 +93,17 @@ def keep_slot_teardown(program: str) -> str:
 def _parser() -> argparse.ArgumentParser:
     parser = StopRecoveryParser(
         prog="herdr-agent",
-        description="Queue, submit, inspect, and read interactive agents hosted in Herdr panes.",
+        description=(
+            "Queue, submit, inspect, and read interactive agents hosted in Herdr panes.\n"
+            "\n"
+            "This is a compatibility surface, not where new work goes. It still owns\n"
+            "the queue for a Herdr pane that was never registered as a named agent\n"
+            "(the --pane commands, with --queue), which agentctl can't express, and\n"
+            "it keeps the .herdr-agents registry and .herdr-agent queue defaults a\n"
+            "continued registry needs. Start and manage named agents with agentctl,\n"
+            "whose registry is .agentctl; a name registered in one isn't visible\n"
+            "to the other unless --registry says so."
+        ),
         allow_abbrev=False,
         epilog=keep_slot_teardown("herdr-agent"),
         formatter_class=argparse.RawDescriptionHelpFormatter,

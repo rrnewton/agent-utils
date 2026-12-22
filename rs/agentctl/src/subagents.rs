@@ -44,6 +44,7 @@ mod cloud;
 pub(crate) use cloud::pane_views_session;
 mod control;
 mod direct_reports;
+mod doctor_fixes;
 mod headless;
 mod idle_rows;
 mod launch_spec;
@@ -2063,6 +2064,11 @@ pub trait ManagedApi: AgentApi {
             "masked-path namespace entry is unavailable on this terminal backend",
         ))
     }
+    /// Move a fresh pane shell into its own scope. Test fakes and hosts
+    /// without the route return false; pause later refuses by name.
+    fn enter_agent_scope(&self, _pane: &str, _unit: &str) -> crate::error::Result<bool> {
+        Ok(false)
+    }
     /// Type one environment line into a fresh pane's interactive shell before the harness
     /// starts (the registry's `launch_env`), and wait for the shell to take it.
     fn prepare_launch_shell(
@@ -2669,6 +2675,9 @@ impl ManagedApi for HerdrClient {
         timeout: Duration,
     ) -> crate::error::Result<u64> {
         HerdrClient::enter_slot_sandbox(self, pane, command_line, timeout)
+    }
+    fn enter_agent_scope(&self, pane: &str, unit: &str) -> crate::error::Result<bool> {
+        HerdrClient::enter_agent_scope(self, pane, unit).map(|_| true)
     }
     fn prepare_launch_shell(
         &self,
@@ -14345,20 +14354,43 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ) -> Result<Value> {
         let mut rows = Vec::new();
         let mut registry_findings = Vec::new();
-        let journals = match self.rename_journals() {
-            Ok(journals) => journals,
+        // An unreadable journal directory isn't an empty one
+        // (#3354 review): the report still lists no journals, but
+        // the repairs can't claim none is standing and doctor
+        // withholds every printed command until it can read them.
+        let (journals, journals_known) = match self.rename_journals() {
+            Ok(journals) => (journals, true),
             Err(error) => {
                 registry_findings.push(json!({
                     "finding": "rename-journal-unreadable",
                     "detail": error.to_string(),
                 }));
-                Vec::new()
+                (Vec::new(), false)
             }
         };
         let journal_names: BTreeSet<&str> = journals
             .iter()
             .flat_map(|journal| [journal.old.as_str(), journal.new.as_str()])
             .collect();
+        // #3354 agentctl-cli-slice3: the facts a printed fix needs.
+        // The context pins this registry and the Herdr this client
+        // probes through, as stop recovery does, and the mapping
+        // adds doctor's own --term-backend=herdr after it; a client
+        // with no Herdr binary prints no exact command rather than a
+        // bare one.
+        let fix_journals = journals
+            .iter()
+            .map(|journal| doctor_fixes::Journal {
+                old: journal.old.clone(),
+                new: journal.new.clone(),
+                adapter: journal.adapter.clone(),
+                bindings_action: journal.bindings_action.clone(),
+            })
+            .collect::<Vec<_>>();
+        let printed_context = self
+            .client
+            .herdr_bin()
+            .map(|herdr_bin| StopContext::new(&self.registry, &herdr_bin));
         // #3136: a team a bridge serves links the chat skill where
         // its agents look for skills. Discovery proves the bridge,
         // the same pool a chat command finds one through, so an
@@ -14371,6 +14403,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     &self.chat_skill_user_directories(),
                 ));
             }
+        }
+        for entry in &mut registry_findings {
+            doctor_fixes::stamp_entry(entry);
         }
         let mut records = Vec::new();
         if self.registry.exists() {
@@ -14399,33 +14434,64 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 {
                     continue;
                 }
-                match self.read_record_for_scan(&agent_name) {
-                    Ok(Some(record)) => records.push(record),
-                    // A rename journal explains a missing record better than an orphan does.
-                    Ok(None) if !journal_names.contains(agent_name.as_str()) => {
-                        rows.push(json!({
-                            "name": agent_name,
-                            "findings": ["record-absent"],
-                            "detail": "the agent directory holds no agent.json (a delivery \
-                                       addressed to an archived or never-started agent leaves \
-                                       just its queue); no agent drains it, and start refuses \
-                                       this name while the directory exists",
-                        }));
+                let unreadable = match self.read_record_for_scan(&agent_name) {
+                    Ok(Some(record)) => {
+                        records.push(record);
+                        None
                     }
-                    Ok(None) => rows.push(json!({
-                        "name": agent_name,
-                        "findings": ["rename-incomplete"],
-                        "detail": "the agent directory holds no agent.json",
-                    })),
-                    Err(error) => rows.push(json!({
-                        "name": agent_name,
-                        "findings": [if journal_names.contains(agent_name.as_str()) {
+                    // A rename journal explains a missing record better than an orphan does.
+                    Ok(None) if !journal_names.contains(agent_name.as_str()) => Some((
+                        "record-absent",
+                        "the agent directory holds no agent.json (a delivery addressed to an \
+                         archived or never-started agent leaves just its queue); no agent \
+                         drains it, and start refuses this name while the directory exists"
+                            .to_owned(),
+                    )),
+                    Ok(None) => Some((
+                        "rename-incomplete",
+                        "the agent directory holds no agent.json".to_owned(),
+                    )),
+                    Err(error) => Some((
+                        if journal_names.contains(agent_name.as_str()) {
                             "rename-incomplete"
                         } else {
                             "record-unreadable"
-                        }],
-                        "detail": error.to_string(),
-                    })),
+                        },
+                        error.to_string(),
+                    )),
+                };
+                if let Some((finding, detail)) = unreadable {
+                    // No record stands to read facts from, so a journal
+                    // naming the row contributes only its adapter: a
+                    // tmux rename earns no bare command either.
+                    let findings = [finding];
+                    let fixes = doctor_fixes::record_fixes(
+                        &doctor_fixes::Row {
+                            name: &agent_name,
+                            adapter: fix_journals
+                                .iter()
+                                .find(|journal| {
+                                    journal.old == agent_name || journal.new == agent_name
+                                })
+                                .map(|journal| journal.adapter.as_str()),
+                            harness: None,
+                            lifecycle: None,
+                            paused: false,
+                            owned_native: false,
+                            findings: &findings,
+                            repaired: None,
+                            repair_labels,
+                            repair_native_sessions,
+                        },
+                        journals_known.then_some(fix_journals.as_slice()),
+                        printed_context.as_ref(),
+                    );
+                    rows.push(json!({
+                        "name": agent_name,
+                        "findings": findings,
+                        "fixes": fixes,
+                        "detail": detail,
+                    }));
                 }
             }
         }
@@ -14499,7 +14565,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 *claims.entry(key).or_default() += 1;
             }
         }
-        let shared_terminals = self.shared_terminal_findings(&records);
+        let mut shared_terminals = self.shared_terminal_findings(&records);
+        // Stamped here rather than in the shared finder, because a
+        // single agent's status carries the same entries and its
+        // document doesn't move.
+        for entry in &mut shared_terminals {
+            doctor_fixes::stamp_entry(entry);
+        }
         let census: Vec<Pane> = panes.values().cloned().collect();
         for (index, record) in records.iter().enumerate() {
             if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
@@ -14580,6 +14652,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .iter()
                     .all(|finding| matches!(*finding, "label-mismatch" | "herdr-name-mismatch"))
                 && record.is_owned_native()
+                && journals_known
                 && journals.is_empty()
             {
                 row["repaired"] = json!(self.repair_presentation(&record.name)?);
@@ -14592,6 +14665,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         "native-session-missing" | "native-session-ambiguous"
                     )
                 })
+                && journals_known
                 && journals.is_empty()
             {
                 if let Some(value) = self.repair_native_session(&record.name)? {
@@ -14599,6 +14673,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     row["repaired"] = json!(true);
                 }
             }
+            // Fixes come last, after the repairs this run made, so a
+            // row it already repaired doesn't print the same command
+            // back at the operator.
+            let repaired = row["repaired"].as_bool();
+            row["fixes"] = json!(doctor_fixes::record_fixes(
+                &doctor_fixes::Row {
+                    name: &record.name,
+                    adapter: Some(&record.adapter),
+                    harness: Some(&record.harness),
+                    lifecycle: Some(&record.lifecycle),
+                    paused: record.paused,
+                    owned_native: record.is_owned_native(),
+                    findings: &findings,
+                    repaired,
+                    repair_labels,
+                    repair_native_sessions,
+                },
+                journals_known.then_some(fix_journals.as_slice()),
+                printed_context.as_ref(),
+            ));
             rows.push(row);
         }
         let registered: BTreeSet<&str> =
@@ -14627,7 +14721,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // #2124: a native session recorded under two names broke review
         // independence; name every such id, live or archived, with each
         // binding's time (`created_at`) and source.
-        let native_session_duplicates = self.native_session_duplicates(&records);
+        for entry in &mut workspace_findings {
+            doctor_fixes::stamp_entry(entry);
+        }
+        let mut native_session_duplicates = self.native_session_duplicates(&records);
+        for entry in &mut native_session_duplicates {
+            doctor_fixes::stamp_entry(entry);
+        }
         let clean = native_session_duplicates.is_empty()
             && registry_findings.is_empty()
             && rows.iter().all(|row| {
@@ -15566,6 +15666,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .then_with(|| a["name"].as_str().cmp(&b["name"].as_str()))
             });
             duplicates.push(json!({
+                "finding": "native-session-duplicate",
                 "agent": agent,
                 "session": session,
                 "bindings": rows,
@@ -15737,6 +15838,45 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             return Err(fail(
                 "agentcloud settings apply only with harness agentcloud (--harness agentcloud)",
             ));
+        }
+        // Strict disk invariants (#3333): this start is where an
+        // interactive lane is created, so the gate lives here rather
+        // than in each caller. Cloud returned above, the designated
+        // coordinator is the one named exception, and ad-hoc launches
+        // count as lanes. Planning only parses the declaration and
+        // names the slot; provisioning waits until the resolver below
+        // has proved the directory, so a checkout imitating the
+        // `slots` convention can't get a real slot provisioned for it.
+        // Revive and restore replay a recorded slot rather than
+        // creating one, and they don't reach this start.
+        let strict_plan = crate::strict_disk::plan_creation(
+            &self.registry,
+            &cwd,
+            agent_name,
+            options.slot.as_ref().map(|launch| launch.slot.as_str()),
+            options
+                .slot
+                .as_ref()
+                .is_some_and(|launch| launch.project_box),
+        )?;
+        if let Some(plan) = &strict_plan {
+            match &mut options.slot {
+                None => {
+                    options.slot = Some(SlotLaunch {
+                        slot: plan.slot.clone(),
+                        // The registry's project, never a config copy
+                        // the lane could write inside its own slot.
+                        project: Some(plan.project.clone()),
+                        derived_slot_path: plan.derived_slot_path.clone(),
+                        write_sandbox: true,
+                        ..SlotLaunch::default()
+                    });
+                }
+                Some(launch) if launch.project.is_none() => {
+                    launch.project = Some(plan.project.clone());
+                }
+                Some(_) => {}
+            }
         }
         if options.harness == "claude"
             && options
@@ -15925,6 +16065,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     project,
                     recorded_project,
                 } = resolve_slot_launch(&self.registry, launch, &cwd, &options.harness, false)?;
+                if let Some(plan) = &strict_plan {
+                    crate::strict_disk::provision(
+                        &self.registry,
+                        plan,
+                        launch.executable.as_deref(),
+                        Some(&slot_path),
+                    )?;
+                }
                 let launch = &launch;
                 let line = shell.line.clone();
                 if launch.project_box {
@@ -17047,6 +17195,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         self.create_presentation(record, options, project_workspace)?;
         let pane_id = record.pane_id.clone().expect("new tab has pane");
+        if slot_command.is_none() && relay_command.is_none() && cfg!(target_os = "linux") {
+            // Every interactive agent gets its own scope at launch
+            // (#3334). Slotted agents already have wrkslots'; without
+            // this, an unslotted pane shares Herdr's session scope and
+            // can never be paused alone. Failure is recorded, not
+            // hidden, and pause refuses an agent with no proved scope.
+            let unit = crate::agent_scope::unit_name(&self.registry, &record.name, &record.token);
+            match self.client.enter_agent_scope(&pane_id, &unit) {
+                Ok(true) => {
+                    record.extra.insert("agent_scope".to_owned(), Value::String(unit));
+                    self.save(record)?;
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "agentctl: warning: {} has no per-agent scope: {error}; freeze pause won't apply",
+                    record.name
+                ),
+            }
+        }
         if let Some(line) = slot_command {
             // Entering the slot box waits on host-wide slot work under
             // load; give it a generous backstop instead of the harness
@@ -30242,8 +30409,16 @@ fi
                 fs::create_dir_all(directory).unwrap();
             }
             fs::set_permissions(&alias_root, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
-            fs::write(slot_path.join(".wrkslots.yml"), "slot copy\n").unwrap();
+            fs::write(
+                project.join(".wrkslots.yml"),
+                "schema: 2\nworktrees_dir: worktrees\n",
+            )
+            .unwrap();
+            fs::write(
+                slot_path.join(".wrkslots.yml"),
+                "schema: 2\nworktrees_dir: worktrees\n",
+            )
+            .unwrap();
             fs::create_dir_all(slot_path.join(".eden-state")).unwrap();
             let canonical = |path: &Path| fs::canonicalize(path).unwrap();
             let (project, slot_path, mount, alias) = (
@@ -30381,9 +30556,17 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         let project = fixture.root.join("project");
         let slot = project.join("worktrees/slots/s1");
         fs::create_dir_all(&slot).unwrap();
-        fs::write(slot.join(".wrkslots.yml"), "slot copy\n").unwrap();
+        fs::write(
+            slot.join(".wrkslots.yml"),
+            "schema: 2\nworktrees_dir: worktrees\n",
+        )
+        .unwrap();
         assert_eq!(discovered_slot_project(&slot), None);
-        fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
+        fs::write(
+            project.join(".wrkslots.yml"),
+            "schema: 2\nworktrees_dir: worktrees\n",
+        )
+        .unwrap();
         assert_eq!(
             discovered_slot_project(&slot),
             Some(fs::canonicalize(&project).unwrap())

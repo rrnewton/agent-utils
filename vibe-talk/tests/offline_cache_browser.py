@@ -4119,9 +4119,13 @@ def coalesce_walk(chromium: BrowserType, args: argparse.Namespace, label: str, w
                 x, y = head(kind, row_id, parent, over, f"before a {pressing} on its head, {whose}")
                 page.evaluate(LANDING_LATCH_JS, parent)
                 press(x, y)
+                # Hoisted out of the f-string: Python 3.10, the supported floor, refuses a
+                # backslash inside an f-string expression, and the graph contract parses this
+                # file on that interpreter even where no browser runs it.
+                status_line = page.evaluate('() => document.getElementById("status").textContent')
                 wait_until(f"() => window.__landedOn === {json.dumps(parent)}",
                            f"a {pressing} on {row_id}'s head did not jump to {parent}; the status line says"
-                           f" {page.evaluate('() => document.getElementById(\"status\").textContent')!r}")
+                           f" {status_line!r}")
             x, y = head("side", "216", "215", True, f"before two {pressing}s on its head")
             page.evaluate(ARROW_PRESS_LATCH_JS)
             press(x, y, twice=True)

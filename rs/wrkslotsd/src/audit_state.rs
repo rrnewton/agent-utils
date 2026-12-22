@@ -1338,7 +1338,8 @@ fn repository_root(path: &Path) -> Result<PathBuf> {
 /// The checkout roots an unregistered slot contains, judged
 /// exactly as the oracle's `_unregistered_cache_roots` judges
 /// them: the slot itself under flat layout, otherwise every
-/// entry, and each must be a Git checkout root.
+/// entry but the exact `build-out` link strict provisioning
+/// made (#3333), and each must be a Git checkout root.
 fn unregistered_cache_roots(cfg: &Cfg, slot: &str) -> Result<Vec<PathBuf>> {
     let slot_path = cfg.worktrees.join(slot);
     let unsafe_slot = slot_path
@@ -1361,6 +1362,19 @@ fn unregistered_cache_roots(cfg: &Cfg, slot: &str) -> Result<Vec<PathBuf>> {
             let entry =
                 entry.map_err(|error| format!("cannot list unregistered slot {slot}: {error}"))?;
             paths.push(entry.path());
+        }
+        // Sorted, because directory order is the filesystem's and the
+        // first entry refused shouldn't depend on it.
+        paths.sort();
+        if crate::finish_write::exact_build_out_link(cfg, slot, &slot_path) {
+            // A provisioned slot that lost its registry row still
+            // holds the exact link (#3333), and this census only
+            // reaches agent slots, so the link isn't a checkout it
+            // has to judge, and nothing here follows it into the
+            // cache. Only the one entry the shared rule proved
+            // goes: a sibling target or a directory by that name
+            // still refuses below.
+            paths.retain(|path| path.file_name().is_none_or(|name| name != "build-out"));
         }
         paths
     };
@@ -1459,6 +1473,79 @@ fn unregistered_cache_subject(
         }
     }
     subject(dedup_cache_roots(planned), None)
+}
+
+#[cfg(test)]
+mod unregistered_cache_roots_tests {
+    use super::unregistered_cache_roots;
+    use std::path::Path;
+
+    fn git(cwd: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .expect("git");
+        assert!(status.success(), "git {args:?} in {cwd:?}");
+    }
+
+    #[test]
+    fn an_unregistered_slot_plans_only_with_its_exact_build_out_link() {
+        // The Rust half of Python's
+        // test_unregistered_slot_cleans_only_with_its_exact_build_out_link
+        // (#3333). This census feeds the audit cache plan, where a
+        // provisioned slot that lost its registry row reported a
+        // cache error instead of its checkout.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-unregistered-build-out-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Git reports a resolved toplevel, so a symlinked temp
+        // directory mustn't make the checkout read as another root.
+        let base = base.canonicalize().unwrap();
+        let project = base.join("project");
+        let mut cfg = crate::active_state::test_cfg(project);
+        // A configured base keeps the derived root off the
+        // environment and the host scratch tree.
+        cfg.build_cache_root = Some(base.join("cache-base"));
+        let slot_dir = cfg.worktrees.join("orphan");
+        let checkout = slot_dir.join("repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        git(&checkout, &["init", "-q", "-b", "main"]);
+        let cache = cfg.slot_build_cache_root("orphan").expect("derived cache");
+        std::fs::create_dir_all(cache.join("cargo")).unwrap();
+        let link = slot_dir.join("build-out");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        assert_eq!(
+            unregistered_cache_roots(&cfg, "orphan").expect("exact link"),
+            vec![checkout]
+        );
+        // The name alone allows nothing. A sibling target is still
+        // a non-checkout entry, and a directory by that name still
+        // refuses -- through Git where no repository holds it, as a
+        // non-root where one does.
+        std::fs::remove_file(&link).unwrap();
+        let sibling = cfg.slot_build_cache_root("a2").expect("sibling cache");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        let error = unregistered_cache_roots(&cfg, "orphan").expect_err("sibling target");
+        assert!(
+            error.contains("contains a non-checkout entry") && error.contains("build-out"),
+            "{error}"
+        );
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join("keep"), b"directory").unwrap();
+        let error = unregistered_cache_roots(&cfg, "orphan").expect_err("directory");
+        assert!(error.contains("build-out"), "{error}");
+        assert_eq!(std::fs::read(link.join("keep")).unwrap(), b"directory");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// One journaled checkout that exists and may be planned.

@@ -66,7 +66,12 @@ type, task and purpose, owner process identity, coordinator history, heartbeat t
    create hooks made is not dirty work: create records it (paths in submodule checkouts
    included; large trees by fingerprint, not per-file hashes), finish tolerates it while
    unchanged, and `provisioned_allowlist` covers output with no snapshot; a changed or
-   deleted provisioned path refuses with its recorded state and how to restore it. A departed owner
+   deleted provisioned path refuses with its recorded state and how to restore it. A slot that
+   declared outputs comes first in that judgement, though: the coordinator collects them
+   before finish, finish rehashes the receipt and records `collected_outputs` in the handoff,
+   and uncollected or changed outputs refuse even under `--archive-ignored`. Collection
+   replaces the tar only for the exact ignored files it covers, so everything undeclared
+   keeps the rules above; see "Declared outputs and teardown readiness". A departed owner
    is not required to return: later reclaim can salvage from the recorded checkout state.
 5. Any later participant may run `remove`. Reclaim proceeds only when the heartbeat time-to-live is
    expired, the row's liveness authority reports dead (the registered running command for an agent
@@ -143,7 +148,11 @@ type, task and purpose, owner process identity, coordinator history, heartbeat t
    `--archive-ignored` keeps them in a verified tar in the salvage archive or
    `--discard-ignored` deletes them explicitly; the salvage receipt lists them either way. A
    disposition `finish` already recorded in the handoff stands without a remove flag (an
-   opposite flag refuses), and the files must still match it exactly. It
+   opposite flag refuses), and the files must still match it exactly. Removal doesn't trust
+   the handoff's copy of the outputs either. It reads a declared slot's declaration and
+   receipt itself before salvage and again before the fence, so a report that changed, went
+   missing, or stopped being covered since finish refuses by name with the slot intact,
+   while a slot that never declared anything keeps the rules it always had. It
    records and rechecks the exact remote ref and commit before
    deletion. A validate slot skips this step: validate checkouts are throwaway run checkouts,
    deleted only behind a terminal run record and removal proof, so the ignored-file refusal
@@ -226,10 +235,15 @@ journal exists, and journal copies embedded in progress events are not deep-vali
 project keys gate what writers may emit: `reader_floor` (oldest record schema level readers
 must keep reading, default 1) and `writer_ceiling` (highest level writers may emit). Raise
 them together, deliberately, with `init --repair`, once every reader understands the new
-level. A writer never satisfies the ceiling with a less safe older form: handoff ignored-file
+level. Level 4 is the handoff's collected-outputs accounting (#3344 output-removal-gate), so a
+project pinned at `writer_ceiling: 3` refuses a finish that would record `collected_outputs`,
+and it refuses a removal whose salvage receipt would carry the collected triples as well. A
+writer never satisfies the ceiling with a less safe older form: handoff ignored-file
 accounting above the ceiling refuses the finish, the seal filesystem id is simply omitted
 (readers fall back to the configured anchor, as older journals always did), and a finish
-journal keeps its containment list inline instead of referencing a sidecar file.
+journal keeps its containment list inline instead of referencing a sidecar file. An older
+reader that meets `collected_outputs` preserves it and refuses to act on that slot, rather
+than deleting files whose collection it can't judge.
 `wrkslots doctor` reports the floor, the ceiling, and every record carrying newer fields.
 
 ### The machine name
@@ -1031,7 +1045,10 @@ overrides it per invocation, e.g. `refs/heads/rescue` keeps rescues as branches.
 that already names a different commit is never overwritten: the push lands on a `-2`, `-3`, ...
 suffix and the receipt names the ref actually used. `wrkslots ttl-teardown SLOT` performs the
 teardown rung itself: rescue lock-free, registry commit under the mutation locks, tree deleted
-after; it refuses at every earlier rung.
+after; it refuses at every earlier rung. A warm slot isn't an abandoned lane, so the report
+shows one as `blocked: warm` where no hold or live owner already blocks it, and teardown
+refuses it by its deadline and reason before any rescue. Declared outputs the store doesn't
+hold current refuse teardown too, since a rescue bundle wouldn't keep an ignored report.
 
 The registered running command answers for agent slots only. It receives the agent name as its only
 positional argument and receives `WRKSLOTS_PROJECT_ROOT`, `WRKSLOTS_SLOT`, `WRKSLOTS_SLOT_TYPE`
@@ -1363,6 +1380,13 @@ package again. It also keeps a directory that only a glob with a wildcard (`*`, 
 selected, unless a build tool marked it as a cache: a `CACHEDIR.TAG` with the standard signature,
 or Cargo's `.rustc_info.json`. A glob without wildcards names one path and keeps its plain meaning.
 JSON rows list each kept directory and its reason under `skipped`.
+
+A declared output protects only the cache tree that holds bytes no receipt proves stored. A
+collected output or `--none`, a repository report outside the caches, and stray or
+dead-generation declaration files don't exempt build output from cleaning, and `EXCLUDED`,
+`HELD` and `BLOCKED` rows keep saying why nothing was cleaned. A run that deletes takes the same
+outputs lock declare and collect share, so a declaration can't land between the judgement and
+the removal.
 
 Beyond the globs, `clean-caches` (and the audit cache census) also finds cargo target directories
 anywhere below a slot root, down to depth 6: a directory holding a `CACHEDIR.TAG` together with a
@@ -1802,6 +1826,174 @@ and refuses while the retire freeze is set. A renamed home left by a crash
 between the rename and the deletion is listed as `quarantined-leftover` and
 deleted by `--apply` with the same bounded walk.
 
+## Declared outputs and teardown readiness
+
+A slot's code leaves as commits, which `finish` accounts for. Its other results — a report, a
+benchmark table, a built artifact — need a way out too, because a slot that still holds the only
+copy of its results can't be torn down, and a tar beside the registry doesn't survive the
+machine. `wrkslots outputs` follows the job farm's rule: an output is a file somebody declared
+and the infrastructure collected, with a receipt naming the bytes that left the slot. Everything
+else in the slot is internal state.
+
+Declare what the slot owes, during the work or at provisioning when you already know:
+
+```sh
+wrkslots outputs declare slot01 --output repo=out/report.json \
+  --output build-cache=bench.json --optional-output repo=out/extra.json
+wrkslots outputs declare slot01 --none
+```
+
+A root is a checkout name or `build-cache`, and a path is one regular file under it, so a
+directory of results gets archived under one fixed name first. At most 64 outputs, with no `..`,
+absolute path, Git directory, or handoff name. Declarations only grow: a later call adds outputs,
+and nothing removes one or turns a required output optional. `--none` records that the slot's
+commits are its only result, which is a different answer from nobody having said, so a slot that
+never declared anything isn't ready to tear down.
+
+The coordinator or the infrastructure collects, never the agent, because the store plugin holds
+the credential:
+
+```sh
+wrkslots outputs collect slot01 --store-plugin /opt/store/plugin \
+  --store-env HOME=/home/operator
+```
+
+Collection speaks farmd's host-store plugin protocol (`farmd/host-store-request/v1`), so the
+plugin a host writes for its object store serves farm jobs and slots alike, and no store or
+credential name enters wrkslots. The plugin runs with a cleared environment plus exactly the
+`--store-env` entries you name, it gets the verb as its final argument, and it sees content
+rather than work: a hash, a size, a content-derived key, and one staging path. Every output is
+staged into host custody before any transfer starts, which means a missing required output or an
+oversized one refuses with nothing uploaded. A symlinked output or parent refuses, an optional
+output that isn't there is recorded as missing, and a receipt naming other bytes refuses too.
+Stored objects are content-addressed, so a retry after a partial transfer finishes idempotently.
+
+Declarations and receipts live in the control directory under `outputs/<machine>/<slot>/`, one
+file per generation, outside the slot and outside the registry rows. Nothing here mutates
+registry state, and an earlier generation's receipt proves nothing about the lane that recycled
+into the slot. An advance that continues the work -- a transfer, a reopen, a superseded handoff
+or checkpoint -- carries the declaration and its receipt across under the continuing identity,
+once the new generation is durable, while recycle carries neither, so its new lane starts
+undeclared and may declare its own work or `--none`. A crash between that registry write and the
+records landing doesn't make the new generation undeclared: the advance's event is already
+durable and its action says whether the work continued, so readers reconstruct the owed records
+from the verified history and judge them in memory, through consecutive carries if a second
+crash followed the first. Declare, collect and the next advance finish the interrupted carry on
+disk before they judge anything, so a fresh `--none` can't replace what the lane still owes. A
+recycle, a creation or an imported baseline owes nothing, an advance this build doesn't
+recognise refuses as `outputs-carry-incomplete` rather than guessing, and no reader infers any
+of this from filenames, because filenames can't tell a transfer from a recycle.
+
+Ask whether the slot is ready to go:
+
+```sh
+wrkslots outputs check slot01 --json
+```
+
+`check` rehashes the declared outputs against the receipt, because a slot whose output changed
+after collection, or whose declaration grew since, holds bytes no store has. It reports those
+problems beside every blocker `remove` would raise for the commits, checkouts, handoff, and live
+processes, and the slot is ready only when both lists are empty. Removal honours the gate now,
+so a declared slot's problems appear in both lists and `removal_enforces_outputs` reads true.
+`output_problems` alone carries `outputs-not-declared`, for the reason the next paragraphs give.
+Exit 0 means ready, 1 means it isn't.
+
+### The gate at finish and removal
+
+Finish and removal enforce outputs for an agent slot that declared them for its current
+generation, `--none` included (#3344 output-removal-gate). A malformed declaration counts as a
+declaration, since nobody should be able to make a slot look undeclared by breaking its
+record. Validation slots aren't gated, and they refuse the `outputs` commands by name because
+their evidence already lives outside them.
+
+A slot with no declaration keeps the existing rules in every finish, removal, and recycle
+path. Stranding every slot that never opted in wasn't this slice, and it would have turned a
+safety gate into a migration nobody chose. `outputs check` still calls such a slot not ready
+(`outputs-not-declared`), because readiness asks somebody to say what the slot owed even where
+removal won't insist, and a warm request refuses it outright, since a slot whose results can't
+be told from its internal state isn't a cache entry. Whether undeclared slots should eventually
+refuse teardown too is still an open decision.
+
+The order is collect, then finish. Finish deliberately doesn't collect anything or run the
+store plugin: it's owner-authenticated, while the plugin holds the store credential, so
+collecting there would put that credential in the agent's ancestry. The coordinator collects
+first, and finish rehashes the declaration and receipt it left, under the locks and before any
+ignored archive is written. Declared state that's uncollected, changed, vanished, grown past
+its receipt, or missing its receipt refuses by kind and detail, and neither `--archive-ignored`
+nor `--discard-ignored` weakens that, because archiving a report locally isn't the collection
+the declaration promised. An invalid declaration or receipt, an unsafe output, a missing root,
+and a receipt naming something undeclared all refuse the same way. When the gate passes, finish
+records the verified result in the handoff as `collected_outputs`: the declaration digest, when
+collection ran, the optional outputs named missing, and each collected output's root, path,
+size, hash, and store key. A `--none` slot records two empty lists, which is a different answer
+from no declaration at all, and it still needs a collection receipt before finish will pass it.
+
+Collection replaces the ignored tar only for the files the store provably holds. Exactly
+matching triples of path, size, and SHA-256 leave the ignored inventory before finish or salvage
+judges the remainder, so a changed report stays in, and so does an undeclared sibling inside the
+same collapsed ignored directory. The remainder keeps refusing, archiving, discarding, or
+matching the finish record exactly as it did before. A collected output that's untracked rather
+than ignored still refuses finish as dirt, because a store holding a file doesn't make an
+untracked tree clean.
+
+Removal reads the declaration and receipt itself instead of trusting the handoff's copy, which
+matters twice over: a dead-owner removal may have no handoff to trust, and a file can change
+after a perfectly clean finish. The gate runs before salvage, so nothing is bundled or published
+for a slot that isn't going anywhere, and it runs again before the fence. compiled makes that second
+check under the locks, before its first event, and it refuses when the rechecked record isn't
+the one its lock-free preparation proved. Each checkout's salvage receipt journals the collected
+triples preparation proved, so the fenced recheck can still subtract exactly those files at the
+moved path without reading the declaration again, and a report that changed after salvage stays
+in that inventory and refuses.
+
+`slot-blockers` carries the same problem kinds and details, so a caller doesn't need a second
+vocabulary for the same refusal. The other paths that can delete a slot honour the gate too.
+`retire-pending` reaches it through ordinary removal, including the salvage it prepares without
+locks, the removal batch's ignored-file probe subtracts collected triples and leaves an
+uncollected slot for removal to refuse by the gate's name, and `ttl-teardown` checks outputs
+before its rescue and again under the locks, since a rescue bundle keeps commits and a working
+tree rather than an ignored report. Recycle admission checks them as well, a `--preflight`
+included, because a clean deletes the ignored report as surely as a removal does. Recycle doesn't
+partition its archive, though, so a collected report still rides the recycle tar with the rest of
+the cruft, which is wasteful rather than unsafe.
+
+Both editions implement the gate for the commands each one has, with the same refusal body:
+compiled finishes, removes, recycles, and lists blockers against a receipt Python's `outputs collect`
+left, while `outputs`, `retire-pending`, the batches, and `ttl-teardown` stay in Python. The
+refusal's exit code and prefix stay each edition's own, as they were for every other refusal, and
+everything after them reads the same.
+
+`collected_outputs` is record schema level 4, which has two consequences worth planning around. A
+project pinned at `writer_ceiling: 3` refuses a declared finish before any archive side effect,
+and it refuses a removal whose salvage receipt would carry collected triples, rather than gaining
+a level-4 record quietly or writing a less safe older form. An older reader that meets the field
+in a handoff preserves it and refuses to act on that slot. Raise `reader_floor` and
+`writer_ceiling` deliberately with `init --repair` once every reader that must keep working
+understands level 4, the way the schema section above describes.
+
+A few limits are worth knowing before you rely on this. Finish, removal and recycle read the gate
+without taking the outputs lock, so a declaration can grow between the last rehash and the
+deletion itself; removal rechecks under the mutation locks before its fence, which keeps that
+window small, and an output file changing in the same window has always been inherent to deleting
+a tree somebody can still write. Cache cleaning isn't in that position, since it holds the
+outputs lock for every slot that could enter either deletion plan. A crash partway through
+publishing a carry can also leave the declaration landed without its receipt, and that slot
+refuses as uncollected until somebody collects it again, which is safe but does need the plugin.
+The store plugin still comes from an
+explicit `outputs collect` argument rather than host configuration, so a receipt is only as
+trustworthy as whoever collected it, and pinning the plugin in the untracked local override is
+what remains of #3344 output-removal-gate. A declared output inside an initialized submodule
+doesn't get partitioned out of that submodule's ignored set, because a submodule candidate's
+name isn't a declaration root, so its files stay whole for the existing rules. Eden's own dirty
+rules can still refuse a collected checkout output as well: the gate reads the declaration's
+roots, and the checkout safety proof still asks Sapling whether the tree is clean. Nothing here
+has touched a real store, a real slot, or a real teardown. The evidence is disposable registries
+with an honest fixture plugin, covering a real finish, a changed-output refusal with the slot
+intact, recollection, real removal in both editions, and a slot Python finished that compiled then
+removed, so latency, credential expiry, and a real store ceiling stay unmeasured. The design,
+including a home for agents arriving from another machine, is in
+`ai_docs/plans/2026-12-19-ephemeral-agent-slots.md` (#3340 ephemeral-agent-slots).
+
 ## Handoffs and retirement
 
 Write a new handoff outside the checkout while its exact owner is still live:
@@ -1821,8 +2013,8 @@ does not make a clean checkout dirty. The sidecar records the source classificat
 and exact file identity alongside its bytes. Before exposing a publication temporary file,
 `write-handoff` records an owner-authenticated intent containing that complete deterministic
 envelope; only exact canonical verification records completion. Reads accept the sidecar only when
-both events match it. The sidecar is immutable once a `handoff-read` with `retirement_enqueued` has been recorded for its generation or an owner-release is in effect for it; `finish` still refuses every tracked,
-untracked, or ignored checkout change. In particular, it does not exempt a pre-sidecar `HANDOFF.md`
+both events match it. The sidecar is immutable once a `handoff-read` with `retirement_enqueued` has been recorded for its generation or an owner-release is in effect for it; `finish` still judges every tracked,
+untracked, or ignored checkout change by the rules above, collected outputs included. In particular, it does not exempt a pre-sidecar `HANDOFF.md`
 inside a flat-layout checkout.
 
 Before a `handoff-read` with `retirement_enqueued` has been recorded for its generation and
@@ -1869,7 +2061,8 @@ outside this destructive workflow before a fresh slot can provide new retirement
 
 Inspect the queue with `wrkslots retirement-queue --format json`. A coordinator may attempt a
 bounded group with `wrkslots retire-pending --limit N --coordinator-pid PID --format json`. A
-candidate carrying a blocked reason -- a coordinator hold, a recorded owner the liveness authority
+candidate carrying a blocked reason -- a coordinator hold, a warm deadline that hasn't passed or
+a warm record nobody can parse (see "Warm slots" below), a recorded owner the liveness authority
 reports alive (unless it released the slot, or `--include-owner-consented` is given and step 6
 above holds), or a missing or drifted handoff artifact -- is never attempted: it is reported
 retained with that named reason, writes no attempt event, and does not consume the batch limit.
@@ -1929,6 +2122,99 @@ storage and never unlinks that retired pathname, so a same-UID replacement canno
 the acknowledged artifact. A direct-child checkout handoff is likewise moved by no-replace into an
 identity-bound retired path before its fenced slot is removed; pathname recreation preserves both
 copies and refuses. The exact handoff bytes remain in append-only history.
+
+## Warm slots
+
+Teardown at handoff stays the default. A slot kept past that point is a cache entry, so keeping
+it takes an explicit coordinator request with a duration and a reason, and the retirement sweep
+honours the deadline that request records (#3343 warm-slot-timer, first slice). TTL isn't this
+timer, because TTL runs an abandonment ladder off heartbeat expiry and rescues uncommitted work
+days later, which is a safety net rather than a cache policy.
+
+```sh
+wrkslots warm request slot01 --duration-seconds 86400 \
+  --reason 'likely follow-up lane on the same base' \
+  --expected-generation 3 --coordinator-authorized \
+  --coordinator-pid "$COORDINATOR_PID"
+wrkslots warm report --json
+```
+
+The duration and the reason are both required, and there's no default for either. A request
+runs from one second to a week, and that week is a bound rather than a measured policy: a cache
+kept over a weekend is plausible, one kept for a month is a leak with a justification attached,
+and nobody has measured a recycle hit rate that would justify guessing a default between them.
+The reason is one non-empty line, and the queue and the report repeat it, so write the reason a
+reader will want when they're deciding whether the cache still earns its disk.
+
+A slot earns warmth only by already being a cache entry. The request refuses by name unless the
+agent slot has a finish handoff, its declared outputs are collected and current, nothing holds
+it, a matching handoff read has queued it for retirement, and no removal blocker stands beyond
+live processes. Live processes don't refuse, because a coordinator naturally asks right after
+reading the handoff while the lane is still exiting, so the owner needn't be dead and the report
+classifies the live use instead. The outputs rule is stricter than the removal gate on purpose:
+an undeclared slot keeps its existing removal rules, but nobody can tell its results from its
+internal state, and that isn't warmth. Validation slots refuse too.
+
+The record is a generation-bound sidecar under `control/warm/<machine>/<slot>/`, one file per
+generation with that directory's own lock, outside the registry rows and the event log the way
+output declarations are. It carries the deadline and reason, the declaration and handoff
+digests, the handoff read sequence, and each checkout's head, landed ref, and start point, which
+is the state the request proved and therefore the state a later report can compare against.
+Readers parse it strictly and check its identity on every read. A record nobody can parse blocks
+the sweep by name exactly as an unreadable hold does, because a malformed file must never be what
+exposes a slot, and it doesn't expire on its own: inspect it by hand.
+
+One blocked reason in the retirement derivation does the work, which is why the queue,
+`retire-pending`, and the finisher can't disagree about a deadline. A warm candidate stays listed
+as `slot is warm until <deadline>: <reason>`, no sweep attempts it, and it doesn't consume a
+batch limit. compiled's `retirement-queue` reads the same record with the same wording, although the
+`warm` commands themselves stay in Python. Holds keep precedence over warmth when both apply,
+since a hold is a hard human protection with no deadline of its own and naming the timer would
+promise a release the hold won't allow. `ttl-teardown` refuses a warm slot by name before any
+rescue, and `ttl-report` shows it as `blocked: warm` where no hold or live owner already blocks
+the row.
+
+Expiry lifts the block and does nothing else. Past the deadline -- the deadline itself counts as
+expired -- a coordinator-run `retire-pending` or `finisher --apply` removes the slot through
+ordinary remove, with every guard intact and the outputs gate included, so a slot somebody wrote
+into while it was warm doesn't get deleted on the request's clean answer. No new deletion code
+exists for this, and that's deliberate. A cache that renews itself on every read would be a leak
+too, so no read ever renews one: re-running `warm request` is the renewal, it re-proves
+eligibility from scratch, and it appends the new term to the record's history rather than
+silently replacing the record. `requested_at` and `last_used_at` stay at the first request,
+because a renewal isn't a use and nothing records a real use until matchmaking exists.
+
+`warm report` rechecks everything instead of trusting the record: the slot's removal blockers,
+its hold, and its handoff read all run again for every current record on the machine. Each record
+reads as one of six things. `warm` is inside its deadline with the recorded state intact, and
+any removal blockers that don't invalidate it, live processes included, still ride along in the
+row. `expired-ready` has passed its deadline with every removal precondition passing now, and
+`expired-blocked` names the hold or blockers standing in the way. `invalidated` means the
+heads, outputs, or handoff moved after the request, whichever side of the deadline the slot sits
+on, `unreadable` means the strict reader refused the file, and `stale` means the generation
+moved on and recycle orphaned the record, which is information worth listing rather than litter
+to drop quietly. Expired records come first and the least-recently-used leads inside each group,
+though `last_used_at` stays seeded at the first request for now, so that order is really the
+oldest request first. The report carries the disk signals that already exist -- free bytes, the
+configured disk state, and allocated image bytes when two stats can say, never a confident zero
+for a slot with no image record -- and it invents no eviction threshold nobody configured. Both
+commands take `--now ISO8601`, as `ttl-report` allows, so a deadline can be judged at a named
+moment instead of slept through.
+
+The limits matter more than usual here, because a timer sounds like it does more than this one
+does. Nothing deletes a slot unattended: removal still requires coordinator ancestry, so an
+unattended timer can only produce the finisher's dry-run report, and expiring a slot without a
+coordinator needs the delegation in #3334 spawn-trampoline. Nothing evicts a warm slot under
+disk pressure, and nothing matches one to a new lane, so pressure eviction and recycle
+matchmaking are what remains of #3343 warm-slot-timer beside that delegation. Warmth doesn't
+gate a direct `remove` either, since a coordinator evicting a cache on purpose isn't a hazard,
+although the outputs gate in that removal still applies in full. `--coordinator-authorized` is
+still self-asserted, as it is everywhere else in this tool; `--coordinator-pid` adds an ancestry
+check for the coordinator you name, and it's worth passing, but neither flag is a permission
+boundary between same-user processes. No real slot has been kept warm or torn down by any of
+this. The evidence is disposable registries with a fixture store plugin, where an expired warm
+slot retired through ordinary remove in the same sweep that didn't attempt a warm one, and
+requests and renewals are countable now while recycle hit rates still aren't measured.
 
 ## Handing a slot to the successor of a dead owner
 
@@ -5951,3 +6237,11 @@ that owner. Partial evidence, a changed generation, or a writer
 outside the named descent refuses before mutation. Owner proof
 without the coordinator trio refuses by name, and batch, retire, and
 recover don't accept it. Host-context removal stays Python-only.
+
+## Strict disk mode
+
+`strict_disk: true` declares that every agent lane needs a registered slot
+on a nested image. `wrkslots strict-provision SLOT` proves the image mount,
+creates `<build_cache_root>/<project>/<slot>`, and links it from the slot as
+`build-out`; without a slot it reports the declaration as JSON. Launchers
+call it before creation, so this file stays the one authority.

@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 
 use crate::active_state::{landed_ref_for_remote, load_cfg, Cfg};
 use crate::canonical::canonical_sha256;
-use crate::config_validate::{load_config, normalize_repository_url, validate_name};
+use crate::config_validate::{normalize_repository_url, validate_name};
 use crate::ensure_states::{
     append_event, atomic_write_json, ensure_event_log, refuse_partial_state_allow_seals,
     require_fixture, utc_now,
@@ -556,10 +556,12 @@ fn git_run_env(
         proxy.apply_args(&mut command);
     }
     command.arg("-C").arg(repo).args(args).env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         // Private proxy variables count only when this command set
         // them below; a stale caller variable reaches no child.
-        if !key.starts_with("GIT_") && !is_caller_proxy_env(&key) {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_"))
+            && !crate::config_validate::env_key_matches(&key, is_caller_proxy_env)
+        {
             command.env(key, value);
         }
     }
@@ -1423,8 +1425,8 @@ fn git_stdin_env(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -1675,8 +1677,10 @@ fn caller_git(checkout: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_"))
+            || crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_CONFIG_"))
+        {
             command.env(key, value);
         }
     }
@@ -2361,8 +2365,11 @@ fn fetch_remote_rewrite(
                     .env_clear();
                 // #1609: non-Git variables reach this fetch too;
                 // caller Git config apart from the proxy keys does not.
-                for (key, value) in std::env::vars() {
-                    if !key.starts_with("GIT_") && !is_caller_proxy_env(&key) {
+                for (key, value) in crate::config_validate::caller_env() {
+                    if !crate::config_validate::env_key_matches(&key, |name| {
+                        name.starts_with("GIT_")
+                    }) && !crate::config_validate::env_key_matches(&key, is_caller_proxy_env)
+                    {
                         command.env(key, value);
                     }
                 }
@@ -2595,8 +2602,8 @@ fn git_patch_id(path: &Path, input: &str) -> Result<String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -3389,6 +3396,7 @@ pub(crate) fn assert_checkout_safe_accounting(
         crate::remove_write::IgnoredMode::Refuse,
         None,
         None,
+        None,
         true,
     )
 }
@@ -3399,6 +3407,10 @@ pub(crate) fn assert_checkout_safe_accounting(
 /// `refresh_remote` is finish's fetch, as in Python; recycle passes
 /// false (#3137), because its caller fetches first and the accounting
 /// must judge the local remote-tracking refs exactly as they stand.
+/// `collected_outputs` holds this checkout's verified collected outputs
+/// (#3344) and partitions the ignored inventory by exact triple before
+/// any judgment; recycle and recover-unbound pass `None` on purpose, so
+/// they don't inherit a carve-out their own gates didn't prove.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assert_checkout_safe_judged(
     cfg: &Cfg,
@@ -3409,6 +3421,7 @@ pub(crate) fn assert_checkout_safe_judged(
     ignored_mode: crate::remove_write::IgnoredMode,
     ignored_sink: Option<&mut BTreeMap<String, Vec<crate::remove_write::IgnoredFile>>>,
     expected: Option<&[(String, u64, String)]>,
+    collected_outputs: Option<&[crate::outputs::CollectedEntry]>,
     refresh_remote: bool,
 ) -> Result<Value> {
     let name = checkout
@@ -3563,11 +3576,15 @@ pub(crate) fn assert_checkout_safe_judged(
             return Err(provisioned_changed_refusal(&name, entry));
         }
     }
-    if let Some(expected) = expected {
-        // A remove recheck of a finish-recorded decision (#1686).
-        let collected = crate::remove_write::ignored_files_outside_caches(config, &name, &path)?;
+    // The ignored inventory this checkout still owes a decision for,
+    // with the collected outputs partitioned out by exact triple
+    // (#3344). The inventory expands collapsed ignored directories, so
+    // an undeclared sibling beside a collected report stays visible
+    // here even when Git's status names only their directory.
+    let owed_ignored = |config: &Value, name: &str, path: &Path| {
+        let inventory = crate::remove_write::ignored_files_outside_caches(config, name, path)?;
         let mut filtered =
-            crate::remove_write::finish_ignored_subset(collected, &tolerated, &allowlist);
+            crate::remove_write::finish_ignored_subset(inventory, &tolerated, &allowlist);
         filtered.retain(|item| {
             !nested_prefixes.iter().any(|prefix| {
                 item.path == *prefix
@@ -3576,10 +3593,31 @@ pub(crate) fn assert_checkout_safe_judged(
                         .starts_with(&format!("{}/", prefix.trim_end_matches('/')))
             })
         });
+        Ok::<_, String>(match collected_outputs {
+            Some(collected) => crate::outputs::without_collected(filtered, collected, |item| {
+                (item.path.clone(), item.size, item.sha256.clone())
+            }),
+            None => filtered,
+        })
+    };
+    if let Some(expected) = expected {
+        // A remove recheck of a finish-recorded decision (#1686). The
+        // recorded side drops the collected triples too, because a
+        // finish from before the gate may have archived a report the
+        // store also holds, and that slot shouldn't wedge.
+        let filtered = owed_ignored(config, &name, &path)?;
+        let expected: Vec<(String, u64, String)> = match collected_outputs {
+            Some(collected) => expected
+                .iter()
+                .filter(|triple| !crate::outputs::is_collected(triple, collected))
+                .cloned()
+                .collect(),
+            None => expected.to_vec(),
+        };
         if crate::remove_write::ignored_triples(&filtered) != expected {
             return Err(format!(
                 "checkout {name} gitignored files changed after finish recorded them: {}; restore the recorded files exactly (path, size and sha256 in the handoff) and rerun remove",
-                crate::remove_write::ignored_diff(expected, &crate::remove_write::ignored_triples(&filtered), &path)
+                crate::remove_write::ignored_diff(&expected, &crate::remove_write::ignored_triples(&filtered), &path)
             ));
         }
         status = status
@@ -3590,35 +3628,41 @@ pub(crate) fn assert_checkout_safe_judged(
         if !status.is_empty() {
             status.push('\n');
         }
-    } else if !status.is_empty() && ignored_mode != crate::remove_write::IgnoredMode::Refuse {
-        // Finish with --archive-ignored/--discard-ignored (#1686): only
-        // ignored lines may remain; tracked or untracked work refuses.
+    } else if !status.is_empty()
+        && (ignored_mode != crate::remove_write::IgnoredMode::Refuse || collected_outputs.is_some())
+    {
+        // Finish with --archive-ignored/--discard-ignored (#1686), or a
+        // checkout holding collected outputs (#3344): only ignored
+        // lines may remain. Tracked or untracked work refuses in both,
+        // a collected untracked output included, since the store holding
+        // a file doesn't make an untracked tree clean.
         let blocking: Vec<&str> = status
             .lines()
             .filter(|line| !line.starts_with("! "))
             .collect();
         if let Some(first) = blocking.first() {
-            return Err(format!(
-                "checkout {name} is dirty or has untracked/ignored files ({first}); --archive-ignored and --discard-ignored cover gitignored files only: commit intended work and publish it before finishing; keep a handoff out of commits (use write-handoff)"
-            ));
-        }
-        let collected = crate::remove_write::ignored_files_outside_caches(config, &name, &path)?;
-        let mut filtered =
-            crate::remove_write::finish_ignored_subset(collected, &tolerated, &allowlist);
-        filtered.retain(|item| {
-            !nested_prefixes.iter().any(|prefix| {
-                item.path == *prefix
-                    || item
-                        .path
-                        .starts_with(&format!("{}/", prefix.trim_end_matches('/')))
-            })
-        });
-        if !filtered.is_empty() {
-            if let Some(sink) = ignored_sink {
-                sink.insert(name.clone(), filtered);
+            if ignored_mode != crate::remove_write::IgnoredMode::Refuse {
+                return Err(format!(
+                    "checkout {name} is dirty or has untracked/ignored files ({first}); --archive-ignored and --discard-ignored cover gitignored files only: commit intended work and publish it before finishing; keep a handoff out of commits (use write-handoff)"
+                ));
             }
+            // The plain dirty refusal below names the status as it
+            // stands, exactly as it did before the gate existed.
+        } else {
+            let filtered = owed_ignored(config, &name, &path)?;
+            if filtered.is_empty() {
+                // Everything ignored here is a collected output, or a
+                // path the finish decision already tolerates.
+                status = String::new();
+            } else if ignored_mode != crate::remove_write::IgnoredMode::Refuse {
+                if let Some(sink) = ignored_sink {
+                    sink.insert(name.clone(), filtered);
+                }
+                status = String::new();
+            }
+            // Refuse with undeclared ignored files left keeps the
+            // status, so the dirty refusal below is the old one.
         }
-        status = String::new();
     }
     if !status.is_empty() {
         let first = status.lines().next().unwrap_or_default();
@@ -3875,6 +3919,65 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether `build-out` is the exact link strict provisioning makes,
+/// mirroring Python `_exact_build_out_link` (#3333).
+///
+/// Only a symlink resolving to this slot's own derived cache root
+/// counts, so the name alone allows nothing: a directory, a sibling
+/// target, or no derived cache at all still reads as stray contents.
+/// The cache root comes from [`Cfg::slot_build_cache_root`], which
+/// keeps Python's configured, environment and scratch derivations
+/// rather than requiring the config key itself. Resolution is
+/// Python's non-strict `realpath`, so an exact link whose cache
+/// isn't there yet matches here exactly as it does there. Callers
+/// judge the slot type; Python allows the link in agent slots only.
+pub(crate) fn exact_build_out_link(cfg: &Cfg, slot: &str, slot_dir: &Path) -> bool {
+    let Some(cache) = cfg.slot_build_cache_root(slot) else {
+        return false;
+    };
+    let link = slot_dir.join("build-out");
+    link.symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && crate::config_validate::resolve_existing_prefix(&link)
+            == crate::config_validate::resolve_existing_prefix(&cache)
+}
+
+/// Unlink the exact `build-out` link, never following it, mirroring
+/// Python `_dispose_exact_build_out_link` (#3333).
+///
+/// Removal re-proves the link here, right where it dies, so one that
+/// changed after the contents checks refuses instead of riding
+/// through on their evidence -- `remove_dir_all` would otherwise
+/// delete a directory by that name recursively. `remove_file` on a
+/// symlink removes the link itself, and the cache behind it stays
+/// for removal's own cache cleanup, which deletes it by identity.
+pub(crate) fn dispose_exact_build_out_link(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    slot_dir: &Path,
+) -> Result<()> {
+    if slot_type != "agent" {
+        return Ok(());
+    }
+    let link = slot_dir.join("build-out");
+    if link.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    if !exact_build_out_link(cfg, slot, slot_dir) {
+        return Err(format!(
+            "{} isn't slot {slot}'s exact build-cache symlink; preserve the slot for inspection",
+            link.display()
+        ));
+    }
+    std::fs::remove_file(&link).map_err(|error| {
+        format!(
+            "cannot remove the build-out link {}: {error}",
+            link.display()
+        )
+    })
+}
+
 pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf> {
     let slot = record
         .get("slot")
@@ -3977,6 +4080,11 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
     let mut allowed: Vec<String> = expected_names.clone();
     if slot_type == "agent" {
         allowed.push("HANDOFF.md".to_string());
+        // Strict disk provisioning links build-out to this slot's
+        // exact cache directory (#3333), as Python allows it.
+        if exact_build_out_link(cfg, slot, &slot_dir) {
+            allowed.push("build-out".to_string());
+        }
     }
     if slot_type == "validate" {
         allowed.push("cargo-home".to_string());
@@ -4048,6 +4156,7 @@ fn gather_finish_accounting(
         record,
         slot_path,
         crate::remove_write::IgnoredMode::Refuse,
+        None,
         true,
     )?;
     Ok((final_checkouts, entries))
@@ -4060,6 +4169,7 @@ pub(crate) fn gather_finish_accounting_judged(
     record: &Value,
     slot_path: &Path,
     ignored_mode: crate::remove_write::IgnoredMode,
+    collected_outputs: Option<&crate::outputs::CollectedRecord>,
     refresh_remote: bool,
 ) -> Result<(
     Vec<Value>,
@@ -4093,6 +4203,13 @@ pub(crate) fn gather_finish_accounting_judged(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let (_stored, repository) = stored_repository_path(cfg, repository_raw)?;
+        let checkout_outputs = crate::outputs::entries_for_checkout(
+            collected_outputs,
+            checkout
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         final_checkouts.push(assert_checkout_safe_judged(
             cfg,
             config,
@@ -4102,6 +4219,7 @@ pub(crate) fn gather_finish_accounting_judged(
             ignored_mode,
             Some(&mut ignored_sink),
             None,
+            checkout_outputs.as_deref(),
             refresh_remote,
         )?);
         let remote = checkout
@@ -4259,7 +4377,10 @@ pub(crate) fn finish_slot(
 ) -> Result<Value> {
     require_fixture()?;
     let (cfg, selected) = load_cfg(root, machine_override)?;
-    let config = load_config(root, machine_override)?;
+    // The helper that keeps reader_floor and writer_ceiling (#3344):
+    // load_config drops both, and a dropped ceiling would let a pinned
+    // project take a level-4 handoff it never agreed to read.
+    let config = crate::recycle_write::load_recycle_config(root, machine_override)?;
     validate_name(&selected, "machine")?;
     validate_name(slot, "slot")?;
     validate_name(agent, "agent")?;
@@ -4425,9 +4546,24 @@ pub(crate) fn finish_slot(
                 .to_string(),
         );
     }
+    // The output-removal gate (#3344), under the locks and before any
+    // checkout safety work, so an uncollected declaration refuses even
+    // under --archive-ignored. Finish never collects and never runs a
+    // store plugin; the coordinator collected first, and this rehashes
+    // the slot against the receipt it left.
+    let collected_outputs =
+        crate::outputs::require_collected(&cfg, &record, "no handoff was recorded")?;
+    if collected_outputs.is_some() {
+        crate::remove_write::assert_writer_level(
+            &config,
+            4,
+            "handoff collected-outputs accounting",
+        )?;
+    }
     let (final_checkouts, entries, ignored_sink) = match &prepared {
         Some(prepared)
-            if prepared.record == record
+            if collected_outputs.is_none()
+                && prepared.record == record
                 && finish_checkout_tips(&cfg, &record) == prepared.tips =>
         {
             (
@@ -4436,9 +4572,21 @@ pub(crate) fn finish_slot(
                 BTreeMap::new(),
             )
         }
-        _ => {
-            gather_finish_accounting_judged(&cfg, &config, &record, &slot_path, ignored_mode, true)?
-        }
+        // A declaration never reuses the lock-free gather. That gather
+        // can succeed for a build-cache-only output, and it judged the
+        // checkouts before the gate rehashed anything, so a sibling
+        // that appeared beside a collected report would ride through
+        // on tips that never moved. The fresh gather below is the
+        // recheck, under the same locks as the gate.
+        _ => gather_finish_accounting_judged(
+            &cfg,
+            &config,
+            &record,
+            &slot_path,
+            ignored_mode,
+            collected_outputs.as_ref(),
+            true,
+        )?,
     };
     let (landed_count, open_count, unaccounted) = accounting_totals(&entries);
     if !unaccounted.is_empty() && !discard_unaccounted {
@@ -4619,6 +4767,9 @@ pub(crate) fn finish_slot(
         if !ignored_archive_entries.is_empty() {
             handoff["ignored_archives"] = json!(ignored_archive_entries.clone());
         }
+        if let Some(collected) = &collected_outputs {
+            handoff["collected_outputs"] = collected.to_value();
+        }
         object.insert("handoff".to_string(), handoff);
     }
     ensure_event_log(root, &cfg, &selected)?;
@@ -4659,6 +4810,11 @@ pub(crate) fn finish_slot(
     if !ignored_summary.is_null() {
         if let Some(object) = accounting.as_object_mut() {
             object.insert("ignored_summary".to_string(), ignored_summary.clone());
+        }
+    }
+    if let Some(collected) = &collected_outputs {
+        if let Some(object) = accounting.as_object_mut() {
+            object.insert("collected_outputs".to_string(), collected.to_value());
         }
     }
     append_event(
@@ -5599,6 +5755,133 @@ mod validate_root_contents_tests {
             "checkouts": [{"name": "repo", "path": "worktrees/a1/repo"}],
         });
         assert!(assert_slot_contents(&cfg, &agent).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod build_out_contents_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_slot_allows_only_its_exact_build_out_link() {
+        // The Rust half of Python's
+        // test_nested_slot_allows_only_its_exact_build_out_link
+        // (#3333). Finish, recycle, remove, slot-blockers and audit
+        // share this contents check, so this is the rule each of
+        // them applies to a provisioned nested-bind or direct slot.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-build-out-contents-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        // A configured base keeps the derived root off the
+        // environment and the host scratch tree.
+        cfg.build_cache_root = Some(base.join("cache-base"));
+        let slot_dir = project.join("worktrees/a1");
+        std::fs::create_dir_all(slot_dir.join("repo")).unwrap();
+        let agent = json!({
+            "slot": "a1", "slot_type": "agent",
+            "checkouts": [{"name": "repo", "path": "worktrees/a1/repo"}],
+        });
+        let cache = cfg.slot_build_cache_root("a1").expect("derived cache");
+        let link = slot_dir.join("build-out");
+        let refused = |cfg: &Cfg, record: &Value| {
+            let error = assert_slot_contents(cfg, record).expect_err("stray build-out");
+            assert!(error.contains("unexpected entries build-out"), "{error}");
+        };
+        // Exact before the cache exists, as Python's realpath reads
+        // it, and exact once provisioning has made the cache.
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        assert_eq!(
+            assert_slot_contents(&cfg, &agent).expect("dangling exact link"),
+            slot_dir
+        );
+        std::fs::create_dir_all(cache.join("cargo")).unwrap();
+        assert_eq!(
+            assert_slot_contents(&cfg, &agent).expect("exact link"),
+            slot_dir
+        );
+        // A sibling target is stray contents, not provisioning.
+        std::fs::remove_file(&link).unwrap();
+        let sibling = cfg.slot_build_cache_root("a2").expect("sibling cache");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        refused(&cfg, &agent);
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        refused(&cfg, &agent);
+        // No derived cache allows no link, however exact it was.
+        std::fs::remove_dir(&link).unwrap();
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        let mut off = cfg.clone();
+        off.build_cache_root = Some(PathBuf::from("none"));
+        refused(&off, &agent);
+        // Agent slots only: a validate row refuses its own exact link.
+        let validate_dir = project.join("worktrees/validate/v1");
+        std::fs::create_dir_all(validate_dir.join("repo")).unwrap();
+        let validate_cache = cfg.slot_build_cache_root("v1").expect("validate cache");
+        std::fs::create_dir_all(&validate_cache).unwrap();
+        std::os::unix::fs::symlink(&validate_cache, validate_dir.join("build-out")).unwrap();
+        let validate = json!({
+            "slot": "v1", "slot_type": "validate",
+            "checkouts": [{"name": "repo", "path": "worktrees/validate/v1/repo"}],
+        });
+        refused(&cfg, &validate);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn disposing_of_the_link_never_follows_it_into_the_cache() {
+        // Removal's fenced directory deleter would take a directory
+        // by this name recursively, so the link dies on its own
+        // first (#3333). The real lifecycle runs in
+        // test_build_cache_roots_rust.py, where removal's cache
+        // cleanup then deletes the cache by identity; this is the
+        // one place that can see the cache between the two.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-build-out-dispose-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        cfg.build_cache_root = Some(base.join("cache-base"));
+        let slot_dir = project.join("worktrees/a1");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let cache = cfg.slot_build_cache_root("a1").expect("derived cache");
+        std::fs::create_dir_all(cache.join("cargo")).unwrap();
+        std::fs::write(cache.join("cargo/artifact"), b"built").unwrap();
+        let link = slot_dir.join("build-out");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir).expect("exact link");
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read(cache.join("cargo/artifact")).unwrap(),
+            b"built"
+        );
+        // Absent is the ordinary unprovisioned slot, not a refusal.
+        dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir).expect("no link");
+        // A link that changed after the checks refuses intact,
+        // whether it now names a sibling or stands as a directory.
+        let sibling = cfg.slot_build_cache_root("a2").expect("sibling cache");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("keep"), b"sibling").unwrap();
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        let error = dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir)
+            .expect_err("sibling target");
+        assert!(error.contains("exact build-cache symlink"), "{error}");
+        assert_eq!(std::fs::read(sibling.join("keep")).unwrap(), b"sibling");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join("keep"), b"directory").unwrap();
+        assert!(dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir).is_err());
+        assert_eq!(std::fs::read(link.join("keep")).unwrap(), b"directory");
+        // A validate slot's entry isn't removal's to dispose of here.
+        dispose_exact_build_out_link(&cfg, "a1", "validate", &slot_dir).expect("validate no-op");
+        assert!(link.is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

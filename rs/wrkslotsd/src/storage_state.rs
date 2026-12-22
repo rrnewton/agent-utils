@@ -393,16 +393,19 @@ pub(crate) fn dead_mount_point(
 /// Control-directory entries that hold wrkslots storage or locks rather
 /// than being slots (Python's `_REPRESENTATION_DIRECTORIES`): the disk
 /// images, the box's per-slot private state, the default local salvage
-/// bundles, the removal proof mirrors (#2449), and the writer-warming
-/// permits (#2835). In the nested layout they sit beside the slot
+/// bundles, the removal proof mirrors (#2449), the writer-warming
+/// permits (#2835), and the declared-output and warm-slot records
+/// (#3341, #3343). In the nested layout they sit beside the slot
 /// directories, so every slot-root scan must skip them.
-pub(crate) const REPRESENTATION_DIRECTORIES: [&str; 6] = [
+pub(crate) const REPRESENTATION_DIRECTORIES: [&str; 8] = [
     "slot-images",
     "slot-state",
     "box-state",
     "wrkslots-salvage",
     "proof-mirrors",
     "warming-permits",
+    "outputs",
+    "warm",
 ];
 
 /// Bound on one dead-mount probe. A live mount answers at once; a
@@ -1321,6 +1324,15 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
                     let mut allowed = wanted.clone();
                     if slot_type == "agent" {
                         allowed.insert("HANDOFF.md".to_string());
+                        // The exact link strict provisioning made
+                        // (#3333), judged as the contents check
+                        // judges it. Finish and remove run this
+                        // census first, so without it they refused
+                        // every provisioned slot as an unexpected
+                        // entry however exact the link was.
+                        if crate::finish_write::exact_build_out_link(&cfg, slot, &slot_path) {
+                            allowed.insert("build-out".to_string());
+                        }
                     }
                     if slot_type == "validate" {
                         allowed.insert("cargo-home".to_string());

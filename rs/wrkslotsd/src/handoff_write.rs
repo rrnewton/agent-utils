@@ -43,8 +43,8 @@ fn git_toplevel(directory: &Path) -> Result<Option<PathBuf>> {
         ])
         .current_dir(directory)
         .env_clear();
-    for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+    for (key, value) in crate::config_validate::caller_env() {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -507,8 +507,8 @@ pub(crate) fn committed_project_file(path: &Path) -> bool {
             .args(["-C", &root.to_string_lossy()])
             .args(args)
             .env_clear();
-        for (key, value) in std::env::vars() {
-            if !key.starts_with("GIT_") {
+        for (key, value) in crate::config_validate::caller_env() {
+            if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
                 command.env(key, value);
             }
         }
@@ -933,6 +933,21 @@ pub(crate) fn write_handoff(
             if let Some(object) = bumped.as_object_mut() {
                 object.insert("generation".to_string(), json!(generation + 1));
             }
+            let outputs_carry = crate::outputs::prepare_carry(
+                &cfg.control,
+                &selected,
+                slot,
+                generation,
+                record
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                generation + 1,
+                record
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )?;
             append_event(
                 &cfg,
                 &selected,
@@ -970,6 +985,7 @@ pub(crate) fn write_handoff(
             }
             let active_path = cfg.control.join(format!("ACTIVE.{selected}.json"));
             atomic_write_json(&active_path, &document)?;
+            outputs_carry.write()?;
             validate_global(root, &cfg)?;
             generation += 1;
             path = sidecar_path(&cfg.control, &selected, slot, generation);

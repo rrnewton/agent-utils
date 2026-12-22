@@ -12,7 +12,7 @@ import textwrap
 from collections.abc import Mapping, Sequence
 from importlib.resources import files
 from pathlib import Path
-from typing import NamedTuple
+from typing import NamedTuple, cast
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -128,11 +128,12 @@ def _shown(result: object, args: argparse.Namespace) -> object:
 _JSON_COMMANDS = frozenset(("capabilities", "profiles", "list", "status", "doctor", "read"))
 
 
-def _json_argument(parser: argparse.ArgumentParser, document: str) -> None:
+def _json_argument(parser: argparse.ArgumentParser, document: str,
+                   default: str = "the output this command has always printed") -> None:
     parser.add_argument("--json", action="store_true",
         help=f"print {document} as one versioned JSON document, and print a runtime failure as an "
              "agentctl-error/v1 document on stdout beside the usual message on stderr "
-             "(default: the output this command has always printed)")
+             f"(default: {default})")
 
 
 def _json_requested(args: argparse.Namespace) -> bool:
@@ -157,6 +158,129 @@ def _print_json_error(args: argparse.Namespace, message: str, exit_code: int) ->
     except BrokenPipeError:
         pass  # the pipe went away under the document; stderr still answers
     print(f"agentctl: {message}", file=sys.stderr)
+
+
+def _glance_field(row: object, key: str) -> str | None:
+    if not isinstance(row, dict):
+        return None
+    value = row.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _project_status(
+    rows: list[dict[str, object]], registry: str, tab_hygiene: dict[str, object],
+) -> dict[str, object]:
+    """The project glance bare ``status`` prints (#3354 agentctl-cli-slice3).
+
+    It's built from the rows ``list`` already probed, as the Rust
+    edition builds it, so the probe bounds, the owner ordering and
+    the record-error rows can't drift into a second fleet probe here.
+    Counts cover the statuses that actually stand, in name order, and
+    each compact row keeps only what its probed row proved. Queue
+    counts are one object or ``None``, never a fabricated zero: a
+    probed interactive row carries the three identifier arrays, a
+    headless row carries ``queue_state`` counts, and a cloud,
+    timed-out, failed or unreadable row carries neither in full. A
+    nested record keeps its harness and adapter under ``launch``, so
+    the glance looks there when the top level doesn't name them. A
+    row with no usable ``agent_status`` is ``unknown``, which is what
+    the probe proved, while every other missing field stays ``None``.
+    """
+
+    def launch_field(row: dict[str, object], key: str) -> str | None:
+        return _glance_field(row, key) or _glance_field(row.get("launch"), key)
+
+    def queue(row: dict[str, object]) -> dict[str, object] | None:
+        arrays = [row.get(key) for key in ("pending", "inflight", "failed")]
+        counts: list[int] | None = None
+        if all(isinstance(items, list) for items in arrays):
+            counts = [len(items) for items in arrays if isinstance(items, list)]
+        else:
+            state = row.get("queue_state")
+            if isinstance(state, dict):
+                values = [state.get(key) for key in ("pending", "inflight", "failed")]
+                if all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                       for value in values):
+                    counts = [value for value in values if isinstance(value, int)]
+        if counts is None or len(counts) != 3:
+            return None
+        pending, inflight, failed = counts
+        return {"pending": pending, "inflight": inflight, "failed": failed}
+
+    agents: list[dict[str, object]] = [{
+        "name": _glance_field(row, "name"),
+        "agent_status": _glance_field(row, "agent_status") or "unknown",
+        "lifecycle": _glance_field(row, "lifecycle"),
+        "harness": launch_field(row, "harness"),
+        "adapter": launch_field(row, "adapter"),
+        "slot": _glance_field(row, "slot"),
+        "queue": queue(row),
+        "record_error": row.get("record_error") is True,
+    } for row in rows]
+    by_agent_status: dict[str, int] = {}
+    for agent in agents:
+        status = _glance_field(agent, "agent_status") or "unknown"
+        by_agent_status[status] = by_agent_status.get(status, 0) + 1
+    return {
+        "schema": "agentctl-project-status/v1",
+        "registry": registry,
+        "counts": {
+            "total": len(agents),
+            "by_agent_status": {status: by_agent_status[status]
+                                for status in sorted(by_agent_status)},
+        },
+        "tab_hygiene": tab_hygiene,
+        "agents": agents,
+    }
+
+
+def _project_status_text(document: dict[str, object]) -> str:
+    """The glance as short human text, the Rust edition's exact lines.
+
+    The renderer reads the document itself, after the same token
+    redaction the JSON form gets, so the two modes can't describe
+    different rows. That redaction masks only what it recognises —
+    tokens the document carries and token-bearing path contexts like
+    archive/ — and the glance drops the tokens, so it promises no
+    more masking than the JSON form does.
+    """
+    raw_agents = document.get("agents")
+    agents = raw_agents if isinstance(raw_agents, list) else []
+    counts = document.get("counts")
+    total_value = counts.get("total") if isinstance(counts, dict) else None
+    total = (total_value if isinstance(total_value, int)
+             and not isinstance(total_value, bool) else len(agents))
+    raw_by_status = counts.get("by_agent_status") if isinstance(counts, dict) else None
+    by_agent_status = sorted(
+        (status, count) for status, count in
+        (raw_by_status.items() if isinstance(raw_by_status, dict) else [])
+        if isinstance(status, str) and isinstance(count, int)
+        and not isinstance(count, bool))
+    lines = [f"registry: {_glance_field(document, 'registry') or '-'}"]
+    if by_agent_status:
+        shown = ", ".join(f"{status} {count}" for status, count in by_agent_status)
+        lines.append(f"agents: {total} ({shown})")
+    else:
+        lines.append(f"agents: {total}")
+    for agent in agents:
+        parts = [_glance_field(agent, "name") or "-",
+                 _glance_field(agent, "agent_status") or "unknown"]
+        for key in ("lifecycle", "harness", "adapter", "slot"):
+            value = _glance_field(agent, key)
+            if value is not None:
+                parts.append(f"{key}={value}")
+        queue = agent.get("queue") if isinstance(agent, dict) else None
+        values = [queue.get(key) if isinstance(queue, dict) else None
+                  for key in ("pending", "inflight", "failed")]
+        if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+            pending, inflight, failed = values
+            parts.append(f"queue=pending:{pending},inflight:{inflight},failed:{failed}")
+        else:
+            parts.append("queue=unknown")
+        if isinstance(agent, dict) and agent.get("record_error") is True:
+            parts.append("record-error")
+        lines.append(" ".join(parts))
+    return "\n".join(lines) + "\n"
 
 
 #: How the top level groups the commands it still lists. Names and
@@ -231,7 +355,8 @@ _ADV_GROUPS: tuple[_AdvGroup, ...] = (
         "ops", "Operations",
         "Operations: watchers, units, redaction, and process and registry maintenance.",
         ("watch", "watch-agents", "tabs", "services", "install-units", "redact",
-         "kill-pid", "migrate", "migrate-layout"),
+         "kill-pid", "migrate", "migrate-layout", "strict-check",
+         "strict-resume", "trampoline"),
         ("tabs", "services"),
     ),
     _AdvGroup(
@@ -669,7 +794,14 @@ def parser() -> argparse.ArgumentParser:
     redact.add_argument("--include-archived", action="store_true",
         help="also rewrite the agent's archived records' processed queues and events")
     redact.add_argument("--dry-run", action="store_true", help="list the files and match counts without writing anything")
-    doctor = command("doctor", "Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch, including under registry a bridged team that does not link the agentctl-chat skill in .agents/skills and .claude/skills or at user level (#3136). "
+    doctor = command("doctor", "Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch, including under registry a bridged team that does not link the agentctl-chat skill in .agents/skills and .claude/skills or at user level (#3136). Every record row also carries fixes, one "
+        "{finding, command, note} per finding in the same order (a clean row has fixes: []), and "
+        "registry, workspace and shared-terminal entries carry command and note directly (#3354 "
+        "agentctl-cli-slice3): command is the exact copyable agentctl command, with this "
+        "registry, its Herdr and --term-backend=herdr pinned in the globals, where one honestly "
+        "fixes or inspects the finding (the note says "
+        "when only the Rust edition runs it), and null with the reason where none does; an "
+        "unreadable rename journal withholds every command. "
         "Read-only unless --repair-labels or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0.",
         "agentctl doctor")
     doctor.add_argument("--repair-labels", action="store_true",
@@ -692,13 +824,32 @@ def parser() -> argparse.ArgumentParser:
     capabilities = command("capabilities",
         "Show the adapters and services available in this installation.", "agentctl capabilities")
     _json_argument(capabilities, "the same object with schema agentctl-capabilities/v1")
-    status_command = command("status", "Inspect saved identity, runtime state, and supported operations. The report carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl status reviewer", named=True)
+    status_command = command("status", "Show one agent in detail, or the project at a glance with no name. "
+        "With NAME, status [NAME] inspects saved identity, runtime state, and supported operations exactly "
+        "as it always has. Bare status is the project glance (#3354 agentctl-cli-slice3): the registry, "
+        "counts by agent_status, and one compact line per agent in the owner ordering, built from the same "
+        "bounded rows list probes so an unreadable record keeps its own row; --json prints "
+        "{schema: agentctl-project-status/v1, registry, counts: {total, by_agent_status}, tab_hygiene, "
+        "agents: [{name, agent_status, lifecycle, harness, adapter, slot, queue, record_error}]}, where "
+        "queue is {pending, inflight, failed} only where the probed row proved all three counts and null "
+        "for a cloud, timed-out, failed or unreadable row rather than a fabricated zero. The glance exits "
+        "1 only when a row has record_error, exactly as list does. The report carries the registry "
+        "tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when "
+        "gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude "
+        "Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as "
+        "resolved_model and effective_model, in the row only; model_source still names the declared "
+        "model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored "
+        "fields.", "agentctl status\n  agentctl status --json\n  agentctl status reviewer")
+    status_command.add_argument("name", nargs="?", metavar="NAME",
+        help="registered session name (lowercase letters, digits, hyphens); omit it for the project glance")
     status_command.add_argument("--show-argv", action="store_true",
-        help="show full launch argument values in the launch spec (default: flag names only, values elided)")
+        help="with NAME, show full launch argument values in the launch spec (default: flag names only, values elided); without a name it's a usage error, because the glance carries no launch spec")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
-        help="print only the definite state of this queued prompt (what the Rust edition's `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
-    _json_argument(status_command, "the status with schema agentctl-status/v1 in place of the "
-                   "record's storage schema, or a --message receipt with agentctl-receipt/v1")
+        help="with NAME, print only the definite state of this queued prompt (what the Rust edition's `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874); without a name it's a usage error")
+    _json_argument(status_command, "with NAME, the status with schema agentctl-status/v1 in place of the "
+                   "record's storage schema, or a --message receipt with agentctl-receipt/v1; with no name, "
+                   "the glance as agentctl-project-status/v1",
+                   default="the status NAME has always printed, or short human text for the glance")
     send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host. Every prompt opens with its sender header: a message starting with / is delivered as attributed text unless sent with --raw-slash by a positively proven sender (the Rust edition only; this edition refuses --raw-slash) (#2838).",
         "agentctl send reviewer 'Please check the cancellation path too'", named=True)
     _message(send)
@@ -858,9 +1009,11 @@ def parser() -> argparse.ArgumentParser:
         ("watch-agents", "Watch every registered agent and tell the coordinator when one finished its turn with a "
          "verdict, is at a prompt, idle without a verdict, stalled, or dead (Rust edition only; this edition refuses).",
          "agentctl watch-agents --coordinator coordinator --once --check-only"),
-        ("replace", "Give a finished lane a new task in a fresh session, ending its old "
-                     "session and relaunching it in the same pane, tab and slot with your brief first "
-                     "(Rust edition only; this edition refuses it because it has no same-pane reuse).",
+        ("replace", "Give a finished lane a new task in a fresh session: end its old session and "
+                     "relaunch it in its slot with your brief as the new session's first prompt. A "
+                     "launch carrying profile environment always gets a fresh tab and the old pane "
+                     "closes, which is the normal case, so the slot and working directory survive "
+                     "rather than the pane (Rust edition only; this edition has no replace).",
          "agentctl replace mu-foo --file brief.md"),
         ("hold", "Record that an agent lands after another, for watch-agents to announce (Rust edition only; this "
          "edition refuses).", "agentctl hold cl-ingest --after cl-dedupe"),
@@ -927,6 +1080,12 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
+        ("strict-check", "Report strict disk violations in this registry, a provable violation and a checker that couldn't answer apart, with no inferred signal collected yet (Rust edition only; this edition refuses): `agentctl strict-check [--pause-opt-in] [--grace-secs SECONDS]`, where --grace-secs defaults to 3600 and --pause-opt-in (default: off) freezes an aged provable violation only in its recorded agent_scope, which slotted and headless lanes don't hold. A project that doesn't declare strict_disk, or declares it false, answers from the declaration alone, and only running or starting lanes are judged, each in the project its own record names.",
+         "agentctl --registry ~/project/.agentctl strict-check"),
+        ("strict-resume", "Thaw an agent strict-check froze, preserving its session and queue (Rust edition only; this edition refuses): `agentctl strict-resume NAME`.",
+         "agentctl strict-resume reviewer"),
+        ("trampoline", "Serve the spawn trampoline socket, or ask it for a properly provisioned child (Rust edition only; this edition refuses): `agentctl trampoline serve --socket PATH [--profile NAME]... [--cap COUNT] [--dry-run] [--once]`, where --cap defaults to 8 direct reports and 0 turns the cap off, or `agentctl trampoline spawn --socket PATH --parent NAME --child NAME --profile NAME --slot NAME`.",
+         "agentctl trampoline serve --socket ~/.local/state/agentctl/trampoline.sock --profile worker"),
         ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
          "with whether it reached the pane, or set aside. This edition answers with `agentctl status "
          "NAME --message ID` (the same document and exit statuses); the receipt spelling itself is "
@@ -1063,7 +1222,8 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "org", "set",
-              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace")
+              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace",
+              "strict-check", "strict-resume", "trampoline")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.
@@ -1365,6 +1525,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(routed, int):
         return routed
     arguments, command_index = routed
+    if (command_index + 1 < len(arguments)
+            and arguments[command_index] == "--"
+            and not _option_like(arguments[command_index + 1])):
+        # A separator in command position ends the globals, and the
+        # parser answers for what follows. Python 3.10's argparse reads
+        # the separator itself as the subcommand where newer
+        # interpreters skip it, so drop it where a command word
+        # follows. An option after it stays refused, because dropping
+        # the separator there would reopen the globals it ended.
+        del arguments[command_index]
     if command_index < len(arguments) and arguments[command_index] == "chat":
         settings = argparse.ArgumentParser(prog="agentctl", add_help=False, allow_abbrev=False)
         _common(settings)
@@ -1686,6 +1856,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(_shown(listing_document, args), indent=2, sort_keys=True), flush=True)
             return 1 if any(row.get("record_error") is True for row in result) else 0
         elif args.command == "status":
+            if name is None:
+                # The project glance (#3354 agentctl-cli-slice3). It
+                # returns from its own arm, as list does, because the
+                # shared write below would stamp an alias onto a
+                # document that names no one agent; status NAME below
+                # doesn't move a byte.
+                if args.message is not None:
+                    raise ValueError("status --message requires NAME")
+                if args.show_argv:
+                    raise ValueError("status --show-argv requires NAME")
+                rows = sessions.list()
+                from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
+                hygiene = tab_hygiene_status(sessions.registry)
+                if hygiene["state"] == "off":
+                    print(OFF_WARNING, file=sys.stderr)
+                if not rows:
+                    # As list has it (#3085): no row stands to carry
+                    # the ordering facts, so a journal-bearing bridge
+                    # still gets said, on standard error.
+                    for bridge in sessions.unchecked_bridges:
+                        print(f"agentctl: unchecked bridge: {bridge}", file=sys.stderr)
+                glance = _project_status(rows, str(sessions.registry), hygiene)
+                # Exit 1 only for an unreadable record, exactly as
+                # list does; blocked and unknown are answers.
+                incomplete = any(row.get("record_error") is True for row in rows)
+                if args.json:
+                    print(json.dumps(_shown(glance, args), indent=2, sort_keys=True), flush=True)
+                else:
+                    sys.stdout.write(_project_status_text(
+                        cast(dict[str, object], _shown(glance, args))))
+                return 1 if incomplete else 0
             if getattr(args, "message", None):
                 document, code = sessions.receipt(name, args.message)
                 if args.json:
