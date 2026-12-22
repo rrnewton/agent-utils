@@ -7,8 +7,8 @@
 
 import { inTimeOrder, threadOf } from "../../core/channels/index.ts";
 import { setAttributeIfChanged } from "../dom/index.ts";
-import { idsOf, rowShown } from "./rows.ts";
-import { fromGatheredThread, gutterPiece, replyArrowOf, stackUnder, threadRepliesChipOf } from "./replies.ts";
+import { idsOf } from "./rows.ts";
+import { fromGatheredThread, gutterPiece, replyArrowOf, replyArrowPlaces, stackUnder, threadRepliesChipOf } from "./replies.ts";
 import { REPLY_LANDING_GAP_PX } from "./replyarrows.ts";
 
 import type { Message } from "../../contract/index.ts";
@@ -616,13 +616,13 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
     const rows = [...list.children] as HTMLElement[];
     const parent = gatheredParent();
     const parentRow = parent === null ? null : deps.rowHolding(parent);
-    const stack = [];
+    const stack: HTMLElement[] = [];
     if (parentRow) {
       const replies = repliesTo(parent as string, rows.flatMap(deps.rowMessages));
       for (let i = rows.indexOf(parentRow) + 1; i < rows.length; i += 1) {
         const ids = idsOf(rows[i]);
         if (ids.length === 0 || !ids.every((one) => replies.has(one))) break;
-        stack.push(rows[i]);
+        stack.push(rows[i] as HTMLElement);
       }
     }
     const under = parentRow ? stackUnder(parentRow) : "";
@@ -641,7 +641,10 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
     // the same value as a change (`setAttributeIfChanged`), and an unguarded pass
     // restyled the list it had just decided to leave alone.
     const stackAt = new Map(stack.map((row, at) => [row, at]));
-    let above = null;
+    // `#3363 vibe-talk-reply-bridges`. Which arrow each row draws, bridges
+    // of consecutive replies to one message included (`replyArrowPlaces`).
+    // The stack breaks a run, since its rows already hang from a bridge.
+    const arrowPlaces = replyArrowPlaces(rows, new Set(stack));
     for (const row of rows) {
       const at = stackAt.get(row) ?? -1;
       const child = row === rootChild;
@@ -662,15 +665,27 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
       gutterPiece(row, "reply-ungather", at === 0, ungatherButton);
       const arrow = replyArrowOf(row);
       if (arrow) {
-        // Not to the line of a collapsed run of read messages, which stands for messages it does not
-        // draw: the message answered is behind it. `#221 read-modes`.
-        const adjacent = above !== null && above.getAttribute("data-read-run") !== "head" &&
-          idsOf(above).includes(String(row.getAttribute("data-reply-to") || ""));
-        setAttributeIfChanged(arrow, "data-reply-style", adjacent ? "adjacent" : "disconnected");
-        if (!adjacent) {
+        const place = arrowPlaces.get(row) || { adjacent: false, run: null };
+        setAttributeIfChanged(arrow, "data-reply-style", place.adjacent ? "adjacent" : "disconnected");
+        if (place.run) setAttributeIfChanged(arrow, "data-reply-run", place.run);
+        else if (arrow.hasAttribute("data-reply-run")) arrow.removeAttribute("data-reply-run");
+        // A head's measured reach belongs to a singleton or a bridge's
+        // first row alone, and a bridge's spine to its members alone. The
+        // measuring pass below writes what still applies.
+        if (!place.adjacent || (place.run && place.run !== "first")) {
           if (arrow.hasAttribute("data-reply-reach")) arrow.removeAttribute("data-reply-reach");
           if (arrow.style.getPropertyValue("--reply-shift") !== "") arrow.style.removeProperty("--reply-shift");
           if (arrow.style.getPropertyValue("--reply-run") !== "") arrow.style.removeProperty("--reply-run");
+        }
+        if (place.run && arrow.style.getPropertyValue("--reply-shift") !== "") {
+          arrow.style.removeProperty("--reply-shift");
+        }
+        if (!place.run && arrow.style.getPropertyValue("--reply-branch") !== "") {
+          arrow.style.removeProperty("--reply-branch");
+        }
+        if (!place.adjacent && (!place.run || place.run === "first") &&
+          arrow.style.getPropertyValue("--reply-rise") !== "") {
+          arrow.style.removeProperty("--reply-rise");
         }
       }
       const chip = threadRepliesChipOf(row);
@@ -681,7 +696,6 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
         setAttributeIfChanged(chip, "aria-pressed", pressed ? "true" : "false");
         setAttributeIfChanged(chip, "title", pressed ? UNGATHER_NAME : "Gather this message's replies under it");
       }
-      if (rowShown(row)) above = row;
     }
     // `#228 reply-visible`. The other end of each arrow, from the arrows just decided.
     deps.renderReplyCounts();
