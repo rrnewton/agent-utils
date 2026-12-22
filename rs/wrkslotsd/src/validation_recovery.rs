@@ -1989,7 +1989,11 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env_clear()
-        .envs(std::env::vars().filter(|(key, _)| !key.starts_with("GIT_")))
+        .envs(
+            crate::config_validate::caller_env()
+                .into_iter()
+                .filter(|(key, _)| !key.starts_with("GIT_")),
+        )
         .env("LC_ALL", "C")
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -3854,7 +3858,11 @@ print(json.dumps(out, sort_keys=True))
                 .arg(cwd)
                 .args(args)
                 .env_clear()
-                .envs(std::env::vars().filter(|(key, _)| !key.starts_with("GIT_")))
+                .envs(
+                    crate::config_validate::caller_env()
+                        .into_iter()
+                        .filter(|(key, _)| !key.starts_with("GIT_")),
+                )
                 .env("LC_ALL", "C")
                 .output()
                 .expect("git");

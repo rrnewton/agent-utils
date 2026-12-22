@@ -3611,7 +3611,7 @@ fn instead_of_diagnosis(checkout: &Path, output: &str) -> Option<String> {
     let probe = |arguments: &[&str]| -> Option<String> {
         let mut command = Command::new("git");
         command.arg("-C").arg(checkout).args(arguments).env_clear();
-        for (key, value) in std::env::vars() {
+        for (key, value) in crate::config_validate::caller_env() {
             if !key.starts_with("GIT_") || key.starts_with("GIT_CONFIG") {
                 command.env(key, value);
             }
@@ -3861,7 +3861,7 @@ fn run_hooks(
             .args(["-c", command_text])
             .current_dir(&path)
             .env_clear();
-        for (key, value) in std::env::vars() {
+        for (key, value) in crate::config_validate::caller_env() {
             if !cleared.contains(&key.as_str()) {
                 command.env(key, value);
             }

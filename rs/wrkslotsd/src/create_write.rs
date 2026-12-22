@@ -42,7 +42,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }
@@ -77,7 +77,7 @@ fn git_ssh(
         proxy.apply_args(&mut command);
     }
     command.arg("-C").arg(repo).args(args).env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") && !crate::finish_write::is_caller_proxy_env(&key) {
             command.env(key, value);
         }
@@ -125,7 +125,7 @@ fn git_output(repo: &Path, args: &[&str]) -> (bool, String, String) {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }

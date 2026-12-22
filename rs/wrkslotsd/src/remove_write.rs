@@ -297,7 +297,7 @@ fn git_unchecked(repo: &Path, args: &[&str]) -> Result<(Option<i32>, String, Str
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }
@@ -3884,7 +3884,7 @@ fn peel_to_commits_batch(
         .arg(repo)
         .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }
@@ -4122,7 +4122,7 @@ fn submodule_private_history(
             .arg(sub_path)
             .args(args)
             .env_clear();
-        for (key, value) in std::env::vars() {
+        for (key, value) in crate::config_validate::caller_env() {
             if !key.starts_with("GIT_") {
                 command.env(key, value);
             }
@@ -4260,7 +4260,7 @@ fn submodule_private_history(
             .arg(sub_path)
             .args(["log", "--no-walk=unsorted", "--stdin", "--format=%H %ce"])
             .env_clear();
-        for (key, value) in std::env::vars() {
+        for (key, value) in crate::config_validate::caller_env() {
             if !key.starts_with("GIT_") {
                 command.env(key, value);
             }
@@ -5913,7 +5913,7 @@ fn run_pre_remove_hooks(
             }
             let mut command = Command::new("/bin/sh");
             command.args(["-c", hook]).current_dir(&path).env_clear();
-            for (key, value) in std::env::vars() {
+            for (key, value) in crate::config_validate::caller_env() {
                 if !CLEARED.contains(&key.as_str()) {
                     command.env(key, value);
                 }

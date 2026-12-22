@@ -50,7 +50,7 @@ fn git_check(repo: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }
@@ -269,7 +269,7 @@ fn run_one_installer(repository: &Path) -> HookResult {
         .stdout(stdout)
         .stderr(Stdio::from(file))
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !CLEARED_ENV.contains(&key.as_str()) {
             command.env(key, value);
         }

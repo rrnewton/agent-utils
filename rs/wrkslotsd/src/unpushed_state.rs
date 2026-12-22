@@ -37,7 +37,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }
@@ -75,7 +75,7 @@ fn git_check(repo: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         .arg(repo)
         .args(args)
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }

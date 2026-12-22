@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.26.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.26.2";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// The release whose readers understand `planned.attach_existing` in a
@@ -32,6 +32,18 @@ pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// instead of calling the branch unrecorded (#1124). Ordinary create
 /// journals carry neither the field nor the floor.
 pub(crate) const CREATE_ATTACH_MIN_VERSION: &str = "0.24.1";
+
+/// The caller's environment, with non-UTF-8 entries passed through.
+///
+/// `std::env::vars` panics on the first entry that isn't UTF-8, so one
+/// stray variable in a caller's environment took down every command that
+/// copies the environment for git. Names that aren't UTF-8 can't match a
+/// filter here and ride along untouched.
+pub(crate) fn caller_env() -> Vec<(String, std::ffi::OsString)> {
+    std::env::vars_os()
+        .map(|(key, value)| (key.to_string_lossy().into_owned(), value))
+        .collect()
+}
 /// Untracked per-host override beside the tracked configuration
 /// (#3081 wrkslots-host-override), as the Python edition names it.
 /// Only the host keys below may differ per host.
@@ -2549,7 +2561,7 @@ fn refuse_tracked_local_override(root: &Path, local: &Path) -> Result<()> {
             LOCAL_CONFIG_NAME,
         ])
         .env_clear();
-    for (key, value) in std::env::vars() {
+    for (key, value) in crate::config_validate::caller_env() {
         if !key.starts_with("GIT_") {
             command.env(key, value);
         }

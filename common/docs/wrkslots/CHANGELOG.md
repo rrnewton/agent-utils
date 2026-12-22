@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-21
+
+### Fixed
+
+- The Rust edition no longer panics where a caller's environment carries a non-UTF-8 entry, because every environment copy reads it without assuming UTF-8.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed
