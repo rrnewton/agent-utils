@@ -19,7 +19,7 @@ def test_stdio_initialize_list_and_empty_registry(tmp_path: Path) -> None:
     ]
     process = subprocess.run([sys.executable, "-m", "agentctl", "--registry", str(tmp_path / "registry"),
         "--herdr-bin", "/unavailable-herdr", "mcp"], input="".join(json.dumps(item) + "\n" for item in requests),
-        text=True, capture_output=True, timeout=10)
+        text=True, capture_output=True, timeout=10, cwd=Path(__file__).parents[1])
     assert process.returncode == 0, process.stderr
     replies = [json.loads(line) for line in process.stdout.splitlines()]
     assert [reply["id"] for reply in replies] == [1, 2, 3]

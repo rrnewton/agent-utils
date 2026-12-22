@@ -951,6 +951,7 @@ def test_allow_cgroup_failure_outer_delegates_a_named_unboxed_nested_run(
         capture_output=True,
         text=True,
         timeout=20,
+        cwd=Path(__file__).parents[1],
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
@@ -2493,6 +2494,7 @@ def test_version_via_module() -> None:
         capture_output=True,
         text=True,
         check=True,
+        cwd=Path(__file__).parents[1],
     )
     assert re.fullmatch(
         rf"{re.escape(PROG)} {re.escape(__version__)}\n"
@@ -2522,6 +2524,7 @@ def test_run_default_requires_cgroups_or_flag() -> None:
             capture_output=True,
             text=True,
             env=env,
+            cwd=Path(__file__).parents[1],
         )
         assert required.returncode == 3, required.stderr
         assert "cgroup boxing" in required.stderr.lower()
@@ -2532,6 +2535,7 @@ def test_run_default_requires_cgroups_or_flag() -> None:
             capture_output=True,
             text=True,
             env=env,
+            cwd=Path(__file__).parents[1],
         )
         assert allowed.returncode == 0, allowed.stderr
         assert "UNBOXED" in allowed.stderr
@@ -2555,6 +2559,7 @@ def test_unsafe_no_cgroups_deliberately_skips_boxing() -> None:
             capture_output=True,
             text=True,
             env=env,
+            cwd=Path(__file__).parents[1],
         )
         assert result.returncode == 0, result.stderr
         assert "DELIBERATELY UNBOXED via --unsafe-no-cgroups" in result.stderr
@@ -2588,6 +2593,7 @@ def test_boxed_run_enforces_cpu_timeout(
             capture_output=True,
             text=True,
             env={**os.environ, **inherited_runner_authority_env},
+            cwd=Path(__file__).parents[1],
         )
         if proc.returncode == 3:
             pytest.skip(
@@ -2643,6 +2649,7 @@ def test_default_small_cpu_cap_is_enforced_and_allows_compliant_work(
             capture_output=True,
             text=True,
             env=env,
+            cwd=Path(__file__).parents[1],
         )
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -3199,6 +3206,7 @@ def test_unboxed_run_enforces_a_lower_bound_and_exposes_its_escape() -> None:
                 capture_output=True,
                 text=True,
                 env=env,
+                cwd=Path(__file__).parents[1],
             )
 
     # The idle control has its own temporary directory and process group. Start it first so its

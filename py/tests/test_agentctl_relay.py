@@ -72,12 +72,15 @@ def _host_run(frame: dict[str, object]) -> tuple[int, int]:
         os._exit(0)
     os.close(write_fd)
     saved_stdin = sys.stdin
+    saved_cwd = Path.cwd()
     saved_fd = os.dup(0)
     os.dup2(read_fd, 0)
     sys.stdin = open(read_fd, "r", closefd=False)
     try:
         code = relay.host_entry()
     finally:
+        # host_entry stands where the sender stood; pytest isn't its process.
+        os.chdir(saved_cwd)
         sys.stdin = saved_stdin
         os.dup2(saved_fd, 0)
         os.close(saved_fd)
@@ -111,7 +114,9 @@ def test_relayed_queue_only_stamps_proved_sender(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager, _fake = _registry(tmp_path, monkeypatch)
+    before = Path.cwd()
     code, _holder = _host_run(_frame(tmp_path))
+    assert Path.cwd() == before
     assert code == 0
     queue = Path(manager._queue("worker"))
     queued = json.loads((queue / "inbox" / "relay-1.json").read_text())
@@ -154,20 +159,24 @@ def test_dead_holder_replay_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manager, _fake = _registry(tmp_path, monkeypatch)
+    before = Path.cwd()
     read_fd, write_fd = os.pipe()
     os.write(write_fd, relay._encode_frame(_frame(tmp_path, message_id="relay-4")))
     os.close(write_fd)
     saved_stdin = sys.stdin
+    saved_cwd = Path.cwd()
     saved = os.dup(0)
     os.dup2(read_fd, 0)
     sys.stdin = open(read_fd, "r", closefd=False)
     try:
         code = relay.host_entry()
     finally:
+        os.chdir(saved_cwd)
         sys.stdin = saved_stdin
         os.dup2(saved, 0)
         os.close(saved)
         os.close(read_fd)
+    assert Path.cwd() == before
     assert code == 3
     queue = Path(manager._queue("worker"))
     assert not (queue / "inbox" / "relay-4.json").exists()
