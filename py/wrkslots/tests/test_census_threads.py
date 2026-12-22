@@ -15,6 +15,7 @@ process), exactly the view readdir gives.
 from __future__ import annotations
 
 import errno
+import itertools
 import os
 import re
 import subprocess
@@ -237,7 +238,7 @@ def _lsof_reports_nothing(
 
 
 def _root_owned_as_same_uid(
-    hook: Callable[[Path], None] = lambda _program: None,
+    hook: Callable[[Path, Sequence[str]], None] = lambda _program, _arguments: None,
 ) -> Callable[[Path, Sequence[str]], tuple[int, bytes, bytes]]:
     """Stand in for sudo: these entries are this user's, so this user's find reads them."""
 
@@ -250,7 +251,7 @@ def _root_owned_as_same_uid(
         budget: cli._ReadOnlyCommandBudget | None = None,
     ) -> tuple[int, bytes, bytes]:
         del input_limit  # this user's command takes the batch budget's bound
-        hook(program)
+        hook(program, arguments)
         return cli._run_same_uid_command(
             program, arguments, budget=budget or _budget(), input_data=input_data
         )
@@ -517,7 +518,7 @@ def test_a_leader_that_exits_between_the_link_and_maps_readers_is_followed(
         proc_root = _proc_root(tmp_path, os.getpid(), child.pid)
         greps: list[Path] = []
 
-        def exit_before_first_grep(program: Path) -> None:
+        def exit_before_first_grep(program: Path, _arguments: Sequence[str]) -> None:
             if program.name == "grep" and not greps:
                 _exit_leader(child)
             if program.name == "grep":
@@ -543,7 +544,7 @@ def test_a_leader_that_exits_between_the_link_and_maps_readers_is_followed(
                 budget: cli._ReadOnlyCommandBudget,
                 input_data: bytes | None = None,
             ) -> tuple[int, bytes, bytes]:
-                exit_before_first_grep(program)
+                exit_before_first_grep(program, arguments)
                 return real_run(program, arguments, budget=budget, input_data=input_data)
 
             monkeypatch.setattr(cli, "_same_uid_process_observations", observations)
@@ -683,6 +684,36 @@ def test_a_thread_that_executes_after_the_snapshot_is_followed(
                 _exec_from_thread(child.process, child.thread)
             return taken
 
+        # Both lanes need the stand-in, as the leaders-that-exit and
+        # threads-that-execute cases already knew. The exec leaves the
+        # snapshot naming a thread ID that no longer exists, and the
+        # same-UID census keeps a generation it couldn't read directly
+        # in its privileged fallback so the trusted readers, not the
+        # missing links, prove it gone (#2685). Those entries are this
+        # user's or gone, and the stand-in still runs the real trusted
+        # find and grep under the census's own budget, so nothing about
+        # the fallback is mocked away.
+        trusted_reads: list[tuple[str, frozenset[int]]] = []
+
+        def record_trusted_read(program: Path, arguments: Sequence[str]) -> None:
+            trusted_reads.append(
+                (
+                    program.name,
+                    frozenset(
+                        int(match.group(1))
+                        for argument in arguments
+                        if (
+                            match := re.fullmatch(
+                                r"/proc/(\d+)/(?:cwd|root|exe|fd|maps)", argument
+                            )
+                        )
+                    ),
+                )
+            )
+
+        monkeypatch.setattr(
+            cli, "_run_root_owned_command", _root_owned_as_same_uid(record_trusted_read)
+        )
         if lane == "same-uid":
             real_observations = cli._same_uid_process_observations
             monkeypatch.setattr(
@@ -700,7 +731,6 @@ def test_a_thread_that_executes_after_the_snapshot_is_followed(
                     real_snapshot(child.proc_root, include_owner_cgroups=include_owner_cgroups)
                 ),
             )
-            monkeypatch.setattr(cli, "_run_root_owned_command", _root_owned_as_same_uid())
             census = cli._capture_process_path_census(
                 (child.slot,), budget=_budget(), include_owner_cgroups=False
             )
@@ -708,6 +738,42 @@ def test_a_thread_that_executes_after_the_snapshot_is_followed(
     assert snapshots == [
         (os.getpid(), child.thread), (os.getpid(), child.leader), *closing
     ]
+    # The fallback really ran, and only for the round that needed it:
+    # the same-UID census reads the readable generations itself and
+    # sends just the vanished thread to find and grep, while the
+    # privileged census takes both readers over this process and the
+    # vanished thread first, and then over the leader that appeared.
+    # The first read of each run holds that structure. A live process
+    # can lose a descriptor while a reader walks it, and the census
+    # deliberately absorbs that churn by re-probing just that process
+    # with the same reader (#1102), so a repeat count isn't something
+    # this case can control; every repeat must still stay within the
+    # population its run started from. A census that quietly dropped
+    # the unreadable generation instead of proving it gone would leave
+    # the same-UID list empty.
+    if lane == "same-uid":
+        expected_reads = [
+            ("find", frozenset({child.thread})),
+            ("grep", frozenset({child.thread})),
+        ]
+    else:
+        first_round = frozenset({os.getpid(), child.thread})
+        expected_reads = [
+            ("find", first_round),
+            ("grep", first_round),
+            ("find", frozenset({child.leader})),
+            ("grep", frozenset({child.leader})),
+        ]
+    reader_runs = [
+        (name, [pids for _name, pids in group])
+        for name, group in itertools.groupby(trusted_reads, key=lambda read: read[0])
+    ]
+    assert [(name, populations[0]) for name, populations in reader_runs] == expected_reads
+    assert all(
+        population and population <= populations[0]
+        for _name, populations in reader_runs
+        for population in populations
+    )
     assert {(pid, slot, kind, detail) for pid, slot, kind, detail in census.matches} == {
         (child.leader, str(child.slot), "link", str(child.slot))
     }
