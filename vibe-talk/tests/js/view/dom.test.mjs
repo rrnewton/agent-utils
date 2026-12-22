@@ -1259,7 +1259,7 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
   const chip = node("chip", { parentNode: nodes["side-tools"] });
   const leftChip = node("left-chip", { parentNode: nodes["scroll-tools"] });
   let gone = false;
-  const state = { screen: "main", before: "main", view: "discord", reply: false, channel: true, threadList: false, transcripts: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
+  const state = { screen: "main", before: "main", view: "discord", reply: false, coveredOnReturn: false, channel: true, threadList: false, transcripts: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
   const keys = createWriteKeys({
     byId: (id) => (state.side && id === "channel-compose-text" ? sideBox : nodes[id]),
     leftById: (id) => nodes[id],
@@ -1268,6 +1268,7 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
     view: () => state.view,
     closeSettings: () => { log.push("close settings"); state.screen = state.before; },
     replyOnScreen: () => state.reply,
+    replyCoveredOnReturn: () => state.coveredOnReturn,
     channelOnScreen: () => state.channel,
     threadListOnScreen: () => state.threadList,
     threadListInSight: () => state.threadList && !state.transcripts,
@@ -1322,6 +1323,24 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
     state.screen = "help";
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], "Ctrl+S left Help over sign-in");
     state.before = "main";
+    // `#3359`: the whole log for the other two returns with no box. A
+    // channel and a reply both stand in this fake, so only the view and
+    // the covered return can be what refuses — the guard isn't relying
+    // on the box happening to be missing underneath.
+    state.reply = true;
+    state.view = "docs";
+    for (const screen of ["settings", "help"]) {
+      state.screen = screen;
+      assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], `Ctrl+S left ${screen} over Documents`);
+    }
+    state.view = "discord";
+    state.coveredOnReturn = true;
+    for (const screen of ["settings", "help"]) {
+      state.screen = screen;
+      assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], `Ctrl+S left ${screen} over a covered reply`);
+    }
+    state.coveredOnReturn = false;
+    state.reply = false;
     state.screen = "main";
     state.threadList = true;
     state.mainRows = true;

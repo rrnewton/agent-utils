@@ -21,7 +21,10 @@ reader closed the outline and whatever else stood, marked the main screen
 as searching, and focused a field that can't take the focus, while a bare
 / opened the same invisible bar. #3359 vibe-talk-mode-popup refuses both
 keys there now, in Settings and Help over Documents as well, and that
-refusal is only the floor under the real question.
+refusal is only the floor under the real question. Settings > Labels
+was the neighbouring opener, and #3359 vibe-talk-mode-popup settled
+that one itself — a chosen label jumps to the filtered channel —
+so the two keys are all this issue owns.
 
 Documents has a search of its own, so a chord that the page takes and then
 does nothing with isn't obviously the finished answer. The obvious

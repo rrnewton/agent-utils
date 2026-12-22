@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Press the search's Ctrl+/ (Cmd+/) and Help's Ctrl+? in real Chromium, from wherever the focus is.
+"""Press the search's Ctrl+/ (Cmd+/) and Help's Ctrl+? in real Chromium, from wherever the focus is
+where the channel's bar can show.
 
 `#344 search-shortcut`. The owner: "want reliable cmd-/ for search ... Sometimes just pressing '/'
 doesn't work ... prefer it to just be Cmd-/. Currently that pops open help ... map it to Cmd-? (i.e.
 Cmd-shift-/)." A bare "/" searches only from the list: in a text field it is a slash, on a picker it is
 the picker's type-to-find, and with single keys off it is nothing. The chord is heard by a listener at
-the window in the capture phase, before anything else on the page, and searches from all of those.
+the window in the capture phase, before anything else on the page, and searches from all of those
+wherever the channel's bar can show (`#3359 vibe-talk-mode-popup` refuses it on sign-in or Welcome,
+in Documents, and where no list is in sight; the fake-DOM suite pins those refusals).
 The fake-DOM suite pins the order of the listeners and what each screen does; this presses real keys
 through CDP `Input.dispatchKeyEvent`, the path a hardware keyboard takes into the renderer, so the
 browser's own handling of each key (a character typed into a field, a picker's own keys, the default a
@@ -360,8 +363,15 @@ def help_chord(walk: Walk) -> None:
     entry = page.evaluate("() => document.getElementById('help-keyboard').open")
     check(entry is True, "Ctrl+Shift+? did not open Help at the Keyboard entry")
     keys = str(page.evaluate("() => document.getElementById('keyboard-keys').textContent"))
-    for words in ("Ctrl+/ searches from anywhere", "Ctrl+? is Ctrl+Shift+/", "? or Ctrl+?", "/ or Ctrl+/"):
+    # `#3359 vibe-talk-mode-popup`: wherever the bar can show, not anywhere, as the
+    # fake-DOM list test holds too -- this walk used to pin the old promise.
+    for words in ("Ctrl+/ searches from a message box", "wherever the channel's bar can show",
+                  "in Documents, or where no list is in sight, it does nothing",
+                  "the mode popup still goes, as it does on any chord",
+                  "While the full-screen glossary covers the page",
+                  "Ctrl+? is Ctrl+Shift+/", "? or Ctrl+?", "/ or Ctrl+/"):
         check(words in keys, f"the list of keys does not say {words!r}")
+    check("Ctrl+/ searches from anywhere" not in keys, "the list of keys still promises the search anywhere")
     shortcuts = page.evaluate("() => [document.getElementById('search-toggle').getAttribute('aria-keyshortcuts'),"
                               " document.getElementById('help-link-keyboard').getAttribute('aria-keyshortcuts')]")
     check(shortcuts == ["/ Control+/ Meta+/", "? Control+? Meta+?"], f"aria-keyshortcuts: {shortcuts}")

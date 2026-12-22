@@ -4318,7 +4318,7 @@ test("documents selector: the address's query, its deep link, and choosing a maj
   selector.unmount();
 });
 
-test("documents selector: its document listeners dismiss before a chord acts; the chords are the keymap's", () => {
+test("documents selector: its document listeners dismiss on any chord, ahead of ordinary dispatch; the chords are the keymap's", () => {
   const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
   const fx = selectorFixture("voice");
   const selector = createViewSelector(fx.deps);
@@ -4328,14 +4328,16 @@ test("documents selector: its document listeners dismiss before a chord acts; th
     [["keydown", true], ["pointerdown", true]],
     "mount did not wire exactly the two document listeners once");
   // `#2107 vibe-talk-shortcut-hover-hints`: Ctrl+5, Cmd+9 and Ctrl+7 choose from the keymap,
-  // so the selector takes no key itself — it only gets out of the way first.
+  // so the selector takes no key itself — it only gets out of the way.
   let prevented = false;
   fx.dispatchDoc("keydown", { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: "5", target: { id: "scroll-area" }, preventDefault: () => { prevented = true; } }, true);
   assert.equal(prevented, false, "the selector still takes Ctrl+5 itself");
   assert.deepEqual(fx.chosen, [], "the selector still chooses Documents on Ctrl+5");
   selector.togglePopup();
   assert.equal(fx.popup.hidden, false, "the popup is not up to be put away");
-  // A chord on a row dismisses in the capture phase, before dispatch can act underneath.
+  // A view chord on a row dismisses in the document's capture phase, ahead of the
+  // ordinary dispatch that runs it. (The everywhere chords run at the window first;
+  // the selector's own comment says why the order changes no end state.)
   fx.dispatchDoc("keydown", { ctrlKey: true, key: "2", target: rowOf(fx, "voice") }, true);
   assert.equal(fx.popup.hidden, true, "a view chord chose underneath an open popup");
   // The redraw replaced the focused row, and a chord that acts settles the focus on
