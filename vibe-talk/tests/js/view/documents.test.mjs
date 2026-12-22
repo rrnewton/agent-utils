@@ -176,8 +176,14 @@ test("documents selector: Transcripts enters through the channel pane, and every
   assert.equal(fx.label.textContent, "Transcripts");
   fx.entry.length = 0;
   selector.chooseMajorView("discord");
-  assert.deepEqual(fx.entry, ["settle", "close-transcripts", "show=discord", "restored=true", "read=true"],
-    "Channel kept the overlay up, or didn't re-read the channel");
+  assert.deepEqual(fx.entry, ["settle", "close-transcripts"],
+    "Channel kept the overlay up, or re-entered the pane already standing");
+  // The channel plainly up is the same non-entry: `showView` captures no place for a
+  // same-view call and still acts on an earlier departure's, so re-entering it for a
+  // Settings label threw the reader's scroll place away (`#3359`).
+  fx.entry.length = 0;
+  selector.chooseMajorView("discord");
+  assert.deepEqual(fx.entry, ["settle"], "choosing the channel already up re-entered or re-read it");
   // Already in the channel pane, Transcripts needs no pane change and no second read.
   fx.entry.length = 0;
   selector.chooseMajorView("transcripts");

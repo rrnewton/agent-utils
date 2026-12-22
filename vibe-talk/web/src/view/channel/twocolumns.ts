@@ -987,8 +987,8 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
   function leaveColumns(next: LayoutName = "one", left: LeftColumnPlace | null = null): (() => void) | null {
     // `#410 inline-reply-editor`. A reply open in the stream is put away, as a draft, before the views
     // change under it, and opened again in the stream once the layout that follows is drawn, where its
-    // message is drawn (`reopenPendingReply`): what this returns, which `moveLayout` runs then — over one
-    // column, or over the thread list (`#281 view-keys`). Where its message is not drawn, it waits for it.
+    // message is drawn in sight (`reopenPendingReply`): what this returns, which `moveLayout` runs then.
+    // Where no list in sight draws it — Main channel off behind the cards, say — it waits for one.
     const replying = deps.replyState().docked;
     // `#314 reply-focus-flake`. Or had it until the browser took it, the column no longer drawn.
     const typing = replying && (deps.nodeWithin(deps.el("reply-compose"), document.activeElement) || (deps.replyState().focusTaken && deps.focusLost()));

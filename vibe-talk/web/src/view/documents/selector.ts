@@ -335,10 +335,12 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     // The view chords are the keymap's (`#2107 vibe-talk-shortcut-hover-hints`), so the
     // selector never takes a key here. A chord, or any key landing outside the popup,
     // dismisses it in the document's capture phase: ahead of ordinary dispatch, the view
-    // chords included, but behind the everywhere chords the window hears first (search,
-    // Go to message, Ctrl+S, `#344`). Those settle the focus themselves where they act, and
-    // a focus this dismissal finds inside the popup goes back to the button, so the order
-    // changes no end state — the list simply never stands over what a chord did. Escape
+    // chords included, but behind every everywhere chord the window hears first — Ctrl+[
+    // and Ctrl+], search, Go to message, Ctrl+g, Ctrl+8 and Ctrl+S (`#344`). Back closes
+    // the popup as its own level, and the rest either settle the focus where they act or
+    // leave it inside the popup for a focus this dismissal finds there to go back to the
+    // button, so the order changes no end state — the list simply never stands over what
+    // a chord did. Escape
     // stays the page's, which closes the popup through its menu levels and puts the focus
     // back on the button.
     listen(target, "keydown", (event: KeyboardEvent) => {
@@ -375,6 +377,18 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     }
     // Channel means the channel, and Voice or Documents leaving Transcripts up underneath
     // would bring the overlay back on a later return the reader didn't ask for.
+    if (view === "discord" && (deps.current() === "discord" || deps.current() === "transcripts")) {
+      // The pane standing isn't entered again (`#3359`): a same-view `showView` captures
+      // no place and still acts on what an earlier departure left, so a Settings label —
+      // or Channel chosen over Transcripts — scrolled a reader part way up a tall channel
+      // to its newest line, or to that stale place, and fed the entry read the wrong
+      // answer. Closing Transcripts is the whole of this choice, since the channel's
+      // polling never stopped. The popup's current row already dismissed itself for a
+      // related reason; callers that aren't rows get the same branch here.
+      deps.closeTranscripts?.();
+      sync();
+      return;
+    }
     deps.closeTranscripts?.();
     deps.showView(view);
     if (view === "discord") deps.readEnteredChannel(deps.restored());
