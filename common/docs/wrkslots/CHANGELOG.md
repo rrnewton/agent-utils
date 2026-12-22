@@ -5,6 +5,39 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.3] - 2026-12-22
+
+### Fixed
+
+- Python sorts an unregistered slot's entries by their raw bytes
+  (`os.fsencode`), as Rust sorts `OsStr` bytes, not by decoded
+  text (#2895 hosted-recovery-gate). `iterdir()` turns a
+  non-UTF-8 byte into a surrogate, so text order put `é` before
+  a name that's the single byte `0x80` while Rust put the byte
+  first, and the editions could name different entries in the
+  refusal on the same filesystem. Both editions now judge the
+  same entry first and keep the roots in the same order, and
+  byte order doesn't depend on the filesystem encoding a given
+  interpreter picks either. How each edition spells a
+  non-UTF-8 name in the refusal hasn't changed.
+
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- An audit judges an unregistered slot's entries in sorted order
+  in both editions (#2895 hosted-recovery-gate). Python walked
+  `iterdir()` and Rust walked `read_dir()`, so the first bad
+  entry — the one that names the slot's cache refusal — followed
+  whatever order the filesystem listed, and the checkout roots
+  kept that order too. A slot that is itself a repository earned
+  Git's refusal of its `.git` directory where listings follow
+  creation order, and "not a Git checkout root" for a plain
+  inner directory on the hosted runner, where the same two
+  entries came back the other way round. The editions agreed
+  with each other in both places; what they didn't have was an
+  answer the filesystem couldn't change.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

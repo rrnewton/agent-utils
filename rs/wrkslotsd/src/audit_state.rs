@@ -1362,6 +1362,10 @@ fn unregistered_cache_roots(cfg: &Cfg, slot: &str) -> Result<Vec<PathBuf>> {
                 entry.map_err(|error| format!("cannot list unregistered slot {slot}: {error}"))?;
             paths.push(entry.path());
         }
+        // Sorted, as the oracle sorts: the first bad entry names
+        // the refusal and the roots keep this order, so neither
+        // may follow the filesystem's listing order (#2895).
+        paths.sort();
         paths
     };
     let mut roots: Vec<PathBuf> = Vec::new();

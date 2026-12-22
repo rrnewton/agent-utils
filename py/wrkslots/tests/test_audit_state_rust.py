@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
@@ -521,15 +522,74 @@ def test_audit_unregistered_cache_matches_python(tmp_path: Path) -> None:
 def test_audit_unregistered_non_checkout_matches_python(tmp_path: Path) -> None:
     root = _fixture(tmp_path)
     ghost = root / "worktrees" / "ghost"
-    _repo(ghost)
+    # `inner` stands before the repository itself, so a listing in
+    # creation or hash order can judge it first, as the hosted
+    # runner's did. Git answers there with `ghost` as the worktree
+    # root, which earns a different refusal from the one its own
+    # `.git` directory earns. This catches a regression where the
+    # listing follows creation or that hash, but it can't
+    # discriminate where the filesystem already lists sorted, or
+    # its hash happens to put `.git` first: the injected-order
+    # unit below pins Python's byte order on any filesystem, and
+    # Rust has no listing seam to do the same there.
+    (ghost / "inner").mkdir(parents=True)
+    _git(ghost, "init", "-q", "-b", "main")
+    (ghost / "file.txt").write_text("one\n")
+    _git(ghost, "add", "file.txt")
+    _git(ghost, "commit", "-q", "-m", "one")
     (ghost / "file.txt").unlink()
-    (ghost / "inner").mkdir()
     actual = _check(root, tmp_path)
     row = {str(item["slot"]): item for item in _rows(actual)}["ghost"]
     assert row["cache_status"] == "error"
-    # The first entry judged (the repository's own .git directory)
-    # is refused by Git in both editions, with the same spelling.
+    # Entries are judged in sorted order, so the repository's own
+    # .git directory is the first one judged on every filesystem.
+    # Git refuses it in both editions, with the same spelling.
     assert "Git refused in" in str(row["cache_error"])
+    assert "/ghost/.git:" in str(row["cache_error"])
+
+
+def test_unregistered_cache_roots_judge_in_byte_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Rust sorts OsStr bytes, while iterdir() decodes a non-UTF-8
+    # byte to a surrogate that text order puts after é. The listing
+    # is injected in reverse, so no filesystem's own order can make
+    # an unsorted or text-sorted judging pass by accident.
+    from wrkslots.tests.test_census_cost import _config
+
+    config = _config(tmp_path)
+    ghost = config.worktrees / "ghost"
+    ghost.mkdir(parents=True)
+    expected = [
+        ghost / os.fsdecode(name)
+        for name in (
+            b".git", b"Z", b"a", b"\x80", b"\xc3(", b"\xc3\xa9",
+            b"\xee\x80\x80", b"\xff",
+        )
+    ]
+    for entry in expected:
+        entry.mkdir()
+
+    def iterdir(path: Path) -> Iterator[Path]:
+        assert path == ghost
+        return iter(reversed(expected))
+
+    judged: list[Path] = []
+
+    def repository_root(
+        _vcs: wrkslots_cli._GitVcs, repository: Path
+    ) -> Path:
+        judged.append(repository)
+        return repository.absolute()
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    monkeypatch.setattr(
+        wrkslots_cli._GitVcs, "repository_root", repository_root
+    )
+    assert wrkslots_cli._unregistered_cache_roots(config, "ghost") == tuple(
+        expected
+    )
+    assert judged == expected
 
 
 def test_audit_unregistered_file_entry_matches_python(tmp_path: Path) -> None:
