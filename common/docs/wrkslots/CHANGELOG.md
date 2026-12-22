@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- A holder the scoped cgroup census can see refuses removal again,
+  however unreadable its neighbours are (#2128
+  wrkslots-seal-recover-scoped-census). The census now reports the
+  users it saw beside whether it read the cgroup whole, so a
+  shared scope's root-owned neighbour can't hide a live holder, and
+  a member read only in part, or past the descriptor bound, no
+  longer answers clean. Member enumeration reports the same split,
+  because the walk used to skip a directory it couldn't list
+  without a word and throw away members it had read when a member
+  list was broken or the directory bound was hit. Where no seen
+  user can be acted on, an indeterminate census still hands the
+  decision to the legacy host census rather than clearing the slot.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

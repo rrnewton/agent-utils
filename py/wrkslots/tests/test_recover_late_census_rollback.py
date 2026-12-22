@@ -13,6 +13,7 @@ not a new ownerless cleanup and must be accepted.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import stat
@@ -33,6 +34,12 @@ from wrkslots.tests.test_lifecycle import (
     stub_validate_batch_censuses,
     terminate_process,
 )
+
+# Captured before any fixture stubs them, so the holder case can drive
+# the real scoped readers over a cgroup tree the case itself owns.
+_REAL_SCOPED_STATE = wrkslots._scoped_validation_run_cgroup_state
+_REAL_SCOPED_USERS = wrkslots._scoped_cgroup_slot_users
+_REAL_SLICE_STATE = wrkslots._slice_subtree_state
 
 DID_NOT_CLOSE = (
     "same-UID process census did not close: each of 8 process inventories "
@@ -264,18 +271,40 @@ def test_real_holder_late_census_refusal_in_recover_unfences(
     holders: list[subprocess.Popen[str]] = []
     holder = _holder_in(fenced, holders)
     stub_validate_batch_censuses(monkeypatch)
-    _owner_dead(
-        monkeypatch,
-        wrkslots._find_record(wrkslots._load_active(config), "slot01"),
+    record = wrkslots._find_record(wrkslots._load_active(config), "slot01")
+    _owner_dead(monkeypatch, record)
+    # The case owns the owner cgroup it judges. Hosted 50850395178
+    # returned 0 here, because the scoped readers still walked the
+    # runner's own shared cgroup while the fallback census they'd
+    # hand an indeterminate answer to was stubbed empty, and a stray
+    # validate-slot01.slice could have taken the teardown closure
+    # before either ran. Neither is what this case is about. A fake
+    # tree at the record's own cgroup path names pid 1, the shared
+    # scope's neighbour, beside the real holder, so the real state
+    # and member readers run -- the holder's /proc cwd included -- on every host, and an empty
+    # cgroup root leaves the slice honestly absent.
+    assert record.owner is not None
+    cgroup_root = tmp_path / "owner-cgroup"
+    owner_dir = cgroup_root / record.owner.cgroup_path.lstrip("/")
+    owner_dir.mkdir(parents=True)
+    (owner_dir / "cgroup.events").write_text(
+        "populated 1\nfrozen 0\n", encoding="ascii"
     )
+    (owner_dir / "cgroup.procs").write_text(f"1\n{holder.pid}\n", encoding="ascii")
     monkeypatch.setattr(
         wrkslots,
         "_scoped_validation_run_cgroup_state",
-        lambda _record: (
-            "nonempty",
-            holder.pid,
-            "recorded owner cgroup still has living members",
-        ),
+        functools.partial(_REAL_SCOPED_STATE, cgroup_root=cgroup_root),
+    )
+    monkeypatch.setattr(
+        wrkslots,
+        "_scoped_cgroup_slot_users",
+        functools.partial(_REAL_SCOPED_USERS, cgroup_root=cgroup_root),
+    )
+    monkeypatch.setattr(
+        wrkslots,
+        "_slice_subtree_state",
+        functools.partial(_REAL_SLICE_STATE, cgroup_root=tmp_path / "no-cgroups"),
     )
     try:
         rc = _recover(project, "--slot", "slot01")

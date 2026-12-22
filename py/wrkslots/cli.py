@@ -36113,17 +36113,41 @@ def _assert_whole_cgroup2_hierarchy(root: Path) -> None:
 
 
 _CGROUP_CENSUS_DIRECTORY_LIMIT = 512
+_CGROUP_CENSUS_FD_LIMIT = 1024
+
+
+@dataclasses.dataclass(frozen=True)
+class _CgroupMembers:
+    """The members one cgroup enumeration read, and whether it read them whole.
+
+    The same split ``_ScopedCgroupCensus`` makes at the member level,
+    one level down. A member already read stays read however broken
+    a neighbouring directory is, while ``indeterminate`` says the
+    walk didn't show the members it couldn't reach, so no caller may
+    read their absence as an empty cgroup.
+    """
+
+    pids: tuple[int, ...]
+    indeterminate: bool
 
 
 def _cgroup_member_pids(
     cgroup_path: str, *, cgroup_root: Path = Path("/sys/fs/cgroup")
-) -> tuple[int, ...] | None:
+) -> _CgroupMembers | None:
     """Member host PIDs of one cgroup and its descendants, or None.
 
-    None means the census is unavailable (no such cgroup, an unreadable
-    member list, a hierarchy beyond the bound); callers fall back to the
-    legacy host scan and name that fallback (#1300 Phase 2a). A vanished
-    cgroup directory mid-walk simply contributes no members.
+    None stays reserved for an absent cgroup; callers fall back to
+    the legacy host scan and name that fallback (#1300 Phase 2a).
+    Everything the walk couldn't read whole makes a present cgroup's
+    answer indeterminate instead, beside the members it did read: a
+    directory it couldn't list (``os.walk`` skips one without a word
+    unless ``onerror`` says otherwise, and the root itself is no
+    exception, since ``is_dir()`` succeeds without read permission),
+    a child it won't descend, a ``cgroup.procs`` that couldn't be
+    read, decoded or believed, one missing from a directory still
+    present, and the directory bound, which stops the walk rather
+    than discarding it. A directory that genuinely vanished mid-walk
+    simply contributes no members.
     """
 
     root = cgroup_root / cgroup_path.lstrip("/")
@@ -36131,25 +36155,66 @@ def _cgroup_member_pids(
         return None
     members: list[int] = []
     seen: set[int] = set()
+    indeterminate = False
     visited = 0
-    for directory, _children, _files in os.walk(root):
+
+    def unreadable(exc: OSError) -> None:
+        nonlocal indeterminate
+        if not isinstance(exc, FileNotFoundError):
+            indeterminate = True
+
+    for directory, children, _files in os.walk(root, onerror=unreadable):
         visited += 1
         if visited > _CGROUP_CENSUS_DIRECTORY_LIMIT:
-            return None
+            indeterminate = True
+            break
+        # The walk lists a symlinked child but won't descend it, so
+        # its members weren't shown either way.
+        if any((Path(directory) / child).is_symlink() for child in children):
+            indeterminate = True
         try:
             text = (Path(directory) / "cgroup.procs").read_text(encoding="ascii")
         except FileNotFoundError:
+            if Path(directory).is_dir():
+                indeterminate = True
             continue
         except (OSError, UnicodeError):
-            return None
+            indeterminate = True
+            continue
         for line in text.splitlines():
             line = line.strip()
-            if line.isdigit():
+            if not line:
+                continue
+            if not line.isdigit():
+                indeterminate = True
+                continue
+            try:
                 pid = int(line)
-                if pid not in seen:
-                    seen.add(pid)
-                    members.append(pid)
-    return tuple(members)
+            except ValueError:
+                indeterminate = True
+                continue
+            if pid <= 0:
+                indeterminate = True
+            elif pid not in seen:
+                seen.add(pid)
+                members.append(pid)
+    return _CgroupMembers(pids=tuple(members), indeterminate=indeterminate)
+
+
+@dataclasses.dataclass(frozen=True)
+class _ScopedCgroupCensus:
+    """What one scoped cgroup census saw, and whether it saw it whole.
+
+    The two facts travel together because neither answers alone. A
+    holder already seen stays a holder however unreadable its
+    neighbours are, while ``indeterminate`` says the members who
+    weren't shown to use the slot weren't shown not to either, so a
+    caller left with no user it can act on still owes the legacy
+    census.
+    """
+
+    users: tuple[tuple[int, str, str], ...]
+    indeterminate: bool
 
 
 def _scoped_cgroup_slot_users(
@@ -36158,15 +36223,22 @@ def _scoped_cgroup_slot_users(
     *,
     proc_root: Path = Path("/proc"),
     cgroup_root: Path = Path("/sys/fs/cgroup"),
-) -> tuple[tuple[int, str, str], ...] | None:
+) -> _ScopedCgroupCensus | None:
     """Direct users of ``slot_path`` among the recorded owner's cgroup.
 
-    Returns ``(pid, kind, detail)`` per member whose cwd, root, or open
-    descriptor names the slot, ``()`` when the scoped census ran and
-    found none, and None when it could not run (no recorded owner, no
-    readable cgroup, an unreadable member) so the caller falls back to
-    the legacy host census. A member that vanishes mid-check is skipped:
-    a process that exited uses nothing, as everywhere in this census.
+    Returns ``(pid, kind, detail)`` per member whose cwd, root,
+    executable or open descriptor names the slot, beside whether the
+    census is indeterminate: an enumeration that couldn't read the
+    whole cgroup, any member it couldn't read whole, or one whose
+    descriptors ran past ``_CGROUP_CENSUS_FD_LIMIT`` makes it so,
+    even when the links it could read were clean. Positive evidence
+    doesn't wait on that, though, since a shared scope's root-owned
+    neighbour, or a subtree the walk couldn't enter, must not hide a
+    holder standing beside it. None means there's nothing to
+    enumerate (no recorded owner, no such cgroup), and the caller
+    falls back to the legacy host census. A member that vanishes
+    mid-check is skipped: a process that exited uses nothing, as
+    everywhere in this census.
     """
 
     if record is None or record.owner is None:
@@ -36175,17 +36247,17 @@ def _scoped_cgroup_slot_users(
     if members is None:
         return None
     users: list[tuple[int, str, str]] = []
-    for pid in members:
+    indeterminate = members.indeterminate
+    for pid in members.pids:
         pid_dir = proc_root / str(pid)
         links: list[tuple[str, str]] = []
-        unreadable = False
         for kind in ("cwd", "root", "exe"):
             try:
                 links.append((kind, os.readlink(pid_dir / kind)))
             except (FileNotFoundError, ProcessLookupError):
                 pass
             except OSError:
-                unreadable = True
+                indeterminate = True
         fd_dir = pid_dir / "fd"
         try:
             fd_names = os.listdir(fd_dir)
@@ -36193,22 +36265,22 @@ def _scoped_cgroup_slot_users(
             fd_names = []
         except OSError:
             fd_names = []
-            unreadable = True
-        for name in fd_names[:1024]:
+            indeterminate = True
+        if len(fd_names) > _CGROUP_CENSUS_FD_LIMIT:
+            indeterminate = True
+        for name in fd_names[:_CGROUP_CENSUS_FD_LIMIT]:
             try:
                 links.append(("fd", os.readlink(fd_dir / name)))
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError:
-                unreadable = True
-        if not links and unreadable:
-            return None
+                indeterminate = True
         for kind, target in links:
             observed = Path(target.removesuffix(" (deleted)"))
             if observed == slot_path or _path_is_within(observed, slot_path):
                 users.append((pid, kind, target))
                 break
-    return tuple(users)
+    return _ScopedCgroupCensus(users=tuple(users), indeterminate=indeterminate)
 
 
 def _retained_unit_cgroup_members(
@@ -38637,7 +38709,7 @@ def _assert_slot_unused(
             ancestry = _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
             users = [
                 user
-                for user in scoped
+                for user in scoped.users
                 if not (ignore_current_process and user[0] == os.getpid())
                 and user[0] not in ancestry
             ]
@@ -38647,7 +38719,12 @@ def _assert_slot_unused(
                     f"live process {pid} uses slot {slot_path}: {kind}={detail} "
                     "(evidence: cgroup); stop it and retry"
                 )
-            return
+            if not scoped.indeterminate:
+                return
+            # No user here can be acted on, whether none was seen or
+            # exemptions consumed every one, and a census that
+            # didn't read the cgroup whole hasn't cleared the rest,
+            # so the legacy census below still decides.
     while True:
         observation = _observe_slot_use_once(
             slot_path,
@@ -91725,14 +91802,16 @@ def _finish_remove_paths_in_policy(
                         # scope (a session or service), not the batch:
                         # only a member actually using the slot refuses
                         # here; otherwise the census decides as before.
-                        users = _scoped_cgroup_slot_users(
+                        scoped_census = _scoped_cgroup_slot_users(
                             fenced_slot, record
                         )
-                        # An indeterminate member check (cap hit or
-                        # an unreadable member) does not refuse: the
-                        # census decides, exactly as at base.
-                        if users:
-                            user_pid, user_kind, user_detail = users[0]
+                        # A holder the check saw refuses even when a
+                        # neighbour was unreadable or a cap was hit.
+                        # Without one, the census below decides,
+                        # exactly as at base, whether the check ran
+                        # whole or not.
+                        if scoped_census is not None and scoped_census.users:
+                            user_pid, user_kind, user_detail = scoped_census.users[0]
                             raise Refusal(
                                 f"live process {user_pid} remains in "
                                 f"the recorded owner cgroup and uses "
@@ -122593,12 +122672,15 @@ def _scoped_validation_run_cgroup_state(
             "read, so no scoped no-holder decision is possible",
         )
     if owner_state == "nonempty":
+        # cgroup.events has already decided nonempty, so this only
+        # needs a first member to name and a partial enumeration
+        # doesn't weaken it.
         members = _cgroup_member_pids(
             record.owner.cgroup_path, cgroup_root=cgroup_root
         )
         return (
             "nonempty",
-            members[0] if members else None,
+            members.pids[0] if members is not None and members.pids else None,
             f"recorded owner cgroup {record.owner.cgroup_path} still "
             "has living members",
         )
