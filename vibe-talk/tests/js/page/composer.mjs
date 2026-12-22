@@ -6,9 +6,10 @@
 import assert from "node:assert/strict";
 
 import { BOTTOM_SLACK_PX, CSS_CODE, DISCORD_POLL_MS, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, PAGE_IDS, SCRIPT,
-  THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, compose, cssBlock, cssBlockIn,
+  THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, cardRow, compose, cssBlock, cssBlockIn,
   chooseMode, cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
   inTwoColumns, inlineAnchors, json, keyboardMedia, keyboardSaid, litCards, mainMessagesPage,
+  openerOf, pickLabel, storedPin,
   markupHolds, message, nameTranscriptDay, newPage, nodeIn, openReplyOn, openTranscriptDay, pickThread, press, reloadPage, reloadWith,
   reopenedChannel, replyBoxAt,
   replyButton, replyColumnsPage, replyInStream, rowWithId, sentWithoutKey, settingsGroup,
@@ -1829,6 +1830,166 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
     await pick(wide, `thread:${T1}`);
     assert.deepStrictEqual(inlineAnchors(wide), ["discord-log:200"],
       `a thread beside Main didn't keep the reply in Main with Main ${main}`);
+  }
+});
+
+test("`#3359 vibe-talk-mode-popup`: a card, the list's Escape and a place key keep a waiting reply through Pinned clearing", async () => {
+  // The picker guarded its own press, while the ordinary routes ran
+  // the same transition unguarded (`#3359` review). With Pinned
+  // standing behind the Main-off cards, opening a thread from its card
+  // clears the filter on the way, and that redraw put Main in sight
+  // long enough to dock the waiting reply there — the thread then put
+  // it away for good, its box hidden in a thread drawing no such
+  // message. Escape to a thread and a place key through the list's
+  // own way back lost it the same way, while All and Main happened to
+  // draw the message and looked clean. The destinations hold it now.
+  const T1 = "spaces/A/threads/one & two";
+  const T2 = "spaces/A/threads/another";
+  const pinnedList = async (before = "flat", wide = false) => {
+    const page = newPage(new Map([[THREADS_MAIN_STORAGE, "off"]]), SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    page.threadingSupported = true;
+    page.discussAvailable = true;
+    page.threads = data.threads;
+    page.messages = data.messages;
+    page.pinned.set("203", storedPin(data.messages.find((m) => m.id === "203")));
+    page.servePinsRevision = true;
+    page.pinsRevision = 3;
+    nameTranscriptDay(page);
+    await signIn(page);
+    await page.settle();
+    if (before === "thread") await pickThread(page, `thread:${T2}`);
+    else if (before === "main") await pickThread(page, "main");
+    else if (before === "two") {
+      page.wideDesk = true;
+      await press(page, page.el("scroll-area"), "4", { ctrlKey: true });
+    }
+    await page.settle();
+    await press(page, focused(page) || page.el("scroll-area"), "3", { ctrlKey: true });
+    await page.settle();
+    page.wideDesk = true;
+    await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two", "fixture: two columns didn't come up");
+    await replyButton(rowWithId(page, "200")).click();
+    await page.settle();
+    await page.el("reply-text").setValue("waiting words");
+    await pickLabel(page, "pinned");
+    // Narrowing waits as the list; the layout chord goes back to it at
+    // a desk, which is where Escape can find two columns again.
+    if (wide) await press(page, focused(page) || page.el("scroll-area"), "\\", { ctrlKey: true });
+    else await page.setDesk(false);
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "fixture: the list isn't up");
+    assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true,
+      "fixture: Pinned isn't standing behind the cards");
+    assert.deepStrictEqual(inlineAnchors(page), [], "fixture: the reply isn't waiting");
+    return page;
+  };
+  const poll = async (page) => {
+    page.expireTimers(DISCORD_POLL_MS);
+    await page.settle();
+    await page.settle();
+  };
+  const escape = async (page) => {
+    await press(page, focused(page) || page.el("scroll-area"), "Escape");
+    await page.settle();
+  };
+
+  // A card's replies button, narrow and at a desk, and the arrow into
+  // it: the thread draws no 200, so nothing reopens there — poll
+  // included, and the channel's box stands — and the way back through
+  // the list to All gives the reply back with its words.
+  for (const [wide, way] of [[false, "opener"], [true, "opener"], [false, "arrow"]]) {
+    const page = await pinnedList("flat", wide);
+    if (way === "arrow") {
+      cardRow(page, T1).children[0].focus();
+      await press(page, focused(page), "ArrowRight");
+    } else {
+      openerOf(cardRow(page, T1)).focus();
+      await openerOf(cardRow(page, T1)).click();
+    }
+    await page.settle();
+    await page.settle();
+    assert.equal(page.el("thread-select").value, `thread:${T1}`, `fixture: the card's ${way} didn't open its thread`);
+    assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), false, "fixture: Pinned didn't clear en route");
+    await poll(page);
+    assert.deepStrictEqual(inlineAnchors(page), [], `a thread from a card's ${way} reopened a reply it doesn't draw`);
+    assert.equal(page.el("channel-composer").hidden, false,
+      `a reply docked in Main en route hid the thread's box (${way}, wide=${wide})`);
+    await escape(page);
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "fixture: Escape didn't find the list");
+    assert.deepStrictEqual(inlineAnchors(page), [], "the Main-off cards reopened a reply no card draws");
+    await escape(page);
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+      `returning from a card's thread (${way}, wide=${wide}) didn't give the waiting reply All`);
+    assert.equal(page.el("reply-text").value, "waiting words", "the card trip lost the reply's words");
+  }
+
+  // The list's own Escape, to every place it can go. A thread is the
+  // one that lost the reply; All and Main draw 200 and give it back at
+  // once, and two columns keep Pinned standing, so it goes on waiting
+  // until the reader clears the filter themselves.
+  {
+    const page = await pinnedList("thread");
+    await escape(page);
+    assert.equal(page.el("thread-select").value, `thread:${T2}`, "fixture: Escape didn't find the thread");
+    await poll(page);
+    assert.deepStrictEqual(inlineAnchors(page), [], "Escape's thread reopened a reply it doesn't draw");
+    assert.equal(page.el("channel-composer").hidden, false, "a reply docked in Main en route hid the thread's box");
+    await escape(page);
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+      "leaving Escape's thread didn't give the waiting reply All at once");
+    assert.equal(page.el("reply-text").value, "waiting words", "the Escape trip lost the reply's words");
+  }
+  for (const before of ["flat", "main"]) {
+    const page = await pinnedList(before);
+    await escape(page);
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+      `Escape to ${before} didn't give the waiting reply back at once`);
+  }
+  {
+    const page = await pinnedList("two", true);
+    await escape(page);
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two", "fixture: Escape didn't find two columns");
+    assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true, "two columns cleared Pinned");
+    assert.deepStrictEqual(inlineAnchors(page), [], "the reply reopened where Pinned draws no 200");
+    await pickLabel(page, "all");
+    await page.settle();
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+      "clearing Pinned in two columns didn't give the reply Main, so Escape had killed it");
+  }
+
+  // A place key is worse than either, because its preliminary way back
+  // is itself a settled layout: Ctrl+[ from the wide list first went
+  // to All, where clearing Pinned docked the reply, and only then
+  // brought two columns back over it. Navigation holds through the
+  // whole arrival now, so Main asks once it stands beside the cards.
+  {
+    const page = await pinnedList("flat", true);
+    await press(page, focused(page) || page.el("side-scroll"), "[", { ctrlKey: true });
+    await page.settle();
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two",
+      "fixture: the place key didn't find two columns");
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+      "a place key through the list's way back lost the waiting reply");
+    assert.equal(page.el("reply-text").value, "waiting words", "the place key lost the reply's words");
+  }
+
+  // Ctrl+S takes the list's way back too, where the list holds no box
+  // of its own: the thread stands with its box ready to write in, and
+  // the reply is still waiting behind it.
+  {
+    const page = await pinnedList("thread");
+    await press(page, focused(page) || page.el("side-scroll"), "s", { ctrlKey: true });
+    await page.settle();
+    assert.equal(page.el("thread-select").value, `thread:${T2}`, "fixture: Ctrl+S didn't leave the list");
+    assert.deepStrictEqual(inlineAnchors(page), [], "Ctrl+S reopened a reply the thread doesn't draw");
+    assert.equal(focused(page), page.el("channel-compose-text"), "Ctrl+S didn't write in the thread's box");
+    await escape(page);
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+      "the reply Ctrl+S walked past didn't come back in All");
   }
 });
 
