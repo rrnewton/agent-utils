@@ -1349,6 +1349,9 @@ class Driver:
             # is kept: no later frame may open in a layout it did not choose.
             "  localStorage.removeItem('vibe-talk.voice.columns');\n"
             "  localStorage.removeItem('vibe-talk.voice.columns-before');\n"
+            # The fixture configures no model, and that standing now draws a
+            # banner no scene asked about.
+            "  localStorage.setItem('vibe-talk.voice.summarizer-banner-dismissed', 'summaries-off');\n"
             "} catch (e) {}\n"
         )
         # `#58 control-bar`. Where the control bar sits is a stored preference, so it is cleared

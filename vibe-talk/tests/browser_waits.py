@@ -36,6 +36,12 @@ def hot_host_timeouts(target: BrowserContext | Page) -> None:
     default action and navigation timeout, replacing Playwright's 30 s defaults."""
     target.set_default_timeout(HANG_BACKSTOP_MS)
     target.set_default_navigation_timeout(HANG_BACKSTOP_MS)
+    # Fixture servers configure no model, and that standing now draws a
+    # health banner the layout walks never asked about. Dismiss only that
+    # identity before load, as a configured deployment wouldn't show it.
+    target.add_init_script(
+        "localStorage.setItem('vibe-talk.voice.summarizer-banner-dismissed', 'summaries-off');"
+    )
 
 
 def wait_until(page: Page, expression: str, what: str, *, seconds: float = HANG_BACKSTOP_MS / 1000) -> None:
