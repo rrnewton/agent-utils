@@ -62130,10 +62130,24 @@ def test_release_frozen_incomplete_removes_after_salvage(
     if unpushed:
         salvage = release["salvage"]
         assert isinstance(salvage, list) and isinstance(salvage[0], dict)
+        assert salvage[0]["commit"] == target
         bundle = Path(salvage[0]["bundle"])
         assert bundle.is_file() and Path(salvage[0]["receipt"]).is_file()
+        # Restore onto the remote, not the source: the source already
+        # holds this local-only target, so a bundle of the wrong HEAD
+        # would still pass the check below. The remote holds the
+        # target's parent, which also covers a thin bundle's
+        # prerequisites.
         restored = tmp_path / "restored.git"
-        subprocess.run(["git", "clone", "--bare", str(source), str(restored)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(tmp_path / "remote.git"), str(restored)], check=True, capture_output=True)
+        assert subprocess.run(
+            ["git", "--git-dir", str(restored), "cat-file", "-t", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip() == "commit"
+        assert subprocess.run(
+            ["git", "--git-dir", str(restored), "cat-file", "-t", target],
+            capture_output=True,
+        ).returncode != 0
         subprocess.run(["git", "--git-dir", str(restored), "fetch", str(bundle), "refs/heads/wrkslots-salvage/*:refs/heads/wrkslots-salvage/*"], check=True, capture_output=True)
         assert subprocess.run(
             ["git", "--git-dir", str(restored), "cat-file", "-t", target],
