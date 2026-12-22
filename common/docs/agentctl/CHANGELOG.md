@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.2] - 2026-12-22
+
+### Fixed
+
+- A `--` in command position keeps its meaning on the Python floor. The parser drops it only where a command word follows, so an option after it is still refused rather than reopening the globals the separator ended.
+
 ## [0.50.1] - 2026-12-21
 
 ### Fixed

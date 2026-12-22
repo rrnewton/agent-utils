@@ -4214,6 +4214,22 @@ def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
     assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
 
 
+def test_a_separator_in_command_position_ends_the_globals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The Python floor drop can't turn an option into a global again."""
+    project, _elsewhere = _chdir_project(tmp_path, monkeypatch)
+    registry = str(project / ".agentctl")
+
+    code, out, _err = _run_cli(capsys, ["--", "list", "--json", "--registry", registry])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    code, out, _err = _run_cli(capsys, ["--registry", registry, "--", "list", "--json"])
+    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+    # --json isn't a global here. It's where the command belongs, and
+    # every supported interpreter refuses it there.
+    code, out, err = _run_cli(capsys, ["--", "--json", "list"])
+    assert (code, out) == (2, "") and err
+
 def test_adv_chat_keeps_bridge_state_and_the_herdr_bin_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

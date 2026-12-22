@@ -1517,12 +1517,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(routed, int):
         return routed
     arguments, command_index = routed
-    if command_index < len(arguments) and arguments[command_index] == "--":
+    if (command_index + 1 < len(arguments)
+            and arguments[command_index] == "--"
+            and not _option_like(arguments[command_index + 1])):
         # A separator in command position ends the globals, and the
         # parser answers for what follows. Python 3.10's argparse reads
         # the separator itself as the subcommand where newer
-        # interpreters skip it, so drop it here and every supported
-        # interpreter judges the same line.
+        # interpreters skip it, so drop it where a command word
+        # follows. An option after it stays refused, because dropping
+        # the separator there would reopen the globals it ended.
         del arguments[command_index]
     if command_index < len(arguments) and arguments[command_index] == "chat":
         settings = argparse.ArgumentParser(prog="agentctl", add_help=False, allow_abbrev=False)
