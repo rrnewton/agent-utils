@@ -40,6 +40,8 @@ export interface ScreenKeysDependencies<Pane> {
   replyDocked(): boolean;
   /** Whether the keys are in the column the reply is open in. */
   replyKeysHere(): boolean;
+  /** Whether the keys are in the right column (`#277`): Escape acts there, not on the left. */
+  inSide(): boolean;
   /** Put the reply down. */
   closeReply(): void;
   /** Whether the thread list covers the left column. */
@@ -60,6 +62,9 @@ export interface ScreenKeysDependencies<Pane> {
    */
   transcriptsOpen?(): boolean;
   closeTranscripts?(): void;
+  /** Whether a transcript day is open over the index, and its way back there (`#3359`). */
+  transcriptDayOpen?(): boolean;
+  closeTranscriptDay?(): void;
   /** The pane and row the keys act on from `target`. */
   keyContext(target: HTMLElement): KeyPlace<Pane>;
   /** Select `row` of `pane`; `bring` false leaves the scroll where it is. */
@@ -185,9 +190,18 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     if (screens.screen() === "settings") deps.closeSettings();
     else if (screens.screen() === "help") closeHelp();
     // `#3359`: Transcripts stands over the channel's thread, list and reply alike,
-    // so it goes first — Escape must never close a thread the reader can't see.
-    else if (screens.screen() === "main" && deps.transcriptsOpen?.()) {
-      deps.closeTranscripts?.();
+    // so in the left column it goes first — Escape must never close a thread the
+    // reader can't see — and an open day goes back to the index before the view
+    // itself goes. It lives in the left pane, though, so while two columns are
+    // up Escape in the right one keeps doing that column's Back (`#277`). The
+    // thread list is the other way round: Transcripts covers it whole, so the
+    // view on screen is the one Escape takes, whichever column held the keys.
+    // The browser's Back, which has no column, takes Transcripts from anywhere
+    // (`navigation.ts`).
+    else if (screens.screen() === "main" && deps.transcriptsOpen?.()
+      && (!deps.inSide() || deps.threadListOnScreen())) {
+      if (deps.transcriptDayOpen?.()) deps.closeTranscriptDay?.();
+      else deps.closeTranscripts?.();
       deps.settleFocus();
     } else if (replyOnScreen() && deps.replyKeysHere()) deps.closeReply();
     else if (deps.threadListOnScreen()) deps.threadListBack();

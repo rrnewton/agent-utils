@@ -1209,6 +1209,8 @@ const shellNavigation = createPageNavigation({
   closeModePopup: () => documentsSelector.hidePopup(),
   transcriptsOpen: () => transcriptsViewActive,
   closeTranscripts: () => closeTranscripts(),
+  transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
+  closeTranscriptDay: () => transcriptsView.closeDay(),
   closeDocument: () => documentsView.showList(),
   threadListBack: () => threadListBack(),
   leaveThread: () => leaveThread(),
@@ -4300,6 +4302,8 @@ const keyboard = createKeyboardComposition({
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
   closeTranscripts: () => closeTranscripts(),
+  transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
+  closeTranscriptDay: () => transcriptsView.closeDay(),
   cycleReadMode: () => cycleReadMode(),
   readModeSaid: () => READ_MODE_SAID[readModes.mode()],
   searchOpen: () => searchField.open(),
@@ -5464,11 +5468,18 @@ const transcriptsView = createTranscriptsView({
     transcriptPlace = place;
     saveUiState();
   },
+  // `#3359`: a day opening or closing is a history level opening or closing.
+  onLevelChange: () => { scheduleBackSync(); },
 });
 function openTranscripts() {
   transcriptsViewActive = true;
+  // Named on the screen by its one owner (`#2283`): the stylesheet covers the
+  // thread list with this view without a root-anchored `:has()` searching for it.
+  leftEl("screen-main").setAttribute("data-transcripts", "");
   void transcriptsView.open();
-  renderChannelNavigation();
+  // A left-column act wherever the keys were: rendered in the right column, the
+  // navigation pass would redraw that column alone and leave the picker stale.
+  inColumn(columns.main, () => renderChannelNavigation());
   // `#3359`: the mode button says Transcripts however the view was reached — the popup,
   // Ctrl+7, the thread picker, or a search hit.
   documentsSelector.sync();
@@ -5478,8 +5489,9 @@ function openTranscripts() {
 function closeTranscripts() {
   if (!transcriptsViewActive) return;
   transcriptsViewActive = false;
+  leftEl("screen-main").removeAttribute("data-transcripts");
   transcriptsView.close();
-  renderChannelNavigation();
+  inColumn(columns.main, () => renderChannelNavigation());
   documentsSelector.sync();
   scheduleBackSync();
 }

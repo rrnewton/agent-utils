@@ -107,6 +107,8 @@ function makeNavigation(state) {
     closeModePopup: () => { state.modePopup = false; calls.push("closeModePopup"); },
     transcriptsOpen: () => state.transcripts === true,
     closeTranscripts: () => { state.transcripts = false; calls.push("closeTranscripts"); },
+    transcriptDayOpen: () => state.transcriptDay === true,
+    closeTranscriptDay: () => { state.transcriptDay = false; calls.push("closeTranscriptDay"); },
     loadDiscord: async (options) => calls.push(["loadDiscord", options]),
     readSideColumn: async (reason, since) => calls.push(["readSide", reason, since]),
     scheduleDiscordPoll: () => calls.push("schedulePoll"),
@@ -232,7 +234,19 @@ test("`#3359 vibe-talk-mode-popup`: the open mode list is a menu level, and Back
   assert.equal(state.transcripts, false, "the place key didn't leave Transcripts first");
   assert.equal(state.replyDocked, true, "leaving Transcripts closed the reply under it");
   assert.deepStrictEqual(nav.backLevels(), ["thread", "reply"]);
+  // An open day is one level more, as each open document is: the place key and
+  // Back find the index first, and only the next one leaves Transcripts.
   state.transcripts = true;
+  state.transcriptDay = true;
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply", "transcripts", "transcript-day"],
+    "an open day is not a level over the index");
+  assert.equal(nav.placeFromKeyboard(-1), true);
+  assert.equal(state.transcriptDay, false, "the place key skipped the index");
+  assert.equal(state.transcripts, true, "closing the day left Transcripts too");
+  state.transcriptDay = true;
+  nav.closeBackLevel("transcript-day");
+  assert.equal(state.transcriptDay, false);
+  assert.equal(state.transcripts, true, "Back from a day left Transcripts");
   nav.closeBackLevel("transcripts");
   assert.equal(state.transcripts, false);
   assert.deepStrictEqual(calls.filter((call) => call === "leaveThread"), [],
