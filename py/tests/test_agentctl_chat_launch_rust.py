@@ -256,9 +256,18 @@ class Fixture:
         herdr.chmod(0o755)
         self.herdr = herdr
         harness = self.bin_dir / "codex"
+        # The pid file appears by rename, never by redirection: a redirect
+        # creates it empty and fills it after, and every reader here polls
+        # it — the fake herdr's process-info, which the product calls
+        # during launch, turns an empty read into a crashed fake, while
+        # tests that wait on existence then parse whatever they find. A
+        # rename in the same directory means a visible harness.pid always
+        # holds the whole pid, for all of them at once (#3253
+        # hosted-flake-conditions).
         harness.write_text(
             "#!/bin/bash\n"
-            'echo $$ > "$FAKE_HERDR_DIR/harness.pid"\n'
+            'echo $$ > "$FAKE_HERDR_DIR/harness.pid.$$"\n'
+            'mv "$FAKE_HERDR_DIR/harness.pid.$$" "$FAKE_HERDR_DIR/harness.pid"\n'
             'if [ -n "$FAKE_HARNESS_EXIT" ]; then sleep 1; exit "$FAKE_HARNESS_EXIT"; fi\n'
             "exec sleep 600\n"
         )
@@ -1074,11 +1083,11 @@ def test_outer_fixture_sleeps(tmp_path):
     bridges = []
 
     def find_harness():
-        # The harness creates its pid file by redirection and fills it
-        # after, so the content is the premise, never mere existence.
+        # The harness publishes its pid file by rename, so a visible file
+        # already holds the whole pid; only its absence means not yet.
         try:
             pid = int((made.control / "harness.pid").read_text())
-        except (OSError, ValueError):
+        except OSError:
             return False
         harness[:] = [pid]
         return pid > 0
