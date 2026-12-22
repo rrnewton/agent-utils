@@ -206,6 +206,86 @@
       ],
       "type": "object"
     },
+    "CollectedOutput": {
+      "additionalProperties": false,
+      "description": "One declared output a durable store holds, verified at finish (#3344).",
+      "properties": {
+        "bytes": {
+          "description": "File size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "key": {
+          "description": "The store's content key, derived from the sha256.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path relative to that root.",
+          "type": "string"
+        },
+        "required": {
+          "description": "Whether the slot owed this output.",
+          "type": "boolean"
+        },
+        "root": {
+          "description": "Root the output lives under: a checkout name, or the build cache.",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "SHA-256 of the file bytes the store holds.",
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "path",
+        "required",
+        "bytes",
+        "sha256",
+        "key"
+      ],
+      "type": "object"
+    },
+    "CollectedOutputs": {
+      "additionalProperties": false,
+      "description": "The collected-outputs accounting finish records for a slot that\ndeclared outputs (#3344, level 4). Both lists ride in declaration\norder, and both stay empty when the slot declared it produces none.",
+      "properties": {
+        "collected_at": {
+          "description": "When the coordinator collected the outputs.",
+          "type": "string"
+        },
+        "declaration_sha256": {
+          "description": "SHA-256 of the declaration the receipt binds.",
+          "maxLength": 64,
+          "minLength": 64,
+          "type": "string"
+        },
+        "missing": {
+          "description": "Optional outputs that weren't there at collection.",
+          "items": {
+            "$ref": "#/$defs/MissingOutput"
+          },
+          "type": "array"
+        },
+        "outputs": {
+          "description": "Outputs a durable store holds, by root.",
+          "items": {
+            "$ref": "#/$defs/CollectedOutput"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "declaration_sha256",
+        "collected_at",
+        "missing",
+        "outputs"
+      ],
+      "type": "object"
+    },
     "HandoffIgnoredArchive": {
       "additionalProperties": false,
       "description": "The verified tar one checkout's archived ignored files were kept in (#1686).",
@@ -286,6 +366,17 @@
       "additionalProperties": false,
       "description": "The handoff summary embedded in an active record.",
       "properties": {
+        "collected_outputs": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CollectedOutputs"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Collected declared outputs (#3344); present whenever the slot\nhad a declaration, so an empty record still says it declared none."
+        },
         "continuation": {
           "description": "Exact continuation instructions.",
           "type": "string"
@@ -520,6 +611,25 @@
           "type": "string"
         }
       ]
+    },
+    "MissingOutput": {
+      "additionalProperties": false,
+      "description": "One optional declared output that wasn't in the slot at collection (#3344).",
+      "properties": {
+        "path": {
+          "description": "Path relative to that root.",
+          "type": "string"
+        },
+        "root": {
+          "description": "Root the output would have lived under.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "root",
+        "path"
+      ],
+      "type": "object"
     },
     "ProcessIdentity": {
       "additionalProperties": false,

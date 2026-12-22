@@ -7,6 +7,10 @@ No `CHANGELOG-PROTOCOL.md` exists in this repository, and the root
 rule: one line per dated document, with its date and path. Replace this rule if a
 protocol is adopted.
 
+## 2026-12-19
+
+- [Ephemeral agent slots: declared outputs, then teardown](plans/2026-12-19-ephemeral-agent-slots.md) — a slot declares what it owes, a coordinator collects it through a host-store plugin, finish and removal enforce the receipt in both editions, and keeping a finished slot takes a warm timer; no real store or teardown has been touched (#3340 ephemeral-agent-slots).
+
 ## 2026-12-18
 
 - [Governed placement in a disposable HTCondor pool](reports/measurements/2026-12-18-htcondor-placement/REPORT.md) — twelve cases on a busy shared box, from consent and a full foreground band through drift reclaim and freeze beside veto, plus the isolation rerun's negative legs, with the sanitized rerun driver and the limits the run doesn't cross.

@@ -406,6 +406,7 @@ pub(crate) fn register_slot(
     crate::hold_write::report_dead_findings(root, slot)?;
     // The slot and agent must be free on every machine (Python
     // `_assert_agent_and_slot_free`, including the active-slot cap).
+    crate::active_state::assert_slot_name_not_reserved(&cfg, slot, &slot_type)?;
     let ttl = config
         .get("heartbeat_ttl_seconds")
         .and_then(Value::as_i64)

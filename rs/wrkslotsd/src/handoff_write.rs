@@ -933,6 +933,21 @@ pub(crate) fn write_handoff(
             if let Some(object) = bumped.as_object_mut() {
                 object.insert("generation".to_string(), json!(generation + 1));
             }
+            let outputs_carry = crate::outputs::prepare_carry(
+                &cfg.control,
+                &selected,
+                slot,
+                generation,
+                record
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+                generation + 1,
+                record
+                    .get("agent")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default(),
+            )?;
             append_event(
                 &cfg,
                 &selected,
@@ -970,6 +985,7 @@ pub(crate) fn write_handoff(
             }
             let active_path = cfg.control.join(format!("ACTIVE.{selected}.json"));
             atomic_write_json(&active_path, &document)?;
+            outputs_carry.write()?;
             validate_global(root, &cfg)?;
             generation += 1;
             path = sidecar_path(&cfg.control, &selected, slot, generation);

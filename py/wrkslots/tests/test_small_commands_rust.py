@@ -12,15 +12,18 @@ registry before the edition cutover.
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import contextlib
 import io
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from wrkslots import cli as wrkslots_cli
+from wrkslots import warm
 
 from wrkslots.tests.rust_binary import rust_wrkslotsd
 
@@ -341,6 +344,108 @@ def test_retirement_queue_pending_matches_python(tmp_path: Path) -> None:
     assert rust_payload == oracle_payload
 
 
+def _warm_record(root: Path, now: dt.datetime, *, expired: bool = False) -> Path:
+    """One warm sidecar the Python writer wrote (#3343), for both editions.
+
+    The record carries a renewal, because the current-term agreement
+    is the part of the strict reader a loose port would skip.
+    """
+
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    active = json.loads((root / "worktrees" / "ACTIVE.node-a.json").read_text())
+    checkout = active["slots"][0]["checkouts"][0]
+    first = warm.make_term(now - dt.timedelta(hours=2), 3600, "first ask")
+    latest = warm.make_term(
+        now - dt.timedelta(hours=2) if expired else now,
+        3600,
+        "likely follow-up lane",
+    )
+    location = warm.slot_warm(config.control, "node-a", "slot-a", 1)
+    warm.write(
+        location,
+        warm.WarmRecord(
+            machine="node-a",
+            slot="slot-a",
+            generation=1,
+            agent="agent-slot-a",
+            requested_at=first.requested_at,
+            expires_at=latest.expires_at,
+            duration_seconds=latest.duration_seconds,
+            reason=latest.reason,
+            last_used_at=first.requested_at,
+            renewals=(latest,),
+            declaration_sha256="a" * 64,
+            handoff_sha256="b" * 64,
+            handoff_read_sequence=1,
+            checkouts=(
+                warm.WarmCheckout(
+                    name=checkout["name"],
+                    head=checkout["head"],
+                    landed_ref=checkout["landed_ref"],
+                    start_point=checkout["start_point"],
+                ),
+            ),
+        ),
+    )
+    return location.path
+
+
+def test_retirement_queue_warm_deadline_matches_python(tmp_path: Path) -> None:
+    """#3343: both queues block, release, and distrust a warm record alike."""
+
+    rust_root, oracle_root = _pair(tmp_path)
+    _handoff_setup(rust_root, tmp_path / "rust-notes.md")
+    _handoff_setup(oracle_root, tmp_path / "oracle-notes.md")
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+
+    def compare(fmt: str = "human") -> str:
+        _, expected = _run(
+            wrkslots_cli._cmd_retirement_queue,
+            argparse.Namespace(
+                project_root=str(oracle_root), machine=None, format=fmt, wait_lock=0.0
+            ),
+        )
+        result = _rust(rust_root, "retirement-queue", "--format", fmt)
+        assert result.returncode == 0, result.stderr
+        if fmt == "json":
+            rust_payload = json.loads(result.stdout)
+            oracle_payload = json.loads(expected)
+            for payload, root in ((rust_payload, rust_root), (oracle_payload, oracle_root)):
+                for row in payload["pending"]:
+                    row["enqueued_at"] = "T"
+                    if row.get("artifact_path"):
+                        row["artifact_path"] = row["artifact_path"].replace(str(root), "ROOT")
+            assert rust_payload == oracle_payload
+        else:
+            assert result.stdout == expected
+        return result.stdout
+
+    paths = [_warm_record(root, now) for root in (rust_root, oracle_root)]
+    blocked = compare()
+    assert "BLOCKED: node-a/slot-a" in blocked
+    assert (
+        f"reason=slot is warm until {warm.format_timestamp(now + dt.timedelta(hours=1))}: "
+        "likely follow-up lane" in blocked
+    )
+    compare("json")
+
+    # A record nobody can parse blocks in the same words, and a
+    # deadline no request explains is one of those records.
+    for path in paths:
+        document = json.loads(path.read_text())
+        document["expires_at"] = warm.format_timestamp(now + dt.timedelta(days=1))
+        path.write_text(json.dumps(document))
+    assert "slot has an unreadable warm record: the warm record's deadline isn't the one its last renewal set" in compare()
+    for path in paths:
+        path.write_text("{not json")
+    assert "slot has an unreadable warm record: the warm record isn't valid JSON" in compare()
+
+    # Past the deadline the block simply lifts in both editions.
+    for root in (rust_root, oracle_root):
+        _warm_record(root, now, expired=True)
+    assert compare().startswith("pending=1\nPENDING: node-a/slot-a")
+
+
 def _active_normalized(root: Path) -> dict[str, object]:
     doc: dict[str, object] = json.loads((root / "worktrees" / "ACTIVE.node-a.json").read_text())
     for record in doc["slots"]:  # type: ignore[attr-defined]
@@ -553,3 +658,61 @@ def test_register_already_active_refuses(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     assert "already active" in result.stderr
+
+
+def test_outputs_and_warm_are_storage_not_slots(tmp_path: Path) -> None:
+    """The census skips both record trees, and no slot may take a name."""
+
+    root = _fixture(tmp_path / "census")
+    for name in ("outputs", "warm"):
+        (root / "worktrees" / name / "node-a" / "slot-a").mkdir(parents=True)
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(AU_ROOT / "py")
+    documents = []
+    for argv in (
+        [sys.executable, "-m", "wrkslots", "--project-root", str(root), "status"],
+        [str(rust_wrkslotsd()), "status-text", "--root", str(root)],
+    ):
+        result = subprocess.run(
+            [*argv, "--format", "json"],
+            cwd=AU_ROOT, capture_output=True, text=True, check=False,
+            timeout=900, env=env,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        documents.append(json.loads(result.stdout))
+    for document in documents:
+        findings = document["registry_storage_inconsistencies"]
+        assert not [
+            item for item in findings if item.get("slot") in ("outputs", "warm")
+        ], findings
+
+    rust_root, oracle_root = _pair(tmp_path / "reserved")
+    for name in ("outputs", "warm"):
+        with pytest.raises(Exception) as caught:
+            _run(
+                wrkslots_cli._cmd_register,
+                argparse.Namespace(
+                    project_root=str(oracle_root), machine="node-a", slot=name,
+                    slot_type="agent", coordinator_authorized=True,
+                    agent="agent-other", task="do work", purpose="testing",
+                    owner_pid=os.getpid(), coordinator_pid=os.getpid(),
+                    verified_live=True, repo=["repo=../upstream-repo"],
+                    remote=[], remote_url=[], task_scope_unit=None,
+                    task_scope_invocation_id=None, wait_lock=0.0,
+                ),
+            )
+        expected = (
+            f"slot name {name!r} is reserved for wrkslots storage "
+            "in the control directory"
+        )
+        assert expected in str(caught.value)
+        result = _rust(
+            rust_root, "register", name, "--slot-type", "agent",
+            "--coordinator-authorized", "--agent", "agent-other",
+            "--task", "do work", "--purpose", "testing",
+            "--owner-pid", str(os.getpid()),
+            "--coordinator-pid", str(os.getpid()), "--verified-live",
+            "--repo", "repo=../upstream-repo",
+        )
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert expected in result.stderr

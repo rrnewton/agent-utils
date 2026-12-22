@@ -1149,6 +1149,7 @@ fn create_slot_inner(
                 .to_string(),
         );
     }
+    crate::active_state::assert_slot_name_not_reserved(&cfg, slot, slot_type)?;
     for machine in crate::global_state::discover_machines(&cfg.control)? {
         let archive = crate::archive_state::parse_archive(root, Some(&machine))?;
         if let Some(records) = archive.get("records").and_then(Value::as_array) {

@@ -457,7 +457,10 @@ impl Ctx {
 /// `share_submodules`, and the journal shrinker reads the ceiling out of
 /// this document, so the raw values go back in here rather than leaving
 /// every ceiling check silently satisfied.
-fn load_recycle_config(root: Option<&Path>, machine: Option<&str>) -> R<Value> {
+pub(crate) fn load_recycle_config(
+    root: Option<&Path>,
+    machine: Option<&str>,
+) -> std::result::Result<Value, String> {
     let mut config = load_config(root, machine)?;
     let raw = config
         .get("config_path")
@@ -2582,6 +2585,10 @@ fn admission(
     }
     assert_record_paths(&ctx.cfg, record)?;
     let slot_path = assert_slot_contents(&ctx.cfg, record)?;
+    // The output-removal gate (#3344) covers recycle too, because the
+    // clean below deletes the old generation's tree just as surely as
+    // removal does. A preflight hears it as well, while the lane runs.
+    crate::outputs::require_collected(&ctx.cfg, record, "nothing changed")?;
     // No refresh here, where finish asks for one: the caller fetches
     // first, and the no-network guard would refuse the fetch and its
     // ls-remote if this ever asked for one again.
@@ -2591,6 +2598,11 @@ fn admission(
         record,
         &slot_path,
         IgnoredMode::Archive,
+        // No carve-out here (#3344): admission refused uncollected
+        // declared outputs already, and a collected ignored file goes
+        // to recycle's tar like any other ignored file, because the
+        // clean that follows shouldn't have to trust the store alone.
+        None,
         false,
     )?;
     if let Some(nested) = entries
@@ -5940,7 +5952,7 @@ fn recycle_run(
         )));
     }
     let (cfg, selected) = load_cfg(root, machine).map_err(|e| early(Fail::from(e)))?;
-    let config = load_recycle_config(root, machine).map_err(early)?;
+    let config = load_recycle_config(root, machine).map_err(|e| early(Fail::from(e)))?;
     let ctx = Ctx {
         cfg,
         config,
@@ -6360,7 +6372,7 @@ pub(crate) fn recover_recycle(
         assert_only_slot_changed(&before, &global_rows(ctx)?, &slot)?;
         Ok(message)
     };
-    let config = load_recycle_config(root, machine).map_err(|failure| failure.message())?;
+    let config = load_recycle_config(root, machine)?;
     let ctx = Ctx {
         cfg: cfg.clone(),
         config,

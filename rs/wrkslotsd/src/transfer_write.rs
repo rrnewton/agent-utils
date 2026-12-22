@@ -1435,6 +1435,29 @@ pub(crate) fn transfer_owner(
     let successor_scope = recorded_scope_unit
         .as_ref()
         .and_then(|_| successor_task_scope(&successor));
+    // Judged and locked now, published after the active write below:
+    // a malformed declaration refuses the transfer with nothing
+    // changed, and a failed write can't strand records for a
+    // generation that didn't happen.
+    let outputs_carry = if new_generation != generation
+        && record
+            .get("slot_type")
+            .and_then(Value::as_str)
+            .unwrap_or("agent")
+            == "agent"
+    {
+        Some(crate::outputs::prepare_carry(
+            &cfg.control,
+            &selected,
+            slot,
+            generation,
+            &record_agent,
+            new_generation,
+            &target_agent,
+        )?)
+    } else {
+        None
+    };
     let mut transferred = record.clone();
     if let Some(object) = transferred.as_object_mut() {
         object.insert("owner".to_string(), identity_value(&successor));
@@ -1544,6 +1567,9 @@ pub(crate) fn transfer_owner(
     }
     let active_path = cfg.control.join(format!("ACTIVE.{selected}.json"));
     atomic_write_json(&active_path, &document)?;
+    if let Some(carry) = outputs_carry {
+        carry.write()?;
+    }
     let mut result = json!({
         "machine": selected,
         "slot": slot,

@@ -618,6 +618,12 @@ fn handoff_from_obj(value: &Value, label: &str) -> Result<Vec<String>> {
             unknown.push("ignored_summary".to_string());
         }
     }
+    // Collected outputs (#3344) judge strictly, in the observer too:
+    // removal partitions ignored inventories by these triples, so a
+    // malformed field can't ride along as an unknown one.
+    if let Some(collected) = raw.get("collected_outputs") {
+        crate::outputs::validate_collected_outputs(collected, label)?;
+    }
     let recorded_at = as_str(&raw["recorded_at"], &format!("{label}.recorded_at"))?;
     parse_timestamp(recorded_at, &format!("{label}.recorded_at"))?;
     let validation = as_list(&raw["validation"], &format!("{label}.validation"))?;
@@ -1181,6 +1187,25 @@ pub(crate) fn slot_directory(cfg: &Cfg, slot: &str, slot_type: &str) -> Result<P
         cfg.worktrees.clone()
     };
     Ok(base.join(slot))
+}
+
+/// Refuse a slot name wrkslots storage already owns, as Python's
+/// `_assert_agent_and_slot_free` does. The check belongs to the
+/// creation paths rather than `slot_directory`, so a record written
+/// before a name was reserved stays readable; only a new slot whose
+/// directory would sit in the control directory under one of these
+/// names refuses.
+pub(crate) fn assert_slot_name_not_reserved(cfg: &Cfg, slot: &str, slot_type: &str) -> Result<()> {
+    let directory = slot_directory(cfg, slot, slot_type)?;
+    if directory.parent() == Some(cfg.control.as_path())
+        && crate::storage_state::REPRESENTATION_DIRECTORIES.contains(&slot)
+    {
+        return Err(format!(
+            "slot name {} is reserved for wrkslots storage in the control directory",
+            crate::storage_state::py_repr(slot)
+        ));
+    }
+    Ok(())
 }
 
 /// The slot directory one record names (#2698), mirroring Python
