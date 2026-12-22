@@ -77,12 +77,17 @@ impl PidNamespaceWrapper {
     /// `env_fd` is the inherited pipe PID 1 reads the step environment
     /// from; both shells are the same absolute, preflight-resolved bash,
     /// so a step `PATH` shim named `bash` runs on neither side.
-    fn argv(&self, base_cmd: &str, env_fd: i32) -> Vec<String> {
+    fn argv(&self, base_cmd: &str, env_fd: i32, masked: bool) -> Vec<String> {
         let grace = crate::scheduler::REAP_TERM_GRACE.as_secs() + 2;
         vec![
             self.unshare.display().to_string(),
             "--user".to_string(),
-            "--map-current-user".to_string(),
+            if masked {
+                "--map-root-user"
+            } else {
+                "--map-current-user"
+            }
+            .to_string(),
             "--pid".to_string(),
             "--fork".to_string(),
             "--mount-proc".to_string(),
@@ -114,9 +119,9 @@ impl PidNamespaceWrapper {
     /// is the wrapper (unshare parent) host PID: the process-group leader and
     /// tree root, not a namespace PID. No environment value is in the text:
     /// it travels over `env_fd`.
-    pub(crate) fn wrap(&self, base_cmd: &str, env_fd: i32) -> String {
+    pub(crate) fn wrap(&self, base_cmd: &str, env_fd: i32, masked: bool) -> String {
         let quoted: Vec<String> = self
-            .argv(base_cmd, env_fd)
+            .argv(base_cmd, env_fd, masked)
             .iter()
             .map(|a| shell_quote(a))
             .collect();
@@ -401,7 +406,7 @@ fn preflight_with_timeout(
     // the payload needs only bash builtins), null stdin, exact token line.
     let channel =
         StepEnvChannel::new().map_err(|error| format!("unshare probe could not start: {error}"))?;
-    let argv = wrapper.argv(PROBE_PAYLOAD, channel.read_fd());
+    let argv = wrapper.argv(PROBE_PAYLOAD, channel.read_fd(), false);
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -580,6 +585,15 @@ fn read_step_env(env_fd: i32, prefix_name: &str) -> Option<Vec<(OsString, OsStri
     Some(env)
 }
 
+fn valid_job_id(value: &str, uid: bool) -> bool {
+    (1..=10).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && value
+            .parse::<u32>()
+            .map(|n| n != u32::MAX && !(uid && n == 0))
+            .unwrap_or(false)
+}
+
 /// Execute the private PID 1 mode: reap adoptees around one primary command.
 ///
 /// Handlers are installed before the primary spawns. `Command` spawn is used
@@ -651,11 +665,62 @@ pub fn run_pid_namespace_init(args: &[String]) -> i32 {
         eprintln!("pid_namespace_init: step environment pipe was incomplete");
         return 1;
     };
-    let child = match Command::new(&command[0])
-        .args(&command[1..])
-        .env_clear()
-        .envs(step_env)
-        .spawn()
+    if let Some((_, runtime)) = step_env
+        .iter()
+        .find(|(k, _)| k == "DAGRUN_BUS_MASK_RUNTIME")
+    {
+        let identity = [("DAGRUN_BUS_JOB_UID", true), ("DAGRUN_BUS_JOB_GID", false)]
+            .iter()
+            .all(|(name, uid)| {
+                step_env
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .and_then(|(_, v)| v.to_str())
+                    .map(|v| valid_job_id(v, *uid))
+                    .unwrap_or(false)
+            });
+        if !identity {
+            eprintln!("bus-masking-identity");
+            return 1;
+        }
+        let Some(runtime) = runtime.to_str() else {
+            eprintln!("bus-masking-path");
+            return 1;
+        };
+        if let Err(error) = crate::bus_masking::apply_mask(runtime) {
+            eprintln!("{error}");
+            return 1;
+        }
+    }
+    let masked = step_env.iter().any(|(k, _)| k == "DAGRUN_BUS_MASK_RUNTIME");
+    let get = |n: &str| {
+        step_env
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "1000".into())
+    };
+    let inner: Vec<String> = if masked {
+        let mut v = vec![
+            "--user".into(),
+            format!("--map-user={}", get("DAGRUN_BUS_JOB_UID")),
+            format!("--map-group={}", get("DAGRUN_BUS_JOB_GID")),
+            "--".into(),
+        ];
+        v.extend(command.iter().cloned());
+        v
+    } else {
+        command[1..].to_vec()
+    };
+    let child = match Command::new(if masked {
+        "/usr/bin/unshare"
+    } else {
+        &command[0]
+    })
+    .args(&inner)
+    .env_clear()
+    .envs(step_env)
+    .spawn()
     {
         Ok(child) => child,
         Err(error) => {
@@ -743,9 +808,176 @@ mod tests {
     }
 
     #[test]
+    fn bus_job_identity() {
+        for bad in [
+            "",
+            "0",
+            "4294967295",
+            "4294967296",
+            "+1",
+            "1x",
+            "00000000001",
+        ] {
+            assert!(!valid_job_id(bad, true), "{bad}");
+        }
+        for good in ["1", "1000000000", "4294967294", "0000000001"] {
+            assert!(valid_job_id(good, true) && valid_job_id(good, false));
+        }
+        assert!(valid_job_id("0", false));
+        assert!(!valid_job_id("4294967295", false));
+    }
+
+    #[test]
+    fn bus_init_identity_refusal() {
+        if std::env::var_os("BUS_INIT_TEST").is_some() {
+            let fd = std::env::var("BUS_INIT_FD").unwrap();
+            let args: Vec<String> = [
+                "--cancellation-grace-seconds",
+                "7",
+                "--env-fd",
+                &fd,
+                "--prefix-env",
+                "CARGO_BUILD_JOBS",
+                "--",
+                "/bin/true",
+            ]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+            std::process::exit(run_pid_namespace_init(&args));
+        }
+        let probe = Command::new("unshare")
+            .args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--kill-child",
+                "--propagation",
+                "slave",
+                "--",
+                "/bin/true",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let probe = probe.and_then(|mut child| {
+            let out = child.stdout.take().map(spawn_reader);
+            let err = child.stderr.take().map(spawn_reader);
+            let started = Instant::now();
+            let status = loop {
+                match child.try_wait()? {
+                    Some(s) => break s,
+                    None if started.elapsed() >= PROBE_TIMEOUT => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "probe timed out",
+                        ));
+                    }
+                    None => thread::sleep(POLL),
+                }
+            };
+            let bounded = |h: Option<thread::JoinHandle<String>>| {
+                let started = Instant::now();
+                match h {
+                    Some(h)
+                        if {
+                            while !h.is_finished() && started.elapsed() < Duration::from_secs(2) {
+                                thread::sleep(POLL);
+                            }
+                            h.is_finished()
+                        } =>
+                    {
+                        h.join().unwrap_or_default()
+                    }
+                    _ => "<pipe held>".to_string(),
+                }
+            };
+            Ok((status, bounded(out), bounded(err)))
+        });
+        if !matches!(probe, Ok(ref o) if o.0.success()) {
+            eprintln!("SKIP bus_init_identity_refusal: {probe:?}");
+            return;
+        }
+        // Path sentinel: valid identity falls through to path, bad names identity.
+        for (uid, gid, want) in [
+            (Some("1"), Some("4294967295"), "bus-masking-identity\n"),
+            (Some("0"), Some("0"), "bus-masking-identity\n"),
+            (None, Some("0"), "bus-masking-identity\n"),
+            (
+                Some("4294967294"),
+                Some("0"),
+                "bus-masking-path: /run//user\n",
+            ),
+        ] {
+            let channel = StepEnvChannel::new().unwrap();
+            let mut cmd = Command::new("unshare");
+            cmd.args([
+                "--user",
+                "--map-root-user",
+                "--pid",
+                "--fork",
+                "--mount-proc",
+                "--kill-child",
+                "--propagation",
+                "slave",
+                "--",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pid_namespace::tests::bus_init_identity_refusal",
+                "--nocapture",
+            ])
+            .env("BUS_INIT_TEST", "1")
+            .env("BUS_INIT_FD", channel.read_fd().to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            channel.inherit(&mut cmd);
+            let mut child = cmd.spawn().unwrap();
+            let mut env = vec![(
+                OsString::from("DAGRUN_BUS_MASK_RUNTIME"),
+                OsString::from("/run//user"),
+            )];
+            if let Some(uid) = uid {
+                env.push((OsString::from("DAGRUN_BUS_JOB_UID"), OsString::from(uid)));
+            }
+            if let Some(gid) = gid {
+                env.push((OsString::from("DAGRUN_BUS_JOB_GID"), OsString::from(gid)));
+            }
+            channel.deliver(encode_step_env(&env).unwrap());
+            let started = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "init child hung"
+                );
+                thread::sleep(POLL);
+            }
+            let out = child.wait_with_output().unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{uid:?} {gid:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                want,
+                "{uid:?} {gid:?}"
+            );
+        }
+    }
+
+    #[test]
     fn wrapper_argv_and_quoting_are_exact() {
         assert_eq!(
-            wrapper().argv("echo hi", 7),
+            wrapper().argv("echo hi", 11, false),
             vec![
                 "/usr/bin/unshare",
                 "--user",
@@ -762,7 +994,7 @@ mod tests {
                 "--cancellation-grace-seconds",
                 "7",
                 "--env-fd",
-                "7",
+                "11",
                 "--prefix-env",
                 "CARGO_BUILD_JOBS",
                 "--",
@@ -771,7 +1003,18 @@ mod tests {
                 "echo hi",
             ]
         );
-        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7);
+        let mut masked = wrapper().argv("echo hi", 11, false);
+        masked[2] = "--map-root-user".to_string();
+        assert_eq!(wrapper().argv("echo hi", 11, true), masked);
+        assert_eq!(
+            wrapper().wrap("echo hi", 11, true),
+            "exec '/usr/bin/unshare' '--user' '--map-root-user' '--pid' '--fork' '--mount-proc' '--kill-child' '--propagation' 'slave' '--' '/opt/dag run/dagrun' '__pid-namespace-init' '--cancellation-grace-seconds' '7' '--env-fd' '11' '--prefix-env' 'CARGO_BUILD_JOBS' '--' '/bin/bash' '-c' 'echo hi'"
+        );
+        assert_eq!(
+            wrapper().wrap("echo hi", 11, false),
+            "exec '/usr/bin/unshare' '--user' '--map-current-user' '--pid' '--fork' '--mount-proc' '--kill-child' '--propagation' 'slave' '--' '/opt/dag run/dagrun' '__pid-namespace-init' '--cancellation-grace-seconds' '7' '--env-fd' '11' '--prefix-env' 'CARGO_BUILD_JOBS' '--' '/bin/bash' '-c' 'echo hi'"
+        );
+        let wrapped = wrapper().wrap("echo 'hi there'; x=$(y)", 7, false);
         assert!(
             wrapped.starts_with("exec '/usr/bin/unshare' '--user' "),
             "{wrapped}"
