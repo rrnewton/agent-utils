@@ -54,6 +54,19 @@ pub const ENGINE_SCHEMA: &str = "local-ci-hub/run-engine/v1";
 /// spelled as the Python edition spells it.
 pub const RESULT_FILE_ENV: &str = "LOCAL_CI_HUB_RESULT_FILE";
 
+/// Environment variable carrying the classified validation scope
+/// into the validator when `[validate] scope_command` is set.
+pub const SCOPE_ENV: &str = "LOCAL_CI_HUB_SCOPE";
+
+/// Environment variables passed to `[validate] scope_command`.
+pub const COMMIT_ENV: &str = "LOCAL_CI_HUB_COMMIT";
+/// Observed floor commit SHA passed to `[validate] scope_command`.
+pub const FLOOR_SHA_ENV: &str = "LOCAL_CI_HUB_FLOOR_SHA";
+/// Configured landing branch passed to `[validate] scope_command`.
+pub const BRANCH_ENV: &str = "LOCAL_CI_HUB_BRANCH";
+/// Requested cell name passed to `[validate] scope_command`.
+pub const CELL_ENV: &str = "LOCAL_CI_HUB_CELL";
+
 /// Environment naming the inherited life-lock fd number for a
 /// detached supervisor (internal; set only by `run start`
 /// when it spawns its supervisor).
@@ -4004,6 +4017,33 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
             log,
         )?));
     }
+    if project.mem_available_floor_bytes > 0 || project.max_loadavg_1m.is_some() {
+        let mem_avail = if project.mem_available_floor_bytes > 0 {
+            Some(crate::host_limits::mem_available_bytes())
+        } else {
+            None
+        };
+        let load_1m = if project.max_loadavg_1m.is_some() {
+            crate::host_limits::loadavg_1m()
+        } else {
+            None
+        };
+        if let Some(reason) = crate::host_limits::host_headroom_refusal(
+            project.mem_available_floor_bytes,
+            project.max_loadavg_1m,
+            mem_avail,
+            load_1m,
+        ) {
+            return Ok(AdmitOutcome::Finished(no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::Refused,
+                reason,
+                None,
+                log,
+            )?));
+        }
+    }
     // Floor observation, under the lock: prove the target
     // contains the observed tip.
     let floor_sha = match git(
@@ -4344,6 +4384,51 @@ fn supervise_admitted(
             log,
         );
     }
+    let classified_scope =
+        match classify_scope(project, &checkout, &target, &floor_sha, &handle.cell) {
+            Ok(scope) => scope,
+            Err(_) => {
+                handle.cleanup = retire_clone_known_dead(&layout, &run_id, &checkout);
+                return no_row_finish(
+                    &layout,
+                    &mut handle,
+                    RunState::CouldNotRun,
+                    "scope-classification-failed",
+                    Some(checkout),
+                    log,
+                );
+            }
+        };
+    let resolved_command = match resolve_scoped_command(project, classified_scope.as_deref()) {
+        Ok(cmd) => cmd,
+        Err(_) => {
+            handle.cleanup = retire_clone_known_dead(&layout, &run_id, &checkout);
+            return no_row_finish(
+                &layout,
+                &mut handle,
+                RunState::CouldNotRun,
+                "scope-classification-failed",
+                Some(checkout),
+                log,
+            );
+        }
+    };
+    if let Some(scope) = &classified_scope {
+        let _ = set_sidecar_field(
+            &layout,
+            &run_id,
+            &mut sidecar,
+            "scope",
+            serde_json::json!(scope),
+        );
+        let _ = set_sidecar_field(
+            &layout,
+            &run_id,
+            &mut sidecar,
+            "command",
+            serde_json::json!(&resolved_command),
+        );
+    }
     // Supervise: own process group, streamed log, sanitized env.
     // A stale result file under this id can never be inherited:
     // the validator starts from absence.
@@ -4363,10 +4448,10 @@ fn supervise_admitted(
             );
         }
     };
-    let mut command = Command::new(&project.validate_command[0]);
+    let mut command = Command::new(&resolved_command[0]);
     clear_git_env(&mut command);
     command
-        .args(&project.validate_command[1..])
+        .args(&resolved_command[1..])
         .current_dir(&checkout)
         .env(RESULT_FILE_ENV, &result_file)
         .env_remove(SUPERVISOR_LIFE_FD_ENV)
@@ -4376,6 +4461,9 @@ fn supervise_admitted(
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(log_err))
         .process_group(0);
+    if let Some(scope) = &classified_scope {
+        command.env(SCOPE_ENV, scope);
+    }
     // The validator (and only the validator) inherits the
     // life-lock fd: CLOEXEC is cleared in its pre_exec, after
     // fork, so no git child or daemon spawned earlier by this
@@ -4909,6 +4997,91 @@ pub fn doctor(project: &ProjectConfig) -> (serde_json::Value, bool) {
         },
     });
     (report, ok)
+}
+
+/// Parse stdout from `[validate] scope_command`: either a single
+/// non-empty scope token (no whitespace) or a JSON object with a
+/// non-empty string `"scope"` field.
+pub fn parse_scope_output(stdout: &str) -> Result<String, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("scope_command produced empty output".to_owned());
+    }
+    let scope = if trimmed.starts_with('{') {
+        let value: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("scope_command produced invalid JSON: {e}"))?;
+        let Some(raw) = value.get("scope").and_then(serde_json::Value::as_str) else {
+            return Err("scope_command JSON must contain a string \"scope\" field".to_owned());
+        };
+        raw.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    if scope.is_empty() || scope.chars().any(char::is_whitespace) {
+        return Err(format!("scope_command produced invalid scope {scope:?}"));
+    }
+    Ok(scope)
+}
+
+/// Resolve the validator command argv for an optional classified
+/// scope. When `scope_commands` is configured and non-empty, an
+/// unknown scope fails closed.
+pub fn resolve_scoped_command(
+    project: &ProjectConfig,
+    scope: Option<&str>,
+) -> Result<Vec<String>, String> {
+    match scope {
+        None => Ok(project.validate_command.clone()),
+        Some(name) => {
+            if project.scope_commands.is_empty() {
+                Ok(project.validate_command.clone())
+            } else if let Some(cmd) = project.scope_commands.get(name) {
+                Ok(cmd.clone())
+            } else {
+                Err(format!(
+                    "classified scope {name:?} is not configured in [validate] scope_commands"
+                ))
+            }
+        }
+    }
+}
+
+fn classify_scope(
+    project: &ProjectConfig,
+    checkout: &Path,
+    target: &str,
+    floor_sha: &str,
+    cell: &str,
+) -> Result<Option<String>, String> {
+    let Some(argv) = &project.scope_command else {
+        return Ok(None);
+    };
+    if argv.is_empty() {
+        return Err("empty [validate] scope_command".to_owned());
+    }
+    let mut cmd = Command::new(&argv[0]);
+    clear_git_env(&mut cmd);
+    let output = cmd
+        .args(&argv[1..])
+        .current_dir(checkout)
+        .env(COMMIT_ENV, target)
+        .env(FLOOR_SHA_ENV, floor_sha)
+        .env(BRANCH_ENV, &project.validate_branch)
+        .env(CELL_ENV, cell)
+        .env_remove(SUPERVISOR_LIFE_FD_ENV)
+        .env_remove(SUPERVISOR_READY_FD_ENV)
+        .env_remove(SUPERVISOR_EXE_ENV)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("scope_command spawn failed: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "scope_command exited with status {:?}",
+            output.status.code()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_scope_output(&stdout).map(Some)
 }
 
 /// Re-prove one row's floor evidence against a repository: the
@@ -6370,5 +6543,58 @@ mod tests {
             report.reason
         );
         let _ = std::fs::remove_file(&blocker);
+    }
+
+    #[test]
+    fn parse_scope_output_handles_plain_json_and_errors() {
+        assert_eq!(parse_scope_output("engine\n").unwrap(), "engine");
+        assert_eq!(
+            parse_scope_output("  {\"scope\": \"regular\", \"reason\": \"web\"}  \n").unwrap(),
+            "regular"
+        );
+        assert!(parse_scope_output("").is_err());
+        assert!(parse_scope_output("   \n").is_err());
+        assert!(parse_scope_output("two words").is_err());
+        assert!(parse_scope_output("{\"scope\": \"\"}").is_err());
+        assert!(parse_scope_output("{\"tier\": \"engine\"}").is_err());
+        assert!(parse_scope_output("{not-json").is_err());
+    }
+
+    #[test]
+    fn resolve_scoped_command_selects_override_and_fails_closed() {
+        let base = ProjectConfig::from_toml(
+            "[validate]\ncommand = [\"make\", \"validate\"]\n",
+            Path::new("/proj"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_scoped_command(&base, None).unwrap(),
+            vec!["make", "validate"]
+        );
+        // Without scope_commands, any classified scope keeps the base command.
+        assert_eq!(
+            resolve_scoped_command(&base, Some("engine")).unwrap(),
+            vec!["make", "validate"]
+        );
+
+        let scoped = ProjectConfig::from_toml(
+            "[validate]\ncommand = [\"make\", \"validate\"]\n\
+             [validate.scope_commands]\n\
+             engine = [\"make\", \"validate-engine\"]\n\
+             regular = [\"make\", \"validate\"]\n",
+            Path::new("/proj"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_scoped_command(&scoped, Some("engine")).unwrap(),
+            vec!["make", "validate-engine"]
+        );
+        assert_eq!(
+            resolve_scoped_command(&scoped, Some("regular")).unwrap(),
+            vec!["make", "validate"]
+        );
+        let err = resolve_scoped_command(&scoped, Some("unknown"))
+            .expect_err("unknown scope must fail closed");
+        assert!(err.contains("unknown"), "{err}");
     }
 }

@@ -14,7 +14,7 @@
 //! file's directory), exactly as the Python loader resolves them.
 
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Built-in default project name.
@@ -53,8 +53,13 @@ struct ValidateSection {
     remote: Option<String>,
     fetch_floor: Option<bool>,
     disk_floor_bytes: Option<u64>,
+    mem_available_floor_bytes: Option<u64>,
+    max_loadavg_1m: Option<f64>,
     cleanup_pending_max: Option<u32>,
     child_deadline_seconds: Option<u64>,
+    scope_command: Option<Vec<String>>,
+    #[serde(default)]
+    scope_commands: BTreeMap<String, Vec<String>>,
 }
 
 /// Raw `[ledger.location]` table.
@@ -211,12 +216,24 @@ pub struct ProjectConfig {
     /// `[validate] disk_floor_bytes`: free bytes the state
     /// filesystem must hold for a run to be admitted (0 disables).
     pub disk_floor_bytes: u64,
+    /// `[validate] mem_available_floor_bytes`: available host RAM
+    /// in bytes required for a run to be admitted (0 disables).
+    pub mem_available_floor_bytes: u64,
+    /// `[validate] max_loadavg_1m`: optional 1-minute host load
+    /// average ceiling above which admission refuses (`None` disables).
+    pub max_loadavg_1m: Option<f64>,
     /// `[validate] cleanup_pending_max`: journaled cleanup debt
     /// beyond which admission refuses (absent means unbounded).
     pub cleanup_pending_max: Option<u32>,
     /// `[validate] child_deadline_seconds`: validator deadline whose
     /// expiry is could-not-run, never a failure (0/absent: none).
     pub child_deadline_seconds: u64,
+    /// `[validate] scope_command`: optional argv run in the
+    /// materialized checkout to classify the validation scope.
+    pub scope_command: Option<Vec<String>>,
+    /// `[validate] scope_commands`: optional map from classified
+    /// scope name to validator command argv override.
+    pub scope_commands: BTreeMap<String, Vec<String>>,
     /// Resolved `[ledger.location] path`/`repo_path`: the checkout or
     /// directory holding the ledger shards.
     pub ledger_dir: PathBuf,
@@ -368,6 +385,31 @@ impl ProjectConfig {
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
+        }
+        if let Some(max_load) = raw.validate.max_loadavg_1m {
+            if !max_load.is_finite() || max_load <= 0.0 {
+                return Err(
+                    "project config [validate] max_loadavg_1m must be a finite positive number"
+                        .to_owned(),
+                );
+            }
+        }
+        if let Some(cmd) = &raw.validate.scope_command {
+            if cmd.is_empty() {
+                return Err("project config [validate] scope_command must not be empty".to_owned());
+            }
+        }
+        for (scope, cmd) in &raw.validate.scope_commands {
+            if scope.trim().is_empty() {
+                return Err(
+                    "project config [validate] scope_commands key must not be empty".to_owned(),
+                );
+            }
+            if cmd.is_empty() {
+                return Err(format!(
+                    "project config [validate] scope_commands.{scope} must not be empty"
+                ));
+            }
         }
         let provider = raw.remote.provider.unwrap_or_else(|| "none".to_owned());
         if provider == "none" && qualifying.iter().any(|q| q == "remote-pass") {
@@ -531,8 +573,12 @@ impl ProjectConfig {
             validate_remote: raw.validate.remote.clone(),
             fetch_floor: raw.validate.fetch_floor.unwrap_or(true),
             disk_floor_bytes: raw.validate.disk_floor_bytes.unwrap_or(0),
+            mem_available_floor_bytes: raw.validate.mem_available_floor_bytes.unwrap_or(0),
+            max_loadavg_1m: raw.validate.max_loadavg_1m,
             cleanup_pending_max: raw.validate.cleanup_pending_max,
             child_deadline_seconds: raw.validate.child_deadline_seconds.unwrap_or(0),
+            scope_command: raw.validate.scope_command,
+            scope_commands: raw.validate.scope_commands,
             ledger_dir: resolve(&root, &ledger_raw),
             ledger_dir_explicit,
             team: raw.ledger.team.unwrap_or_else(|| DEFAULT_TEAM.to_owned()),

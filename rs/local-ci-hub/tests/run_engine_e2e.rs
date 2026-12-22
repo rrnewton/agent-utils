@@ -3380,3 +3380,97 @@ fn sweep_leaves_recorded_live_validator_and_real_start_alone() {
     assert!(handle_text(&fx, "run-real-live").contains("\"passed\""));
     let _ = std::fs::remove_dir_all(&fx.base);
 }
+
+#[test]
+fn admission_refuses_when_mem_available_floor_exceeds_host_ram() {
+    let fx = fixture("memfloor");
+    let cfg = std::fs::read_to_string(&fx.config).expect("config");
+    let updated = cfg.replace(
+        "disk_floor_bytes = 0\n",
+        "disk_floor_bytes = 0\nmem_available_floor_bytes = 1152921504606846976\n",
+    );
+    std::fs::write(&fx.config, updated).expect("rewrite config");
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-memfloor",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("admission-mem-floor"),
+        "expected admission-mem-floor, got: {}",
+        stdout(&out)
+    );
+    assert!(handle_text(&fx, "run-memfloor").contains("\"refused\""));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn scope_command_dispatches_scoped_validator_and_fails_closed_on_unknown() {
+    let fx = fixture("scope");
+    let cfg = std::fs::read_to_string(&fx.config).expect("config");
+    let updated = cfg.replace(
+        "child_deadline_seconds = 0\n",
+        "child_deadline_seconds = 0\n\
+         scope_command = [\"sh\", \"-c\", \"printf '%s\\n' \\\"$TOY_SCOPE\\\"\"]\n\
+         [validate.scope_commands]\n\
+         fast = [\"sh\", \"validate.sh\"]\n",
+    );
+    std::fs::write(&fx.config, updated).expect("rewrite config");
+
+    let ok = hub_env(
+        &fx,
+        "pass",
+        &[("TOY_SCOPE", "{\"scope\": \"fast\"}")],
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-scope-fast",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    assert!(handle_text(&fx, "run-scope-fast").contains("\"passed\""));
+    assert!(
+        sidecar_text(&fx, "run-scope-fast").contains("\"scope\": \"fast\""),
+        "{}",
+        sidecar_text(&fx, "run-scope-fast")
+    );
+
+    let unknown = hub_env(
+        &fx,
+        "pass",
+        &[("TOY_SCOPE", "bogus")],
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-scope-unknown",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(unknown.status.code(), Some(75), "{}", stdout(&unknown));
+    assert!(
+        stdout(&unknown).contains("scope-classification-failed"),
+        "expected scope-classification-failed, got: {}",
+        stdout(&unknown)
+    );
+    assert!(handle_text(&fx, "run-scope-unknown").contains("\"could-not-run\""));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
