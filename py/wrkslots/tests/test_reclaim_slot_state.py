@@ -62,7 +62,11 @@ def test_remove_reclaims_state_home_and_bundles_unpushed_git(
 
 
 def _slow_census(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
-    """Make the state home's /proc census take ``seconds`` longer (#1188)."""
+    """Make the state home's /proc census take ``seconds`` longer (#1188).
+
+    Longer on the wall clock only: a sleep burns no CPU, so this can't
+    spend the item's CPU work budget (#2219).
+    """
 
     census = wrkslots_cli._stray_live_uses
 
@@ -71,6 +75,37 @@ def _slow_census(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
         return census(path)
 
     monkeypatch.setattr(wrkslots_cli, "_stray_live_uses", slow)
+
+
+def _census_burning_cpu(
+    monkeypatch: pytest.MonkeyPatch, home: Path, cpu_seconds: float
+) -> list[Path]:
+    """Charge ``cpu_seconds`` to the item budget at the home's census.
+
+    The budget's clock is the injectable seam #2219 left for exactly
+    this (``_process_cpu_seconds``), and it reads zero until the real
+    census of ``home`` has run, so nothing else in the removal can
+    spend the budget first and host speed can't decide the verdict.
+    The wall clock stays real, because bounded commands and scans
+    poll it while they wait. Returns a list holding the home once its
+    census has been charged, so a removal that skips the home can't
+    pass by refusing for some other reason.
+    """
+
+    census = wrkslots_cli._stray_live_uses
+    cpu = [0.0]
+    charged: list[Path] = []
+    monkeypatch.setattr(wrkslots_cli, "_process_cpu_seconds", lambda: cpu[0])
+
+    def burning(path: Path) -> list[str]:
+        uses = census(path)
+        if path == home and not charged:
+            charged.append(path)
+            cpu[0] += cpu_seconds
+        return uses
+
+    monkeypatch.setattr(wrkslots_cli, "_stray_live_uses", burning)
+    return charged
 
 
 def _home_user(home: Path) -> subprocess.Popen[bytes]:
@@ -103,20 +138,38 @@ def test_remove_refuses_when_a_process_uses_the_state_home(
 def test_remove_refuses_when_a_slow_census_spends_the_lock_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # #1188: the budget still applies when set. The state-home census,
-    # slowed past the item budget, spends it, and default remove refuses
+    # #1188: the budget still applies when set. The state-home census
+    # spends more than the item budget, and default remove refuses
     # with the budget message, keeping the slot and its state home -- the
-    # failure the gate host showed.
+    # failure the gate host showed. Since #2219 that budget counts CPU
+    # time, so the census has to burn CPU rather than sleep: the old
+    # 1.5 s sleep against a 1 s budget refused only where the rest of
+    # the removal happened to burn that second itself, and a hosted
+    # runner with plain git and a small /proc removed the slot instead.
+    # The production scale stays, because a live child's real CPU is
+    # sampled beside the injected clock and no git child burns 60 s.
     if wrkslots_cli._lsof_executable() is None:
         pytest.skip("the item budget applies only where lsof is available")
-    root = _fixture(tmp_path / "case")
-    home = _home(root)
-    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_ITEM_SECONDS", 1.0)
-    _slow_census(monkeypatch, 1.5)
+    # The root arrives through a symlinked ancestor on purpose:
+    # _discover_root accepts that spelling and resolves it, so production
+    # censuses the canonical home and the wrapper has to compare against
+    # that spelling. Pinned pytest resolves tmp_path itself, so the link
+    # has to live inside it for the case to prove anything.
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    root = _fixture(link / "case")
+    home = _home(root).resolve()
+    monkeypatch.setattr(wrkslots_cli, "_AGENT_REMOVE_BATCH_ITEM_SECONDS", 60.0)
+    charged = _census_burning_cpu(monkeypatch, home, 90.0)
     with pytest.raises(wrkslots_cli.Refusal) as refused:
         _python_remove(root, budget_seconds=None)
+    assert charged == [home]
     message = str(refused.value)
-    assert "used its 1-second CPU work budget for work before deletion" in message
+    assert "used its 60-second CPU work budget for work before deletion" in message
+    assert "(CPU 90.0 seconds," in message
+    assert "hang backstop" not in message
     assert "'wrkslots remove --no-lock-budget'" in message
     assert home.exists()
     assert (root / "worktrees" / "slot-a" / "repo").is_dir()
