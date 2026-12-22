@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-22T11:18:54+00:00
-updated_at: 2026-12-22T14:20:00+00:00
+updated_at: 2026-12-22T15:04:44+00:00
 ---
 
 # Description
@@ -109,7 +109,12 @@ comes back to the left one first, as choosing a layout always did, and
 the jumps of the lists shown are decided again on return. Search
 leaves Settings and Help standing over sign-in for the same reason it
 refuses covered cards, since closing either screen goes back to
-nothing to search. One boundary
+nothing to search, and Go to message and Ctrl+S keep that same guard
+rather than closing a screen for a jump or a box that isn't there.
+Search also judges a resize behind the screen by the layout the return
+will decide, at the width the stylesheet names now, since nothing
+decides a layout off the main screen and the layout up is the one the
+visit began with. One boundary
 remains a follow-up rather than a guess here, and #3360
 transcripts-shared-controls owns it: the shared read-mode and search
 controls still stand over Transcripts in every layout, although their
@@ -171,7 +176,13 @@ toggle semantics were rewritten to the popup contract instead.
   left column names in both directions — All narrowed, the cards
   widened from the list with a deselected thread held — the jumps
   shown are decided again, and the search chord leaves Settings and
-  Help standing over sign-in.
+  Help standing over sign-in. That chord judges the resize itself in
+  both directions — narrowed beside a day it leaves Settings standing,
+  widened from the covered list it searches the cards coming back —
+  and Go to message and Ctrl+S leave both screens standing over
+  sign-in too. An empty right thread leaves Main's Unread chip up, on
+  its scroll and on the Settings return, and its jump doesn't name a
+  draft standing in the left column.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

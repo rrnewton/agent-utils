@@ -5429,6 +5429,16 @@ test("`#277 reply-in-column` with `#269 approval-card-inline` and `#467 inline-s
   assert.ok(held && outgoingRetry(held), "the reply that did not go is not where it was written");
   assert.equal(label.textContent, "Draft to send", "a reply drawn where the reader is took the jump from the draft below");
   assert.equal(page.el("jump-newest").getAttribute("aria-label"), "Jump to the draft waiting to be sent");
+  // `#3359`: the card is the left column's, so the right thread's jump
+  // doesn't name it. Up that thread, its own jump keeps its count instead.
+  const side = page.el("side-scroll");
+  side.scrollTop = 0;
+  await side.dispatch("scroll");
+  await page.settle();
+  assert.equal(page.el("side-jump-newest").hidden, false, "fixture: the right thread offers no jump");
+  assert.notEqual(page.el("side-jump-newest-label").textContent, "Draft to send",
+    "the right thread's jump named a draft standing in the left column");
+  assert.equal(label.textContent, "Draft to send", "the side pass took Main's draft jump away");
 });
 
 // `#269 approval-card-inline` x `#280 scroll-stability`. On the channel the card is the list's tentative

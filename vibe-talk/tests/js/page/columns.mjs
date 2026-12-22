@@ -212,6 +212,10 @@ test("`#229 desktop-two-column`: the layout button is a toggle in the bar, offer
   assert.match(cssBlockIn(TWO_COLUMN_QUERY, '#screen-main[data-columns="two"]'),
     /grid-template-columns:\s*minmax\(260px, var\(--two-column-split, 50%\)\) minmax\(260px, 1fr\)/,
     "the two columns are not the split the reader dragged the separator to (#1186)");
+  // `#3359`: off the main screen both are hidden, so a key judging a resize
+  // on the way back asks the stylesheet's word on the root instead.
+  assert.match(cssBlockIn(TWO_COLUMN_QUERY, ":root"), /--two-columns-fit:\s*1/);
+  assert.doesNotMatch(cssWithoutIn(CSS_CODE, TWO_COLUMN_QUERY), /--two-columns-fit/);
   // ...and it is the stylesheet's to say, never a query the script reads.
   // `#1845 vibe-talk-appearance-setting`: Appearance alone asks the system its colour scheme.
   assert.doesNotMatch(PAGE_CODE.replaceAll('matchMedia("(prefers-color-scheme: dark)")', ""), /matchMedia|innerWidth|outerWidth|screen\.width/);

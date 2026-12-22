@@ -1035,6 +1035,16 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
     "the Go to message chord did not leave Settings for the box");
   screen = "signin";
   assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true], "the Go to message chord was not taken on sign-in");
+  // `#3359`: and Settings or Help over sign-in stays standing for it, as for the search.
+  beforeSettings = "signin";
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
+    "Go to message left Settings over sign-in, or closed its pop-out on the way");
+  state.menus = [];
+  screen = "help";
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true], "Go to message left Help over sign-in");
+  beforeSettings = "main";
   screen = "main";
   state.menus = ["menu:goto", "menu:pace"];
   assert.deepStrictEqual(run(() => keys.onEscape({}, {})), [true, "closed menu:goto"],
@@ -1166,13 +1176,14 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
   const chip = node("chip", { parentNode: nodes["side-tools"] });
   const leftChip = node("left-chip", { parentNode: nodes["scroll-tools"] });
   let gone = false;
-  const state = { screen: "main", view: "discord", reply: false, channel: true, threadList: false, transcripts: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
+  const state = { screen: "main", before: "main", view: "discord", reply: false, channel: true, threadList: false, transcripts: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
   const keys = createWriteKeys({
     byId: (id) => (state.side && id === "channel-compose-text" ? sideBox : nodes[id]),
     leftById: (id) => nodes[id],
     screen: () => state.screen,
+    beforeSettings: () => state.before,
     view: () => state.view,
-    closeSettings: () => { log.push("close settings"); state.screen = "main"; },
+    closeSettings: () => { log.push("close settings"); state.screen = state.before; },
     replyOnScreen: () => state.reply,
     channelOnScreen: () => state.channel,
     threadListOnScreen: () => state.threadList,
@@ -1221,6 +1232,14 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
     state.threadList = true;
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "close settings", "thread list back", "in main", "focus channel-compose-text quietly"],
       "Ctrl+S from Help over the thread list did not leave both for the box");
+    // `#3359`: over sign-in there's no box to leave either screen for.
+    state.before = "signin";
+    state.screen = "settings";
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], "Ctrl+S left Settings over sign-in");
+    state.screen = "help";
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], "Ctrl+S left Help over sign-in");
+    state.before = "main";
+    state.screen = "main";
     state.threadList = true;
     state.mainRows = true;
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus channel-compose-text quietly"], "the thread list with Main channel's box was left");

@@ -3965,6 +3965,44 @@ test("`#3359 vibe-talk-mode-popup`: a key from nowhere is the column used last, 
   assert.equal(two.el("search-field").hidden, false, "Ctrl+/ in Settings didn't search the right thread");
   assert.equal(two.el("transcripts-view").hidden, false, "searching from Settings took Transcripts away");
 
+  // A resize behind Settings, which decides no layout until the screen
+  // closes: the chord has to judge the layout closing it will show, not the
+  // one the visit began with. Narrowed, the right thread beside the day is
+  // gone and Transcripts stands alone, so Settings stays; widened from the
+  // covered list with two columns waiting, the cards come back beside it
+  // and the chord searches them.
+  const narrowed = await tallPage();
+  await rightThread(narrowed);
+  await press(narrowed, narrowed.el("scroll-area"), ",", { ctrlKey: true });
+  assert.deepStrictEqual(screenUp(narrowed), ["screen-settings"], "fixture: Settings didn't open over the day's thread");
+  await narrowed.setDesk(false);
+  await press(narrowed, focused(narrowed), "/", { ctrlKey: true });
+  assert.deepStrictEqual(screenUp(narrowed), ["screen-settings"],
+    "Ctrl+/ closed Settings for a right thread the narrower window had taken away");
+  assert.equal(narrowed.el("search-field").hidden, true, "Ctrl+/ searched Transcripts standing alone");
+  await narrowed.setDesk(true);
+  await press(narrowed, focused(narrowed), "/", { ctrlKey: true });
+  assert.deepStrictEqual(screenUp(narrowed), ["screen-main"], "Ctrl+/ stayed in Settings once the thread fit again");
+  assert.equal(narrowed.el("search-field").hidden, false, "Ctrl+/ didn't search the thread that fit again");
+
+  const widened = await tallPage();
+  await press(widened, widened.el("scroll-area"), "3", { ctrlKey: true });
+  await widened.settle();
+  await press(widened, widened.el("side-scroll"), "4", { ctrlKey: true });
+  await widened.settle();
+  assert.equal(layoutOf(widened), "list", "fixture: two columns chosen narrow didn't wait as the list");
+  await chooseMode(widened, "transcripts");
+  await widened.settle();
+  await press(widened, widened.el("scroll-area"), ",", { ctrlKey: true });
+  assert.deepStrictEqual(screenUp(widened), ["screen-settings"], "fixture: Settings didn't open over the covered list");
+  await press(widened, focused(widened), "/", { ctrlKey: true });
+  assert.deepStrictEqual(screenUp(widened), ["screen-settings"], "fixture: the covered cards answered the chord");
+  await widened.setDesk(true);
+  await press(widened, focused(widened), "/", { ctrlKey: true });
+  assert.deepStrictEqual(screenUp(widened), ["screen-main"],
+    "Ctrl+/ refused the cards a wider window was about to show beside Transcripts");
+  assert.equal(widened.el("search-field").hidden, false, "Ctrl+/ didn't search the cards that came back");
+
   // Escape in a day, with a card lit beside it: the index first, the card still
   // lit, and the cards' own Escape the one that puts it out.
   const day = await tallPage();
