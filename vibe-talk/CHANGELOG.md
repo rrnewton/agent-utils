@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.16.0 — 2026-12-22
+
+A space at the edge of a search asks for a word boundary on that side, so ` fused` finds "fused" without every "refused", and a trailing space drops longer words that merely start with the term. A space just inside a phrase's quotes does the same wherever the phrase stands; internal spaces, field values and plain substring matching didn't change. Loaded rows, the server's copy, full-text Documents search, highlighting and the search commands all read the one rule, where before the parser trimmed those spaces away and there was no way to ask. (#3364 search-spaces)
+
 ## 0.15.0 — 2026-12-22
 
 Consecutive replies to one message share one bridge: a spine down the gutter with a branch into each reply, a rounded end, and one head that meets the parent where the run stands under it and leaves diagonally where it doesn't. Every row keeps its own button, so any branch still jumps to the parent and two taps still gather. A lone reply's arrow also takes the gutter it was given, its shaft well out from the box instead of leaving more than half the gutter empty. (#3363 vibe-talk-reply-bridges)

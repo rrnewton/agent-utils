@@ -147,8 +147,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Option<Op
             other => words.push(other.to_owned()),
         }
     }
-    options.query = words.join(" ").trim().to_owned();
-    if options.query.is_empty() {
+    // `#3364 search-spaces`: a quoted argument's edge spaces ask for word boundaries,
+    // so the query isn't trimmed; spaces alone are still no query.
+    options.query = words.join(" ");
+    if options.query.trim().is_empty() {
         anyhow::bail!("a query is required\n\n{USAGE}");
     }
     Ok(Some(options))
@@ -165,7 +167,20 @@ fn folded_query(options: &Options) -> anyhow::Result<String> {
     };
     let day = since_day(since)
         .with_context(|| format!("--since {since:?} is not a date this command can read"))?;
-    Ok(format!("{} after:{day}", options.query))
+    // `#3364`: the date goes inside the query's edge spaces, or a trailing space the
+    // reader typed would turn into an internal one and lose its boundary.
+    let lead = if options.query.starts_with(crate::search_query::is_space) {
+        " "
+    } else {
+        ""
+    };
+    let trail = if options.query.ends_with(crate::search_query::is_space) {
+        " "
+    } else {
+        ""
+    };
+    let core = options.query.trim_matches(crate::search_query::is_space);
+    Ok(format!("{lead}{core} after:{day}{trail}"))
 }
 
 /// The ET calendar day `--since` names, as `YYYY-MM-DD`.
@@ -802,6 +817,20 @@ mod tests {
         );
         options.since = None;
         assert_eq!(folded_query(&options).expect("plain"), "deploy");
+        // `#3364`: edge spaces survive the parse and stay at the edges under --since.
+        let options = parse([
+            "--since".to_owned(),
+            "2026-10-30".to_owned(),
+            " fused ".to_owned(),
+        ])
+        .expect("parses")
+        .expect("no --help");
+        assert_eq!(options.query, " fused ");
+        assert_eq!(
+            folded_query(&options).expect("folds"),
+            " fused after:2026-10-30 "
+        );
+        assert!(parse(["   ".to_owned()]).is_err());
     }
 
     #[test]

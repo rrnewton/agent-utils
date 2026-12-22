@@ -400,7 +400,10 @@ pub fn tool_manifest_with_services(
         ToolDescriptor {
             name: "search",
             description: "Search the messages this server holds, in the search language (terms, \
-                          phrases, from:/in:/before:/after:/has:), newest first, and return the \
+                          phrases, from:/in:/before:/after:/has:; terms match substrings, and a \
+                          space at the edge of the search or just inside a phrase\'s quotes asks \
+                          for a word boundary on that side, so \" fused\" excludes refused), newest \
+                          first, and return the \
                           hits with their permalinks. USE THIS to find where something was \
                           discussed or to link prior messages: it searches the server's own copy \
                           of every channel (or one channel with channel_id), further back than a \
