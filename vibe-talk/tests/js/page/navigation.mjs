@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { chooseMode, cycleView, brokenModule, ALIAS_NOTICE, CHANNEL, CSS_CODE, DISCORD_POLL_MS, HTML, HTML_CODE, MESSAGE_CACHE_KEY,
   OTHER_CHANNEL, PAGE_CODE, SCRIPT, SCRIPT_CODE, SPACE_A, SPACE_B, TEAM_A, TEAM_B, TOKEN_STORAGE_KEY,
-  UI_STATE_KEY, assertCurrent, assistantSays, atBottomOf, backFacts, backlog, beforeOf,
+  UI_STATE_KEY, assertCurrent, assistantSays, atBottomOf, backFacts, backlog, beforeOf, bookmarkRow,
   brokenScript, browsingPage, cardsUp, changeChannelTo, channelBoxCode, channelReads, channelRow,
   chooseService, conversation, cssBlock, delayedReply, deliver, doneButton, errorResponse,
   focusName, focused, forwardTimeline, freshness, gate, holdCountsRead, json, jumpSaysArrived,
@@ -3677,6 +3677,164 @@ test("`#3359 vibe-talk-mode-popup` x `#277`: Escape in the right column does tha
   assert.equal(layoutOf(list), null, "the next Back didn't leave the thread list");
   assert.equal(list.el("thread-select").value, "flat");
   assert.deepStrictEqual(backFacts(list), { depth: 0, tag: "top" });
+});
+
+test("`#3359 vibe-talk-mode-popup`: the keys no pane owns don't reach the channel Transcripts covers, and the right column beside it keeps its own", async () => {
+  // The panes were only half the keyboard. ←, Escape's thread strip, b, ; and
+  // :, h, the filters and / ask the channel directly, so each used to act on
+  // rows Transcripts had hidden — ← even left the hidden thread and moved
+  // its history. The guard is by the column an act changes, never a blanket
+  // Transcripts check: in two columns the right thread keeps ;, h, / and ←.
+  // The bookmark, the strip and the search bar's filters are the left
+  // column's whichever side pressed them, though, so b and Shift+P/L/M from
+  // the right must not reach back into the covered column either.
+  const coveredPage = async () => {
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    data.messages[0].content = `${longMessage("main")} https://example.com/main`;
+    data.messages[1].content = longMessage("first root");
+    data.messages[2].content = `${longMessage("first answer")} https://example.com/answer`;
+    data.messages[3].content = longMessage("second root");
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    page.messages = data.messages;
+    await signIn(page);
+    await page.settle();
+    return page;
+  };
+  const foldedIn = (page, id) => page.el(id).children
+    .filter((li) => li.getAttribute("data-collapsed") === "true").length;
+  const channelState = (page) => ({
+    strip: page.el("discord-log").getAttribute("data-focus-thread"),
+    markHidden: page.el("thread-focus-mark").hidden,
+    bookmark: page.el("discord-log").children.filter((li) => li.hasAttribute("data-bookmark"))
+      .map((li) => `${li.getAttribute("data-id")}:${li.getAttribute("data-bookmark")}`),
+    bookmarkChip: page.el("jump-bookmark").hidden,
+    selected: ["discord-log", "side-log", "side-cards"].flatMap((id) => page.el(id).children
+      .filter((li) => li.hasAttribute("data-selected")).map((li) => `${id}:${li.getAttribute("data-id")}`)),
+    scroll: page.el("scroll-area").scrollTop,
+    sideScroll: page.el("side-scroll").scrollTop,
+    folded: foldedIn(page, "discord-log"),
+    sideFolded: foldedIn(page, "side-log"),
+    readMode: page.el("todo-filter").getAttribute("data-read-mode"),
+    searchHidden: page.el("search-field").hidden,
+    pinned: page.el("pane-discord").hasAttribute("data-pinned-only"),
+    links: page.el("links-filter").getAttribute("aria-pressed"),
+    author: page.el("author-filter").getAttribute("data-author"),
+    transcripts: page.el("transcripts-view").hidden,
+    picker: page.el("thread-select").value,
+    history: backFacts(page),
+    focus: focused(page) ? (focused(page).id || focused(page).getAttribute("data-id")) : null,
+    status: page.el("status").textContent,
+  });
+  const nonPaneKeys = [
+    ["b", {}], [";", {}], [":", {}], [";", { ctrlKey: true }], ["h", {}],
+    ["P", { shiftKey: true }], ["L", { shiftKey: true }], ["M", { shiftKey: true }],
+    ["/", {}], ["/", { ctrlKey: true }],
+  ];
+
+  // One column, in All, with every act given something real to change first:
+  // a thread selected by its strip, a bookmark line, and long messages.
+  const page = await coveredPage();
+  await press(page, rowWithId(page, "202"), "t");
+  await bookmarkRow(page, "201");
+  await page.settle();
+  assert.equal(channelState(page).strip, page.threads[0].id, "fixture: t selected no thread");
+  assert.deepStrictEqual(channelState(page).bookmark, ["201:above"], "fixture: the bookmark item set no bookmark");
+  assert.ok(channelState(page).folded > 0, "fixture: no long message stands folded");
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  page.el("scroll-area").focus();
+  const covered = channelState(page);
+  assert.equal(covered.markHidden, true, "the thread-selected mark stands over Transcripts");
+  assert.equal(covered.bookmarkChip, true, "the bookmark chip offers a jump into the hidden channel");
+  for (const [key, fields] of nonPaneKeys) {
+    await press(page, page.el("scroll-area"), key, fields);
+    assert.deepStrictEqual(channelState(page), covered,
+      `${JSON.stringify(fields)} ${key} acted on the channel Transcripts covers`);
+  }
+  // Escape is Transcripts', not the invisible strip's, and the strip and its
+  // mark are still there when the view goes.
+  await press(page, page.el("scroll-area"), "Escape");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, true, "Escape cleared the strip and left Transcripts up");
+  assert.equal(channelState(page).strip, page.threads[0].id, "Escape let go of a thread nobody could see");
+  assert.equal(channelState(page).markHidden, false, "the mark didn't come back with All");
+
+  // A hidden thread is the sharpest case, since ← used to leave it and move
+  // the history with it. Out of Transcripts, the same key works again.
+  const thread = await coveredPage();
+  await openFirstThread(thread);
+  await chooseMode(thread, "transcripts");
+  await thread.settle();
+  thread.el("scroll-area").focus();
+  const hiddenThread = channelState(thread);
+  assert.deepStrictEqual(hiddenThread.history, { depth: 2, tag: "transcripts" });
+  await press(thread, thread.el("scroll-area"), "ArrowLeft");
+  assert.deepStrictEqual(channelState(thread), hiddenThread, "← left a thread Transcripts covers");
+  assert.equal(thread.el("thread-heading").hidden, false, "← took the hidden thread's heading away");
+  await press(thread, thread.el("scroll-area"), "Escape");
+  await thread.settle();
+  assert.equal(thread.el("transcripts-view").hidden, true);
+  await press(thread, thread.el("scroll-area"), "ArrowLeft");
+  await thread.settle();
+  assert.equal(thread.el("thread-heading").hidden, true, "← didn't leave the thread once it was in sight");
+
+  // Two columns: Transcripts on the left, a thread entered from its card on
+  // the right, and a bookmark in Main for b to jump to if it can.
+  const two = await coveredPage();
+  await bookmarkRow(two, "201");
+  await twoColumns(two);
+  const card = two.el("side-cards").children.find((li) => li.hasAttribute("data-card"));
+  assert.ok(card, "fixture: two columns drew no card");
+  await openerOf(card).click();
+  await two.settle();
+  assert.equal(cardsUp(two), false, "fixture: the card didn't open its thread on the right");
+  assert.ok(foldedIn(two, "side-log") > 0, "fixture: the right thread has no folded long message");
+  await chooseMode(two, "transcripts");
+  await two.settle();
+  assert.equal(layoutOf(two), "two", "fixture: Transcripts took two columns away");
+  // From the left, the shared keys are still Transcripts' to refuse, even
+  // though a channel is in sight beside it.
+  two.el("scroll-area").focus();
+  const beside = channelState(two);
+  for (const [key, fields] of nonPaneKeys) {
+    await press(two, two.el("scroll-area"), key, fields);
+    assert.deepStrictEqual(channelState(two), beside,
+      `${JSON.stringify(fields)} ${key} from Transcripts acted beside it`);
+  }
+  // From the right, the left column's own acts stay refused: b recurses into
+  // Main and the filters live in its bar, so the key's column can't excuse
+  // what the act would change.
+  two.el("side-scroll").focus();
+  const right = channelState(two);
+  for (const [key, fields] of [["b", {}], ["P", { shiftKey: true }], ["L", { shiftKey: true }], ["M", { shiftKey: true }]]) {
+    await press(two, two.el("side-scroll"), key, fields);
+    assert.deepStrictEqual(channelState(two), right,
+      `${JSON.stringify(fields)} ${key} from the right reached the covered left column`);
+  }
+  // What the right column owns, or shares, still works there. ; folds only
+  // its list, : steps it back, h cycles the one read mode both columns read
+  // under, and / opens the one search bar, which marks the right thread too.
+  await press(two, two.el("side-scroll"), ";");
+  assert.equal(foldedIn(two, "side-log"), 0, "; in the right column didn't expand its thread");
+  assert.equal(foldedIn(two, "discord-log"), right.folded, "; in the right column expanded the covered left one");
+  await press(two, two.el("side-scroll"), ":");
+  assert.ok(foldedIn(two, "side-log") > 0, ": in the right column didn't collapse its thread again");
+  await press(two, two.el("side-scroll"), "h");
+  assert.notEqual(channelState(two).readMode, right.readMode, "h in the right column cycled nothing");
+  await press(two, two.el("side-scroll"), "/");
+  assert.equal(two.el("search-field").hidden, false, "/ in the right column opened no search");
+  assert.equal(focused(two), two.el("search-field"), "the search didn't take the keys from the right column");
+  await press(two, two.el("search-field"), "Escape");
+  await two.settle();
+  assert.equal(two.el("search-field").hidden, true, "Escape didn't close the search the right column opened");
+  assert.equal(two.el("transcripts-view").hidden, false, "closing that search took Transcripts with it");
+  // And ← is the right column's way back to its cards, Transcripts standing.
+  await press(two, two.el("side-scroll"), "ArrowLeft");
+  await two.settle();
+  assert.ok(cardsUp(two), "← in the right column didn't go back to its cards");
+  assert.equal(two.el("transcripts-view").hidden, false, "← in the right column closed Transcripts");
 });
 
 /** The thread list, a thread opened from its first card, and the gesture three times, on `script`. */

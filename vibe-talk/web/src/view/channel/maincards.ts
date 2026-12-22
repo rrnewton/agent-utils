@@ -240,9 +240,10 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
    * `#3359`: Transcripts over the list is the otherwise that matters here. Main's rows stay among
    * the covered cards, since they're the list the reader comes back to, but the box and its receipts
    * come back to the left column, so Transcripts has the channel's box at its foot whether Main
-   * channel is on or not and Ctrl+S has somewhere in sight to go. Opening and closing the view run
-   * this through `keepingCardPlace`, so a reader at the cards' foot isn't left above it by the box
-   * going and coming back.
+   * channel is on or not and Ctrl+S has somewhere in sight to go. The place in the cards is
+   * kept here, and only when the box actually moves: a reader at the cards' foot isn't left
+   * above it by the box going and coming back, while opening or closing the view beside two
+   * columns doesn't snap cards within the bottom slack to their foot for no change at all.
    */
   function placeMainCard(): void {
     const box = deps.leftById("channel-composer");
@@ -252,10 +253,14 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
     const receipts = deps.leftById("outgoing-log");
     const wanted = mainRowsChoice.on() && deps.threadListInSight() && deps.sideMode() === "list";
     const there = box.parentNode === list;
-    if (wanted && !there) list.append(receipts, box);
-    else if (!wanted && there) {
-      deps.leftById("pane-discord").insertBefore(box, deps.leftById("column-reply"));
-      deps.leftById("pane-discord").insertBefore(receipts, box);
+    if (wanted !== there) {
+      deps.keepingCardPlace(() => {
+        if (wanted) list.append(receipts, box);
+        else {
+          deps.leftById("pane-discord").insertBefore(box, deps.leftById("column-reply"));
+          deps.leftById("pane-discord").insertBefore(receipts, box);
+        }
+      });
     }
     if (box.hasAttribute("data-main-card") !== wanted) box.toggleAttribute("data-main-card", wanted);
   }

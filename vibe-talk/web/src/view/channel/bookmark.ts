@@ -164,6 +164,8 @@ export interface ReadingBookmarkDependencies {
   seekMessage(id: string, land: () => boolean, miss: () => boolean): Promise<void>;
   guardQuietly<T>(fn: () => T): (...args: unknown[]) => Promise<unknown>;
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   keyContext(target: unknown): { row: HTMLElement | null };
   rowForAct(target: unknown): { pane: unknown; row: HTMLElement | null; took: boolean };
   drawnBy(): boolean;
@@ -364,7 +366,7 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
     const chip = leftEl("jump-bookmark");
     let direction: "up" | "down" | null = null;
     const anchor = bookmarkAnchor();
-    if (deps.screen() === "main" && deps.view() === "discord" && anchor && bookmarkListRefusal(anchor) === "" &&
+    if (deps.screen() === "main" && deps.view() === "discord" && deps.channelInSight() && anchor && bookmarkListRefusal(anchor) === "" &&
         !bookmarksOffScreen()) {
       const target = bookmarkDrawn.main;
       if (!target) {
@@ -430,6 +432,10 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
       return;
     }
     if (deps.side()) return deps.inColumn(deps.mainColumn(), jumpToBookmark);
+    // `#3359`: the jump always lands in Main, whichever column pressed it, so it asks whether
+    // Main is in sight after coming back to it. From the right beside Transcripts it does
+    // nothing, rather than scrolling and selecting in a column nobody can see.
+    if (!deps.channelInSight()) return;
     deps.readerActed();
     const anchor = bookmarkAnchor();
     if (!anchor) {
@@ -451,7 +457,7 @@ export function createReadingBookmark(deps: ReadingBookmarkDependencies): Readin
       return true;
     }
     if (deps.side()) return deps.inColumn(deps.mainColumn(), bookmarkJumpFromKeyboard);
-    if (!deps.channelOnScreen()) return false;
+    if (!deps.channelOnScreen() || !deps.channelInSight()) return false;
     deps.guardQuietly(jumpToBookmark)();
     return true;
   }
