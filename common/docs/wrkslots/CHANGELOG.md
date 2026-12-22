@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-22
+
+### Added
+
+- `configuration.eden_precreated_redirections` names top-level
+  checkout paths that create adds as bind redirections in every new
+  Eden slot (#3365 eden-precreated-redirections). Create adds each
+  path the clone didn't already redirect through the slot's own
+  `--config-dir`, then the existing retargeting puts it on storage
+  the slot owns, so a build tool can't leave its output on host
+  scratch outside the slot's record and teardown. A clone-time
+  redirection of another kind, a failed or unlisted add, and a fresh
+  list that doesn't carry the clone-time redirections whole all roll
+  the create back. Both editions validate the key the same way,
+  while Eden creation stays with Python. This buys custody rather
+  than a hard cap: ordinary files spend a configured slot quota,
+  while a btrfs subvolume inside the target gets its own unlimited
+  qgroup under simple quotas, so it's bounded only by the image,
+  can give neighbouring slots ENOSPC, and is removed with the slot
+  rather than capped per slot. Plain-directory slots and `buck-out`
+  on its scratch root have no slot quota to spend.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

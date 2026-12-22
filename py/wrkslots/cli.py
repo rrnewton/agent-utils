@@ -735,6 +735,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "eden_mount_protocol",
         "eden_hand_unit_patterns",
         "eden_probe_slice",
+        "eden_precreated_redirections",
         "validate_root",
         "layout",
         "cache_globs",
@@ -900,6 +901,19 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "the host namespace during restart-slot-daemons (a slice unit name such as "
         "app.slice). Absent means the user manager's default slice. List the key in "
         "ignorable_keys so an older wrkslots ignores it instead of refusing."
+    ),
+    "eden_precreated_redirections": (
+        "Top-level checkout paths create adds as bind redirections in every new Eden "
+        "slot (#3365 eden-precreated-redirections), before it retargets redirections "
+        "onto storage the slot owns (buck-out on its scratch buck-out root where a build "
+        "cache root exists, everything else inside the slot). A path the clone already "
+        "redirects as a bind keeps that redirection; another kind refuses. Use it for a "
+        "tool that would otherwise add its own redirection during a build, since the "
+        "daemon derives that target under host scratch, outside the slot and its "
+        "teardown. Slot storage isn't a hard cap: ordinary files spend a configured "
+        "slot quota, while a btrfs subvolume inside the target isn't capped per slot. "
+        "Absent or empty adds none. List the key in ignorable_keys so an older wrkslots "
+        "ignores it instead of refusing."
     ),
     "validate_root": (
         "Absolute directory holding every validation slot, at "
@@ -1937,6 +1951,10 @@ class Config:
     #: Slice for the host-namespace probe service (#2758). None (key
     #: absent) means the user manager's default slice.
     eden_probe_slice: str | None = None
+    #: Top-level paths create adds as bind redirections in a new Eden
+    #: slot, so the clone-time retargeting puts their targets on
+    #: storage the slot owns. Empty (key absent) adds none.
+    eden_precreated_redirections: tuple[str, ...] = ()
     #: Root holding every validation slot (#2698); None (key absent)
     #: means ``<managed worktrees root>/validate``, the historical
     #: behaviour. When set, validation checkouts are stored and
@@ -6050,6 +6068,47 @@ def _validate_eden_probe_slice(raw: object) -> str:
     return value
 
 
+_EDEN_PRECREATED_REDIRECTION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+#: Most redirections create adds to one Eden slot: each costs one
+#: daemon add and the same retargeting every clone-time redirection
+#: takes, so the configured list stays a list of build directories
+#: rather than a second checkout layout.
+MAX_EDEN_PRECREATED_REDIRECTIONS = 16
+
+
+def _validate_eden_precreated_redirections(raw: object) -> tuple[str, ...]:
+    """Configured bind redirections for a new Eden slot.
+
+    Each entry is one top-level checkout path. Anything nested,
+    dotted or duplicated refuses at load: the retargeting puts a
+    non-buck-out target at ``<slot>/<path>-target``, and a dotted
+    name could name the checkout's own Eden or source-control state.
+    """
+
+    items = _as_list(raw, "configuration.eden_precreated_redirections")
+    if len(items) > MAX_EDEN_PRECREATED_REDIRECTIONS:
+        raise StateError(
+            "configuration.eden_precreated_redirections allows at most "
+            f"{MAX_EDEN_PRECREATED_REDIRECTIONS} paths, got {len(items)}"
+        )
+    paths: list[str] = []
+    for item in items:
+        value = _as_str(item, "configuration.eden_precreated_redirections entry")
+        if not _EDEN_PRECREATED_REDIRECTION.fullmatch(value):
+            raise StateError(
+                "configuration.eden_precreated_redirections entries must be "
+                f"top-level checkout paths: {value!r}"
+            )
+        if value in paths:
+            raise StateError(
+                "configuration.eden_precreated_redirections must not "
+                f"contain duplicates: {value!r}"
+            )
+        paths.append(value)
+    return tuple(paths)
+
+
 #: First wrkslots version that understands ``validate_root`` (#2698).
 #: A configuration that sets the key must also require this version, so
 #: an older reader refuses by version at load instead of bricking on
@@ -6921,6 +6980,13 @@ def _config_from_raw(
             None
             if raw.get("eden_probe_slice") is None
             else _validate_eden_probe_slice(raw["eden_probe_slice"])
+        ),
+        eden_precreated_redirections=(
+            ()
+            if raw.get("eden_precreated_redirections") is None
+            else _validate_eden_precreated_redirections(
+                raw["eden_precreated_redirections"]
+            )
         ),
         validate_root=validate_root,
         layout=layout,
@@ -62833,6 +62899,85 @@ def _provision_eden_slot(
         info, redirections = eden.provision_checkout(
             _eden_runner, str(config_dir), backing, str(mount), requested_rev
         )
+        # A tool that adds its own bind redirection during a build
+        # gets a target the daemon derives under host scratch, where
+        # no slot record or teardown reaches it (#3365
+        # eden-precreated-redirections). Adding a configured path
+        # here, through this slot's own --config-dir, puts it on the
+        # daemon's list before the loop below, so the one retargeting
+        # mechanism handles it exactly as it handles a clone-time
+        # redirection. Slot storage isn't a hard cap on everything a
+        # tool writes there, though: ordinary files spend the slot
+        # subvolume's quota only where one is configured, and a
+        # btrfs subvolume inside the target escapes that quota
+        # completely under simple quotas (see reservations.py).
+        # --strict refuses to cover a directory the checkout already
+        # holds. A path the clone already redirects as a bind keeps
+        # that redirection, while another kind refuses, because the
+        # project asked for a bind and the tool's later add can't be
+        # promised an "already configured" over a symlink.
+        clone_time = {item.repo_path: item for item in redirections}
+        for path in config.eden_precreated_redirections:
+            existing = clone_time.get(path)
+            if existing is not None and existing.kind != "bind":
+                raise Refusal(
+                    f"precreated redirection {path} is already a "
+                    f"{existing.kind} redirection at clone time, not a "
+                    "bind; remove it from "
+                    "configuration.eden_precreated_redirections if that "
+                    "form is what the project wants"
+                )
+        missing = tuple(
+            path
+            for path in config.eden_precreated_redirections
+            if path not in clone_time
+        )
+        for path in missing:
+            rc, _out, stderr = _eden_runner(
+                ["eden", "--config-dir", str(config_dir), "redirect", "add",
+                 "--mount", str(mount), "--strict", path, "bind"]
+            )
+            if rc != 0:
+                raise Refusal(
+                    f"precreated redirection {path} could not be added: "
+                    f"{stderr.strip()}"
+                )
+        if missing:
+            rc, stdout, stderr = _eden_runner(
+                ["eden", "--config-dir", str(config_dir), "redirect", "list",
+                 "--mount", str(mount), "--json"]
+            )
+            if rc != 0:
+                raise Refusal(
+                    f"eden redirect list failed after precreating "
+                    f"{', '.join(missing)}: {stderr.strip()}"
+                )
+            redirections = eden.parse_redirections(stdout)
+            listed = {item.repo_path: item for item in redirections}
+            # The fresh list replaces the clone-time one below, so it
+            # has to carry that list whole and unchanged. A clone-time
+            # redirection it dropped or moved would skip retargeting
+            # and leave its live target on host scratch, unrecorded,
+            # while create reported success, and a duplicated path
+            # makes the recorded form ambiguous. An extra path is
+            # fine: the loop retargets it like any other.
+            if len(listed) != len(redirections) or any(
+                listed.get(path) != item for path, item in clone_time.items()
+            ):
+                raise Refusal(
+                    "the daemon's redirection list after precreating "
+                    f"{', '.join(missing)} doesn't carry the clone-time "
+                    "redirections whole and unchanged; refusing rather "
+                    "than leaving a target to the daemon's host scratch"
+                )
+            for path in missing:
+                if path not in listed or listed[path].kind != "bind":
+                    raise Refusal(
+                        f"precreated redirection {path} is not a bind "
+                        "redirection on the daemon's list after the add; "
+                        "refusing rather than leaving its target to the "
+                        "daemon's host scratch"
+                    )
         redirection_forms: dict[str, dict[str, str]] = {}
         for item in redirections:
             if eden.is_inside(item.target, str(slot_path)):
