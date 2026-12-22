@@ -950,10 +950,11 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   let screen = "main";
   let helpReturn = "main";
   const state = { search: false, docked: false, keysHere: true, side: false, transcripts: false, day: false, threadList: false, channel: true, view: "all", cards: false,
-    menus: [], rowMenu: false, litCard: false, allFocus: false, composer: null, place: { pane: null, row: null } };
+    menus: [], rowMenu: false, litCard: false, allFocus: false, composer: null, place: { pane: null, row: null },
+    major: "discord", searchInSight: true };
   const field = { focus: () => log.push("field focus"), select: () => log.push("field select") };
   const keys = createScreenKeys({
-    screens: { screen: () => screen, helpReturn: () => helpReturn, setHelpReturn: (to) => { helpReturn = to; } },
+    screens: { screen: () => screen, helpReturn: () => helpReturn, setHelpReturn: (to) => { helpReturn = to; }, view: () => state.major },
     showScreen: (name) => { log.push(`show ${name}`); screen = name; },
     closeSettings: () => { log.push("close settings"); screen = "main"; },
     showHelp: (entry) => { log.push(`help ${entry}`); screen = "help"; },
@@ -971,6 +972,7 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
     threadListOnScreen: () => state.threadList,
     threadListBack: () => log.push("thread list back"),
     channelOnScreen: () => state.channel,
+    searchInSight: () => state.searchInSight,
     selectionView: () => state.view,
     sideShowsCards: () => state.cards,
     leaveThread: () => log.push("thread left"),
@@ -999,6 +1001,16 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.search = false;
   screen = "settings";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [true, "close settings", "search true", "field focus", "field select"], "/ in Settings did not leave it for the search");
+  // `#3359`: no list in sight for the keys, so / does nothing and doesn't leave Settings either.
+  state.search = false;
+  state.searchInSight = false;
+  screen = "settings";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Settings for a search of a covered channel");
+  state.major = "voice";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [true, "close settings", "search true", "field focus", "field select"],
+    "the call's view lost its own search to the channel's guard");
+  state.major = "discord";
+  state.searchInSight = true;
   state.search = false;
   screen = "call";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ searched off the main screen");
@@ -1267,6 +1279,7 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
     showMajorView: (view) => { log.push(`major ${view}`); state.view = view; },
     selectedChannelId: () => state.channel,
     channelOnScreen: () => state.onScreen && state.screen === "main" && state.view === "discord",
+    channelInSight: () => state.side ? state.sideInSight !== false : state.mainInSight !== false,
     chooseView: (which) => log.push(`view ${which}`),
     transcriptsOpen: () => state.transcripts === true,
     closeTranscripts: () => { log.push("close transcripts"); state.transcripts = false; },
@@ -1370,6 +1383,20 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.threadList = true;
   assert.deepStrictEqual(run(() => keys.filterFromKeyboard("pinned")), [false], "a filter key over the thread list filtered the column behind it");
   state.threadList = false;
+  // `#3359`: Transcripts in the left column. h asks the column the key is in, so the right
+  // thread keeps it; the filters are the left bar's and are refused from either side.
+  state.mainInSight = false;
+  state.readHidden = false;
+  assert.deepStrictEqual(run(() => keys.readModeFromKeyboard()), [false], "h cycled the read mode from Transcripts");
+  state.side = true;
+  assert.deepStrictEqual(run(() => keys.readModeFromKeyboard()), [true, "cycle read", "say Fold read"],
+    "h in the right column beside Transcripts cycled nothing");
+  for (const which of ["pinned", "links", "author"]) {
+    assert.deepStrictEqual(run(() => keys.filterFromKeyboard(which)), [false, "in main"],
+      `${which} from the right filtered the covered left column`);
+  }
+  state.side = false;
+  state.mainInSight = true;
   assert.deepStrictEqual(run(() => keys.undoFromKeyboard()), [true, "say Nothing to undo."]);
   state.done = { at: 2 };
   state.send = { id: "s1", at: 5 };
@@ -1487,6 +1514,7 @@ test("`#624 voice-page-modularity`: the row keys open, enter and leave threads, 
     threadListOnScreen: () => state.threadList,
     selectionView: () => state.selectionView,
     channelOnScreen: () => true,
+    channelInSight: () => state.inSight !== false,
     replyOnScreen: () => state.reply,
     byId: (id) => button(id),
     menuItems: () => [button("first item")],
@@ -1566,6 +1594,9 @@ test("`#624 voice-page-modularity`: the row keys open, enter and leave threads, 
     state.threadList = true;
     assert.deepStrictEqual(run(() => keys.threadOutFromKeyboard()), [false], "← over the thread list left a thread not on screen");
     state.threadList = false;
+    state.inSight = false;
+    assert.deepStrictEqual(run(() => keys.threadOutFromKeyboard()), [false], "← left a thread Transcripts covers");
+    state.inSight = true;
     assert.deepStrictEqual([run(() => keys.columnFromKeyboard(true)), (state.columns = true, run(() => keys.columnFromKeyboard(true)))], [[false], [true, "focus list side pane"]]);
     assert.deepStrictEqual(run(() => keys.readFromKeyboard({})), [true, "read row"]);
     state.acted = { pane: "side pane", row: rowOf({ "data-card": "" }, []), took: true };
@@ -2052,6 +2083,7 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     threadListOnScreen: () => state.threadList,
     threadListInSight: () => state.threadList && !state.transcripts,
     sideColumnUp: () => state.sideUp,
+    transcriptsOpen: () => state.transcripts,
   });
   const run = (act) => { log.length = 0; const result = act(); return result === undefined ? [...log] : [result, ...log]; };
   const was = globalThis.document;

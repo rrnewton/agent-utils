@@ -31,6 +31,8 @@ export interface ViewKeysDependencies<Column> {
   selectedChannelId(): unknown;
   /** Whether the list of the channel is the one on screen. */
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   /** Choose the view `which` (`chooseView`). */
   chooseView(which: ViewChoice): void;
   /** Whether the Transcripts overlay is the view on screen, and leaving it (`#1886` addendum-1). */
@@ -229,9 +231,11 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     // The bar and its Pinned filter are the left column's, whichever column the keys are in. `#229`.
     if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => filterFromKeyboard(which));
     // Over the thread list on its own they would filter the column behind it (`#281 view-keys`),
-    // and under Transcripts covering that list they would filter a column nobody can see either,
-    // so this gate keeps the layout rather than the sight of it (`#3359`).
-    if (!deps.channelOnScreen() || deps.threadListOnScreen()) return false;
+    // so that gate keeps the layout rather than the sight of it. The other asks this column's
+    // sight, now that a key from the right has come back to the left (`#3359`): the filters are
+    // the left bar's, so Transcripts there refuses them whichever side pressed them, where h
+    // below shares both columns and only asks the column the key is in.
+    if (!deps.channelOnScreen() || !deps.channelInSight() || deps.threadListOnScreen()) return false;
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     if (which === "pinned") deps.setPinnedOnly(!deps.pinnedOnly());
     else if (which === "author") deps.cycleAuthorFilter();
@@ -275,7 +279,7 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     docsFromKeyboard,
     transcriptsFromKeyboard,
     readModeFromKeyboard() {
-      if (!deps.channelOnScreen() || deps.readModeHidden()) return false;
+      if (!deps.channelOnScreen() || !deps.channelInSight() || deps.readModeHidden()) return false;
       deps.cycleReadMode();
       deps.setStatus(deps.readModeSaid());
       return true;

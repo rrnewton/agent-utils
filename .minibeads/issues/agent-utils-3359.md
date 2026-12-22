@@ -82,7 +82,26 @@ keys ask whether the reader can see the list. Transcripts therefore has
 the channel's box at its foot whether Main channel is on or not, a poll
 or reopen on the right doesn't blank that column's thread, closing a day
 leaves the keys on the view in sight, and an invisible lit card takes no
-Escape. The button
+Escape. The keys no pane owns ask the same question by column, since
+the left arrow went on leaving a hidden thread with its history, Escape
+cleared All's invisible thread selection, and the bookmark, fold steps,
+read mode, filters and search all acted unseen. An act asks whether the
+column it changes is in sight, so the right thread beside the view keeps
+its fold, read mode, search and way back, while the left column's
+bookmark and filters stay refused from either side and their chips stand
+down with them. The pane in use is likewise the one last used while the
+view stands: taking the hidden list away from the left pane had let a
+live reply light the right column, hand it a focus lost in a day, and
+copy from it, and a poll cleared the selection under the view outright.
+Opening Transcripts claims the left column, and the focus or a press in
+either column claims that one, so a lost focus comes back only where
+the reader actually is. One boundary remains a follow-up rather than a
+guess here: the shared read-mode and search controls still stand over
+Transcripts in every layout, although their keys now refuse a covered
+column, and which channel controls the view should offer at all wants
+its own decision. The box at the view's foot also assumes no reply is
+open among the covered cards, since an open reply hides both column
+boxes and writing there does nothing until the view goes. The button
 is one box in every mode on a phone too, with
 the bar's spacing paying for the longest word rather than the channel
 name, and a short window caps the popup and scrolls it instead of
@@ -122,7 +141,11 @@ toggle semantics were rewritten to the popup contract instead.
   keys change nothing behind it, and Ctrl+S writes in the box in sight
   with the day and the list both standing; a day closed by Back, Escape
   or the place key leaves the focus on Transcripts, and a side poll or
-  reopen keeps `side-log` up.
+  reopen keeps `side-log` up. The channel-global keys change nothing
+  behind the view in one column, over a thread or over the list, while
+  the right column in two keeps its own; a live reply there lights
+  nothing, copies nothing and takes no lost focus, and a poll keeps the
+  selection under the view.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

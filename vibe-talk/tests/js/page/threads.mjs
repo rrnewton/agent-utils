@@ -14,7 +14,7 @@ import { cycleView, PAGE_CODE, brokenModule, BASE_CSS, BIG, BIG_ROOT, CHANNEL, C
   MESSAGE_CACHE_KEY, OTHER_CHANNEL, PRESENT_ROWS, SCRIPT, SCRIPT_CODE, SCROLLBACK_PX,
   SCROLL_VIEWPORT_PX, SETTINGS, SMALL, THREADS_MAIN_STORAGE, TWO_COLUMN_QUERY, UNPACK_STORAGE,
   assertMarkupContains, atBottomOf, bigCardData, bodyOf, brokenScript, cardIds, cardOf, cardPart,
-  cardRow, cardsListed, changeChannelTo, clampedAsShownLikeChromium, cssBlock, cssBlockIn, cssRules,
+  cardRow, cardsListed, chooseMode, changeChannelTo, clampedAsShownLikeChromium, cssBlock, cssBlockIn, cssRules,
   cssRulesElsewhere, deliver, distinctReplies, doneButton, draftMarkerOf, drawnLines, drawnLinks,
   fillTranscript, focusName, focused, forwardTimeline, freshMessageData, freshMessagePage, gate,
   gatherChip, gutterChild, headerCard, heldRow, holdCountsRead, inTwoColumns, inlineAnchors, json,
@@ -4692,4 +4692,43 @@ test("`#3207`: an older-threads event that beats the pending answer is remembere
   land(); await page.settle(); await passTime(page, 1);
   assert.equal(server.older.length, 2, "the early event was dropped");
   assert.equal(cardIds(page).length, 20);
+});
+
+test("`#3359 vibe-talk-mode-popup`: ^ and c over the covered cards do nothing, and a live redraw there takes no focus", async () => {
+  // The review found these guards read right and exercised by nothing. ^ packs by the
+  // highlighted card and c copies the pane in use, so neither goes through the pane the
+  // keys are in, and a redraw of the covered cards is where a lost focus could come back.
+  const { page } = await unpackPage(new Map([[UNPACK_STORAGE, "all"]]));
+  assert.deepStrictEqual(cardSays(page, SUM), [cardSays(page, SUM)[0], true], "fixture: nothing stands unpacked");
+  await press(page, unpackRows(page, SUM)[0], "j");
+  await page.settle();
+  const before = {
+    sum: cardSays(page, SUM), raw: cardSays(page, RAW),
+    selected: page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected"))
+      .map((li) => li.getAttribute("data-id")),
+    scroll: page.el("side-scroll").scrollTop,
+  };
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false, "fixture: Transcripts didn't cover the cards");
+  page.clipboard = undefined;
+  for (const key of ["^", "c", "a", "d", "u"]) {
+    await press(page, page.el("scroll-area"), key);
+    await page.settle();
+    assert.deepStrictEqual(
+      { sum: cardSays(page, SUM), raw: cardSays(page, RAW),
+        selected: page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected"))
+          .map((li) => li.getAttribute("data-id")),
+        scroll: page.el("side-scroll").scrollTop },
+      before, `${key} acted on the cards Transcripts covers`);
+  }
+  assert.equal(page.clipboard, undefined, "c copied a covered card's message");
+  // A poll redrawing the covered cards leaves a lost focus lost, and the selection alone.
+  await page.loseFocus();
+  await pollOnce(page);
+  await page.settle();
+  assert.equal(focused(page), null, "a redraw of the covered cards took the focus there");
+  assert.deepStrictEqual(
+    page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected")).map((li) => li.getAttribute("data-id")),
+    before.selected, "a redraw of the covered cards moved their selection");
 });

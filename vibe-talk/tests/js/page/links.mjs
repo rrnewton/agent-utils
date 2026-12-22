@@ -9,7 +9,7 @@ import { moduleForTests } from "../../../web/build.mjs";
 
 import { cycleView, CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
-  cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
+  chooseMode, cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
   replyInStream, rowMore,
   rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
@@ -2775,4 +2775,19 @@ test("`#3205`: a jump whose target is drawn lands under a hung read, with no wai
   assert.ok(rowWithId(page, "204"), "the read landing after the jump lost its target");
   assert.ok(Math.abs(rowWithId(page, "204").getBoundingClientRect().top - top) <= 1,
     "the read landing after the jump moved the landed row");
+});
+
+test("`#3359 vibe-talk-mode-popup`: Escape closes Transcripts rather than the linked mark under it, and the mark is still there to put out", async () => {
+  const page = await openedOnLink();
+  assert.deepStrictEqual(linkedIds(page), ["204"], "fixture: the linked message isn't marked");
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  await press(page, page.el("scroll-area"), "Escape");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, true, "Escape put out a mark nobody could see and left Transcripts up");
+  assert.deepStrictEqual(linkedIds(page), ["204"], "Escape under Transcripts took the linked mark away");
+  // In sight again, the same key is the mark's, as `#890` has it.
+  await press(page, page.el("scroll-area"), "Escape");
+  await page.settle();
+  assert.deepStrictEqual(linkedIds(page), [], "Escape didn't put out the mark back in sight");
 });

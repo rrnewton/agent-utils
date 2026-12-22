@@ -3593,15 +3593,18 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   const button = { hidden: false, title: "", attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getClientRects: () => [{}] };
   let listLayout = false;
   let transcripts = false;
-  const shown = { columns: false, threadList: () => listLayout, layout: () => "one", noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => false, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
+  let side = false;
+  let sideUp = false;
+  let major = "discord";
+  const shown = { columns: false, threadList: () => listLayout, layout: () => "one", noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => sideUp, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
   const choice = { picked: "two", chosen: () => choice.picked, beforeColumns: () => "list", choose: (l) => { choice.picked = l; log.push(`choose:${l}`); }, noteListBefore() {}, listBefore: () => ({ layout: "one" }), restoreBeforeColumns() {} };
   const owner = createTwoColumns({
     el: () => button, leftEl: () => button,
     layoutChoice: choice, layoutShown: shown,
     mainColumn: () => ({ name: "main" }), sideColumn: () => ({ name: "side", mode: "list" }),
-    activeColumn: () => ({ name: "main" }), columnSide: () => false,
+    activeColumn: () => ({ name: "main" }), columnSide: () => side,
     useColumn: () => {}, inColumn: (_c, act) => act(),
-    screen: () => "main", view: () => "discord", transcriptsOpen: () => transcripts, threading: () => true,
+    screen: () => "main", view: () => major, transcriptsOpen: () => transcripts, threading: () => true,
     selectedChannelId: () => "C1",
     selection: () => ({ view: "main", threadId: null, thread: null, origin: null }),
     channelCanon: () => ({ channel: "C1", scope: null, threads: [] }),
@@ -3655,6 +3658,24 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
     "Transcripts took the list's layout away, or left its cards in sight");
   listLayout = false;
   assert.deepStrictEqual([owner.threadListOnScreen(), owner.threadListInSight()], [false, false]);
+  // `#3359`: the channel's sight is by column. Transcripts covers the left one and the list
+  // it stands over, while the right column beside it is the reader's; a right column that
+  // isn't drawn, and any other major view, have no channel in sight at all.
+  assert.equal(owner.channelInSight(), false, "the left channel was in sight under Transcripts");
+  side = true;
+  assert.equal(owner.channelInSight(), false, "a right column that isn't drawn was in sight");
+  sideUp = true;
+  assert.equal(owner.channelInSight(), true, "two columns lost the right channel beside Transcripts");
+  listLayout = true;
+  assert.equal(owner.channelInSight(), false, "the covered cards were in sight");
+  transcripts = false;
+  assert.equal(owner.channelInSight(), true, "the thread list in sight had no channel");
+  side = false;
+  assert.equal(owner.channelInSight(), false, "Main behind the thread list was in sight");
+  listLayout = false;
+  assert.equal(owner.channelInSight(), true);
+  major = "voice";
+  assert.equal(owner.channelInSight(), false, "the call's view offered the channel's keys");
 });
 
 test("`#624 voice-page-modularity`: a card says its thread's replies and unread by the tally it is handed, and a fresh pass draws nothing twice", () => {
@@ -5129,7 +5150,7 @@ test("`#624 voice-page-modularity`: Main's messages among the cards and their or
     leftById: (id) => nodes[id] || el(),
     threadListOnScreen: () => true, threadListInSight: () => !transcripts, sideMode: () => "list", threadListShown: () => true,
     forgetCards: () => log.push("forget"), sideColumnUp: () => false,
-    keepingCardPlace: (change) => change(), renderSideColumn: () => log.push("side"),
+    keepingCardPlace: (change) => { log.push("keeping"); change(); }, renderSideColumn: () => log.push("side"),
     setStatus: (text) => log.push(text), selectedCardId: () => null,
     paneRowForId: () => null, rowShown: () => false,
     storeChannel: () => "c1", storeMessages: () => messages, storeRemoved: () => new Set(),
@@ -5147,7 +5168,7 @@ test("`#624 voice-page-modularity`: Main's messages among the cards and their or
   owner.setMainRowsShown(true);
   assert.equal(owner.mainRowsOnScreen(), true);
   assert.equal(mainButton.getAttribute("aria-pressed"), "true");
-  assert.deepStrictEqual(log, [["keep-main", true], "forget"]);
+  assert.deepStrictEqual(log, [["keep-main", true], "forget", "keeping"]);
   // The order: the next after the one chosen, kept in the device's storage by its own key.
   const first = owner.threadOrders.current();
   owner.setThreadOrder(owner.nextThreadOrder());
@@ -5169,6 +5190,13 @@ test("`#624 voice-page-modularity`: Main's messages among the cards and their or
   transcripts = false;
   owner.placeMainCard();
   assert.equal(nodes["channel-composer"].parentNode, nodes["side-list"], "the box didn't go back under the cards in sight");
+  // The place is kept only when the box moves, so placing it where it already stands
+  // can't snap cards within the bottom slack to their foot.
+  const keptPlaces = log.filter((entry) => entry === "keeping").length;
+  owner.placeMainCard();
+  owner.placeMainCard();
+  assert.equal(log.filter((entry) => entry === "keeping").length, keptPlaces,
+    "placing the box where it stands kept a card place anyway");
 });
 
 test("`#624 voice-page-modularity`: leaving the thread list and the card place — the held place put back, the cards opened where the reader was — from the module alone", () => {
