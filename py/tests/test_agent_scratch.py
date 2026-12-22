@@ -686,8 +686,9 @@ def test_config_locations_chain_and_links(h: Harness, monkeypatch: pytest.Monkey
     # refuses links; passwd is the root-owned regular file this means.
     check_file_ancestry(Path("/etc/passwd"), owner=0)
     helper = h.tmp / "helper"; helper.write_bytes(b"x"); helper.chmod(0o111)
-    monkeypatch.setattr(core_module, "check_directory_chain", lambda *_a, **_k: None)
-    check_file_ancestry(helper, owner=os.getuid())
+    with monkeypatch.context() as m:
+        m.setattr(core_module, "check_directory_chain", lambda *_a, **_k: None)
+        check_file_ancestry(helper, owner=os.getuid())
     with pytest.raises(ScratchError):
         check_file_ancestry(real, owner=0)
 
