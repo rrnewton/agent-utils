@@ -62186,14 +62186,21 @@ def test_release_frozen_incomplete_refusals_preserve_checkout(
     assert not wrkslots._journal_path(wrkslots._load_config(str(project), "testhost")).exists()
 
 
-@pytest.mark.ordinary_environment
 def test_release_frozen_incomplete_with_submodules_on_their_remotes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
     # Submodule HEADs held by their own remote-tracking refs need no bundle.
+    # The censuses and record parser are stubbed, so the release's only
+    # privilege is the root-owned exclusion guard: this runs in the
+    # namespace partition, where mapped root supplies it, rather than
+    # reaching real sudo on the host (#2685).
     project, source, checkout, record, _sidecar = prepare_current_incomplete_frozen_checkout(
         tmp_path, monkeypatch, nested=True
     )
+    # After prepare_*, which points the exclusion roots at /tmp, and before
+    # the dry run: the fixture replaces that with its trusted 01777 root.
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     assert run_frozen_release(project, source, checkout, record) == 0
     plan = json.loads(capsys.readouterr().out)
     assert [(row["repository"], row["on_remote"]) for row in plan["repositories"]] == [
