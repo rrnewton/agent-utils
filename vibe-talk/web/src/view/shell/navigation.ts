@@ -430,12 +430,13 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   /** `#2270`: put the linked mark out, as Back restoring a spot that had none does (not the reader's dismissal). Optional for doubles. */
   putOutLinkedMark?(): void;
   cardsCycle(): boolean;
+  /** Whether the right column stands with its cards up, beside Main or on its own (`#3359`). */
+  sideCardsUp(): boolean;
   /** Whether the reader can see the channel in the column being worked on (`#3359`). */
   channelInSight(): boolean;
   rowShown(row: HTMLElement): boolean;
   visibleList(): HTMLElement;
   rowOnScreen(row: HTMLElement): boolean;
-  eachColumn(act: () => void): void;
   openReadRun(row: HTMLElement): void;
   setSearchOpen(open: boolean): void;
   finishPackSlide(): void;
@@ -1113,26 +1114,28 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   });
 
   /**
-   * Whether any of `row` shows in a list on screen: the cards where they cycle, else the list a column
-   * shows, between what floats over its head and its foot. A mark scrolled out of sight is not what
-   * Esc is asked about. (The linked mark itself stays in the legacy script; see NOTES.md.)
+   * Whether any of `row` shows in the column the keys are in: that column's cards, or
+   * the list it shows, between what floats over its head and its foot. A mark scrolled
+   * out of sight is not what Esc is asked about, and neither is one in the other
+   * column (`#3359`): a linked row or card beside a transcript day is plainly visible,
+   * and Escape in the day spent itself on that mark instead of going back to the
+   * index, while the mark's own column kept no way to say the key was its. A message
+   * marked in both columns still answers either, since each column holds a drawing of
+   * it. (The linked mark itself stays in the legacy script; see NOTES.md.)
    */
   function linkedRowShown(row: HTMLElement): boolean {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord" || !deps.rowShown(row)) return false;
     if (row.parentNode === deps.leftEl("side-cards")) {
-      // Laid out behind Transcripts is not in sight, however its box measures (`#3359`). The
-      // cards' own column is asked, not the list layout: beside Transcripts in two columns
-      // the cards are in sight although no thread list is laid out at all.
-      if (!deps.cardsCycle() || !deps.inColumn(deps.sideColumn(), () => deps.channelInSight())) return false;
+      // The cards wherever they stand with the right column up — beside Transcripts in
+      // two columns as much as across the window, which `cardsCycle` (the list layout
+      // alone) said nobody could see. Laid out behind Transcripts is not in sight,
+      // however its box measures, and the cards' own column is the one asked.
+      if (!deps.inSide() || !deps.sideCardsUp() || !deps.channelInSight()) return false;
       const box = row.getBoundingClientRect();
       const area = deps.leftEl("side-scroll").getBoundingClientRect();
       return box.bottom > area.top && box.top < area.bottom;
     }
-    let shown = false;
-    deps.eachColumn(() => {
-      if (deps.channelInSight() && row.parentNode === deps.visibleList() && deps.rowOnScreen(row)) shown = true;
-    });
-    return shown;
+    return deps.channelInSight() && row.parentNode === deps.visibleList() && deps.rowOnScreen(row);
   }
 
   /**

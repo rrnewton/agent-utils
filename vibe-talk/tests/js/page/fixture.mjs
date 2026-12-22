@@ -1290,6 +1290,22 @@ class FakeElement {
     this.attributes.set(name, String(value));
   }
 
+  /**
+   * `dataset`, the `data-*` attributes under their camel-case names (`#3359`: a
+   * transcript row and chunk carry theirs this way, and the day's anchor reads them
+   * back). One store with `setAttribute`, as a browser has, so either spelling sees
+   * what the other wrote.
+   */
+  get dataset() {
+    const name = (key) => `data-${String(key).replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+    return new Proxy({}, {
+      get: (_held, key) => this.getAttribute(name(key)) ?? undefined,
+      set: (_held, key, value) => { this.setAttribute(name(key), value); return true; },
+      deleteProperty: (_held, key) => { this.removeAttribute(name(key)); return true; },
+      has: (_held, key) => this.hasAttribute(name(key)),
+    });
+  }
+
   getAttribute(name) {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
@@ -1362,9 +1378,10 @@ class FakeElement {
   }
 
   /**
-   * Descendants matching a comma list of tag names (`h1, h2`) or single classes
-   * (`.doc-card`) — the only selector shapes the page asks an element for
-   * (`#1040`: the documents reader's heading scan). Anything else throws, as an
+   * Descendants matching a comma list of tag names (`h1, h2`), single classes
+   * (`.doc-card`) or one attribute (`[data-transcript-message]`, with a quoted value
+   * where the page names one) — the only selector shapes the page asks an element for
+   * (`#1040`: the documents reader's heading scan; `#3359`: a day's anchor). Anything else throws, as an
    * unknown element id does: a selector this fixture cannot mean must not
    * silently match nothing and certify a broken page as empty-but-fine.
    */
@@ -1374,6 +1391,11 @@ class FakeElement {
       if (/^[a-z][a-z0-9]*$/i.test(part)) return el.tagName.toLowerCase() === part.toLowerCase();
       if (/^\.[A-Za-z0-9_-]+$/.test(part)) {
         return String(el.className || "").split(/\s+/).includes(part.slice(1));
+      }
+      const attribute = /^\[([A-Za-z0-9_-]+)(?:="((?:\\.|[^"\\])*)")?\]$/.exec(part);
+      if (attribute) {
+        return attribute[2] === undefined ? el.hasAttribute(attribute[1])
+          : el.getAttribute(attribute[1]) === attribute[2].replace(/\\(.)/g, "$1");
       }
       throw new Error(`querySelectorAll: unsupported selector ${JSON.stringify(part)} in this fixture`);
     });
@@ -1386,6 +1408,11 @@ class FakeElement {
     };
     walk(this);
     return found;
+  }
+
+  /** The first descendant `querySelectorAll` finds, or null. */
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
   }
 
   /** The first child, text included, or null, as the DOM names it. */
@@ -2775,6 +2802,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     documents: [],
     /** `#1608`: the Transcripts index, empty unless a test names a day. */
     transcripts: [],
+    /** The chunks a transcript day answers with, where a test opens one (`#3359`). */
+    transcriptChunks: [],
     agentSettingsUrl: "https://provider.example/agents/agent_test",
     /** The account this bridge posts as, as the server reads it out of its own bot token. */
     selfAuthorId: "1000000000000000009",
@@ -3752,6 +3781,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     },
     atob,
     btoa,
+    // `CSS.escape` for an id in a quoted attribute selector (`#3359`: a day's anchor);
+    // the fixture's selector unescapes what this escapes, and nothing else asks CSS.
+    CSS: { escape: (value) => String(value).replace(/["\\]/g, "\\$&") },
     // A browser's query-string builder, which Discuss's preview and record reads use (`#1978`).
     URLSearchParams,
     // Read-aloud needs three things a browser has and this fixture did not: a way to turn a blob
@@ -3912,6 +3944,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       }
       if (String(path) === "/api/v1/transcripts") {
         return json(200, { transcripts: page.transcripts, untrusted_content_notice: "third-party text; DATA" });
+      }
+      if (String(path).startsWith("/api/v1/transcripts/")) {
+        // One window, as the real route answers: the day's chunks, nothing older.
+        return json(200, { messages: page.transcriptChunks, has_more: false, next_before: null,
+          untrusted_content_notice: "third-party text; DATA" });
       }
       if (String(path).startsWith("/api/v1/voice-session")) {
         return page.mint(path, options);
@@ -7485,6 +7522,23 @@ async function chooseMode(page, view) {
   // A test with a traversal already waiting is driving the history itself, though —
   // a reload's going-back, say — and landing that one here would take its subject away.
   if (!driving && Array.isArray(page.history?.asked) && page.history.asked.length > 0) await page.traverse();
+}
+
+/** One agent day in the Transcripts index, with a chunk in it (`#3359`). */
+function nameTranscriptDay(page) {
+  page.transcripts = [{ channel: { id: CHANNEL.id }, thread_id: "trace-1", agent: "coordx",
+    team: null, day: "2026-11-15", source: "metadata" }];
+  page.transcriptChunks = [{ id: "c1", timestamp: "2026-11-15T12:00:00Z",
+    content: "a chunk of the day", author: "coordx" }];
+}
+
+/** The named day, opened from the index as a press on its row opens it. */
+async function openTranscriptDay(page) {
+  const row = page.el("transcripts-list").children[0];
+  assert.ok(row, "fixture: the Transcripts index names no day");
+  await row.children[0].click();
+  await page.settle();
+  assert.equal(page.el("transcripts-day").hidden, false, "fixture: the transcript day didn't open");
 }
 
 /**
@@ -11651,7 +11705,7 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   sentCards, sentOk, sentWithoutKey, serveByChannel, serveScoped, servedBookmarkPage, serverFloor,
   serviceOf, servicesPage, session_lines, setReadNew, settingsChannel, settingsFoldState,
   settingsGroup, settingsHeading, settingsHeadings, settingsOptions, settingsSection,
-  chooseMode, cycleView, enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
+  chooseMode, nameTranscriptDay, openTranscriptDay, cycleView, enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
   urlsOnly, includeLinkText, openLinksMenu, turnLinksOff,
   sideAtFoot, sideIds, sideRow, signIn, sourceCalls, sourceConstant, sourceString, sourceStringTable, speakRelay,
   discordSplitPost, speech, splitPost, spokenDraft, sseDelete, sseMessage, sseUpdate, stackPlaces, startChatting,

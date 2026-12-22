@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-22T11:18:54+00:00
-updated_at: 2026-12-22T11:18:54+00:00
+updated_at: 2026-12-22T13:42:42+00:00
 ---
 
 # Description
@@ -95,11 +95,21 @@ live reply light the right column, hand it a focus lost in a day, and
 copy from it, and a poll cleared the selection under the view outright.
 Opening Transcripts claims the left column, and the focus or a press in
 either column claims that one, so a lost focus comes back only where
-the reader actually is. One boundary remains a follow-up rather than a
-guess here: the shared read-mode and search controls still stand over
-Transcripts in every layout, although their keys now refuse a covered
-column, and which channel controls the view should offer at all wants
-its own decision. The box at the view's foot also assumes no reply is
+the reader actually is. A key from nowhere follows that same column,
+since Transcripts claiming every body key for itself took PgUp, `h`, the
+search chords and Escape away from a right thread the reader had just
+been using, and one dispatch judges the layout rather than the screen, so
+Ctrl+/ under Settings searches a plain list or a right thread instead of
+asking a screen it hasn't returned to yet. Escape does its own column's
+work all the way down, too: a lit or linked card beside a day is in plain
+sight, and the day's Escape still goes back to the index. One boundary
+remains a follow-up rather than a guess here, and #3360
+transcripts-shared-controls owns it: the shared read-mode and search
+controls still stand over Transcripts in every layout, although their
+keys now refuse a covered column, while the fold and Summarise items
+quietly went the other way and hide over the uncovered list and beside
+the view. Which channel controls the view should offer at all wants its
+own decision. The box at the view's foot also assumes no reply is
 open among the covered cards, since an open reply hides both column
 boxes and writing there does nothing until the view goes. The button
 is one box in every mode on a phone too, with
@@ -145,7 +155,11 @@ toggle semantics were rewritten to the popup contract instead.
   behind the view in one column, over a thread or over the list, while
   the right column in two keeps its own; a live reply there lights
   nothing, copies nothing and takes no lost focus, and a poll keeps the
-  selection under the view.
+  selection under the view. A key from the body acts in the column used
+  last, a heading or a chip claims its column on the focus and on a
+  press, Ctrl+/ searches from Settings and Help over a plain list and
+  beside a day while refusing covered cards, and Escape in a day leaves
+  a lit or linked card beside it alone.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.
