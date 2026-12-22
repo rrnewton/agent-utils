@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.14 — 2026-12-22
+
+The hold 0.14.13 put in every destination nests now, because an arrival can pass through several of them. A jump's Back to two columns showing another thread or the cards first restores the remembered side thread, and that thread used to ask for a waiting reply on the way through — docking a reply Main doesn't draw there, where the place you were actually going to put it away. Only the outermost destination asks now, in a finally, so refusals, a narrow window and a thread with nothing to draw yet each leave the reply ready, while Transcripts' close and the thread or columns after it share one scope. The right column's X takes only a reply actually open under its thread as well, where the column a waiting reply was put away from let the X clear one waiting for a different thread. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.13 — 2026-12-22
 
 The hold 0.14.12 gave the picker now lives in the destinations themselves, because the ordinary routes lost the reply the same way. With Pinned standing behind the Main-off cards, opening a thread from its card cleared the filter on the way, and that redraw put Main in sight long enough to dock a waiting reply there for the thread to put away; Escape from the list to a thread, Ctrl+S through the list's way back, and a place key whose preliminary return is itself a settled layout each did it too, while All and Main happened to draw the message and looked clean. A card in either layout, a badge or a drill-in, the list's Escape and a whole arrival — Back, Forward or a link, side thread included — keep it waiting until the place they were going to stands, and leaving a thread gives it back at once rather than on the next poll. Pinned under a transcript day captures its own rows in sight as well, so Ctrl+\\ parking Main on the left returns you to the first pinned row Main also draws, not the clamped Pinned offset. (#3359 vibe-talk-mode-popup)

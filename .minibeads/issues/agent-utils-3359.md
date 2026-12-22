@@ -176,7 +176,20 @@ back is itself a settled layout, so holding only in the thread or the
 columns at the end came too late, and an arrival landing exactly where
 that step put it still asks rather than stranding the reply unready.
 Leaving a thread asks at once too, where All put back from held rows
-used to leave it for a poll. Transcripts also keeps
+used to leave it for a poll. The hold is a counted scope in the reply
+session rather than a boolean each destination flips, because an
+arrival passes through several of them: the list's preliminary way
+back enters two columns, which restore the remembered side thread,
+and that thread asked on the way to another thread or the cards,
+docking a reply Main doesn't draw where the real destination then
+put it away. Only the outermost scope asks, in a finally, and the
+callers that span Transcripts' close and their destination — the
+picker, the view keys, a sent thread — own that scope together,
+since a hold the close took alone is one nothing after it could
+release. The right column's X tests whether a reply is docked
+besides, as a view change does: a waiting reply still names the
+column it was put away from, so the column alone let the X clear one
+waiting for a different thread. Transcripts also keeps
 the left column's own place now: the view shares `#scroll-area` with
 the lists it covers and captured nothing, so a tall day's offset was
 simply what a label or Channel in the popup came back at. Opening
@@ -324,7 +337,11 @@ toggle semantics were rewritten to the popup contract instead.
   with Pinned behind the Main-off cards a card's button and its arrow,
   the list's Escape to a thread, All, Main and two columns, Ctrl+S
   through that way back and a place key through it each answer the
-  same way, and leaving the thread gives it back at once. A Settings label jumps
+  same way, and leaving the thread gives it back at once. A draft
+  jump's Back to another side thread and to the cards — the
+  remembered thread restored on the way through the list, with a
+  thread-only answer waiting in it — keeps the words for the way
+  home, and the X closing a different thread does too. A Settings label jumps
   to the filtered channel from the Documents reader, Voice and
   Transcripts over the list — the cards in sight filtered too — with
   an entry read only where the channel actually enters, a tall channel

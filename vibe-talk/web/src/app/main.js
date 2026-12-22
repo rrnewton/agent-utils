@@ -1177,9 +1177,8 @@ const shellNavigation = createPageNavigation({
   transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
   closeTranscriptDay: () => transcriptsView.closeDay(),
   closeDocument: () => documentsView.showList(),
-  threadListBack: (reply) => threadListBack(reply),
-  holdPendingReply: () => holdPendingReply(),
-  reopenPendingReply: (options) => reopenPendingReply(options),
+  threadListBack: () => threadListBack(),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   leaveThread: () => leaveThread(),
   showScreen: (name) => showScreen(name),
   showHelp: (entry) => showHelp(entry),
@@ -1187,7 +1186,7 @@ const shellNavigation = createPageNavigation({
   threadListOffered: () => threadListOffered(),
   threadStillKnown: (id) => threadStillKnown(id),
   threading: () => providerFacts.threading(),
-  chooseView: (which, reply) => chooseView(which, reply),
+  chooseView: (which) => chooseView(which),
   selectSideThread: (id) => selectSideThread(id),
   openThreadFromList: (id) => openThreadFromList(id),
   chooseOneColumn: (choice) => chooseOneColumn(choice),
@@ -2234,6 +2233,7 @@ const twoColumns = createTwoColumns({
   rememberChannelDraft: () => rememberChannelDraft(),
   rememberChannelContext: () => rememberChannelContext(),
   reopenPendingReply: (options) => reopenPendingReply(options),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   renderMainToggle: () => renderMainToggle(),
   renderOrderToggle: () => renderOrderToggle(),
   placeMainCard: () => placeMainCard(),
@@ -4298,6 +4298,7 @@ const keyboard = createKeyboardComposition({
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
   closeTranscripts: (reply) => closeTranscripts(reply),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
   closeTranscriptDay: () => transcriptsView.closeDay(),
   cycleReadMode: () => cycleReadMode(),
@@ -5453,13 +5454,15 @@ const transcriptsView = createTranscriptsView({
   intoView: (element, block) => scrollKeeping.intoView(element, block),
   setStatus: (text) => setStatus(text),
   openSentThread: (message) => {
-    // A thread destination, as the picker's is (`#3359` review): the
-    // waiting reply stays waiting through the close, and the thread
-    // drawn here is what asks for it. A thread with nothing to draw
-    // yet asks again as its read redraws it.
-    closeTranscripts("keep");
-    openThread(String(message.thread.id));
-    reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+    // A thread destination, as the picker's is (`#3359` review): one
+    // scope over the close and the thread together, so the waiting
+    // reply stays waiting through the close and only the place drawn
+    // here asks for it. A thread with nothing to draw yet asks again
+    // as its read redraws it.
+    holdingPendingReply(() => {
+      closeTranscripts("keep");
+      openThread(String(message.thread.id));
+    });
   },
   // The day's follow, as the freeze watch's heartbeat is given below: a shell
   // with no interval timer gets a day that doesn't follow itself, not a day
@@ -5536,11 +5539,12 @@ function openTranscripts() {
  */
 function closeTranscripts(reply = "ask") {
   if (!transcriptsViewActive) return;
-  // Before anything below redraws a list in sight (`#3359` review): a
-  // reply kept for a destination still on its way isn't ready for any
-  // list this close, or the transition after it, happens to draw.
-  // The destination makes it ready as it asks (`destinationDrawn`).
-  if (reply === "keep") holdPendingReply();
+  // A reply kept for a destination still on its way isn't ready for
+  // any list this close, or the transition after it, happens to draw
+  // (`#3359` review). The caller owns that scope — the picker, the
+  // view keys and a sent thread each span this close and their
+  // destination together — because a hold taken here alone is one
+  // nothing after it could release.
   transcriptsViewActive = false;
   leftEl("screen-main").removeAttribute("data-transcripts");
   transcriptsView.close();
@@ -5623,8 +5627,7 @@ const threadList = createThreadList({
   openTranscripts: () => openTranscripts(),
   transcriptsOpen: () => transcriptsViewActive,
   closeTranscripts: (reply) => closeTranscripts(reply),
-  reopenPendingReply: (options) => reopenPendingReply(options),
-  holdPendingReply: () => holdPendingReply(),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   byId: el,
   leftById: leftEl,
   inThisColumn,
@@ -7581,7 +7584,7 @@ const {
   noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, cancelQuickReply,
   answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
   cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply, placeRowsInPlaceAgain,
-  fitInlineRoom, reopenPendingReply, holdPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
+  fitInlineRoom, reopenPendingReply, holdingPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
   markReplying, followReplyStore, anchorUnder, replySight,
 } = replySession;
 /**
@@ -7770,8 +7773,7 @@ const cardPlaceActs = createCardPlaceActs({
   chooseOneColumn: (place) => chooseOneColumn(/** @type {any} */ (place)),
   oneColumnBeforeList: (before) => oneColumnBeforeList(before),
   settleFocus: () => settleFocus(),
-  holdPendingReply: () => holdPendingReply(),
-  reopenPendingReply: (options) => reopenPendingReply(options),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   threadSummary: (id) => channelStore.current().threads.find((held) => String(held.id) === String(id)) || null,
   threadListOnScreen: () => threadListOnScreen(),
   cardFlightStart: (id) => cardFlightStart(id),
@@ -8395,7 +8397,7 @@ const sideThreadActs = createSideThreadActs({
   setSideMode: (mode) => { columns.side.mode = /** @type {any} */ (mode); },
   setSideFromCards: (on) => { columns.side.fromCards = on; },
   replyDockedAway: () => Boolean(replyState.docked && replyState.column !== columns.side && replyPane() === sidePane),
-  replyInSide: () => replyState.column === columns.side,
+  replyDockedInSide: () => Boolean(replyState.docked && replyState.column === columns.side),
   putDockedReplyAway: () => putDockedReplyAway(),
   renderSideMode: () => renderSideMode(),
   inSideColumn: (act) => inColumn(columns.side, act),
@@ -8404,8 +8406,7 @@ const sideThreadActs = createSideThreadActs({
   rowsMissDone: () => rowsMissDone(),
   renderCachedTimeline: () => renderCachedTimeline(),
   changeChannelView: (view, thread, known) => changeChannelView(/** @type {any} */ (view), thread, /** @type {any} */ (known)),
-  holdPendingReply: () => holdPendingReply(),
-  reopenPendingReply: (options) => reopenPendingReply(options),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   endSearchWalk: () => endSearchWalk(columns.side),
   dropReplyArrowTap: () => dropReplyArrowTap(),
   putRepliesBack: () => putRepliesBack(),

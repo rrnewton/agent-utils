@@ -214,11 +214,14 @@ export interface ReplySession {
   placeInlineReply(): void;
   placeRowsInPlaceAgain(): void;
   fitInlineRoom(): void;
-  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
-  /** Hold a waiting reply through a destination's transition: no redraw on the
-   * way may dock it in a list being left (`#3359` review). The destination
-   * makes it ready as it asks (`destinationDrawn`). */
-  holdPendingReply(): void;
+  /** Ask for a waiting reply; false where a hold suppressed the ask, so a
+   * caller with a hand-off to finish (`leaveColumns`) leaves it to the
+   * outermost destination instead. */
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): boolean;
+  /** Run a destination's transition with a waiting reply held through it
+   * (`#3359` review): holds nest, and only the outermost asks once it has
+   * drawn, in a finally. */
+  holdingPendingReply<T>(act: () => T): T;
   noteReplyFocusLeaving(event: FocusEvent): void;
   putDockedReplyAway(): void;
   replyingTo(message: ReplyMessageLike): boolean;
@@ -1767,6 +1770,42 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   }
 
   /**
+   * How many destinations are holding a waiting reply right now (`#3359` review). A boolean
+   * wasn't reentrant: navigation held the reply through its whole arrival, but entering two
+   * columns restores the remembered side thread through the shared selection, and that
+   * destination asked anyway, so the place the arrival was actually going to — another side
+   * thread, or the cards — put the docked reply away. The count lives here, with the reply
+   * itself, rather than a "keep" threaded through every layout call that might nest.
+   */
+  let replyHolds = 0;
+
+  /**
+   * Run `act`, one destination's transition, with a waiting reply held through the whole of it.
+   * Only the outermost hold asks, once its place stands, and the finally gives a direct
+   * destination the exception safety navigation's arrival already had: a refused layout, a
+   * thread with nothing to draw yet and a throw on the way each leave the reply ready, while a
+   * view chosen outright has already put it down. A docked reply a layout puts away inside the
+   * scope (`leaveColumns`) waits under the same count, so no preliminary step can dock it
+   * either. The ask carries `emptyBoxLetsGo`, as every destination's ask did.
+   */
+  function holdingPendingReply<T>(act: () => T): T {
+    replyHolds += 1;
+    if (replyState.pending) replyState.pending.ready = false;
+    try {
+      return act();
+    } finally {
+      replyHolds -= 1;
+      if (replyHolds === 0) {
+        reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+        // Still waiting: this was the at-once ask a suppressed layout
+        // hand-off left to the scope, so a reply a later redraw opens
+        // leaves the keys where the reader has them by then.
+        if (replyState.pending) replyState.pending.typing = false;
+      }
+    }
+  }
+
+  /**
    * Open again the reply put away when its list went (`replyState.pending`), as soon as its message is drawn on a
    * list in sight, and only there: the left column's, or the right one's where it is up. In the stream as Reply opens it,
    * words, quote and route and all being the message's draft. The focus goes back into the box only where
@@ -1774,11 +1813,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * again when the reader came back to it, leaves the keys where the reader has them. Run after every
    * redraw of a list while one waits, and by the layout two deps.columns went to once it is drawn.
    */
-  function holdPendingReply(): void {
-    if (replyState.pending) replyState.pending.ready = false;
-  }
-
-  function reopenPendingReply(options: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean } = {}): void {
+  function reopenPendingReply(options: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean } = {}): boolean {
+    // A hold standing suppresses every ask inside it, redraws and nested
+    // destinations alike (`#3359` review): the outermost destination asks
+    // as its scope ends. False says so, for the layout hand-off that would
+    // otherwise spend the reply's typing on an ask that never ran.
+    if (replyHolds > 0) return false;
     // `#3359` review: a destination that has drawn makes a reply kept
     // waiting through its transition ready again, as a layout hand-off
     // does (`leaveColumns`). Until then no redraw on the way may ask:
@@ -1787,7 +1827,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // the thread then put it away for good.
     if (options.destinationDrawn && replyState.pending) replyState.pending.ready = true;
     const pendingNow = replyState.pending;
-    if (pendingNow === null || !pendingNow.ready || replyState.docked || deps.screens.screen() !== "main" || deps.screens.view() !== "discord") return;
+    if (pendingNow === null || !pendingNow.ready || replyState.docked || deps.screens.screen() !== "main" || deps.screens.view() !== "discord") return true;
     // Not under a reader writing in a box: the box would go from under their hands. A later redraw asks again.
     // `#3359` review: a transition the reader made — closing Transcripts, a layout settling —
     // is the one exception, and it decides here rather than at the caller, because only this
@@ -1798,7 +1838,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // returning reply hides.
     const held = document.activeElement;
     const heldBox = deps.isComposer(held) && held !== deps.leftEl("reply-text") ? held : null;
-    if (heldBox && !options.emptyBoxLetsGo) return;
+    if (heldBox && !options.emptyBoxLetsGo) return true;
     const pending = replyState.pending as { id: string; typing: boolean };
     const { id, typing } = pending;
     /** @type {Array<{column: any, list: () => HTMLElement}>} */
@@ -1832,13 +1872,14 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         // a second Escape returns the reply over its kept draft.
         const columnBox = heldBox === deps.leftEl("channel-compose-text")
           || heldBox === deps.leftEl("side-compose-text");
-        if (!columnBox || String((heldBox as HTMLTextAreaElement).value || "") !== "") return;
+        if (!columnBox || String((heldBox as HTMLTextAreaElement).value || "") !== "") return true;
         (heldBox as HTMLElement).blur();
       }
       replyState.pending = null;
       deps.inColumn(column, () => openReply(deps.rowMessages(row), row, "", typing));
-      return;
+      return true;
     }
+    return true;
   }
 
   /**
@@ -1960,7 +2001,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, draftsOffScreen, openDraft, cancelQuickReply, placeRowsInPlaceAgain,
     answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
     cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply,
-    fitInlineRoom, reopenPendingReply, holdPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
+    fitInlineRoom, reopenPendingReply, holdingPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
     markReplying, followReplyStore, anchorUnder, replySight: deps.replySight,
   };
 }

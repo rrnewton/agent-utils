@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { BOTTOM_SLACK_PX, CSS_CODE, DISCORD_POLL_MS, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, PAGE_IDS, SCRIPT,
+import { BOTTOM_SLACK_PX, CHANNEL, CSS_CODE, DISCORD_POLL_MS, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, PAGE_IDS, SCRIPT,
   THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, cardRow, compose, cssBlock, cssBlockIn,
   chooseMode, cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
   inTwoColumns, inlineAnchors, json, keyboardMedia, keyboardSaid, litCards, mainMessagesPage,
@@ -14,7 +14,7 @@ import { BOTTOM_SLACK_PX, CSS_CODE, DISCORD_POLL_MS, DESKTOP_QUERY, HTML, HTML_C
   reopenedChannel, replyBoxAt,
   replyButton, replyColumnsPage, replyInStream, rowWithId, sentWithoutKey, settingsGroup,
   showDiscord, sideRow, signIn, sourceConstant, startTalking, tallChannel, test, threadBadge,
-  threadData, threadPage, twoColumnServer, typedFrames } from "./fixture.mjs";
+  threadData, threadPage, twoColumnServer, typedFrames, untilDeepLink } from "./fixture.mjs";
 
 // --- `#616 composer-no-autofill`: no password manager takes a send for a sign-in -----------------
 //
@@ -1990,6 +1990,147 @@ test("`#3359 vibe-talk-mode-popup`: a card, the list's Escape and a place key ke
     await escape(page);
     assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
       "the reply Ctrl+S walked past didn't come back in All");
+  }
+});
+
+test("`#3359 vibe-talk-mode-popup`: an arrival restoring the remembered side thread asks only where it was going, and the X takes no waiting reply", async () => {
+  // The boolean hold wasn't reentrant (`#3359` review, both of them).
+  // Navigation held a waiting reply through its whole arrival, but
+  // the list's preliminary way back enters two columns, which restore
+  // the remembered side thread through the shared selection, and that
+  // destination asked with `destinationDrawn` anyway. Message 202
+  // stands in Main nowhere — the earlier arrival test's 200 does,
+  // which is why it couldn't see this — so the early ask docked the
+  // reply in the remembered thread, and the place the arrival was
+  // actually going to put that docked reply away: another side thread
+  // through its view change, the cards through closing the side
+  // thread. A draft jump's spot is how the fixture reaches an arrival
+  // whose destination differs from the remembered thread, since a
+  // place key's neighbouring visit is that thread itself; its Back
+  // goes straight to the spot, through the list.
+  const T1 = "spaces/A/threads/one & two";
+  const T2 = "spaces/A/threads/another";
+  const poll = async (page) => {
+    page.expireTimers(DISCORD_POLL_MS);
+    await page.settle();
+    await page.settle();
+  };
+  for (const spot of ["thread", "cards"]) {
+    const draftKey = JSON.stringify([CHANNEL.id, T1]);
+    const page = newPage(new Map([[THREADS_MAIN_STORAGE, "off"],
+      ["vibe-talk.channel-drafts", JSON.stringify({ [draftKey]: "draft for T1" })],
+      ["vibe-talk.draft-ledger", JSON.stringify([{ kind: "composer", key: draftKey, channel: CHANNEL.id, at: 1000 }])]]),
+    SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    page.threadingSupported = true;
+    page.discussAvailable = true;
+    page.threads = data.threads;
+    page.messages = data.messages;
+    await signIn(page);
+    await showDiscord(page, data.messages);
+    await page.settle();
+    const key = async (chord) => {
+      await press(page, focused(page) || page.el("scroll-area"), chord, { ctrlKey: true });
+      await page.settle();
+      await page.settle();
+    };
+    await key("3");
+    page.wideDesk = true;
+    await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two", "fixture: two columns didn't come up");
+    if (spot === "thread") {
+      await threadBadge(rowWithId(page, "203")).click();
+      await page.settle();
+    }
+    assert.equal(page.el("draft-chip").hidden, false, "fixture: the Draft chip isn't up");
+    void page.el("draft-chip").click();
+    await untilDeepLink(page, () => Boolean(sideRow(page, "202")));
+    await page.settle();
+    assert.ok(sideRow(page, "202"), "fixture: the remembered thread doesn't draw 202");
+    assert.equal(rowWithId(page, "202"), undefined, "fixture: Main draws 202, so this can't discriminate");
+    await replyButton(sideRow(page, "202")).click();
+    await page.settle();
+    await page.el("reply-text").setValue("waiting words");
+    assert.deepStrictEqual(inlineAnchors(page), ["side-log:202"], "fixture: the reply isn't open in the remembered thread");
+    await key("\\");
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "list",
+      "fixture: the reply isn't waiting behind the list, two columns behind it");
+    assert.deepStrictEqual(inlineAnchors(page), [], "fixture: the reply isn't waiting");
+    // Back to the jump's spot. The preliminary way back restores T1
+    // first; only the arrival itself may ask, once its place stands.
+    await key("[");
+    await untilDeepLink(page, () => page.el("screen-main").getAttribute("data-columns") === "two");
+    await page.settle();
+    await poll(page);
+    if (spot === "thread") {
+      assert.deepStrictEqual(page.el("side-log").children.map((row) => row.getAttribute("data-id")), ["203", "204"],
+        "fixture: Back didn't return to the other side thread");
+    } else {
+      assert.equal(page.el("side-list").hidden, false, "fixture: Back didn't return to the cards");
+      assert.equal(page.el("side-close").hidden, true, "fixture: a side thread still stands over the cards");
+    }
+    assert.deepStrictEqual(inlineAnchors(page), [],
+      `the arrival to the ${spot} reopened a reply that place doesn't draw`);
+    // The way home proves the words still waited, rather than a box
+    // standing empty where a docked reply was put away.
+    await pickThread(page, `thread:${T1}`);
+    await page.settle();
+    await page.settle();
+    assert.deepStrictEqual(inlineAnchors(page), ["side-log:202"],
+      `returning to the remembered thread after the ${spot} arrival didn't give the waiting reply back`);
+    assert.equal(page.el("reply-text").value, "waiting words",
+      `the ${spot} arrival lost the reply's words`);
+  }
+
+  // The X on its own (`#3359` review): it asked only which column the
+  // reply named, and a waiting reply still names the column it was put
+  // away from, so closing a different thread cleared it before any
+  // hold could protect it. Docked is the test, as it is for a view
+  // change. A reply that came from Main survived, which is why this
+  // looked right.
+  {
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    await signIn(page);
+    await showDiscord(page, data.messages);
+    await page.settle();
+    await pickThread(page, "main");
+    page.wideDesk = true;
+    const key = async (chord) => {
+      await press(page, focused(page) || page.el("scroll-area"), chord, { ctrlKey: true });
+      await page.settle();
+      await page.settle();
+    };
+    await key("4");
+    await pickThread(page, `thread:${T1}`);
+    await page.settle();
+    await replyButton(sideRow(page, "202")).click();
+    await page.settle();
+    await page.el("reply-text").setValue("waiting words");
+    await key("\\");
+    assert.deepStrictEqual(inlineAnchors(page), [], "fixture: the reply isn't waiting in one column");
+    // Another thread in one column, then two columns standing on it:
+    // 202 waits for a thread that isn't the one the X closes.
+    await pickThread(page, `thread:${T2}`);
+    await page.settle();
+    await key("4");
+    assert.deepStrictEqual(page.el("side-log").children.map((row) => row.getAttribute("data-id")), ["203", "204"],
+      "fixture: two columns don't stand on the other thread");
+    assert.deepStrictEqual(inlineAnchors(page), [], "fixture: the reply reopened where nothing draws it");
+    await page.el("side-close").click();
+    await page.settle();
+    await poll(page);
+    assert.equal(page.el("side-list").hidden, false, "fixture: the X didn't bring the cards back");
+    assert.deepStrictEqual(inlineAnchors(page), [], "the cards reopened a reply no card draws");
+    await pickThread(page, `thread:${T1}`);
+    await page.settle();
+    await page.settle();
+    assert.deepStrictEqual(inlineAnchors(page), ["side-log:202"],
+      "the X took a reply waiting for a different thread");
+    assert.equal(page.el("reply-text").value, "waiting words", "the X lost the reply's words");
   }
 });
 

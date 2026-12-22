@@ -147,7 +147,10 @@ export interface TwoColumnsDependencies {
   putRepliesBack(): void;
   rememberChannelDraft(): void;
   rememberChannelContext(): void;
-  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
+  /** False where a standing hold suppressed the ask (`#3359` review). */
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): boolean;
+  /** Two columns held through their whole entry, remembered thread included. */
+  holdingPendingReply<T>(act: () => T): T;
   renderMainToggle(): void;
   renderOrderToggle(): void;
   placeMainCard(): void;
@@ -225,7 +228,7 @@ export interface TwoColumns {
   oneColumnBeforeList(before: ListBefore): OneColumnView;
   columnsFromKeyboard(): boolean;
   toggleColumns(): void;
-  chooseView(which: string, reply?: "ask" | "keep"): void;
+  chooseView(which: string): void;
   chooseOneColumn(target: OneColumnView): void;
   showOneColumnView(target: OneColumnView, record: boolean, place?: ReaderPlace | null): void;
   recordViewChoice(): void;
@@ -845,28 +848,30 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    *
    * @param {"main" | "flat" | "threads" | "columns"} which
    */
-  function chooseView(which: string, reply: "ask" | "keep" = "ask"): void {
-    // "keep" is navigation's (`#3359` review): two columns aren't its
-    // whole destination where a side thread follows, so it asks itself
-    // once that thread stands, refusals included.
-    const askColumns = (): void => {
-      if (reply === "ask") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
-    };
-    deps.noteDeepLinkReaderMove();
+  function chooseView(which: string): void {
     // Two columns ask for a waiting reply only once the layout stands
-    // (`#3359` review): no redraw on the way may dock it in a list
-    // being left, where the layout would then put it away.
-    const waiting = which === "columns" ? deps.replyState().pending : null;
-    if (waiting) waiting.ready = false;
+    // (`#3359` review): no redraw on the way may dock it in a list being
+    // left, and entering them restores the remembered side thread, whose
+    // own hold nests here — where this choice is itself only a step in an
+    // arrival to another thread or the cards, neither asks there. The
+    // scope's finally covers the refusals and the narrow window too.
+    // Every other view puts the reply down, so it isn't scoped.
+    if (which === "columns") {
+      deps.holdingPendingReply(() => chooseViewWithin(which));
+      return;
+    }
+    chooseViewWithin(which);
+  }
+
+  function chooseViewWithin(which: string): void {
+    deps.noteDeepLinkReaderMove();
     if (which !== "main" && !deps.threading()) {
       deps.setStatus("No threads here: Main is all of it.");
-      if (which === "columns") askColumns();
       deps.renderThreadSelect();
       return;
     }
     if ((which === "threads" || which === "columns") && !threadListOffered()) {
       deps.setStatus("This channel is a single thread: there is no list of threads to show.");
-      if (which === "columns") askColumns();
       deps.renderThreadSelect();
       return;
     }
@@ -888,12 +893,11 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     }
     if (which === "columns") {
       setLayout("two");
-      // The layout standing is what asks for a waiting reply (`#3359`
-      // review): `moveLayout` asked where the layout moved, and a
-      // window too narrow for two columns never moves it — a refused
-      // choice above asks the same way — so a reply kept waiting through Transcripts' close would otherwise wait
-      // for a poll in a list already drawing its message.
-      askColumns();
+      // The scope ending is what asks for a waiting reply (`#3359`
+      // review): `moveLayout`'s own ask is suppressed inside it, and a
+      // window too narrow for two columns never moves the layout at
+      // all, so a reply kept waiting through Transcripts' close would
+      // otherwise wait for a poll in a list already drawing its message.
       if (!layoutShown.columns()) deps.setStatus(COLUMNS_TOO_NARROW);
       return;
     }
@@ -1050,9 +1054,11 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // All is offered at once, not at the next keystroke. Back to Main, nothing above searched it again.
     deps.renderSearchInAll();
     return replying ? () => {
-      const pending = deps.replyState().pending;
-      if (pending) pending.ready = true;
-      deps.reopenPendingReply();
+      // Inside a destination's hold this layout isn't the place the
+      // reader is going to (`#3359` review), so the ask is suppressed
+      // and the outermost scope makes it — typing intact, since that
+      // ask still follows at once.
+      if (!deps.reopenPendingReply({ destinationDrawn: true })) return;
       // Still waiting: when it opens later, the keys stay where the reader has them by then.
       const still = deps.replyState().pending;
       if (still) still.typing = false;
