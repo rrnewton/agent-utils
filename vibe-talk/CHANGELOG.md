@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.7 — 2026-12-22
+
+A search chord the guards refuse no longer takes an open menu with it. Ctrl+/ used to close every menu and only then check whether Settings stood over sign-in or a list was in sight, so Recently dismissed's pop-out went down on a press that searched nothing, and the action menu over Transcripts standing alone did too; the chord is still the page's either way. Main's Unread chip also follows a reply dealt with in the thread beside it now, because the pass that redraws the roots' counts decides the chip with them — marking the last unread reply Done takes the chip away, and putting it back offers it again. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.6 — 2026-12-22
 
 The search chord judges a resize behind Settings by the layout closing it will actually show. Narrowing no longer closes Settings to search Transcripts standing alone, because the right thread beside the day won't fit; widening from the covered list now searches the cards that are about to come back, rather than refusing them. Go to message and Ctrl+S also leave Settings and Help standing over sign-in, as search already did, since neither a jump nor a message box waits there. An empty right thread also can't hide Main's Unread chip any more, and its own jump won't name a draft standing in the left column. (#3359 vibe-talk-mode-popup)

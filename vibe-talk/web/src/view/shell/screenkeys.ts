@@ -114,7 +114,9 @@ export interface ScreenKeys {
    * it searched nothing. The chord has none of those exceptions.
    *
    * An open ⋯ menu, the pace popover or the prompts tray closes first, as the back gesture closes them, so
-   * the back stack stays in step (`#304 back-gesture-in-app`). A reply open in a list stays open: the
+   * the back stack stays in step (`#304 back-gesture-in-app`) — once the guards have let it through, since a
+   * press the guards refuse shouldn't put Recently dismissed's pop-out down on its way to nothing
+   * (`#3359`). A reply open in a list stays open: the
    * search is over the list it is in. So does a message's details sheet, which is part of its row, not
    * something over the list. Then it is "/" (`searchFromKeyboard`). True wherever it is pressed, on sign-in
    * too, where there is nothing to search: the chord is never the browser's.
@@ -177,8 +179,17 @@ export interface ScreenKeys {
 export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): ScreenKeys {
   const screens = deps.screens;
 
-  function searchFromKeyboard(): boolean {
-    // `#3359`: one bar filters both columns, so / from the right thread beside Transcripts
+  /**
+   * Whether either guard refuses the search, decided before anything closes
+   * (`#3359`). Ctrl+/ used to put every menu down and only then ask, so a
+   * refused press still took Recently dismissed's pop-out with it — over
+   * sign-in, and over a covered list or Transcripts alone just the same.
+   * The chord asks this once and doesn't ask again after the menus close,
+   * since giving the focus back to a menu's button isn't a new layout for
+   * it to judge.
+   */
+  function searchRefused(): boolean {
+    // One bar filters both columns, so / from the right thread beside Transcripts
     // searches what the reader can see there, while / from Transcripts itself does nothing.
     // Asked before Settings is left, since a chord that finds no visible list shouldn't close
     // Settings on its way to nothing — and off the main screen any list that will be in
@@ -188,15 +199,23 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     // it — the same check the view chords make — so the chord leaves either
     // screen standing there rather than closing it on the way to nothing.
     const covering = screens.screen() === "settings" || screens.screen() === "help";
-    if (covering && screens.beforeSettings() !== "main") return false;
-    if (screens.view() === "discord" && !deps.searchInSight()) return false;
-    if (covering) deps.closeSettings();
+    if (covering && screens.beforeSettings() !== "main") return true;
+    return screens.view() === "discord" && !deps.searchInSight();
+  }
+
+  /** The search itself, for a press `searchRefused` has already let through. */
+  function openSearch(): boolean {
+    if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
     if (screens.screen() !== "main") return false;
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     const field = deps.byId("search-field") as HTMLInputElement;
     field.focus();
     if (typeof field.select === "function") field.select();
     return true;
+  }
+
+  function searchFromKeyboard(): boolean {
+    return !searchRefused() && openSearch();
   }
 
   function closeHelp(): void {
@@ -256,8 +275,12 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
   return {
     searchFromKeyboard,
     searchFromAnywhere() {
+      // The guards first (`#3359`), as Go to message already had them: a
+      // chord that won't search leaves every menu where it stood, and it's
+      // still taken, so the browser never gets it.
+      if (searchRefused()) return true;
       for (const name of deps.openMenus()) deps.closeOpenMenu(name);
-      searchFromKeyboard();
+      openSearch();
       return true;
     },
     gotoMessageFromKeyboard() {

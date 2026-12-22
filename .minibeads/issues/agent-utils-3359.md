@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-22T11:18:54+00:00
-updated_at: 2026-12-22T15:04:44+00:00
+updated_at: 2026-12-22T15:33:32+00:00
 ---
 
 # Description
@@ -114,9 +114,18 @@ rather than closing a screen for a jump or a box that isn't there.
 Search also judges a resize behind the screen by the layout the return
 will decide, at the width the stylesheet names now, since nothing
 decides a layout off the main screen and the layout up is the one the
-visit began with. One boundary
-remains a follow-up rather than a guess here, and #3360
-transcripts-shared-controls owns it: the shared read-mode and search
+visit began with. The chord decides all of that before any menu closes,
+since a refused press was still putting Recently dismissed's pop-out
+down on its way to nothing, and the action menu over Transcripts
+standing alone with it. Main's Unread chip belongs to the pass that
+redraws its roots' counts for the same reason: the right thread's jump
+pass can't decide a chip an empty thread would get wrong, but a reply
+marked Done or put back beside Main is exactly what that chip is
+offered for, and neither one reached it. Two boundaries
+remain follow-ups rather than guesses here. #3361 off-main-toggles owns
+Ctrl+8 and Ctrl+g, which still toggle Discuss and the document outline
+inside the hidden main screen, and #3360
+transcripts-shared-controls owns the other: the shared read-mode and search
 controls still stand over Transcripts in every layout, although their
 keys now refuse a covered column, while the fold and Summarise items
 quietly went the other way and hide over the uncovered list and beside
@@ -180,9 +189,12 @@ toggle semantics were rewritten to the popup contract instead.
   both directions — narrowed beside a day it leaves Settings standing,
   widened from the covered list it searches the cards coming back —
   and Go to message and Ctrl+S leave both screens standing over
-  sign-in too. An empty right thread leaves Main's Unread chip up, on
-  its scroll and on the Settings return, and its jump doesn't name a
-  draft standing in the left column.
+  sign-in too, and a refused search chord leaves every open menu where
+  it stood while still taking the chord. An empty right thread leaves
+  Main's Unread chip up, on its scroll and on the Settings return, its
+  jump keeps its count rather than naming a draft standing in the left
+  column, and a reply marked Done or put back in that thread decides
+  Main's chip again in both directions.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

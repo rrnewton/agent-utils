@@ -5436,8 +5436,8 @@ test("`#277 reply-in-column` with `#269 approval-card-inline` and `#467 inline-s
   await side.dispatch("scroll");
   await page.settle();
   assert.equal(page.el("side-jump-newest").hidden, false, "fixture: the right thread offers no jump");
-  assert.notEqual(page.el("side-jump-newest-label").textContent, "Draft to send",
-    "the right thread's jump named a draft standing in the left column");
+  assert.match(page.el("side-jump-newest-label").textContent, /^Newest \(\d+\)$/,
+    "the right thread's jump named a draft standing in the left column, or lost its count to it");
   assert.equal(label.textContent, "Draft to send", "the side pass took Main's draft jump away");
 });
 

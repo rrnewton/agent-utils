@@ -38,6 +38,8 @@ export interface ThreadStripDependencies {
   readFilterKeeps(): (message: Message) => boolean;
   renderCachedTimeline(): void;
   renderChannelRows(): void;
+  /** Decide Main's Unread chip again, in the column it stands over (`#3359`). */
+  renderJumpUnread(): void;
   hiddenEmpty(message: Message): boolean;
   drawnIds(): string[];
   fromGatheredThread(row: Element): boolean;
@@ -258,6 +260,16 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
       }
     }
     deps.renderChannelRows();
+    // `#3359`: and the chip those counts are offered through. This pass is
+    // the one that brings Main's roots up to date, often when nothing else
+    // of Main's is drawn — a reply marked Done or put back in the thread
+    // beside it, a reply that arrived — so it's the one that has to decide
+    // the chip, here in Main's own column. The side column's jump pass
+    // can't, since an empty right thread would decide it instead, and a
+    // side scroll shouldn't walk every one of Main's rows for the measure
+    // either. A count that changed the rows themselves went through
+    // `renderCachedTimeline` above, whose tools already decided it.
+    deps.inColumn(deps.mainColumn(), () => deps.renderJumpUnread());
     // The picker's rows carry the same threads' unread badges; keep them current too.
     if (deps.renderThreadSelect) deps.renderThreadSelect();
   }
