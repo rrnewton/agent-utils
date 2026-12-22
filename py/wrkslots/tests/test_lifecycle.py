@@ -49,6 +49,7 @@ WRKSLOTS = PACKAGE_ROOT / "__main__.py"
 COMPATIBILITY_COMMAND = PY_ROOT / "wrkslots.py"
 sys.path.insert(0, str(PY_ROOT))
 from wrkslots import cli as wrkslots  # noqa: E402
+from wrkslots import privexec  # noqa: E402
 from wrkslots import slotimage  # noqa: E402
 from wrkslots import yamlconfig  # noqa: E402
 
@@ -762,6 +763,9 @@ def install_validation_exclusion_fixture(
     identity-namespace process.  In the latter environment, use the same
     passwordless, root-owned command boundary as production instead of assuming
     that ``/data/misc`` exists or that the test interpreter is namespace root.
+    That boundary is real sudo, though, so while the test-run sudo guard
+    (#2685) refuses it the case skips by name rather than failing on the
+    guard and the session canary with it.
     """
 
     identity_namespace = wrkslots._has_identity_user_namespace()
@@ -780,6 +784,47 @@ def install_validation_exclusion_fixture(
         root.mkdir(mode=0o1777)
         root.chmod(0o1777)
     else:
+        # An identity-namespace user can't own the sticky root, and the
+        # product's exclusion commands behind it verify a uid-0 context,
+        # so there's no stand-in to route this through: a fake runner
+        # leaves the operator owning the root, which the uid-0 assertion
+        # below rejects. Asking the policy with ``record=False`` writes no
+        # canary entry. In an admitted gate, where the guard is off for
+        # now, and with the owner's ``WRKSLOTS_ALLOW_ROOT_TESTS=1``
+        # opt-in, the policy doesn't refuse and the case runs exactly as
+        # it did before the guard existed; mapped namespace root above
+        # never asks, since it needs no sudo at all.
+        refused = privexec.refusal(
+            [
+                "/usr/bin/sudo", "-n", "-u", "root", "--",
+                "/usr/bin/mkdir", "--mode=1777", "--", str(root),
+            ],
+            "cli._run_root_owned_command",
+            record=False,
+        )
+        if refused is not None:
+            # Name the case in the reason, or pytest folds every case
+            # this fixture serves into one aggregated skip line. One
+            # caller collects finalizers through a stand-in request
+            # with no node, so the current-test marker names that one.
+            try:
+                case = request.node.name
+            except AttributeError:
+                case = (
+                    os.environ.get("PYTEST_CURRENT_TEST", "")
+                    .split(" (")[0]
+                    .rsplit("::", 1)[-1]
+                    or "this case"
+                )
+            pytest.skip(
+                f"{case}: validation-exclusion coverage lost, since it needs a "
+                "root-owned sticky exclusion root and the uid-0 commands "
+                "behind it, and the sudo guard (#2685 "
+                "wrkslots-tests-reach-real-sudo) is on in this "
+                "identity-namespace session; it still runs as mapped "
+                "namespace root, in an admitted gate, and with "
+                "WRKSLOTS_ALLOW_ROOT_TESTS=1"
+            )
         wrkslots._root_validation_exclusion_command(
             Path("/usr/bin/mkdir"),
             ("--mode=1777", "--", str(root)),
@@ -939,6 +984,149 @@ def install_validation_exclusion_fixture(
     _MAPPED_VALIDATION_EXCLUSION_PROJECTS.add(project)
     setup_complete = True
     return root
+
+
+def test_validation_exclusion_fixture_skips_only_while_the_sudo_guard_refuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+) -> None:
+    """#2685: the identity branch skips only while the policy actually refuses.
+
+    The root command is replaced with a sentinel, so the allowed paths
+    prove they reach the real ``mkdir`` without running sudo here, and a
+    fixture that skipped unconditionally would fail this case instead of
+    quietly skipping it. Mapped namespace root gets the same trick one
+    branch over, because the namespace partition's own exclusion cases
+    can't show it doesn't skip: a skip there would just skip them, and
+    the suite would stay green with less coverage.
+    """
+
+    monkeypatch.setattr(wrkslots, "_has_identity_user_namespace", lambda: True)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    calls: list[tuple[Path, tuple[str, ...], str]] = []
+
+    def command(
+        program: Path,
+        arguments: Sequence[str],
+        label: str,
+        *,
+        allow_stdout: bool = False,
+    ) -> bytes:
+        del allow_stdout
+        calls.append((program, tuple(arguments), label))
+        raise RuntimeError("fixture root command reached")
+
+    monkeypatch.setattr(wrkslots, "_root_validation_exclusion_command", command)
+    canary = tmp_path / "canary.jsonl"
+    monkeypatch.setenv(privexec.NO_SUDO_ENV, "1")
+    monkeypatch.delenv(privexec.ALLOW_ENV, raising=False)
+    monkeypatch.setenv(privexec.CANARY_ENV, str(canary))
+    project = tmp_path / "project"
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        install_validation_exclusion_fixture(project, monkeypatch, request)
+    reason = str(skipped.value)
+    assert reason.startswith(
+        "test_validation_exclusion_fixture_skips_only_while_the_sudo_guard_refuses: "
+        "validation-exclusion coverage lost"
+    )
+    # The name is only half of a useful skip. The reason also has to say
+    # why the coverage is lost, whose guard lost it, and where the case
+    # still runs, or a hosted skip line names a hole nobody can act on.
+    assert "root-owned sticky exclusion root and the uid-0 commands" in reason
+    assert "#2685 wrkslots-tests-reach-real-sudo" in reason
+    assert (
+        "it still runs as mapped namespace root, in an admitted gate, and with "
+        "WRKSLOTS_ALLOW_ROOT_TESTS=1" in reason
+    )
+    assert calls == []
+    assert not canary.exists()
+
+    # The one caller that collects finalizers through a stand-in request
+    # has no node, so the current-test marker has to name it. Falling
+    # back to "this case" would fold that skip back into anonymity.
+    finalizers: list[Callable[[], object]] = []
+
+    class CollectingRequest:
+        def addfinalizer(self, finalizer: Callable[[], object]) -> None:
+            finalizers.append(finalizer)
+
+    with monkeypatch.context() as patch:
+        patch.setenv(
+            "PYTEST_CURRENT_TEST",
+            "py/wrkslots/tests/test_lifecycle.py::"
+            "test_validation_exclusion_fixture_rejects_own_guard_in_shared_root (call)",
+        )
+        with pytest.raises(pytest.skip.Exception) as stand_in_skipped:
+            install_validation_exclusion_fixture(
+                project, monkeypatch, cast(pytest.FixtureRequest, CollectingRequest())
+            )
+    assert str(stand_in_skipped.value).startswith(
+        "test_validation_exclusion_fixture_rejects_own_guard_in_shared_root: "
+        "validation-exclusion coverage lost"
+    )
+    assert finalizers == []
+    assert calls == []
+    assert not canary.exists()
+
+    # Mapped namespace root needs no sudo, so the guard being on can't
+    # excuse it from its own mkdir. The skip is caught and failed rather
+    # than left to propagate, since a propagated skip is exactly the
+    # quiet coverage loss this half exists to turn red.
+    mkdir_calls: list[tuple[Path, int, bool, bool]] = []
+
+    def mkdir(
+        path: Path, mode: int = 0o777, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        mkdir_calls.append((path, mode, parents, exist_ok))
+        raise RuntimeError("fixture mapped mkdir reached")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wrkslots, "_has_identity_user_namespace", lambda: False)
+        patch.setattr(os, "geteuid", lambda: 0)
+        patch.setattr(Path, "mkdir", mkdir)
+        try:
+            install_validation_exclusion_fixture(project, monkeypatch, request)
+        except pytest.skip.Exception as skipped_anyway:
+            pytest.fail(f"mapped namespace root skipped while guarded: {skipped_anyway}")
+        except RuntimeError as reached:
+            assert str(reached) == "fixture mapped mkdir reached"
+        else:
+            pytest.fail("mapped namespace root neither skipped nor reached its mkdir")
+    assert len(mkdir_calls) == 1
+    mapped_root, mapped_mode, mapped_parents, mapped_exist_ok = mkdir_calls[0]
+    assert mapped_root.parent == Path("/tmp")
+    assert mapped_root.name.startswith(".wrkslots-validation-exclusion.")
+    assert (mapped_mode, mapped_parents, mapped_exist_ok) == (0o1777, False, False)
+    assert calls == []
+    assert not canary.exists()
+
+    def reaches_the_root_command() -> None:
+        try:
+            install_validation_exclusion_fixture(project, monkeypatch, request)
+        except pytest.skip.Exception as skipped_anyway:
+            pytest.fail(f"the fixture skipped while allowed: {skipped_anyway}")
+        except RuntimeError as reached:
+            assert str(reached) == "fixture root command reached"
+        else:
+            pytest.fail("the fixture neither skipped nor reached its root command")
+
+    # The owner's opt-in runs the case, and so does an admitted gate,
+    # whose session guard removes the marker (sudo_guard.py).
+    monkeypatch.setenv(privexec.ALLOW_ENV, "1")
+    reaches_the_root_command()
+    monkeypatch.delenv(privexec.ALLOW_ENV)
+    monkeypatch.delenv(privexec.NO_SUDO_ENV)
+    reaches_the_root_command()
+    assert len(calls) == 2 and calls[0] == calls[1]
+    program, arguments, label = calls[0]
+    assert program == Path("/usr/bin/mkdir")
+    assert arguments[:2] == ("--mode=1777", "--")
+    assert Path(arguments[2]).parent == Path("/tmp")
+    assert Path(arguments[2]).name.startswith(".wrkslots-validation-exclusion.")
+    assert Path(arguments[2]) == mapped_root
+    assert label == "create the validation exclusion fixture root"
+    assert not canary.exists()
 
 
 def validation_exclusion_command_arguments(
