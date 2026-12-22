@@ -3939,6 +3939,66 @@ slot's CPU and memory caps hold for the daemon and its actions. The
 file is checkout-local (never checked in) and dies with the slot;
 checkouts without `.buckconfig` get no file.
 
+`configuration.eden_precreated_redirections` lists top-level checkout
+paths that create adds as bind redirections in every new Eden slot
+(#3365 eden-precreated-redirections), for a build tool that would
+otherwise run `eden redirect add` itself during a build. The daemon
+derives a redirection target under host scratch, so a tool-added one
+spends host disk that no slot record or teardown can reach, and
+ordinary removal then refuses the slot because that live target isn't
+its recorded storage. Create instead adds each configured path the
+clone didn't already redirect, through the slot's own `--config-dir`
+and with `--strict`, then retargets the daemon's whole list with the
+one mechanism clone-time redirections already take. `buck-out` lands
+on the slot's scratch buck-out root where a build cache root exists,
+and everything else lands at `<slot>/<path>-target`, bound or linked
+and recorded in `.eden-state/wrkslots-redirections.json`. A tool that
+repeats its add on every build therefore finds the redirection
+already configured, and its output is the slot's to reclaim.
+
+The refusals are deliberately strict, and each one rolls the create
+back. A configured path the clone already redirects as something
+other than a bind refuses, since the project asked for a bind and
+nobody can promise the tool's later add an "already configured" over
+a symlink; an add that fails, or one the daemon doesn't list as a
+bind afterwards, refuses the same way. So does a fresh list that
+doesn't carry the clone-time redirections whole and unchanged,
+because that list is what retargeting reads, and a redirection it
+dropped would keep its live target on host scratch while create
+reported success.
+
+```yaml
+eden_precreated_redirections: ["antlir2-out"]
+ignorable_keys: ["eden_precreated_redirections"]
+```
+
+The target is slot storage, but don't read that as a hard per-slot
+ceiling for everything a tool writes there. In a worktrees image with
+`slot_quota_bytes` set, ordinary files in a non-`buck-out` target
+spend the slot subvolume's quota. A btrfs subvolume the tool creates
+inside the target still gets its own unlimited qgroup under simple
+quotas, though, so layer subvolumes aren't capped per slot at all:
+they're bounded only by the worktrees image, they can fill it and
+give neighbouring slots ENOSPC, and teardown reclaims them with the
+slot. The other shapes have no slot quota to spend in the first
+place. A plain-directory slot isn't a subvolume, an image without
+`slot_quota_bytes` caps nothing, and `buck-out` on its scratch root
+sits outside the slot quota by design. What this key buys in every
+shape is custody — the output is recorded, bounded by the storage
+that holds it, and removed with the slot — rather than a per-slot
+ceiling nobody enforces. A hard cap for layer subvolumes would need a
+different substrate, such as a per-slot image for the target.
+
+Existing slots don't change. A redirection a build already added on
+host scratch stays there until an operator moves or removes it
+through Eden, which removal will ask for by name, so a lane that
+means to build layers should take a fresh slot once the configuration
+lands. The first real slot after that is also worth reading back
+before lanes trust it, since the hermetic tests prove the calls
+create issues and a hand-run slot proved real Eden accepts them in
+that order, while no patched create has run against a shared
+registry yet.
+
 Register one with an isolated project (its own `.wrkslots.yml`, its
 own worktrees root, never another team's registry):
 

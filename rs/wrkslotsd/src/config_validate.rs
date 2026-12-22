@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.26.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.29.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// The release whose readers understand `planned.attach_existing` in a
@@ -54,7 +54,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 43] = [
+const OPTIONAL: [&str; 44] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -64,6 +64,7 @@ const OPTIONAL: [&str; 43] = [
     "eden_mount_protocol",
     "eden_hand_unit_patterns",
     "eden_probe_slice",
+    "eden_precreated_redirections",
     "build_cache_root",
     "kache",
     "kache_store",
@@ -2392,6 +2393,48 @@ pub(crate) fn validate_eden_probe_slice(value: &Value) -> Result<String> {
     Ok(raw.to_owned())
 }
 
+/// Configured bind redirections for a new Eden slot, mirroring
+/// Python `_validate_eden_precreated_redirections`: top-level
+/// checkout paths only, never dotted, duplicated or unbounded.
+/// Eden creation itself stays with the Python edition; this reader
+/// judges the key so it never refuses a configuration Python loads.
+pub(crate) fn validate_eden_precreated_redirections(value: &Value) -> Result<Vec<String>> {
+    let items = value
+        .as_array()
+        .ok_or("configuration.eden_precreated_redirections must be a list")?;
+    if items.len() > 16 {
+        return Err(format!(
+            "configuration.eden_precreated_redirections allows at most 16 paths, got {}",
+            items.len()
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let raw = as_str(item, "configuration.eden_precreated_redirections entry")?;
+        let safe = !raw.is_empty()
+            && raw.len() <= 128
+            && raw
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+            && raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !safe {
+            return Err(format!(
+                "configuration.eden_precreated_redirections entries must be top-level checkout paths: {raw:?}"
+            ));
+        }
+        if out.iter().any(|seen| seen == raw) {
+            return Err(format!(
+                "configuration.eden_precreated_redirections must not contain duplicates: {raw:?}"
+            ));
+        }
+        out.push(raw.to_owned());
+    }
+    Ok(out)
+}
+
 fn normpath_absolute(raw: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     for part in raw.split('/') {
@@ -2894,6 +2937,10 @@ pub(crate) fn load_config_with_sha(
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_eden_probe_slice(value)?)),
     };
+    let eden_precreated_redirections = match raw.get("eden_precreated_redirections") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_eden_precreated_redirections(value)?)),
+    };
     let build_cache_root = match raw.get("build_cache_root") {
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_build_cache_root(value, &root)?)),
@@ -3284,6 +3331,12 @@ pub(crate) fn load_config_with_sha(
             .expect("config payload object")
             .insert("eden_probe_slice".to_owned(), value);
     }
+    if let Some(value) = eden_precreated_redirections {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("eden_precreated_redirections".to_owned(), value);
+    }
     if let Some(value) = build_cache_root {
         payload
             .as_object_mut()
@@ -3655,6 +3708,54 @@ mod tests {
             "app.slice"
         );
         assert!(validate_eden_probe_slice(&json!("not-a-slice")).is_err());
+    }
+
+    #[test]
+    fn eden_precreated_redirections_validate() {
+        assert_eq!(
+            validate_eden_precreated_redirections(&json!(["antlir2-out", "buck-out"]))
+                .expect("two paths"),
+            ["antlir2-out", "buck-out"]
+        );
+        assert_eq!(
+            validate_eden_precreated_redirections(&json!([])).expect("empty"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            validate_eden_precreated_redirections(&json!(["a".repeat(128)]))
+                .expect("exactly 128")
+                .len(),
+            1
+        );
+        for bad in [
+            json!(["sub/antlir2-out"]),
+            json!([".eden"]),
+            json!([".."]),
+            json!(["antlir2-out", "antlir2-out"]),
+            json!(["a;rm"]),
+            json!([""]),
+            json!(["a".repeat(129)]),
+            json!(["-a"]),
+            json!(["_a"]),
+            json!(["a\n"]),
+            json!("antlir2-out"),
+            json!([1]),
+            json!([null]),
+        ] {
+            assert!(
+                validate_eden_precreated_redirections(&bad).is_err(),
+                "{bad}"
+            );
+        }
+        let many: Vec<String> = (0..17).map(|n| format!("out-{n}")).collect();
+        assert!(validate_eden_precreated_redirections(&json!(many)).is_err());
+        let most: Vec<String> = (0..16).map(|n| format!("out-{n}")).collect();
+        assert_eq!(
+            validate_eden_precreated_redirections(&json!(most))
+                .expect("exactly sixteen")
+                .len(),
+            16
+        );
     }
 
     #[test]

@@ -1026,6 +1026,15 @@ class _StubEdenDaemon:
         self.fail_fixup = False
         self.escape_after_fixup = False
         self.wedged = False
+        # Targets the daemon derives for a redirect add, and the ways
+        # that add can fail to put a bind on its list, plus a re-list
+        # that loses the clone-time redirections it started with.
+        self.add_targets: dict[str, str] = {}
+        self.fail_add = False
+        self.drop_added = False
+        self.added_kind: str | None = None
+        self.drop_clone_on_relist = False
+        self.clone_paths = {item["repo_path"] for item in redirections}
 
     discovery_root: str | None = None
     cloned_mount: str | None = None
@@ -1061,8 +1070,36 @@ class _StubEdenDaemon:
                 ),
                 "",
             )
+        if rest[:2] == ["redirect", "add"]:
+            if self.fail_add:
+                return (1, "", "add boom")
+            mount = rest[rest.index("--mount") + 1]
+            path, kind = rest[-2], rest[-1]
+            target = self.add_targets[path]
+            # The real daemon makes its derived directory and the
+            # mount point, then bind-mounts one over the other.
+            Path(target).mkdir(parents=True, exist_ok=True)
+            (Path(mount) / path).mkdir(exist_ok=True)
+            if not self.drop_added:
+                self.redirections.append(
+                    {
+                        "repo_path": path,
+                        "type": self.added_kind or kind,
+                        "target": target,
+                    }
+                )
+            return (0, "", "")
         if rest[:2] == ["redirect", "list"]:
-            return (0, json.dumps(self.redirections), "")
+            listed = self.redirections
+            if self.drop_clone_on_relist and any(
+                call[3:5] == ("redirect", "add") for call in self.calls
+            ):
+                listed = [
+                    item
+                    for item in listed
+                    if item["repo_path"] not in self.clone_paths
+                ]
+            return (0, json.dumps(listed), "")
         if rest[:2] == ["redirect", "fixup"]:
             if self.fail_fixup:
                 return (1, "", "fixup boom")
@@ -1214,6 +1251,219 @@ def test_nonempty_derived_target_is_refused_and_cleaned(
     assert not slot.exists()
     # Nothing beyond what the create made was deleted.
     assert (derived / "keep.txt").read_text() == "evidence\n"
+
+
+def _precreated_daemon(tmp_path: Path) -> tuple[_StubEdenDaemon, Path, Path]:
+    buck_derived = tmp_path / "host-scratch" / "edenfsZredirectionsZbuck-out"
+    antlir_derived = tmp_path / "host-scratch" / "edenfsZredirectionsZantlir2-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(buck_derived)}]
+    )
+    daemon.add_targets = {"antlir2-out": str(antlir_derived)}
+    return daemon, buck_derived, antlir_derived
+
+
+def test_precreated_redirection_lands_in_the_slot_like_a_clone_time_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The build tool's own redirection can't escape to host scratch.
+
+    Create adds the configured path through this slot's --config-dir
+    and the one retargeting loop then records both redirections, so
+    teardown already knows how to clean the new one.
+    """
+    root = _eden_project(tmp_path)
+    with (root / ".wrkslots.yml").open("a", encoding="utf-8") as handle:
+        handle.write('eden_precreated_redirections: ["antlir2-out"]\n')
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    assert config.eden_precreated_redirections == ("antlir2-out",)
+    daemon, buck_derived, antlir_derived = _precreated_daemon(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "targets"))
+
+    assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
+
+    slot = wrkslots_cli._slot_directory(config, "eden-a", "agent")
+    mount = tmp_path / "eden-mounts" / "agent" / "eden-a"
+    adds = [call for call in daemon.calls if call[3:5] == ("redirect", "add")]
+    assert adds == [
+        (
+            "eden", "--config-dir", str(slot / ".eden-state"), "redirect",
+            "add", "--mount", str(mount), "--strict", "antlir2-out", "bind",
+        )
+    ]
+    # buck-out keeps its scratch root, outside any slot quota; the
+    # precreated path lands in the slot, where every other
+    # non-buck-out redirection already lands. This plain-directory
+    # fixture has no quota, so it proves custody rather than a cap.
+    buck_root = wrkslots_cli._slot_buck_out_root(config, "eden-a")
+    assert buck_root is not None
+    assert buck_derived.is_symlink()
+    assert os.path.realpath(buck_derived) == str(buck_root)
+    assert antlir_derived.is_symlink()
+    assert os.path.realpath(antlir_derived) == str(slot / "antlir2-out-target")
+    forms = json.loads(
+        (slot / ".eden-state" / "wrkslots-redirections.json").read_text()
+    )["redirections"]
+    assert forms["antlir2-out"] == {
+        "derived": str(antlir_derived),
+        "form": "symlink",
+        "target": str(slot / "antlir2-out-target"),
+    }
+    assert set(forms) == {"buck-out", "antlir2-out"}
+    # Removal's ownership proof accepts both live targets as recorded.
+    owned = wrkslots_cli._eden_derived_redirections(
+        config, slot, (str(buck_derived), str(antlir_derived))
+    )
+    assert {str(item.derived) for item in owned} == {
+        str(buck_derived), str(antlir_derived)
+    }
+    assert daemon.daemon_writes() == []
+
+
+def test_a_clone_time_redirection_is_not_added_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = tmp_path / "slot-a"
+    derived = tmp_path / "scratch" / "antlir2-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "antlir2-out", "type": "bind", "target": str(derived)}]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    config = dataclasses.replace(
+        _direct_config(tmp_path), eden_precreated_redirections=("antlir2-out",)
+    )
+    args = argparse.Namespace(
+        slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+
+    _checkout, in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot
+    )
+
+    assert not [c for c in daemon.calls if c[3:5] == ("redirect", "add")]
+    assert in_slot == ("antlir2-out-target",)
+    assert os.path.realpath(derived) == str(slot / "antlir2-out-target")
+
+
+@pytest.mark.parametrize("mode", ["fail_add", "drop_added"])
+def test_a_precreated_redirection_that_does_not_land_rolls_the_create_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    slot = tmp_path / "slot-a"
+    daemon, _buck, _antlir = _precreated_daemon(tmp_path)
+    setattr(daemon, mode, True)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    config = dataclasses.replace(
+        _direct_config(tmp_path), eden_precreated_redirections=("antlir2-out",)
+    )
+    args = argparse.Namespace(
+        slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+
+    with pytest.raises(wrkslots_cli.Refusal, match="precreated redirection"):
+        wrkslots_cli._provision_eden_slot(config, args, slot)
+
+    config_dir = str(slot / ".eden-state")
+    assert daemon.daemon_writes()
+    assert all(call[2] == config_dir for call in daemon.daemon_writes())
+    assert not slot.exists()
+
+
+def test_a_relist_that_drops_a_clone_time_redirection_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fresh list replaces the clone-time one, so it must carry it.
+
+    Without this refusal a list that lost buck-out created the slot
+    successfully and left buck-out's live target on host scratch,
+    unrecorded, which is the escape the key exists to close.
+    """
+    slot = tmp_path / "slot-a"
+    daemon, _buck, _antlir = _precreated_daemon(tmp_path)
+    daemon.drop_clone_on_relist = True
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    config = dataclasses.replace(
+        _direct_config(tmp_path), eden_precreated_redirections=("antlir2-out",)
+    )
+    args = argparse.Namespace(
+        slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+
+    with pytest.raises(wrkslots_cli.Refusal, match="whole and unchanged"):
+        wrkslots_cli._provision_eden_slot(config, args, slot)
+
+    assert daemon.daemon_writes()
+    assert not slot.exists()
+
+
+def test_a_clone_time_symlink_does_not_satisfy_a_configured_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = tmp_path / "slot-a"
+    derived = tmp_path / "scratch" / "antlir2-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "antlir2-out", "type": "symlink", "target": str(derived)}]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    config = dataclasses.replace(
+        _direct_config(tmp_path), eden_precreated_redirections=("antlir2-out",)
+    )
+    args = argparse.Namespace(
+        slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+
+    with pytest.raises(wrkslots_cli.Refusal, match="symlink redirection"):
+        wrkslots_cli._provision_eden_slot(config, args, slot)
+
+    assert not [c for c in daemon.calls if c[3:5] == ("redirect", "add")]
+    assert not slot.exists()
+
+
+def test_an_add_listed_as_a_symlink_rolls_the_create_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = tmp_path / "slot-a"
+    daemon, _buck, _antlir = _precreated_daemon(tmp_path)
+    daemon.added_kind = "symlink"
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    config = dataclasses.replace(
+        _direct_config(tmp_path), eden_precreated_redirections=("antlir2-out",)
+    )
+    args = argparse.Namespace(
+        slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+
+    with pytest.raises(wrkslots_cli.Refusal, match="not a bind"):
+        wrkslots_cli._provision_eden_slot(config, args, slot)
+
+    assert not slot.exists()
+
+
+def test_eden_precreated_redirections_validate_at_load() -> None:
+    validate = wrkslots_cli._validate_eden_precreated_redirections
+    assert validate(["antlir2-out", "buck-out"]) == ("antlir2-out", "buck-out")
+    assert validate([]) == ()
+    assert len(validate([f"out-{n}" for n in range(16)])) == 16
+    assert validate(["a" * 128]) == ("a" * 128,)
+    for bad in (
+        ["sub/antlir2-out"],
+        [".eden"],
+        [".."],
+        ["antlir2-out", "antlir2-out"],
+        ["a;rm"],
+        [""],
+        ["a" * 129],
+        ["-a"],
+        ["_a"],
+        ["a\n"],
+        [f"out-{n}" for n in range(17)],
+        "antlir2-out",
+        [1],
+        [None],
+    ):
+        with pytest.raises(wrkslots_cli.StateError):
+            validate(bad)
 
 
 def _eden_project(tmp_path: Path) -> Path:
@@ -9454,6 +9704,34 @@ def test_in_image_redirection_binds_buck_out_to_scratch(
     )["redirections"]
     assert forms["buck-out"]["form"] == "bind"
     assert forms["buck-out"]["target"] == str(buck_root)
+
+
+def test_in_image_precreated_redirection_binds_into_the_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    daemon, buck_derived, antlir_derived = _precreated_daemon(tmp_path)
+    config, slot_path, args, binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+    config = dataclasses.replace(
+        config, eden_precreated_redirections=("antlir2-out",)
+    )
+
+    _checkout, in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+
+    buck_root = wrkslots_cli._slot_buck_out_root(config, "eden-a")
+    assert binds == {
+        buck_derived: buck_root,
+        antlir_derived: slot_path / "antlir2-out-target",
+    }
+    assert in_slot == ("antlir2-out-target",)
+    forms = json.loads(
+        (slot_path / ".eden-state" / "wrkslots-redirections.json").read_text()
+    )["redirections"]
+    assert forms["antlir2-out"]["form"] == "bind"
+    assert forms["antlir2-out"]["target"] == str(slot_path / "antlir2-out-target")
 
 
 def test_in_image_bind_failure_falls_back_to_symlink(
