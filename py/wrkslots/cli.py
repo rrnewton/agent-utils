@@ -11998,15 +11998,21 @@ def _git_discovery_refusal(stderr: str) -> str | None:
     gitfile pointed at under the first spelling, and by the hosted
     runner's 2.56.1 it names the gitfile itself instead. Callers that
     recognised only the first spelling therefore read a stale gitfile as
-    an indeterminate probe on a current Git. The fatal line decides,
-    wherever Git put a warning around it, and any other answer is None.
+    an indeterminate probe on a current Git. Only the first fatal line
+    decides, wherever Git put a warning around it: Git prints paths raw,
+    so a newline in a directory name can put a second fatal-shaped line
+    under the fatal it exited on, and that line is the path's own words
+    rather than an answer. Any other first fatal is None.
     """
 
     for line in stderr.splitlines():
+        if not line.startswith("fatal:"):
+            continue
         if line.startswith("fatal: not a git repository"):
             return "no-repository"
         if line.startswith("fatal: gitfile does not point to a valid repository"):
             return "rejected-gitfile"
+        return None
     return None
 
 

@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.3] - 2026-12-22
+
+### Fixed
+
+- Only Git's first fatal line decides whether discovery found no
+  repository, in both editions (#2895 hosted-recovery-gate). Git
+  prints paths raw, so a newline in a directory name can put a second
+  fatal-shaped line under the fatal it exited on, and 0.26.2 returned
+  the first recognised line anywhere in the answer. An invalid
+  gitfile, or a dubious-ownership repository, at such a path could
+  therefore borrow the no-repository verdict from the path's own
+  words; provenance's marker backstop kept that to a vaguer refusal,
+  but registration would skip a probe strict admission should refuse
+  on. Warnings before the fatal and hints after it still don't
+  matter, and a genuine stale gitfile at a newline-bearing path
+  classifies by its own first line.
+
 ## [0.26.2] - 2026-12-22
 
 ### Fixed

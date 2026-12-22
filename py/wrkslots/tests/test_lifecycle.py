@@ -27838,6 +27838,54 @@ def test_handoff_provenance_without_a_marker_keeps_its_boundaries(
         wrkslots._git_worktree_root_for_handoff_source(source, "handoff input")
 
 
+def test_git_discovery_judges_only_the_first_fatal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Git prints paths raw, so a newline in a directory name can put a
+    # second fatal-shaped line under the fatal Git exited on. This host's
+    # Git really answers a malformed .git file in such a directory with
+    # the first shape here; it must not borrow the no-repository verdict
+    # from the path's own words.
+    borrowed = (
+        "fatal: invalid gitfile format: /x/a\n"
+        "fatal: not a git repository: x/.git\n"
+    )
+    assert wrkslots._git_discovery_refusal(borrowed) is None
+    assert (
+        wrkslots._git_discovery_refusal(
+            "fatal: detected dubious ownership in repository at '/x/a\n"
+            "fatal: gitfile does not point to a valid repository: x/.git'\n"
+        )
+        is None
+    )
+    # Warnings before the fatal and hints after it don't move the verdict,
+    # and a genuine answer at a newline-bearing path still decides by its
+    # own first line.
+    assert (
+        wrkslots._git_discovery_refusal(
+            "warning: unable to access config\n"
+            "fatal: not a git repository: /x/a\n"
+            "fatal: invalid gitfile format: x/.git\n"
+            "hint: see the documentation\n"
+        )
+        == "no-repository"
+    )
+    assert (
+        wrkslots._git_discovery_refusal(
+            "fatal: gitfile does not point to a valid repository: /x/a\n"
+            "fatal: not a git repository: x/.git\n"
+        )
+        == "rejected-gitfile"
+    )
+    # Registration hasn't got provenance's marker backstop, so the
+    # borrowed verdict is where it bites: strict admission would skip an
+    # indeterminate probe instead of refusing on it.
+    _git_answering(monkeypatch, borrowed)
+    membership = wrkslots._repository_membership(wrkslots._GitVcs(), tmp_path)
+    assert membership != "not-a-repository"
+    assert "invalid gitfile format" in membership
+
+
 def test_historical_unprovenanced_read_is_manual_only_when_legacy_absent(
     tmp_path: Path,
 ) -> None:
@@ -34097,7 +34145,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.26.2\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.26.3\ncommit ")
 
     repaired = _repair(project)
 

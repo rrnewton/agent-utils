@@ -45,15 +45,22 @@ fn git_discovery_refusal(stderr: &str) -> Option<GitDiscovery> {
     // Through 2.53 Git named the directory a stale gitfile pointed at
     // under the long-standing spelling; by the hosted runner's 2.56.1 it
     // names the gitfile itself, so recognising only the first spelling
-    // read a stale gitfile as an indeterminate probe. The fatal line
-    // decides, wherever Git put a warning around it.
+    // read a stale gitfile as an indeterminate probe. Only the first
+    // fatal line decides, wherever Git put a warning around it: Git
+    // prints paths raw, so a newline in a directory name can put a
+    // second fatal-shaped line under the fatal it exited on, and that
+    // line is the path's own words rather than an answer.
     for line in stderr.lines() {
+        if !line.starts_with("fatal:") {
+            continue;
+        }
         if line.starts_with("fatal: not a git repository") {
             return Some(GitDiscovery::NoRepository);
         }
         if line.starts_with("fatal: gitfile does not point to a valid repository") {
             return Some(GitDiscovery::RejectedGitfile(stderr.to_string()));
         }
+        return None;
     }
     None
 }
@@ -1195,5 +1202,39 @@ mod tests {
             None
         );
         assert_eq!(git_discovery_refusal(""), None);
+    }
+
+    #[test]
+    fn discovery_judges_only_the_first_fatal() {
+        // Git prints paths raw, so a newline in a directory name can put
+        // a second fatal-shaped line under the fatal Git exited on. The
+        // path's own words must not lend that fatal a verdict it never
+        // carried, whichever recognised spelling they imitate.
+        assert_eq!(
+            git_discovery_refusal(
+                "fatal: invalid gitfile format: /x/a\nfatal: not a git repository: x/.git\n"
+            ),
+            None
+        );
+        assert_eq!(
+            git_discovery_refusal(
+                "fatal: detected dubious ownership in repository at '/x/a\nfatal: gitfile does not point to a valid repository: x/.git'\n"
+            ),
+            None
+        );
+        // Hints after the fatal don't move the verdict either, and a
+        // genuine answer at a newline-bearing path still decides by its
+        // own first line.
+        assert_eq!(
+            git_discovery_refusal(
+                "warning: unable to access config\nfatal: not a git repository: /x/a\nfatal: invalid gitfile format: x/.git\nhint: see the documentation\n"
+            ),
+            Some(GitDiscovery::NoRepository)
+        );
+        let stale = "fatal: gitfile does not point to a valid repository: /x/a\nfatal: not a git repository: x/.git\n";
+        assert_eq!(
+            git_discovery_refusal(stale),
+            Some(GitDiscovery::RejectedGitfile(stale.to_string()))
+        );
     }
 }
