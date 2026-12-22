@@ -3753,6 +3753,22 @@ test("`#3359 vibe-talk-mode-popup`: the keys no pane owns don't reach the channe
     assert.deepStrictEqual(channelState(page), covered,
       `${JSON.stringify(fields)} ${key} acted on the channel Transcripts covers`);
   }
+  // A refused Ctrl+/ doesn't take an open menu with it either (`#3359`):
+  // the chord used to close every menu and only then ask whether a list
+  // was in sight, so Transcripts standing alone lost the action menu to
+  // a press that searched nothing. The chord is still the page's.
+  await page.el("action-menu-open").click();
+  await page.settle();
+  assert.equal(page.el("action-menu").hidden, false, "fixture: the action menu didn't open over Transcripts");
+  page.el("action-menu-open").focus();
+  const menuUp = channelState(page);
+  const refused = await press(page, page.el("action-menu-open"), "/", { ctrlKey: true });
+  assert.equal(refused.defaulted, false, "Ctrl+/ over Transcripts alone was left to the browser");
+  assert.equal(page.el("action-menu").hidden, false, "Ctrl+/ closed the action menu for a search it refused");
+  assert.deepStrictEqual(channelState(page), menuUp, "Ctrl+/ over Transcripts alone changed something");
+  await page.el("action-menu-open").click();
+  await page.settle();
+  page.el("scroll-area").focus();
   // Escape is Transcripts', not the invisible strip's, and the strip and its
   // mark are still there when the view goes.
   await press(page, page.el("scroll-area"), "Escape");

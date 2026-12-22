@@ -710,11 +710,13 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function renderJumpUnread(): void {
-    // `#3359`: one chip, over Main, as the bookmark's beside it is. A side
+    // `#3359`: one chip, over Main. A side
     // pass asked the working column whether its list was emptied, so an
     // empty right thread hid an Unread chip Main had just offered — on a
     // side scroll before, and on every return from Settings now that the
-    // jumps shown are decided in each column.
+    // jumps shown are decided in each column. What the right thread does
+    // change of Main's reaches this through `syncUnreadReplies`, which
+    // redraws the roots' counts and then decides the chip in Main's column.
     if (deps.side()) return;
     const chip = el("jump-unread");
     const shown = unreadAboveTarget() !== null;
