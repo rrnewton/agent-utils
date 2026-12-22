@@ -681,8 +681,9 @@ def test_config_locations_chain_and_links(h: Harness) -> None:
     check_directory_chain(Path("/etc"), owner=0)
     with pytest.raises(ScratchError):
         check_directory_chain(h.tmp, owner=0)
-    if Path("/usr/bin/sudo").is_file():
-        check_file_ancestry(Path("/usr/bin/sudo"), owner=0)
+    # sudo is a symlink on some hosted images, and the checker rightly
+    # refuses links; passwd is the root-owned regular file this means.
+    check_file_ancestry(Path("/etc/passwd"), owner=0)
     with pytest.raises(ScratchError):
         check_file_ancestry(real, owner=0)
 
