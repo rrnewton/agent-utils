@@ -937,7 +937,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_parser_refuses_each_module_tampered_before_or_after_inspect",
         "test_frozen_parser_refuses_record_mutation_after_inspect",
         "test_frozen_validate_batch_closes_operation_owned_fds_before_censuses",
-        "test_frozen_validate_batch_accepts_exact_validation_removal_proof",
         "test_frozen_validate_batch_fresh_census_does_not_ignore_current_process",
         "test_frozen_validate_detects_pre_exclusion_same_uid_holder_and_rolls_back",
         "test_frozen_validate_excludes_late_same_uid_checkout_entry",
@@ -1033,6 +1032,18 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The exact-proof frozen removal needs a root-owned exclusion guard
+    # and nothing else privileged, so it runs as mapped namespace root
+    # rather than reaching real sudo on the host (#2685). It isn't skipped
+    # anywhere; this pin keeps it in the namespace partition.
+    exact_proof_test = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_frozen_validate_batch_accepts_exact_validation_removal_proof"
+    )
+    assert exact_proof_test in mapped
+    assert exact_proof_test not in ordinary
+    assert exact_proof_test not in mapped_root
 
     makefile = re.sub(
         r"\s+",

@@ -6123,12 +6123,17 @@ def test_frozen_validate_recovery_refuses_exclusion_identity_tampering(
     assert not checkout.exists()
 
 
-@pytest.mark.ordinary_environment
 def test_frozen_validate_batch_accepts_exact_validation_removal_proof(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
+    # The censuses and owner cgroup are stubbed, the coordinator is this
+    # process, and the case already stubbed _root_owned_executable, so
+    # nothing here needs the host: the pinned parser still runs for real,
+    # and the root-owned exclusion runs as mapped namespace root instead
+    # of real sudo (#2685).
     require_host_temp_exclusion_view(tmp_path)
     project, repository, _remote = make_project(tmp_path)
     commit_validation_removal_schema(repository, schema_version=3)
@@ -6144,6 +6149,9 @@ def test_frozen_validate_batch_accepts_exact_validation_removal_proof(
         checkout_path=checkout,
         run_record=record,
     )
+    # After prepare_*, which points the exclusion roots at /tmp; the
+    # fixture replaces that with its own trusted 01777 root.
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     stub_validate_batch_censuses(monkeypatch)
     monkeypatch.setattr(
         wrkslots,
