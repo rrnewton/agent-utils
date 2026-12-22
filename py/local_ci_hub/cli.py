@@ -99,13 +99,24 @@ class _VersionAction(argparse.Action):
 
 def main(argv: list[str] | None = None) -> int:
     """Run the local-ci-hub command line; returns the process exit code."""
-    if "--userguide" in (argv if argv is not None else sys.argv[1:]):
+    words = list(sys.argv[1:] if argv is None else argv)
+    if "--userguide" in words:
         print(USERGUIDE)
         return 0
+    # A landing command after -- belongs to that command, not to this
+    # parser. Python 3.10's argparse refuses the separator itself where
+    # newer interpreters accept it, so split it off before parsing and
+    # every supported interpreter reads the same argv.
+    landing: list[str] = []
+    if "--" in words:
+        cut = words.index("--")
+        if "land" in words[:cut]:
+            landing = words[cut + 1:]
+            words = words[:cut]
     p = argparse.ArgumentParser(prog="local-ci-hub", description="Validation on a dev box: run, ledger, receipt, remote, health, land.")
     p.add_argument("--config", type=Path)
     p.add_argument("--json", action="store_true")
-    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.3.2\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
+    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.3.3\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("quickstart", help="print the five-minute local-only quickstart", description="Print the toy local-only quickstart (config, doctor, run start --wait, receipt show, ledger query) and exit 0 without reading config or running anything.")
     sub.add_parser("userguide", help="print the local-ci-hub user guide", description="Print the full user guide (objects, config file, host limits, exit codes) and exit 0 without reading config or running anything.")
@@ -162,7 +173,9 @@ def main(argv: list[str] | None = None) -> int:
     rem = sub.add_parser("remote", help="read or dispatch remote GitHub validation", description="Report remote provider status (status) or dispatch the configured GitHub workflow --workflow at --ref (dispatch); with provider none this stays local and reports disabled."); rem.add_argument("op", choices=["status", "dispatch"]); rem.add_argument("--workflow", default=""); rem.add_argument("--ref", default="")
     hea = sub.add_parser("health", help="run the configured health probes", description="Run the configured health probes (only --probe when named) and report pass or fail; scheduling of probes is external to this tool."); hea.add_argument("--probe", default="")
     lan = sub.add_parser("land", help="acquire, release, run under, and verify the landing lock", description="Landing primitives over the single-holder lock: acquire or release it as --holder, run one command while holding it (run), or verify --commit is an ancestor of --target (verify)."); lan.add_argument("op", choices=["acquire", "release", "run", "verify"]); lan.add_argument("--holder", default="agent"); lan.add_argument("--commit", default=""); lan.add_argument("--target", default="HEAD"); lan.add_argument("command", nargs="*")
-    args = p.parse_args(argv)
+    args = p.parse_args(words)
+    if landing:
+        args.command = landing
     if args.cmd == "quickstart":
         print(QUICKSTART); return 0
     if args.cmd == "userguide":

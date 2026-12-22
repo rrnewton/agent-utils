@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.3] - 2026-12-21
+
+### Fixed
+
+- `land run -- <command>` works on Python 3.10. The parser splits the landing command off before argparse sees it, since that interpreter refuses the separator itself where newer ones accept it.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed
