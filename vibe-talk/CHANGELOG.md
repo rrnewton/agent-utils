@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.6 — 2026-12-22
+
+The search chord judges a resize behind Settings by the layout closing it will actually show. Narrowing no longer closes Settings to search Transcripts standing alone, because the right thread beside the day won't fit; widening from the covered list now searches the cards that are about to come back, rather than refusing them. Go to message and Ctrl+S also leave Settings and Help standing over sign-in, as search already did, since neither a jump nor a message box waits there. An empty right thread also can't hide Main's Unread chip any more, and its own jump won't name a draft standing in the left column. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.5 — 2026-12-22
 
 Resizing the window behind Settings or Help rebuilds the layout from the left column again, whichever column's key closes the screen. Narrowing used to put All into the hidden right column and leave Main standing, because a key under Settings knows its column now and the layout went on in it; widening from the thread list could bring back a thread you'd deselected. The Newest jumps of the lists shown are decided again on return too, so a held thread that redraws nothing still offers its way to the foot. The search chord also leaves Settings and Help standing over sign-in, where closing either screen goes back to nothing to search. (#3359 vibe-talk-mode-popup)

@@ -3921,6 +3921,34 @@ test("`#344 search-shortcut`: Ctrl+/ AND Cmd+/ OPEN THE SEARCH FROM ANYWHERE, wh
   assert.equal(event.defaulted, false, "Ctrl+/ in Help over sign-in was left to the browser");
   assert.equal(signin.screen(), "help", "Ctrl+/ closed Help over sign-in on its way to nothing");
   assert.equal(signin.el("search-field").hidden, true, "Ctrl+/ in Help over sign-in opened the search");
+  // The chords beside it keep the same guard: Go to message and Ctrl+S (and
+  // Ctrl+Enter, which is Ctrl+S outside a box) both left Settings or Help
+  // first and only then found no main screen, so each closed a screen on its
+  // way to nothing. None of them opens anything there.
+  for (const [what, key, fields, taken] of [
+    ["Go to message", "m", { ctrlKey: true, altKey: true }, true],
+    ["Ctrl+S", "s", { ctrlKey: true }, true],
+    // Ctrl+Enter does nothing here, so it isn't taken either.
+    ["Ctrl+Enter", "Enter", { ctrlKey: true }, false],
+  ]) {
+    event = await press(signin, focused(signin), key, fields);
+    assert.equal(event.defaulted, !taken, `${what} in Help over sign-in was ${taken ? "left to the browser" : "taken for nothing"}`);
+    assert.equal(signin.screen(), "help", `${what} closed Help over sign-in on its way to nothing`);
+    assert.equal(signin.el("goto-message").hidden, true, `${what} over sign-in opened Go to message`);
+  }
+  await press(signin, signin.el("screen-help"), "Escape");
+  await signin.settle();
+  assert.equal(signin.screen(), "signin", "fixture: Help didn't go back to sign-in");
+  await press(signin, signin.el("api-token"), ",", { ctrlKey: true });
+  assert.equal(signin.screen(), "settings", "fixture: Settings didn't reopen from sign-in");
+  for (const [what, key, fields] of [
+    ["Go to message", "m", { ctrlKey: true, altKey: true }],
+    ["Ctrl+S", "s", { ctrlKey: true }],
+  ]) {
+    event = await press(signin, focused(signin), key, fields);
+    assert.equal(event.defaulted, false, `${what} in Settings over sign-in was left to the browser`);
+    assert.equal(signin.screen(), "settings", `${what} closed Settings over sign-in on its way to nothing`);
+  }
 });
 
 test("`#344 search-shortcut`: THE SEARCH CHORD IS HEARD FIRST, at the window in the capture phase, so a listener that stops the key cannot keep it from the search", async () => {
