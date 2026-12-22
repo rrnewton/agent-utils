@@ -2533,7 +2533,7 @@ test("`scrubber-full-width`: on a phone the strip playing is a full-width row on
   // `#2277`: on each reader, which no longer inherit them (by the text: the rule parser splits a
   // selector at the commas inside its `:is`). The lists' boxes and the pill keep no room for the strip;
   // everything standing on the chips' foot stands on the strip.
-  assert.match(phone, /:root\[data-read-strip\] :is\(#status-line, #autoplay-turn, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list\)\s*\{\s*--read-steer-clearance:\s*0px !important;/,
+  assert.match(phone, /:root\[data-read-strip\] :is\(#status-line, #autoplay-turn, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list, #scroll-area, #doc-body\)\s*\{\s*--read-steer-clearance:\s*0px !important;/,
     "the list's foot keeps room for a strip it no longer runs under");
   assert.match(phone, /:root\[data-read-strip\] :is\(#scroll-tools, #pull-refresh, #status-line, #autoplay-turn, #read-steer, #discuss-panel, #discuss-current-section\)\s*\{\s*--chips-foot:\s*max\(calc\(var\(--read-steer-height, 0px\) \+ 0\.5rem\)/,
     "the chips, the pill and the turn banner do not stand on the strip");
@@ -2556,6 +2556,17 @@ test("`scrubber-full-width`: on a phone the strip playing is a full-width row on
   // A desk is untouched: every rule that reads the attribute is inside a phone's query.
   const uses = (css) => (css.match(/data-read-strip/g) || []).length;
   assert.equal(uses(CSS_CODE), uses(phone), "a playback layout rule applies outside a coarse pointer");
+  // A desk's strip floats instead, so the Documents reader keeps the chips'
+  // and the strip's measured room under the document, and the scroller
+  // keeps the same room as its inset while Documents shows: the last
+  // blocks can scroll clear of the navigator, and a landing never puts
+  // its block under it.
+  assert.match(cssBlock("#doc-body"),
+    /padding:[^;]*var\(--scroll-tools-clearance, 0px\)[^;]*var\(--read-steer-clearance, 0px\);/,
+    "the document keeps no foot room for what floats over it");
+  assert.match(cssBlock(':root[data-pane="docs"] #screen-main #scroll-area'),
+    /scroll-padding-bottom:\s*calc\(var\(--scroll-tools-clearance, 0px\) \+ var\(--read-steer-clearance, 0px\)\);/,
+    "a Documents landing can still put its block under the strip");
 });
 
 test("`#442 read-strip-order`: the phone tile gives Stop a fourth column on Pause's left, only while it shows", () => {

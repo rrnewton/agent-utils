@@ -42,12 +42,12 @@ export const GEOMETRY_CONSUMERS: Readonly<Record<GeometryName, { readonly live: 
     "--composer-top": { live: CHIPS_FOOT_CONSUMERS, held: [] },
     "--scroll-tools-clearance": {
       live: ["status-line", "autoplay-turn"],
-      held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list", "scroll-area"],
+      held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list", "scroll-area", "doc-body"],
     },
     "--scroll-tools-height": { live: ["read-steer"], held: [] },
     "--read-steer-clearance": {
       live: ["status-line", "autoplay-turn"],
-      held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list"],
+      held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list", "scroll-area", "doc-body"],
     },
     "--read-steer-height": { live: CHIPS_FOOT_CONSUMERS, held: ["screen-main", "scroll-area", "side-scroll"] },
     "--keyboard-inset": { live: ["channel-composer", "side-composer", "voice-composer"], held: [] },

@@ -657,7 +657,7 @@
   /* `#2277`: every reader of the strip's room in the lists, their boxes, the pill and the pull's
      report, which used to inherit this 0 from #scroll-area and #side-column. `!important` because the
      page writes the measured room on each of them inline. */
-  :root[data-read-strip] :is(#status-line, #autoplay-turn, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list) {
+  :root[data-read-strip] :is(#status-line, #autoplay-turn, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list, #scroll-area, #doc-body) {
     --read-steer-clearance: 0px !important;
   }
 
