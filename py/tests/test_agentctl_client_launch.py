@@ -2726,10 +2726,37 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
 ) -> None:
     executable = tmp_path / "muse"
     replacement = tmp_path / "muse.new"
-    shutil.copyfile("/bin/sleep", executable)
+    # Hosted coreutils is a multicall binary, so a copied sleep named
+    # muse exits with "unknown program 'muse'" and /proc/PID/exe is gone
+    # by the readlink below. Bash doesn't dispatch on its name; the child
+    # announces itself and then blocks on stdin, so it stays alive until
+    # the pipe closes rather than for a fixed number of seconds.
+    shutil.copyfile("/bin/bash", executable)
     executable.chmod(0o700)
     client = HerdrClient(herdr_bin="fixture-herdr", run=Runner({}))
-    first = subprocess.Popen([str(executable), "60"], start_new_session=True)
+
+    def start() -> subprocess.Popen[bytes]:
+        process = subprocess.Popen(
+            [str(executable), "--noprofile", "--norc", "-c",
+             "echo ready; while IFS= read -r _; do :; done"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert process.stdout is not None
+        ready = process.stdout.readline()
+        if ready != b"ready\n":
+            if process.stdin is not None:
+                process.stdin.close()
+            process.stdout.close()
+            if process.poll() is None:
+                process.kill()
+            raise AssertionError(
+                f"copied executable didn't announce itself: {ready!r} "
+                f"(exit {process.wait(timeout=5)})"
+            )
+        return process
+
+    first = start()
     second: subprocess.Popen[bytes] | None = None
     try:
         metadata = executable.stat()
@@ -2744,7 +2771,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         assert isinstance(identity, CustomProcessIdentity)
         assert client._pane_process_identity(first_info, str(executable)) == identity
 
-        shutil.copyfile("/bin/sleep", replacement)
+        shutil.copyfile("/bin/bash", replacement)
         replacement.chmod(0o700)
         os.replace(replacement, executable)
 
@@ -2774,7 +2801,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         )
         assert client._pane_process_identity(duplicated, None, identity) is None
 
-        second = subprocess.Popen([str(executable), "60"], start_new_session=True)
+        second = start()
         second_info = ProcessInfo(
             pane_id="p1", shell_pid=1, foreground_pgid=second.pid,
             foreground=((second.pid, "muse", str(executable), str(executable), None),),
@@ -2782,6 +2809,14 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         assert client._pane_process_identity(second_info, None, identity) is None
     finally:
         for process in (first, second):
-            if process is not None and process.poll() is None:
-                process.terminate()
+            if process is None:
+                continue
+            if process.stdin is not None:
+                process.stdin.close()
+            try:
                 process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            if process.stdout is not None:
+                process.stdout.close()
