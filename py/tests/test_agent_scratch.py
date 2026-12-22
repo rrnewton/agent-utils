@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_scratch.backends import DirectoryBackend, HelperBackend
 from agent_scratch.cli import install_plan, main
 from agent_scratch import backends as backends_module
+from agent_scratch import core as core_module
 from agent_scratch import root_proof
 from agent_scratch.core import (
     DAY,
@@ -649,7 +650,7 @@ def test_renew_stamp_roundtrip_caps_and_recursion(h: Harness) -> None:
     assert next(x for x in h.backend.entries() if x.name == "deep").status == "unreadable"
 
 
-def test_config_locations_chain_and_links(h: Harness) -> None:
+def test_config_locations_chain_and_links(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
     base: dict[str, object] = {
         "schema": "agent-scratch-config/v1",
         "image": "/var/lib/agent-scratch/scratch.btrfs",
@@ -684,6 +685,9 @@ def test_config_locations_chain_and_links(h: Harness) -> None:
     # sudo is a symlink on some hosted images, and the checker rightly
     # refuses links; passwd is the root-owned regular file this means.
     check_file_ancestry(Path("/etc/passwd"), owner=0)
+    helper = h.tmp / "helper"; helper.write_bytes(b"x"); helper.chmod(0o111)
+    monkeypatch.setattr(core_module, "check_directory_chain", lambda *_a, **_k: None)
+    check_file_ancestry(helper, owner=os.getuid())
     with pytest.raises(ScratchError):
         check_file_ancestry(real, owner=0)
 
