@@ -11187,8 +11187,8 @@ function tallColumns(_page, given) {
 // `#279 thread-card-focus` made them: a press highlights one, its replies button or → goes into its
 // thread — across the window, Back, Esc and ← coming back to the list — and Esc takes the highlight off
 // before it leaves the list. A reply open at the foot of a column (`#277 reply-in-column`) is put down,
-// its words kept, by the view keys that take its column away, and is handed to the reply screen, over
-// the thread list too, by the layout button and a narrowed window, as it was.
+// its words kept, by the view keys that take its column away. The layout button and a narrowed
+// window hand it to a list in sight that draws its message, and leave it waiting where none does.
 
 // --- `#410 inline-reply-editor` ----------------------------------------------------------------------
 //

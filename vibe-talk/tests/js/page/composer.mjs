@@ -1414,8 +1414,8 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
   // the channel's box at Transcripts' foot is there, and refusing on
   // the return's layout alone would have taken it away. Closing
   // Transcripts gives the reply its cards back.
-  const twoPage = async () => {
-    const page = newPage(new Map([[THREADS_MAIN_STORAGE, "on"]]), SCRIPT, (p) => p.enableHistory({}));
+  const twoPage = async (main = "on") => {
+    const page = newPage(new Map([[THREADS_MAIN_STORAGE, main]]), SCRIPT, (p) => p.enableHistory({}));
     const data = threadData();
     page.threadingSupported = true;
     page.threads = data.threads;
@@ -1432,6 +1432,7 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
     await replyButton(rowWithId(page, "200")).click();
     await page.settle();
     assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"], "fixture: no reply stands in Main");
+    await page.el("reply-text").setValue("waiting words");
     return page;
   };
   const narrowed = await twoPage();
@@ -1445,11 +1446,20 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
   assert.equal(focused(narrowed), narrowed.el("channel-compose-text"),
     "Ctrl+S narrowed didn't write in the box at Transcripts' foot");
   assert.deepStrictEqual(inlineAnchors(narrowed), [], "the pending reply reopened among the covered cards");
-  await press(narrowed, narrowed.el("scroll-area"), "Escape");
+  // Escape from that empty foot box itself, which is where Ctrl+S just
+  // put the reader: closing the view has to let go of a box with nothing
+  // in it before it asks for the reply, since the reply rightly won't
+  // hide a box from under a reader holding it. Asked in the old order,
+  // the reply waited for a redraw nothing owed it.
+  assert.equal(narrowed.el("channel-compose-text").value, "", "fixture: the foot box isn't empty");
+  await press(narrowed, narrowed.el("channel-compose-text"), "Escape");
   await narrowed.settle();
   assert.equal(narrowed.el("transcripts-view").hidden, true, "fixture: Escape didn't close Transcripts");
   assert.deepStrictEqual(inlineAnchors(narrowed), ["side-cards:200"],
-    "closing Transcripts didn't give the waiting reply its cards back");
+    "Escape from the empty foot box didn't give the waiting reply its cards back");
+  assert.equal(narrowed.el("reply-text").value, "waiting words", "the waiting reply lost its words");
+  assert.notEqual(focused(narrowed), narrowed.el("channel-compose-text"),
+    "Escape left the focus in the box the reply put away");
 
   // The same hand-off with no Transcripts anywhere: Main behind the
   // thread list isn't in sight either, so the reply stands among the
@@ -1461,6 +1471,35 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
   assert.equal(handed.el("screen-main").getAttribute("data-columns"), "list", "fixture: narrowing didn't wait as the list");
   assert.deepStrictEqual(inlineAnchors(handed), ["side-cards:200"], "the reply reopened in Main behind the thread list");
   assert.equal(focused(handed), handed.el("reply-text"), "the handed-off reply lost the focus it had");
+
+  // Main channel off is where a list in sight wasn't enough: the cards
+  // don't draw a lone Main message, and the hand-off used to fall through
+  // to Main behind the thread list, hiding both columns' boxes for a
+  // reply the stylesheet covers. Only a list in sight takes it now, so
+  // it waits — under Transcripts and beside the cards alike — and the
+  // reader turning Main channel on is what brings it back, among the
+  // cards they can see.
+  const waiting = await twoPage("off");
+  await chooseMode(waiting, "transcripts");
+  await waiting.settle();
+  await press(waiting, waiting.el("scroll-area"), ",", { ctrlKey: true });
+  await waiting.setDesk(false);
+  await press(waiting, waiting.el("screen-settings"), "s", { ctrlKey: true });
+  assert.equal(focused(waiting), waiting.el("channel-compose-text"),
+    "Ctrl+S narrowed with Main off didn't write at Transcripts' foot");
+  await press(waiting, waiting.el("channel-compose-text"), "Escape");
+  await waiting.settle();
+  assert.equal(waiting.el("transcripts-view").hidden, true, "fixture: Escape didn't close Transcripts");
+  assert.equal(waiting.el("screen-main").getAttribute("data-columns"), "list", "fixture: the list isn't up");
+  assert.deepStrictEqual(inlineAnchors(waiting), [],
+    "with Main channel off, the reply reopened in Main behind the thread list");
+  assert.equal(waiting.el("channel-composer").hidden, false,
+    "a reply with nowhere in sight to go still hid the channel's box");
+  await waiting.el("side-main").click();
+  await waiting.settle();
+  assert.deepStrictEqual(inlineAnchors(waiting), ["side-cards:200"],
+    "turning Main channel on didn't give the waiting reply the cards");
+  assert.equal(waiting.el("reply-text").value, "waiting words", "the waiting reply lost its words with Main off");
 });
 
 // --- `#1135 raw-message-page`: the row under the box, and sending raw --------------------------------

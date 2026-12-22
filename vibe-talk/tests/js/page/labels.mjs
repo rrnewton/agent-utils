@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 
-import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, press, reReadChannel, rowMoreButton, showDiscord, signIn, test, threadData, unfiltered } from "./fixture.mjs";
+import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, passTime, press, reReadChannel, rowMoreButton, showDiscord, signIn, test, threadData, unfiltered } from "./fixture.mjs";
 
 const labelItem = (li) => li.descendants().find((node) => node.className === "row-label-button");
 const chipTexts = (li) => li.descendants().filter((node) => node.hasClass && node.hasClass("label-chip")).map((node) => node.textContent);
@@ -319,6 +319,49 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
       [String(messages[0].id), String(messages[1].id)], `${mode}: the list isn't filtered to the label`);
   }
 
+  // A tall channel already up, read part way up it. Re-entering the pane
+  // standing isn't an entry at all: `showView` captures no place for a
+  // same-view call and still acts on what an earlier departure left, so
+  // the label used to scroll to the newest line — or to a stale place,
+  // where the reader had left and come back — before the filter ever got
+  // to keep where they were. Every message carries the label here, so
+  // the filter itself moves nothing and any move is the jump's.
+  for (const left of [false, true]) {
+    const what = left ? "a channel left and come back to" : "a channel never left";
+    const page = newPage();
+    nameTranscriptDay(page);
+    await signIn(page);
+    await showDiscord(page, Array.from({ length: 40 }, (_unused, i) =>
+      message({ id: String(i + 1), content: `note ${i}`, labels: ["kvm"] })));
+    const area = page.el("scroll-area");
+    assert.ok(area.scrollHeight > area.clientHeight * 2, "the fixture list does not overflow, so this proves nothing");
+    if (left) {
+      area.scrollTop = 0;
+      await chooseMode(page, "voice");
+      await page.settle();
+      await chooseMode(page, "discord");
+      await page.settle();
+      await page.settle();
+    }
+    area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) / 2);
+    await page.settle();
+    const parked = area.scrollTop;
+    const anchor = page.el("discord-log").children.find((li) => li.getBoundingClientRect().bottom > area.getBoundingClientRect().top);
+    const anchorTop = anchor.getBoundingClientRect().top;
+    const enters = () => page.requests.filter((one) => one.includes("reason=enter")).length;
+    const before = enters();
+    await openSettings(page);
+    await labelButton(page).click();
+    await page.settle();
+    await page.settle();
+    filtered(page, what);
+    assert.ok(Math.abs(area.scrollTop - parked) <= 2,
+      `${what}: the label moved the reader from ${parked} to ${area.scrollTop}`);
+    assert.ok(Math.abs(anchor.getBoundingClientRect().top - anchorTop) <= 2,
+      `${what}: the row under the reader's eye moved`);
+    assert.equal(enters(), before, `${what}: the label re-read a channel whose poll never stopped`);
+  }
+
   // Transcripts over the thread list, the layout the view covers whole:
   // the jump closes the view and finds the list it stood over, filtered.
   {
@@ -326,6 +369,9 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
     const data = threadData();
     data.messages[0].labels = ["kvm"];
     data.messages[1].labels = ["kvm"];
+    // A card is found by its own words or by a reply, so the reply carries
+    // it too: the first card is then the one the label leaves in sight.
+    data.messages[2].labels = ["kvm"];
     page.threadingSupported = true;
     page.threads = data.threads;
     page.messages = data.messages;
@@ -347,6 +393,15 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
       "Transcripts over the list: the label took the list's layout away");
     assert.deepStrictEqual(unfiltered(page, "discord-log").map((li) => li.getAttribute("data-id")), ["200", "201"],
       "Transcripts over the list: the list isn't filtered to the label");
+    // The cards in sight, not only the hidden log behind them, once the
+    // opening draw the search defers (`#3217`) lands: that refilter is what
+    // makes them follow now no entry read redraws them, and nothing else
+    // would notice it going.
+    await passTime(page, 1000);
+    assert.deepStrictEqual(page.el("side-cards").children
+      .filter((li) => !li.hidden && !li.hasClass("search-hidden")).map((li) => li.getAttribute("data-id")),
+      [data.threads[0].id],
+      "Transcripts over the list: the cards in sight aren't filtered to the label");
   }
 
   // Over sign-in there's no channel to jump to, whatever labels list an

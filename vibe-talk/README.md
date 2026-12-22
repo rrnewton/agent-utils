@@ -9234,8 +9234,11 @@ vibe-talk-mode-popup`) — the chord decides that before it closes anything and 
 standing, Ctrl+Enter keeping its browser default without a screen changed for it. A resize behind either
 screen is judged by the layout closing it will show, as the search judges it: widened, the covered cards
 come back beside Transcripts and the chord writes in their reply, while narrowed beside a day it writes
-at Transcripts' foot, because a pending reply reopens nowhere while no channel is in sight and waits for cards it
-can't be seen among yet. The chord is
+at Transcripts' foot, because a pending reply reopens only on a list in sight that draws its message. Escape
+from that empty foot box closes Transcripts and gives the reply the cards back where they draw it; with
+**Main channel** off they don't, so it goes on waiting rather than reopening in Main behind the thread
+list, and turning Main channel on or bringing two columns back is what restores it. Words in the foot box
+keep the box, so a reply behind them waits for a later redraw instead. The chord is
 heard at the window before any element's own listener, as the search's is, so where dispatch hears it no listener on the page
 can keep it from a box that waits or let the browser's Save page open; the glossary and composition stand-down above comes first. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the
