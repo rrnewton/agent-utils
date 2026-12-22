@@ -970,6 +970,40 @@ def test_a_rerun_must_name_a_few_selected_steps(tmp_path: Path) -> None:
     assert many.returncode == 2 and "at most 4" in many.stdout
 
 
+def test_a_refused_rerun_never_reads_the_validation_graph(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """#3253 hosted-flake-conditions: counting the named steps needs no
+    graph, and reading one runs dagrun over the whole validation DAG.
+    The hosted refusal spent its test's whole 30 s in that read, so a
+    rerun the gate won't take is refused first, while a rerun it takes
+    answers the memory floor and the admission class from one read."""
+    gate, args = _gate_in_process(tmp_path, monkeypatch, tmp_path, "true")
+    args.rerun = True
+    reads: list[int] = []
+
+    def labels() -> dict[str, set[str]]:
+        reads.append(1)
+        return {"a.step": set()}
+
+    monkeypatch.setattr(gate, "_dag_step_labels", labels)
+    assert gate.run_admitted(
+        args, [PY, "-c", "pass", "--selected", "a,b,c,d,e"]) == 2
+    assert "at most 4" in capsys.readouterr().out
+    assert reads == []
+    assert gate.run_admitted(
+        args, [PY, "-c", "pass", "--selected", "a.step"]) == 0
+    assert reads == [1] and "shared class" in capsys.readouterr().out
+    # An unknown step fails closed to timing-sensitive, and the one
+    # read reaches both classes rather than arriving empty at either.
+    assert gate.run_admitted(
+        args, [PY, "-c", "pass", "--selected", "no.such.step"]) == 0
+    assert reads == [1, 1] and "runs exclusive" in capsys.readouterr().out
+    rows = [json.loads(line)
+            for line in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert [row["memory_class"] for row in rows] == ["light", "heavy"]
+
+
 def _start_env(tmp_path: Path, env: dict[str, str], *args: str) -> subprocess.Popen[str]:
     del tmp_path
     return subprocess.Popen(

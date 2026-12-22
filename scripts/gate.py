@@ -3312,16 +3312,24 @@ def _orphan_custody() -> ModuleType:
     return module
 
 
-def memory_class(args: argparse.Namespace, command: list[str], rerun: bool) -> str:
+def memory_class(
+    args: argparse.Namespace, command: list[str], rerun: bool,
+    timing_sensitive: list[str] | None = None,
+) -> str:
     """Job class for the floor (#2062): explicit, else light only for a
-    `--rerun --selected` single step; --exclusive is always heavy."""
+    `--rerun --selected` single step; --exclusive is always heavy.
+    `timing_sensitive` carries a caller's one graph read, so the floor
+    and the admission class can't answer from two different graphs."""
     raw = getattr(args, "memory_class", None) or os.environ.get("GATE_MEMORY_CLASS")
     if raw:
         return str(raw).strip().lower()
     if getattr(args, "cls", "shared") == "exclusive":
         return "heavy"
     selected = _selected_steps(command) if rerun else []
-    if selected and _timing_sensitive_steps(selected):
+    sensitive = (_timing_sensitive_steps(selected)
+                 if selected and timing_sensitive is None
+                 else timing_sensitive or [])
+    if selected and sensitive:
         return "heavy"
     return "light" if selected else "heavy"
 
@@ -5001,10 +5009,25 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                   "using the fresh settings (#2064)", flush=True)
         defer_stale_problem = problem
         return defer
+    # A rerun the gate won't take is refused before anything reads the
+    # validation graph (#3253): counting the named steps needs no graph,
+    # while that read runs dagrun over the whole DAG through the
+    # Cargo-backed launcher, which builds it on first use, under a
+    # 120 s bound of its own. A rerun the gate takes reads it once,
+    # and the floor and the
+    # admission class below answer from that one read.
+    rerun = bool(getattr(args, "rerun", False))
+    sensitive: list[str] = []
+    if rerun:
+        problem = _rerun_problem(command)
+        if problem:
+            print(f"gate: --rerun refused: {problem}", flush=True)
+            return 2
+        sensitive = _timing_sensitive_steps(_selected_steps(command))
     # #2062: resolve the floor verdict inputs now (fail closed on a
     # malformed file or meminfo); the waits themselves sit before the
     # preflight and before the grant, like deferral.
-    mem_cls = memory_class(args, command, bool(getattr(args, "rerun", False)))
+    mem_cls = memory_class(args, command, rerun, sensitive if rerun else None)
     try:
         mem_need, mem_need_source = memory_need_gib(args, mem_cls)
         try:
@@ -5017,14 +5040,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         return 2
     memory_wait_s = 0.0
     memory_ever = False
-    rerun = bool(getattr(args, "rerun", False))
     if rerun:
-        problem = _rerun_problem(command)
-        if problem:
-            print(f"gate: --rerun refused: {problem}", flush=True)
-            return 2
         # #1260: only a timing-sensitive selection needs the whole host.
-        sensitive = _timing_sensitive_steps(_selected_steps(command))
         if sensitive:
             args.cls = "exclusive"
             print(f"gate: rerun names timing-sensitive step(s) "
