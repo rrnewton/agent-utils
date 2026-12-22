@@ -876,6 +876,8 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
         !(deps.hidingRead() && !deps.stillToDo(message, deps.channelStore().current().dismissed));
     };
     // Drawn directly under the row it answers, at the head of its own row, with the arrow that meets it.
+    // A bridge's members carry the bridge's adjacency (`#3363 vibe-talk-reply-bridges`), so replies
+    // the one spine already joins to this row don't earn it a circle between them.
     const joined = (id: string) => {
       const row = drawn.get(id);
       const arrow = row ? row.replyArrowButton : null;
