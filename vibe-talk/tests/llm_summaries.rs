@@ -816,13 +816,9 @@ async fn main_brings_a_named_threads_name_and_sentence_on_its_root() {
             .all(|(_, name, sentence)| name.is_none() && sentence.is_none()),
         "a root named a thread nobody has named: {before}"
     );
-    // Main queues nothing: the thread list's read names the long root's thread, as before.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        h.names.pending() + h.names.named(),
-        0,
-        "Main's read queued a naming"
-    );
+    // Automatic summarization queues due threads from Main too now, so the
+    // long root's naming starts here rather than waiting for the thread list.
+    until_named(&h.names, 1).await;
     let (_, list) = call(&h.app, THREAD_LIST, WRITE_TOKEN).await;
     assert_eq!(list["threads"].as_array().map(Vec::len), Some(2));
     until_named(&h.names, 1).await;
@@ -1760,9 +1756,11 @@ fn documented_examples() -> Vec<String> {
     for line in example.lines() {
         let uncommented = line.strip_prefix("# ").or_else(|| line.strip_prefix('#'));
         match (&mut current, uncommented) {
-            (None, Some(text)) if text.trim() == "[summaries.llm]" => {
+            (_, Some(text)) if text.trim() == "[summaries.llm]" => {
+                examples.extend(current.take());
                 current = Some(format!("{text}\n"));
             }
+            (Some(_), Some(text)) if text.trim().is_empty() => {}
             (Some(block), Some(text)) if !text.trim().is_empty() => {
                 if text.starts_with('[') || text.contains(" = ") {
                     block.push_str(text);
