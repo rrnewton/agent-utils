@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.0 — 2026-12-22
+
+Consecutive replies to one message share one bridge: a spine down the gutter with a branch into each reply, a rounded end, and one head that meets the parent where the run stands under it and leaves diagonally where it doesn't. Every row keeps its own button, so any branch still jumps to the parent and two taps still gather. A lone reply's arrow also takes the gutter it was given, its shaft well out from the box instead of leaving more than half the gutter empty. (#3363 vibe-talk-reply-bridges)
+
 ## 0.13.1 — 2026-12-21
 
 A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.

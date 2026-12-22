@@ -1645,16 +1645,25 @@ COALESCE_LOOK_JS = """async ({png, check, id, parent, stack}) => {""" + FLOAT_HE
         // The page, in the gap between the two rows at the gutter's left edge, where nothing is drawn.
         const ground = pixel(Math.round((r.left - gutter + 2) * scale), Math.round((p.bottom + r.top) / 2 * scale));
         if (check === 'below') {
-            const [left, right] = [Math.floor((r.left - gutter) * scale), Math.ceil((r.left - 1) * scale)];
+            // Around the drawing's own shaft, not the row's gutter (`#3363`): a bridge's spine runs
+            // from the run's leftmost box, so on a desk the owner's first row can carry a head well
+            // left of the gutter beside his own box, where a gutter-wide scan would find no head at
+            // all. Three quarters of a rem each way holds the whole 1rem head and the page beside it,
+            // capped at the box so the scan's last lines never count the row itself.
+            const mark = box(rowOf(id).querySelector(':scope > .reply-jump .reply-jump-mark'));
+            const shaft = mark.left + stroke / 2;
+            const [left, right] = [Math.floor((shaft - 0.75 * rem) * scale),
+                                   Math.ceil(Math.min(r.left - 1, shaft + 0.75 * rem) * scale)];
             const lines = [];
             let sx = 0, sw = 0;
             for (let Y = Math.ceil(p.bottom * scale); Y < Math.floor((p.bottom + 0.55 * rem) * scale); Y += 1) {
                 let w = 0;
-                // Each line against its own ground, its pixel at the gutter's left edge, far from the
-                // head. The first line can hold the last of the row above's edge, smoothed across a
-                // device pixel: where the list's content sits at half a device pixel (a 28px day rule
-                // above it at 2.625x), that edge greys the whole line, and counted against the page it
-                // would be a line of head as wide as the gutter, which bends the fit a pixel upward.
+                // Each line against its own ground, its pixel at the scan's left edge, a quarter of
+                // a rem from the widest the head gets. The first line can hold the last of the row
+                // above's edge, smoothed across a device pixel: where the list's content sits at half
+                // a device pixel (a 28px day rule above it at 2.625x), that edge greys the whole line,
+                // and counted against the page it would be a line of head as wide as the scan, which
+                // bends the fit a pixel upward.
                 const lineGround = pixel(left, Y) || ground;
                 for (let X = left; X < right; X += 1) {
                     const a = share(lineGround, pixel(X, Y));
@@ -1713,12 +1722,13 @@ COALESCE_LOOK_JS = """async ({png, check, id, parent, stack}) => {""" + FLOAT_HE
         else if (Math.abs((Math.min(...stub) + Math.max(...stub)) / 2 - middle) > 1) {
             problems.push(`${label} leaves the box at y ${((Math.min(...stub) + Math.max(...stub)) / 2).toFixed(1)}, its middle is ${middle.toFixed(1)}`);
         }
-        // The bend is where the drawing turns: half a rem out from where the drawing itself starts, its
+        // The bend is where the drawing turns: 1.05rem out from where the drawing itself starts
+        // (`#3363 vibe-talk-reply-bridges` widened the stub), its
         // right edge, which is on the box's side within the 1.5px allowed above (it is the padding box's
         // edge, a border inside the box). Measured from the box instead, the point fell a pixel outside
         // the run's centre line and only just inside its stroke, so a row whose middle moved by a fraction
         // of a pixel (taller by a wrapped button, `#299 all-thread-strip`) missed it by one device pixel.
-        const bend = mark.right - 0.5 * rem, d = 0.45 * rem;
+        const bend = mark.right - 1.05 * rem, d = 0.45 * rem;
         if (!ink(bend - d, middle - d)) problems.push(`${label} is not drawn at its 45-degree point`);
         if (ink(bend - d, middle)) problems.push(`${label} runs level with where it starts`);
         if (ink(bend, middle - d)) problems.push(`${label} runs straight up`);
