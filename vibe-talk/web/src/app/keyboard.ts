@@ -229,6 +229,7 @@ export interface KeyboardCompositionDependencies<
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
   closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
+  holdingPendingReply?<T>(act: () => T): T;
   transcriptDayOpen?(): boolean;
   closeTranscriptDay?(): void;
   cycleReadMode(): void;
@@ -744,6 +745,7 @@ export function createKeyboardComposition<
     chooseView: (which) => deps.chooseView(which),
     transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
     closeTranscripts: (reply) => { if (deps.closeTranscripts) deps.closeTranscripts(reply); },
+    holdingPendingReply: (act) => (deps.holdingPendingReply ? deps.holdingPendingReply(act) : act()),
     settleFocus: () => settleFocus(),
     readModeHidden: () => deps.el("todo-filter").hidden,
     cycleReadMode: () => deps.cycleReadMode(),
