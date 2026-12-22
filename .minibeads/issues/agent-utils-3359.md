@@ -166,11 +166,23 @@ way — leaving the thread list redraws Main in sight before a thread
 is shown, and that transient ask docked the reply there for the
 thread to put away — and the destination asks once it has drawn,
 a narrow Ctrl+4 that never moves the layout and a sent card's Thread
-chip included. Transcripts also keeps
+chip included. That hold lives in the destinations themselves rather
+than in the picker's press, because a card in either layout, a badge,
+the list's own Escape and Ctrl+S through its way back each ran the
+same transition unguarded once Pinned stood behind the cards, while
+All and Main happened to draw the message and looked clean. Navigation
+holds through a whole arrival for the same reason: its preliminary way
+back is itself a settled layout, so holding only in the thread or the
+columns at the end came too late, and an arrival landing exactly where
+that step put it still asks rather than stranding the reply unready.
+Leaving a thread asks at once too, where All put back from held rows
+used to leave it for a poll. Transcripts also keeps
 the left column's own place now: the view shares `#scroll-area` with
 the lists it covers and captured nothing, so a tall day's offset was
 simply what a label or Channel in the popup came back at. Opening
-captures the left list's anchor and the rows in sight before
+captures the left list's anchor and the rows in sight in the list
+actually shown — Pinned's included, without widening the place the
+layout switches read, which names no rows in the pins rightly — before
 anything hides it, and closing restores the anchor deliberately once
 the lists are drawn again, before a returning reply or a label's
 filter reads where the reader is: a fling still standing in the day
@@ -308,7 +320,11 @@ toggle semantics were rewritten to the popup contract instead.
   reviving it. A thread from the picker or a sent card's chip, and
   two columns narrow or wide, keep it waiting through the transition
   and ask in the destination that drew, so its own thread and the
-  way back to a list drawing it give it back in either Main setting. A Settings label jumps
+  way back to a list drawing it give it back in either Main setting;
+  with Pinned behind the Main-off cards a card's button and its arrow,
+  the list's Escape to a thread, All, Main and two columns, Ctrl+S
+  through that way back and a place key through it each answer the
+  same way, and leaving the thread gives it back at once. A Settings label jumps
   to the filtered channel from the Documents reader, Voice and
   Transcripts over the list — the cards in sight filtered too — with
   an entry read only where the channel actually enters, a tall channel
@@ -317,7 +333,7 @@ toggle semantics were rewritten to the popup contract instead.
   column's anchor back to the label and to Channel in the popup alike
   — mid-fling too, and where Ctrl+\\ under the day left a Main that
   doesn't draw All's reply, the first row both lists show or the
-  clamped offset the reader left — and it stays in Settings over
+  clamped offset the reader left, Pinned over All included — and it stays in Settings over
   sign-in.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links

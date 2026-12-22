@@ -1177,7 +1177,9 @@ const shellNavigation = createPageNavigation({
   transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
   closeTranscriptDay: () => transcriptsView.closeDay(),
   closeDocument: () => documentsView.showList(),
-  threadListBack: () => threadListBack(),
+  threadListBack: (reply) => threadListBack(reply),
+  holdPendingReply: () => holdPendingReply(),
+  reopenPendingReply: (options) => reopenPendingReply(options),
   leaveThread: () => leaveThread(),
   showScreen: (name) => showScreen(name),
   showHelp: (entry) => showHelp(entry),
@@ -1185,7 +1187,7 @@ const shellNavigation = createPageNavigation({
   threadListOffered: () => threadListOffered(),
   threadStillKnown: (id) => threadStillKnown(id),
   threading: () => providerFacts.threading(),
-  chooseView: (which) => chooseView(which),
+  chooseView: (which, reply) => chooseView(which, reply),
   selectSideThread: (id) => selectSideThread(id),
   openThreadFromList: (id) => openThreadFromList(id),
   chooseOneColumn: (choice) => chooseOneColumn(choice),
@@ -2565,7 +2567,7 @@ const channelViews = createChannelViews({
   channelContexts: () => channelContexts,
   listState: () => listState(),
 });
-const { threadHues, channelContextKey, heldThreadRecord, channelRepliesInThread, threadReplyCount, threadReplies, threadForMessageId, withThreadQuery, restoreThreadHues, noteServerThreadHuesIn, seedServerThreadHues, threadHue, threadCount, renderChannelNavigation, renderColumnLists, rememberChannelContext, readerPlace, channelCard, keepReaderPlace, readBehindSwitch, changeChannelView, inheritAllCover, catchUpHeldView, catchUpFromAll } = channelViews;
+const { threadHues, channelContextKey, heldThreadRecord, channelRepliesInThread, threadReplyCount, threadReplies, threadForMessageId, withThreadQuery, restoreThreadHues, noteServerThreadHuesIn, seedServerThreadHues, threadHue, threadCount, renderChannelNavigation, renderColumnLists, rememberChannelContext, readerPlace, shownReaderPlace, channelCard, keepReaderPlace, readBehindSwitch, changeChannelView, inheritAllCover, catchUpHeldView, catchUpFromAll } = channelViews;
 
 
 const columnRepliesOwner = createColumnReplies({
@@ -5492,7 +5494,10 @@ function openTranscripts() {
   if (!transcriptsViewActive && screens.view() === "discord") {
     transcriptsChannelPlace = inColumn(columns.main, () => {
       const mark = captureScroll();
-      return { channel: String(selectedChannelId()), seen: readerPlace(),
+      // The list actually shown, Pinned's included (`#3359` review):
+      // `readerPlace` names no rows in the pins, rightly for the layout
+      // switches it serves, and Transcripts covers them all the same.
+      return { channel: String(selectedChannelId()), seen: shownReaderPlace(),
         mark: { ...mark,
           anchorId: mark.anchorId ?? (mark.anchor ? mark.anchor.getAttribute("data-id") : null),
           composerTop: null, inputAt: undefined, actAt: undefined, userCaused: false, cause: undefined } };
@@ -7765,6 +7770,8 @@ const cardPlaceActs = createCardPlaceActs({
   chooseOneColumn: (place) => chooseOneColumn(/** @type {any} */ (place)),
   oneColumnBeforeList: (before) => oneColumnBeforeList(before),
   settleFocus: () => settleFocus(),
+  holdPendingReply: () => holdPendingReply(),
+  reopenPendingReply: (options) => reopenPendingReply(options),
   threadSummary: (id) => channelStore.current().threads.find((held) => String(held.id) === String(id)) || null,
   threadListOnScreen: () => threadListOnScreen(),
   cardFlightStart: (id) => cardFlightStart(id),
@@ -8397,6 +8404,8 @@ const sideThreadActs = createSideThreadActs({
   rowsMissDone: () => rowsMissDone(),
   renderCachedTimeline: () => renderCachedTimeline(),
   changeChannelView: (view, thread, known) => changeChannelView(/** @type {any} */ (view), thread, /** @type {any} */ (known)),
+  holdPendingReply: () => holdPendingReply(),
+  reopenPendingReply: (options) => reopenPendingReply(options),
   endSearchWalk: () => endSearchWalk(columns.side),
   dropReplyArrowTap: () => dropReplyArrowTap(),
   putRepliesBack: () => putRepliesBack(),
