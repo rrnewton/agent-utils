@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE, CHANNEL, CODER, COUNTS_ALL_READ_MS,
+import { cycleView, PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE, CHANNEL, CODER, COUNTS_ALL_READ_MS,
   CSS, CSS_CODE, DISCORD_POLL_MS, GATHERED, HTML, HTML_CODE, INBOX, KEYMAP_TABLE, LINE_PX, MESSAGE_CACHE_KEY,
   MESSAGE_SPACING_MS, OTHER_CHANNEL, OWN, OWNERS_MESSAGE, PAGE_ELEMENTS, RUN_TAIL, RUN_THREAD,
   SCRIPT, SCRIPT_CODE, SCROLL_VIEWPORT_PX, UI_STATE_KEY, allLeavingOut, arrowStyle,
@@ -275,13 +275,13 @@ test("the Pinned filter sits right beside the glass, only while the bar is open,
   assert.equal(filter.getAttribute("data-active-label"), "pinned");
   // The call's transcript has no pins; the filter is not offered over it, and comes back with the channel.
   // `documents-view-client`: the rotation passes Documents, which offers no filter either.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, true, "the filter is offered over the Documents view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, true, "the filter is offered over the call view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, false);
   assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true);
@@ -3692,7 +3692,7 @@ test("`#240 reading-bookmark`: the chip points toward the line, goes when the li
   area.scrollTop = area.scrollHeight;
   await area.dispatch("scroll");
   assert.equal(chip.hidden, false);
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(chip.hidden, true, "the chip is offered over the call's transcript");
 });
@@ -5454,11 +5454,11 @@ test("`#251 author-filter`: the author filter sits left of Links, only while the
   ], "a press does not go round Everyone, Mine and Theirs, saying each");
   // Over the call view too, where Pinned is not offered; and gone with the bar.
   await filter.click();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, false, "the author filter is not offered over the call view");
   assert.deepStrictEqual(authorState(page), ["mine", "true"], "switching views changed whose messages are shown");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await page.el("search-toggle").click();
   await page.settle();

@@ -81,9 +81,9 @@ def open_channel(page: Page, url: str, *, stacked: bool = True) -> None:
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the Channel already. This used to press the view switch (on to Documents) and pick
-    # Channel back from the cards row, which takes itself away 600 ms after the press (`VIEW_CARDS_SETTLE_MS`): at
-    # load the pick could come after the row had gone, a race against the page's own timer (`#2569`, rule 346). The
-    # channel's reading controls are waited for instead, where the walk always ended up.
+    # Channel back from the tab row the press flashed, which took itself away 600 ms later: at load the pick could
+    # come after the row had gone, a race against the page's own timer (`#2569`, rule 346). That row and its timer
+    # are gone (`#3359 vibe-talk-mode-popup`), and the channel's reading controls are waited for instead either way.
     # On a desk the reading pane hides Sound itself, so there only the selector is awaited.
     page.wait_for_function(VISIBLE_JS if stacked else AUDIO_JS, timeout=browser_waits.HANG_BACKSTOP_MS)
 

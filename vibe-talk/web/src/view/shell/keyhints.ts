@@ -77,7 +77,7 @@ export function chordShortcuts(chord: KeyChord): string[] {
  */
 export function viewKeysNote(mod: string): string {
   return `${mod}+0 goes to the voice view, and ${mod}+1 to ${mod}+4 work from anywhere, in a message box or the search too, and type nothing there. ` +
-    `${mod}+5 and ${mod}+9 go to Documents. ` +
+    `${mod}+5 and ${mod}+9 go to Documents, and ${mod}+7 goes to Transcripts. ` +
     "1, 2 and 3 on their own no longer change the view. In a browser tab, Chrome and Edge let this page have " +
     `${mod}+1 to ${mod}+4 before their own tab switching; a browser that keeps them for its tabs switches tabs ` +
     "instead, and the view picker in the bar chooses the same four views.";
@@ -120,7 +120,7 @@ export interface KeyHints {
   controlWords(id: string): string;
   /** The same, for a row button of class `className`. */
   rowWords(className: string): string;
-  /** The same, for the view `viewChoice` names: its picker's row and the view switch's cell. */
+  /** The same, for the view `viewChoice` names: its picker's row and the mode popup's row. */
   viewWords(viewChoice: string): string;
   /**
    * The words for a Send or new-line button `id`, from the same `enterSends` reading the box handler

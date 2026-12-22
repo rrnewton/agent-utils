@@ -289,7 +289,7 @@ def shot(page: Page, shots: Path | None, name: str) -> None:
 def open_links(page: Page, label: str, touch: bool) -> None:
     page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
     if page.evaluate("() => document.getElementById('discord-log').getClientRects().length === 0"):
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
     until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length === 20",
           f"{label}: the channel did not open with its twenty messages")
     settled(page)

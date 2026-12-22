@@ -440,7 +440,7 @@ STATE_JS = """(id) => {
     height: area.clientHeight,
     focus: held ? (held.id || held.tagName.toLowerCase() + (held.dataset && held.dataset.id ? '#' + held.dataset.id : '')) : null,
     screen: screens.find((name) => !document.getElementById('screen-' + name).hidden) || null,
-    view: document.getElementById('view-switch').getAttribute('aria-pressed') === 'false' ? 'discord' : 'voice',
+    view: document.getElementById('view-switch').getAttribute('data-mode') === 'voice' ? 'voice' : 'discord',
     search: !document.getElementById('search-field').hidden,
     keys: window.__keys || [],
   };
@@ -721,9 +721,9 @@ def call_view_write_keys(walk: Walk) -> None:
     """`#248 composer-key` with `#241 voice-composer`: on the call's view Ctrl+S goes to the agent's box."""
     first_row = '#discord-log > li[data-id]'
     # `documents-view-client`: Channel -> Documents -> Voice takes two presses.
-    walk.page.click("#view-switch")
-    walk.page.click("#view-switch")
-    walk.page.wait_for_function("() => document.getElementById('view-switch').getAttribute('aria-pressed') === 'true'")
+    browser_waits.cycle_view(walk.page)
+    browser_waits.cycle_view(walk.page)
+    walk.page.wait_for_function("() => document.getElementById('view-switch').getAttribute('data-mode') === 'voice'")
     walk.page.focus("#scroll-area")
     state = walk.key_until("Control+s", "() => document.activeElement && document.activeElement.id === 'compose-text'",
                            "Ctrl+S on the call's view did not go to the agent's message box")
@@ -731,7 +731,7 @@ def call_view_write_keys(walk: Walk) -> None:
     check(state["view"] == "voice", f"Ctrl+S on the call's view left it for {state['view']!r}")
     check(state["focus"] == "compose-text", f"Ctrl+S on the call's view left the focus on {state['focus']!r}")
     walk.shot("ctrl-s-on-the-call")
-    walk.page.click("#view-switch")
+    browser_waits.cycle_view(walk.page)
     walk.page.wait_for_selector(first_row, state="visible", timeout=10_000)
     back = walk.settled()
     check(back["view"] == "discord" and on_list(back), f"back on the channel the focus is on {back['focus']!r}")
@@ -1812,8 +1812,8 @@ def hover_hints(walk: Walk, words: str) -> None:
         phone_cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
     phone_page.goto(walk.page.url, wait_until="load")
     phone_page.wait_for_selector("#view-switch", state="visible", timeout=10000)
-    if phone_page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
-        phone_page.click("#view-switch")
+    if phone_page.evaluate("() => document.getElementById('view-switch').getAttribute('data-mode')") == "voice":
+        browser_waits.cycle_view(phone_page)
     phone_page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=10000)
     phone.settled()
 
@@ -2000,11 +2000,11 @@ def main() -> int:
 
             # A click on the view switch and back: the switch must not keep the focus, or Space
             # presses it again.
-            page.click("#view-switch")
-            page.click("#view-switch")
-            page.wait_for_function("() => document.getElementById('view-switch').getAttribute('aria-pressed') === 'true'")
+            browser_waits.cycle_view(page)
+            browser_waits.cycle_view(page)
+            page.wait_for_function("() => document.getElementById('view-switch').getAttribute('data-mode') === 'voice'")
             with page.expect_response(lambda response: "/timeline" in response.url) as read:
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
             # The body, not finished(): finished() leaves a watcher task that raises
             # "Target closed" when this page later closes, surfacing as an unretrieved
             # traceback in the scene log (#2872). Reading the body waits for the same
@@ -2042,8 +2042,8 @@ def main() -> int:
             mac_cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
             mac.goto(url, wait_until="load")
             mac.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-            if mac.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
-                mac.click("#view-switch")
+            if mac.evaluate("() => document.getElementById('view-switch').getAttribute('data-mode')") == "voice":
+                browser_waits.cycle_view(mac)
             mac.wait_for_selector(first_row, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             check(mac.evaluate("() => navigator.platform") == "MacIntel", "the Mac's platform was not emulated")
             mac.evaluate(RECORD_KEYS_JS)

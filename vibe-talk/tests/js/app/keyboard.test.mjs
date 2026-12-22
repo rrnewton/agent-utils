@@ -114,7 +114,7 @@ test("`#624 voice-page-modularity`: the composition builds the panes and owners 
   const controlWords = new Map([
     ["search-toggle", "Slash or Ctrl+Slash"], ["open-settings", "Comma or Ctrl+Comma"], ["close-settings", "Esc"], ["close-help", "Esc"],
     ["thread-back", "Esc, ←"], ["side-close", "Esc"], ["help-link-keyboard", "? or Ctrl+?"], ["doc-outline-open", "g or Ctrl+G"],
-    ["read-next", "→"], ["view-switch", "Ctrl+0, Ctrl+5 or Ctrl+9"], ["thread-select", "Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4"],
+    ["read-next", "→"], ["view-switch", "Ctrl+0, Ctrl+5 or Ctrl+9, Ctrl+7"], ["thread-select", "Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4"],
     ["column-toggle", "Ctrl+4, Ctrl+Backslash"], ["discuss-open", "Ctrl+8"], ["quick-reply-dock", "Ctrl+D"],
     ["discuss-dock-toggle", "Ctrl+D"], ["discord-channel", "Alt+↓ or Alt+↑, Ctrl+K"], ["jump-bookmark", "b"],
     ["undo-dismiss", "z, Ctrl+Z"], ["undo-send-dismiss", "z, Ctrl+Z"], ["undo-bookmark", "z, Ctrl+Z"],
@@ -138,7 +138,7 @@ test("`#624 voice-page-modularity`: the composition builds the panes and owners 
     assert.equal(kb.keyHints.rowWords(className), words, `.${className} does not say its shortcut`);
   }
   const viewWords = new Map([["voice", "Ctrl+0"], ["main", "Ctrl+1"], ["flat", "Ctrl+2"], ["threads", "Ctrl+3"],
-    ["columns", "Ctrl+4"], ["docs", "Ctrl+5 or Ctrl+9"]]);
+    ["columns", "Ctrl+4"], ["docs", "Ctrl+5 or Ctrl+9"], ["transcripts", "Ctrl+7"]]);
   for (const [choice, words] of viewWords) {
     assert.equal(kb.keyHints.viewWords(choice), words, `the ${choice} view does not say its shortcut`);
   }

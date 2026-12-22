@@ -130,6 +130,7 @@ export interface KeymapActs<Target> {
   viewFromKeyboard(view: ViewChoice, repeat?: boolean): unknown;
   voiceFromKeyboard(repeat?: boolean): unknown;
   docsFromKeyboard(repeat?: boolean): unknown;
+  transcriptsFromKeyboard(repeat?: boolean): unknown;
   readModeFromKeyboard(): unknown;
   filterFromKeyboard(name: string): unknown;
   undoFromKeyboard(): unknown;
@@ -161,7 +162,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard, standalone,
     copyChordFromKeyboard, copyFromKeyboard, nextUnreadFromKeyboard, stepUnreadFromKeyboard, afterDone, doneFromKeyboard, readCollapseFromKeyboard, foldOneFromKeyboard,
     foldStepFromKeyboard, collapsedLinesFromKeyboard, packFromKeyboard, unpackFromKeyboard, bookmarkFromKeyboard,
-    bookmarkJumpFromKeyboard, viewFromKeyboard, voiceFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard,
+    bookmarkJumpFromKeyboard, viewFromKeyboard, voiceFromKeyboard, docsFromKeyboard, transcriptsFromKeyboard, readModeFromKeyboard, filterFromKeyboard,
     undoFromKeyboard, orderFromKeyboard, mainRowsFromKeyboard, columnsFromKeyboard, outlineFromKeyboard, discussFromKeyboard, dockFromKeyboard, composeFromKeyboard,
     writeFromKeyboard, newestFromComposer,
   } = acts;
@@ -323,7 +324,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     // do, each repeat being the browser's zoom reset as well; a repeat chooses nothing.
     {
       group: KEYS_VIEW, chords: [{ key: "0", mod: true }], repeats: true,
-      does: "Voice: the call's view, as the view switch goes there. From anywhere, a message box or the search included",
+      does: "Voice: the call's view, as the mode popup goes there. From anywhere, a message box or the search included",
       controls: ["view-switch"], viewChoice: "voice",
       run: (event) => voiceFromKeyboard(event.repeat),
     },
@@ -362,9 +363,18 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     // chooses nothing, as the other view chords' repeats are.
     {
       group: KEYS_VIEW, chords: [{ key: "5", mod: true }, { key: "9", mod: true }], repeats: true,
-      does: "Documents: the document list, as the view switch goes there. From anywhere, a message box or the search included",
+      does: "Documents: the document list, as the mode popup goes there. From anywhere, a message box or the search included",
       controls: ["view-switch"], viewChoice: "docs",
       run: (event) => docsFromKeyboard(event.repeat),
+    },
+    // Transcripts (`#3359 vibe-talk-mode-popup`): 7, since 6 is reserved for Shell (`#2865`)
+    // and 8 toggles Discuss. A repeat is taken and chooses nothing, as the other view
+    // chords' repeats are.
+    {
+      group: KEYS_VIEW, chords: [{ key: "7", mod: true }], repeats: true,
+      does: "Transcripts: agent days and their chunks, as the mode popup goes there. From anywhere, a message box or the search included",
+      controls: ["view-switch"], viewChoice: "transcripts",
+      run: (event) => transcriptsFromKeyboard(event.repeat),
     },
     {
       group: KEYS_VIEW, chords: [{ key: "\\", mod: true }],

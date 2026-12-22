@@ -25,8 +25,8 @@ export interface ViewKeysDependencies<Column> {
   inColumn<T>(column: Column, act: () => T): T;
   /** Leave Settings or Help, as their Back button does. */
   closeSettings(): void;
-  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
-  showMajorView(view: "voice" | "discord" | "docs"): void;
+  /** Show the major view `view` — the call's, the channel's, Documents or Transcripts (`chooseMajorView`). */
+  showMajorView(view: "voice" | "discord" | "docs" | "transcripts"): void;
   /** The channel chosen, or a value that is not one. */
   selectedChannelId(): unknown;
   /** Whether the list of the channel is the one on screen. */
@@ -123,6 +123,15 @@ export interface ViewKeys {
    */
   docsFromKeyboard(repeat: boolean): boolean;
   /**
+   * Ctrl+7 (Cmd+7 on an Apple keyboard): Transcripts, as the mode popup goes there (`#3359
+   * vibe-talk-mode-popup`). Ctrl+6 stays reserved for Shell (`#2865`) and Ctrl+8 is Discuss,
+   * so 7 is the digit the top-level modes had left. The rules of Ctrl+0, mirrored, with one
+   * more: no channel need be chosen, since the Transcripts index is cross-channel, but the
+   * channel pane it stands in wants a channel to read behind it all the same. Already
+   * there, it is taken and stays.
+   */
+  transcriptsFromKeyboard(repeat: boolean): boolean;
+  /**
    * h: the cycle of the read toggle: Show read and Fold read in turn (`#1168 read-toggle-two-way`). The button's own act
    * (`cycleReadMode`), so the key, the button's words and the list are one state; and said on the status
    * line, as the button is not where the reader's eyes are. `#432 read-mode-unify`.
@@ -168,6 +177,22 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     if (repeat) return true;
     if (covering) deps.closeSettings();
     if (screens.view() !== "docs") deps.showMajorView("docs");
+    return true;
+  }
+
+  function transcriptsFromKeyboard(repeat: boolean): boolean {
+    if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => transcriptsFromKeyboard(repeat));
+    const covering = screens.screen() === "settings" || screens.screen() === "help";
+    if (!(screens.screen() === "main" || (covering && screens.beforeSettings() === "main"))) {
+      return false;
+    }
+    if (repeat) return true;
+    if (covering) deps.closeSettings();
+    if (screens.view() !== "discord" || !(deps.transcriptsOpen && deps.transcriptsOpen())) {
+      deps.showMajorView("transcripts");
+      // The pane may not have changed, so `showView` may not have settled the focus.
+      deps.settleFocus();
+    }
     return true;
   }
 
@@ -246,6 +271,7 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     voiceFromKeyboard,
     viewFromKeyboard,
     docsFromKeyboard,
+    transcriptsFromKeyboard,
     readModeFromKeyboard() {
       if (!deps.channelOnScreen() || deps.readModeHidden()) return false;
       deps.cycleReadMode();

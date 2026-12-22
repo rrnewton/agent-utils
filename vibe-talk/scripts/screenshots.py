@@ -1604,21 +1604,35 @@ def restore_keyboard(driver: Driver) -> None:
 
 
 def settle_ui(driver: Driver, keep_status: bool = False) -> None:
-    """Put transient UI away before a capture: switcher cards, open menus, transient status.
+    """Put transient UI away before a capture: the mode popup, open menus, transient status.
 
-    Uses the page's own dismissal (any key press puts the view cards away; Escape closes
-    menus), then waits — on conditions, never a fixed sleep — until none of it is on screen.
-    Escape also closes the Discuss panel, so with that panel open the cards are put away
-    with a key that dismisses nothing else. Scenes whose subject IS transient UI set
-    `keep_transient` and skip this. Error banners are deliberately untouched: they are
-    evidence, not clutter.
+    Each popup goes through its own dismissal, then this waits — on conditions, never a
+    fixed sleep — until none of it is on screen. Scenes whose subject IS transient UI
+    set `keep_transient` and skip this. Error banners are deliberately untouched: they
+    are evidence, not clutter.
     """
-    # Only when a popup is actually up: Escape also closes whole screens (Settings), and
+    # The Fetch menu isn't a menu level, so no key closes it — Escape included. Its
+    # button's own click toggles it away, fetching nothing; the button's click rather
+    # than a mouse click, as the Discuss close above, so a panel covering the bar
+    # can't intercept it and the focus doesn't move.
+    if bool(driver.js("window.__visible('docs-fetch-menu')")):
+        driver.page.evaluate("() => document.getElementById('docs-fetch').click()")
+    # Only when the popup is actually up: Escape also closes whole screens (Settings), and
     # dismissing one of those would break the next state's walk, not settle this one.
-    if bool(driver.js("window.__visible('view-cards') || window.__visible('docs-fetch-menu')")):
-        if bool(driver.js("window.__visible('discuss-panel')")):
-            driver.page.keyboard.press("F1")
-        else:
+    # The key is aimed at the popup first. The popup takes the focus onto its current
+    # row when it opens, so the old tab row's "any key puts it away" key landed inside
+    # it and dismissed nothing (`#3359 vibe-talk-mode-popup`); and a key landing inside
+    # the Discuss panel would close Discuss, whose own handler hears it before the
+    # page's. Escape on a row closes `menu:mode` and stops there, Discuss still up.
+    # A few presses at most, each only while the popup still stands: Escape closes a
+    # row menu, the Go to message box or the outline before the mode list, and it must
+    # never be pressed once the list is gone.
+    if bool(driver.js("window.__visible('mode-popup')")):
+        driver.page.evaluate(
+            "() => document.querySelector('#mode-popup [aria-checked=\"true\"]')?.focus()")
+        for _ in range(4):
+            if not bool(driver.js("window.__visible('mode-popup')")):
+                break
             driver.page.keyboard.press("Escape")
     # The transient status pill ("Ready." and its kin) through its own dismiss control —
     # unless the scene is photographing that line, which its expectations then name.
@@ -1633,7 +1647,7 @@ def settle_ui(driver: Driver, keep_status: bool = False) -> None:
         except Exception:
             pass
     driver.page.wait_for_function(
-        "() => !window.__visible('view-cards') && !window.__visible('docs-fetch-menu')",
+        "() => !window.__visible('mode-popup') && !window.__visible('docs-fetch-menu')",
         timeout=5_000,
     )
     # The freshness pill ("Live · updated …") leaves on its own clock, like "Ready." does:
@@ -1663,29 +1677,22 @@ _PANES = ("pane-voice", "pane-discord", "pane-docs")
 
 
 def _ensure_pane(driver: Driver, pane: str) -> None:
-    """Press the view switch until `pane` is the pane on screen.
+    """Choose `pane` from the mode popup, as a reader does (`#3359 vibe-talk-mode-popup`).
 
-    `#1781 vibe-talk-first-run-welcome-channel-default`: a fresh load now lands
-    on the Channel, not the call, so a single switch press no longer names the
-    pane it lands on (from the Channel it reaches Documents). Scenes name the
-    pane they photograph instead of counting presses around the rotation.
+    Scenes name the pane they photograph. They used to count presses around the
+    switch's rotation (`#1781`), and the popup is what that workaround wanted all
+    along: the pane by name, in one choice.
     """
-    for _ in range(len(_PANES)):
-        if bool(driver.js(f"window.__visible('{pane}')")):
-            return
-        before = driver.js(
-            "['pane-voice', 'pane-discord', 'pane-docs']"
-            ".find((id) => window.__visible(id)) || ''"
-        )
-        driver.click("view-switch")
-        driver.page.wait_for_function(
-            "(before) => { const now = ['pane-voice', 'pane-discord', 'pane-docs']"
-            ".find((id) => window.__visible(id)); return !!now && now !== before; }",
-            arg=before,
-            timeout=5_000,
-        )
-    raise Unreachable(pane, "the named pane is on screen after rotating the view switch", "three presses")
-
+    if bool(driver.js(f"window.__visible('{pane}')")):
+        return
+    view = {"pane-voice": "voice", "pane-discord": "discord", "pane-docs": "docs"}[pane]
+    driver.click("view-switch")
+    driver.page.click(f"#mode-popup [data-view='{view}']")
+    driver.page.wait_for_function(
+        "(pane) => window.__visible(pane)",
+        arg=pane,
+        timeout=5_000,
+    )
 
 def _act_signed_out(driver: Driver) -> None:
     driver.load(with_token=False)
@@ -2193,6 +2200,25 @@ def _act_open_channel(driver: Driver) -> None:
         "&& !window.__visible('channel-loading')",
         timeout=25_000,
     )
+    driver.settle(300)
+
+
+def _act_mode_popup(driver: Driver) -> None:
+    """`#3359 vibe-talk-mode-popup`: the checked mode list standing over the channel.
+
+    The transient lines leave first, since this scene keeps transient UI for the
+    popup's sake and a status pill would ride along in the picture. Then one press
+    of the lower-right button, which changes nothing until a row is chosen.
+    """
+    _act_open_channel(driver)
+    driver.page.wait_for_function("() => !window.__visible('status-line')", timeout=15_000)
+    try:
+        driver.page.wait_for_function(
+            "() => !window.__visible('channel-freshness')", timeout=10_000)
+    except Exception:
+        pass
+    driver.click("view-switch")
+    driver.page.wait_for_function("() => window.__visible('mode-popup')", timeout=5_000)
     driver.settle(300)
 
 
@@ -9153,8 +9179,8 @@ SCENES: tuple[Scene, ...] = (
                 "window.__text('view-switch-label') === 'Channel'",
             ),
             (
-                "the switch is not pressed: pressed is the call's view (#845 voice-toggle-colours)",
-                "document.getElementById('view-switch').getAttribute('aria-pressed') === 'false'",
+                "the button names the channel: lit is the call's view (#845 voice-toggle-colours)",
+                "document.getElementById('view-switch').getAttribute('data-mode') === 'discord'",
             ),
             (
                 "there are several real messages rendered",
@@ -11992,7 +12018,7 @@ SCENES: tuple[Scene, ...] = (
                 "&& !document.getElementById('discuss-panel').textContent.includes('not_found')",
             ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -12097,7 +12123,7 @@ SCENES: tuple[Scene, ...] = (
                 "return ask.top < send.top || (send.bottom <= ask.top + 1 && field.bottom <= ask.top + 1 "
                 "&& draft.bottom <= ask.top + 1); })()",
             ),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -12114,7 +12140,7 @@ SCENES: tuple[Scene, ...] = (
                 "const h = window.visualViewport ? window.visualViewport.height : window.innerHeight; "
                 "return r.top >= -1 && r.bottom <= h + 1; })()",
             ),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -13495,6 +13521,44 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             ("candidate editable", "document.getElementById('glossary-candidate').value.length > 0"),
             ("Define stands", "window.__visible('glossary-popover-define')"),
+        ),
+    ),
+    Scene(
+        name="164-mode-popup",
+        profiles=MATRIX_PROFILES,
+        what="#3359 the lower-right button's checked mode list, open over the channel, Shell disabled",
+        act=_act_mode_popup,
+        # The list is the subject: settle_ui would Escape it away before the shutter.
+        keep_transient=True,
+        expect=(
+            ("the Discord pane is still up, since a press changes nothing",
+             "window.__visible('pane-discord') "
+             "&& document.getElementById('view-switch').getAttribute('data-mode') === 'discord' "
+             "&& document.getElementById('view-switch').getAttribute('aria-expanded') === 'true'"),
+            (
+                "the modes stand in order with exactly the channel checked, and Shell says why it can't be chosen",
+                "(() => { const rows = [...document.getElementById('mode-popup').children]; "
+                "return rows.map((r) => r.getAttribute('data-view')).join(' ') "
+                "=== 'voice discord docs transcripts shell' "
+                "&& rows.filter((r) => r.getAttribute('aria-checked') === 'true')"
+                ".map((r) => r.getAttribute('data-view')).join(' ') === 'discord' "
+                "&& rows[1].textContent.startsWith('✓') "
+                "&& rows[4].getAttribute('aria-disabled') === 'true' "
+                "&& rows[4].textContent.includes('Not available yet'); })()",
+            ),
+            (
+                "the panel stands whole above the button at its edge, its 48px rows stacked inside it",
+                "(() => { const p = document.getElementById('mode-popup'); "
+                "const r = p.getBoundingClientRect(); "
+                "const b = document.getElementById('view-switch').getBoundingClientRect(); "
+                "const rows = [...p.children].map((one) => one.getBoundingClientRect()); "
+                "return window.__visible('mode-popup') && r.bottom <= b.top + 1 "
+                "&& Math.abs(r.right - b.right) <= 16 && r.left >= 0 && r.top >= 0 "
+                "&& r.right <= document.documentElement.clientWidth "
+                "&& rows.every((one) => one.height >= 48 && one.top >= r.top && one.bottom <= r.bottom + 1) "
+                "&& rows.every((one, i) => i === 0 || rows[i - 1].bottom <= one.top + 1); })()",
+            ),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
         ),
     ),
     Scene(

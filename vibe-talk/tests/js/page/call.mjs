@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import { WEB } from "../../../web/page_sources.mjs";
 
-import { CANNED, CAPTURE_RESUME_MS, CHANNEL, CHARS_PER_LINE, COLLAPSE_OVER_CHARS, CSS, HTML,
+import { cycleView, CANNED, CAPTURE_RESUME_MS, CHANNEL, CHARS_PER_LINE, COLLAPSE_OVER_CHARS, CSS, HTML,
   HTML_CODE, MIC_TOGGLE_IDS, MINTED, OTHER_CHANNEL, PAGE_CODE, PAGE_ELEMENTS, PAGE_IDS,
   RECORD_EPOCH, RELAY_COALESCE_MS, RELAY_FENCE_OPEN, REPLAY_PREAMBLE, SCRIPT,
   SEAM_DETAIL_MAX_WORDS, SEAM_DETAIL_MIN_WORDS, SHORT_MESSAGE, SPEECH, THREADS_MAIN_STORAGE,
@@ -2555,7 +2555,7 @@ test("#1040: a call started with a document open tells its agent once, ahead of 
   await card.click();
   await page.settle();
   assert.equal(page.el("docs-reader").hidden, false, "the reader did not open");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice", "the switch did not return to Voice");
   page.setFetch(async () =>
@@ -3347,11 +3347,11 @@ test("THE BOX IS IN THE CALL'S TRANSCRIPT IN EVERY STATE, AND THE SWITCH NEVER L
   check(idle, "a typed conversation");
   assert.equal(idle.el("hang-up").hidden, false, "a typed conversation has no way to end it");
   // ...and the switch WORKS from there, as it does from a call: the conversation goes on.
-  await idle.el("view-switch").click();
+  await cycleView(idle);
   assert.equal(idle.tab(), "discord");
   assert.equal(idle.el("hang-up").hidden, false, "switching to the channel lost the typed conversation's end control");
-  await idle.el("view-switch").click();
-  await idle.el("view-switch").click();
+  await cycleView(idle);
+  await cycleView(idle);
   check(idle, "a typed conversation, back from the channel");
 
   // A voice call.
@@ -3900,7 +3900,7 @@ test("A TRAY LEFT OPEN CANNOT OUTLIVE THE BUTTON THAT OPENED IT", async () => {
 
   // The channel view takes the opener off the strip, and the tray has to go with it. (Text entry
   // used to be a second route to the same hiding; `#241 voice-composer` removed that mode.)
-  await page.el("view-switch").click();
+  await cycleView(page);
   assert.equal(page.el("prompts-open").hidden, true, "the opener belongs to the call view");
   assert.equal(page.el("prompts-tray").hidden, true, "the tray followed the opener onto a view it is not on");
 });
@@ -6782,7 +6782,7 @@ test("`#330 voice-long-turn-drop`: on the hosted protocol a relayed message wait
   const page = newPage();
   const socket = await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "gist");
@@ -7094,7 +7094,7 @@ test("`#337 voice-relay-silent`: the stream of every channel is followed only du
 async function hostedBurst(page, { soundOff = false } = {}) {
   const socket = await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await setReadNew(page, "full");
   if (soundOff) await page.el("speaker").click();
@@ -7273,7 +7273,7 @@ test("`#352 voice-reconnect-on-bridge-error`: on the hosted protocol too, a rela
     const page = newPage();
     await startTalking(page);
     page.messages = [];
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
     await setReadNew(page, "full");
     await deliver(page, page.watchStream(), sseWatch(message({ id: "3521", content: "the canary is green" }), "w.1"));

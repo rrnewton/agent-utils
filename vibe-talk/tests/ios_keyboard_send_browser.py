@@ -250,7 +250,7 @@ def main() -> int:
             # itself: the posted reply is the wait.
             button = page.locator(f'#discord-log li[data-id="{reply}"] .reply-button').first
             if not button.is_visible():
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
             button.wait_for(state="visible", timeout=10_000)
             button.click()
             page.locator("#column-reply").wait_for(state="visible", timeout=5000)

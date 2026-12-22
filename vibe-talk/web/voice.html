@@ -3507,7 +3507,10 @@
                 Ctrl+/ used to. Ctrl+0 (Cmd+0 on a Mac) goes to the voice (call)
                 view, and Ctrl+1 to Ctrl+4 (Cmd+1 to Cmd+4 on a Mac) choose the four views — Main, All,
                 the thread list and two columns — from anywhere, a box included; 1, 2 and 3 on their
-                own no longer do. Ctrl+9 (Cmd+9 on a Mac) goes to the Documents view, as Ctrl+5 does.
+                own no longer do. Ctrl+9 (Cmd+9 on a Mac) goes to the Documents view, as Ctrl+5 does,
+                and Ctrl+7 (Cmd+7) goes to Transcripts. The button at the lower right opens the
+                same choices as a list, with a check beside the mode you are in; nothing changes
+                until you pick one.
               </p>
               <div id="keyboard-keys" role="group" aria-label="Keyboard shortcuts"></div>
             </details>
@@ -3851,7 +3854,8 @@
                 <strong>Four views.</strong> The view picker in the bar, and Ctrl+1 to Ctrl+4 (Cmd on
                 a Mac), choose <strong>Main</strong>, <strong>All</strong>, the <strong>Thread
                 list</strong> and <strong>Two columns</strong>, in that order; Ctrl+0 (Cmd+0) goes
-                to the voice (call) view; below them the picker
+                to the voice (call) view, Ctrl+5 to Documents and Ctrl+7 to Transcripts, and the
+                button at the lower right lists those modes with the current one checked; below them the picker
                 lists the newest threads to open one directly. Each window remembers the view it was
                 left in. The thread list is a card for each of the channel's threads, across the
                 window, newest activity at the bottom as in the channel, each as its name and summary
@@ -5259,30 +5263,33 @@ writable = true</pre>
           <button id="docs-fetch" class="bar-button" type="button" hidden
                   aria-haspopup="menu" aria-expanded="false">Fetch</button>
 
-          <!-- ONE button, not two labels. `#820 voice-page-action-menu`: a smaller real button where a
-               switch with a sliding knob was, its word the view you are in (Voice or Channel); a press
-               shows the other view. `#845 voice-toggle-colours`: pressed, lit in the accent, on the
-               call's view, and the darker quiet one on the channel's; the owner: "I want the channel
-               view to be the darker one. And the voice view to be the lit up blue one". Its name for a
-               screen reader stays "Voice view", pressed or not, as a toggle's name must: a name that
-               changed with it would hear "Channel, not pressed" as the channel being off.
-               LAST in the bar (`#1078 bottom-bar-switcher`), at the lower right in every view, so
-               tapping through Voice, Channel and Documents never moves the thumb. -->
+          <!-- ONE button, not two labels. `#3359 vibe-talk-mode-popup`: its word is the mode you
+               are in, and a press opens the mode popup above it instead of cycling to the next
+               view, so nothing changes until a row is chosen. `#845 voice-toggle-colours` still
+               holds through `data-mode`: lit in the accent on the call's view, the darker quiet
+               one elsewhere, as the owner asked. It's a menu button now, not a toggle, so its
+               name says the mode outright ("Mode: Channel") and `aria-expanded` says whether
+               the list is up. LAST in the bar (`#1078 bottom-bar-switcher`), at the lower right
+               in every mode, so the thumb never has to look for it. -->
           <button
             id="view-switch"
             class="switch"
             type="button"
-            aria-pressed="true"
-            aria-label="Voice view"
-            title="Showing the call. Press to show the channel."
+            data-mode="voice"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            aria-controls="mode-popup"
+            aria-label="Mode: Voice"
+            title="Mode: Voice. Press to choose another."
           >
             <span id="view-switch-label" class="switch-word">Voice</span>
           </button>
-          <!-- The selector's tab row (`documents-view-client`, `#1078 bottom-bar-switcher`):
-               three cells, Voice | Channel | Documents, hung off the switch while the reader
-               taps through, the landed view's cell lit; the selector fills and wires them and
-               takes the row away shortly after the last press. -->
-          <div id="view-cards" class="view-cards" hidden></div>
+          <!-- The mode popup (`#3359`): Voice, Channel, Documents and Transcripts standing
+               vertically above the button, the current one checked, plus Shell disabled on a
+               write-scope page (`#2865` has no backend yet, and a read-scope page doesn't see
+               the row). The selector fills and wires the rows; Escape, Back, a tap outside and
+               a view chord all put it away without choosing. -->
+          <div id="mode-popup" class="mode-popup" role="menu" aria-label="Mode" hidden></div>
           <div id="docs-fetch-menu" class="docs-menu" role="menu" hidden>
             <button id="docs-fetch-visible" type="button" data-act="visible">Fetch visible</button>
             <button id="docs-fetch-since" type="button" data-act="since">Fetch since…</button>

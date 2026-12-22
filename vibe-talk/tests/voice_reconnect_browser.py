@@ -611,8 +611,8 @@ def main() -> int:
                 page.goto(f"{origin}/", wait_until="load")
                 browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
                 # `#1781`: the call's view is two presses from the Channel sign-in lands on.
-                page.click("#view-switch")
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
+                browser_waits.cycle_view(page)
                 page.wait_for_selector("#talk", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
                 summary = call_a(page, api, voice, args.screenshots)
                 summary += "; " + call_b(page, api, voice, args.screenshots)

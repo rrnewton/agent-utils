@@ -14,8 +14,8 @@ export { listAnchorDelta, listAnchorOf, readerAnchorDelta, readerAnchorOf } from
 export type { ListAnchor, ReaderAnchor } from "./viewstate.ts";
 export { documentReadBlocks, setInternalLinkHostProvider, setInternalLinkHosts } from "./blocks.ts";
 export type { DocumentReadBlock } from "./blocks.ts";
-export { createViewSelector, nextView, otherViews, VIEW_CARDS_SETTLE_MS, VIEW_LABELS, VIEW_ORDER } from "./selector.ts";
-export type { DocViewName, ViewSelector, ViewSelectorDependencies } from "./selector.ts";
+export { createViewSelector, MODE_LABELS, MODE_ORDER } from "./selector.ts";
+export type { ModeName, ViewSelector, ViewSelectorDependencies } from "./selector.ts";
 export type { DocumentMention, DocumentRow, DocumentsListAnswer } from "./types.ts";
 
 import { createListening } from "../dom/index.ts";

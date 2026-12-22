@@ -280,8 +280,8 @@ def start_call(walk: Walk) -> None:
     page.goto(f"{ORIGIN}/", wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
     # `#1781`: the call's view is two presses from the Channel sign-in lands on.
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#talk", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.click("#talk")
     until(page, lambda: len(walk.voice.routes) == 1, "Talk to open the call's socket")

@@ -1169,6 +1169,11 @@ const shellNavigation = createPageNavigation({
   // `#2927 goto-message`: read from the element, as the glossary's is; the box is made below.
   gotoOpen: () => !el("goto-message").hidden,
   closeGoto: () => gotoMessage.close(),
+  // `#3359 vibe-talk-mode-popup`. Made below, so read late.
+  modePopupOpen: () => documentsSelector.popupOpen(),
+  closeModePopup: () => documentsSelector.hidePopup(),
+  transcriptsOpen: () => transcriptsViewActive,
+  closeTranscripts: () => closeTranscripts(),
   closeDocument: () => documentsView.showList(),
   threadListBack: () => threadListBack(),
   leaveThread: () => leaveThread(),
@@ -1188,7 +1193,7 @@ const shellNavigation = createPageNavigation({
   token: () => token(),
   channels: () => channelDirectory.channels(),
   chooseChannel: (id) => chooseChannel(id),
-  cycleView: () => documentsSelector.cycle(),
+  toggleModePopup: () => documentsSelector.togglePopup(),
   loadDiscord: (options) => timelineView.loadDiscord(options),
   readSideColumn: (reason, since) => readSideColumn(reason, since),
   scheduleDiscordPoll: () => scheduleDiscordPoll(),
@@ -1507,7 +1512,7 @@ const screens = createScreens();
 //
 // The third major view: the documents linked in chat, listed and read in
 // web/src/view/documents. The page's whole share is this mount, the `docs`
-// branch of `showView`, `pressViewSwitch` delegating to the selector, Ctrl+5,
+// branch of `showView`, `pressViewSwitch` delegating to the selector, Ctrl+5 and Ctrl+7,
 // and the `?v=docs` deep link in `reopenSavedView`. No document state lives
 // here; the view owns its list, its reader and its speaking.
 
@@ -1721,16 +1726,27 @@ const refreshDiscussStrikes = (ids) => {
   try { discussView.refreshStrikes(Array.isArray(ids) ? ids : undefined); } catch { /* no panel yet */ }
 };
 
-/** The three-way selector over `#view-switch`; its press is `pressViewSwitch`. */
+/** The mode popup over `#view-switch` (`#3359`); its press is `pressViewSwitch`. */
 const documentsSelector = createViewSelector({
   byId: (id) => el(id),
-  current: () => /** @type {"voice"|"discord"|"docs"} */ (screens.view()),
+  // Transcripts is a mode of its own, standing in the channel pane: the flag its open and
+  // close wrappers below set, read late, as the paints wired before the view read it.
+  current: () => screens.view() === "discord" && transcriptsViewActive
+    ? "transcripts"
+    : /** @type {"voice"|"discord"|"docs"} */ (screens.view()),
   settleUiState: () => uiState.settle(),
   showView: (view) => showView(view),
   readEnteredChannel: (restored) => readEnteredChannel(restored),
   restored: () => viewScroll.restored(),
   stopDiscordPolling: () => stopDiscordPolling(),
   showDocuments: (key) => documentsView.show(key),
+  openTranscripts: () => openTranscripts(),
+  closeTranscripts: () => closeTranscripts(),
+  // `#2865`: a read-scope page never learns a shell exists, and neither does one whose
+  // scope the server hasn't said.
+  shellOffered: () => serverFacts.tokenScope() === "write",
+  onPopupChange: () => scheduleBackSync(),
+  settleFocus: () => settleFocus(),
   locationSearch: () => window.location.search,
   documentTarget: () => document,
 });
@@ -1739,7 +1755,7 @@ const { chooseMajorView, documentsQueryValue, documentsDeepLinkKey } = documents
 
 
 
-// The selector's document-level listeners (Ctrl/Cmd+5 and +9, and putting its cards away):
+// The selector's document-level listeners (putting its popup away before a chord acts):
 // web/src/view/documents/selector.ts (`createViewSelector`), wired here where they stood.
 documentsSelector.mount();
 
@@ -4243,8 +4259,8 @@ const keyboard = createKeyboardComposition({
   rawTextOf: (message) => rawTextOf(message),
   writeClipboardText: (text) => writeClipboardText(text),
   closeSettings: () => closeSettings(),
-  // The keys show a major view by name (the call's, the channel's or Documents); the button's
-  // press is the three-way rotation (`pressViewSwitch`).
+  // The keys show a major view by name (the call's, the channel's, Documents or
+  // Transcripts); the button's press opens the mode popup (`pressViewSwitch`).
   showMajorView: (view) => chooseMajorView(view),
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
@@ -5418,12 +5434,19 @@ function openTranscripts() {
   transcriptsViewActive = true;
   void transcriptsView.open();
   renderChannelNavigation();
+  // `#3359`: the mode button says Transcripts however the view was reached — the popup,
+  // Ctrl+7, the thread picker, or a search hit.
+  documentsSelector.sync();
+  // Transcripts is a history level over the channel's place, so the entries follow it.
+  scheduleBackSync();
 }
 function closeTranscripts() {
   if (!transcriptsViewActive) return;
   transcriptsViewActive = false;
   transcriptsView.close();
   renderChannelNavigation();
+  documentsSelector.sync();
+  scheduleBackSync();
 }
 // `#2153`: once per load, after sign-in reopens the channel, put back an
 // open transcript day the record kept, at the chunk the reader was on.
@@ -9389,6 +9412,7 @@ const { apply: applyClientConfig, applySummarizerWarning, renderPushDelivery } =
   uiState,
   saveUiState: () => saveUiState(),
   keyHints,
+  syncModeSelector: () => documentsSelector.sync(),
 });
 summariesHealthRef = (event) => {
   applySummarizerWarning(event && event.overall !== "ok" ? String(event.headline || "") : "");

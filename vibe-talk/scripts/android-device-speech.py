@@ -518,6 +518,7 @@ def open_target_page(
         ) from error
     if not page.locator("#pane-discord").is_visible():
         page.locator("#view-switch").click()
+        page.locator("#mode-popup [data-view='discord']").click()
     if channel:
         page.locator("#discord-channel").select_option(channel)
     rows = page.locator("#discord-log .discord-message")

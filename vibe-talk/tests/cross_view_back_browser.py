@@ -532,7 +532,7 @@ class Walk:
         page.goto(self.base + "/", wait_until="load")
         page.wait_for_selector("#view-switch", state="visible")
         if page.locator("#discord-channel").is_hidden():
-            browser_waits.click_when_clear(page, "#view-switch")
+            browser_waits.cycle_view(page)
         page.wait_for_selector("#discord-log > li[data-id]", state="visible")
         self.until("() => document.getElementById('thread-select')?.value === 'flat'", "the channel opening in All")
         check(self.row(self.fx.far) is None, f"{self.label}: the far target is drawn before any walk")
