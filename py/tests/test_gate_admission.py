@@ -25,6 +25,21 @@ GATE = Path(__file__).resolve().parents[2] / "scripts" / "gate.py"
 PY = sys.executable
 
 
+def _require_origin_main() -> None:
+    """Cases that bind the default base need the ref it names.
+
+    A shallow hosted checkout fetched for one pull request hasn't got
+    origin/main, so the effective base reads null there and the case
+    would judge the checkout rather than the binding.
+    """
+    done = subprocess.run(
+        ["git", "rev-parse", "--verify", "-q", "refs/remotes/origin/main"],
+        cwd=Path.cwd(), capture_output=True, text=True, check=False,
+    )
+    if done.returncode != 0:
+        pytest.skip("no origin/main in this checkout")
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_gate_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No host gate config may change a test result: every per-host file
@@ -1999,6 +2014,7 @@ def test_only_this_checkouts_validate_gains_an_evidence_directory(
     named directory stays, and the spool bounds count their drops."""
     gate = _gate_module()
     monkeypatch.setenv("GATE_LOG_ROOT", str(tmp_path / "logs"))
+    _require_origin_main()
     fake = tmp_path / "validate.py"
     fake.write_text("", encoding="utf-8")
     assert gate._evidence_dir_for([PY, str(fake)], "r1") == ([PY, str(fake)], None, {})
@@ -5128,6 +5144,7 @@ def test_spool_binds_default_base_and_proven_rerun_identity(
     gate = _gate_module()
     monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool"))
     script = str(gate._repo_root() / "scripts" / "validate.py")
+    _require_origin_main()
     head, tree = gate._tree_identity(Path.cwd())
     row = {"run_id": "gate-1", "kind": "gate", "head_sha": head,
            "tree_at_start": tree, "tree_at_end": tree, "head_sha_at_end": head,
