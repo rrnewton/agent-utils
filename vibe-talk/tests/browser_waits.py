@@ -40,7 +40,7 @@ def hot_host_timeouts(target: BrowserContext | Page) -> None:
     # health banner the layout walks never asked about. Dismiss only that
     # identity before load, as a configured deployment wouldn't show it.
     target.add_init_script(
-        "localStorage.setItem('vibe-talk.voice.summarizer-banner-dismissed', 'summaries-off');"
+        "try { localStorage.setItem('vibe-talk.voice.summarizer-banner-dismissed', 'summaries-off'); } catch (e) {}"
     )
 
 
