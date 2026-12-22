@@ -1075,6 +1075,16 @@
  * never reads this query itself.
  */
 @media (min-width: 1000px) and (pointer: fine) {
+  /* `#3359 vibe-talk-mode-popup`. Whether this window draws two columns, said
+     here where the width is known, for a key that has to judge the layout
+     before the main screen comes back: the layout button and the right
+     column are both hidden off that screen, so neither has a box to ask
+     while Settings stands over a resize. The script still never reads this
+     query itself. */
+  :root {
+    --two-columns-fit: 1;
+  }
+
   /* The layout button: a bar button joined to the view picker it greys out, as two halves of one
      control, with no gap between them and the desk's least target width. That is also what lets the
      desk's dock keep its one row in the default column with a short channel name: #218 fitted that

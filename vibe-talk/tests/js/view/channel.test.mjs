@@ -3596,6 +3596,7 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   let side = false;
   let sideUp = false;
   let major = "discord";
+  let fitNow = true;
   const shown = { columns: false, threadList: () => listLayout, layout: () => "one", noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => sideUp, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
   const choice = { picked: "two", chosen: () => choice.picked, beforeColumns: () => "list", choose: (l) => { choice.picked = l; log.push(`choose:${l}`); }, noteListBefore() {}, listBefore: () => ({ layout: "one" }), restoreBeforeColumns() {} };
   const owner = createTwoColumns({
@@ -3604,7 +3605,7 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
     mainColumn: () => ({ name: "main" }), sideColumn: () => ({ name: "side", mode: "list" }),
     activeColumn: () => ({ name: "main" }), columnSide: () => side,
     useColumn: () => {}, inColumn: (_c, act) => act(),
-    screen: () => "main", view: () => major, transcriptsOpen: () => transcripts, threading: () => true,
+    screen: () => "main", view: () => major, transcriptsOpen: () => transcripts, columnsFitNow: () => fitNow, threading: () => true,
     selectedChannelId: () => "C1",
     selection: () => ({ view: "main", threadId: null, thread: null, origin: null }),
     channelCanon: () => ({ channel: "C1", scope: null, threads: [] }),
@@ -3676,6 +3677,25 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   assert.equal(owner.channelInSight(), true);
   major = "voice";
   assert.equal(owner.channelInSight(), false, "the call's view offered the channel's keys");
+  assert.equal(owner.channelInSightOnReturn(), false);
+  // `#3359`: the return is judged by the window now, not the layout up.
+  // Two columns chosen from the list stand here, with Transcripts over the
+  // left: wide, the right column comes back beside it; narrow, two columns
+  // wait as the covered list and nothing is in sight in either column.
+  major = "discord";
+  transcripts = true;
+  fitNow = true;
+  side = true;
+  assert.equal(owner.channelInSightOnReturn(), true, "a wider window didn't bring the right column back on return");
+  side = false;
+  assert.equal(owner.channelInSightOnReturn(), false, "Transcripts left the left channel in sight on return");
+  fitNow = false;
+  side = true;
+  assert.equal(owner.channelInSightOnReturn(), false, "a narrower window kept a right column it can't draw");
+  transcripts = false;
+  assert.equal(owner.channelInSightOnReturn(), true, "the list two columns wait as wasn't in sight on return");
+  side = false;
+  assert.equal(owner.channelInSightOnReturn(), false, "Main behind that list was in sight on return");
 });
 
 test("`#624 voice-page-modularity`: a card says its thread's replies and unread by the tally it is handed, and a fresh pass draws nothing twice", () => {

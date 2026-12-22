@@ -13,6 +13,8 @@ export interface WriteKeysDependencies<Pane, Column> {
   leftById(id: string): HTMLElement;
   /** Which screen is up. */
   screen(): string;
+  /** The screen Settings' way out goes back to (`#3359`: over sign-in, no box waits). */
+  beforeSettings(): string;
   /** Which view the main screen shows ("voice", "discord"). */
   view(): string;
   /** Leave Settings or Help, as their Back button does. */
@@ -150,6 +152,10 @@ export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, 
   return {
     composeFromKeyboard,
     writeFromKeyboard() {
+      // The search's guard (`#3359`): Settings or Help over sign-in stays
+      // standing, since closing either goes back to no box at all. Ctrl+Enter
+      // comes through here too, and does nothing there for the same reason.
+      if ((deps.screen() === "settings" || deps.screen() === "help") && deps.beforeSettings() !== "main") return false;
       if (deps.screen() === "settings" || deps.screen() === "help") deps.closeSettings();
       // In sight, not merely the layout: a list under Transcripts keeps its level (`#3359`).
       if (deps.threadListInSight() && !threadListHasBox()) deps.threadListBack();

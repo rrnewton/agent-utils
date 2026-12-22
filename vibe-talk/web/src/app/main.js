@@ -2190,6 +2190,10 @@ const twoColumns = createTwoColumns({
   screen: () => screens.screen(),
   view: () => screens.view(),
   transcriptsOpen: () => transcriptsViewActive,
+  // `#3359`: the stylesheet's own word for this window's width, which the
+  // hidden layout button can't give off the main screen.
+  columnsFitNow: () => typeof window.getComputedStyle === "function" &&
+    window.getComputedStyle(document.documentElement).getPropertyValue("--two-columns-fit").trim() === "1",
   threading: () => providerFacts.threading(),
   selectedChannelId: () => selectedChannelId(),
   selection: () => selection(),
@@ -2267,7 +2271,7 @@ const twoColumns = createTwoColumns({
   reopenedViewsIncludes: (view) => REOPENED_VIEWS.includes(view),
   channelOnScreen: () => channelOnScreen(),
 });
-const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
+const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
 
 /**
  * The separator between the two columns, dragged to change their widths: web/src/view/channel's
@@ -4186,6 +4190,7 @@ const keyboard = createKeyboardComposition({
   threadListOnScreen: () => threadListOnScreen(),
   threadListInSight: () => threadListInSight(),
   channelInSight: () => channelInSight(),
+  channelInSightOnReturn: () => channelInSightOnReturn(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   shownRowFor: (row) => shownRowFor(row),
