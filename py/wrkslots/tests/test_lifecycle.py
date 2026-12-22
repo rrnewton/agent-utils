@@ -3620,7 +3620,6 @@ _NO_PROOF_RETAINED = (
 )
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize(
     "mutation",
     (
@@ -3653,12 +3652,28 @@ def test_result_recorded_frozen_removal_refuses_each_unproven_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
     mutation: str,
 ) -> None:
+    # The parser and censuses are stubbed and the coordinator is this
+    # process, so no mutation needs host-visible processes. Only a
+    # result that changes at the final census gets far enough to need
+    # the root-owned exclusion, and that runs as mapped namespace root
+    # instead of real sudo (#2685).
+    if mutation == "result-changed-at-final-census":
+        # Only this mutation moves a fenced path into the exclusion, so
+        # only it needs the host temp dir's filesystem view (#2465).
+        require_host_temp_exclusion_view(tmp_path)
     project, repository, _remote = make_project(tmp_path)
     checkout, record, frozen, target_sha = prepare_result_recorded_frozen_checkout(
         project, repository, monkeypatch=monkeypatch, name=f"refuse-{mutation}"
     )
+    if mutation == "result-changed-at-final-census":
+        # After prepare_*, which points the exclusion roots at /tmp; the
+        # fixture replaces that with its own trusted 01777 root. Every
+        # other mutation refuses before any root-owned step, so it
+        # doesn't gain a root it never uses.
+        install_validation_exclusion_fixture(project, monkeypatch, request)
     value = dict(wrkslots._strict_json_object(record.read_bytes(), "fixture record"))
     if mutation == "live-process":
         identity = wrkslots._read_process_identity(os.getpid())

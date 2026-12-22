@@ -993,7 +993,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_result_recorded_frozen_checkout_classifies_as_terminal_and_stays",
         "test_result_recorded_frozen_checkout_is_removed_by_batch",
         "test_result_recorded_frozen_checkout_still_refuses_direct_recovery",
-        "test_result_recorded_frozen_removal_refuses_each_unproven_gate",
         "test_result_recorded_frozen_removal_resumes_from_its_journal",
         "test_root_owned_executable_accepts_host_root_helper",
         "test_run1773_historical_frozen_checkout_is_retained_without_blocking_entry",
@@ -1033,6 +1032,48 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The unproven-gate mutations run in the mapped partition, where
+    # the one that reaches the exclusion gets namespace root rather
+    # than real sudo (#2685). Pin the family by equality, so losing,
+    # renaming, or moving one mutation can't pass quietly.
+    unproven_prefix = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_result_recorded_frozen_removal_refuses_each_unproven_gate"
+    )
+    unproven_tests = {
+        f"{unproven_prefix}[{mutation}]"
+        for mutation in (
+            "live-process",
+            "missing-result",
+            "empty-result",
+            "other-target",
+            "not-current-result",
+            "head-moved",
+            "fresh-census-live",
+            "record-changed",
+            "result-changed-at-final-census",
+            "missing-result-record",
+            "other-result-record",
+            "symlinked-result-directory",
+            "forged-commit-only-row",
+            "forged-wrong-checkout-pass-row",
+            "row-other-checkout",
+            "row-without-admission",
+            "row-claims-qualifying-receipt",
+            "row-other-repository",
+            "row-predates-run",
+            "row-without-start",
+            "row-verdict-disagrees",
+            "row-fail-with-zero-exit",
+            "measured-result-disagrees",
+        )
+    }
+    assert {
+        name for name in mapped if name.startswith(unproven_prefix)
+    } == unproven_tests
+    assert not unproven_tests & ordinary
+    assert not unproven_tests & mapped_root
 
     makefile = re.sub(
         r"\s+",
