@@ -1517,6 +1517,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if isinstance(routed, int):
         return routed
     arguments, command_index = routed
+    if command_index < len(arguments) and arguments[command_index] == "--":
+        # A separator in command position ends the globals, and the
+        # parser answers for what follows. Python 3.10's argparse reads
+        # the separator itself as the subcommand where newer
+        # interpreters skip it, so drop it here and every supported
+        # interpreter judges the same line.
+        del arguments[command_index]
     if command_index < len(arguments) and arguments[command_index] == "chat":
         settings = argparse.ArgumentParser(prog="agentctl", add_help=False, allow_abbrev=False)
         _common(settings)

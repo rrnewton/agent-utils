@@ -7,6 +7,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.1] - 2026-12-21
+
+### Fixed
+
+- A `--` in command position works on Python 3.10, because the prescan drops the separator before argparse can read it as the subcommand.
+
 ## [0.50.0] - 2026-12-21
 
 ### Added
