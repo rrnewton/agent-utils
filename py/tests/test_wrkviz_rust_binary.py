@@ -10,7 +10,7 @@ from typing import Protocol
 import pytest
 
 from tests import adapter_cache
-from tests.wrkviz_rust_binary import main, rust_wrkvizd
+from tests.wrkviz_rust_binary import main, normalized_argparse, rust_wrkvizd
 
 
 @pytest.fixture(autouse=True)
@@ -169,3 +169,32 @@ def test_build_step_failure_shows_the_compiler_diagnostics(
     assert rendered in err
     assert "error: could not compile `wrkviz`" in err
     assert "Cargo exited 101" in err
+
+
+def test_normalized_argparse_erases_only_choice_quoting() -> None:
+    """The quote rule can't excuse a different refusal.
+
+    Python 3.10 (and 3.14) quotes every choice while 3.12 and the
+    Rust edition don't, so the hosted query-list case went red on
+    quotes alone. Normalizing has to close exactly that gap: a
+    different value, a different choice list, or a quote anywhere
+    else in the message still compares as a difference.
+    """
+    quoted = ("usage: wrkviz query list [-h] {teams,agents}\n"
+              "wrkviz query list: error: argument resource: "
+              "invalid choice: 'bogus' (choose from 'teams', 'agents')\n")
+    bare = ("usage: wrkviz query list [-h] {teams,agents}\n"
+            "wrkviz query list: error: argument resource: "
+            "invalid choice: 'bogus' (choose from teams, agents)\n")
+    assert normalized_argparse(quoted) == normalized_argparse(bare)
+    for different in (
+        bare.replace("'bogus'", "'other'"),
+        bare.replace("teams, agents", "teams"),
+        bare.replace("teams, agents", "agents, teams"),
+        bare + "wrkviz: no archive at '/tmp/x'\n",
+        quoted.replace("[-h]", "[-h] '--help'"),
+    ):
+        assert normalized_argparse(different) != normalized_argparse(bare), different
+    # A message with no invalid choice passes through untouched.
+    plain = "wrkviz: no archive at '/tmp/x'\n"
+    assert normalized_argparse(plain) == plain

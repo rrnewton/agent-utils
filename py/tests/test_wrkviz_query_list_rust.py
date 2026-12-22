@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.wrkviz_rust_binary import rust_wrkvizd
+from tests.wrkviz_rust_binary import normalized_argparse, rust_wrkvizd
 
 AU_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_WRKVIZ = AU_ROOT / "py" / "bin" / "wrkviz"
@@ -172,7 +172,11 @@ def test_query_help_and_errors_match_python() -> None:
         result = _cli(args, rust=True)
         assert result.returncode == oracle.returncode, (args, result.stderr)
         assert result.stdout == oracle.stdout, args
-        assert result.stderr == oracle.stderr, args
+        # Both bogus shapes refuse as an invalid choice, and choice
+        # quoting belongs to the oracle's interpreter, not to either
+        # edition's judgment. The product errors elsewhere in this
+        # file stay exact.
+        assert normalized_argparse(result.stderr) == normalized_argparse(oracle.stderr), args
 
 
 def test_query_search_now_matches_python(corpus: Path) -> None:
