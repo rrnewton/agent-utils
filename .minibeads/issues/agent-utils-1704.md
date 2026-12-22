@@ -1,6 +1,6 @@
 ---
 title: 'validation-deps-check-memory-cap: dagrun deps checks OOM under their learned memory cap'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -41,3 +41,12 @@ disable the checks; the dependency rules themselves are unchanged.
 Comparison numbers from the investigation: cap 70.5 MiB, passing peaks
 ~56-57 MiB, OOM rows at exactly the cap, direct capped runs green on
 main and on the change tree, failures only through gate concurrency.
+
+## Closure
+
+[galaxy mu-shadow] Both checks carry an explicit 768 MiB hard cap on
+main, and the current profile cell holds 21 paired gate runs from
+2026-12-17T03:14Z through 2026-12-18T13:41Z. Every row passed under
+805,306,368 bytes, peaks stayed around 49-51 MiB, and OOM kills stayed
+zero. That meets the repeated capped-run acceptance without spending a
+new run beside the sampler.
