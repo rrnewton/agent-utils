@@ -148,9 +148,9 @@ fn start_once(herdr: &FakeExecutable, kind: &str, success: bool) {
 fn herdr_093_missing_argv_uses_only_coherent_open_image_or_recorded_generation() {
     let herdr = FakeExecutable::new("{}");
     let harness = herdr.root.join("muse");
-    install_test_elf("/bin/sleep", &harness);
+    install_shell_dummy(&harness);
     let pinned = pin_harness_executable(harness.clone()).unwrap();
-    let process = spawn_test_process(&harness);
+    let process = spawn_shell_dummy(&harness);
     let document = process_document(process.0.id(), &harness);
     let identity = live_custom_process(u64::from(process.0.id()))
         .unwrap()
@@ -199,7 +199,7 @@ fn herdr_093_malformed_argv_is_not_unknown_process_evidence() {
     // pre-exec fork image's identity instead of the sleeper's).
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_long_lived_test_process(&executable);
+    let process = spawn_long_lived_test_process(Path::new("/bin/sleep"));
     wait_until_execd(process.0.id(), &executable);
     let document = process_document(process.0.id(), &executable);
     let identity = live_custom_process(u64::from(process.0.id()))
@@ -247,7 +247,7 @@ fn herdr_093_missing_argv_does_not_prove_an_idle_shell() {
 fn herdr_093_unknown_codex_ready_requires_a_stable_process_terminal_and_screen() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     configure_codex(&herdr, process.0.id(), &executable, IDLE_CODEX);
     let client = herdr.client();
     let info = client.pane_info("pane").unwrap();
@@ -287,7 +287,7 @@ fn herdr_093_unknown_codex_ready_requires_a_stable_process_terminal_and_screen()
 fn herdr_093_unknown_codex_ready_refuses_drafts_dialogs_unpinned_and_malformed_identities() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let client = herdr.client();
     for screen in [
         "» operator draft\n  ? for shortcuts\n",
@@ -337,7 +337,7 @@ fn herdr_093_unknown_codex_ready_refuses_drafts_dialogs_unpinned_and_malformed_i
 fn herdr_093_start_accepts_only_the_exact_codex_timeout_with_independent_ready_proof() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     configure_start(&herdr, process.0.id(), &executable, IDLE_CODEX);
     start_once(&herdr, "codex", true);
     assert_eq!(herdr.client().pane_info("pane").unwrap().status, "unknown");
@@ -364,7 +364,7 @@ fn frame_of(herdr: &FakeExecutable) -> Value {
 fn herdr_093_timeout_that_drops_the_name_is_named_once_the_pane_is_proved_ready() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let mut frame = configure_start(&herdr, process.0.id(), &executable, CODEX_0164_IDLE);
     frame["named"] = Value::Null;
     fs::write(herdr.root.join("frame.json"), frame.to_string()).unwrap();
@@ -410,7 +410,7 @@ fn herdr_093_stale_title_working_yields_to_the_idle_daybreak_screen() {
     const SCREEN_WORKING: &str = "agent: codex\nstate: working\nmanifest: bundled 2026.09.23.1\nrule: codex_working (region=screen priority=900)";
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let mut frame = configure_start(&herdr, process.0.id(), &executable, DAYBREAK_IDLE);
     frame["named"] = Value::Null;
     frame["launched_pane"]["agent_status"] = Value::from("working");
@@ -442,7 +442,7 @@ fn herdr_093_stale_title_working_yields_to_the_idle_daybreak_screen() {
 fn herdr_093_timeout_waits_a_grace_period_for_the_composer() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let mut frame = configure_start(
         &herdr,
         process.0.id(),
@@ -468,7 +468,7 @@ fn herdr_093_timeout_waits_a_grace_period_for_the_composer() {
 fn a_codex_launch_is_ready_once_its_screen_is_without_waiting_out_herdrs_timeout() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let mut frame = configure_start(&herdr, process.0.id(), &executable, CODEX_0164_IDLE);
     frame["named"] = Value::Null;
     frame["startup_waits"] = Value::Bool(true);
@@ -503,7 +503,7 @@ fn a_codex_launch_is_ready_once_its_screen_is_without_waiting_out_herdrs_timeout
 fn startup_timeout_reports_the_observed_agent_status_name_and_screen() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let screen = "Codex\n\nerror: the argument '--no-alt-screen' cannot be used multiple times\n\n";
     let mut frame = configure_start(&herdr, process.0.id(), &executable, screen);
     frame["named"] = Value::Null;
@@ -588,7 +588,7 @@ fn exact_codex_timeout_accepts_a_resumed_harness_already_working_on_its_goal() {
     const WORKING_CODEX: &str = "Codex\n• Pursuing goal (3d 10h)\n  esc to interrupt\n";
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     let resume = |session: Option<&str>, arguments: &[&str]| {
         let mut frame = configure_start(&herdr, process.0.id(), &executable, WORKING_CODEX);
         frame["launched_pane"]["agent_status"] = Value::from("working");
@@ -620,7 +620,7 @@ fn exact_codex_timeout_accepts_a_resumed_harness_already_working_on_its_goal() {
 fn herdr_093_start_never_forgives_near_timeout_envelopes_or_other_failures() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     for (status, stdout, stderr) in [
         (
             2,
@@ -690,7 +690,7 @@ fn herdr_093_start_never_forgives_near_timeout_envelopes_or_other_failures() {
 fn herdr_093_start_refuses_busy_dialog_draft_and_changed_presentation_or_name() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     for screen in [
         "Codex\nWorking (7s)\n»\n  ? for shortcuts\n",
         "Codex\nExploring (1m 2s • Ctrl+c to interrupt)\n»\n  ? for shortcuts\n",
@@ -735,8 +735,8 @@ fn herdr_093_start_refuses_busy_dialog_draft_and_changed_presentation_or_name() 
 fn herdr_093_start_pins_the_original_process_across_each_readiness_observation() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let original = spawn_test_process(&executable);
-    let replacement = spawn_test_process(&executable);
+    let original = spawn_test_process(Path::new("/bin/sleep"));
+    let replacement = spawn_test_process(Path::new("/bin/sleep"));
     let mut frame = configure_start(&herdr, original.0.id(), &executable, IDLE_CODEX);
     let mut replacement_info =
         process_document(replacement.0.id(), &executable)["result"]["process_info"].clone();
@@ -757,7 +757,7 @@ fn herdr_093_start_pins_the_original_process_across_each_readiness_observation()
 fn herdr_093_native_start_success_keeps_its_existing_barrier_when_fallback_is_unavailable() {
     let herdr = FakeExecutable::new("{}");
     let executable = fs::canonicalize("/bin/sleep").unwrap();
-    let process = spawn_test_process(&executable);
+    let process = spawn_test_process(Path::new("/bin/sleep"));
     for kind in ["codex", "claude"] {
         let mut frame = configure_start(&herdr, process.0.id(), &executable, "not a composer");
         frame["fail_prelaunch_snapshot"] = Value::from(true);
@@ -820,8 +820,10 @@ fn native_codex_group_leader_remains_pinned_with_foreground_helpers() {
     let herdr = FakeExecutable::new("{}");
     for name in ["codex", "launcher"] {
         let executable = herdr.root.join(name);
-        install_test_elf("/bin/sleep", &executable);
-        let process = spawn_test_process(&executable);
+        // The basename is what's under test, so the dummy is the
+        // shell: a copied multicall sleep named codex would die.
+        install_shell_dummy(&executable);
+        let process = spawn_shell_dummy(&executable);
         let mut document = process_document(process.0.id(), &executable);
         document["result"]["process_info"]["shell_pid"] = Value::from(1);
         let processes = document["result"]["process_info"]["foreground_processes"]

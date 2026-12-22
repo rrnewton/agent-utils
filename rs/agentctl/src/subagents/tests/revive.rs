@@ -7903,9 +7903,12 @@ fn harness_wrapper_liveness_tracks_a_real_child_process() {
 
     let fixture = Fixture::new();
     dead_headless(&fixture);
+    // Spawn by the dispatch name and canonicalise only for the /proc
+    // comparison below: the canonical path of a multicall symlink asks
+    // that binary to run a program called "300".
     let executable = fs::canonicalize("/usr/bin/sleep").unwrap();
     let mut child = Guard(
-        std::process::Command::new(&executable)
+        std::process::Command::new("/usr/bin/sleep")
             .arg("300")
             .spawn()
             .unwrap(),

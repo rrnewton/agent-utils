@@ -1117,6 +1117,47 @@ mod tests {
             .is_some_and(|state| !matches!(state, "Z" | "X"))
     }
 
+    /// One line from a plugin's protocol output, against a deadline.
+    /// End of file and a hang come back as what was read, so a child
+    /// that died on startup fails on its missing line instead of
+    /// hanging the suite; the bound only reports a hang.
+    #[cfg(target_os = "linux")]
+    fn read_plugin_line(reader: &mut File) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut line = Vec::new();
+        while !line.contains(&b'\n') && line.len() <= 4096 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let mut poll = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll is initialized and the caller owns the live
+            // protocol pipe for the whole read.
+            let ready = unsafe {
+                libc::poll(
+                    &mut poll,
+                    1,
+                    i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX),
+                )
+            };
+            if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if ready <= 0 {
+                break;
+            }
+            let mut chunk = [0_u8; 512];
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => line.extend_from_slice(&chunk[..count]),
+            }
+        }
+        String::from_utf8_lossy(&line).into_owned()
+    }
+
     #[cfg(target_os = "linux")]
     fn spawn_descendant_holding_protocol_output(
         fixture: &Fixture,
@@ -1752,11 +1793,15 @@ mod tests {
 
     #[test]
     fn launch_refuses_atomic_entry_replacement_before_pinning() {
+        // The replacement carries the same bytes as the original, so
+        // only the file identity can refuse it. Copied coreutils
+        // wouldn't even give that much on a multicall host, where
+        // true and false are one image.
         let fixture = Fixture::new();
         fixture.native_plugin(
             "replaced-chat",
             "chat-subscription.fixture.replaced",
-            Path::new("/bin/true"),
+            Path::new("/bin/sh"),
         );
         let inventory = discover_at(fixture.path.clone());
         assert_eq!(inventory.discovered.len(), 1);
@@ -1770,7 +1815,7 @@ mod tests {
         fixture.native_plugin(
             "replaced-chat",
             "chat-subscription.fixture.replaced",
-            Path::new("/bin/false"),
+            Path::new("/bin/sh"),
         );
 
         let error = inventory
@@ -1782,16 +1827,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn pinned_command_survives_atomic_entry_replacement_after_return() {
+        // The shell stands in for the plugin, as in the descendant
+        // fixture: the pinned spawn goes through /proc/self/fd/N, so a
+        // copied multicall coreutils binary would be asked to run a
+        // program named after a descriptor number and would exit
+        // nonzero whichever image ran. The replacement is the same
+        // shell again, and the child names its own kernel image, so
+        // the assertion is the identity itself rather than a
+        // difference in behaviour between two programs.
         let fixture = Fixture::new();
         fixture.native_plugin(
             "pinned-chat",
             "chat-subscription.fixture.pinned",
-            Path::new("/bin/true"),
+            Path::new("/bin/sh"),
         );
         let inventory = discover_at(fixture.path.clone());
         let pinned = inventory
             .launch_command("pinned-chat")
-            .expect("pin discovered true executable");
+            .expect("pin discovered shell executable");
 
         let plugin_root = fixture.path.join("plugins");
         fs::rename(
@@ -1802,38 +1855,70 @@ mod tests {
         fixture.native_plugin(
             "pinned-chat",
             "chat-subscription.fixture.pinned",
-            Path::new("/bin/false"),
+            Path::new("/bin/sh"),
         );
 
         let mut child = pinned.spawn().expect("spawn pinned executable");
-        let status = child
-            .shutdown(Duration::from_secs(1))
-            .expect("pinned executable exits and is reaped");
-        assert!(
-            status.success(),
-            "replacement false executable ran: {status}"
+        let (mut reader, mut writer) = child.take_transport().expect("take protocol transport");
+        writer
+            .write_all(b"readlink /proc/$$/exe; exit 0\n")
+            .expect("ask the pinned child for its kernel image");
+        writer.flush().expect("flush fixture command");
+        drop(writer);
+        let image = read_plugin_line(&mut reader);
+        assert_eq!(
+            image.trim(),
+            fs::canonicalize(plugin_root.join("pinned-chat-old/backend"))
+                .expect("resolve the moved original")
+                .display()
+                .to_string(),
+            "the replacement ran instead of the pinned image"
         );
+        let status = child
+            .shutdown(Duration::from_secs(30))
+            .expect("pinned executable exits and is reaped");
+        assert!(status.success(), "pinned executable failed: {status}");
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn supervisor_kills_and_reaps_a_blocked_plugin_within_its_fixed_bound() {
+        // A shell holding its protocol input open is the blocked
+        // child. A copied cat wasn't: on a multicall host it exits at
+        // once under the descriptor name, and a nonzero status still
+        // passed, so the case had quietly stopped discriminating.
+        // The readiness line and the live check below mean shutdown
+        // really has a blocked process to kill.
         let fixture = Fixture::new();
         fixture.native_plugin(
             "blocked-chat",
             "chat-subscription.fixture.blocked",
-            Path::new("/bin/cat"),
+            Path::new("/bin/sh"),
         );
         let inventory = discover_at(fixture.path.clone());
         let pinned = inventory
             .launch_command("blocked-chat")
             .expect("pin blocking executable");
         let mut child = pinned.spawn().expect("spawn blocking executable");
-        let (_reader, _writer) = child.take_transport().expect("take protocol transport");
+        let (mut reader, mut writer) = child.take_transport().expect("take protocol transport");
+        writer
+            .write_all(b"printf 'ready\\n'\n")
+            .expect("ask the blocked child to announce itself");
+        writer.flush().expect("flush fixture command");
+        assert_eq!(read_plugin_line(&mut reader), "ready\n");
+        assert!(
+            process_is_running(child.executable_id())
+                && child
+                    .executable_status()
+                    .expect("observe blocked child")
+                    .is_none(),
+            "the child must still be blocked on its input when shutdown starts"
+        );
         let status = child
             .shutdown(Duration::from_millis(20))
             .expect("blocked child is killed and reaped");
         assert!(!status.success());
+        drop(writer);
     }
 
     #[cfg(target_os = "linux")]

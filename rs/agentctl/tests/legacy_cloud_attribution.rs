@@ -24,14 +24,23 @@ case "$1 $2" in
     printf '{"result":{"tab":{"tab_id":"w1:t9"},"root_pane":{"pane_id":"w1:p9","tab_id":"w1:t9","workspace_id":"w1"}}}\n' ;;
   "pane run")
     executable=${4%% *}
-    setsid "$executable" 60 </dev/null >/dev/null 2>&1 &
+    # The viewer is a copied shell (see below), so it's driven with -c
+    # and kept on its own image by a command that doesn't replace it.
+    setsid env -i "$executable" -c '/usr/bin/sleep 300; :' </dev/null >/dev/null 2>&1 &
     pid=$!
-    # Return only once the viewer leads its own session: the caller kills this command's
-    # process group when it exits, which must not include the viewer.
+    # Return only once the viewer leads its own session and its exec
+    # has landed. The caller kills this command's process group when
+    # it exits, which must not include the viewer, and it pins the
+    # viewer's identity straight afterwards, so a pre-exec image or a
+    # child that died on startup must fail here rather than there.
+    expected=$(readlink -f "$executable")
     tries=0
-    while [ "$(ps -o sid= -p "$pid" | tr -d ' ')" != "$pid" ] && [ "$tries" -lt 500 ]; do
+    while { [ "$(ps -o sid= -p "$pid" | tr -d ' ')" != "$pid" ] || [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" != "$expected" ]; } && [ "$tries" -lt 3000 ]; do
       sleep 0.01; tries=$((tries + 1))
     done
+    if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" != "$expected" ]; then
+      echo "fake herdr: viewer $pid never became $expected" >&2; exit 2
+    fi
     echo "$pid" > "$dir/viewer.pid"
     echo "$executable" > "$dir/viewer.exe"
     printf '{"result":{}}\n' ;;
@@ -79,7 +88,11 @@ struct Sandbox {
 impl Drop for Sandbox {
     fn drop(&mut self) {
         if let Ok(pid) = fs::read_to_string(self.root.join("tools/viewer.pid")) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
+            // The viewer leads its own session, so ending its group
+            // takes the sleep it's waiting on with it.
+            let _ = Command::new("kill")
+                .args(["-TERM", &format!("-{}", pid.trim())])
+                .status();
         }
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -123,11 +136,10 @@ fn legacy_start_keeps_the_inherited_session_for_its_goal_brief() {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     install(&tools.join("herdr"), FAKE_HERDR.as_bytes());
     install(&tools.join("agentcloudctl"), FAKE_AGENTCLOUDCTL.as_bytes());
-    // The viewer must be a real ELF so its identity can be pinned; sleep stands in for it.
-    install(
-        &tools.join("agentterm"),
-        &fs::read("/usr/bin/sleep").unwrap(),
-    );
+    // The viewer must be a real ELF so its identity can be pinned. The
+    // shell stands in for it because it doesn't dispatch on its name:
+    // a copied multicall sleep named agentterm would exit at once.
+    install(&tools.join("agentterm"), &fs::read("/bin/sh").unwrap());
 
     let output = Command::new(env!("CARGO_BIN_EXE_herdr-agent"))
         .args(["start", "worker", "--harness", "agentcloud", "--cwd"])

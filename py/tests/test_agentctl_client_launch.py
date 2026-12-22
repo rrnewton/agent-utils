@@ -59,6 +59,88 @@ class Runner:
         )
 
 
+def _install_shell_dummy(executable: Path) -> None:
+    """Install a long-lived ELF that keeps whatever pathname a case needs.
+
+    Hosted coreutils is a multicall binary, so a copied sleep named muse
+    exits with "unknown program 'muse'". The shell doesn't dispatch on its
+    name, which is what lets these cases keep the pathname under test.
+    """
+    shutil.copyfile("/bin/sh", executable)
+    executable.chmod(0o700)
+
+
+def _start_shell_dummy(executable: Path) -> subprocess.Popen[bytes]:
+    """Start the dummy and wait, boundedly, until it's alive and blocked.
+
+    The environment is empty because --noprofile --norc wouldn't isolate a
+    non-interactive bash anyway: BASH_ENV runs before the -c command and an
+    exported BASH_FUNC_echo%% replaces echo outright. Readiness is the line
+    itself, read against a deadline, so a child that hangs or dies before
+    printing fails here rather than hanging the suite. The child then blocks
+    on stdin, so its lifetime follows that pipe instead of a timer.
+    """
+    process = subprocess.Popen(
+        [str(executable), "-c",
+         "printf 'ready\\n'; while IFS= read -r _; do :; done"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        env={}, start_new_session=True,
+    )
+    assert process.stdout is not None
+    descriptor = process.stdout.fileno()
+    ready = b""
+    deadline = time.monotonic() + 30  # the bound only reports a hang
+    while b"\n" not in ready and len(ready) <= 64:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([descriptor], [], [], remaining)[0]:
+            break
+        chunk = os.read(descriptor, 64)
+        if not chunk:
+            break
+        ready += chunk
+    if ready != b"ready\n" or process.poll() is not None:
+        _stop_shell_dummy(process)
+        raise AssertionError(
+            f"copied executable didn't announce itself: {ready!r} "
+            f"(exit {process.returncode})"
+        )
+    return process
+
+
+def _stop_shell_dummy(process: subprocess.Popen[bytes] | None) -> None:
+    if process is None:
+        return
+    if process.stdin is not None:
+        process.stdin.close()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+    if process.stdout is not None:
+        process.stdout.close()
+
+
+def test_shell_dummy_ignores_a_hostile_shell_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Where /bin/sh is bash, an inherited BASH_ENV would run before the
+    # dummy's command and an exported function could replace printf, so
+    # its readiness line would say something else entirely.
+    poison = tmp_path / "bash-env"
+    poison.write_text("printf 'poison\\n'\n", encoding="utf-8")
+    monkeypatch.setenv("BASH_ENV", str(poison))
+    monkeypatch.setenv("BASH_FUNC_printf%%", "() { printf 'poison\\n'; }")
+    executable = tmp_path / "muse"
+    _install_shell_dummy(executable)
+    process = _start_shell_dummy(executable)
+    try:
+        assert process.poll() is None
+        assert os.readlink(f"/proc/{process.pid}/exe") == str(executable)
+    finally:
+        _stop_shell_dummy(process)
+
+
 @pytest.mark.parametrize(
     ("descriptor", "limit", "label"),
     [
@@ -1107,12 +1189,10 @@ def test_custom_muse_launch_rides_out_transient_identity_looks(
     # a failed launch. The bound still ends a launch whose identity
     # never settles, naming that last look rather than the composer.
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
-    executable.chmod(0o700)
-    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    _install_shell_dummy(executable)
+    process = _start_shell_dummy(executable)
     try:
-        while os.readlink(f"/proc/{process.pid}/exe") != str(executable):
-            time.sleep(0.01)
+        assert os.readlink(f"/proc/{process.pid}/exe") == str(executable)
         good = ProcessInfo("p1", 10, process.pid, ((
             process.pid, "muse", f"{executable} 30", str(executable), str(executable)),))
         torn = replace(good, foreground_pgid=process.pid + 1)
@@ -1158,8 +1238,7 @@ def test_custom_muse_launch_rides_out_transient_identity_looks(
         with pytest.raises(HerdrUnavailable, match="not the foreground process"):
             unsettled.start_pane_agent("worker", "muse", "p1", (), timeout=0.3)
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        _stop_shell_dummy(process)
 
 
 def test_launch_failure_class_keeps_the_reason_and_never_the_message() -> None:
@@ -1756,9 +1835,8 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     executable = tmp_path / "muse"
-    shutil.copyfile("/usr/bin/sleep", executable)
-    executable.chmod(0o700)
-    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    _install_shell_dummy(executable)
+    process = _start_shell_dummy(executable)
     try:
         foreground: dict[str, object] = {
             "pid": process.pid, "name": "untrusted-name", "cmdline": "untrusted-command", "argv": None,
@@ -1805,8 +1883,7 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
             on_observed=observed.append) == identity
         assert observed == [identity]
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        _stop_shell_dummy(process)
 
 
 _SUGGESTION13_CODEX_INFO = AgentPaneInfo(
@@ -2238,8 +2315,11 @@ def test_recorded_pane_shell_identity_rejects_every_generation_change() -> None:
 
 @pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd identity required")
 def test_real_non_shell_process_cannot_be_adopted_as_a_pane_shell() -> None:
+    # Spawn by the dispatch name and canonicalise only for comparison:
+    # where sleep is a symlink to a multicall binary, the realpath asks
+    # that binary to run a program called "30".
     executable = os.path.realpath("/usr/bin/sleep")
-    process = subprocess.Popen([executable, "30"], start_new_session=True)
+    process = subprocess.Popen(["/usr/bin/sleep", "30"], start_new_session=True)
     try:
         process_info: dict[str, object] = {
             "pane_id": "p1",
@@ -2307,7 +2387,7 @@ if libc.prctl(15, ctypes.c_char_p(b"p\xff)\n(\x80"), 0, 0, 0) != 0:
 pathlib.Path(sys.argv[1]).write_text("ready")
 time.sleep(60)
 '''
-    leaf = subprocess.Popen((os.path.realpath("/usr/bin/sleep"), "60"))
+    leaf = subprocess.Popen(("/usr/bin/sleep", "60"))
     unrelated = subprocess.Popen((sys.executable, "-c", script, str(ready)))
     try:
         deadline = time.monotonic() + 2
@@ -2374,8 +2454,7 @@ def test_no_descendants_fixture_fallback_vanishing_shapes(tmp_path: Path) -> Non
 def test_process_identity_maps_pidfd_close_failure_to_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    executable = os.path.realpath("/usr/bin/sleep")
-    process = subprocess.Popen([executable, "30"], start_new_session=True)
+    process = subprocess.Popen(["/usr/bin/sleep", "30"], start_new_session=True)
     real_close = os.close
     injected = False
 
@@ -2420,7 +2499,7 @@ def liveness_probe(monkeypatch: pytest.MonkeyPatch) -> _LivenessFixture:
 def test_process_liveness_tracks_a_real_child_before_and_after_kill() -> None:
     runner = Runner({})
     client = HerdrClient(herdr_bin="fixture-herdr", run=runner)
-    process = subprocess.Popen([os.path.realpath("/usr/bin/sleep"), "30"])
+    process = subprocess.Popen(["/usr/bin/sleep", "30"])
     descriptor = os.pidfd_open(process.pid)
     try:
         observed = client._process_identity(process.pid)
@@ -2638,7 +2717,7 @@ def test_process_liveness_reads_a_vanished_record_as_death_only_with_exit_proof(
 def test_liveness_process_stat_reads_a_reaped_child_as_gone() -> None:
     # Read under a condition (the child has been reaped), not a timer:
     # the dead pid's record classifies as gone, never a parse refusal (#1495).
-    process = subprocess.Popen([os.path.realpath("/usr/bin/sleep"), "30"])
+    process = subprocess.Popen(["/usr/bin/sleep", "30"])
     try:
         own = HerdrClient._liveness_process_stat(os.getpid())
         assert own.pid == os.getpid()
@@ -2726,37 +2805,10 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
 ) -> None:
     executable = tmp_path / "muse"
     replacement = tmp_path / "muse.new"
-    # Hosted coreutils is a multicall binary, so a copied sleep named
-    # muse exits with "unknown program 'muse'" and /proc/PID/exe is gone
-    # by the readlink below. Bash doesn't dispatch on its name; the child
-    # announces itself and then blocks on stdin, so it stays alive until
-    # the pipe closes rather than for a fixed number of seconds.
-    shutil.copyfile("/bin/bash", executable)
-    executable.chmod(0o700)
+    _install_shell_dummy(executable)
     client = HerdrClient(herdr_bin="fixture-herdr", run=Runner({}))
 
-    def start() -> subprocess.Popen[bytes]:
-        process = subprocess.Popen(
-            [str(executable), "--noprofile", "--norc", "-c",
-             "echo ready; while IFS= read -r _; do :; done"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            start_new_session=True,
-        )
-        assert process.stdout is not None
-        ready = process.stdout.readline()
-        if ready != b"ready\n":
-            if process.stdin is not None:
-                process.stdin.close()
-            process.stdout.close()
-            if process.poll() is None:
-                process.kill()
-            raise AssertionError(
-                f"copied executable didn't announce itself: {ready!r} "
-                f"(exit {process.wait(timeout=5)})"
-            )
-        return process
-
-    first = start()
+    first = _start_shell_dummy(executable)
     second: subprocess.Popen[bytes] | None = None
     try:
         metadata = executable.stat()
@@ -2771,8 +2823,7 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         assert isinstance(identity, CustomProcessIdentity)
         assert client._pane_process_identity(first_info, str(executable)) == identity
 
-        shutil.copyfile("/bin/bash", replacement)
-        replacement.chmod(0o700)
+        _install_shell_dummy(replacement)
         os.replace(replacement, executable)
 
         assert os.readlink(f"/proc/{first.pid}/exe").endswith(" (deleted)")
@@ -2801,22 +2852,12 @@ def test_recorded_custom_process_identity_survives_atomic_executable_replacement
         )
         assert client._pane_process_identity(duplicated, None, identity) is None
 
-        second = start()
+        second = _start_shell_dummy(executable)
         second_info = ProcessInfo(
             pane_id="p1", shell_pid=1, foreground_pgid=second.pid,
             foreground=((second.pid, "muse", str(executable), str(executable), None),),
         )
         assert client._pane_process_identity(second_info, None, identity) is None
     finally:
-        for process in (first, second):
-            if process is None:
-                continue
-            if process.stdin is not None:
-                process.stdin.close()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
-            if process.stdout is not None:
-                process.stdout.close()
+        _stop_shell_dummy(first)
+        _stop_shell_dummy(second)
