@@ -25,7 +25,8 @@ claim anyway.
 | --- | --- |
 | `pins.json` | The farmd version, commit and wire, the image by exact digest, the toolchain and vendor manifest, plus the leg and worker shapes. Verified against the live route on 2026-12-21. |
 | `run_leg.py` | The disposable driver. It mints throwaway identities, serves the pinned farmd on loopback with one ungoverned worker, submits one exact committed bundle, collects the declared outputs, and stops the farm. It refuses a binary that doesn't match the pin before it creates anything. |
-| `farm_reaper.py` | Harvest-first reaping for finished whole-tree farm folders, armed by the runner on exit or run as a sweep. It keeps every receipt and deletes only the tree and its tarball. |
+| `farm_reaper.py` | Harvest-first reaping for finished whole-tree farm folders, armed by the wrapper's exit trap or run as a sweep. It keeps every receipt and deletes only the tree and its tarball. |
+| `stage_template.py` | The generator template. It stamps a farm folder whole (identity, reaper, harvest, runner and controls wrappers around the lane's body scripts), with the proven trap line in both wrappers. |
 
 Two folder shapes share this home, and they aren't the same thing. A leg
 folder from `run_leg.py` holds the collected outputs beside the submit
@@ -46,21 +47,48 @@ to a target adapter rather than to a profile.
 
 ## Reaping, and why it isn't inline
 
-The runner ships `farm_reaper.py` into its folder root, beside
-`harvest.py`, and arms one detached reaper as it exits:
-
-```bash
-trap '[ -e "$B/DONE" ] && python3 "$B/farm_reaper.py" \
-    --detach "$(basename "$B")" || true' EXIT
-```
-
 Inline cleanup can't work, since the runner's own unit and working
 directory still name the folder, and immediate cleanup shouldn't: reruns
 and controls reuse the same tree shortly after `DONE`, so deleting at
-terminal would break a real workflow. The detached reaper waits out a
-grace hour measured from the newest receipt, and a rerun's fresh
-markers earn another hour. `KEEP-TREE` in the folder, or
-`FARM_KEEP_TREE=1` on the runner, keeps a tree whole.
+terminal would break a real workflow. The exit trap itself was never
+the problem, and a nine-case dummy proof showed it working end to
+end; a trap line inside a copied stage script is exactly what one
+lane's "reap nobody" edited away for every lane after it, though.
+
+So generators don't write runners any more; they stamp one:
+
+```bash
+python3 scripts/disposable-farm/stage_template.py stamp \
+    --folder STAGE --run-folder ~/agent_scratch/farm-x-12345678 \
+    --commit <full sha> --body body.sh [--controls expected]
+```
+
+The lane's body supplies only the work, with `B`, `A` and `S` exported
+by the wrapper, and the template refuses a body that reassigns `B` or
+carries its own exit trap. Both wrappers carry the proven line
+verbatim, immediately after `B=`, `--root "$(dirname "$B")"` and no
+grace override included, and the wrapper refuses to start the body
+when the reaper, the harvest or the identity isn't there, since a
+missing reaper would fail silently into the trap's `|| true`. It also
+owns `DONE`, recording the body's real exit code with the signal
+included, so a failure stays terminal.
+
+The detached reaper waits out a grace hour measured from the newest
+receipt, and a rerun's fresh markers earn another hour.
+`--controls expected` stamps `KEEP-TREE` with `CONTROLS-EXPECTED`,
+which the controls wrapper removes when it finishes, so controls may
+arrive long after the grace hour; their own trap then arms the reaper
+again, and the harvest carries their receipts. A bare `KEEP-TREE`, or
+`FARM_KEEP_TREE=1` on the runner, is an operator's and no wrapper
+removes it. A tree that doesn't hold the stamped commit gets
+`UNIDENTIFIED` and `KEEP-TREE` before the wrapper exits, so the trap
+turns away from it. A crash before `DONE` runs no trap, and nobody
+should pretend otherwise: the runner writes `STARTED` before the body, so
+`stage_template.py classify` writes `CRASHED` once nothing live names
+a folder that did start, while a merely staged folder stays staged,
+and the sweep remains the backstop. A rerun clears the last run's
+`DONE` at start for a related reason, since an in-flight reaper
+shouldn't judge it by stale markers.
 
 Before anything goes, the folder's own harvest runs again — an existing
 tarball may describe an earlier run, so the script has to rewrite it, and
@@ -117,7 +145,12 @@ image is pinned here by digest and the vendor tree by manifest hash, so
 what a leg ran is fully named, but rebuilding that image from this
 checkout alone isn't possible yet; the build context carries a toolchain
 copy and a vendored crate tree, and it deserves its own change with its
-own proof. Per-run stage and runner scripts for whole-tree validate
-folders are still generated per run, too. Adopting the exit trap above
-in those generators is what turns this reaper from a sweep someone runs
-into the default, and it's the next concrete step.
+own proof. The bespoke work in a whole-tree run also still lives in a
+per-run body script, since validate plans and focused controls differ
+every time; what the template took over is the terminal path around
+that work, which is the part copy-forward generators kept losing. A
+body that still assigns `B=` or writes its own trap gets refused at
+stamp time with the reason, so migrating a generator is deleting those
+lines rather than remembering new ones. Folders stamped before the
+template, and folders that crashed before `DONE`, still belong to
+`classify` and the sweep.

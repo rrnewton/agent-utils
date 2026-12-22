@@ -69,14 +69,18 @@ Automatic reaping after terminal
 --------------------------------
 The runner can't reap itself inline, because its own unit and working
 directory still name the folder, and a rerun or control often reuses the
-same tree shortly after ``DONE``. So the runner ships this script into
-the folder root, beside ``harvest.py``, and arms one detached reaper on
-exit::
+same tree shortly after ``DONE``. ``stage_template.py`` beside this
+file stamps the runner, ships this script into the folder root beside
+``harvest.py``, and puts the proven trap in both wrappers, immediately
+after ``B=``::
 
-    trap '[ -e "$B/DONE" ] && python3 "$B/farm_reaper.py" \\
-        --detach "$(basename "$B")" || true' EXIT
+    trap '[ -e "$B/DONE" ] && python3 "$B/farm_reaper.py" --root "$(dirname "$B")" --detach "$(basename "$B")" || true' EXIT
 
-``--detach`` starts a collected transient user unit that waits out a
+The ``--root`` matters, since the default root would judge a
+same-named folder instead of a nested one. Copy-forward generators
+edited this line away, which is why the template owns it now.
+
+``--detach`` still starts a collected transient user unit that waits out a
 grace period (one hour by default, measured from the newest receipt, so
 a rerun that writes fresh markers earns a fresh hour) and then reaps
 only when every blocker is gone. Touching ``KEEP-TREE`` in the folder,

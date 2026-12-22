@@ -1,0 +1,415 @@
+#!/usr/bin/env python3
+"""Stamp a whole-tree farm runner whose reaper can't be copied away.
+
+The reaper beside this file always worked; the generators around it
+didn't. Each run copied the previous stage folder and replaced names
+and hashes, so one lane's "reap nobody" became every later lane's
+runner, reaper copy and exit trap included. This template is the one
+checked-in place a generator gets its runner, its controls script and
+its harvest from, and a body script supplies only the work itself::
+
+    stage_template.py stamp --folder STAGE \\
+        --run-folder ~/agent_scratch/farm-x-12345678 \\
+        --commit <full sha> --body body.sh [--controls expected]
+    stage_template.py controls --folder FARM --body controls.sh
+
+The trap is the steward's proven line, verbatim
+-----------------------------------------------
+A nine-case dummy proof on 2026-12-22 ran the unmodified reaper
+through this exact line, and this template adopts it rather than
+inventing a second mechanism::
+
+    trap '[ -e "$B/DONE" ] && python3 "$B/farm_reaper.py" --root "$(dirname "$B")" --detach "$(basename "$B")" || true' EXIT
+
+The proof covered a finished folder reaping after the grace period, a
+live process and a live unit each holding the tree, ``KEEP-TREE`` and
+``FARM_KEEP_TREE=1`` preserving it, a late control whose receipts
+reset the grace and rode the harvest, a late ``KEEP-TREE``, and a
+runner without ``DONE`` arming nothing. The ``--root`` matters: the
+reaper defaults to ``~/agent_scratch``, so a folder nested anywhere
+else would otherwise judge a same-named folder at the default root.
+There's no grace override, since production wants the reaper's own
+hour from the newest receipt.
+
+The template's job is guaranteeing the proof's conditions. The trap
+sits immediately after ``B=``, both wrappers carry it, and a body
+that reassigns ``B`` or carries its own trap gets refused at stamp
+time. The stamp copies ``farm_reaper.py`` and ``harvest.py`` into the
+folder before anything runs, because a missing reaper would fail
+silently into the trap's ``|| true``, and the wrapper's preflight
+refuses to start the body when either one, or the identity, is gone.
+
+What the trap can't see, the template names
+-------------------------------------------
+The wrapper owns ``DONE`` and records the body's real exit code,
+signal included, so an ordinary failure is terminal and reaps after
+the grace hour with its receipts, bundle and diff preserved.
+``--controls expected`` stamps ``KEEP-TREE`` with
+``CONTROLS-EXPECTED`` for controls that may arrive after that hour;
+the controls wrapper removes the pair when it finishes, and its own
+trap then arms the reaper the first ``KEEP-TREE`` turned away. A bare
+``KEEP-TREE`` is an operator's, and no wrapper removes it;
+``FARM_KEEP_TREE=1`` makes the keep bare even when controls were
+expected, for the same reason. A rerun clears the last run's
+``DONE`` and failure markers at start and writes ``DONE`` itself at
+the end, so an in-flight reaper never judges a run by stale
+markers and a body can't claim a code it didn't exit with.
+
+A tree that doesn't hold the stamped commit gets ``UNIDENTIFIED`` and
+``KEEP-TREE`` before the wrapper exits, so the trap's reaper turns
+away from a folder nobody can identify. The head may legitimately sit
+at the base after controls, so the check is for the commit as an
+object, not for ``HEAD``. A crash before ``DONE`` (``SIGKILL``, a
+reboot) runs no trap at all, and the template doesn't pretend
+otherwise: the runner writes ``STARTED`` before the body, so
+``classify`` can write ``CRASHED`` once nothing live names a folder
+that did start, while a merely staged folder stays staged. The
+reaper's sweep remains the backstop.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Protocol, cast
+
+HERE = Path(__file__).resolve().parent
+NAME = re.compile(r"farm-[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
+REASSIGNS_B = re.compile(r"(?m)^\s*(?:export\s+)?B=")
+IDENTITY = "FARM-IDENTITY.json"
+# Verbatim from the nine-case dummy proof (trap-proof.md, 2026-12-22).
+# Changing a character here invalidates that proof; don't.
+TRAP = ("trap '[ -e \"$B/DONE\" ] && python3 \"$B/farm_reaper.py\" "
+        "--root \"$(dirname \"$B\")\" --detach \"$(basename \"$B\")\" "
+        "|| true' EXIT")
+
+
+class _Reaper(Protocol):
+    def blockers(self, d: Path) -> list[str]: ...
+
+
+_FR: _Reaper | None = None
+
+
+def reaper() -> _Reaper:
+    """The reaper shipped beside this file, in the recipe or the folder."""
+    global _FR
+    if _FR is None:
+        path = HERE / "farm_reaper.py"
+        spec = importlib.util.spec_from_file_location("_farm_reaper_shipped", path)
+        if spec is None or spec.loader is None:
+            raise SystemExit(f"{path} can't be loaded; the template ships it "
+                             "beside itself and refuses to judge without it")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _FR = cast("_Reaper", module)
+    return _FR
+
+
+def _identity(d: Path) -> dict[str, object]:
+    return cast("dict[str, object]", json.loads((d / IDENTITY).read_text()))
+
+
+def _aux(d: Path) -> Path:
+    return d.parent / f".{d.name}-aux"
+
+
+# The default harvest: the receipts, never the tree or the staged
+# binaries under bin/ (those stay in place; the reaper deletes only
+# the tree and its tarball). A farm with its
+# own evidence layout passes --harvest instead, but a farm always has
+# one, because the reaper refuses a folder whose harvest can't refresh.
+DEFAULT_HARVEST = '''#!/usr/bin/env python3
+"""Rewrite harvest.tar.gz from the receipts, never the tree."""
+import tarfile
+from pathlib import Path
+
+B = Path(__file__).resolve().parent
+SKIP = {"tree", "tree.tar.gz", "harvest.tar.gz", "harvest", "bin"}
+with tarfile.open(B / "harvest.tar.gz", "w:gz") as tar:
+    for p in sorted(B.iterdir()):
+        if p.name in SKIP or p.is_symlink():
+            continue
+        tar.add(p, arcname=p.name)
+print("harvest", (B / "harvest.tar.gz").stat().st_size)
+'''
+
+
+def _run_body_bash(body: str) -> str:
+    """Run a body as a child so signals still leave a terminal marker."""
+    return f'''
+SIGNAL=0; BODY_PID=
+on_signal() {{ SIGNAL=$1; [ -n "$BODY_PID" ] && kill -TERM "$BODY_PID" 2>/dev/null; true; }}
+trap 'on_signal 143' TERM
+trap 'on_signal 130' INT
+if [ "$SIGNAL" = 0 ]; then
+  bash "$B/{body}" & BODY_PID=$!
+  wait "$BODY_PID"; rc=$?
+  while kill -0 "$BODY_PID" 2>/dev/null; do wait "$BODY_PID"; rc=$?; done
+else rc=$SIGNAL; fi
+trap - TERM INT
+[ "$SIGNAL" != 0 ] && rc=$SIGNAL
+'''
+
+
+def _prologue(run: Path, need_tree: bool, fresh: str = "") -> str:
+    tree = '''
+if [ ! -d "$B/tree" ]; then
+  say "controls refused: $B/tree is gone (reaped, or never staged); the receipts, harvest.tar.gz and reap-head.bundle are what remains, and a fresh farm is how controls run now"
+  exit 2
+fi
+''' if need_tree else ""
+    # The trap goes immediately after B=, exactly as proven; nothing
+    # later reassigns B, because the single-quoted trap reads it at exit.
+    return f'''#!/bin/bash
+# Stamped by scripts/disposable-farm/stage_template.py. Edit the body
+# script, not this wrapper: the wrapper owns DONE, the reaper trap and
+# KEEP-TREE, so a copied stage can't quietly drop the reaper again.
+set -u
+B={shlex.quote(str(run))}
+{TRAP}
+A={shlex.quote(str(_aux(run)))}
+export B A FARM_BASE="$B"
+mkdir -p "$B/logs" "$A"
+S="$B/summary.txt"; export S; touch "$S"
+say() {{ echo "$*"; echo "$*" >> "$S"; }}
+export -f say
+{fresh}for f in farm_reaper.py stage_template.py harvest.py {IDENTITY}; do
+  if [ ! -f "$B/$f" ]; then
+    say "ABORT unidentified folder: $f is missing, so this folder wasn't stamped whole and the trap would fail silently"
+    echo "missing $f" > "$B/UNIDENTIFIED"; touch "$B/KEEP-TREE"; [ -e "$B/DONE" ] || echo 2 > "$B/DONE"; exit 2
+  fi
+done
+{tree}'''
+
+
+def runner_bash(run: Path) -> str:
+    # A rerun starts un-terminal: a stale DONE would let an in-flight
+    # reaper judge this run by the last one's markers, and STARTED is
+    # what later tells a crashed run from a folder only staged.
+    fresh = ('rm -f "$B/DONE" "$B/CRASHED" "$B/FAILED"\n'
+             'echo "pid=$$ at=$(date -Is)" > "$B/STARTED"\n')
+    return _prologue(run, need_tree=False, fresh=fresh) + '''
+case "${FARM_KEEP_TREE:-}" in ""|0) ;; *) touch "$B/KEEP-TREE"; rm -f "$B/CONTROLS-EXPECTED"; say "FARM_KEEP_TREE set; bare KEEP-TREE stamped for the operator, and controls won't remove it";; esac
+''' + _run_body_bash("farm-body.sh") + '''
+if [ "$rc" != 0 ]; then echo "rc=$rc at=$(date -Is) body=farm-body.sh" > "$B/FAILED"; fi
+python3 "$B/stage_template.py" check-identity --folder "$B" >>"$S" 2>&1 || true
+echo "$rc" > "$B/.DONE.tmp.$$" && mv "$B/.DONE.tmp.$$" "$B/DONE"
+say "terminal rc=$rc done=$(cat "$B/DONE")"
+exit "$rc"
+'''
+
+
+def controls_bash(run: Path) -> str:
+    return _prologue(run, need_tree=True) + '''
+# A control protects itself even when nobody planned it; a bare
+# KEEP-TREE without CONTROLS-EXPECTED is an operator's and stays.
+if [ ! -e "$B/KEEP-TREE" ]; then touch "$B/KEEP-TREE" "$B/CONTROLS-EXPECTED"; fi
+rm -f "$B/CONTROLS-DONE" "$B/FAILED-CONTROLS"
+''' + _run_body_bash("controls-body.sh") + '''
+if [ "$rc" != 0 ]; then echo "rc=$rc at=$(date -Is) body=controls-body.sh" > "$B/FAILED-CONTROLS"; fi
+echo "$rc" > "$B/.CONTROLS-DONE.tmp.$$" && mv "$B/.CONTROLS-DONE.tmp.$$" "$B/CONTROLS-DONE"
+python3 "$B/stage_template.py" check-identity --folder "$B" >>"$S" 2>&1 || true
+if [ -e "$B/CONTROLS-EXPECTED" ] && [ ! -e "$B/UNIDENTIFIED" ]; then rm -f "$B/CONTROLS-EXPECTED" "$B/KEEP-TREE"; fi
+say "controls terminal rc=$rc"
+exit "$rc"
+'''
+
+
+def _write(path: Path, text: str) -> None:
+    path.write_text(text)
+    path.chmod(0o755)
+
+
+def _body(source: Path) -> str:
+    text = source.read_text()
+    if REASSIGNS_B.search(text):
+        raise SystemExit(
+            f"{source} assigns B= itself; the wrapper exports B, A and S, "
+            "and a body that repoints them can walk away from the folder "
+            "the trap will judge at exit. Delete that line and stamp again.")
+    if re.search(r"(?m)^\s*trap .*EXIT", text) or "--detach" in text:
+        raise SystemExit(
+            f"{source} carries its own exit trap or reaper detach; the "
+            "wrapper owns the terminal path now, and two owners are how "
+            "one of them gets edited away.")
+    return text
+
+
+def stamp(folder: Path, run: Path, commit: str, body: Path,
+          controls_body: Path | None = None, controls: str = "none",
+          harvest: Path | None = None, label: str = "") -> dict[str, object]:
+    """Write one farm folder whole: identity, reaper, wrappers, bodies."""
+    if not NAME.match(run.name) or not run.is_absolute():
+        raise SystemExit(f"--run-folder {run} isn't an absolute farm-* path")
+    if not COMMIT.match(commit):
+        raise SystemExit(f"--commit {commit!r} isn't a full commit id; an "
+                         "unidentified farm is refused at stamp time, not "
+                         "discovered at reap time")
+    if controls not in ("none", "expected"):
+        raise SystemExit("--controls is none or expected")
+    # Judge everything readable before writing anything, so a refused
+    # stamp doesn't leave a half-stamped folder for the next attempt.
+    body_text = _body(body)
+    controls_text = _body(controls_body) if controls_body else None
+    harvest_text = harvest.read_text() if harvest else DEFAULT_HARVEST
+    for marker in ("DONE", "CRASHED", "UNIDENTIFIED"):
+        if (folder / marker).exists():
+            raise SystemExit(f"{folder / marker} exists; a terminal folder "
+                             "isn't restamped, a fresh farm is")
+    ident: dict[str, object] = {
+        "name": run.name, "run_folder": str(run), "commit": commit,
+        "label": label, "controls": controls,
+        "template": "scripts/disposable-farm/stage_template.py"}
+    existing = folder / IDENTITY
+    if existing.exists():
+        try:
+            same = _identity(folder) == ident
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise SystemExit(f"{existing} names a different farm; refusing "
+                             "to restamp one folder as another")
+    (folder / "logs").mkdir(parents=True, exist_ok=True)
+    for shipped in ("farm_reaper.py", "stage_template.py"):
+        source = HERE / shipped
+        if source.resolve() != (folder / shipped).resolve():
+            shutil.copy2(source, folder / shipped)
+        (folder / shipped).chmod(0o755)
+    _write(folder / "harvest.py", harvest_text)
+    _write(folder / "farm-body.sh", body_text)
+    _write(folder / "run-farm.sh", runner_bash(run))
+    if controls_text is not None:
+        _write(folder / "controls-body.sh", controls_text)
+        _write(folder / "run-controls.sh", controls_bash(run))
+    if controls == "expected":
+        (folder / "KEEP-TREE").touch()
+        (folder / "CONTROLS-EXPECTED").touch()
+    existing.write_text(json.dumps(ident, indent=1, sort_keys=True) + "\n")
+    return ident
+
+
+def stamp_controls(folder: Path, body: Path) -> dict[str, object]:
+    """Add controls to a stamped folder, however late they were decided."""
+    if not (folder / IDENTITY).exists():
+        raise SystemExit(f"{folder} has no {IDENTITY}; controls don't get "
+                         "stamped into an unidentified folder")
+    ident = _identity(folder)
+    run = Path(str(ident["run_folder"]))
+    _write(folder / "controls-body.sh", _body(body))
+    _write(folder / "run-controls.sh", controls_bash(run))
+    return ident
+
+
+def check_identity(d: Path) -> str:
+    """Mark an unidentified tree before the trap can arm a reaper on it.
+
+    Returns the reason, or an empty string. No tree yet isn't
+    unidentified -- an abort before extraction leaves the tarball,
+    which the reaper keeps by name on its own.
+    """
+    why = ""
+    try:
+        ident = _identity(d)
+    except (OSError, ValueError) as e:
+        ident, why = {}, f"{IDENTITY} can't be read ({e})"
+    if not why and ident.get("name") != d.name:
+        why = f"identity names {ident.get('name')!r}, the folder is {d.name}"
+    commit = ident.get("commit")
+    if not why and (not isinstance(commit, str) or not COMMIT.match(commit)):
+        why = f"identity commit {commit!r} isn't a full commit id"
+    if not why and (d / "tree").is_dir():
+        r = subprocess.run(["git", "-C", str(d / "tree"), "cat-file", "-e",
+                            f"{commit}^{{commit}}"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            why = (f"the tree doesn't hold the stamped commit {commit} "
+                   f"as an object (git cat-file rc={r.returncode})")
+    if why:
+        (d / "UNIDENTIFIED").write_text(
+            f"{why} at {time.strftime('%Y-%m-%dT%H:%M:%S%z')}; "
+            "KEEP-TREE stamped, nothing will be deleted\n")
+        (d / "KEEP-TREE").touch()
+    return why
+
+
+def classify(d: Path) -> dict[str, object]:
+    """Name a crashed folder once nothing live names it; never delete.
+
+    A ``SIGKILL`` or a reboot runs no trap, so this is the honest
+    remainder: the sweep (or a waiter that saw the unit end) calls it,
+    and ``CRASHED`` keeps the tree as the diagnosis. A folder without
+    ``STARTED`` is only staged, however quiet the host is, because a
+    run that never started hasn't crashed.
+    """
+    if not d.is_dir():
+        raise SystemExit(f"{d} isn't a folder; there's nothing to classify")
+    if (d / "DONE").is_file():
+        return {"name": d.name, "state": "terminal"}
+    if not (d / "STARTED").is_file():
+        return {"name": d.name, "state": "staged"}
+    live = [w for w in reaper().blockers(d)
+            if "no DONE" not in w and "KEEP-TREE" not in w]
+    if live:
+        return {"name": d.name, "state": "live", "why": live}
+    (d / "CRASHED").write_text(
+        f"no DONE and nothing live names the folder at "
+        f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}; the tree stays whole, "
+        "because this folder is the diagnosis\n")
+    return {"name": d.name, "state": "crashed"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="verb", required=True)
+    st = sub.add_parser("stamp", help="write a farm folder whole")
+    st.add_argument("--folder", type=Path, required=True,
+                    help="where the stamped files go (a stage folder counts)")
+    st.add_argument("--run-folder", type=Path, default=None,
+                    help="the farm-* folder on the run host (default --folder)")
+    st.add_argument("--commit", required=True)
+    st.add_argument("--body", type=Path, required=True)
+    st.add_argument("--controls-body", type=Path, default=None)
+    st.add_argument("--controls", choices=("none", "expected"),
+                    default="none",
+                    help="expected stamps KEEP-TREE with CONTROLS-EXPECTED, "
+                         "so controls may arrive long after the grace hour")
+    st.add_argument("--harvest", type=Path, default=None)
+    st.add_argument("--label", default="")
+    ct = sub.add_parser("controls", help="stamp controls into a farm folder")
+    ct.add_argument("--folder", type=Path, required=True)
+    ct.add_argument("--body", type=Path, required=True)
+    for verb in ("check-identity", "classify"):
+        sub.add_parser(verb).add_argument("--folder", type=Path, required=True)
+    a = ap.parse_args(argv)
+    if a.verb == "stamp":
+        run = (a.run_folder or a.folder).expanduser()
+        print(json.dumps(stamp(a.folder.expanduser(), run, a.commit, a.body,
+                               a.controls_body, a.controls, a.harvest,
+                               a.label), sort_keys=True))
+        return 0
+    if a.verb == "controls":
+        print(json.dumps(stamp_controls(a.folder.expanduser(), a.body),
+                         sort_keys=True))
+        return 0
+    folder = a.folder.expanduser()
+    if a.verb == "check-identity":
+        why = check_identity(folder)
+        print(f"unidentified: {why}" if why else "identity holds")
+        return 2 if why else 0
+    print(json.dumps(classify(folder)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+

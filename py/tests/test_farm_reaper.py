@@ -821,3 +821,155 @@ def test_a_mount_or_down_bus_that_arrives_mid_reap_still_refuses(
         monkeypatch.setattr(fr, "loop_sources", list)
         monkeypatch.setattr(fr, "units", dict)
         monkeypatch.setattr(fr, "farm_procs", dict)
+
+
+# The stage template adopts the steward's proven trap line verbatim;
+# these tests judge the generated folder, not the trap again.
+
+PROVEN_TRAP = (
+    "trap '[ -e \"$B/DONE\" ] && python3 \"$B/farm_reaper.py\" "
+    "--root \"$(dirname \"$B\")\" --detach \"$(basename \"$B\")\" "
+    "|| true' EXIT")
+
+
+@pytest.fixture
+def st(fr: ModuleType, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    module = load("stage_template")
+    monkeypatch.setattr(module, "_FR", fr)  # the quiet-host reaper above
+    return module
+
+
+def stamped(st: ModuleType, tmp_path: Path, name: str = "farm-x-12345678",
+            done: str | None = "0\n", commit: str | None = None,
+            controls: str = "none") -> Path:
+    d = folder(tmp_path, name, done=False)
+    head = subprocess.run(["git", "-C", str(d / "tree"), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    body = tmp_path / f"{name}-body.sh"
+    body.write_text('say "work"\n')
+    ctl = tmp_path / f"{name}-controls.sh"
+    ctl.write_text('echo control > "$B/logs/control.log"\n')
+    st.stamp(d, d, commit or head, body, ctl, controls=controls)
+    if done is not None:
+        (d / "DONE").write_text(done)
+    return d
+
+
+def test_both_wrappers_carry_the_proven_trap_immediately_after_b(
+        st: ModuleType, tmp_path: Path) -> None:
+    assert st.TRAP == PROVEN_TRAP
+    d = stamped(st, tmp_path, controls="expected")
+    for f in ("farm_reaper.py", "stage_template.py", "harvest.py",
+              "FARM-IDENTITY.json", "run-farm.sh", "farm-body.sh",
+              "run-controls.sh", "controls-body.sh", "KEEP-TREE",
+              "CONTROLS-EXPECTED"):
+        assert (d / f).exists(), f
+    for script in ("run-farm.sh", "run-controls.sh"):
+        lines = (d / script).read_text().splitlines()
+        b = next(i for i, x in enumerate(lines) if x.startswith("B="))
+        assert lines[b] == f"B={d}" or lines[b] == f"B='{d}'"
+        assert lines[b + 1] == PROVEN_TRAP  # the proof's first condition
+        assert "--grace" not in "\n".join(lines)  # and its third
+        subprocess.run(["bash", "-n", str(d / script)], check=True)
+    # The shipped reaper is byte-identical to the checked-in one, since
+    # a missing or drifted copy would fail silently into the || true.
+    assert (d / "farm_reaper.py").read_bytes() == \
+        (RECIPE / "farm_reaper.py").read_bytes()
+
+
+def test_the_template_refuses_drift_and_unidentified_stamps(
+        st: ModuleType, tmp_path: Path) -> None:
+    d = stamped(st, tmp_path)
+    bad = tmp_path / "bad.sh"
+    for text, why in (('B=/elsewhere\n', "assigns B="),
+                      ("trap x EXIT\n", "exit trap"),
+                      ("farm_reaper.py --detach x\n", "exit trap")):
+        bad.write_text(text)
+        with pytest.raises(SystemExit, match=why):
+            st.stamp(tmp_path / "farm-y-1", tmp_path / "farm-y-1",
+                     "0" * 40, bad)
+    assert not (tmp_path / "farm-y-1").exists()  # no half-stamped folder
+    for commit in ("abc", "0" * 40 + "x", "0" * 41):
+        with pytest.raises(SystemExit, match="full commit"):
+            st.stamp(tmp_path / "farm-y-1", tmp_path / "farm-y-1", commit,
+                     tmp_path / "farm-x-12345678-body.sh")
+    (d / "DONE").unlink()
+    with pytest.raises(SystemExit, match="different farm"):
+        st.stamp(d, d, "1" * 40, tmp_path / "farm-x-12345678-body.sh")
+
+
+def test_failed_late_and_unidentified_cases_get_named_markers(
+        st: ModuleType, tmp_path: Path) -> None:
+    d = stamped(st, tmp_path)
+    runner = (d / "run-farm.sh").read_text()
+    # Failure stays terminal: the wrapper records the code and FAILED,
+    # so the trap arms and the receipts outlive the tree.
+    assert 'echo "$rc" > "$B/.DONE.tmp.$$"' in runner
+    assert '"$B/FAILED"' in runner and "on_signal 143" in runner
+    controls = (d / "run-controls.sh").read_text()
+    # Late controls remove only the pair, never an operator's KEEP, and
+    # their own trap (above, after B=) rearms the reaper.
+    assert 'CONTROLS-EXPECTED" ] && [ ! -e "$B/UNIDENTIFIED"' in controls
+    assert st.check_identity(d) == ""
+
+    wrong = stamped(st, tmp_path, "farm-u-5", commit="2" * 40)
+    assert "stamped commit" in st.check_identity(wrong)
+    assert (wrong / "UNIDENTIFIED").exists()
+    assert (wrong / "KEEP-TREE").exists() and (wrong / "tree").exists()
+
+
+def test_classify_names_a_crash_only_once_nothing_is_live(
+        st: ModuleType, fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    d = stamped(st, tmp_path, "farm-c-4", done=None)
+    assert st.classify(d)["state"] == "staged"  # never started, not crashed
+    assert not (d / "CRASHED").exists()
+    (d / "STARTED").write_text("pid=1\n")
+    assert st.classify(d)["state"] == "crashed"
+    assert (d / "CRASHED").exists() and (d / "tree").exists()
+    live = stamped(st, tmp_path, "farm-l-6", done=None)
+    (live / "STARTED").write_text("pid=1\n")
+    monkeypatch.setattr(fr, "units", lambda: {
+        "farm-l-6.service": {"active": "active", "sub": "running",
+                             "desc": "farm"}})
+    assert st.classify(live)["state"] == "live"
+    assert not (live / "CRASHED").exists()
+    (live / "DONE").write_text("0\n")
+    assert st.classify(live)["state"] == "terminal"
+
+
+def test_the_wrappers_run_the_terminal_path_they_claim(
+        st: ModuleType, tmp_path: Path) -> None:
+    # Execute both wrappers against a recording reaper stand-in, since
+    # string matches can't prove which markers a rerun leaves behind.
+    d = stamped(st, tmp_path, "farm-r-7", done=None, controls="expected")
+    (d / "farm_reaper.py").write_text(
+        "import pathlib, sys\n"
+        "p = pathlib.Path(__file__).parent / 'armed.log'\n"
+        "p.write_text((p.read_text() if p.exists() else '')"
+        " + ' '.join(sys.argv[1:]) + '\\n')\n")
+    (d / "DONE").write_text("0\n")  # the last run's stale success
+    (d / "CRASHED").write_text("old\n")
+    (d / "farm-body.sh").write_text('echo 0 > "$B/DONE"; exit 3\n')
+    env = {**os.environ, "FARM_KEEP_TREE": "1"}
+    r = subprocess.run(["bash", str(d / "run-farm.sh")], env=env,
+                       capture_output=True, text=True)
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert (d / "DONE").read_text() == "3\n"  # the wrapper's code, not 0
+    assert (d / "STARTED").exists() and (d / "FAILED").exists()
+    assert not (d / "CRASHED").exists()
+    # The operator's keep is bare even though controls were expected,
+    # so the controls run below can't remove it.
+    assert (d / "KEEP-TREE").exists()
+    assert not (d / "CONTROLS-EXPECTED").exists()
+    armed = (d / "armed.log").read_text().splitlines()
+    assert armed == [f"--root {tmp_path} --detach farm-r-7"]
+
+    (d / "FAILED-CONTROLS").write_text("old\n")
+    r = subprocess.run(["bash", str(d / "run-controls.sh")],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "CONTROLS-DONE").read_text() == "0\n"
+    assert not (d / "FAILED-CONTROLS").exists()
+    assert (d / "KEEP-TREE").exists()
+    assert len((d / "armed.log").read_text().splitlines()) == 2
