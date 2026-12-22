@@ -41,7 +41,7 @@ import urllib.request
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 
 from playwright.sync_api import Browser, BrowserContext, Page, sync_playwright
 
@@ -249,8 +249,85 @@ def _wait_lit(page: Page, block: str) -> None:
           return lit.length === 1 && lit[0].textContent.trim().startsWith(words);
         }""", arg=block[:30], timeout=20_000)
     except Exception as error:
-        state = page.evaluate("""() => ({lit:[...document.querySelectorAll('#doc-body [data-reading-block="current"]')].map(e=>e.textContent.trim().slice(0,60)), top:document.getElementById('scroll-area')?.scrollTop, padding:getComputedStyle(document.getElementById('scroll-area')).scrollPaddingBottom})""")
-        raise AssertionError(f"lit state {state!r}") from error
+        state = page.evaluate(
+            """() => {
+              const area = document.getElementById('scroll-area');
+              const body = document.getElementById('doc-body');
+              const areaStyle = getComputedStyle(area);
+              return {
+                lit: [...document.querySelectorAll('#doc-body [data-reading-block="current"]')]
+                  .map((e) => e.textContent.trim().slice(0, 60)),
+                top: area.scrollTop, scrollHeight: area.scrollHeight,
+                clientHeight: area.clientHeight,
+                scrollPaddingBottom: areaStyle.scrollPaddingBottom,
+                chipsClearance: areaStyle.getPropertyValue('--scroll-tools-clearance'),
+                stripClearance: areaStyle.getPropertyValue('--read-steer-clearance'),
+                docPaddingBottom: getComputedStyle(body).paddingBottom,
+                jumpHidden: document.getElementById('jump-newest').hidden,
+                stripHidden: document.getElementById('read-steer').hidden,
+              };
+            }""")
+        raise AssertionError(
+            f"the lit block never became {block[:30]!r}: {state!r}") from error
+
+
+def settle_reader(page: Page) -> None:
+    """Wait until the reader's scroll and its clearance room stop moving.
+
+    A scroll is not settled when the write returns: the scroll event can
+    take the Newest chip away, and the chips' observer then takes that
+    chip's room out of the document's foot. Measuring the first visible
+    block between those two named a block the reader had already left.
+    """
+    state = page.evaluate(
+        """async () => {
+          const area = document.getElementById('scroll-area');
+          const snap = () => [
+            area.scrollTop, area.scrollHeight, area.clientHeight,
+            getComputedStyle(area).scrollPaddingBottom,
+            getComputedStyle(document.getElementById('doc-body')).paddingBottom,
+            document.getElementById('jump-newest').hidden,
+            document.getElementById('scroll-tools').getBoundingClientRect().height,
+            document.getElementById('read-steer').hidden,
+          ].join('|');
+          let last = '';
+          let stable = 0;
+          for (let frame = 0; frame < 180 && stable < 3; frame += 1) {
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+            const now = snap();
+            stable = now === last ? stable + 1 : 0;
+            last = now;
+          }
+          return { stable: stable >= 3, state: last };
+        }""")
+    check(state["stable"], f"the reader's geometry never settled: {state}")
+
+
+class FirstVisible(TypedDict):
+    top: float
+    first: int
+    scrollHeight: int
+    clientHeight: int
+
+
+def first_visible(page: Page) -> FirstVisible:
+    """The scroll place and the first meaningfully visible block, live."""
+    found: FirstVisible = page.evaluate(
+        """() => {
+          const area = document.getElementById('scroll-area');
+          const view = area.getBoundingClientRect();
+          const blocks = [...document.querySelectorAll('#doc-body > p')];
+          let first = -1;
+          blocks.forEach((el, at) => {
+            if (first !== -1) return;
+            const r = el.getBoundingClientRect();
+            const visible = Math.min(r.bottom, view.bottom) - Math.max(r.top, view.top);
+            if (visible > 0 && visible >= Math.min(40, (r.bottom - r.top) / 2)) first = at;
+          });
+          return { top: area.scrollTop, first,
+                   scrollHeight: area.scrollHeight, clientHeight: area.clientHeight };
+        }""")
+    return found
 
 
 def wait_unlit(page: Page) -> None:
@@ -354,22 +431,21 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
     # and the header's own Read button is gone.
     check(page.locator("#doc-read").count() == 0,
           "the redundant header Read button still stands")
-    page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 400; }")
-    browser_waits.wait_until(page, "() => document.getElementById('scroll-area').scrollTop === 400", "scroll settled")
-    before = page.evaluate(
+    # Mid-document on both sizes, not a bare 400: on a desk this document
+    # only overflows by about 200px, so 400 clamped to the true foot with
+    # the Newest chip still up. The chip then went, its room came out of
+    # the document's foot, and the clamp changed which block was first on
+    # screen between the measure and the click. Staying clear of the foot
+    # and settling first measures the place Read is actually pressed at;
+    # the foot gets its own leg below.
+    page.evaluate(
         """() => {
           const area = document.getElementById('scroll-area');
-          const view = area.getBoundingClientRect();
-          const blocks = [...document.querySelectorAll('#doc-body > p')];
-          let first = -1;
-          blocks.forEach((el, at) => {
-            if (first !== -1) return;
-            const r = el.getBoundingClientRect();
-            const visible = Math.min(r.bottom, view.bottom) - Math.max(r.top, view.top);
-            if (visible > 0 && visible >= Math.min(40, (r.bottom - r.top) / 2)) first = at;
-          });
-          return { top: area.scrollTop, first };
+          area.scrollTop = Math.min(
+            400, Math.max(0, area.scrollHeight - area.clientHeight - 80));
         }""")
+    settle_reader(page)
+    before = first_visible(page)
     check(before["first"] > 0,
           f"the premise: no later block is first on screen after scrolling: {before}")
     act("#read-aloud")
@@ -382,7 +458,30 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
     act("#read-aloud-stop")
     wait_stopped(page)
     wait_unlit(page)
+    # The foot itself, settled: the Newest chip has gone and its room has
+    # come out of the document's foot without dropping the blocks, and
+    # Read pressed here lights the first block on screen without the
+    # strip's measure taking the reader down to the new foot its own room
+    # just made. Keep-in-view may lift a top-cut block clear, so the
+    # scroll can only come back up, never go further down.
+    page.evaluate(
+        "() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
+    settle_reader(page)
+    at_foot = first_visible(page)
+    check(at_foot["first"] > 0,
+          f"the premise: no later block is first on screen at the foot: {at_foot}")
+    act("#read-aloud")
+    wait_lit(page, blocks[at_foot["first"]])
+    settle_reader(page)
+    foot_top = page.evaluate("() => document.getElementById('scroll-area').scrollTop")
+    check(foot_top <= at_foot["top"] + 1,
+          f"the strip took a reader at the document's end to its new foot: "
+          f"{at_foot['top']} -> {foot_top} ({at_foot})")
+    act("#read-aloud-stop")
+    wait_stopped(page)
+    wait_unlit(page)
     page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 0; }")
+    settle_reader(page)
     # The walk below counts the device voice from silence: forget this
     # segment's utterances, as if Read had not been pressed yet.
     page.evaluate("() => { window.deviceSpeech.length = 0; }")
