@@ -88842,8 +88842,8 @@ def _rollback_path_fence(
         if _journaled_removing_git_residue(
             config, checkout, path, journal, journal_path, vcs
         ):
-            # #1598: Git already deleted this journaled checkout's .git
-            # and registration, so there is no registration to repair and
+            # #1598: Git already deleted this journaled checkout's
+            # registration, so there is no registration to repair and
             # no canonical checkout the reclaim checks could judge.
             # Renaming it back (and, on a non-retained rollback, clearing
             # the journal) would wedge it forever; leave the fence and
@@ -88852,7 +88852,7 @@ def _rollback_path_fence(
             raise Refusal(
                 f"cannot roll back the path fence of slot {record.slot}: checkout "
                 f"{checkout.name} is journaled-removing Git residue at {path} "
-                "(.git and registration gone); the fenced slot and finish "
+                "(registration gone); the fenced slot and finish "
                 "journal are kept for 'wrkslots recover'"
             )
     try:
@@ -88929,14 +88929,21 @@ def _journaled_removing_git_residue(
 ) -> bool:
     """Whether ``git worktree remove`` left only this checkout's files (#1598).
 
-    Real Git deletes a read-only checkout's ``.git`` file and registration
-    before it fails on the files, so the older ``.git``-present shape
-    (:func:`_checkout_registration_gone`) never sees that midpoint.  This
+    Real Git deletes a read-only checkout's registration first, then
+    empties the tree in directory order and stops at the first entry it
+    cannot delete.  Whether ``.git`` is already gone at that point is
+    the filesystem's choice, not Git's: on btrfs the file comes before
+    a typical read-only directory, while on ext4 it can come after, so
+    the midpoint arrives either without ``.git`` or with a ``.git`` file
+    naming an administrative directory that no longer exists.  This
     recognises only the journaled midpoint: a Git checkout the finish
     journal already names in ``removing`` (written before the Git call),
-    a real directory with ``.git`` absent, and no registration at its
-    fenced or canonical path.  An unjournaled missing ``.git``, or one
-    Git still lists, keeps the ordinary refusal.  Unit-proof is excluded:
+    a real directory whose ``.git`` is absent or dangling in exactly
+    that way (:func:`_checkout_registration_gone`), and no registration
+    at its fenced or canonical path.  An unjournaled missing or dangling
+    ``.git``, one Git still lists, and any other ``.git`` -- a directory,
+    a link, a malformed file, or a file whose administrative directory
+    still stands -- keep the ordinary refusal.  Unit-proof is excluded:
     its subvolume delete is its only deleter and residue is outside its
     proof.
     """
@@ -88964,7 +88971,14 @@ def _journaled_removing_git_residue(
     except OSError:
         return False
     else:
-        return False
+        # The ext4 spelling of the midpoint: the tree deletion stopped
+        # before it reached .git, so the file still names the deleted
+        # registration.  _checkout_registration_gone proves that shape
+        # (a real gitfile, its administrative directory gone, the fenced
+        # path unlisted); the canonical path is judged below.
+        repository = _stored_repository_path(config, checkout.repository)[1]
+        if not _checkout_registration_gone(vcs, repository, path):
+            return False
     try:
         return not _git_registers_checkout(config, checkout, path, vcs)
     except Refusal:
@@ -89272,8 +89286,8 @@ def _begin_or_resume_path_fence(
         if _journaled_removing_git_residue(
             config, checkout, path, journal, journal_path, vcs
         ):
-            # #1598: Git deleted this journaled checkout's .git and
-            # registration and left its read-only files; the residue is
+            # #1598: Git deleted this journaled checkout's registration
+            # and left its read-only files; the residue is
             # archived in _finish_remove_paths.
             continue
         if record.slot_type == "validate" and _checkout_registration_gone(
@@ -91835,8 +91849,8 @@ def _finish_remove_paths_in_policy(
             )
             and not _git_removal_finished_at_direct_root(config, checkout, path, vcs)
         ):
-            # #1598: Git deleted this journaled checkout's .git and
-            # registration and left its read-only files.  Archive the
+            # #1598: Git deleted this journaled checkout's registration
+            # and left its read-only files.  Archive the
             # residue (never delete it unseen, as #995) once the slot is
             # proven unused; an empty image, bind or direct root keeps
             # its own established handling below.
