@@ -79,7 +79,13 @@ def test_a_signal_death_and_the_arguments_pass_through(tmp_path: Path) -> None:
 
 
 def test_sigterm_reaches_git_and_its_own_exit_status_comes_back(tmp_path: Path) -> None:
-    """A SIGTERM to the call reaches the real git, whose own handler decides the outcome."""
+    """A SIGTERM to the call reaches the real git, whose own handler decides the outcome.
+
+    "ready" proves only that the fake git installed its trap. The outer process and
+    the namespace init may not have been scheduled since their forks, so the stand-in
+    holds the signal blocked in each forwarder until its handler exists, instead of
+    this case waiting out a guessed delay or polling handler masks.
+    """
     binary, log = _build(tmp_path, "trap 'exit 42' TERM\necho ready\nsleep 300 & wait\n")
     call = subprocess.Popen([str(binary)], stdout=subprocess.PIPE, text=True)
     try:

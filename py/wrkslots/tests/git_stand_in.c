@@ -19,19 +19,40 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+static const int forwarded[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
 static volatile pid_t target;
+static sigset_t caller_mask;
 
 static void forward(int sig) {
     if (target > 0) kill(target, sig);
 }
 
+/* "ready" from git proves only that git has its own handler, not that either forwarder has
+ * been scheduled since its fork. A signal in either window loses the call differently: the
+ * default action kills the outer process, and the kernel drops a signal with no handler
+ * yet on a namespace init, so the call hangs until git ends by itself. Both forwarders
+ * therefore inherit these signals blocked, which makes the kernel hold one pending until
+ * the condition that can act on it -- a handler and a target -- actually exists. */
+static void block_forwarded(void) {
+    sigset_t set;
+    sigemptyset(&set);
+    for (size_t i = 0; i < sizeof forwarded / sizeof forwarded[0]; i++)
+        sigaddset(&set, forwarded[i]);
+    sigprocmask(SIG_BLOCK, &set, &caller_mask);
+}
+
+static void restore_caller_mask(void) {
+    sigprocmask(SIG_SETMASK, &caller_mask, NULL);
+}
+
 static void forward_signals(void) {
-    static const int sigs[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
     struct sigaction action;
     memset(&action, 0, sizeof action);
     action.sa_handler = forward;
     sigemptyset(&action.sa_mask);
-    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &action, NULL);
+    for (size_t i = 0; i < sizeof forwarded / sizeof forwarded[0]; i++)
+        sigaction(forwarded[i], &action, NULL);
+    restore_caller_mask(); /* the handlers are in, so a pending signal forwards at once */
 }
 
 static int write_file(const char *path, const char *text) {
@@ -66,9 +87,11 @@ int main(int argc, char **argv) {
     (void)argc;
     const char *real = REAL_GIT; /* baked in when the test session compiles this file */
     argv[0] = (char *)real;
+    block_forwarded();
     unsigned uid = (unsigned)getuid(), gid = (unsigned)getgid();
     if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0) {
         note_call("plain");
+        restore_caller_mask(); /* plain git gets exactly the mask the caller handed this process */
         execv(real, argv); /* namespaces refused here: plain git */
         perror("git stand-in: exec");
         return 127;
@@ -100,6 +123,7 @@ int main(int argc, char **argv) {
         prctl(PR_SET_PDEATHSIG, SIGKILL); /* the namespace dies with this call */
         pid_t child = fork();
         if (child == 0) {
+            restore_caller_mask(); /* the blocking is the forwarders', never git's */
             execv(real, argv);
             perror("git stand-in: exec");
             _exit(127);
