@@ -1070,8 +1070,18 @@ spec.loader.exec_module(module)
 def test_outer_fixture_sleeps(tmp_path):
     made = module.Fixture(tmp_path)
     process = made.launch()
-    assert module._wait_for(lambda: (made.control / "harness.pid").exists(), 300)
+    harness = []
     bridges = []
+
+    def find_harness():
+        # The harness creates its pid file by redirection and fills it
+        # after, so the content is the premise, never mere existence.
+        try:
+            pid = int((made.control / "harness.pid").read_text())
+        except (OSError, ValueError):
+            return False
+        harness[:] = [pid]
+        return pid > 0
 
     def find_bridge():
         bridges.clear()
@@ -1080,14 +1090,30 @@ def test_outer_fixture_sleeps(tmp_path):
         )
         return bool(bridges)
 
-    assert module._wait_for(find_bridge, 300)
+    def launched(condition):
+        # A launcher that already exited won't establish the premise,
+        # so its exit ends the wait and its output names the cause.
+        met = []
+
+        def check():
+            if condition():
+                met.append(True)
+                return True
+            return process.poll() is not None
+
+        assert module._wait_for(check, 300)
+        assert met, "\\n".join(process.communicate(timeout=300))
+
+    launched(find_harness)
+    launched(find_bridge)
+    assert process.poll() is None, "\\n".join(process.communicate(timeout=300))
     Path(os.environ["CHAT_LAUNCH_MARKER"]).write_text(
         json.dumps(
             {
                 "state": str(made.state),
                 "launcher_pid": process.pid,
                 "bridge_pid": bridges[0],
-                "harness_pid": int((made.control / "harness.pid").read_text()),
+                "harness_pid": harness[0],
             }
         )
     )
@@ -1097,6 +1123,13 @@ def test_outer_fixture_sleeps(tmp_path):
 
 def test_killing_outer_pytest_leaves_no_chat_run(tmp_path: Path) -> None:
     """SIGKILL of the outer pytest must take the whole fixture tree down (#857)."""
+    # Build the binaries in this process, before the marker's clock starts. Case
+    # sharding can put this test alone on a cold hosted runner, where the fixture in
+    # the inner pytest would be the build's only caller: sibling cases took 243-324 s
+    # there, while this one red at 300.05 s with no marker, because the launch guard
+    # was really judging compilation. Cargo keeps its own 1200 s guard here, and the
+    # inner run then only checks that what this built is current.
+    _binaries()
     helper = tmp_path / "test_outer_kill_helper.py"
     helper.write_text(_OUTER_KILL_HELPER)
     marker = tmp_path / "marker.json"
@@ -1156,9 +1189,27 @@ def test_killing_outer_pytest_leaves_no_chat_run(tmp_path: Path) -> None:
                 found.append(int(entry.name))
         return found
 
+    def marked() -> bool:
+        # The helper writes the marker with write_text, so existence can read back
+        # empty under load; a parseable record is the premise. An inner pytest that
+        # already exited won't write one, so its exit ends the wait too.
+        try:
+            loaded = json.loads(marker.read_text())
+        except (OSError, ValueError):
+            return outer.poll() is not None
+        if not isinstance(loaded, dict) or not loaded:
+            return outer.poll() is not None
+        record.clear()
+        record.update(loaded)
+        return True
+
     try:
-        assert _wait_for(lambda: marker.exists(), 300), "outer pytest never launched its fixture"
-        record = json.loads(marker.read_text())
+        assert _wait_for(marked, 300), "outer pytest never launched its fixture"
+        if not record:
+            output, _stderr = outer.communicate(timeout=300)
+            raise AssertionError(
+                f"outer pytest exited {outer.returncode} before launching its fixture:\n{output}"
+            )
         outer.kill()  # SIGKILL to the pytest process only, as a killed gate step does.
         outer.wait(timeout=300)
         assert _wait_for(lambda: not survivors(), 300), (
