@@ -3588,7 +3588,6 @@ def test_result_recorded_frozen_checkout_still_refuses_direct_recovery(
     assert checkout.is_dir()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize(
     "boundary",
     (
@@ -3608,8 +3607,12 @@ def test_result_recorded_frozen_removal_resumes_from_its_journal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
     boundary: str,
 ) -> None:
+    # The censuses are stubbed and the coordinator is this process, so no
+    # boundary needs host-visible processes. The root-owned exclusion runs
+    # as mapped namespace root instead of real sudo (#2685).
     if boundary.startswith("after-ownerless-validate-"):
         # Only the ownerless-validate boundaries reach the exclusion (#2465).
         require_host_temp_exclusion_view(tmp_path)
@@ -3617,6 +3620,11 @@ def test_result_recorded_frozen_removal_resumes_from_its_journal(
     checkout, record, frozen, target_sha = prepare_result_recorded_frozen_checkout(
         project, repository, monkeypatch=monkeypatch, name="resume"
     )
+    if boundary.startswith("after-ownerless-validate-"):
+        # After prepare_*, which points the exclusion roots at /tmp. The
+        # tampered case refuses on its verdict before any exclusion, so it
+        # doesn't gain a root it never uses.
+        install_validation_exclusion_fixture(project, monkeypatch, request)
     tampered = boundary == "tampered-result-before-resume"
     stop_at = "after-ownerless-validate-journal" if tampered else boundary
 
