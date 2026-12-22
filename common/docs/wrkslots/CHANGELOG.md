@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.3] - 2026-12-22
+
+### Fixed
+
+- Python sorts an unregistered slot's entries by their raw bytes
+  (`os.fsencode`), as Rust sorts `OsStr` bytes, not by decoded
+  text (#2895 hosted-recovery-gate). `iterdir()` turns a
+  non-UTF-8 byte into a surrogate, so text order put `é` before
+  a name that's the single byte `0x80` while Rust put the byte
+  first, and the editions could name different entries in the
+  refusal on the same filesystem. Both editions now judge the
+  same entry first and keep the roots in the same order, and
+  byte order doesn't depend on the filesystem encoding a given
+  interpreter picks either. How each edition spells a
+  non-UTF-8 name in the refusal hasn't changed.
+
 ## [0.26.2] - 2026-12-22
 
 ### Fixed
