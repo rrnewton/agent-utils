@@ -590,7 +590,10 @@ export function createFolding(deps: FoldingDependencies): Folding {
     const count = typeof arrived === "number" && arrived > 0 ? arrived : 0;
     const many = count > JUMP_COUNT_MAX ? `${JUMP_COUNT_MAX}+` : String(count);
     const failed = unsent !== null && unsent.state === "failed";
-    const draft = unsent === null && shown && deps.draftBelowView();
+    // `#3359`: the draft's card stands in the left column, so only that
+    // column's jump can name it; the right thread's jump said "Draft to
+    // send" for a card it doesn't hold, and lost its count to it too.
+    const draft = unsent === null && shown && !deps.side() && deps.draftBelowView();
     // `#1057 newest-count-chip`. The offer to go to the newest says how much stands below the
     // reader — "Newest (11)", arrivals first where there are any ("3 new (9)") — on the one
     // control, after the words it already said. An arrival the page could not count (`arrived`
@@ -707,6 +710,12 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function renderJumpUnread(): void {
+    // `#3359`: one chip, over Main, as the bookmark's beside it is. A side
+    // pass asked the working column whether its list was emptied, so an
+    // empty right thread hid an Unread chip Main had just offered — on a
+    // side scroll before, and on every return from Settings now that the
+    // jumps shown are decided in each column.
+    if (deps.side()) return;
     const chip = el("jump-unread");
     const shown = unreadAboveTarget() !== null;
     if (chip.hidden === shown) chip.hidden = !shown;

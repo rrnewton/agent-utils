@@ -106,6 +106,8 @@ export interface TwoColumnsDependencies {
   view(): string;
   /** Whether Transcripts stands over the channel (`#3359`), covering the thread list whole where that is the layout. */
   transcriptsOpen(): boolean;
+  /** Whether this window draws two columns now, whatever screen is up (`--two-columns-fit`, `#3359`). */
+  columnsFitNow(): boolean;
   threading(): boolean;
   selectedChannelId(): unknown;
   selection(): { view: string; threadId: string | null; thread: unknown; origin: string | null };
@@ -196,6 +198,8 @@ export interface TwoColumns {
   threadListInSight(): boolean;
   /** Whether the reader can see the channel in the column being worked on (`#3359`). */
   channelInSight(): boolean;
+  /** Whether the channel will be in sight in that column once the main screen returns (`#3359`). */
+  channelInSightOnReturn(): boolean;
   readonly sideThreads: Map<string, { id: string; summary: unknown }>;
   sideShowing(): boolean;
   readonly COLUMNS_TOO_NARROW: string;
@@ -347,6 +351,27 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
   };
 
   /**
+   * Whether the channel will be in sight in this column once the main screen
+   * returns (`#3359`). Nothing decides a layout off that screen, so a window
+   * resized behind Settings leaves `channelInSight` answering for the layout
+   * the visit began with: narrowed, it still named a right thread beside a
+   * transcript day that closing Settings wouldn't show, and the search chord
+   * closed the screen and searched Transcripts standing alone; widened from
+   * the covered list with two columns waiting, it refused cards that were
+   * about to come back. The layout asked here is `renderColumns`' own choice
+   * (`layoutWanted`), at the window's width now — the stylesheet says that
+   * width on the root, since the button and the column it usually answers
+   * through are hidden with the screen. Only a key judging a return asks
+   * this; everything on the main screen keeps the layout that's up.
+   */
+  const channelInSightOnReturn = (): boolean => {
+    if (deps.view() !== "discord") return false;
+    const layout = layoutWanted(deps.columnsFitNow(), threadListOffered()) || "one";
+    if (deps.columnSide()) return layout === "two" || (layout === "list" && !deps.transcriptsOpen());
+    return !deps.transcriptsOpen() && layout !== "list";
+  };
+
+  /**
    * By channel, the thread the right column shows, as `{id, summary}`, for this session: two columns
    * left and come back to, or a channel left and come back to, find it selected again.
    *
@@ -482,6 +507,22 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
   }
 
   /**
+   * The layout this window gets, or null for one column: the choice, where
+   * the channel offers threads (`offered`), with two columns in a window too
+   * narrow for them waiting as the layout they were chosen from — the thread
+   * list, or one column — until it is wide enough, the choice kept for then
+   * (`#281 view-keys`). `renderColumns` draws it, and a key under Settings
+   * judges the return by it (`channelInSightOnReturn`, `#3359`), so the two
+   * can't disagree about what closing a screen will show.
+   */
+  function layoutWanted(fit: boolean, offered: boolean): Exclude<LayoutName, "one"> | null {
+    const chosen = layoutChoice.chosen();
+    let want = offered && chosen !== "one" ? chosen : null;
+    if (want === "two" && !fit) want = layoutChoice.beforeColumns() === "list" ? "list" : null;
+    return want;
+  }
+
+  /**
    * Decide again what is on screen — one column, the thread list, or two columns — and go into it or
    * out of what was. Asked on the changes that can move the answer — the layout chosen, the window
    * resized, the view, the channel, the screen — and never per scroll: asking whether the right column
@@ -503,10 +544,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     const screen = deps.leftEl("screen-main");
     const fit = toggleHasBox();
     const fitChanged = layoutShown.noteFit(fit);
-    let want = columnsOffered() && layoutChoice.chosen() !== "one" ? layoutChoice.chosen() : null;
-    // Two columns in a window too narrow for them: the layout they were chosen from — the thread list, or
-    // one column — until it is wide enough, the choice kept for then. `#281 view-keys`.
-    if (want === "two" && !fit) want = layoutChoice.beforeColumns() === "list" ? "list" : null;
+    const want = layoutWanted(fit, columnsOffered());
     // `#280 scroll-stability`. Where the reader is in the cards, read before the layout changes the width
     // they are drawn at: between the thread list and two columns they are kept, and put back there.
     const cards = deps.view() === "discord" && screen.getAttribute("data-columns") !== want ? deps.cardAnchor() : null;
@@ -1089,7 +1127,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
 
 
   return {
-    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, sideThreads, sideShowing,
+    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, sideThreads, sideShowing,
     COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn,
     threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns,
     moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore,

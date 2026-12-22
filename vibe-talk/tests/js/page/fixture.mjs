@@ -3717,6 +3717,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       focus: () => {
         page.mainFocuses += 1;
       },
+      // `#3359 vibe-talk-mode-popup`. The stylesheet's word for this window's
+      // width (`--two-columns-fit`), which is what `page.wideDesk` models:
+      // the page asks it where the layout button is hidden with its screen.
+      // Nothing else is said, as before; the helpers that say more below keep
+      // this word in what they answer.
+      getComputedStyle: () => ({ fontSize: "16px", getPropertyValue: (name) => name === "--two-columns-fit" && page.wideDesk ? "1" : "" }),
       // `#429 keyboard-hides-bar`. See `page.viewport`.
       get innerHeight() {
         return page.viewport.layout;
@@ -5492,7 +5498,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
   page.preferReducedMotion = () => {
     context.window.getComputedStyle = () => ({
       fontSize: "16px",
-      getPropertyValue: (name) => ({ "--column-glide": "auto", "--card-flight": "0ms" })[name] || "",
+      getPropertyValue: (name) => ({ "--column-glide": "auto", "--card-flight": "0ms", "--two-columns-fit": page.wideDesk ? "1" : "" })[name] || "",
     });
   };
   /**
@@ -5506,12 +5512,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
    * web/voice.css says the pack slide's durations on #screen-main; nothing else.
    */
   page.sayStyle = (said) => {
-    context.window.getComputedStyle = () => ({ fontSize: "16px", getPropertyValue: (name) => said[name] || "" });
+    context.window.getComputedStyle = () => ({ fontSize: "16px", getPropertyValue: (name) => said[name] || (name === "--two-columns-fit" && page.wideDesk ? "1" : "") });
   };
   page.allowCardFlight = () => {
     context.window.getComputedStyle = () => ({
       fontSize: "16px",
-      getPropertyValue: (name) => ({ "--column-glide": "smooth", "--card-flight": "220ms" })[name] || "",
+      getPropertyValue: (name) => ({ "--column-glide": "smooth", "--card-flight": "220ms", "--two-columns-fit": page.wideDesk ? "1" : "" })[name] || "",
     });
   };
   /**
@@ -5527,7 +5533,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       overflowX: "visible",
       overflowY: clips.includes(node.id) ? "auto" : "visible",
       position: floats.includes(node.id) ? "absolute" : "static",
-      getPropertyValue: () => "",
+      getPropertyValue: (name) => name === "--two-columns-fit" && page.wideDesk ? "1" : "",
     });
   };
   page.resized = (target) => {

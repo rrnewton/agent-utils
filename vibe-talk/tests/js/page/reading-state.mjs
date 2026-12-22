@@ -25,7 +25,7 @@ import { cycleView, PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, B
   rowWithId, runId, runThread, savedOutgoing, savedUiState, scatteredPage, scopedData, scrollToGap,
   search, selectedId, sentWithoutKey, serveScoped, servedBookmarkPage, showDiscord, showLinks,
   showPinned, shownIds, sideIds, sideRow, signIn, sourceConstant, sseMessage, stackPlaces,
-  startTalking, statusText, storedPin, tagged, tallChannel, tapArrow, tapBookmarkClear, tapKind,
+  startTalking, statusText, storedPin, tagged, tallChannel, tallColumns, tapArrow, tapBookmarkClear, tapKind,
   tapPin, tapRow, test, threadBadge, threadButton, threadData, threadPage, threadedService,
   throughHere, timelineAnswer, turnTodoOn, twoColumnServer, twoColumns, unfiltered, unreadChip,
   unreadSaid, viewOf, wordsIn, yOf, youSay, togglePinned, pickLabel, FakeElement, urlsOnly, openLinksMenu, turnLinksOff } from "./fixture.mjs";
@@ -548,6 +548,44 @@ test("#1167 jump-to-unread-chip: no chip when nothing above is unread, and none 
   await showDiscord(onScreen, messages);
   assert.ok(atBottomOf(onScreen.el("scroll-area")), "the premise: the channel did not open on its newest line");
   assert.equal(onScreen.el("jump-unread").hidden, true, "the chip showed while an unread message was on screen");
+});
+
+test("`#3359 vibe-talk-mode-popup`: an empty right thread doesn't hide Main's Unread chip, on its scroll or on the way back from Settings", async () => {
+  // One chip stands over Main, but every column's jump pass drew it, and
+  // the measure asks the working column whether its list is emptied. With
+  // hits on the left and nothing in the thread beside them, the side pass
+  // therefore hid a chip Main had just offered — on a side scroll before,
+  // and on every Settings return once each column's jumps are decided.
+  const page = newPage();
+  const data = threadData();
+  tallColumns(page, data);
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  for (const m of data.messages) if (m.id !== "190") page.dealtWith.add(m.id);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await twoColumns(page);
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
+  await search(page, "earlier");
+  await page.settle();
+  assert.equal(page.el("search-empty").hidden, true, "fixture: Main has no hits");
+  assert.equal(page.el("side-search-empty").hidden, false, "fixture: the right thread isn't empty");
+  const area = page.el("scroll-area");
+  area.scrollTop = area.scrollHeight - area.clientHeight;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(page.el("jump-unread").hidden, false, "fixture: Main at its foot offers no Unread chip");
+  await page.el("side-scroll").dispatch("scroll");
+  await page.settle();
+  assert.equal(page.el("jump-unread").hidden, false, "scrolling the empty thread hid Main's Unread chip");
+  await press(page, area, ",", { ctrlKey: true });
+  await page.settle();
+  await press(page, focused(page), ",", { ctrlKey: true });
+  await page.settle();
+  assert.equal(page.el("jump-unread").hidden, false,
+    "the side jump pass on the way back from Settings hid Main's Unread chip");
 });
 
 test("#1167 jump-to-unread-chip: in a single thread too, at its foot the chip jumps back up to its unread message", async () => {

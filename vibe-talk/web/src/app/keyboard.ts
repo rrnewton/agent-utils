@@ -130,6 +130,8 @@ export interface KeyboardCompositionDependencies<
   threadListInSight(): boolean;
   /** Whether the reader can see the channel in the column being worked on (`#3359`). */
   channelInSight(): boolean;
+  /** Whether it will be, once a resized window's layout is decided on return (`#3359`). */
+  channelInSightOnReturn(): boolean;
   // Selection and rows.
   rowShown(row: HTMLElement): boolean;
   idsOf(row: HTMLElement): string[];
@@ -769,6 +771,7 @@ export function createKeyboardComposition<
     byId: (id) => deps.el(id),
     leftById: (id) => deps.leftEl(id),
     screen: () => deps.screens.screen(),
+    beforeSettings: () => deps.screens.beforeSettings(),
     view: () => deps.screens.view(),
     closeSettings: () => deps.closeSettings(),
     replyOnScreen: () => replyOnScreen(),
@@ -828,9 +831,10 @@ export function createKeyboardComposition<
     // — so the chord asks whether any list the bar filters will be in sight on return:
     // a plain list's cards, or a right thread beside Transcripts the reader last left
     // from the day. A covered list and Transcripts alone still answer no, and the chord
-    // leaves Settings standing there.
-    searchInSight: () => deps.channelInSight() || (deps.screens.screen() !== "main" &&
-      [deps.mainColumn(), deps.sideColumn()].some((column) => deps.inColumn(column, () => deps.channelInSight()))),
+    // leaves Settings standing there. The return's own layout is the one asked, since
+    // a resize behind the screen decides nothing until it closes (`channelInSightOnReturn`).
+    searchInSight: () => deps.screens.screen() === "main" ? deps.channelInSight()
+      : [deps.mainColumn(), deps.sideColumn()].some((column) => deps.inColumn(column, () => deps.channelInSightOnReturn())),
     selectionView: () => deps.selectionView(),
     sideShowsCards: () => deps.inSide() && deps.sideColumn().mode === "list",
     leaveThread: () => leaveThread(),
