@@ -55,6 +55,9 @@ export interface SideThreadActsDependencies {
   rowsMissDone(): boolean;
   renderCachedTimeline(): void;
   changeChannelView(view: string, thread: string, known: unknown): unknown;
+  /** A waiting reply held through the selection, asked once it stands (`#3359` review). */
+  holdPendingReply(): void;
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
   // Closing and forgetting.
   endSearchWalk(): void;
   dropReplyArrowTap(): void;
@@ -153,6 +156,10 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
     const thread = String(id);
     const channel = String(deps.selectedChannelId());
     if (!deps.columnsShown() || !channel) return undefined;
+    // A card in two columns is the same destination as one in the list
+    // (`#3359` review), so no redraw on the way — the cards going, a
+    // filter clearing — may dock a waiting reply first.
+    deps.holdPendingReply();
     // Entered from its card, `enterCard` says so once this returns. `#277 thread-card-focus`.
     deps.setSideFromCards(false);
     const known = summary || deps.threadSummary(thread) || null;
@@ -178,6 +185,7 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
       return deps.changeChannelView("thread", thread, known);
     });
     flight.flyThreadCard(deps.leftById("side-thread-card"), from, deps.leftById("side-pane"));
+    deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
     return opened;
   }
 
@@ -185,6 +193,9 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
   function closeSideThread(): void {
     // `#277 reply-in-column`. A reply open under the thread goes with it, its words kept as a draft.
     if (deps.replyInSide()) deps.putDockedReplyAway();
+    // One still waiting for the other column asks in the cards that
+    // come back, not in a redraw on the way (`#3359` review).
+    deps.holdPendingReply();
     // `#262 search-load-older`. The thread's walk for the search goes with it: nothing else it asks
     // about changes when the cards come back.
     deps.endSearchWalk();
@@ -200,6 +211,7 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
       });
     }
     showSideList();
+    deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
   }
 
   /**

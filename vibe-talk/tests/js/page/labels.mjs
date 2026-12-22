@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 
-import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, openTranscriptDay, passTime, press, reReadChannel, rowMoreButton, showDiscord, signIn, test, threadData, unfiltered } from "./fixture.mjs";
+import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, openTranscriptDay, passTime, pickLabel, press, reReadChannel, rowMoreButton, showDiscord, signIn, storedPin, test, threadData, unfiltered } from "./fixture.mjs";
 
 const labelItem = (li) => li.descendants().find((node) => node.className === "row-label-button");
 const chipTexts = (li) => li.descendants().filter((node) => node.hasClass && node.hasClass("label-chip")).map((node) => node.textContent);
@@ -559,6 +559,83 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
       assert.equal(area.scrollTop, area.scrollHeight - area.clientHeight,
         `${what}: no row in common didn't give the clamped offset`);
     }
+    const closed = area.scrollTop;
+    await passTime(page, 1000);
+    assert.equal(area.scrollTop, closed, `${what}: a later pass moved the reader`);
+  }
+
+  // Pinned over All is the same shape in the scroll fix (`#3359`
+  // review). The place the layout switches keep names no rows in the
+  // pins, rightly, so a reader parked on a pinned thread reply was
+  // captured with nothing in sight: Ctrl+\ under the day put Main on
+  // the left with the pins off, the anchor and the row below it stood
+  // boxless in the hidden pinned list, and closing gave the clamped
+  // Pinned offset rather than the row both lists show. Transcripts
+  // captures the list it actually covers now, without widening the
+  // place the layout switches read.
+  {
+    const what = "Pinned's replies over a row Main draws, two columns under the day";
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    nameTranscriptDay(page);
+    page.transcriptChunks = Array.from({ length: 30 }, (_unused, i) => ({
+      id: `c${i}`, timestamp: "2026-11-15T12:00:00Z",
+      content: `chunk ${i} of a long day, with enough words in it to take a line or two`,
+      author: "coordx" }));
+    const record = { id: "spaces/A/threads/t1", root_message_id: "500", is_root: true,
+      reply_count: 6, reply_count_exact: true };
+    const messages = [];
+    for (let i = 0; i < 15; i += 1) messages.push(message({ id: String(100 + i), content: `plain before ${i}`, labels: ["kvm"] }));
+    const root = message({ id: "500", content: "thread root", thread: record, labels: ["kvm"] });
+    messages.push(root);
+    for (let i = 0; i < 6; i += 1) {
+      messages.push(message({ id: String(501 + i), content: `thread answer ${i}`,
+        thread: { ...record, is_root: false }, labels: ["kvm"] }));
+    }
+    for (let i = 0; i < 20; i += 1) messages.push(message({ id: String(600 + i), content: `plain after ${i}`, labels: ["kvm"] }));
+    for (const m of messages) page.pinned.set(m.id, storedPin(m));
+    page.servePinsRevision = true;
+    page.pinsRevision = 3;
+    page.threadingSupported = true;
+    page.threads = [{ id: record.id, root, title: "T", reply_count: 6,
+      reply_count_exact: true, updated_at: messages[21].timestamp }];
+    await signIn(page);
+    await showDiscord(page, messages);
+    await pickLabel(page, "pinned");
+    await page.settle();
+    assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true, `fixture: ${what} hasn't got Pinned up`);
+    const area = page.el("scroll-area");
+    const rowOf = (id, list = "pinned-log") => page.el(list).children.find((li) => li.getAttribute("data-id") === id);
+    area.scrollTop += rowOf("505").getBoundingClientRect().top - area.getBoundingClientRect().top;
+    await page.settle();
+    const parked = area.scrollTop;
+    const seen = page.el("pinned-log").children
+      .filter((li) => li.getBoundingClientRect().bottom > area.getBoundingClientRect().top
+        && li.getBoundingClientRect().top < area.getBoundingClientRect().top + area.clientHeight)
+      .map((li) => li.getAttribute("data-id"));
+    assert.deepStrictEqual(seen, ["505", "506", "600"],
+      `fixture: ${what} doesn't park the reader where this case needs them`);
+    const commonTop = rowOf("600").getBoundingClientRect().top;
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    await openTranscriptDay(page);
+    const dayTop = area.scrollTop;
+    assert.ok(Math.abs(dayTop - parked) > 100, `${what}: the day stands where Pinned did, so this proves nothing`);
+    page.wideDesk = true;
+    await press(page, area, "\\", { ctrlKey: true });
+    await page.settle();
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two",
+      `fixture: Ctrl+\\ under the day didn't give two columns`);
+    assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), false,
+      "fixture: Main kept the pins, so the anchor still stands");
+    assert.ok(!rowOf("505", "discord-log"), "fixture: Main draws 505, so the anchor isn't missing");
+    await chooseMode(page, "discord");
+    await page.settle();
+    await page.settle();
+    assert.notEqual(area.scrollTop, dayTop, `${what}: closing left the day's offset standing`);
+    assert.notEqual(area.scrollTop, parked, `${what}: closing gave the clamped Pinned offset`);
+    assert.ok(Math.abs(rowOf("600", "discord-log").getBoundingClientRect().top - commonTop) <= 2,
+      `${what}: the first pinned row Main also draws came back at ${rowOf("600", "discord-log").getBoundingClientRect().top}, not ${commonTop}`);
     const closed = area.scrollTop;
     await passTime(page, 1000);
     assert.equal(area.scrollTop, closed, `${what}: a later pass moved the reader`);
