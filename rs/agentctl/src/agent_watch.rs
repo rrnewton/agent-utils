@@ -1899,6 +1899,11 @@ pub trait Probe {
     fn designated_coordinator(&mut self) -> Option<String> {
         None
     }
+    /// Proved designation: Ok(None) means nobody coordinates now,
+    /// while Err means the read failed and nothing may move.
+    fn designation(&mut self) -> std::result::Result<Option<String>, String> {
+        Ok(self.designated_coordinator())
+    }
     /// Notices agent-teams left on this host when it refused a message as undeliverable, for
     /// teams delivering through this registry (#721), as `(path, notice)`. The default sees
     /// none.
@@ -5740,13 +5745,35 @@ fn health_sweep(
     {
         return json!({"due": false, "last_at": state.health_sweep_at});
     }
-    let coordinator = probe.coordinator_observation();
+    let designation = probe.designation();
+    let coordinator = match &designation {
+        Ok(designated) => probe
+            .coordinator_observation()
+            .filter(|row| designated.as_deref() == Some(row.name.as_str())),
+        Err(_) => None,
+    };
+    if !options.check_only {
+        if let Ok(designated) = &designation {
+            state
+                .health_pending
+                .retain(|name, _| Some(name.as_str()) == designated.as_deref());
+            state
+                .health_turnover_owed
+                .retain(|name, _| Some(name.as_str()) == designated.as_deref());
+        }
+    }
     let mut rows = Vec::new();
     if let Some(row) = &coordinator {
         rows.push(health_row(row, true, now));
     }
     rows.extend(observations.iter().map(|row| health_row(row, false, now)));
     for cloud in probe.cloud_health(Instant::now() + Duration::from_secs(30)) {
+        if cloud["coordinator"] == true {
+            match &designation {
+                Ok(designated) if designated.as_deref() == cloud["agent"].as_str() => {}
+                _ => continue,
+            }
+        }
         if let Some(first) = rows.first_mut().filter(|r| r["agent"] == cloud["agent"]) {
             // One coordinator row, with its cloud evidence attached.
             merge_cloud_coordinator(first, cloud);
@@ -5904,7 +5931,11 @@ fn health_sweep(
         }
     }
     let mut turnover = Value::Null;
-    if let Some(profile) = &options.health_turnover_profile {
+    if let Some(profile) = options
+        .health_turnover_profile
+        .as_ref()
+        .filter(|_| designation.is_ok())
+    {
         let owed = state.health_turnover_owed.values().next().cloned();
         if let Some(row) = rows
             .first()
@@ -10588,11 +10619,13 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     }
 
     fn designated_coordinator(&mut self) -> Option<String> {
+        self.designation().ok().flatten()
+    }
+    fn designation(&mut self) -> std::result::Result<Option<String>, String> {
         ManagedAgents::new(self.client, &self.registry)
-            .ok()?
+            .map_err(|e| e.to_string())?
             .designated_coordinator()
-            .ok()
-            .flatten()
+            .map_err(|e| e.to_string())
     }
 
     fn has_bridge_alert_source(&self) -> bool {
@@ -10853,6 +10886,16 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     }
 
     fn observe(&mut self) -> Result<Vec<Observation>> {
+        // Designation moves: an org move can retire the startup
+        // coordinator, and a cached name would leave a gone agent as
+        // the turnover candidate.
+        if let Some(current) = self.designated_coordinator() {
+            if current != self.coordinator {
+                self.coordinator = current;
+                self.coordinator_latest = None;
+                self.coordinator_observation_latest = None;
+            }
+        }
         self.bridge_roster = Vec::new();
         let started = Instant::now();
         let deadline = check_deadline(started, self.budget);
@@ -15384,6 +15427,9 @@ mod tests {
         fn coordinator_observation(&mut self) -> Option<Observation> {
             Some(self.0.clone())
         }
+        fn designated_coordinator(&mut self) -> Option<String> {
+            Some(self.0.name.clone())
+        }
     }
 
     #[test]
@@ -15486,14 +15532,57 @@ mod tests {
     struct HealthSweepProbe {
         coordinator: Observation,
         lanes: Vec<Observation>,
+        designated: Option<std::result::Result<Option<String>, String>>,
     }
     impl Probe for HealthSweepProbe {
         fn observe(&mut self) -> Result<Vec<Observation>> {
             Ok(self.lanes.clone())
         }
+        fn designation(&mut self) -> std::result::Result<Option<String>, String> {
+            self.designated
+                .clone()
+                .unwrap_or_else(|| Ok(Some(self.coordinator.name.clone())))
+        }
         fn coordinator_observation(&mut self) -> Option<Observation> {
             Some(self.coordinator.clone())
         }
+    }
+
+    #[test]
+    fn a_retired_coordinator_is_no_turnover_candidate() {
+        let options = options();
+        let dead = include_str!("../testdata/stuck/muse-provider-chain.txt");
+        for designated in [Ok(Some("somebody-else".to_owned())), Ok(None)] {
+            let mut probe = HealthSweepProbe {
+                coordinator: observation("coordinator", "gone", Some(dead)),
+                lanes: Vec::new(),
+                designated: Some(designated),
+            };
+            let mut notifier = RecordingNotifier::default();
+            let mut state = WatchState::default();
+            state
+                .health_pending
+                .insert("coordinator".into(), ("unreachable".into(), 0.0));
+            let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+            assert!(
+                !report.to_string().contains("turnover candidate"),
+                "{report}"
+            );
+            assert!(state.health_pending.is_empty());
+        }
+        // An unreadable designation proves nothing, so state stays.
+        let mut probe = HealthSweepProbe {
+            coordinator: observation("coordinator", "gone", Some(dead)),
+            lanes: Vec::new(),
+            designated: Some(Err("gone".into())),
+        };
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        state
+            .health_pending
+            .insert("coordinator".into(), ("unreachable".into(), 0.0));
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+        assert!(!state.health_pending.is_empty());
     }
 
     #[test]
@@ -15514,6 +15603,7 @@ mod tests {
         let mut probe = HealthSweepProbe {
             coordinator: coordinator.clone(),
             lanes: vec![lane],
+            designated: None,
         };
         let mut notifier = RecordingNotifier::default();
         let mut state = WatchState::default();
@@ -15533,6 +15623,7 @@ mod tests {
                     monitor
                 },
             ],
+            designated: None,
         };
         let mut state = WatchState::default();
         let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
@@ -15553,6 +15644,7 @@ mod tests {
                     observation("lane-a", "idle", Some(dead)),
                     observation("lane-b", "idle", Some(dead)),
                 ],
+                designated: None,
             };
             let mut notifier = RecordingNotifier::default();
             let mut state = WatchState::default();
