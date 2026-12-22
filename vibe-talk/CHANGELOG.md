@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.3 — 2026-12-21
+
+Tapping a paragraph while a document read stands no longer yanks the reader a moment later. The scroll guard covered only the jump's first position report, while the rebuilt read and the next spoken piece of the same paragraph reported it again, so a paragraph cut off at the top or ending under the read strip got scrolled clear against the reader's own placement. The reader now remembers the tapped block until the read moves to another block, the document draws afresh, or a start that isn't a body tap — a navigator cell, a fresh Read — asks for its own landing.
+
 ## 0.13.2 — 2026-12-21
 
 A document's last blocks can scroll clear of a desk's floating read strip. The reader kept no foot room for the chips or the strip, so the navigator could cover the end of a document for good and a tap meant for a paragraph landed on it instead. The document now keeps their measured room underneath, and the reading light's keep-in-view treats a block under the strip as out of view and lifts it clear.
