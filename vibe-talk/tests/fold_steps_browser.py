@@ -231,6 +231,14 @@ SELECTED_JS = """(list) => {
   return {id: row.getAttribute('data-id'), top: row.getBoundingClientRect().top - area.getBoundingClientRect().top};
 }"""
 
+# Resolve once selected row's top, scroller position, and clearance padding hold for ten frames.
+SETTLE_SELECTED_JS = """async (list) => {
+ const area=document.getElementById(list==='discord-log'?'scroll-area':'side-scroll'); let prior='',frames=0;
+ for(let i=0;i<600;i++){ const row=document.querySelector(`#${list} > li[data-selected]`);
+  const now=row?[row.getAttribute('data-id'),row.getBoundingClientRect().top-area.getBoundingClientRect().top,area.scrollTop,getComputedStyle(area).paddingTop,getComputedStyle(area).paddingBottom,area.style.paddingTop,area.style.paddingBottom].join('|'):'';
+  frames=now&&now===prior?frames+1:0; prior=now; if(frames>=10)return now;
+  await new Promise(r=>requestAnimationFrame(r)); }
+ throw new Error(`selected row in ${list} never settled: ${prior}`); }"""
 # Row `id`'s top in its scroller, sampled at every frame until UNWATCH_JS.
 WATCH_JS = """([list, id]) => {
   const area = document.getElementById(list === 'discord-log' ? 'scroll-area' : 'side-scroll');
@@ -492,6 +500,7 @@ class Desk:
 
     def held_step(self, chord: str, list_id: str, step: str, what: str) -> None:
         """Press `chord` with the reader's row in `list_id` watched at every frame; then judge the step drawn."""
+        self.page.evaluate(SETTLE_SELECTED_JS, list_id)
         row, top = self.selected(list_id)
         self.page.evaluate(WATCH_JS, [list_id, row])
         self.key(chord)
