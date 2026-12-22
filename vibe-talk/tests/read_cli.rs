@@ -64,6 +64,55 @@ fn matching_is_message_granular_and_phrase_aware() {
 }
 
 #[test]
+fn an_edge_space_asks_for_a_word_boundary() {
+    // `#3364 search-spaces`: the whole query's edges, and a phrase's own.
+    assert!(!message_matches(
+        "Ada",
+        "the gate refused it",
+        &split_query(" fused"),
+        false
+    ));
+    assert!(message_matches(
+        "Ada",
+        "the gate fused it",
+        &split_query(" fused"),
+        false
+    ));
+    assert!(message_matches(
+        "Ada",
+        "(fused)",
+        &split_query(" fused "),
+        false
+    ));
+    assert!(!message_matches(
+        "Ada",
+        "fusedness",
+        &split_query("fused "),
+        false
+    ));
+    assert!(message_matches(
+        "Ada",
+        "it fused",
+        &split_query("fused "),
+        false
+    ));
+    assert!(!message_matches(
+        "Ada",
+        "gate refused",
+        &split_query("gate \" fused\""),
+        false
+    ));
+    // Internal spaces still separate substrings, and no space is no boundary.
+    assert!(message_matches(
+        "Ada",
+        "the coordinator refused",
+        &split_query("coord fused"),
+        false
+    ));
+    assert_eq!(split_query("   ").len(), 0);
+}
+
+#[test]
 fn server_flags_are_refused_so_no_path_reaches_a_server() {
     for flag in ["--server", "--token-file", "--base-url"] {
         let err = vibe_talk::read_cli::parse_search(vec![
