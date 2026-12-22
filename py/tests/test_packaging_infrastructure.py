@@ -927,7 +927,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_direct_current_frozen_recovery_refuses_lost_journal_proof",
         "test_direct_current_frozen_recovery_refuses_tampered_proof",
         "test_direct_current_frozen_recovery_requires_removal_proof",
-        "test_direct_frozen_recovery_preserves_proofless_legacy_schemas",
         "test_direct_historical_projection_cannot_use_batch_only_nonblocking_result",
         "test_direct_inode_census_preserves_socket_holder_identity",
         "test_frozen_parser_and_consumer_use_exact_real_projection_shape",
@@ -1033,6 +1032,20 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The proofless legacy schemas need a root-owned exclusion guard
+    # and nothing else privileged, so they run as mapped namespace
+    # root rather than reaching real sudo on the host (#2685). Pin
+    # the family by equality, so losing or re-marking one schema
+    # can't pass quietly.
+    legacy_prefix = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_direct_frozen_recovery_preserves_proofless_legacy_schemas"
+    )
+    legacy_tests = {f"{legacy_prefix}[{schema}]" for schema in (1, 2, 3)}
+    assert {name for name in mapped if name.startswith(legacy_prefix)} == legacy_tests
+    assert not legacy_tests & ordinary
+    assert not legacy_tests & mapped_root
 
     makefile = re.sub(
         r"\s+",
