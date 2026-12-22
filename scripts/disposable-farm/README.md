@@ -88,7 +88,14 @@ waiter may also still be loaded when controls finish, either on its way out
 because `KEEP-TREE` ended its wait or still polling because short controls
 came and went between polls, so `--detach` retries while a collected unit
 clears, asks systemd whether a live waiter remains, and writes
-`REAPER-FAILED` into the folder when neither answer arms anybody. A bare
+`REAPER-FAILED` into the folder when neither answer arms anybody. The
+waiter it arms only ends its wait early for the markers themselves,
+never for their names in blocker text: a process blocker quotes a
+command line, and the shell that launches controls guards on
+`KEEP-TREE` before it sleeps, so fast controls used to leave their
+reaper facing a live process that read exactly like a keep. A bound
+that runs out, a mount that's still tearing down, and a host list that
+fails once are all polled through or written down the same way. A bare
 `KEEP-TREE`, or `FARM_KEEP_TREE=1` on either wrapper, is an operator's and
 no wrapper removes it. A tree that doesn't hold the stamped commit gets
 `UNIDENTIFIED` and `KEEP-TREE` before the wrapper exits, so the trap turns

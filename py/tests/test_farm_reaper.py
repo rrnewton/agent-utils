@@ -1178,3 +1178,137 @@ def test_git_detach_is_work_and_not_a_second_reaper(
     assert (d / "logs" / "control.log").is_file()
     assert not (d / "KEEP-TREE").exists()
     assert (state / f"reap-{d.name}.service").exists()
+
+
+def _launch_shell(d: Path) -> dict[int, tuple[str, str]]:
+    # The shell that launches controls on the farm host, verbatim in
+    # shape: it guards on DONE and KEEP-TREE, starts the unit, and then
+    # sleeps three seconds before showing it. Fast controls finish and
+    # arm their reaper inside that sleep, so this process is still
+    # naming the folder -- with KEEP-TREE inside the first 120
+    # characters of its command line -- when the waiter first polls.
+    cmd = (f'bash -lc B=~/agent_scratch/{d.name}; '
+           f'test "$(cat $B/DONE)" = 0 && '
+           f'test -e $B/KEEP-TREE && test -e $B/CONTROLS-EXPECTED && '
+           f'test -d $B/tree; systemd-run --user --collect '
+           f'--unit={d.name}-controls /bin/bash $B/run-controls.sh; '
+           f'sleep 3; systemctl --user show {d.name}-controls')
+    assert "KEEP-TREE" in cmd[:120]
+    return {4242: (cmd, str(d.parent))}
+
+
+def test_a_launch_shell_naming_keep_tree_is_not_a_keep(
+        st: ModuleType, fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two real farms left no reaper this way while a third, whose
+    # controls ran for a minute, kept one. The waiter decided a keep
+    # was standing by searching blocker text for "KEEP-TREE", and a
+    # process blocker quotes the command line, so the launch shell's
+    # own guard read as the marker it had checked for. A live process
+    # is something to out-wait, whatever its command line says.
+    d = folder(tmp_path, "farm-launch-1")
+    polls = 0
+
+    def procs() -> dict[int, tuple[str, str]]:
+        nonlocal polls
+        polls += 1
+        return _launch_shell(d) if polls <= 2 else {}
+
+    monkeypatch.setattr(fr, "farm_procs", procs)
+    why = fr.blockers(d)
+    assert len(why) == 1 and why[0].startswith("process 4242"), why
+    polls = 0
+    assert fr.wait_terminal(d, grace=0, bound=5, poll=0.01) == []
+    assert polls > 2  # it out-waited the shell rather than returning
+
+    # The same shell doesn't make a live folder look crashed either:
+    # classify dropped every blocker whose text mentioned a marker,
+    # which left nothing live standing.
+    live = stamped(st, tmp_path, "farm-launch-2", done=None)
+    (live / "STARTED").write_text("pid=1\n")
+    monkeypatch.setattr(fr, "farm_procs", lambda: _launch_shell(live))
+    assert st.classify(live)["state"] == "live"
+    assert not (live / "CRASHED").exists()
+
+    # And the markers themselves still end the wait at once.
+    monkeypatch.setattr(fr, "farm_procs", dict)
+    (d / "KEEP-TREE").touch()
+    assert fr.wait_terminal(d, grace=0, bound=60) == \
+        ["KEEP-TREE marker present"]
+
+
+def test_the_waiter_rechecks_a_keep_that_went_away_mid_poll(
+        fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # blockers() samples the markers before it scans units and
+    # processes, so controls can remove KEEP-TREE while a poll is
+    # still scanning a hot host. Returning that stale sample would
+    # leave the folder with neither marker nor waiter, and --detach
+    # can't tell this waiter from a live one when it collides.
+    d = folder(tmp_path, "farm-stale-3")
+    (d / "KEEP-TREE").touch()
+
+    def procs() -> dict[int, tuple[str, str]]:
+        (d / "KEEP-TREE").unlink(missing_ok=True)
+        return {}
+
+    monkeypatch.setattr(fr, "farm_procs", procs)
+    assert fr.wait_terminal(d, grace=0, bound=5, poll=0.01) == []
+
+
+def test_a_waiter_out_waits_a_transient_mount_and_host_list(
+        fr: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    # wait_terminal was built to poll through mounts without statting
+    # them, but main() judged mounts and the root first and returned,
+    # so the detached waiter never reached its own wait. A mount
+    # that's still tearing down, or a losetup that fails once, ended
+    # the reaper on its first look.
+    d = folder(tmp_path, "farm-mount-4")
+    calls = 0
+
+    def mounts() -> list[tuple[str, str, str]]:
+        nonlocal calls
+        calls += 1
+        return [("tmpfs", str(d / "tree"), "tmpfs")] if calls <= 3 else []
+
+    monkeypatch.setattr(fr, "mounts", mounts)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", d.name,
+                    "--grace-seconds", "0", "--wait-terminal", "0.3"]) == 0
+    assert not (d / "tree").exists(), capsys.readouterr().out
+
+    d = folder(tmp_path, "farm-mount-5")
+    calls = 0
+
+    def loops() -> list[str]:
+        nonlocal calls
+        calls += 1
+        if calls <= 3:
+            raise fr._HostListUnavailable(
+                "losetup -a failed rc=1; loop devices can't be judged")
+        return []
+
+    monkeypatch.setattr(fr, "mounts", list)
+    monkeypatch.setattr(fr, "loop_sources", loops)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", d.name,
+                    "--grace-seconds", "0", "--wait-terminal", "0.3"]) == 0
+    assert not (d / "tree").exists(), capsys.readouterr().out
+
+    # A sweep still refuses an unjudgeable root at once, since it has
+    # to list the root to learn any names at all.
+    monkeypatch.setattr(fr, "loop_sources", loops)
+    calls = 0
+    assert fr.main(["--root", str(tmp_path), "--apply"]) == 2
+
+
+def test_a_waiter_whose_bound_runs_out_leaves_the_reason(
+        fr: ModuleType, tmp_path: Path) -> None:
+    # Arming can't fail silently, and neither can the wait it armed:
+    # a bound that expires on grace or a live blocker used to leave
+    # the reason only in a journal nobody can read.
+    d = folder(tmp_path, "farm-bound-6")
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", d.name,
+                    "--grace-seconds", "3600",
+                    "--wait-terminal", "0.1"]) == 2
+    failed = (d / "REAPER-FAILED").read_text()
+    assert "grace not elapsed" in failed and (d / "tree").is_dir()

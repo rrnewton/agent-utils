@@ -87,8 +87,13 @@ only when every blocker is gone. Touching ``KEEP-TREE`` in the folder,
 or setting ``FARM_KEEP_TREE=1`` for the runner, keeps a tree whole for a
 planned control or an inspection. A crash before ``DONE`` also keeps
 everything, since that folder is the diagnosis. The detached reaper
-gives up after a bounded wait and says so in its journal, and the next
-manual sweep finds the folder again. Arming can't fail silently
+gives up after a bounded wait, writes ``REAPER-FAILED`` naming what
+was still standing, and the next manual sweep finds the folder again.
+Only the markers themselves end that wait early. A process blocker
+quotes a command line, and the shell that launches controls guards
+on ``KEEP-TREE`` and then sleeps, so reading marker names out of
+blocker text turned that shell into a keep and left two real farms
+with neither marker nor reaper. Arming can't fail silently
 either, even though the trap ends in ``|| true``. A reap unit that's
 still loaded may be a waiter that saw ``KEEP-TREE`` and is on its way
 out, or one that's still polling because short controls came and went
@@ -104,7 +109,9 @@ the run to named folders and exits 2 when any of them is kept, while a
 whole-root sweep exits 0 and reports what it kept, since live runs in a
 sweep are routine rather than a failure. A root the reaper can't judge
 at all -- an Eden checkout, or a mount list it can't read -- exits 2
-before anything under it is listed.
+before anything under it is listed, unless a named waiter is being
+asked to out-wait exactly that, in which case it polls without
+listing or statting the root.
 """
 from __future__ import annotations
 
@@ -131,6 +138,14 @@ GENERATED = {"PRESERVED.sha256", "RETENTION.txt", "reap-tree-dirty.diff",
 RUNNING = {"running", "activating", "deactivating", "reloading",
            "start-pre", "start-post", "mounted"}
 NAME = re.compile(r"farm-[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+# The two blockers that are markers rather than live things. Callers
+# judge them by identity, never by searching blocker text: a process
+# blocker quotes a command line, and the shell that launches controls
+# has KEEP-TREE in its own guard, inside the quoted stretch, for the
+# three seconds it sleeps after starting the unit.
+KEEP_BLOCKER = "KEEP-TREE marker present"
+NO_DONE_BLOCKER = "no DONE (not terminal)"
+MARKER_BLOCKERS = {KEEP_BLOCKER, NO_DONE_BLOCKER}
 HARVEST_TIMEOUT = 1800.0
 
 
@@ -345,9 +360,9 @@ def blockers(d: Path) -> list[str]:
         return why
     here = str(_folder_path(d))
     if (d / "KEEP-TREE").exists():
-        why.append("KEEP-TREE marker present")
+        why.append(KEEP_BLOCKER)
     if not (d / "DONE").is_file():
-        why.append("no DONE (not terminal)")
+        why.append(NO_DONE_BLOCKER)
     try:
         unit_rows = units()
     except _HostListUnavailable as e:
@@ -897,8 +912,21 @@ def wait_terminal(d: Path, grace: float, bound: float,
     start = time.monotonic()
     while True:
         why = blockers(d)
-        if any("KEEP-TREE" in w or "no DONE" in w for w in why):
-            return why
+        if MARKER_BLOCKERS & set(why):
+            # blockers() samples the markers before it scans units
+            # and processes, and controls can remove the keep while
+            # that scan is still running on a hot host. A stale
+            # sample mustn't end the wait, because --detach can't
+            # tell this waiter from a live one when it collides
+            # with it. Rechecking the markers themselves is cheap
+            # and safe here, since a mount blocker returns on its
+            # own and never reaches this line.
+            if (d / "KEEP-TREE").exists() \
+                    or not (d / "DONE").is_file():
+                return why
+            if time.monotonic() - start >= bound:
+                return why
+            continue
         if not why:
             age = time.time() - newest_receipt_mtime(d)
             if age >= grace:
@@ -1023,10 +1051,15 @@ def main(argv: list[str] | None = None) -> int:
     # Before the root is listed, sized, or statted: a sweep can't learn
     # the names under a hung mount, and it shouldn't try.
     why = _root_blockers(root)
-    if why:
+    # A named waiter exists to out-wait a mount that's tearing down
+    # or a host list that failed once, and it already has its names,
+    # so it doesn't need to list or stat the root to begin polling.
+    # A sweep still refuses here, since listing is how it learns any.
+    waiting = bool(args.wait_terminal and args.only)
+    if why and not waiting:
         print("farm-reaper: " + "; ".join(why))
         return 2
-    if not root.is_dir():
+    if not why and not root.is_dir():
         print(f"farm-reaper: {root} isn't a directory")
         return 2
     grace = 0.0 if args.grace_seconds is None else args.grace_seconds
@@ -1034,24 +1067,45 @@ def main(argv: list[str] | None = None) -> int:
     # mountpoint, before its mount blockers had their say.
     names: list[str] = args.only or sorted(
         p.name for p in root.glob("farm-*"))
+    free = "unjudged" if why else str(shutil.disk_usage(root).free)
     print(f"host={os.uname().nodename} apply={args.apply} "
-          f"free_before={shutil.disk_usage(root).free}", flush=True)
+          f"free_before={free}", flush=True)
     rows: list[dict[str, object]] = []
     for name in names:
         d = root / name
         if not NAME.match(name):
             row: dict[str, object] = {"name": name,
                                       "kept": ["not a top-level farm-* directory"]}
-        elif mount_why := _mount_blockers(d):
+        elif (mount_why := _mount_blockers(d)) and not args.wait_terminal:
             # Before is_dir, which would follow a link into the mount.
             row = {"name": name, "kept": mount_why}
+        elif args.wait_terminal:
+            # The wait judges mounts before it stats anything, so a
+            # transient one is polled through rather than ending
+            # the detached reaper on its first look. What a folder
+            # is gets checked only once the wait comes back clean.
+            why = wait_terminal(d, grace, args.wait_terminal)
+            if why:
+                row = {"name": name, "kept": why}
+                if args.apply and not MARKER_BLOCKERS & set(why) \
+                        and not _mount_blockers(d):
+                    # The bound ran out on grace or a live blocker.
+                    # A marker is its own record and a mount mustn't
+                    # be written to, but everything else leaves the
+                    # reason where a sweep or a person finds it.
+                    _arming_failed(
+                        name, root,
+                        "the waiter's bound ran out with "
+                        + "; ".join(why))
+            elif d.is_symlink() or not d.is_dir():
+                row = {"name": name,
+                       "kept": ["not a top-level farm-* directory"]}
+            else:
+                row = reap(d, args.apply)
         elif d.is_symlink() or not d.is_dir():
             if not args.only and not d.is_symlink():
                 continue  # a sweep doesn't report every farm-*.log beside them
             row = {"name": name, "kept": ["not a top-level farm-* directory"]}
-        elif args.wait_terminal:
-            why = wait_terminal(d, grace, args.wait_terminal)
-            row = {"name": name, "kept": why} if why else reap(d, args.apply)
         elif grace and (why := blockers(d)):
             row = {"name": name, "kept": why}
         elif grace and time.time() - newest_receipt_mtime(d) < grace:
@@ -1065,7 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"TOTAL reaped_folders={sum('reaped_bytes' in r for r in rows)} "
           f"kept={sum('kept' in r for r in rows)} bytes={total} "
           f"GB={total / 1e9:.2f} GiB={total / 2 ** 30:.2f}")
-    print(f"free_after={shutil.disk_usage(root).free}")
+    print("free_after=" + (free if free == "unjudged"
+                           else str(shutil.disk_usage(root).free)))
     return 2 if args.only and any("kept" in r for r in rows) else 0
 
 

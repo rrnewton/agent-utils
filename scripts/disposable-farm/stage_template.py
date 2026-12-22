@@ -57,7 +57,10 @@ answers the remaining case itself: a reap unit that's still loaded
 may be a waiter on its way out or one that's still polling, so it
 retries, then asks systemd which one it has, and writes
 ``REAPER-FAILED`` into the folder when neither answer arms anybody.
-A bare ``KEEP-TREE`` is an operator's, and no wrapper removes it;
+The waiter only ends its wait early for the markers themselves,
+since a process blocker quotes a command line and the shell that
+launches controls has ``KEEP-TREE`` in its own guard while it
+sleeps. A bare ``KEEP-TREE`` is an operator's, and no wrapper removes it;
 ``FARM_KEEP_TREE=1`` makes the keep bare on either wrapper, even
 when controls were expected, for the same reason. A rerun clears
 the last run's ``DONE`` and failure markers at start and writes
@@ -103,6 +106,8 @@ TRAP = ("trap '[ -e \"$B/DONE\" ] && python3 \"$B/farm_reaper.py\" "
 
 
 class _Reaper(Protocol):
+    MARKER_BLOCKERS: set[str]
+
     def blockers(self, d: Path) -> list[str]: ...
 
 
@@ -424,8 +429,11 @@ def classify(d: Path) -> dict[str, object]:
         return {"name": d.name, "state": "terminal"}
     if not (d / "STARTED").is_file():
         return {"name": d.name, "state": "staged"}
-    live = [w for w in reaper().blockers(d)
-            if "no DONE" not in w and "KEEP-TREE" not in w]
+    # Markers go by identity, not by text: a process blocker quotes
+    # a command line, and a launch shell's guard names KEEP-TREE
+    # while that shell is very much alive.
+    fr = reaper()
+    live = [w for w in fr.blockers(d) if w not in fr.MARKER_BLOCKERS]
     if live:
         return {"name": d.name, "state": "live", "why": live}
     (d / "CRASHED").write_text(
