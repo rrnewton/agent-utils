@@ -1762,7 +1762,25 @@ fn documented_examples() -> Vec<String> {
             }
             (Some(_), Some(text)) if text.trim().is_empty() => {}
             (Some(block), Some(text)) if !text.trim().is_empty() => {
-                if text.starts_with('[') || text.contains(" = ") {
+                // A table header ends at its bracket, apart from a comment;
+                // prose that merely mentions one isn't TOML.
+                let header = (text.starts_with("[[")
+                    && text[2..].split("]]").nth(1).is_some_and(|rest| {
+                        rest.trim().is_empty() || rest.trim().starts_with('#')
+                    }))
+                    || (text.starts_with('[')
+                        && !text.starts_with("[[")
+                        && text.split(']').nth(1).is_some_and(|rest| {
+                            rest.trim().is_empty() || rest.trim().starts_with('#')
+                        }));
+                let key = text.split(" = ").next().unwrap_or_default();
+                if header
+                    || (text.contains(" = ")
+                        && !key.is_empty()
+                        && key
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+                {
                     block.push_str(text);
                     block.push('\n');
                 }
