@@ -1744,7 +1744,7 @@ const documentsSelector = createViewSelector({
   stopDiscordPolling: () => stopDiscordPolling(),
   showDocuments: (key) => documentsView.show(key),
   openTranscripts: () => openTranscripts(),
-  closeTranscripts: () => closeTranscripts(),
+  closeTranscripts: (askReply) => closeTranscripts(askReply),
   // `#2865`: a read-scope page never learns a shell exists, and neither does one whose
   // scope the server hasn't said.
   shellOffered: () => serverFacts.tokenScope() === "write",
@@ -2231,7 +2231,7 @@ const twoColumns = createTwoColumns({
   putRepliesBack: () => putRepliesBack(),
   rememberChannelDraft: () => rememberChannelDraft(),
   rememberChannelContext: () => rememberChannelContext(),
-  reopenPendingReply: () => reopenPendingReply(),
+  reopenPendingReply: (options) => reopenPendingReply(options),
   renderMainToggle: () => renderMainToggle(),
   renderOrderToggle: () => renderOrderToggle(),
   placeMainCard: () => placeMainCard(),
@@ -2445,6 +2445,12 @@ const { filterChanges, filterKey, filterState, endFilterWalk, anchorAt, anchorHo
 /** @type {import("../core/transcripts/index.ts").TranscriptPlace | null} */
 let transcriptPlace = null;
 let transcriptRestored = false;
+// `#3359` review: where the reader was in the left column's list when
+// Transcripts covered it. The view shares #scroll-area with that list,
+// so without a mark of its own the day's offset was simply what the
+// channel came back at.
+/** @type {import("../view/channel/index.ts").ScrollMark | null} */
+let transcriptsChannelPlace = null;
 const channelViews = createChannelViews({
   // `#2251`: a view put up from held rows is searched again, inside the filter place-keeper.
   refilterSearch: () => {
@@ -4287,7 +4293,7 @@ const keyboard = createKeyboardComposition({
   showMajorView: (view) => chooseMajorView(view),
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
-  closeTranscripts: () => closeTranscripts(),
+  closeTranscripts: (askReply) => closeTranscripts(askReply),
   transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
   closeTranscriptDay: () => transcriptsView.closeDay(),
   cycleReadMode: () => cycleReadMode(),
@@ -5463,6 +5469,24 @@ const transcriptsView = createTranscriptsView({
   onLevelChange: () => { scheduleBackSync(); },
 });
 function openTranscripts() {
+  // Before anything hides the lists or moves the box (`#3359` review):
+  // the left column's anchor, in that column wherever the keys were.
+  // The mark is a place to come back to, not a redraw to hold still,
+  // so the stamps that make a restore respect a scroll since the
+  // capture come off it — the reader scrolling a tall day in the
+  // shared scroller is exactly that input, and a plain restore would
+  // compensate it away and leave the day's offset standing. The
+  // composer's top goes too: the place is the list's, not the box's.
+  // A search hit or a second open while the view stands captures
+  // nothing, or the day would become the place it covered.
+  if (!transcriptsViewActive && screens.view() === "discord") {
+    transcriptsChannelPlace = inColumn(columns.main, () => {
+      const mark = captureScroll();
+      return { ...mark,
+        anchorId: mark.anchorId ?? (mark.anchor ? mark.anchor.getAttribute("data-id") : null),
+        composerTop: null, inputAt: undefined, actAt: undefined, userCaused: false, cause: undefined };
+    });
+  }
   transcriptsViewActive = true;
   // Named on the screen by its one owner (`#2283`): the stylesheet covers the
   // thread list with this view without a root-anchored `:has()` searching for it.
@@ -5486,7 +5510,8 @@ function openTranscripts() {
   // Transcripts is a history level over the channel's place, so the entries follow it.
   scheduleBackSync();
 }
-function closeTranscripts() {
+/** @param {boolean} [askReply] Whether this close is the reader coming back to the channel. */
+function closeTranscripts(askReply = true) {
   if (!transcriptsViewActive) return;
   transcriptsViewActive = false;
   leftEl("screen-main").removeAttribute("data-transcripts");
@@ -5496,23 +5521,32 @@ function closeTranscripts() {
   placeMainCard();
   inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
   drawSelection();
+  // The left column's place back, now its lists are drawn again and
+  // before anything that reads where the reader is (`#3359` review):
+  // a returning reply holds its row from here, and a Settings label's
+  // filter keeps the place this restored. The cards and the right
+  // column have scrollers of their own and never lost theirs.
+  if (transcriptsChannelPlace) {
+    const place = transcriptsChannelPlace;
+    transcriptsChannelPlace = null;
+    inColumn(columns.main, () => restoreScroll(place));
+  }
   // `#3359`: a reply that waited rather than reopen among the covered
   // cards (`reopenPendingReply`) gets its chance here, where a list now
   // in sight draws its message. No redraw was owed one — the cards never
   // changed under the view — so closing the view is the pass that has to
-  // ask. An empty message box holding the keys lets go first, because
-  // Escape from Transcripts' foot is exactly how a reader gets here and
-  // the reply rightly won't hide a box from under hands that hold it;
-  // asked while they still did, it waited for a redraw nothing owed it.
-  // Words in the box keep it, and the reply goes on waiting: Escape
-  // leaves a box with text before it ever takes this level. Escape and
-  // Back settle the focus on the list from here, as they always did.
-  const held = document.activeElement;
-  if (replyState.pending && isComposer(held) && held !== leftEl("reply-text")
-    && String(/** @type {HTMLTextAreaElement} */ (held).value || "") === "") {
-    /** @type {HTMLElement} */ (held).blur();
-  }
-  reopenPendingReply();
+  // ask, empty column box letting go only where the reply will really
+  // hide it. Only where the reader is coming back to the channel,
+  // though (`#3359` review): Voice, Documents and Ctrl+1 close this
+  // view on their way somewhere else, and asking
+  // whoever called decided the reply by accident — reopened among the
+  // cards and put down again with Main on, left for a poll with it off.
+  // Those destinations put a waiting reply down, as they put a docked
+  // one down; two columns ask, since they keep the column it is in,
+  // and a thread asks too, since `#410` promises the reply again as
+  // soon as its message is drawn.
+  if (askReply) reopenPendingReply({ emptyBoxLetsGo: true });
+  else replyState.pending = null;
   documentsSelector.sync();
   scheduleBackSync();
 }
@@ -5532,7 +5566,7 @@ const threadList = createThreadList({
   renderSearchScope: () => renderSearchScope(),
   openTranscripts: () => openTranscripts(),
   transcriptsOpen: () => transcriptsViewActive,
-  closeTranscripts: () => closeTranscripts(),
+  closeTranscripts: (askReply) => closeTranscripts(askReply),
   byId: el,
   leftById: leftEl,
   inThisColumn,

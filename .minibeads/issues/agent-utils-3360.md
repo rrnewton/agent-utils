@@ -30,8 +30,14 @@ whether the left column is in sight. `rowHolding` reads the hidden
 log's children, so `landOnDeepLink` can mark and reveal a row nobody
 can see and finish with "Here is the linked message", while a thread
 reference changes the place under the day. Pop-out links and Discuss
-summary taps share that path, so this issue owns the class rather than
-one chord. The behaviour predates #3359 vibe-talk-mode-popup. Fixing it
+summary taps share that path, and they aren't the whole class
+either: the Draft chip and the Drafts list reach
+`jumpToDrawnMessage`, `jumpToThread`, `jumpToChannel` and
+`jumpToMessageLink` from a chip standing at Transcripts' foot, with
+`draftRow` asking only about `hidden`, and a glossary source tap and
+a server search hit's "Show in channel" button call
+`jumpToMessageLink` too. So this issue owns `jumpFromSpot` and every
+wrapper over it, rather than one chord or three examples. The behaviour predates #3359 vibe-talk-mode-popup. Fixing it
 well isn't a guard either, because a jump that closes the view owes
 its Back the day it took away; refusing the jump, closing the view
 with the day on the jump's stack, and landing beside it in two columns
@@ -63,7 +69,9 @@ the jumps in the same layouts: Go to message by message and by thread
 reference, a pop-out link, and a Discuss summary tap, over the index
 and over a day, with what Back restores named for each. The channel
 picker and Alt+arrows under the cross-channel index belong to that
-decision too, rather than being called defects on their own.
+decision too, rather than being called defects on their own. The
+Draft chip and the Drafts list, a glossary source tap and "Show in
+channel" are in that same walk, by the wrapper each one reaches.
 
 The number wants resurveying at assembly, as #3359
 vibe-talk-mode-popup's does: 3360 was absent from every ref's issue files,
@@ -81,6 +89,10 @@ other lanes claim numbers where this one can't see them.
 - A jump over Transcripts never says it landed a message nobody can
   see: Go to message, a pop-out link and a Discuss tap each do what the
   decision says over the index and over a day, in one column and two,
-  and Back restores what the decision names. Page tests drive each
-  jump itself and compare the place, the mark, the status and the
-  history on the return.
+  and Back restores what the decision names. The rule is over
+  `jumpFromSpot` and its wrappers, not those examples: the Draft chip
+  and the Drafts list (`jumpToDrawnMessage`, `jumpToThread`,
+  `jumpToChannel`, `jumpToMessageLink`), a glossary source tap and a
+  server search hit's "Show in channel" each answer it too. Page
+  tests drive each jump itself and compare the place, the mark, the
+  status and the history on the return.

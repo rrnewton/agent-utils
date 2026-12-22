@@ -44,8 +44,12 @@ export interface ViewSelectorDependencies {
   showDocuments(key?: string): Promise<void>;
   /** Open the Transcripts view over the channel pane (`openTranscripts`). Unwired, it isn't offered work. */
   openTranscripts?(): void;
-  /** Leave the Transcripts view (`closeTranscripts`), as every other mode choice does. */
-  closeTranscripts?(): void;
+  /**
+   * Leave the Transcripts view (`closeTranscripts`). `askReply` false where the
+   * mode chosen is somewhere else, so a waiting reply is put down rather than
+   * asked for on the way (`#3359` review).
+   */
+  closeTranscripts?(askReply?: boolean): void;
   /**
    * Whether this page may know a shell exists: a write-scope page only (`#2865`, whose rule is
    * that a read-scope page never shows the Shell view). Unwired or unknown, the row stays away.
@@ -389,7 +393,7 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
       sync();
       return;
     }
-    deps.closeTranscripts?.();
+    deps.closeTranscripts?.(false);
     deps.showView(view);
     if (view === "discord") deps.readEnteredChannel(deps.restored());
     else {

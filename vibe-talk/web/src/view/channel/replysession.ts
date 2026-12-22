@@ -214,7 +214,7 @@ export interface ReplySession {
   placeInlineReply(): void;
   placeRowsInPlaceAgain(): void;
   fitInlineRoom(): void;
-  reopenPendingReply(): void;
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean }): void;
   noteReplyFocusLeaving(event: FocusEvent): void;
   putDockedReplyAway(): void;
   replyingTo(message: ReplyMessageLike): boolean;
@@ -1770,12 +1770,20 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * again when the reader came back to it, leaves the keys where the reader has them. Run after every
    * redraw of a list while one waits, and by the layout two deps.columns went to once it is drawn.
    */
-  function reopenPendingReply(): void {
+  function reopenPendingReply(options: { emptyBoxLetsGo?: boolean } = {}): void {
     const pendingNow = replyState.pending;
     if (pendingNow === null || !pendingNow.ready || replyState.docked || deps.screens.screen() !== "main" || deps.screens.view() !== "discord") return;
     // Not under a reader writing in a box: the box would go from under their hands. A later redraw asks again.
+    // `#3359` review: a transition the reader made — closing Transcripts, a layout settling —
+    // is the one exception, and it decides here rather than at the caller, because only this
+    // pass knows whether a list in sight draws the message at all. Blurring in
+    // `closeTranscripts` before asking took the keys out of a box still in sight for a reply
+    // with nowhere to go (Main channel off, a filter, a narrowed page), and it named every
+    // composer, Discuss's follow-up and the quick reply included, neither of which a
+    // returning reply hides.
     const held = document.activeElement;
-    if (deps.isComposer(held) && held !== deps.leftEl("reply-text")) return;
+    const heldBox = deps.isComposer(held) && held !== deps.leftEl("reply-text") ? held : null;
+    if (heldBox && !options.emptyBoxLetsGo) return;
     const pending = replyState.pending as { id: string; typing: boolean };
     const { id, typing } = pending;
     /** @type {Array<{column: any, list: () => HTMLElement}>} */
@@ -1801,6 +1809,17 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         return shown && deps.shownNode(shown) ? deps.rowIn(shown, id) : null;
       });
       if (!row || !deps.shownNode(row)) continue;
+      if (heldBox) {
+        // The reply will really hide a channel or side box, so an empty one of those
+        // lets go — Escape from Transcripts' foot, or from the list's, is exactly how
+        // a reader gets here. Words still holding the keys keep the box, and so does
+        // any other composer: a box the reader already left is not held, though, so
+        // a second Escape returns the reply over its kept draft.
+        const columnBox = heldBox === deps.leftEl("channel-compose-text")
+          || heldBox === deps.leftEl("side-compose-text");
+        if (!columnBox || String((heldBox as HTMLTextAreaElement).value || "") !== "") return;
+        (heldBox as HTMLElement).blur();
+      }
       replyState.pending = null;
       deps.inColumn(column, () => openReply(deps.rowMessages(row), row, "", typing));
       return;
@@ -1834,8 +1853,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   /**
    * Put away a reply open in a column whose list is about to show something else, its words kept as a
    * draft. Nothing is restored, and the keys are left where they are: the reader is going elsewhere.
+   * A reply still waiting for a list in sight goes with it (`#3359` review): leaving the channel
+   * for Voice, Documents or another channel put a docked reply down for good and left a waiting
+   * one to be revived by a poll, or by turning Main channel on, after a trip it never took.
    */
   function putDockedReplyAway(): void {
+    replyState.pending = null;
     if (replyState.docked) closeReply({ restore: false, refocus: false });
   }
 

@@ -37,7 +37,7 @@ export interface ViewKeysDependencies<Column> {
   chooseView(which: ViewChoice): void;
   /** Whether the Transcripts overlay is the view on screen, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
-  closeTranscripts?(): void;
+  closeTranscripts?(askReply?: boolean): void;
   /** Settle the focus after the view changes. */
   settleFocus(): void;
   /** Whether the read toggle button is hidden. */
@@ -220,7 +220,9 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     // chord chose the view underneath and the overlay stayed up, so
     // Cmd-2 in particular appeared to do nothing there.
     if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
-      deps.closeTranscripts();
+      // Two columns keep the reply's column; every other view the reader
+      // chose puts a waiting reply down (`#3359` review).
+      deps.closeTranscripts(which === "columns");
     }
     deps.chooseView(which);
     deps.settleFocus();
