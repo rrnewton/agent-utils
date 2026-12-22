@@ -211,7 +211,7 @@ def click_centre(page: Page, locator: Locator, touch: bool, what: str) -> None:
         page.mouse.click(x, y)
 
 
-def scroll_body_to_centre(locator: Locator, fraction: float = 0.5) -> None:
+def scroll_body_to_centre(locator: Locator) -> None:
     """Bring a document-body target to the scroller's centre before tapping it.
 
     `scroll_into_view_if_needed` is not enough here: a paragraph already
@@ -224,11 +224,11 @@ def scroll_body_to_centre(locator: Locator, fraction: float = 0.5) -> None:
     fought for nothing.
     """
     locator.evaluate(
-        """(el, fraction) => {
+        """el => {
           const r = el.getBoundingClientRect();
-          const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height * fraction);
+          const at = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
           if (!at || (at !== el && !el.contains(at))) el.scrollIntoView({ block: 'center' });
-        }""", arg=fraction, timeout=20_000)
+        }""", timeout=20_000)
 
 
 TABLE_DOC = """# Table notes
@@ -686,25 +686,45 @@ def walk_taps(page: Page) -> None:
     wait_said(page, "cloud", marker, "ROW-GAMMA-taps")
 
     # A tap deep in a long paragraph starts at its sentence's piece,
-    # and the reader's scroll does not move for it.
+    # and the reader's scroll does not move for it. The paragraph stands
+    # with its top cut off by the scroller's head, because a paragraph
+    # standing wholly clear wouldn't move even with no tap guard at all:
+    # keep-in-view leaves a clear block put, so only a block it would
+    # scroll can show the guard working. The read is held first, since a
+    # playing read advances a piece a second and its follow-scroll could
+    # move the reader between the placement and the tap, and the placement
+    # and its proof happen in one page turn. A held tap still makes the
+    # reports that used to yank the reader — the jump's paint, then the
+    # rebuilt read's start after the old read's stop — and the resume
+    # below carries the same block on.
+    page.click("#read-aloud")
+    page.wait_for_function("() => readAloudOwner().nowPlaying?.paused === true", timeout=20_000)
     long_para = page.locator("#doc-body > p", has_text="LONGtapsSTART").first
-    long_para.evaluate("el => el.scrollIntoView({ block: 'center' })", timeout=20_000)
-    # Follow-scroll may lift it clear of strip; settle before no-move claim.
-    before = scroll_top()
-    stable = 0
-    deadline = time.time() + 20
-    while stable < 3 and time.time() < deadline:
-        time.sleep(0.1)
-        now_top = scroll_top()
-        stable = stable + 1 if now_top == before else 0
-        before = now_top
-    box = long_para.bounding_box(timeout=20_000)
-    check(box is not None, "the long paragraph has no box to tap")
-    assert box is not None
+    placed = cast(dict[str, float], long_para.evaluate("""el => {
+      const root = document.getElementById('scroll-area');
+      let r = el.getBoundingClientRect();
+      const v = root.getBoundingClientRect();
+      root.scrollTop += r.top - v.top + 31;
+      r = el.getBoundingClientRect();
+      const x = r.left + r.width / 2, y = r.top + r.height * 0.8;
+      const at = document.elementFromPoint(x, y);
+      return { before: root.scrollTop, x, y, cut: v.top - r.top,
+               hit: at === el || el.contains(at) ? 1 : 0 };
+    }""", timeout=20_000))
+    check(abs(placed["cut"] - 31) <= 2,
+          f"the long paragraph isn't standing cut off, so a no-move claim proves nothing: {placed}")
+    check(placed["hit"] == 1, f"the long paragraph's 80% point isn't hittable where it stands: {placed}")
+    before = placed["before"]
     lit_at = lit_marker(page)
     marker = len(sidecar_texts())
-    page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] * 0.8)
+    page.mouse.click(placed["x"], placed["y"])
     wait_first_lit(page, lit_at, "LONGtapsSTART", "tapping deep in the long paragraph")
+    check(page.evaluate("() => readAloudOwner().nowPlaying?.paused === true") is True,
+          "the deep tap resumed the held voice")
+    check(abs(scroll_top() - before) <= 1,
+          f"a body tap scrolled the reader as it rebuilt: {before} -> {scroll_top()}")
+    page.click("#read-aloud")
+    page.wait_for_function("() => readAloudOwner().nowPlaying?.paused === false", timeout=20_000)
     wait_said(page, "cloud", marker, "third sentence")
     check(abs(scroll_top() - before) <= 1,
           f"a body tap scrolled the reader: {before} -> {scroll_top()}")
