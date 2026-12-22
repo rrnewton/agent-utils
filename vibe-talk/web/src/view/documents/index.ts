@@ -493,6 +493,9 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   function syncShowHiddenOffer(): void {
     try {
       deps.byId("docs-show-hidden").hidden = readingNow;
+      deps.byId("reader-toggle").hidden = !readingNow;
+      deps.byId("reader-box").hidden = !readingNow;
+      deps.byId("autoplay-toggle").hidden = true;
     } catch {
       // A host without the hamburger item keeps the list as it was.
     }

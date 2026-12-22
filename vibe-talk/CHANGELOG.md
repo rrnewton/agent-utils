@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.2 — 2026-12-22
+
+Hide reader works with a document open, while Autoplay stays channel-only and sound ways out remain.
+
 ## 0.13.1 — 2026-12-21
 
 A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.

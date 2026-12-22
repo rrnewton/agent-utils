@@ -43,6 +43,10 @@
     display: none;
   }
 
+  :root[data-pane="docs"] #reader-box {
+    display: none;
+  }
+
   /* `#345 settings-multi-column`. Settings' sections in columns, as many as the window has room for at
      24rem or more each: two at 900px, three at 1280, four at 1920, and no more than the 125rem the
      screen is held to. Each section is kept whole (`break-inside: avoid`) and the columns are balanced,
@@ -261,7 +265,8 @@
     margin-right: calc(var(--dock-switch) + var(--dock-fetch) + 3 * var(--dock-menu) + 1.6rem);
   }
 
-  :root[data-reader="hidden"][data-pane="discord"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-bar[data-placement="bottom"] {
+  :root[data-reader="hidden"][data-pane="discord"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-bar[data-placement="bottom"],
+  :root[data-reader="hidden"][data-pane="docs"][data-docs="reader"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-bar[data-placement="bottom"] {
     padding-bottom: 0;
   }
 

@@ -760,15 +760,18 @@
    Pause, or Stop shown), the row is drawn whatever the choice, so the sound is a tap from stopping and the read
    strip, which hides the bar, never leaves the screen with no way out. The bar, standing at the foot now, keeps
    the home indicator's inset the row used to keep; and a dock left with nothing in it goes. */
-:root[data-reader="hidden"][data-pane="discord"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-pane {
+:root[data-reader="hidden"][data-pane="discord"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-pane,
+:root[data-reader="hidden"][data-pane="docs"][data-docs="reader"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-pane {
   display: none;
 }
 
-:root[data-reader="hidden"][data-pane="discord"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-bar[data-placement="bottom"] {
+:root[data-reader="hidden"][data-pane="discord"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-bar[data-placement="bottom"],
+:root[data-reader="hidden"][data-pane="docs"][data-docs="reader"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock #control-bar[data-placement="bottom"] {
   padding-bottom: calc(0.35rem + env(safe-area-inset-bottom));
 }
 
-:root[data-reader="hidden"][data-pane="discord"][data-bar-placement="top"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock {
+:root[data-reader="hidden"][data-pane="discord"][data-bar-placement="top"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock,
+:root[data-reader="hidden"][data-pane="docs"][data-docs="reader"][data-bar-placement="top"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock {
   display: none;
 }
 
