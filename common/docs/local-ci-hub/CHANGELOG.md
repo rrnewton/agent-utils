@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.4] - 2026-12-22
+
+### Fixed
+
+- The Python 3.10 separator split now applies only when `land` is the actual subcommand after the global options, and it keeps any command words before the separator, so `land run echo -- hi` still runs echo and `--config land health -- junk` still refuses the junk. Both editions carry 0.3.4, since 0.3.3 never reached the Rust copies.
+
 ## [0.3.3] - 2026-12-21
 
 ### Fixed

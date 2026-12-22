@@ -97,6 +97,53 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 
+def _split_landing(words: list[str]) -> tuple[list[str], list[str]]:
+    """Split a landing command off ``words``, or leave the line alone.
+
+    Python 3.10's argparse refuses the separator itself where newer
+    interpreters accept it, so ``land`` needs its trailing command cut
+    before parsing. Only ``land`` in command position earns that: the
+    globals are walked the way argparse walks them, abbreviations
+    included, so an option value that happens to read ``land`` can't
+    truncate another subcommand's line. Anything the walk can't prove
+    goes to argparse whole, and argparse answers for it.
+    """
+    globals_ = ("config", "json", "version", "help")
+    index = 0
+    separator: int | None = None
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            separator = index
+            index += 1
+            break
+        if not word.startswith("-") or word == "-":
+            break
+        if not word.startswith("--"):
+            return words, []
+        name, equals, _value = word[2:].partition("=")
+        matches = [g for g in globals_ if g.startswith(name)] if name else []
+        if len(matches) != 1:
+            return words, []
+        if matches[0] == "config":
+            index += 1 if equals else 2
+        elif matches[0] == "json" and not equals:
+            index += 1
+        else:
+            return words, []
+    if index >= len(words) or words[index] != "land":
+        return words, []
+    # A separator in command position only ended the globals, and 3.10
+    # would read that one as the subcommand too.
+    if separator is not None:
+        words = words[:separator] + words[separator + 1:]
+        index -= 1
+    if "--" not in words[index + 1:]:
+        return words, []
+    cut = words.index("--", index + 1)
+    return words[:cut], words[cut + 1:]
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the local-ci-hub command line; returns the process exit code."""
     words = list(sys.argv[1:] if argv is None else argv)
@@ -104,19 +151,12 @@ def main(argv: list[str] | None = None) -> int:
         print(USERGUIDE)
         return 0
     # A landing command after -- belongs to that command, not to this
-    # parser. Python 3.10's argparse refuses the separator itself where
-    # newer interpreters accept it, so split it off before parsing and
-    # every supported interpreter reads the same argv.
-    landing: list[str] = []
-    if "--" in words:
-        cut = words.index("--")
-        if "land" in words[:cut]:
-            landing = words[cut + 1:]
-            words = words[:cut]
+    # parser, so every supported interpreter reads the same argv.
+    words, landing = _split_landing(words)
     p = argparse.ArgumentParser(prog="local-ci-hub", description="Validation on a dev box: run, ledger, receipt, remote, health, land.")
     p.add_argument("--config", type=Path)
     p.add_argument("--json", action="store_true")
-    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.3.3\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
+    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.3.4\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("quickstart", help="print the five-minute local-only quickstart", description="Print the toy local-only quickstart (config, doctor, run start --wait, receipt show, ledger query) and exit 0 without reading config or running anything.")
     sub.add_parser("userguide", help="print the local-ci-hub user guide", description="Print the full user guide (objects, config file, host limits, exit codes) and exit 0 without reading config or running anything.")
@@ -175,7 +215,8 @@ def main(argv: list[str] | None = None) -> int:
     lan = sub.add_parser("land", help="acquire, release, run under, and verify the landing lock", description="Landing primitives over the single-holder lock: acquire or release it as --holder, run one command while holding it (run), or verify --commit is an ancestor of --target (verify)."); lan.add_argument("op", choices=["acquire", "release", "run", "verify"]); lan.add_argument("--holder", default="agent"); lan.add_argument("--commit", default=""); lan.add_argument("--target", default="HEAD"); lan.add_argument("command", nargs="*")
     args = p.parse_args(words)
     if landing:
-        args.command = landing
+        # Words before the separator are the command's own prefix.
+        args.command = [*args.command, *landing]
     if args.cmd == "quickstart":
         print(QUICKSTART); return 0
     if args.cmd == "userguide":

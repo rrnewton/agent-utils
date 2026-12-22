@@ -40,6 +40,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.25.0: `shell-command` and `run` take the slot type from the record — slot names are unique across types — and the JSON reply and printed `run` line carry the held type, so a launcher judges what it may bind from evidence instead of meeting a mismatch it never asked for; a named type the record doesn't hold still refuses, a coordinator box carries none, and the image verbs keep their agent default (#3132 slot-type-launch).
 
 **local-ci-hub**
+- local-ci-hub 0.3.4: the Python 3.10 separator split applies only to `land` in command position and keeps the command's own prefix, so an option value can't swallow another subcommand's arguments; both editions carry the version.
 - local-ci-hub 0.3.3: `land run -- <command>` works on Python 3.10, because the parser splits the landing command off before argparse can refuse the separator.
 - local-ci-hub 0.3.2: the Python edition starts on Python 3.10 without its declared `tomli`, because the TOML reader loads where a file is read rather than at module scope, so the hosted wheel contract's alone-without-dependencies install reaches help, version and the guide; a present config without a reader names the install that repairs it (#2895 hosted-recovery-gate).
 
