@@ -18,6 +18,7 @@
 // title is a link to the document's original source where that address is a safe
 // http(s) one, and plain text otherwise.
 
+import { searchTermRanges } from "../../foundation/index.ts";
 import { createListening } from "../dom/index.ts";
 import { centrePopupOver } from "../dom/index.ts";
 import { documentHeadingId, renderDocumentMarkdown } from "./render.ts";
@@ -125,14 +126,9 @@ export function highlightSearchTerms(body: HTMLElement, terms: readonly string[]
   for (const node of texts) {
     const text = node.textContent ?? "";
     const lower = text.toLowerCase();
-    const ranges: Array<[number, number]> = [];
-    for (const term of wanted) {
-      let at = lower.indexOf(term);
-      while (at !== -1) {
-        ranges.push([at, at + term.length]);
-        at = lower.indexOf(term, at + Math.max(1, term.length));
-      }
-    }
+    // `#3364`: the server's terms carry their edge spaces, and this is the
+    // matcher's own test, so the reader never marks a rejected "refused".
+    const ranges: Array<[number, number]> = wanted.flatMap((term) => searchTermRanges(lower, term));
     if (ranges.length === 0 || node.parentNode === null) continue;
     ranges.sort((a, b) => a[0] - b[0]);
     const parent = node.parentNode as Node;

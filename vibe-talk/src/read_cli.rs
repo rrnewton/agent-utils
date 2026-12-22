@@ -183,10 +183,28 @@ pub fn split_query(input: &str) -> Vec<Term> {
             phrase: quoted,
         });
     }
-    terms
+    let mut terms: Vec<Term> = terms
         .into_iter()
         .filter(|t| !t.text.trim().is_empty())
-        .collect()
+        .collect();
+    // `#3364 search-spaces`, as the shared language: whitespace at the very edge of the
+    // whole query binds the first or last term. A quoted term may already carry the
+    // space just inside its quotes; folding makes either one space, so no doubling.
+    if input.starts_with(crate::search_query::is_space) {
+        if let Some(first) = terms.first_mut() {
+            if !first.text.starts_with(crate::search_query::is_space) {
+                first.text.insert(0, ' ');
+            }
+        }
+    }
+    if input.ends_with(crate::search_query::is_space) {
+        if let Some(last) = terms.last_mut() {
+            if !last.text.ends_with(crate::search_query::is_space) {
+                last.text.push(' ');
+            }
+        }
+    }
+    terms
 }
 
 /// Terms from positional arguments: several arguments are one term each
@@ -206,16 +224,19 @@ fn terms_from(words: &[String]) -> Vec<Term> {
         .collect()
 }
 
-/// Whether a message matches: every term (or any, with `any`) is a folded
-/// substring of the folded author + text haystack. Message granularity:
-/// terms may sit anywhere in the one message.
+/// Whether a message matches: every term (or any, with `any`) occurs in the
+/// folded author + text haystack, an edge space asking for a word boundary on
+/// that side (`#3364`, the shared language's own test) and the rest a plain
+/// substring. Message granularity: terms may sit anywhere in the one message.
 #[must_use]
 pub fn message_matches(author: &str, content: &str, terms: &[Term], any: bool) -> bool {
     if terms.is_empty() {
         return true;
     }
     let haystack = crate::search_query::fold(&format!("{author}\n{content}"));
-    let hit = |term: &Term| haystack.contains(&crate::search_query::fold(&term.text));
+    let hit = |term: &Term| {
+        crate::search_query::term_matches(&haystack, &crate::search_query::fold(&term.text))
+    };
     if any {
         terms.iter().any(hit)
     } else {

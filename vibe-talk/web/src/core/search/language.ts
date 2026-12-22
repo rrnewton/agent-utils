@@ -10,7 +10,15 @@
  *
  * Moved here from web/voice.js unchanged but for its types (`#624 voice-page-modularity`): pure
  * functions over strings and plain records, with no browser, clock or page state.
+ *
+ * `#3364 search-spaces`: a space just inside a phrase's quotes, or at the very edge of the whole
+ * search, asks for a word boundary on that side (` fused` excludes "refused"). Folding turns any
+ * whitespace run into one space; internal spaces and field values keep their meaning. The tree
+ * writes the boundary as that one space, which also keys the server search, so adding a space
+ * re-asks the server instead of reusing a stale answer.
  */
+
+import { searchTermMatches } from "../../foundation/index.ts";
 
 /** A calendar day, as `before:` and `after:` name it. */
 export interface SearchDay {
@@ -21,7 +29,7 @@ export interface SearchDay {
 
 /** A parsed query: a term, a field, or a combination of them. */
 export type SearchNode =
-  | { readonly kind: "word" | "phrase"; readonly text: string }
+  | { readonly kind: "word" | "phrase"; readonly text: string; readonly boundaryBefore: boolean; readonly boundaryAfter: boolean }
   | { readonly kind: "from"; readonly raw: string; readonly folded: string }
   | { readonly kind: "in"; readonly place: "thread" | "main" }
   | { readonly kind: "before" | "after"; readonly day: SearchDay }
@@ -229,9 +237,14 @@ function searchTokens(query: unknown, today: SearchDay | null): SearchToken[] {
       cursor.at += 1;
     } else if (character === "\"") {
       const phrase = searchPhraseAt(chars, cursor.at);
-      const text = searchFoldedValue(phrase.text);
+      // `#3364`: the folded phrase carries one space for any whitespace run just inside the
+      // quotes; that space is the boundary, and the text keeps none of it.
+      const folded = searchFold(phrase.text);
+      const text = folded.replace(/^ +| +$/g, "");
       cursor.at = phrase.next;
-      out.push(text ? { atom: { kind: "phrase", text } } : "empty");
+      out.push(text
+        ? { atom: { kind: "phrase", text, boundaryBefore: folded.startsWith(" "), boundaryAfter: folded.endsWith(" ") } }
+        : "empty");
     } else if (character === "(") {
       depth += 1;
       out.push("(");
@@ -260,14 +273,31 @@ function searchTokens(query: unknown, today: SearchDay | null): SearchToken[] {
         if (field) out.push({ atom: field });
         else {
           const word = searchFold(raw);
-          out.push(word ? { atom: { kind: "word", text: word } } : "empty");
+          out.push(word ? { atom: { kind: "word", text: word, boundaryBefore: false, boundaryAfter: false } } : "empty");
         }
       }
       for (let n = 0; n < closes; n += 1) out.push(")");
     }
   }
+  // `#3364`: whitespace at the very edge of the whole search binds the first or last word or
+  // phrase, whatever fields, groups or negations stand around it. Internal whitespace was a
+  // separator above and stays one.
+  const textual = (token: SearchToken): token is { readonly atom: Extract<SearchNode, { kind: "word" | "phrase" }> } =>
+    typeof token === "object" && (token.atom.kind === "word" || token.atom.kind === "phrase");
+  if (searchIsSpace(chars[0])) {
+    const at = out.findIndex(textual);
+    if (at >= 0) out[at] = { atom: { ...(out[at] as { atom: Extract<SearchNode, { kind: "word" | "phrase" }> }).atom, boundaryBefore: true } };
+  }
+  if (searchIsSpace(chars[chars.length - 1])) {
+    const at = out.length - 1 - [...out].reverse().findIndex(textual);
+    if (at >= 0 && at < out.length) out[at] = { atom: { ...(out[at] as { atom: Extract<SearchNode, { kind: "word" | "phrase" }> }).atom, boundaryAfter: true } };
+  }
   return out;
 }
+
+/** A word or phrase as the corpus and the term lists write it: one space at each bound edge (`#3364`). */
+const searchMarkedTerm = (node: Extract<SearchNode, { kind: "word" | "phrase" }>): string =>
+  `${node.boundaryBefore ? " " : ""}${node.text}${node.boundaryAfter ? " " : ""}`;
 
 /** One node from several: none is null, one is itself, more an AND or OR, flattened. */
 function searchCombine(items: readonly SearchNode[], kind: "and" | "or"): SearchNode | null {
@@ -342,7 +372,7 @@ export function searchQueryTree(node: SearchNode | null): SearchTree | null {
   switch (node.kind) {
     case "word":
     case "phrase":
-      return [node.kind, node.text];
+      return [node.kind, searchMarkedTerm(node)];
     case "from":
       return ["from", node.folded];
     case "in":
@@ -371,7 +401,7 @@ export function searchQueryMatches(node: SearchNode | null, subject: SearchSubje
   switch (node.kind) {
     case "word":
     case "phrase":
-      return subject.text.includes(node.text);
+      return searchTermMatches(subject.text, searchMarkedTerm(node));
     case "from":
       return subject.authorId === node.raw || subject.author.includes(node.folded);
     case "in":
@@ -443,12 +473,12 @@ export function searchQueryExpandLabels(node: SearchNode | null, expand: (slug: 
   }
 }
 
-/** The words and phrases a match may hold, folded, to mark: not those under a minus, nor fields. */
+/** The words and phrases a match may hold, folded, to mark: not those under a minus, nor fields. One space at each bound edge (`#3364`), so a flagged and an unflagged spelling stay distinct terms and every consumer reads the boundary through `searchTermRanges`. */
 export function searchPositiveTerms(node: SearchNode | null): string[] {
   const out: string[] = [];
   const walk = (at: SearchNode | null): void => {
     if (!at) return;
-    if (at.kind === "word" || at.kind === "phrase") out.push(at.text);
+    if (at.kind === "word" || at.kind === "phrase") out.push(searchMarkedTerm(at));
     else if (at.kind === "and" || at.kind === "or") at.children.forEach(walk);
   };
   walk(node);

@@ -4480,10 +4480,14 @@ pub async fn glossary_extract(
     Json(request): Json<GlossaryCandidateRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let channel = ops::allowed_channel(&state, &channel_id).await?;
+    // `#3364`: an internal term isn't a typed search, so stray edge spaces in it
+    // mustn't suddenly demand word boundaries.
     let term = request
         .term
         .clone()
-        .unwrap_or_else(|| request.selected.clone());
+        .unwrap_or_else(|| request.selected.clone())
+        .trim()
+        .to_owned();
     let answer = crate::server_search::search(
         &state,
         Scope::Write,
@@ -4852,7 +4856,9 @@ async fn glossary_lookup_answer(
     let docs_started = std::time::Instant::now();
     let doc_query = crate::search_query::parse(&selected);
     let mut doc_search = state.documents.search_documents(&doc_query, 5);
-    let space_form = selected.replace('-', " ");
+    // `#3364`: trimmed, or a selection starting or ending with a hyphen would
+    // manufacture edge spaces and constrain the document lookup by accident.
+    let space_form = selected.replace('-', " ").trim().to_owned();
     if space_form != selected {
         let extra = state
             .documents
