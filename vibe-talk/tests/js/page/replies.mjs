@@ -512,10 +512,10 @@ test("WHERE THE ADJACENT ARROW MEETS THE ROW ABOVE is measured: its foot, moved 
       arrow.style.getPropertyValue("--reply-run") || null];
   };
   assert.deepStrictEqual(measured(-12), ["below", "0.00px", null], "a row spanning the gutter is not met at its foot");
-  assert.deepStrictEqual(measured(22), ["below", "6.80px", null],
+  assert.deepStrictEqual(measured(22), ["below", "17.20px", null],
     "an inset row's foot is met on its rounded corner rather than under its edge");
-  assert.deepStrictEqual(measured(96), ["side", null, "71.20px"], "a row starting past the box is met at nothing");
-  assert.deepStrictEqual(measured(36), ["below", "8.80px", null], "an edge too close for a turn is not met as near as the shaft goes");
+  assert.deepStrictEqual(measured(96), ["side", null, "81.60px"], "a row starting past the box is met at nothing");
+  assert.deepStrictEqual(measured(26), ["below", "19.20px", null], "an edge too close for a turn is not met as near as the shaft goes");
 });
 
 test("both arrows are drawn as the issue asks, in the stylesheet", () => {
@@ -556,6 +556,238 @@ test("both arrows are drawn as the issue asks, in the stylesheet", () => {
   for (const [, selector, body] of heads) {
     assert.doesNotMatch(body, /pointer-events:\s*none/, `${selector.trim()} passes presses on the head through`);
   }
+});
+
+
+// `#3363 vibe-talk-reply-bridges`: replies that stand together and answer one
+// message stop each drawing an arrow. The shapes themselves are the pure
+// pass's, in ../view/channel-gathering.test.mjs; what stands here is the page
+// over them — the attributes its rows carry, each row's own button still
+// acting for that row, and where the one spine is measured to. The drawing's
+// pixels are tests/reply_bridges_browser.py's.
+
+const bridgePlaces = (page) => page.el("discord-log").children
+  .map((li) => [li.getAttribute("data-id"), arrowStyle(li) || null,
+    replyArrowOf(li)?.getAttribute("data-reply-run") || null])
+  .filter(([, style]) => style);
+
+test("`#3363 vibe-talk-reply-bridges`: three replies under their parent are one adjacent bridge, with no circle", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1", content: "is the runner wedged?" }),
+    message({ id: "2", content: longMessage("which runner?"), reply_to: "1", ...ALICE }),
+    message({ id: "3", content: "runner four", reply_to: "1", ...CODER }),
+    message({ id: "4", content: "restarting it now", reply_to: "1", ...OWNER }),
+    message({ id: "5", content: "unrelated" }),
+  ]);
+  assert.deepStrictEqual(bridgePlaces(page), [
+    ["2", "adjacent", "first"], ["3", "adjacent", "middle"], ["4", "adjacent", "last"]]);
+  assert.equal(rowWithId(page, "2").getAttribute("data-collapsed"), "true",
+    "the folded member this test assumes isn't folded");
+  // The spine joins every member to the parent, so the parent needs no
+  // circle for the replies below the first.
+  assert.equal(replyMarkerOf(rowWithId(page, "1")), undefined,
+    "a circle stands for replies the bridge already joins");
+  // Each row kept its own named button, and the middle one's tap jumps to
+  // the parent without folding its own row.
+  for (const id of ["2", "3", "4"]) {
+    const arrow = replyArrowOf(rowWithId(page, id));
+    assert.equal(arrow.tagName, "button");
+    assert.equal(arrow.getAttribute("aria-label"), "Jump to the message this answers");
+  }
+  await tapArrow(page, rowWithId(page, "3"));
+  assert.equal(rowWithId(page, "1").getAttribute("data-landed"), "true",
+    "the middle branch's button didn't jump to the parent");
+});
+
+test("`#3363 vibe-talk-reply-bridges`: a reply further away earns the circle, and only the bridge's head steps aside", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1", content: "is the runner wedged?" }),
+    message({ id: "2", content: "which runner?", reply_to: "1", ...ALICE }),
+    message({ id: "3", content: "runner four", reply_to: "1", ...CODER }),
+    message({ id: "4", content: "unrelated" }),
+    message({ id: "5", content: "green again", reply_to: "1", ...OWNER }),
+  ]);
+  assert.deepStrictEqual(bridgePlaces(page), [
+    ["2", "adjacent", "first"], ["3", "adjacent", "last"], ["5", "disconnected", null]]);
+  assert.ok(replyMarkerOf(rowWithId(page, "1")), "the far reply has no circle");
+  // Both members are joined, so both know about the circle; the stylesheet
+  // only has a head to raise on the first of them.
+  assert.equal(replyArrowOf(rowWithId(page, "2")).getAttribute("data-reply-hub"), "true");
+  assert.equal(replyArrowOf(rowWithId(page, "5")).getAttribute("data-reply-hub"), null);
+});
+
+test("`#3363 vibe-talk-reply-bridges`: mixed and separated replies in All, and what a search does to a run", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1", content: "the runner question" }),
+    message({ id: "2", content: "the cache question", ...OWNER }),
+    message({ id: "3", content: "runner answer one", reply_to: "1", ...ALICE }),
+    message({ id: "4", content: "cache answer", reply_to: "2", ...CODER }),
+    message({ id: "5", content: "runner answer two", reply_to: "1", ...OWNER }),
+    message({ id: "6", content: "runner answer three", reply_to: "1", ...ALICE }),
+    message({ id: "7", content: "something else entirely" }),
+    message({ id: "8", content: "runner answer four", reply_to: "1", ...CODER }),
+  ]);
+  assert.deepStrictEqual(bridgePlaces(page), [
+    ["3", "disconnected", null], ["4", "disconnected", null],
+    ["5", "disconnected", "first"], ["6", "disconnected", "last"],
+    ["8", "disconnected", null]],
+  "mixed replies bridged across a conversation, or separated ones joined");
+  // A search hiding everything between the runner answers makes them one
+  // run on screen, parent included; hiding the parent leaves the bridge
+  // disconnected rather than meeting a row nobody can see.
+  await search(page, "runner");
+  assert.deepStrictEqual(bridgePlaces(page).filter(([id]) => ["3", "5", "6", "8"].includes(id)), [
+    ["3", "adjacent", "first"], ["5", "adjacent", "middle"],
+    ["6", "adjacent", "middle"], ["8", "adjacent", "last"]]);
+  await search(page, "runner answer");
+  assert.deepStrictEqual(bridgePlaces(page).filter(([id]) => ["3", "5", "6", "8"].includes(id)), [
+    ["3", "disconnected", "first"], ["5", "disconnected", "middle"],
+    ["6", "disconnected", "middle"], ["8", "disconnected", "last"]]);
+  await page.el("search-toggle").click();
+  assert.deepStrictEqual(bridgePlaces(page).filter(([, , run]) => run),
+    [["5", "disconnected", "first"], ["6", "disconnected", "last"]],
+    "closing the search left the run as it was under it");
+});
+
+test("`#3363 vibe-talk-reply-bridges`: two taps on the last branch gather, and the stack's own bridge replaces the run", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1", content: "is the runner wedged?" }),
+    message({ id: "2", content: "unrelated" }),
+    message({ id: "3", content: "which runner?", reply_to: "1", ...ALICE }),
+    message({ id: "4", content: "runner four", reply_to: "1", ...CODER }),
+  ]);
+  const last = replyArrowOf(rowWithId(page, "4"));
+  await last.dispatch("click", { target: last, stopPropagation: () => {} });
+  await last.dispatch("click", { target: last, stopPropagation: () => {} });
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["1", "3", "4", "2"], "two taps on a branch didn't gather");
+  assert.deepStrictEqual(bridgePlaces(page).filter(([, , run]) => run), [],
+    "gathered rows kept a second bridge beside the stack's");
+  assert.ok(page.el("discord-log").children.every((li) =>
+    !li.hasAttribute("data-stack-under") || gutterChild(li, "reply-bridge")),
+  "the stack lost its own bridge");
+});
+
+test("`#3363 vibe-talk-reply-bridges`: an older page can bring a run its parent, and a run can grow upward", async () => {
+  const page = newPage();
+  await signIn(page);
+  const all = pagedChannel(page, { steps: 2, size: 3 });
+  Object.assign(all[2], { content: "the question" });
+  Object.assign(all[3], { reply_to: all[2].id, ...ALICE });
+  Object.assign(all[4], { reply_to: all[2].id, ...CODER });
+  await showDiscord(page, []);
+  assert.deepStrictEqual(bridgePlaces(page), [
+    [all[3].id, "disconnected", "first"], [all[4].id, "disconnected", "last"]],
+  "a run whose parent isn't loaded didn't bridge");
+  await page.el("load-older").click();
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.deepStrictEqual(bridgePlaces(page), [
+    [all[3].id, "adjacent", "first"], [all[4].id, "adjacent", "last"]],
+  "the parent an older page brought wasn't met");
+});
+
+test("`#3363 vibe-talk-reply-bridges`: the spine is measured once for the run, from its leftmost box", async () => {
+  // Boxes placed by hand, as the arrows' own measuring test places them: a
+  // desk run whose owner's box stands well right of the others, whichever
+  // end of the run his is. The rem here is the fixture's 16px, so the shaft
+  // runs 29.6px left of the leftmost box and a disconnected spine 25.6px.
+  const page = newPage(new Map(), SCRIPT, (p) => p.enableResizeObserver());
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "1", content: "is the runner wedged?" }),
+    message({ id: "2", content: "mine first", reply_to: "1", ...OWNER }),
+    message({ id: "3", content: "the agent's", reply_to: "1", ...CODER }),
+    message({ id: "4", content: "a third party's", reply_to: "1", ...ALICE }),
+  ]);
+  const list = page.el("discord-log");
+  list.clientWidth = 900;
+  const place = (li, left) => {
+    li.getBoundingClientRect = () => ({ ...FakeElement.prototype.getBoundingClientRect.call(li), left, right: left + 400 });
+  };
+  const arrows = () => ["2", "3", "4"].map((id) => replyArrowOf(rowWithId(page, id)));
+  const measured = (parent, lefts) => {
+    place(rowWithId(page, "1"), parent);
+    lefts.forEach((left, at) => place(rowWithId(page, String(at + 2)), left));
+    page.resized(list);
+    page.expireTimers(0);
+    return arrows().map((arrow) => [arrow.getAttribute("data-reply-reach"),
+      arrow.style.getPropertyValue("--reply-branch") || null,
+      arrow.style.getPropertyValue("--reply-run") || null,
+      arrow.style.getPropertyValue("--reply-shift") || null]);
+  };
+  // The parent spans the gutter: the head meets its foot, and the owner's
+  // longer branch reaches the same spine as the others'.
+  assert.deepStrictEqual(measured(0, [140, 44, 44]), [
+    ["below", "125.60px", null, null], [null, "29.60px", null, null], [null, "29.60px", null, null]]);
+  // The parent starts past every box: the spine stays where it was and the
+  // head turns to its side, running from the spine rather than from a shaft
+  // of the first row's own.
+  assert.deepStrictEqual(measured(180, [140, 44, 44]), [
+    ["side", "125.60px", "165.60px", null], [null, "29.60px", null, null], [null, "29.60px", null, null]]);
+  // An inset parent whose flat foot the spine moves under: every branch
+  // shortens together, and none goes nearer its box than the clearance.
+  assert.deepStrictEqual(measured(22, [44, 140, 44]), [
+    ["below", "12.40px", null, null], [null, "108.40px", null, null], [null, "12.40px", null, null]]);
+  // Measured again with nothing changed, the same values stand — the pass
+  // writes only what differs, as the arrows' own test counts.
+  assert.deepStrictEqual(measured(22, [44, 140, 44])[0], ["below", "12.40px", null, null]);
+});
+
+test("`#3363 vibe-talk-reply-bridges`: the drawing is one spine, one head, and a wider arrow, in the stylesheet", () => {
+  // The arrow takes the gutter it was given: its shaft and its disconnected
+  // drawing both come within half a rem of the gutter's far edge.
+  const shaft = Number(/^[ \t]*const REPLY_SHAFT_REM = ([\d.]+);$/m.exec(PAGE_CODE)?.[1]);
+  const bridge = Number(/^[ \t]*const REPLY_BRIDGE_REM = ([\d.]+);$/m.exec(PAGE_CODE)?.[1]);
+  assert.ok(shaft >= 1.75 && shaft + 0.5 <= 2.75, `the shaft at ${shaft}rem wastes the gutter or leaves it`);
+  assert.match(cssBlock('#discord-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark'),
+    /width:\s*2\.3rem/, "the disconnected arrow is still drawn in part of its gutter");
+  // The button stretches down its own gutter, and the spine it draws is the
+  // run's measured one, with the phone's inset until a layout says otherwise.
+  const button = cssBlock("#discord-log .reply-jump[data-reply-run]");
+  assert.match(button, /top:\s*0/);
+  assert.match(button, /bottom:\s*0/);
+  // And it grows sideways with its branch. The measuring test above gives
+  // the owner's row a 125.60px branch in a 44px gutter, and a button left at
+  // the gutter's width would leave the spine beside his row, and half his
+  // branch, over his margin, where a press lands on the list. The walk
+  // presses that spine; this holds the declaration the walk can't see until
+  // it runs.
+  assert.match(button, /width:\s*max\(var\(--reply-gutter\), calc\(var\(--reply-spine\) \+ 0\.5rem\)\)/,
+    "a long branch outgrows its button, so part of the bridge presses nothing");
+  assert.match(button, new RegExp(`--reply-spine:\\s*var\\(--reply-branch, ${String(shaft).replace(".", "\\.")}rem\\)`));
+  assert.match(cssBlock('#discord-log .reply-jump[data-reply-run][data-reply-style="disconnected"]'),
+    new RegExp(`--reply-spine:\\s*var\\(--reply-branch, ${String(bridge).replace(".", "\\.")}rem\\)`));
+  const mark = cssBlock("#discord-log .reply-jump[data-reply-run] .reply-jump-mark");
+  assert.match(mark, /border-left:\s*var\(--reply-stroke\) solid/, "a segment has no spine");
+  assert.match(mark, /top:\s*calc\(-1 \* var\(--reply-rise\)\)/,
+    "a segment doesn't start where the row above ends");
+  assert.match(mark, /1\.35rem/, "the branch isn't level with the meta line");
+  // One head: the middle and last segments draw neither pseudo-element, the
+  // last rounds into its box, and a disconnected first row leaves at 45°.
+  for (const place of ["middle", "last"]) {
+    for (const part of ["before", "after"]) {
+      assert.match(cssBlock(`#discord-log .reply-jump[data-reply-run="${place}"] .reply-jump-mark::${part}`),
+        /content:\s*none/, `the ${place} segment draws a ${part} of its own`);
+    }
+  }
+  const last = cssBlock('#discord-log .reply-jump[data-reply-run="last"] .reply-jump-mark');
+  assert.match(last, /border-bottom:\s*var\(--reply-stroke\) solid/);
+  assert.match(last, /border-bottom-left-radius:\s*min\(0\.55rem/, "the bridge doesn't end in a curve");
+  assert.match(last, /height:\s*calc\(var\(--reply-rise\) \+ 1\.35rem\)/,
+    "the spine runs on below its last branch");
+  assert.match(cssBlock('#discord-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::before'),
+    /transform:\s*rotate\(45deg\)/, "a disconnected bridge points straight at the row above");
+  assert.match(cssBlock('#discord-log .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark::after'),
+    /right:\s*calc\(var\(--reply-spine\) - var\(--reply-run, 0px\)\)/,
+    "the head is placed from a shaft of the first row's own, not the run's spine");
 });
 
 test("a long post's first part, a root by then, is one row with its continuation in its thread (#463)", async () => {
@@ -3232,7 +3464,7 @@ test("A CIRCLE AND AN ARROW AT ONE CORNER step aside for each other: the head ra
     page.expireTimers(0);
     return [replyArrowOf(below()).getAttribute("data-reply-reach"), question().getAttribute("data-reply-lift")];
   };
-  // A row spanning the gutter: the head comes up 2.3rem along its foot, clear of the circle.
+  // A row spanning the gutter: the head comes up well along its foot, clear of the circle.
   assert.deepStrictEqual(measured(-12), ["below", null], "the circle was lifted from a head nowhere near it");
   // The owner's inset row: the head comes up as near its corner as the shaft may go, and the circle
   // makes way, up the row's side.
@@ -3402,11 +3634,11 @@ test("NOT IN THE PINNED LIST: there Reply is Reply, and there is no circle", asy
 });
 
 test("THE CIRCLE IS DRAWN AS THE ARROWHEAD IS: its size, its blue, on the corner, over the borders, with a ring", () => {
-  // The disconnected arrow's head is a right-angled triangle 0.7rem along each side; the disc is the same box.
+  // The disconnected arrow's head is a right-angled triangle 0.75rem along each side; the disc is the same box.
   assert.match(cssBlock('#discord-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark::after'),
-    /border-top:\s*0\.7rem solid currentColor/, "the arrowhead the disc is sized by has changed under it");
+    /border-top:\s*0\.75rem solid currentColor/, "the arrowhead the disc is sized by has changed under it");
   const marker = cssBlock("#discord-log .reply-marker");
-  assert.match(marker, /--reply-marker-dot:\s*0\.7rem/, "the disc is not an arrowhead wide");
+  assert.match(marker, /--reply-marker-dot:\s*0\.75rem/, "the disc is not an arrowhead wide");
   assert.match(marker, /color:\s*var\(--accent\)/, "the disc is not in the arrow's blue");
   assert.match(marker, /position:\s*absolute/);
   assert.match(marker, /z-index:\s*1/, "the disc is not drawn over the row's borders and veil");
@@ -3455,7 +3687,10 @@ test("THE COUNTS AND THE CIRCLES READ NO LAYOUT: a redraw with circles and no ad
     return read.call(this);
   };
   try {
-    server.post(message({ id: "208", content: "one more thing", reply_to: "205", ...OWNER }));
+    // Separated from the first reply, so no bridge forms either: a bridge's
+    // spine is the measuring pass's to read, and this test is the circles'.
+    server.post(message({ id: "208", content: "something else" }));
+    server.post(message({ id: "209", content: "one more thing", reply_to: "205", ...OWNER }));
     await pollOnce(page);
     assert.equal(replyLabel(rowWithId(page, "205")), "Reply (2)");
     assert.ok(replyMarkerOf(rowWithId(page, "205")));

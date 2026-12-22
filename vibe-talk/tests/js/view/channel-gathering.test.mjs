@@ -213,3 +213,112 @@ test("`#1976 vibe-talk-client-perf`: a row's arrow and chip are read by referenc
   assert.deepEqual(idsOf(grouped), ["m3"], "a regrouped row asks under its new attribute");
   assert.deepEqual(idsOf(null), []);
 });
+
+test("`#3363 vibe-talk-reply-bridges`: consecutive replies to one message share a bridge, and nothing else does", () => {
+  const { replyArrowPlaces } = CHANNEL;
+  // Rows as the pass reads them: ids, the reply pointer, whether an arrow
+  // stands in the gutter, and the marks a filter or a seam leaves.
+  const row = (id, extra = {}) => {
+    const attrs = { "data-id": id, "data-ids": extra.ids || id, ...(extra.attrs || {}) };
+    if (extra.to) attrs["data-reply-to"] = extra.to;
+    const made = {
+      className: extra.hidden ? "discord-message search-hidden" : "discord-message",
+      hidden: Boolean(extra.gone), children: [], parentNode: null,
+      getAttribute: (name) => (name in attrs ? attrs[name] : null),
+      hasAttribute: (name) => name in attrs,
+    };
+    // An arrow stands wherever a pointer does, unless the case says it doesn't.
+    made.replyArrowButton = extra.to && !extra.arrowless
+      ? { className: "reply-jump", parentNode: made } : null;
+    return made;
+  };
+  const places = (rows, stacked = []) => {
+    const found = replyArrowPlaces(rows, new Set(stacked));
+    return rows.map((one) => {
+      const place = found.get(one);
+      return place ? [one.getAttribute("data-id"), place.adjacent ? "adjacent" : "disconnected", place.run] : null;
+    }).filter(Boolean);
+  };
+
+  // The parent directly above: one adjacent bridge, every member adjacent,
+  // so the circle's pass joins them to the parent together.
+  assert.deepEqual(places([
+    row("p"), row("a", { to: "p" }), row("b", { to: "p" }), row("c", { to: "p" }), row("z"),
+  ]), [["a", "adjacent", "first"], ["b", "adjacent", "middle"], ["c", "adjacent", "last"]]);
+  // The parent further up, hidden, or above the loaded stretch entirely:
+  // the same run, disconnected, pointing at nothing drawn.
+  assert.deepEqual(places([
+    row("p"), row("x"), row("a", { to: "p" }), row("b", { to: "p" }),
+  ]), [["a", "disconnected", "first"], ["b", "disconnected", "last"]],
+  "replies separated from their parent in All didn't bridge");
+  assert.deepEqual(places([
+    row("p", { hidden: true }), row("a", { to: "p" }), row("b", { to: "p" }),
+  ]), [["a", "disconnected", "first"], ["b", "disconnected", "last"]], "a hidden parent was met");
+  assert.deepEqual(places([row("a", { to: "p" }), row("b", { to: "p" })]),
+    [["a", "disconnected", "first"], ["b", "disconnected", "last"]],
+    "a run at the head of the loaded stretch, its parent unloaded, didn't bridge");
+  // A combined row above holds the parent as a constituent.
+  assert.deepEqual(places([
+    row("p", { ids: "p q" }), row("a", { to: "q" }), row("b", { to: "q" }),
+  ]), [["a", "adjacent", "first"], ["b", "adjacent", "last"]]);
+
+  // What breaks a run: a message between, a reply to something else, a seam
+  // with no ids, a gap seam's unloaded stretch, a collapsed read run's line,
+  // a gathered row, and a row with no arrow in its gutter.
+  assert.deepEqual(places([
+    row("a", { to: "p" }), row("x"), row("b", { to: "p" }),
+  ]), [["a", "disconnected", null], ["b", "disconnected", null]], "a message between didn't break the run");
+  assert.deepEqual(places([
+    row("a", { to: "p" }), row("b", { to: "q" }), row("c", { to: "p" }), row("d", { to: "p" }),
+  ]), [["a", "disconnected", null], ["b", "disconnected", null],
+    ["c", "disconnected", "first"], ["d", "disconnected", "last"]],
+  "mixed replies bridged across another conversation");
+  const seam = row("", { ids: "" });
+  assert.deepEqual(places([row("a", { to: "p" }), seam, row("b", { to: "p" })]),
+    [["a", "disconnected", null], ["b", "disconnected", null]]);
+  const island = row("", { ids: "", attrs: { "data-island-gap": "true" } });
+  assert.deepEqual(places([row("a", { to: "p" }), island, row("b", { to: "p" }), row("c", { to: "p" })]),
+    [["a", "disconnected", null], ["b", "disconnected", "first"], ["c", "disconnected", "last"]],
+    "a bridge crossed messages that aren't loaded");
+  // A search's unmatched line is only room above a row: what it hides was
+  // already skipped, and the adjacent arrow has always crossed it.
+  assert.deepEqual(places([
+    row("p"), row("a", { to: "p", attrs: { "data-seam": "gap" } }), row("b", { to: "p" }),
+  ]), [["a", "adjacent", "first"], ["b", "adjacent", "last"]]);
+  assert.deepEqual(places([
+    row("a", { to: "p" }), row("r", { to: "p", attrs: { "data-read-run": "head" } }), row("b", { to: "p" }),
+  ]).filter(([id]) => id !== "r"), [["a", "disconnected", null], ["b", "disconnected", null]],
+  "a collapsed read run's line joined a bridge");
+  const gathered = row("g", { to: "p" });
+  assert.deepEqual(places([row("a", { to: "p" }), gathered, row("b", { to: "p" })], [gathered])
+    .filter(([id]) => id !== "g"), [["a", "disconnected", null], ["b", "disconnected", null]],
+  "a gathered row grew a second bridge");
+  assert.deepEqual(places([
+    row("a", { to: "p" }), row("n", { to: "p", arrowless: true }), row("b", { to: "p" }),
+  ]), [["a", "disconnected", null], ["b", "disconnected", null]]);
+
+  // The parent in the run — a combined row holding it, or a cycle: that row
+  // breaks the run, and the replies below meet it as their parent instead.
+  assert.deepEqual(places([
+    row("a", { to: "p" }), row("m", { ids: "m p", to: "p" }), row("b", { to: "p" }), row("c", { to: "p" }),
+  ]), [["a", "disconnected", null], ["m", "disconnected", null],
+    ["b", "adjacent", "first"], ["c", "adjacent", "last"]]);
+  assert.deepEqual(places([row("a", { to: "a" }), row("b", { to: "a" }), row("c", { to: "a" })]),
+    [["a", "disconnected", null], ["b", "adjacent", "first"], ["c", "adjacent", "last"]],
+    "a message answering itself joined its own replies");
+
+  // What isn't shown neither joins nor breaks: search-hidden rows and a
+  // collapsed run's hidden members leave their neighbours consecutive, and
+  // a hidden reply keeps a style of its own rather than a place in the run.
+  assert.deepEqual(places([
+    row("p"), row("a", { to: "p" }), row("x", { hidden: true }),
+    row("h", { to: "p", gone: true, attrs: { "data-read-run": "member" } }), row("b", { to: "p" }),
+  ]), [["a", "adjacent", "first"], ["h", "disconnected", null], ["b", "adjacent", "last"]]);
+  // Folds are only height, so folded and open rows run together; a day's
+  // rule between members is only room, unlike a gap.
+  assert.deepEqual(places([
+    row("a", { to: "p", attrs: { "data-collapsed": "true" } }),
+    row("b", { to: "p", attrs: { "data-collapsed": "false", "data-seam": "day" } }),
+    row("c", { to: "p", attrs: { "data-bookmark": "above" } }),
+  ]), [["a", "disconnected", "first"], ["b", "disconnected", "middle"], ["c", "disconnected", "last"]]);
+});

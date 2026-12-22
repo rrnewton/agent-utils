@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.15.0 — 2026-12-22
+
+Consecutive replies to one message share one bridge: a spine down the gutter with a branch into each reply, a rounded end, and one head that meets the parent where the run stands under it and leaves diagonally where it doesn't. Every row keeps its own button, so any branch still jumps to the parent and two taps still gather. A lone reply's arrow also takes the gutter it was given, its shaft well out from the box instead of leaving more than half the gutter empty. (#3363 vibe-talk-reply-bridges)
+
 ## 0.14.14 — 2026-12-22
 
 The hold 0.14.13 put in every destination nests now, because an arrival can pass through several of them. A jump's Back to two columns showing another thread or the cards first restores the remembered side thread, and that thread used to ask for a waiting reply on the way through — docking a reply Main doesn't draw there, where the place you were actually going to put it away. Only the outermost destination asks now, in a finally, so refusals, a narrow window and a thread with nothing to draw yet each leave the reply ready, while Transcripts' close and the thread or columns after it share one scope. The right column's X takes only a reply actually open under its thread as well, where the column a waiting reply was put away from let the X clear one waiting for a different thread. (#3359 vibe-talk-mode-popup)

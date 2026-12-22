@@ -878,8 +878,20 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
   //   * at or beyond the reply's own box: no shaft in the gutter can reach the bottom edge, so it
   //     rises past it and turns right, and the head meets the row's LEFT side, near its foot.
 
-  /** How far left of a reply's box its arrow's shaft runs, in rem: where web/voice.css draws it. */
-  const REPLY_SHAFT_REM = 1.2;
+  /**
+   * How far left of a reply's box its arrow's shaft runs, in rem: where
+   * web/voice.css draws it. `#3363 vibe-talk-reply-bridges` moved it out
+   * from 1.2rem, which left more than half the 2.75rem gutter empty: the
+   * head drawn round the shaft still keeps 0.4rem of the gutter beyond it.
+   */
+  const REPLY_SHAFT_REM = 1.85;
+
+  /**
+   * Where a disconnected bridge's spine runs, in rem from its leftmost box.
+   * Nearer than an adjacent shaft, because its one head leaves the spine
+   * diagonally, up and to the left, and needs the rest of the gutter.
+   */
+  const REPLY_BRIDGE_REM = 1.6;
 
   /** How far in from a row's left edge its bottom edge is flat, past the rounded corner, in rem. */
   const REPLY_CORNER_REM = 0.6;
@@ -906,20 +918,39 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
   }
 
   /**
-   * Where each adjacent arrow meets the row above, from where the two rows are laid out: on its
-   * bottom edge (`data-reply-reach="below"`, with `--reply-shift` the distance the shaft moved right
-   * to get under it) or on its left side (`"side"`, with `--reply-run` the distance from the shaft to
-   * that side). See the head of this section. Nothing is measured in a list that is not laid out —
-   * off the channel, or behind another screen — and the next resize, which showing it is, measures.
+   * Where each adjacent arrow meets the row above, and where each bridge's
+   * one spine runs, from where the rows are laid out. A head meets the row
+   * above on its bottom edge (`data-reply-reach="below"`, with
+   * `--reply-shift` the distance a singleton's shaft moved right to get
+   * under it) or on its left side (`"side"`, with `--reply-run` the
+   * distance from the shaft to that side). See the head of this section.
+   * Nothing is measured in a list that is not laid out — off the channel,
+   * or behind another screen — and the next resize, which showing it is,
+   * measures.
+   *
+   * `#3363 vibe-talk-reply-bridges`. A bridge can't take its spine from any
+   * one row: on a desk the owner's reply keeps his wider inset, so a run
+   * mixing speakers has boxes at different edges and a spine hung from
+   * each would step sideways at every row. The spine instead runs the
+   * shaft's distance left of the run's LEFTMOST box, moved right only
+   * where an adjacent head has to come up under the parent's flat foot,
+   * and each member is told its own branch's length (`--reply-branch`).
+   * That keeps the spine in every member's gutter and the branches level
+   * with their own rows. Until this pass runs, the stylesheet's default
+   * branch draws the phone's one-inset shape, which is also the shape a
+   * desk run of one speaker has. Each spine segment is also told the room
+   * above its row (`--reply-rise`), so a day's rule or a bookmark's line
+   * between two members doesn't leave the spine short of the row above;
+   * an adjacent singleton's head crosses that room the same way.
    *
    * `#226 page-energy-profile`. EVERY RECTANGLE IS READ BEFORE ANYTHING IS WRITTEN. Reading one after
    * an arrow's attributes were written made the browser lay the list out again, so a redraw paid one
    * layout per adjacent arrow, two or three times over: in a profile of live traffic this function
    * and the row-by-row geometry it asked for were a third of the page's work. Now one layout, and only
    * what changed is written, so a second measure of an unchanged list lays nothing out again. Nothing
-   * at all is asked of a list with no adjacent arrow, nor of a hidden page, which has no frame to draw
-   * and is measured when it is shown again (`replyArrows().owed`); nor inside a redraw, which measures
-   * once, at its end (`holdingReplyArrows`).
+   * at all is asked of a list with no adjacent arrow and no bridge, nor of a hidden page, which has no
+   * frame to draw and is measured when it is shown again (`replyArrows().owed`); nor inside a redraw,
+   * which measures once, at its end (`holdingReplyArrows`).
    */
   function measureReplyArrows(): void {
     if (replyArrows().held > 0) {
@@ -928,50 +959,103 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     }
     replyArrows().owed = false;
     const list = deps.el("discord-log");
-    /** @type {{row: any, arrow: any, above: any}[]} */
-    const pairs = [];
-    let above = null;
+    type Member = { row: Element; arrow: HTMLElement };
+    const groups: { members: Member[]; above: Element | null; adjacent: boolean; bridge: boolean }[] = [];
+    let above: Element | null = null;
+    let open: (typeof groups)[number] | null = null;
     for (const row of list.children) {
+      if (!rowShown(row)) continue;
       // `#1976 vibe-talk-client-perf`: the builder's reference, never a walk of a
       // row with no arrow to find (`replyArrowOf`).
       const arrow = replyArrowOf(row);
-      if (arrow && above && arrow.getAttribute("data-reply-style") === "adjacent") pairs.push({ row, arrow, above });
-      if (rowShown(row)) above = row;
+      const run = arrow?.getAttribute("data-reply-run");
+      if (arrow && run === "first") {
+        open = { members: [{ row, arrow }], above, adjacent: arrow.getAttribute("data-reply-style") === "adjacent", bridge: true };
+        groups.push(open);
+      } else if (arrow && open && (run === "middle" || run === "last")) {
+        open.members.push({ row, arrow });
+        if (run === "last") open = null;
+      } else {
+        open = null;
+        if (arrow && above && arrow.getAttribute("data-reply-style") === "adjacent") {
+          groups.push({ members: [{ row, arrow }], above, adjacent: true, bridge: false });
+        }
+      }
+      above = row;
     }
-    if (pairs.length === 0) return;
+    if (groups.length === 0) return;
     if (document.hidden) {
       replyArrows().owed = true;
       return;
     }
     if (list.hidden || !(list.getBoundingClientRect().width > 0)) return;
     const rem = rootFontPx();
-    // From the reply's padding edge, which is where web/voice.css hangs the arrow (`right: 100%`).
-    const gaps = pairs.map(({ row, above: over }) => {
-      const box = row.getBoundingClientRect();
-      return over.getBoundingClientRect().left - (box.left + (row.clientLeft || 0));
+    // Padding edges, which are where web/voice.css hangs an arrow (`right: 100%`),
+    // and the row above's border edge, which is what a head meets.
+    const measured = groups.map((group) => {
+      const boxes = group.members.map(({ row }) => row.getBoundingClientRect());
+      const over = group.above && (group.adjacent || group.bridge) ? group.above.getBoundingClientRect() : null;
+      return {
+        lefts: group.members.map(({ row }, one) => (boxes[one] as DOMRect).left + ((row as HTMLElement).clientLeft || 0)),
+        // From the foot of the row above to this row's padding edge, per member.
+        rises: boxes.map((box, one) => {
+          const previous = one === 0 ? over : boxes[one - 1];
+          return previous ? box.top + (((group.members[one] as Member).row as HTMLElement).clientTop || 0) - previous.bottom : null;
+        }),
+        aboveLeft: group.adjacent && over ? over.left : null,
+      };
     });
-    pairs.forEach(({ arrow, above: over }, at) => {
-      const dx = gaps[at];
+    groups.forEach((group, at) => {
+      const { lefts, rises, aboveLeft } = measured[at] as { lefts: number[]; rises: (number | null)[]; aboveLeft: number | null };
+      const leftmost = Math.min(...lefts);
+      const first = group.members[0] as Member;
       // `#228 reply-visible`. A row with a circle on its corner as well: the circle is lifted up the
       // row's side, out of the way of a head that comes up under its foot too near the corner for
       // both. A head that meets the row's side is raised instead, by web/voice.css.
-      const hub = arrow.hasAttribute("data-reply-hub");
-      // Where the head would have to be to meet the flat of that row's bottom edge, and how far a
-      // turn to its side would have to run, both from the reply's padding edge.
-      const meets = (dx as number) + REPLY_CORNER_REM * rem;
-      const run = (dx as number) + REPLY_SHAFT_REM * rem;
-      if (meets <= -REPLY_SHAFT_CLEAR_REM * rem || run < REPLY_RUN_MIN_REM * rem) {
-        // Under it. A row whose edge is so close to the box that neither fits — closer than a turn
-        // has room for, too close for the shaft to come up under its flat — is met as near its
-        // corner as the shaft may go.
-        const furthest = (REPLY_SHAFT_REM - REPLY_SHAFT_CLEAR_REM) * rem;
-        const shift = Math.min(furthest, Math.max(0, meets + REPLY_SHAFT_REM * rem));
-        setArrowReach(arrow, "below", "--reply-shift", `${shift.toFixed(2)}px`, "--reply-run");
-        if (hub) setMarkerLift(over, shift - REPLY_SHAFT_REM * rem - (dx as number) < REPLY_HUB_CLEAR_REM * rem);
-      } else {
-        setArrowReach(arrow, "side", "--reply-run", `${run.toFixed(2)}px`, "--reply-shift");
-        if (hub) setMarkerLift(over, false);
+      const hub = first.arrow.hasAttribute("data-reply-hub");
+      let spine = leftmost - (group.adjacent ? REPLY_SHAFT_REM : REPLY_BRIDGE_REM) * rem;
+      if (group.adjacent && aboveLeft !== null && group.above) {
+        const dx = aboveLeft - leftmost;
+        // Where the head would have to be to meet the flat of that row's bottom edge, and how far a
+        // turn to its side would have to run, both from the leftmost padding edge.
+        const meets = dx + REPLY_CORNER_REM * rem;
+        const run = dx + REPLY_SHAFT_REM * rem;
+        if (meets <= -REPLY_SHAFT_CLEAR_REM * rem || run < REPLY_RUN_MIN_REM * rem) {
+          // Under it. A row whose edge is so close to the box that neither fits — closer than a turn
+          // has room for, too close for the shaft to come up under its flat — is met as near its
+          // corner as the shaft may go.
+          const furthest = (REPLY_SHAFT_REM - REPLY_SHAFT_CLEAR_REM) * rem;
+          const shift = Math.min(furthest, Math.max(0, meets + REPLY_SHAFT_REM * rem));
+          spine += shift;
+          if (group.bridge) {
+            if (first.arrow.getAttribute("data-reply-reach") !== "below") first.arrow.setAttribute("data-reply-reach", "below");
+            if (first.arrow.style.getPropertyValue("--reply-run") !== "") first.arrow.style.removeProperty("--reply-run");
+          } else {
+            setArrowReach(first.arrow, "below", "--reply-shift", `${shift.toFixed(2)}px`, "--reply-run");
+          }
+          if (hub) setMarkerLift(group.above, shift - REPLY_SHAFT_REM * rem - dx < REPLY_HUB_CLEAR_REM * rem);
+        } else {
+          setArrowReach(first.arrow, "side", "--reply-run", `${run.toFixed(2)}px`, "--reply-shift");
+          if (hub) setMarkerLift(group.above, false);
+        }
       }
+      group.members.forEach(({ arrow }, one) => {
+        if (group.bridge) {
+          const branch = `${((lefts[one] as number) - spine).toFixed(2)}px`;
+          if (arrow.style.getPropertyValue("--reply-branch") !== branch) {
+            arrow.style.setProperty("--reply-branch", branch);
+          }
+        }
+        // A disconnected bridge's spine starts at its first branch, so only
+        // segments that climb to a row above need the room they cross.
+        const rise = rises[one];
+        if (rise !== null && rise !== undefined && (one > 0 || group.adjacent)) {
+          const value = `${rise.toFixed(2)}px`;
+          if (arrow.style.getPropertyValue("--reply-rise") !== value) {
+            arrow.style.setProperty("--reply-rise", value);
+          }
+        }
+      });
     });
   }
 

@@ -527,7 +527,9 @@
  * `#214 reply-arrow`. Two arrows, and the square goes where its drawing is: at the row's MIDDLE for
  * a reply to a message elsewhere, whose arrow leaves the middle of the box's side, and at the row's
  * TOP for a reply to the row directly above, whose arrow reaches up to that row. Either way one
- * touch target square inside the row's height: a reply is at least a gutter tall.
+ * touch target square inside the row's height: a reply is at least a gutter tall. A member of a
+ * bridge (`#3363 vibe-talk-reply-bridges`, below) stretches its own button down its gutter instead,
+ * because its part of the spine does.
  */
 #side-log .reply-jump,
 #side-cards .reply-jump,
@@ -609,23 +611,26 @@
  * The span is the drawing's box, its right edge on the row's box and its foot on the row's middle
  * line. The stub is its background, one band of the accent along its foot; the run is `::before`, a
  * bar turned about the stub's end; and the head is `::after`, a right-angled triangle whose right
- * angle is the point, so that the run is its axis.
+ * angle is the point, so that the run is its axis. `#3363 vibe-talk-reply-bridges` widened it from
+ * 1.7rem to 2.3rem of the 2.75rem gutter, mostly in the stub: the diagonal can only grow as tall
+ * as half a short row, so the stub is where the gutter's width was going to waste. The bend stays
+ * on the head's axis, 1.05rem out, which is what the browser walk measures.
  */
 #side-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark,
 #side-cards .reply-jump[data-reply-style="disconnected"] .reply-jump-mark,
 #discord-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark {
-  top: calc(50% - 1.2rem);
-  width: 1.7rem;
-  height: calc(1.2rem + var(--reply-stroke) / 2);
-  background: linear-gradient(currentColor, currentColor) no-repeat right bottom / 0.55rem var(--reply-stroke);
+  top: calc(50% - 1.25rem);
+  width: 2.3rem;
+  height: calc(1.25rem + var(--reply-stroke) / 2);
+  background: linear-gradient(currentColor, currentColor) no-repeat right bottom / 1.1rem var(--reply-stroke);
 }
 
 #side-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark::before,
 #side-cards .reply-jump[data-reply-style="disconnected"] .reply-jump-mark::before,
 #discord-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark::before {
-  right: calc(0.5rem - var(--reply-stroke) / 2);
+  right: calc(1.05rem - var(--reply-stroke) / 2);
   bottom: 0;
-  width: calc(1.15rem + var(--reply-stroke) / 2);
+  width: calc(1.2rem + var(--reply-stroke) / 2);
   height: var(--reply-stroke);
   border-radius: var(--reply-stroke);
   background: currentColor;
@@ -640,15 +645,15 @@
 #discord-log .reply-jump[data-reply-style="disconnected"] .reply-jump-mark::after {
   top: 0.087rem;
   left: 0.087rem;
-  border-top: 0.7rem solid currentColor;
-  border-right: 0.7rem solid transparent;
+  border-top: 0.75rem solid currentColor;
+  border-right: 0.75rem solid transparent;
 }
 
 /*
  * TO THE ROW DIRECTLY ABOVE: the right angle at the box's upper left that the first arrow had, its
  * shaft run up across the gap until its head meets that row. The span is one box with two borders,
  * so the corner between them is a real curve: its bottom border leaves the box level with the meta
- * line, where the eye already is, and its left border is the shaft, 1.2rem out from the box (see
+ * line, where the eye already is, and its left border is the shaft, 1.85rem out from the box (see
  * `REPLY_SHAFT_REM`). Its top is inside the head, so the shaft's square end is under it.
  *
  * Where the row above starts further right than the shaft, web/voice.js measures how far
@@ -659,7 +664,7 @@
 #discord-log .reply-jump[data-reply-style="adjacent"] .reply-jump-mark {
   top: calc(0.45rem - var(--reply-rise));
   bottom: calc(100% - 1.35rem);
-  width: calc(1.2rem + var(--reply-stroke) / 2 - var(--reply-shift, 0px));
+  width: calc(1.85rem + var(--reply-stroke) / 2 - var(--reply-shift, 0px));
   border-left: var(--reply-stroke) solid currentColor;
   border-bottom: var(--reply-stroke) solid currentColor;
   border-bottom-left-radius: 0.55rem;
@@ -694,7 +699,7 @@
 #side-cards .reply-jump[data-reply-reach="side"] .reply-jump-mark,
 #discord-log .reply-jump[data-reply-reach="side"] .reply-jump-mark {
   top: calc(-1 * var(--reply-rise));
-  width: calc(1.2rem + var(--reply-stroke) / 2);
+  width: calc(1.85rem + var(--reply-stroke) / 2);
 }
 
 #side-log .reply-jump[data-reply-reach="side"] .reply-jump-mark::before,
@@ -715,7 +720,7 @@
 #side-cards .reply-jump[data-reply-reach="side"] .reply-jump-mark::after,
 #discord-log .reply-jump[data-reply-reach="side"] .reply-jump-mark::after {
   left: auto;
-  right: calc(1.2rem - var(--reply-run, 0px));
+  right: calc(1.85rem - var(--reply-run, 0px));
   top: -0.9rem;
   transform: translateY(-50%);
   border-left: 0.6rem solid currentColor;
@@ -748,15 +753,15 @@
  * lower-left corner of a message that has a reply somewhere else, and the way down to it. See the
  * section in web/voice.js for which rows have one.
  *
- * THE ARROWHEAD'S SIZE. The disconnected arrow's head is a right-angled triangle 0.7rem along each
- * side (above), and the disc is 0.7rem across: the same box, so the two ends of one connection
+ * THE ARROWHEAD'S SIZE. The disconnected arrow's head is a right-angled triangle 0.75rem along each
+ * side (above), and the disc is 0.75rem across: the same box, so the two ends of one connection
  * read as a pair, and both grow with the reader's type.
  *
  * CENTRED ON THE CORNER of the row's border box: the button is placed against the row's padding
  * box, and its centre is moved out by the row's one-pixel border (`.messages li`, web/style.css).
  * A quarter of the disc is inside the box, in its padding — 0.6rem at the foot and 0.7rem at the
  * side, where nothing but space is: the text, the controls and the N replies chip all stand inside
- * that padding, and the disc reaches 0.35rem into it. The rest is outside, over the row's corner
+ * that padding, and the disc reaches 0.375rem into it. The rest is outside, over the row's corner
  * border and into the 0.5rem gap under it, which it does not cross.
  *
  * THE BUTTON IS A TARGET ROUND THE DISC, 1.75rem across (28px at the page's type): a disc an
@@ -771,7 +776,7 @@
 #side-log .reply-marker,
 #side-cards .reply-marker,
 #discord-log .reply-marker {
-  --reply-marker-dot: 0.7rem;
+  --reply-marker-dot: 0.75rem;
   --reply-marker-target: 1.75rem;
   position: absolute;
   z-index: 1;
@@ -880,6 +885,173 @@
 #side-cards li.discord-message[data-reply-lift] > .reply-marker,
 #discord-log li.discord-message[data-reply-lift] > .reply-marker {
   bottom: calc(-1px - var(--reply-marker-target) / 2 + 0.7rem);
+}
+
+
+/*
+ * `#3363 vibe-talk-reply-bridges`. CONSECUTIVE REPLIES TO ONE MESSAGE SHARE ONE
+ * BRIDGE: a spine down the gutter, a branch into each reply level with its meta
+ * line, a rounded end at the last branch, and ONE head at the top — meeting the
+ * parent where the run stands directly under it, leaving diagonally where it
+ * doesn't. A column of separate arrows all said the same thing several times,
+ * and worse, each one below the first looked like it answered the reply above
+ * it. Which rows run together is `replyArrowPlaces`'; this is only the drawing.
+ *
+ * EVERY ROW KEEPS ITS OWN BUTTON. The bridge is drawn on the members' existing
+ * arrow buttons, stretched down their own gutters, so a tap, a double tap, the
+ * keyboard and a screen reader all reach each reply's own control exactly as
+ * before, and the name each one carries hasn't changed. Only the first button
+ * draws a head, because only one head stands for the connection; the head is
+ * still its `::after`, so a press on the head is that button's press, and the
+ * rest of the drawing passes presses through to the button under it. The
+ * button grows sideways with its branch for exactly that reason: a desk run
+ * that mixes the owner with anyone else gives the owner's row a branch of
+ * roughly 5rem, and a button left at the gutter's width would leave the
+ * spine beside his row, and half his branch, standing over his margin,
+ * where a press lands on the list and does nothing. Half a rem beyond the
+ * spine is the slack a finger needs, and it can't leave the list, because
+ * the spine itself never comes nearer than 0.9rem to the content's edge.
+ * Nothing else stands in that margin beside the row — the circle keeps its
+ * `z-index: 1`, and the seam and bookmark lines sit above `top: 0` — so the
+ * hover and focus rectangle simply grows with the target, which is honest.
+ *
+ * THE SPINE IS ONE LINE, MEASURED AS ONE. `--reply-branch` is each member's
+ * distance from the run's one spine to its own box (`measureReplyArrows`), so
+ * a desk run mixing speakers — the owner's box well right of the agent's —
+ * gets longer branches rather than a spine that steps sideways at every row.
+ * The default is the phone's one inset, which is also what a run of one
+ * speaker measures to. `--reply-rise` is the room above each row, so a day's
+ * rule or a bookmark between members doesn't leave the spine short. Heights
+ * are the rows' own: a fold opening or closing moves a row's foot and its
+ * segment follows, with no script involved (R12 — nothing here moves a row;
+ * the gutter was already the arrow's).
+ */
+#side-log .reply-jump[data-reply-run],
+#side-cards .reply-jump[data-reply-run],
+#discord-log .reply-jump[data-reply-run] {
+  --reply-rise: calc(0.5rem + 1px);
+  --reply-spine: var(--reply-branch, 1.85rem);
+  top: 0;
+  bottom: 0;
+  /* At least the gutter, and always covering this row's own spine and branch:
+     `--reply-spine` already lives here and updates when the measuring pass
+     writes `--reply-branch`, so the target follows the drawing with it. */
+  width: max(var(--reply-gutter), calc(var(--reply-spine) + 0.5rem));
+  height: auto;
+}
+
+/* A disconnected spine runs nearer the boxes, because its head leaves it
+   diagonally and needs the rest of the gutter (`REPLY_BRIDGE_REM`). */
+#side-log .reply-jump[data-reply-run][data-reply-style="disconnected"],
+#side-cards .reply-jump[data-reply-run][data-reply-style="disconnected"],
+#discord-log .reply-jump[data-reply-run][data-reply-style="disconnected"] {
+  --reply-spine: var(--reply-branch, 1.6rem);
+}
+
+#side-log .reply-jump[data-reply-run] .reply-jump-mark,
+#side-cards .reply-jump[data-reply-run] .reply-jump-mark,
+#discord-log .reply-jump[data-reply-run] .reply-jump-mark {
+  --reply-branch-top: calc(var(--reply-rise) + 1.35rem - var(--reply-stroke));
+  top: calc(-1 * var(--reply-rise));
+  bottom: -1px;
+  width: calc(var(--reply-spine) + var(--reply-stroke) / 2);
+  height: auto;
+  border-left: var(--reply-stroke) solid currentColor;
+  border-bottom: none;
+  border-bottom-left-radius: 0;
+  background: linear-gradient(currentColor, currentColor) no-repeat 0 var(--reply-branch-top) / 100% var(--reply-stroke);
+}
+
+/* Only the first row carries the head, and the turn or diagonal that leads
+   to it. A middle or last segment is a spine and a branch, nothing else. */
+#side-log .reply-jump[data-reply-run="middle"] .reply-jump-mark::before,
+#side-cards .reply-jump[data-reply-run="middle"] .reply-jump-mark::before,
+#discord-log .reply-jump[data-reply-run="middle"] .reply-jump-mark::before,
+#side-log .reply-jump[data-reply-run="middle"] .reply-jump-mark::after,
+#side-cards .reply-jump[data-reply-run="middle"] .reply-jump-mark::after,
+#discord-log .reply-jump[data-reply-run="middle"] .reply-jump-mark::after,
+#side-log .reply-jump[data-reply-run="last"] .reply-jump-mark::before,
+#side-cards .reply-jump[data-reply-run="last"] .reply-jump-mark::before,
+#discord-log .reply-jump[data-reply-run="last"] .reply-jump-mark::before,
+#side-log .reply-jump[data-reply-run="last"] .reply-jump-mark::after,
+#side-cards .reply-jump[data-reply-run="last"] .reply-jump-mark::after,
+#discord-log .reply-jump[data-reply-run="last"] .reply-jump-mark::after {
+  content: none;
+}
+
+/* The last branch rounds the spine into the box, as a gathered bridge's last
+   part does. The radius keeps to half a short branch, which is what an
+   adjacent spine moved under an inset parent's foot can leave. */
+#side-log .reply-jump[data-reply-run="last"] .reply-jump-mark,
+#side-cards .reply-jump[data-reply-run="last"] .reply-jump-mark,
+#discord-log .reply-jump[data-reply-run="last"] .reply-jump-mark {
+  bottom: auto;
+  height: calc(var(--reply-rise) + 1.35rem);
+  border-bottom: var(--reply-stroke) solid currentColor;
+  border-bottom-left-radius: min(0.55rem, calc(var(--reply-spine) / 2));
+  background: none;
+}
+
+/* The first row under its parent keeps the adjacent arrow's own top, its head
+   included, and simply carries the spine on down past its branch. Where the
+   head turns to the parent's side, the turn and the head — raised beside a
+   circle, above — are the singleton's too, with the head placed from the
+   run's spine rather than from a shaft of this row's own. */
+#side-log .reply-jump[data-reply-run="first"][data-reply-style="adjacent"] .reply-jump-mark,
+#side-cards .reply-jump[data-reply-run="first"][data-reply-style="adjacent"] .reply-jump-mark,
+#discord-log .reply-jump[data-reply-run="first"][data-reply-style="adjacent"] .reply-jump-mark {
+  --reply-branch-top: calc(var(--reply-rise) + 0.9rem - var(--reply-stroke));
+  top: calc(0.45rem - var(--reply-rise));
+}
+
+#side-log .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark,
+#side-cards .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark,
+#discord-log .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark {
+  --reply-branch-top: calc(var(--reply-rise) + 1.35rem - var(--reply-stroke));
+  top: calc(-1 * var(--reply-rise));
+}
+
+#side-log .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark::after,
+#side-cards .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark::after,
+#discord-log .reply-jump[data-reply-run="first"][data-reply-reach="side"] .reply-jump-mark::after {
+  right: calc(var(--reply-spine) - var(--reply-run, 0px));
+}
+
+/* The first row of a disconnected bridge: the spine starts at its branch,
+   and the one head leaves that corner at forty-five degrees, clear of the
+   row above, which isn't what these replies answer (`#214 reply-arrow`).
+   The diagonal is a bar turned about the spine's top and the head is the
+   disconnected singleton's triangle, its point on the diagonal's axis. */
+#side-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark,
+#side-cards .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark,
+#discord-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark {
+  --reply-branch-top: 0px;
+  top: calc(1.35rem - var(--reply-stroke));
+}
+
+#side-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::before,
+#side-cards .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::before,
+#discord-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::before {
+  content: "";
+  left: calc(var(--reply-stroke) / 2 - 1rem);
+  right: auto;
+  top: 0;
+  bottom: auto;
+  width: 1rem;
+  height: var(--reply-stroke);
+  border-radius: var(--reply-stroke);
+  background: currentColor;
+  transform-origin: 100% 50%;
+  transform: rotate(45deg);
+}
+
+#side-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::after,
+#side-cards .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::after,
+#discord-log .reply-jump[data-reply-run="first"][data-reply-style="disconnected"] .reply-jump-mark::after {
+  top: calc(var(--reply-stroke) / 2 - 0.85rem);
+  left: calc(var(--reply-stroke) / 2 - 0.85rem);
+  border-top: 0.75rem solid currentColor;
+  border-right: 0.75rem solid transparent;
 }
 
 /*
