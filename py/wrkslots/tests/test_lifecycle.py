@@ -1737,6 +1737,20 @@ def control_directory(project: Path) -> Path:
     return slots.parent if config.get("layout", "nested") == "flat" else slots
 
 
+def age_heartbeat(project: Path, slot: str, seconds: int = 10) -> None:
+    """Age through production state, since heartbeats carry whole seconds."""
+    from datetime import datetime, timedelta, timezone
+    config = wrkslots._load_config(str(project), "testhost")
+    state = wrkslots._load_active(config)
+    record = wrkslots._find_record(state, slot)
+    wrkslots._write_active_state(
+        config,
+        wrkslots._replace_record(state, replace(
+            record, heartbeat_at=(datetime.now(timezone.utc)
+                                  - timedelta(seconds=seconds)).isoformat(timespec="seconds"))),
+        action="test-slot-rewritten", slot=slot)
+
+
 def create_journal_path(
     project: Path, slot: str = "slot01", machine: str = "testhost"
 ) -> Path:

@@ -20,6 +20,7 @@ import pytest
 
 from wrkslots import cli as wrkslots
 from wrkslots.tests.test_lifecycle import (
+    age_heartbeat,
     allow_test_host_for_absent_validate_recovery,
     command,
     create,
@@ -64,6 +65,7 @@ def _half_applied_project(
     project, repository, _remote = make_project(tmp_path)
     caller = create(project, slot="caller", agent="worker-a", branch="worker/task")
     assert caller.returncode == 0, caller.stderr
+    age_heartbeat(project, "caller")
     made = create(
         project, slot="gone", agent="validate-a", branch=None, slot_type="validate"
     )
