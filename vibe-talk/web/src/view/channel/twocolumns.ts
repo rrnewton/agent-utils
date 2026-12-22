@@ -489,6 +489,15 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * Reply comes back to the layout as it was.
    */
   function renderColumns(): void {
+    // From the left column, whichever column asked, as `setLayout` does
+    // (`#3359 vibe-talk-mode-popup`). Everything under here reads the left
+    // column's selection and changes its view — `moveLayout`, entering and
+    // leaving each layout — and a key under Settings now knows its column,
+    // so the key closing Settings after a resize can be the right one's.
+    // In that column narrowing put All into the hidden right list and left
+    // Main standing, while widening from the list read the thread held on
+    // the right as the left column's and selected it again.
+    if (deps.columnSide()) return deps.inColumn(deps.mainColumn(), () => renderColumns());
     if (deps.screen() !== "main") return;
     renderColumnToggle();
     const screen = deps.leftEl("screen-main");

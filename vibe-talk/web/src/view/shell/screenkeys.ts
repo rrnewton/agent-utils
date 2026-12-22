@@ -15,7 +15,7 @@ export interface KeyPlace<Pane> {
 
 export interface ScreenKeysDependencies<Pane> {
   /** Which screen is up, the screen Help returns to, and setting where it returns. */
-  readonly screens: Pick<Screens, "screen" | "helpReturn" | "setHelpReturn" | "view">;
+  readonly screens: Pick<Screens, "screen" | "beforeSettings" | "helpReturn" | "setHelpReturn" | "view">;
   /** Show the screen `name`. */
   showScreen(name: string): void;
   /** Leave Settings or Help, as their Back button does. */
@@ -183,9 +183,14 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     // Asked before Settings is left, since a chord that finds no visible list shouldn't close
     // Settings on its way to nothing — and off the main screen any list that will be in
     // sight on return counts, so a plain list and a right thread both answer. The call's
-    // view keeps its own search, as before.
+    // view keeps its own search, as before. Settings or Help over sign-in
+    // goes back to sign-in, though, whatever list the layout names behind
+    // it — the same check the view chords make — so the chord leaves either
+    // screen standing there rather than closing it on the way to nothing.
+    const covering = screens.screen() === "settings" || screens.screen() === "help";
+    if (covering && screens.beforeSettings() !== "main") return false;
     if (screens.view() === "discord" && !deps.searchInSight()) return false;
-    if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
+    if (covering) deps.closeSettings();
     if (screens.screen() !== "main") return false;
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     const field = deps.byId("search-field") as HTMLInputElement;
