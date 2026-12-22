@@ -49,6 +49,7 @@ WRKSLOTS = PACKAGE_ROOT / "__main__.py"
 COMPATIBILITY_COMMAND = PY_ROOT / "wrkslots.py"
 sys.path.insert(0, str(PY_ROOT))
 from wrkslots import cli as wrkslots  # noqa: E402
+from wrkslots import privexec  # noqa: E402
 from wrkslots import slotimage  # noqa: E402
 from wrkslots import yamlconfig  # noqa: E402
 
@@ -1202,6 +1203,64 @@ def _require_root_mounts() -> None:
         )
 
 """The opt-in a fixture needs before these helpers create an image-backed project."""
+
+
+def _require_root_owned_exclusion_guard(coverage: str) -> None:
+    """Skip by name a case whose guard only host root can own (#2685).
+
+    Most exclusion cases run as mapped namespace root, but a case that
+    attacks the sealed guard as the operator needs two real uids: host
+    root owning the mode-000 guard in its sticky root, and the operator
+    refused by that ownership. The namespace shards map only the
+    operator (``--map-root-user``), so there the attacker is the guard's
+    owner and its chmod, rename, and reopen all succeed; a fake root
+    runner would prove nothing about the kernel boundary either. The
+    guard's no-new-privs backstop also neuters ``newuidmap``, so the
+    session can't build a two-uid namespace for itself.
+
+    Asking the policy with ``record=False`` writes no canary entry. In an
+    admitted gate, where the guard is off for now, and with the owner's
+    ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in, the policy doesn't refuse and
+    the case runs exactly as it did before the guard existed.
+    """
+
+    refused = privexec.refusal(
+        ["/usr/bin/sudo", "-n", "-u", "root", "--", "/usr/bin/id", "-u"],
+        "cli._run_root_owned_command",
+        record=False,
+    )
+    if refused is not None:
+        pytest.skip(
+            f"{coverage} coverage lost: the case needs a guard host root "
+            "owns and the operator doesn't, and the sudo guard (#2685 "
+            "wrkslots-tests-reach-real-sudo) is on in this session; it "
+            "still runs in an admitted gate and with "
+            "WRKSLOTS_ALLOW_ROOT_TESTS=1"
+        )
+
+
+def test_root_owned_exclusion_guard_skips_only_while_the_sudo_guard_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The skip above must not eat gate coverage: it fires only while the
+    # policy actually refuses, names the coverage it loses, and leaves no
+    # canary entry behind.
+    canary = tmp_path / "canary.jsonl"
+    monkeypatch.setenv(privexec.NO_SUDO_ENV, "1")
+    monkeypatch.delenv(privexec.ALLOW_ENV, raising=False)
+    monkeypatch.setenv(privexec.CANARY_ENV, str(canary))
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _require_root_owned_exclusion_guard("late same-uid checkout-entry")
+    assert "late same-uid checkout-entry coverage lost" in str(skipped.value)
+    assert not canary.exists()
+
+    # The owner's opt-in runs the case, and so does an admitted gate,
+    # whose session guard removes the marker (sudo_guard.py).
+    monkeypatch.setenv(privexec.ALLOW_ENV, "1")
+    _require_root_owned_exclusion_guard("late same-uid checkout-entry")
+    monkeypatch.delenv(privexec.ALLOW_ENV)
+    monkeypatch.delenv(privexec.NO_SUDO_ENV)
+    _require_root_owned_exclusion_guard("late same-uid checkout-entry")
 
 
 def _refuse_unrequested_image_fixture(project: Path) -> None:
@@ -3529,7 +3588,6 @@ def test_result_recorded_frozen_checkout_still_refuses_direct_recovery(
     assert checkout.is_dir()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize(
     "boundary",
     (
@@ -3549,8 +3607,12 @@ def test_result_recorded_frozen_removal_resumes_from_its_journal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
     boundary: str,
 ) -> None:
+    # The censuses are stubbed and the coordinator is this process, so no
+    # boundary needs host-visible processes. The root-owned exclusion runs
+    # as mapped namespace root instead of real sudo (#2685).
     if boundary.startswith("after-ownerless-validate-"):
         # Only the ownerless-validate boundaries reach the exclusion (#2465).
         require_host_temp_exclusion_view(tmp_path)
@@ -3558,6 +3620,11 @@ def test_result_recorded_frozen_removal_resumes_from_its_journal(
     checkout, record, frozen, target_sha = prepare_result_recorded_frozen_checkout(
         project, repository, monkeypatch=monkeypatch, name="resume"
     )
+    if boundary.startswith("after-ownerless-validate-"):
+        # After prepare_*, which points the exclusion roots at /tmp. The
+        # tampered case refuses on its verdict before any exclusion, so it
+        # doesn't gain a root it never uses.
+        install_validation_exclusion_fixture(project, monkeypatch, request)
     tampered = boundary == "tampered-result-before-resume"
     stop_at = "after-ownerless-validate-journal" if tampered else boundary
 
@@ -6283,6 +6350,10 @@ def test_frozen_validate_excludes_late_same_uid_checkout_entry(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # The attacker below is the operator itself, and the assertions are
+    # the kernel's answers to a non-owner, so this case can't follow its
+    # neighbours into the namespace partition.
+    _require_root_owned_exclusion_guard("late same-uid checkout-entry")
     project, repository, _remote = make_project(tmp_path)
     commit_validation_removal_schema(repository, schema_version=3)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
@@ -62101,15 +62172,20 @@ def test_release_frozen_incomplete_dry_run_changes_nothing(
     assert not (control_directory(project) / "wrkslots-salvage").exists()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize("unpushed", (False, True))
 def test_release_frozen_incomplete_removes_after_salvage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], unpushed: bool,
+    capsys: pytest.CaptureFixture[str], request: pytest.FixtureRequest, unpushed: bool,
 ) -> None:
+    # The censuses are stubbed and the coordinator is this process, so
+    # nothing here needs host-visible processes. The journaled removal's
+    # root-owned exclusion runs as mapped namespace root through the
+    # fixture, instead of reaching real sudo on the host (#2685).
+    require_host_temp_exclusion_view(tmp_path)
     project, source, checkout, record, _sidecar = prepare_current_incomplete_frozen_checkout(
         tmp_path, monkeypatch, unpushed_target=unpushed
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     target = git(checkout, "rev-parse", "HEAD").stdout.strip()
     reason = "the result was lost to a fixed parser defect"
     assert run_frozen_release(project, source, checkout, record, "--yes", reason=reason) == 0
@@ -62125,10 +62201,24 @@ def test_release_frozen_incomplete_removes_after_salvage(
     if unpushed:
         salvage = release["salvage"]
         assert isinstance(salvage, list) and isinstance(salvage[0], dict)
+        assert salvage[0]["commit"] == target
         bundle = Path(salvage[0]["bundle"])
         assert bundle.is_file() and Path(salvage[0]["receipt"]).is_file()
+        # Restore onto the remote, not the source: the source already
+        # holds this local-only target, so a bundle of the wrong HEAD
+        # would still pass the check below. The remote holds the
+        # target's parent, which also covers a thin bundle's
+        # prerequisites.
         restored = tmp_path / "restored.git"
-        subprocess.run(["git", "clone", "--bare", str(source), str(restored)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(tmp_path / "remote.git"), str(restored)], check=True, capture_output=True)
+        assert subprocess.run(
+            ["git", "--git-dir", str(restored), "cat-file", "-t", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip() == "commit"
+        assert subprocess.run(
+            ["git", "--git-dir", str(restored), "cat-file", "-t", target],
+            capture_output=True,
+        ).returncode != 0
         subprocess.run(["git", "--git-dir", str(restored), "fetch", str(bundle), "refs/heads/wrkslots-salvage/*:refs/heads/wrkslots-salvage/*"], check=True, capture_output=True)
         assert subprocess.run(
             ["git", "--git-dir", str(restored), "cat-file", "-t", target],
@@ -62186,14 +62276,21 @@ def test_release_frozen_incomplete_refusals_preserve_checkout(
     assert not wrkslots._journal_path(wrkslots._load_config(str(project), "testhost")).exists()
 
 
-@pytest.mark.ordinary_environment
 def test_release_frozen_incomplete_with_submodules_on_their_remotes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
     # Submodule HEADs held by their own remote-tracking refs need no bundle.
+    # The censuses and record parser are stubbed, so the release's only
+    # privilege is the root-owned exclusion guard: this runs in the
+    # namespace partition, where mapped root supplies it, rather than
+    # reaching real sudo on the host (#2685).
     project, source, checkout, record, _sidecar = prepare_current_incomplete_frozen_checkout(
         tmp_path, monkeypatch, nested=True
     )
+    # After prepare_*, which points the exclusion roots at /tmp, and before
+    # the dry run: the fixture replaces that with its trusted 01777 root.
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     assert run_frozen_release(project, source, checkout, record) == 0
     plan = json.loads(capsys.readouterr().out)
     assert [(row["repository"], row["on_remote"]) for row in plan["repositories"]] == [
