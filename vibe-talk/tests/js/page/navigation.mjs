@@ -3609,6 +3609,18 @@ test("`#3359 vibe-talk-mode-popup` x `#277`: Escape in the right column does tha
   assert.equal(layoutOf(page), "two", "Transcripts took two columns away");
   assert.deepStrictEqual(sideIds(page), ["201", "202"], "Transcripts changed the right column's thread");
   assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "transcripts" });
+  // The render that finds it: a poll rendering the right column read
+  // Transcripts globally and hid `side-log` through the column-scoped
+  // lookup, and nothing unhid it, so the blank thread outlasted the view.
+  // The rows were always there, which is why this asks after `hidden`.
+  const reads = page.timelineCalls.length;
+  assert.ok(page.expireTimers(DISCORD_POLL_MS) > 0, "fixture: no poll was armed beside Transcripts");
+  await page.settle();
+  await page.settle();
+  assert.ok(page.timelineCalls.length > reads, "fixture: the poll read nothing");
+  assert.equal(page.el("transcripts-view").hidden, false, "the poll closed Transcripts");
+  assert.equal(page.el("side-log").hidden, false, "a side poll blanked its log under Transcripts on the left");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "the poll changed the right column's thread");
   await press(page, page.el("side-scroll"), "Escape");
   await page.settle();
   assert.ok(cardsUp(page), "Escape in the right column didn't close its thread");
@@ -3618,6 +3630,8 @@ test("`#3359 vibe-talk-mode-popup` x `#277`: Escape in the right column does tha
   await openerOf(page.el("side-cards").children.find((li) => li.hasAttribute("data-card"))).click();
   await page.settle();
   assert.equal(cardsUp(page), false, "fixture: the card didn't reopen a thread on the right");
+  assert.equal(page.el("side-log").hidden, false, "reopening the right thread blanked its log under Transcripts");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "the reopened thread holds other rows");
   page.el("side-compose-text").value = "";
   await press(page, page.el("side-compose-text"), "Escape");
   await page.settle();

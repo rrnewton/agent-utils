@@ -34,7 +34,7 @@ function fakeDeps(log, overrides = {}) {
     inColumn: (_column, act) => act(), inSide: () => false, activeColumn: () => main,
     shownChannelList: () => el, floatingClearance: () => 0, channelContextKey: () => "ctx",
     selectionView: () => "main", pinsOnly: () => false, threadListShown: () => false,
-    sideColumnUp: () => false, threadListOnScreen: () => false,
+    sideColumnUp: () => false, threadListOnScreen: () => false, threadListInSight: () => false,
     rowShown: () => true, idsOf: () => ["m1"], shownRowFor: (row) => row, rowTimeTabStop: () => {},
     readerActed: () => log.push("readerActed"), putOutLanding: () => {}, noteLinkedSelection: () => {},
     focusLost: () => true, replyLandingGapPx: () => 8, replyDocked: () => false, replyPane: () => null,

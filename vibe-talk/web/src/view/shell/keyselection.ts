@@ -53,9 +53,12 @@ export interface KeySelectionDependencies<Pane extends KeyPane> {
   /** The pane the keys moved last, and handing them another. */
   lastPane(): Pane;
   takeLastPane(pane: Pane): void;
-  /** Whether the thread list covers the left column, and whether the right column is drawn. */
+  /** Whether the thread list is the layout, whether the reader can see it (Transcripts covers it, `#3359`), and whether the right column is drawn. */
   threadListOnScreen(): boolean;
+  threadListInSight(): boolean;
   sideColumnUp(): boolean;
+  /** Whether Transcripts stands in the left column (`#3359`). */
+  transcriptsOpen(): boolean;
   /** Whether a reply is open in the stream, and the pane of its list (`#410 inline-reply-editor`). */
   replyDocked(): boolean;
   replyPane(): Pane;
@@ -194,23 +197,40 @@ export function createKeySelection<Pane extends KeyPane>(deps: KeySelectionDepen
   /** Panes the reader's pointer just acted in, for `keepSelection` (`notePointerAct`). */
   const actedPanes = new Set<Pane>();
 
+  /**
+   * Whether `pane` is a list the keys can reach. The left column behind the thread list in sight
+   * takes no keys, since the cards are the list on screen; nor does the right column while it is not
+   * drawn, as when a card has just opened its thread (`#281 view-keys`). Transcripts over the list
+   * turns both round (`#3359`): it covers the cards whole and brings the left column back, so that
+   * column's scroller is the one in sight and the cards take nothing, however they are asked for.
+   */
+  function paneTakesKeys(pane: Pane): boolean {
+    if (pane === deps.channelPane()) return !deps.threadListInSight();
+    return deps.sideColumnUp() && !(deps.threadListOnScreen() && !deps.threadListInSight());
+  }
+
   function paneFor(node: unknown): Pane | null {
-    const channel = deps.channelPane();
     const side = deps.sidePane();
     for (const pane of deps.keyPanes()) {
-      // The left column behind the thread list takes no keys: the cards are the list on screen; nor does
-      // the right column while it is not drawn, as when a card has just opened its thread. `#281 view-keys`.
-      if (pane === channel ? deps.threadListOnScreen() : !deps.sideColumnUp()) continue;
+      if (!paneTakesKeys(pane)) continue;
       if (node && nodeWithin(pane.scroller(), node)) return pane;
       // `#298 thread-card-header`. The right column's heading, and the card at the top of its thread in
       // it, are that column's: a key pressed there acts there, whichever column the keys moved last.
       if (pane === side && node && nodeWithin(deps.leftById("side-heading"), node)) return pane;
     }
     // `#410 inline-reply-editor`. A reply open in the stream is its list's: Escape out of its box goes to
-    // that list, and the page keys there move it.
-    if (deps.replyDocked() && node && nodeWithin(deps.leftById("reply-compose"), node)) return deps.replyPane();
-    if (deps.lastPane().list() !== null) return deps.lastPane();
-    return deps.keyPanes().find((pane) => pane.list() !== null) || null;
+    // that list, and the page keys there move it. Not a reply among cards Transcripts covers, whose
+    // list the keys cannot reach either.
+    if (deps.replyDocked() && paneTakesKeys(deps.replyPane()) && node && nodeWithin(deps.leftById("reply-compose"), node)) return deps.replyPane();
+    // Transcripts has the left column, so a key from nowhere in particular is that view's
+    // (`#3359`): opening a day leaves the focus on the body, and in two columns the pane used
+    // last would otherwise take PgUp to the thread beside the day the reader just opened. A key
+    // from the right column itself was answered above, so that column keeps its own.
+    if (deps.transcriptsOpen()) return deps.channelPane();
+    // The pane used last, then the first with a list — each only while the keys can reach it, or a
+    // key with the focus on the body would fall through to the covered cards (`#3359`).
+    if (deps.lastPane().list() !== null && paneTakesKeys(deps.lastPane())) return deps.lastPane();
+    return deps.keyPanes().find((pane) => pane.list() !== null && paneTakesKeys(pane)) || null;
   }
 
   function paneRows(pane: Pane): HTMLElement[] {
@@ -423,7 +443,9 @@ export function createKeySelection<Pane extends KeyPane>(deps: KeySelectionDepen
         setMark(pane, row, true);
         row.setAttribute("tabindex", "0");
         deps.rowTimeTabStop(row, true);
-        if (had || (lost && pane === active)) row.focus({ preventScroll: true });
+        // Its selection is kept either way; the focus only where the keys can reach the pane, or a
+        // live redraw of cards Transcripts covers would hand it to a row nobody can see (`#3359`).
+        if ((had || (lost && pane === active)) && paneTakesKeys(pane)) row.focus({ preventScroll: true });
       }
       // The new row of the selected message is lit, the old one having gone with the redraw. A selection
       // handed on here was nobody's choice, and scrolls nothing (`#1144`: only an explicit keyboard

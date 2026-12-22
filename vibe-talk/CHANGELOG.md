@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.2 — 2026-12-22
+
+Transcripts covers what it stands over for the keys as well as the eye. Its cover of the thread list was paint alone, so PgUp, Home and End moved or selected unseen cards, `a` changed a kept choice nobody could see, and Ctrl+S either took the list down underneath the view or sent the focus to the covered box at the cards' foot, depending on Main channel; the view has the channel's box at its foot in both settings now, and closing it finds the list, its place and its focus where they were. A poll or a reopen in the right column no longer blanks that column's thread while Transcripts stands on the left, closing a day leaves the keys on the view in sight rather than the body, and a lit card nobody can see doesn't take the first Escape. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.1 — 2026-12-22
 
 Escape acts in the column holding the keys while Transcripts stands on the left, so the right column's reply, thread or empty box gets its own Back instead of closing a view the reader isn't looking at; the browser's Back has no column and still takes Transcripts from anywhere. An open transcript day is a level of its own, as each open document is, so Back, Escape and the place key find the index first. Transcripts over the thread list is painted over the cards too, where the button used to name a view the list still covered. (#3359 vibe-talk-mode-popup)

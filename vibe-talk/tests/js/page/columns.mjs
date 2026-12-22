@@ -2756,7 +2756,7 @@ test("`#298 thread-card-header`: every way into a thread on the right puts its c
 });
 
 test("`#284 redraw-keeps-pane`: in two columns, with the focus lost while the reader is in the right column, a redraw of Main leaves the keys there — Esc still closes the right column's thread — and a redraw of the right column gives its own row the focus back", async () => {
-  const FIX = "        if (had || (lost && pane === active)) row.focus({ preventScroll: true });\n";
+  const FIX = "        if ((had || (lost && pane === active)) && paneTakesKeys(pane)) row.focus({ preventScroll: true });\n";
   const run = async (script, redraw) => {
     const { page, server, data } = await twoColumnServer(null, script);
     const [first] = data.threads;
