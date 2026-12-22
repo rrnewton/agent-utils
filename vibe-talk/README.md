@@ -9037,7 +9037,7 @@ beside the box while the box keeps the focus and the draft, unless the draft is 
 when they page the draft. Every control in Settings keeps its value the moment it changes, so leaving
 Settings, with Back or Esc, is all that saving needs. A key that types a character (`/`, `,`) never
 acts while you are typing in a field, and nothing acts while an input method is composing a word.
-Ctrl+/ (Cmd+/) does: it is the way to the search from wherever you are.
+Ctrl+/ (Cmd+/) does, wherever the channel's bar can show: it is the way to the search from whatever holds the focus there.
 
 `#344 search-shortcut`. The owner: "want reliable cmd-/ for search ... Sometimes just pressing '/'
 doesn't work ... prefer it to just be Cmd-/. Currently that pops open help ... map it to Cmd-? (i.e.
@@ -9119,7 +9119,7 @@ from, so it cannot name a key the page does not answer.
 | `;`, `:`; Ctrl+;, Ctrl+: (Cmd on a Mac) | The long messages, a step a press: expand all, then the unread open and the read folded, then collapse all, and round again; `:` goes the other way. The chords do the same from anywhere, a message box or the search included. See below |
 | `b` | Back to the bookmark, with the message under it selected |
 | `m` | Write to the channel (or the thread you are in); on Reply, the reply; in the call view, to the agent |
-| Ctrl+S (Cmd+S) | The same box from anywhere: typing in the search, on a button, a thread card, Settings, Help or the thread list too. In two columns, the box of the column you are in, or of the one with the selected message; Main's from the thread cards. It never changes the view when the view has a box: in the thread list with **Main channel** on, the box at the foot of the cards. The browser's "Save page" never opens |
+| Ctrl+S (Cmd+S) | The same box, wherever one waits: typing in the search, on a button, a thread card, Settings, Help or the thread list too. In two columns, the box of the column you are in, or of the one with the selected message; Main's from the thread cards. It never changes the view when the view has a box: in the thread list with **Main channel** on, the box at the foot of the cards. The browser's "Save page" never opens |
 | Ctrl+Enter (Cmd+Enter) | In a message box, send; anywhere else, the message box, as Ctrl+S |
 | ↑ in the empty message box | Select the newest message |
 | Alt+↓, Alt+↑ (Option on a Mac) | The next or previous channel |
@@ -9210,7 +9210,7 @@ anywhere, including while you are typing in the search, and leaves Settings or H
 the agent's box starts nothing: a conversation starts only when you send. Ctrl+Enter (Cmd+Enter) does the same when the focus is not in a text box;
 in a message box it sends, as before. Held down from outside a box, it goes to the box and leaves the
 draft there unsent: its repeats arrive in the box, and a repeat never sends. The search keeps `/` and
-the magnifying glass, and Ctrl+/ (Cmd+/) from anywhere since `#344 search-shortcut`; the Help list
+the magnifying glass, and Ctrl+/ (Cmd+/) wherever its bar can show since `#344 search-shortcut`; the Help list
 says where Ctrl+S went.
 
 `#403 composer-key-global`. The owner found Cmd+S "selective" in two columns: it did nothing from
@@ -9220,7 +9220,14 @@ From the thread cards, which have no box, it goes to Main's. With a reply open, 
 thread list is left first, as Settings and Help are, for the view it was chosen from, but only where it has no box of its own:
 `#422 composer-key-stay` states the rule for every view, that the chord never changes the view when the view on screen has a
 box. With **Main channel** on (`#419 threads-view-main-messages`) the main channel's box is the last card, and Ctrl+S goes to
-it (or to a reply open among the cards) and the thread list stays. The chord is
+it (or to a reply open among the cards) and the thread list stays. Where no box waits at all —
+Documents, sign-in or Welcome, or a reply among cards Transcripts covers (`#3359
+vibe-talk-mode-popup`) — the chord decides that before it closes anything and leaves Settings or Help
+standing, Ctrl+Enter keeping its browser default without a screen changed for it. A resize behind either
+screen is judged by the layout closing it will show, as the search judges it: widened, the covered cards
+come back beside Transcripts and the chord writes in their reply, while narrowed beside a day it writes
+at Transcripts' foot, because a pending reply reopens nowhere while no channel is in sight and waits for cards it
+can't be seen among yet. The chord is
 heard at the window before any element's own listener, as the search's is, so nothing on the page
 can keep it from the box or let the browser's Save page open. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the

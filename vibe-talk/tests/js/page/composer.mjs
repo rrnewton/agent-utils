@@ -7,9 +7,9 @@ import assert from "node:assert/strict";
 
 import { BOTTOM_SLACK_PX, CSS_CODE, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, PAGE_IDS, SCRIPT,
   THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, compose, cssBlock, cssBlockIn,
-  cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
+  chooseMode, cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
   inTwoColumns, inlineAnchors, json, keyboardMedia, keyboardSaid, litCards, mainMessagesPage,
-  markupHolds, message, newPage, nodeIn, openReplyOn, pickThread, press, reloadPage, reloadWith,
+  markupHolds, message, nameTranscriptDay, newPage, nodeIn, openReplyOn, pickThread, press, reloadPage, reloadWith,
   reopenedChannel, replyBoxAt,
   replyButton, replyColumnsPage, replyInStream, rowWithId, sentWithoutKey, settingsGroup,
   showDiscord, sideRow, signIn, sourceConstant, startTalking, tallChannel, test, threadBadge,
@@ -1319,6 +1319,148 @@ test("`#422 composer-key-stay`: in Main, All, a thread and two columns, each wit
   const { page: two } = await twoColumnServer();
   await chordFrom(two, two.el("side-scroll"), { metaKey: true }, "Cmd+S in two columns");
   assert.ok(inTwoColumns(two), "Cmd+S left two columns");
+});
+
+test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Help standing where no box waits, and a resize behind either is judged by the layout closing it will show", async () => {
+  // The review's four combinations first, through the reader: Documents
+  // has neither the voice box nor a channel on screen, so both chords
+  // used to close Settings or Help and only then find nothing to write
+  // in. Ctrl+S is still the page's — the Save page never opens — while
+  // Ctrl+Enter stays the browser's, now without a screen changed for it.
+  const docs = newPage();
+  docs.documents = [{ key: "field-notes", title: "Field notes",
+    content: "# Field notes\n\nAlpha.\n\n## Results\n\nBeta.\n", outline: ["Field notes", "Results"] }];
+  await signIn(docs);
+  await showDiscord(docs, [message({ id: "1000000000000000001", content: "one message" })]);
+  await chooseMode(docs, "docs");
+  await docs.settle();
+  let card;
+  for (let tries = 0; tries < 10 && !card; tries += 1) {
+    await docs.settle();
+    card = docs.el("documents-list").querySelectorAll(".doc-card")[0];
+  }
+  assert.ok(card, "fixture: no document card was drawn");
+  await card.click();
+  await docs.settle();
+  assert.equal(docs.el("docs-reader").hidden, false, "fixture: the reader didn't open");
+  const refuse = async (page, screen, what) => {
+    for (const [key, taken] of [["s", false], ["Enter", true]]) {
+      const event = await press(page, page.el(`screen-${screen}`), key, { ctrlKey: true });
+      assert.equal(event.defaulted, taken,
+        `Ctrl+${key === "s" ? "S" : "Enter"} in ${screen} over ${what} ${taken ? "was taken for a box that isn't there" : "was left to the browser"}`);
+      assert.equal(page.screen(), screen, `Ctrl+${key === "s" ? "S" : "Enter"} left ${screen} over ${what} for no box`);
+      assert.equal(focused(page), page.el(`screen-${screen}`),
+        `Ctrl+${key === "s" ? "S" : "Enter"} over ${what} handed the focus to the hidden main screen`);
+    }
+  };
+  await press(docs, docs.el("scroll-area"), ",", { ctrlKey: true });
+  assert.equal(docs.screen(), "settings", "fixture: Ctrl+, didn't open Settings over the reader");
+  await refuse(docs, "settings", "Documents");
+  assert.equal(docs.tab(), "docs", "a refused write chord changed the view behind Settings");
+  await press(docs, docs.el("screen-settings"), ",", { ctrlKey: true });
+  assert.equal(docs.screen(), "main", "fixture: Settings didn't go back to Documents");
+  await press(docs, docs.el("scroll-area"), "?");
+  assert.equal(docs.screen(), "help", "fixture: Help didn't open over Documents");
+  await refuse(docs, "help", "Documents");
+
+  // A reply among the cards Transcripts covers is the same case on the
+  // channel: it's the one box drawn and it can't take the focus, so
+  // neither screen goes for it.
+  const coveredPage = async (waiting = false) => {
+    const { page } = await mainMessagesPage(new Map([[THREADS_MAIN_STORAGE, "on"]]));
+    nameTranscriptDay(page);
+    const lone = page.el("side-cards").children.find((li) => li.getAttribute("data-id") === "200");
+    await replyButton(lone).click();
+    await page.settle();
+    assert.deepStrictEqual(inlineAnchors(page), ["side-cards:200"], "fixture: no reply stands among the cards");
+    if (waiting) {
+      await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+      await page.settle();
+      assert.equal(page.el("screen-main").getAttribute("data-columns"), "list",
+        "fixture: two columns chosen narrow didn't wait as the list");
+    }
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    assert.equal(page.el("transcripts-view").hidden, false, "fixture: Transcripts didn't cover the cards");
+    assert.equal(page.el("channel-composer").hidden, true, "fixture: the covered reply isn't the one box drawn");
+    return page;
+  };
+  const covered = await coveredPage();
+  await press(covered, covered.el("scroll-area"), ",", { ctrlKey: true });
+  await refuse(covered, "settings", "a covered reply");
+  await press(covered, covered.el("screen-settings"), ",", { ctrlKey: true });
+  await press(covered, covered.el("scroll-area"), "?");
+  assert.equal(covered.screen(), "help", "fixture: Help didn't open over Transcripts");
+  await refuse(covered, "help", "a covered reply");
+  assert.deepStrictEqual(inlineAnchors(covered), ["side-cards:200"], "a refused chord put the covered reply down");
+
+  // Widened behind Settings with two columns waiting, the cards come
+  // back beside Transcripts on return, the reply among them: the chord
+  // the narrower window refused writes in that reply.
+  const widened = await coveredPage(true);
+  await press(widened, widened.el("scroll-area"), ",", { ctrlKey: true });
+  await refuse(widened, "settings", "a covered reply in a narrow window");
+  await widened.setDesk(true);
+  const wide = await press(widened, widened.el("screen-settings"), "s", { ctrlKey: true });
+  assert.equal(wide.defaulted, false, "Ctrl+S widened was left to the browser");
+  assert.equal(widened.screen(), "main", "Ctrl+S refused the reply a wider window was about to show");
+  assert.equal(widened.el("screen-main").getAttribute("data-columns"), "two", "the return didn't draw two columns");
+  assert.equal(widened.el("transcripts-view").hidden, false, "writing took Transcripts away");
+  assert.equal(focused(widened), widened.el("reply-text"), "Ctrl+S widened didn't write in the reply that came back");
+
+  // Narrowed beside a day, the other direction. Leaving two columns
+  // puts the reply away pending, and no pending reply reopens while
+  // no channel is in sight, so it waits rather than standing among the covered cards:
+  // the channel's box at Transcripts' foot is there, and refusing on
+  // the return's layout alone would have taken it away. Closing
+  // Transcripts gives the reply its cards back.
+  const twoPage = async () => {
+    const page = newPage(new Map([[THREADS_MAIN_STORAGE, "on"]]), SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    page.messages = data.messages;
+    nameTranscriptDay(page);
+    await signIn(page);
+    await page.settle();
+    await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
+    await page.settle();
+    page.wideDesk = true;
+    await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two", "fixture: two columns didn't come up");
+    await replyButton(rowWithId(page, "200")).click();
+    await page.settle();
+    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"], "fixture: no reply stands in Main");
+    return page;
+  };
+  const narrowed = await twoPage();
+  await chooseMode(narrowed, "transcripts");
+  await narrowed.settle();
+  await press(narrowed, narrowed.el("scroll-area"), ",", { ctrlKey: true });
+  await narrowed.setDesk(false);
+  await press(narrowed, narrowed.el("screen-settings"), "s", { ctrlKey: true });
+  assert.equal(narrowed.screen(), "main", "Ctrl+S stayed in Settings beside a day the window had narrowed");
+  assert.equal(narrowed.el("screen-main").getAttribute("data-columns"), "list", "the return didn't wait as the list");
+  assert.equal(focused(narrowed), narrowed.el("channel-compose-text"),
+    "Ctrl+S narrowed didn't write in the box at Transcripts' foot");
+  assert.deepStrictEqual(inlineAnchors(narrowed), [], "the pending reply reopened among the covered cards");
+  await press(narrowed, narrowed.el("scroll-area"), "Escape");
+  await narrowed.settle();
+  assert.equal(narrowed.el("transcripts-view").hidden, true, "fixture: Escape didn't close Transcripts");
+  assert.deepStrictEqual(inlineAnchors(narrowed), ["side-cards:200"],
+    "closing Transcripts didn't give the waiting reply its cards back");
+
+  // The same hand-off with no Transcripts anywhere: Main behind the
+  // thread list isn't in sight either, so the reply stands among the
+  // cards the reader can see, where `hidden` alone had it answering
+  // from behind the list with the focus in it.
+  const handed = await twoPage();
+  await handed.setDesk(false);
+  await handed.settle();
+  assert.equal(handed.el("screen-main").getAttribute("data-columns"), "list", "fixture: narrowing didn't wait as the list");
+  assert.deepStrictEqual(inlineAnchors(handed), ["side-cards:200"], "the reply reopened in Main behind the thread list");
+  assert.equal(focused(handed), handed.el("reply-text"), "the handed-off reply lost the focus it had");
 });
 
 // --- `#1135 raw-message-page`: the row under the box, and sending raw --------------------------------

@@ -1758,7 +1758,7 @@ const { chooseMajorView, documentsQueryValue, documentsDeepLinkKey } = documents
 
 
 
-// The selector's document-level listeners (putting its popup away before a chord acts):
+// The selector's document-level listeners (putting its popup away on any chord):
 // web/src/view/documents/selector.ts (`createViewSelector`), wired here where they stood.
 documentsSelector.mount();
 
@@ -2271,7 +2271,7 @@ const twoColumns = createTwoColumns({
   reopenedViewsIncludes: (view) => REOPENED_VIEWS.includes(view),
   channelOnScreen: () => channelOnScreen(),
 });
-const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
+const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, replyCoveredOnReturn, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
 
 /**
  * The separator between the two columns, dragged to change their widths: web/src/view/channel's
@@ -4191,6 +4191,7 @@ const keyboard = createKeyboardComposition({
   threadListInSight: () => threadListInSight(),
   channelInSight: () => channelInSight(),
   channelInSightOnReturn: () => channelInSightOnReturn(),
+  replyCoveredOnReturn: () => replyCoveredOnReturn(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   shownRowFor: (row) => shownRowFor(row),
@@ -5495,6 +5496,11 @@ function closeTranscripts() {
   placeMainCard();
   inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
   drawSelection();
+  // `#3359`: a reply that waited rather than reopen among the covered
+  // cards (`reopenPendingReply`) gets its list back here. No redraw was
+  // owed one — the cards never changed under the view — so closing the
+  // view is the pass that has to ask.
+  reopenPendingReply();
   documentsSelector.sync();
   scheduleBackSync();
 }
@@ -6365,7 +6371,25 @@ const ownReadSwitch = createKeptSwitch({
 const labelsView = mountLabels({
   lookup: (id) => el(id),
   request: (path, options) => /** @type {any} */ (api(path, options)),
-  openLabel: (label) => { showScreen("main"); filterToLabel(label); },
+  // `#3359 vibe-talk-mode-popup`: the jump the comment above promises,
+  // whole. Showing the main screen alone returned the reader to
+  // whatever view Settings stood over and then filtered behind it —
+  // the channel's hidden bar in Documents, Voice standing under a
+  // channel-label query, Transcripts still covering the filtered
+  // list. A label chosen outright isn't a key to refuse, so the
+  // callback leaves Settings as its Back does, enters the channel
+  // through `chooseMajorView` (Transcripts closed, the entry read
+  // made) and only then filters. Where Settings would return
+  // somewhere other than the main screen — sign-in, with a labels
+  // list an earlier visit left drawn — there's no channel to jump
+  // to, and the press stays put rather than showing a main screen
+  // nobody signed in to.
+  openLabel: (label) => {
+    if (screens.beforeSettings() !== "main") return;
+    closeSettings();
+    chooseMajorView("discord");
+    filterToLabel(label);
+  },
   guard: (run) => guardQuietly(run),
 });
 
@@ -7427,6 +7451,7 @@ const replySession = createReplySession({
   shownNode: (node) => shownNode(node),
   sideShowing: () => sideShowing(),
   sideColumnUp: () => sideColumnUp(),
+  channelInSight: () => channelInSight(),
   layoutShown: { columns: () => layoutShown.columns() },
   pinsView: () => pinsView(),
   channelContexts,

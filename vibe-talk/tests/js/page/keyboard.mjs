@@ -4037,7 +4037,7 @@ test("`#3359 vibe-talk-mode-popup`: WELCOME AND DOCUMENTS REFUSE THE CHANNEL'S S
   // The one menu a refused chord still loses, by the selector's own rule
   // rather than the search's: its document-capture listener dismisses the
   // mode popup on any Ctrl or Cmd chord, refused or not, so a chord never
-  // acts underneath an open list. The records name that exception now.
+  // leaves an open list standing. The records name that exception now.
   await page.el("view-switch").click();
   await page.settle();
   assert.equal(page.el("mode-popup").hidden, false, "fixture: the mode popup didn't open in Documents");
@@ -4133,7 +4133,18 @@ test("THE LIST OF KEYS IS THE KEYMAP: every binding's words and meaning, in the 
     // `#344 search-shortcut` gave it ${mod}+/, and the list says where that chord went from Help.
     // `#2107`: the title is its base again; the hover hint adds the words at show time (below).
     assert.equal(page.el("search-toggle").getAttribute("title"), "Search messages", platform);
-    assert.ok(list.includes(`${mod}+/ searches from anywhere`), `${platform}: the list of keys does not say ${mod}+/ searches`);
+    // `#3359`: wherever the bar can show, not anywhere — the list used
+    // to promise Settings and Help without the Documents, sign-in and
+    // covered-list refusals the chord actually makes, and Ctrl+S made
+    // the same promise for a box that isn't always there.
+    assert.ok(list.includes(`${mod}+/ searches from a message box`), `${platform}: the list of keys does not say ${mod}+/ searches`);
+    assert.ok(!list.includes(`${mod}+/ searches from anywhere`), `${platform}: the list still promises the search anywhere`);
+    assert.ok(list.includes("in Documents, or where no list is in sight, it does nothing"),
+      `${platform}: the list doesn't name the search's refusals`);
+    assert.ok(list.includes("The message box, wherever one waits"), `${platform}: the list doesn't name the write chord`);
+    assert.ok(!list.includes("The message box, from anywhere"), `${platform}: the list still promises a box anywhere`);
+    assert.ok(list.includes("there's no box to go to, and it leaves the screen standing"),
+      `${platform}: the list doesn't name the write chord's refusals`);
     assert.ok(list.includes(`${mod}+? is ${mod}+Shift+/; ${mod}+/, which opened this list until now, searches`),
       `${platform}: the list of keys does not say where ${mod}+/ went`);
     assert.ok(list.includes(`${mod}+S, which searched until now, goes to the message box`),

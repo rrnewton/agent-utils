@@ -132,6 +132,8 @@ export interface KeyboardCompositionDependencies<
   channelInSight(): boolean;
   /** Whether it will be, once a resized window's layout is decided on return (`#3359`). */
   channelInSightOnReturn(): boolean;
+  /** Whether an open reply will still stand among covered cards on that return (`#3359`). */
+  replyCoveredOnReturn(): boolean;
   // Selection and rows.
   rowShown(row: HTMLElement): boolean;
   idsOf(row: HTMLElement): string[];
@@ -775,6 +777,7 @@ export function createKeyboardComposition<
     view: () => deps.screens.view(),
     closeSettings: () => deps.closeSettings(),
     replyOnScreen: () => replyOnScreen(),
+    replyCoveredOnReturn: () => deps.replyCoveredOnReturn(),
     channelOnScreen: () => channelOnScreen(),
     threadListOnScreen: () => deps.threadListOnScreen(),
     threadListInSight: () => deps.threadListInSight(),

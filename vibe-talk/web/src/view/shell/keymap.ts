@@ -214,7 +214,9 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       // `#248 composer-key`. Ctrl+S was the search's too, from `#224 keyboard-shortcuts`; it is the
       // message box's now, and the list of keys says so, for a reader whose hands still reach for it.
       does: () => `Search the messages; pressed again, back to what you typed. ${modKeyName()}+/ searches from ` +
-        "anywhere: a message box, Settings, Help, Reply (its draft kept), an open menu, with single keys on or off. " +
+        "a message box, Settings, Help, Reply (its draft kept), an open menu, with single keys on or off — " +
+        "wherever the channel's bar can show. On sign-in or Welcome, in Documents, or where no list is in " +
+        "sight, it does nothing and closes no menu itself; the mode popup still goes, as it does on any chord. " +
         `${modKeyName()}+S, which searched until now, goes to the message box`,
       controls: ["search-toggle"],
       run: (event) => (modHeld(event) ? searchFromAnywhere() : searchFromKeyboard()),
@@ -227,7 +229,9 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       chords: [{ key: "m", mod: true, ctrlMeta: true }, { key: "m", mod: true, alt: true }],
       everywhere: true,
       does: () => `Go to a message by its number: ${modKeyName() === "Cmd" ? "Ctrl+Cmd+M" : "Ctrl+Alt+M"} opens a box ` +
-        "to paste a number, a short reference or a message link into, from anywhere, a message box included. " +
+        "to paste a number, a short reference or a message link into, from anywhere the main screen is up " +
+        "or waits behind Settings or Help, a message box and Documents included; on sign-in or Welcome it " +
+        "does nothing. " +
         "Enter jumps to it, expanded and highlighted as a tapped reference lands, and Back returns. " +
         "The Go to message button on the bar does the same",
       controls: ["goto-message-open"],
@@ -740,12 +744,13 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       // from the box (`keyDispatch.onEverywhereKey`), and a held chord's repeats are refused there too: each is the
       // browser's Save page as well. The box is focused once.
       group: KEYS_WRITING, chords: [{ key: "s", mod: true }], everywhere: true,
-      does: "The message box, from anywhere: typing in the search, on a button, a thread card, Settings, Help or " +
-        "the thread list too. In two columns, the box of the column you are in, or of the one with the selected " +
-        "message; Main's from the thread cards. With a reply open, its box, the one box drawn. It never changes " +
-        "the view when the view has a box: in the Thread list with Main channel on, the box at the foot of the " +
-        "cards; with neither that nor a reply there, back to the view the list was chosen from. " +
-        "Never the Save page of the browser",
+      does: "The message box, wherever one waits: typing in the search, on a button, a thread card, Settings, " +
+        "Help or the thread list too. In two columns, the box of the column you are in, or of the one with the " +
+        "selected message; Main's from the thread cards. With a reply open, its box, the one box drawn. It " +
+        "never changes the view when the view has a box: in the Thread list with Main channel on, the box at " +
+        "the foot of the cards; with neither that nor a reply there, back to the view the list was chosen " +
+        "from. In Documents, on sign-in or Welcome, or with a reply among cards Transcripts covers, there's " +
+        "no box to go to, and it leaves the screen standing. Never the Save page of the browser",
       controls: ["channel-compose-text", "reply-text", "compose-text"],
       repeats: true,
       run: (event) => {

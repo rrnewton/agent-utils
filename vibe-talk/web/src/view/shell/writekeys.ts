@@ -21,6 +21,8 @@ export interface WriteKeysDependencies<Pane, Column> {
   closeSettings(): void;
   /** Whether the reply's box is on screen (`#410 inline-reply-editor`). */
   replyOnScreen(): boolean;
+  /** Whether an open reply will still stand among cards Transcripts covers once the main screen returns (`#3359`). */
+  replyCoveredOnReturn(): boolean;
   /** Whether the list of the channel is the one on screen. */
   channelOnScreen(): boolean;
   /** Whether the thread list is the layout, and whether the reader can see it (Transcripts covers it, `#3359`). */
@@ -107,6 +109,12 @@ export interface WriteKeys {
    * standing. It used to take the list down underneath the view where Main was off, and to send the
    * focus to the covered box at the cards' foot where Main was on. A reply among the covered cards
    * is the one box with nowhere in sight to write, so the key does nothing until Transcripts goes.
+   * Settings and Help over that reply, or over Documents, stay standing for the same reason: the
+   * chord decides whether a box waits on return before it leaves either screen, where it used to
+   * close the screen and only then find no box — Ctrl+Enter changing the screen for a key it still
+   * left to the browser. Documents has neither the voice box nor a channel on screen, and a reply
+   * the return still covers is judged by the layout that return decides (`replyCoveredOnReturn`),
+   * so a resize behind the screen neither strands the chord nor refuses a box about to come back.
    */
   writeFromKeyboard(): boolean;
   /** ↑ in the box of the channel while it is empty: the newest message selected, as a preference of Slack has it. */
@@ -152,11 +160,22 @@ export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, 
   return {
     composeFromKeyboard,
     writeFromKeyboard() {
-      // The search's guard (`#3359`): Settings or Help over sign-in stays
-      // standing, since closing either goes back to no box at all. Ctrl+Enter
-      // comes through here too, and does nothing there for the same reason.
-      if ((deps.screen() === "settings" || deps.screen() === "help") && deps.beforeSettings() !== "main") return false;
-      if (deps.screen() === "settings" || deps.screen() === "help") deps.closeSettings();
+      // Whether a box waits, decided before anything closes (`#3359`).
+      // Settings or Help over sign-in was only the first of these:
+      // Documents has no message box either, and neither does a return
+      // that still leaves a reply among the cards Transcripts covers,
+      // so the chord closed either screen and only then found nothing
+      // to write in. Ctrl+Enter comes through here too, and a refusal
+      // leaves it to the browser without having changed the screen for
+      // it. On the main screen itself there's nothing to close, and
+      // `composeFromKeyboard` refuses those states as it always did;
+      // Voice always has the agent's box, and the channel has its own
+      // in every layout the reply doesn't cover, the thread list with
+      // no box being left for its view below.
+      if (deps.screen() === "settings" || deps.screen() === "help") {
+        if (deps.beforeSettings() !== "main" || deps.view() === "docs" || deps.replyCoveredOnReturn()) return false;
+        deps.closeSettings();
+      }
       // In sight, not merely the layout: a list under Transcripts keeps its level (`#3359`).
       if (deps.threadListInSight() && !threadListHasBox()) deps.threadListBack();
       const held = document.activeElement;

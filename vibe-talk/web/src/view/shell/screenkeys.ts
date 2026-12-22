@@ -119,8 +119,8 @@ export interface ScreenKeys {
    * the back stack stays in step (`#304 back-gesture-in-app`) — once the guards have let it through, since a
    * press the guards refuse shouldn't put Recently dismissed's pop-out down on its way to nothing
    * (`#3359`). The mode popup is the one menu a refused chord still loses, and it isn't the search's
-   * doing: the selector's own listener dismisses its list on any Ctrl or Cmd chord, so no chord acts
-   * underneath it. A reply open in a list stays open: the
+   * doing: the selector's own listener dismisses its list on any Ctrl or Cmd chord, so no chord
+   * leaves it standing. A reply open in a list stays open: the
    * search is over the list it is in. So does a message's details sheet, which is part of its row, not
    * something over the list. Then it is "/" (`searchFromKeyboard`). True wherever it is pressed, on sign-in
    * too, where there is nothing to search: the chord is never the browser's.
@@ -310,7 +310,7 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
       // that won't search, and the chord is still taken, so the browser
       // never gets it. The mode popup goes anyway, because the selector
       // dismisses its own list on any Ctrl or Cmd chord — its rule, and a
-      // chord must never act underneath an open list.
+      // chord must never leave an open list standing over what it did.
       if (searchRefused()) return true;
       for (const name of deps.openMenus()) deps.closeOpenMenu(name);
       openSearch();

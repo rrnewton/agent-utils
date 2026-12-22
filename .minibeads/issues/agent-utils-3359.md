@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-22T11:18:54+00:00
-updated_at: 2026-12-22T15:49:16+00:00
+updated_at: 2026-12-22T16:07:58+00:00
 ---
 
 # Description
@@ -55,8 +55,9 @@ overlay that happened to be up underneath. Direct Back jumps still use
 
 Chords and deep links keep working, and Ctrl+7 (Cmd+7 on a Mac) joins
 them for Transcripts, since Ctrl+6 is reserved for Shell and 8 already
-toggles Discuss. The selector dismisses the popup before a chord acts,
-so a chord never chooses a view underneath an open list. Existing
+toggles Discuss. The selector dismisses the popup on any chord, ahead
+of ordinary dispatch and behind the everywhere chords the window hears
+first, so no chord leaves an open list standing over what it did. Existing
 channel places and `?v=docs` weren't touched, and I deliberately
 didn't invent `?v=transcripts` here: the address still names a channel
 place, so a half-wired link would be overwritten by the next sync.
@@ -126,7 +127,32 @@ outline to a search nobody could see and a bare / opened the hidden bar.
 Go to message asks the same screen question and deliberately not the view
 one, since its box shows in Documents. The mode popup is the one menu a
 refused chord still loses, and the selector's listener rather than the
-search does that, on any Ctrl or Cmd chord. Main's Unread chip
+search does that, on any Ctrl or Cmd chord. The write chords ask the
+same question in their own terms now, since their guard held only the
+return behind a covering screen: Ctrl+S and Ctrl+Enter in Settings or
+Help over Documents closed the screen and only then found no message
+box, Ctrl+Enter changing the screen for a key it still left to the
+browser, and a reply among the cards Transcripts covers was the same
+case on the channel. The chord decides whether a box waits before it
+closes anything, and the covered reply is judged by the layout the
+return decides, as the search is — widened, the cards come back beside
+Transcripts and the chord writes in their reply. Narrowed beside a day
+isn't a refusal either, because leaving two columns puts that reply
+away pending, and a pending reply now reopens nowhere while no
+channel is in sight: `hidden` alone had counted Main behind the thread list and the
+covered cards alike, so the hand-off answered from a list nobody could
+see, where the reply now waits and closing Transcripts gives it its
+cards back. A Settings label isn't a key to refuse at all, and it was
+the one search opener the keyboard census couldn't see: the callback
+showed the main screen and filtered behind whatever view Settings
+stood over, Documents' hidden bar included. The reader chose that
+label outright, so the press jumps whole — Settings left as its Back
+leaves it, the channel entered through `chooseMajorView` with
+Transcripts closed and its entry read made, and only then the filter —
+while a labels list standing over sign-in stays put, there being no
+channel to jump to. The in-app key list says all of this in place of
+"from anywhere", which hadn't been true of the search since Documents
+and never was of a box that isn't there. Main's Unread chip
 belongs to the pass that
 redraws its roots' counts for the same reason: the right thread's jump
 pass can't decide a chip an empty thread would get wrong, but a reply
@@ -213,7 +239,15 @@ toggle semantics were rewritten to the popup contract instead.
   Main's Unread chip up, on its scroll and on the Settings return, its
   jump keeps its count rather than naming a draft standing in the left
   column, and a reply marked Done or put back in that thread decides
-  Main's chip again in both directions.
+  Main's chip again in both directions. Ctrl+S and Ctrl+Enter leave
+  Settings and Help standing over Documents and over a reply among the
+  covered cards, each chord keeping its own default; widened behind
+  Settings they write in the reply coming back, and narrowed beside a
+  day they write at Transcripts' foot while the reply waits in sight of
+  nobody, closing Transcripts giving it back. A Settings label jumps
+  to the filtered channel from the Documents reader, Voice and
+  Transcripts over the list, entry read included, and stays in
+  Settings over sign-in.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.
