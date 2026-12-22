@@ -61,6 +61,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import browser_waits
 import offline_cache_browser as fixture
 from offline_cache_browser import TOKEN, FakeApi, Json, check, handler_for, said
 import page_sources
@@ -268,6 +269,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                                           "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36"),
                               device_scale_factor=2.0, is_mobile=True, has_touch=True)
             context = chromium.launch_persistent_context(profile, **kwargs)
+            browser_waits.hot_host_timeouts(context)
             page = context.pages[0]
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
