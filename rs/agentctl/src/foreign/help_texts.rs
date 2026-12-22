@@ -6,6 +6,14 @@ pub const TOP_HELP: &str = r##"usage: herdr-subagents [-h]
 
 Manage persistent foreign-harness workers.
 
+This is a compatibility surface for workers that already run this way,
+not where new work goes. It still owns the turn-runner worker registry
+and runtime state, keeper, migrate and the internal __runner entry
+included, that agentctl turn-runner records point at. Its down is
+still how a live turn runner stops, when agentctl stop asks for it;
+rerun that stop afterwards, so the record doesn't outlive its runtime.
+Start and manage named agents, headless lanes included, with agentctl.
+
 positional arguments:
   {up,send,read,status,down,inbox,reset,migrate,backend,turn,keeper,mcp}
 
@@ -260,3 +268,24 @@ options:
 /// Usage line(s) of `herdr-subagents keeper --help`.
 pub const KEEPER_USAGE: &str = r##"usage: herdr-subagents keeper [-h] [--interval INTERVAL] [--force]
                               {ensure,retire,status}"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_top_help_points_at_agentctl() {
+        // #3354 agentctl-cli-slice3. This text is verbatim, so the
+        // Python dispatcher carries the same paragraph byte for byte
+        // and its own test holds the words.
+        let flat = TOP_HELP.split_whitespace().collect::<Vec<_>>().join(" ");
+        for exact in [
+            "This is a compatibility surface for workers that already run this way, not where new work goes.",
+            "the turn-runner worker registry and runtime state, keeper, migrate and the internal __runner entry included",
+            "Its down is still how a live turn runner stops, when agentctl stop asks for it",
+            "Start and manage named agents, headless lanes included, with agentctl.",
+        ] {
+            assert!(flat.contains(exact), "top help lacks {exact:?}: {flat}");
+        }
+    }
+}
