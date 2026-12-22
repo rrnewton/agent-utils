@@ -2780,6 +2780,47 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
   session.renderReplyDestination();
   assert.equal(elements["reply-destination"].textContent,
     "Posts in the main channel as a new thread, as a reply to this message.");
+  // `#3359` review: holds nest in the session itself. A nested destination's
+  // ask — and any redraw's — is suppressed while an outer hold stands, the
+  // outermost finally asks whatever happened, and the at-once ask spends the
+  // typing a suppressed layout hand-off left to it. No list here draws the
+  // message, so ready and typing are exactly what the count decides.
+  const wasDocument = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    session.replyState.pending = { id: "m1", typing: true, ready: true };
+    const landed = session.holdingPendingReply(() => {
+      assert.equal(session.replyState.pending.ready, false, "the outer hold left the reply ready");
+      const inner = session.holdingPendingReply(() => {
+        assert.equal(session.reopenPendingReply({ destinationDrawn: true }), false,
+          "a nested destination asked in a place the arrival was only passing through");
+        assert.equal(session.reopenPendingReply(), false, "a redraw asked under a standing hold");
+        return "inner";
+      });
+      assert.equal(inner, "inner");
+      assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: true, ready: false },
+        "releasing the inner hold made the reply ready, or spent its typing");
+      return "outer";
+    });
+    assert.equal(landed, "outer");
+    assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: false, ready: true },
+      "the outermost hold didn't ask, or a later redraw would take the keys");
+    // A throw still asks and leaves no count behind.
+    session.replyState.pending.typing = true;
+    assert.throws(() => session.holdingPendingReply(() => { throw new Error("on the way"); }), /on the way/);
+    assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: false, ready: true });
+    assert.equal(session.reopenPendingReply(), true, "a throw stranded the hold count");
+    // A reply a layout puts away inside the scope waits under the same count,
+    // and one put down inside it isn't revived by the finally.
+    session.replyState.pending = null;
+    session.holdingPendingReply(() => { session.replyState.pending = { id: "m1", typing: true, ready: false }; });
+    assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: false, ready: true });
+    session.holdingPendingReply(() => { session.replyState.pending = null; });
+    assert.equal(session.replyState.pending, null, "the finally revived a reply chosen views put down");
+  } finally {
+    session.replyState.pending = null;
+    globalThis.document = wasDocument;
+  }
   element("reply-text").value = "promoted";
   await session.sendReply();
   assert.deepStrictEqual(queued, [{ channel: "C1", threadId: null, postToMain: true, replyTo: "m1",
@@ -3646,7 +3687,7 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
     endSearchWalk: () => {}, endRepliesWalk: () => {},
     dropReplyArrowTap: () => {}, putRepliesBack: () => {},
     rememberChannelDraft: () => {}, rememberChannelContext: () => {},
-    reopenPendingReply: () => {}, renderMainToggle: () => {}, renderOrderToggle: () => {},
+    reopenPendingReply: () => true, holdingPendingReply: (act) => act(), renderMainToggle: () => {}, renderOrderToggle: () => {},
     placeMainCard: () => {}, renderUnpackToggle: () => {}, renderRepliesSearch: () => {},
     noteLinkedSelection: () => {}, closeOverscroll: () => {}, renderSideFreshness: () => {},
     setTextIfChanged: () => {}, nameSideRegion: () => {},
@@ -5288,8 +5329,7 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
     listBefore: () => ({ layout: "one", columns: null }), columnsFit: () => false,
     restoreBeforeColumns: () => {}, setLayout: () => {}, chooseOneColumn: (place) => log.push(["choose", place]),
     oneColumnBeforeList: () => "back-place", settleFocus: () => log.push("focus"),
-    holdPendingReply: () => log.push("hold-reply"),
-    reopenPendingReply: (options) => log.push(["ask-reply", options]),
+    holdingPendingReply: (act) => { log.push("hold-reply"); try { return act(); } finally { log.push("ask-reply"); } },
     threadSummary: () => null, threadListOnScreen: () => false, cardFlightStart: () => null,
     flyThreadCard: () => {}, leftById: () => ({}),
     postCardShown: () => false, mainFollows: () => false, selectionKey: () => "flat|null",
@@ -5312,14 +5352,11 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
   });
   // Esc on the list in one column: back to the place it was chosen from, focus settled. A
   // waiting reply is held before anything redraws and asked in the destination (`#3359`
-  // review), before the focus settles; navigation's preliminary return keeps it instead.
-  const ask = ["ask-reply", { emptyBoxLetsGo: true, destinationDrawn: true }];
+  // review), before the focus settles. Whether that ask runs is the session's
+  // count to say — a preliminary return inside an arrival nests there, which
+  // the session's own test and the page's arrival test drive for real.
   owner.threadListBack();
-  assert.deepStrictEqual(log, ["hold-reply", ["choose", "back-place"], ask, "focus"]);
-  log.length = 0;
-  owner.threadListBack("keep");
-  assert.deepStrictEqual(log, ["hold-reply", ["choose", "back-place"], "focus"],
-    "a preliminary return asked in a layout navigation was only passing through");
+  assert.deepStrictEqual(log, ["hold-reply", ["choose", "back-place"], "ask-reply", "focus"]);
   // Leaving with no held place: the list goes, toggles redrawn, no place put back.
   log.length = 0;
   owner.leaveThreadList("one");
@@ -5344,7 +5381,7 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
   log.length = 0;
   owner.openThreadFromList("t9", { id: "t9" });
   assert.deepStrictEqual(log, ["hold-reply",
-    ["choose", { view: "thread", thread: "t9", summary: { id: "t9" }, origin: "list" }], ask],
+    ["choose", { view: "thread", thread: "t9", summary: { id: "t9" }, origin: "list" }], "ask-reply"],
     "a card's thread didn't hold the reply through its transition and ask in the thread");
 });
 
@@ -5364,13 +5401,12 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
     noteDeepLinkReaderMove: () => {}, selectedChannelId: () => "c1", columnsShown: () => true,
     threadSummary: () => null, sideThreads: () => held,
     sideMode: () => mode, setSideMode: (next) => { mode = next; }, setSideFromCards: () => {},
-    replyDockedAway: () => false, replyInSide: () => false, putDockedReplyAway: () => log.push("dock-away"),
+    replyDockedAway: () => false, replyDockedInSide: () => false, putDockedReplyAway: () => log.push("dock-away"),
     renderSideMode: () => log.push("side-mode"), inSideColumn: (act) => act(),
     selectionView: () => view, selectionThreadId: () => "t1",
     rowsMissDone: () => false, renderCachedTimeline: () => {},
     changeChannelView: (...args) => { log.push(["change", ...args]); return "opened"; },
-    holdPendingReply: () => log.push("hold-reply"),
-    reopenPendingReply: (options) => log.push(["ask-reply", options]),
+    holdingPendingReply: (act) => { log.push("hold-reply"); try { return act(); } finally { log.push("ask-reply"); } },
     endSearchWalk: () => log.push("end-search"), dropReplyArrowTap: () => {}, putRepliesBack: () => {},
     rememberChannelDraft: () => {}, rememberChannelContext: () => {}, bumpLoadGeneration: () => log.push("bump"),
     clearGathered: () => {}, forgetUnpackReads: () => {}, stopUnpackWatch: () => {},
@@ -5389,7 +5425,7 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
   assert.deepStrictEqual(log.filter((entry) => Array.isArray(entry) && entry[0] === "fly"), [["fly", null]]);
   // The same destination in two columns holds and asks the same way (`#3359` review).
   assert.equal(log[0], "hold-reply", "selecting a side thread redrew before holding the reply");
-  assert.deepStrictEqual(log.at(-1), ["ask-reply", { emptyBoxLetsGo: true, destinationDrawn: true }]);
+  assert.equal(log.at(-1), "ask-reply");
   // A read since answers for nothing yet; one sent after, in full, answers for a later refresh.
   assert.equal(owner.answeredSince(5, "poll"), false);
   owner.columnReadsSent.set("side-col", { context: "ctx", read: 9, full: true });
@@ -5406,7 +5442,7 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
   assert.equal(held.has("c1"), false);
   assert.ok(log.includes("open-cards"), "closing did not show the cards");
   assert.equal(log[0], "hold-reply");
-  assert.deepStrictEqual(log.at(-1), ["ask-reply", { emptyBoxLetsGo: true, destinationDrawn: true }],
+  assert.equal(log.at(-1), "ask-reply",
     "closing a side thread didn't ask in the cards that came back");
 });
 

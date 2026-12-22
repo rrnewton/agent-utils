@@ -38,6 +38,9 @@ export interface ViewKeysDependencies<Column> {
   /** Whether the Transcripts overlay is the view on screen, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
   closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
+  /** Two columns held over Transcripts' close and their own entry together
+   * (`#3359` review); optional for doubles. */
+  holdingPendingReply?<T>(act: () => T): T;
   /** Settle the focus after the view changes. */
   settleFocus(): void;
   /** Whether the read toggle button is hidden. */
@@ -219,14 +222,20 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     // first - as picking the view in the picker does. Without this the
     // chord chose the view underneath and the overlay stayed up, so
     // Cmd-2 in particular appeared to do nothing there.
-    if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
-      // Two columns keep the reply waiting through the close, and
-      // `chooseView` asks once the layout stands — narrow, where it
-      // never moves, included. Every other view the reader chose puts
-      // a waiting reply down (`#3359` review).
-      deps.closeTranscripts(which === "columns" ? "keep" : "down");
-    }
-    deps.chooseView(which);
+    const choose = (): void => {
+      if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
+        // Two columns keep the reply waiting through the close, and the
+        // scope asks once the layout stands — narrow, where it never
+        // moves, included. Every other view the reader chose puts a
+        // waiting reply down (`#3359` review).
+        deps.closeTranscripts(which === "columns" ? "keep" : "down");
+      }
+      deps.chooseView(which);
+    };
+    // One scope over the close and the columns together, as the picker's
+    // is: the close alone held nothing the destination could release.
+    if (which === "columns" && deps.holdingPendingReply) deps.holdingPendingReply(choose);
+    else choose();
     deps.settleFocus();
     return true;
   }
