@@ -62101,15 +62101,20 @@ def test_release_frozen_incomplete_dry_run_changes_nothing(
     assert not (control_directory(project) / "wrkslots-salvage").exists()
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize("unpushed", (False, True))
 def test_release_frozen_incomplete_removes_after_salvage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], unpushed: bool,
+    capsys: pytest.CaptureFixture[str], request: pytest.FixtureRequest, unpushed: bool,
 ) -> None:
+    # The censuses are stubbed and the coordinator is this process, so
+    # nothing here needs host-visible processes. The journaled removal's
+    # root-owned exclusion runs as mapped namespace root through the
+    # fixture, instead of reaching real sudo on the host (#2685).
+    require_host_temp_exclusion_view(tmp_path)
     project, source, checkout, record, _sidecar = prepare_current_incomplete_frozen_checkout(
         tmp_path, monkeypatch, unpushed_target=unpushed
     )
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     target = git(checkout, "rev-parse", "HEAD").stdout.strip()
     reason = "the result was lost to a fixed parser defect"
     assert run_frozen_release(project, source, checkout, record, "--yes", reason=reason) == 0
@@ -62125,10 +62130,24 @@ def test_release_frozen_incomplete_removes_after_salvage(
     if unpushed:
         salvage = release["salvage"]
         assert isinstance(salvage, list) and isinstance(salvage[0], dict)
+        assert salvage[0]["commit"] == target
         bundle = Path(salvage[0]["bundle"])
         assert bundle.is_file() and Path(salvage[0]["receipt"]).is_file()
+        # Restore onto the remote, not the source: the source already
+        # holds this local-only target, so a bundle of the wrong HEAD
+        # would still pass the check below. The remote holds the
+        # target's parent, which also covers a thin bundle's
+        # prerequisites.
         restored = tmp_path / "restored.git"
-        subprocess.run(["git", "clone", "--bare", str(source), str(restored)], check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(tmp_path / "remote.git"), str(restored)], check=True, capture_output=True)
+        assert subprocess.run(
+            ["git", "--git-dir", str(restored), "cat-file", "-t", "HEAD"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip() == "commit"
+        assert subprocess.run(
+            ["git", "--git-dir", str(restored), "cat-file", "-t", target],
+            capture_output=True,
+        ).returncode != 0
         subprocess.run(["git", "--git-dir", str(restored), "fetch", str(bundle), "refs/heads/wrkslots-salvage/*:refs/heads/wrkslots-salvage/*"], check=True, capture_output=True)
         assert subprocess.run(
             ["git", "--git-dir", str(restored), "cat-file", "-t", target],

@@ -981,7 +981,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_release_frozen_incomplete_dry_run_changes_nothing",
         "test_release_frozen_incomplete_refusals_preserve_checkout",
         "test_release_frozen_incomplete_refuses_a_recorded_result",
-        "test_release_frozen_incomplete_removes_after_salvage",
         "test_release_frozen_incomplete_resumes_from_its_journal",
         "test_release_frozen_incomplete_with_submodules_on_their_remotes",
         "test_remove_agent_batch_refuses_a_detached_holder_of_an_image_slot_after_its_fence",
@@ -1033,6 +1032,18 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The salvage case runs its exclusion as mapped namespace root
+    # (#2685); pin both parametrizations here so renaming or deleting
+    # it can't quietly drop that coverage.
+    salvage_tests = {
+        "wrkslots/tests/test_lifecycle.py::"
+        f"test_release_frozen_incomplete_removes_after_salvage[{parameter}]"
+        for parameter in ("False", "True")
+    }
+    assert salvage_tests <= mapped
+    assert not salvage_tests & ordinary
+    assert not salvage_tests & mapped_root
 
     makefile = re.sub(
         r"\s+",
