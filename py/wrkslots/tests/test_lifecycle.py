@@ -37,7 +37,7 @@ import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 from dataclasses import replace
 from pathlib import Path
-from typing import NoReturn, cast
+from typing import NoReturn, Protocol, cast
 
 import pytest
 
@@ -49,7 +49,7 @@ WRKSLOTS = PACKAGE_ROOT / "__main__.py"
 COMPATIBILITY_COMMAND = PY_ROOT / "wrkslots.py"
 sys.path.insert(0, str(PY_ROOT))
 from wrkslots import cli as wrkslots  # noqa: E402
-from wrkslots import slotimage  # noqa: E402
+from wrkslots import privexec, slotimage  # noqa: E402
 from wrkslots import yamlconfig  # noqa: E402
 
 
@@ -9166,19 +9166,21 @@ def test_batch_maps_filter_preserves_large_inode_strings_and_read_errors(tmp_pat
     first = "1-2 r--p 0 00:30 9007199254740992 /outside/one"
     second = "2-3 r--p 0 00:30 9007199254740993 /outside/two"
     path.write_text(first + "\n" + second + "\n")
-    def budget() -> wrkslots._ReadOnlyCommandBudget:
-        return wrkslots._ReadOnlyCommandBudget.start(timeout_seconds=22, stdout_limit=4096, stderr_limit=4096)
-    for inode, expected in (("9007199254740992", first), ("9007199254740993", second)):
-        rc, out, err = wrkslots._run_root_owned_command(
-            Path("/usr/bin/gawk"), ("--", wrkslots._BATCH_MAPS_AWK, str(path)),
-            input_data=f"i{inode}\n".encode(), budget=budget(),
+    # The awk program is the subject, and it reads a file this case
+    # wrote, so the bounded runner runs it directly.  Routing it
+    # through the root command only earned the sudo guard's refusal
+    # (#2685); the budget accounting that command adds has its own case.
+    def filtered(maps: Path, inode: str) -> tuple[int, bytes, bytes]:
+        return wrkslots._run_bounded_read_only_command(
+            ("/usr/bin/gawk", "--", wrkslots._BATCH_MAPS_AWK, str(maps)),
+            timeout_seconds=22, stdout_limit=4096, stderr_limit=4096,
+            input_data=f"i{inode}\n".encode(),
         )
+    for inode, expected in (("9007199254740992", first), ("9007199254740993", second)):
+        rc, out, err = filtered(path, inode)
         assert rc == 0 and not err, (out, err)
         assert out == f"{path}:{expected}\n".encode()
-    rc, out, err = wrkslots._run_root_owned_command(
-        Path("/usr/bin/gawk"), ("--", wrkslots._BATCH_MAPS_AWK, str(path / "missing")),
-        input_data=b"i9007199254740992\n", budget=budget(),
-    )
+    rc, out, err = filtered(path / "missing", "9007199254740992")
     assert rc == 1 and not out and str(path / "missing").encode() in err
 
 
@@ -57361,6 +57363,67 @@ def test_absent_validate_recovery_refuses_row_mutation_after_journal(
     assert "changed" in capsys.readouterr().err
 
 
+class CensusRunner(Protocol):
+    def __call__(
+        self, command: Sequence[str], **kwargs: object
+    ) -> tuple[int, bytes, bytes]: ...
+
+
+def mocked_root_census_commands(
+    monkeypatch: pytest.MonkeyPatch,
+    run: CensusRunner,
+) -> None:
+    """Let a census case answer its own root commands, and spawn nothing.
+
+    ``_run_root_owned_command`` asks the test-run sudo guard (#2685)
+    before it reaches the bounded runner, so a case that replaced only
+    that runner still lost every privileged parameter to the guard,
+    and the same-UID parameters whose indeterminate processes fall back
+    to the trusted readers with them.  Nothing here needs root: the
+    guard lets this one site through, the real command building, argv
+    bound and budget accounting between it and the runner stay in
+    play, and ``run`` answers instead of a process.  Every other sudo
+    site keeps the guard's refusal, and a trapped ``Popen`` keeps the
+    claim honest if a path ever grows a second way to spawn.
+    """
+    refusal = privexec.refusal
+
+    def guarded(
+        argv: Sequence[str],
+        site: str,
+        environ: Mapping[str, str] | None = None,
+        *,
+        record: bool = True,
+    ) -> str | None:
+        if site == "cli._run_root_owned_command":
+            return None
+        return refusal(argv, site, environ, record=record)
+
+    def spawned(*_args: object, **_kwargs: object) -> NoReturn:
+        raise AssertionError("a mocked census case spawned a real process")
+
+    monkeypatch.setattr(privexec, "refusal", guarded)
+    monkeypatch.setattr(wrkslots, "_run_bounded_read_only_command", run)
+    monkeypatch.setattr(subprocess, "Popen", spawned)
+
+
+def test_mocked_root_census_commands_keep_the_guard_on_every_other_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(command: Sequence[str], **_kwargs: object) -> tuple[int, bytes, bytes]:
+        return (0, b"", b"")
+
+    mocked_root_census_commands(monkeypatch, run)
+    # No canary file in this environment, so asking the guard records nothing.
+    environ = {privexec.NO_SUDO_ENV: "1"}
+    argv = ["/usr/bin/sudo", "-n", "true"]
+    assert privexec.refusal(argv, "cli._run_root_owned_command", environ) is None
+    refused = privexec.refusal(argv, "sandbox.check_sudo", environ)
+    assert refused is not None and "sandbox.check_sudo" in refused
+    with pytest.raises(AssertionError, match="spawned a real process"):
+        subprocess.Popen(["/usr/bin/true"])
+
+
 def test_absent_validate_process_and_systemd_checks_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -57414,11 +57477,10 @@ def test_absent_validate_process_and_systemd_checks_fail_closed(
         "_root_owned_executable",
         lambda path, _label: wrkslots._TrustedExecutablePath(path, ()),
     )
-    monkeypatch.setattr(
-        wrkslots,
-        "_run_bounded_read_only_command",
-        lambda _command, **_kwargs: (1, b"", b"sudo denied"),
-    )
+    def run(command: Sequence[str], **_kwargs: object) -> tuple[int, bytes, bytes]:
+        return (1, b"", b"sudo denied")
+
+    mocked_root_census_commands(monkeypatch, run)
     with pytest.raises(wrkslots.Refusal, match="find census produced diagnostics"):
         wrkslots._absent_validate_find_match(snapshot, {target: "gone"})
 
@@ -58206,7 +58268,7 @@ def test_process_census_preflight_keeps_vanished_identity_in_every_observer(
     monkeypatch.setattr(wrkslots, "_same_uid_process_observations", lambda _budget: snapshot())
     monkeypatch.setattr(wrkslots, "_same_uid_direct_path_processes", lambda observed, _budget: ((), observed))
     monkeypatch.setattr(wrkslots, "_root_owned_executable", lambda path, _label: wrkslots._TrustedExecutablePath(path, ()))
-    monkeypatch.setattr(wrkslots, "_run_bounded_read_only_command", run)
+    mocked_root_census_commands(monkeypatch, run)
     monkeypatch.setattr(wrkslots, "_mountinfo_path_references", mountinfo)
     budget = wrkslots._ReadOnlyCommandBudget.start(
         timeout_seconds=5, stdout_limit=4096, stderr_limit=4096,
@@ -58293,7 +58355,7 @@ def test_process_census_live_protected_identity_reaches_trusted_readers(
         return ()
 
     monkeypatch.setattr(wrkslots, "_root_owned_executable", trusted)
-    monkeypatch.setattr(wrkslots, "_run_bounded_read_only_command", run)
+    mocked_root_census_commands(monkeypatch, run)
     monkeypatch.setattr(wrkslots, "_absent_validate_mount_matches", mounts)
     budget = wrkslots._ReadOnlyCommandBudget.start(
         timeout_seconds=5, stdout_limit=4096, stderr_limit=1024,
@@ -59453,7 +59515,7 @@ def missing_path_census_control(
         wrkslots, "_root_owned_executable",
         lambda path, _label: wrkslots._TrustedExecutablePath(path, ()),
     )
-    monkeypatch.setattr(wrkslots, "_run_bounded_read_only_command", run)
+    mocked_root_census_commands(monkeypatch, run)
     if lane == "privileged":
         return lambda: wrkslots._capture_process_path_census((target,), budget=budget), calls
     assert lane == "same-uid"
@@ -60949,11 +61011,10 @@ def test_privileged_census_enforces_one_operation_wide_budget(
         "_root_owned_executable",
         lambda path, _label: wrkslots._TrustedExecutablePath(path, ()),
     )
-    monkeypatch.setattr(
-        wrkslots,
-        "_run_bounded_read_only_command",
-        lambda _command, **_kwargs: (0, b"abc", b""),
-    )
+    def run(command: Sequence[str], **_kwargs: object) -> tuple[int, bytes, bytes]:
+        return (0, b"abc", b"")
+
+    mocked_root_census_commands(monkeypatch, run)
     budget = wrkslots._ReadOnlyCommandBudget.start(
         timeout_seconds=30,
         stdout_limit=5,
