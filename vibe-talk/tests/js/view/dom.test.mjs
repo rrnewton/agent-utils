@@ -947,12 +947,13 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   const log = [];
   let screen = "main";
   let helpReturn = "main";
+  let beforeSettings = "main";
   const state = { search: false, docked: false, keysHere: true, side: false, transcripts: false, day: false, threadList: false, channel: true, view: "all", cards: false,
     menus: [], rowMenu: false, litCard: false, allFocus: false, composer: null, place: { pane: null, row: null },
     major: "discord", searchInSight: true };
   const field = { focus: () => log.push("field focus"), select: () => log.push("field select") };
   const keys = createScreenKeys({
-    screens: { screen: () => screen, helpReturn: () => helpReturn, setHelpReturn: (to) => { helpReturn = to; }, view: () => state.major },
+    screens: { screen: () => screen, beforeSettings: () => beforeSettings, helpReturn: () => helpReturn, setHelpReturn: (to) => { helpReturn = to; }, view: () => state.major },
     showScreen: (name) => { log.push(`show ${name}`); screen = name; },
     closeSettings: () => { log.push("close settings"); screen = "main"; },
     showHelp: (entry) => { log.push(`help ${entry}`); screen = "help"; },
@@ -1007,8 +1008,17 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.major = "voice";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [true, "close settings", "search true", "field focus", "field select"],
     "the call's view lost its own search to the channel's guard");
+  // ...and Settings over sign-in stays standing in either view: closing it
+  // goes back to sign-in, where there's nothing to search (`#3359`).
+  state.search = false;
+  beforeSettings = "signin";
+  screen = "settings";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Settings over sign-in for the call's search");
   state.major = "discord";
   state.searchInSight = true;
+  screen = "help";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Help over sign-in for a list nobody signed in to");
+  beforeSettings = "main";
   state.search = false;
   screen = "call";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ searched off the main screen");
@@ -2966,7 +2976,7 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
     stopReading: () => log.push("stopReading"),
     closeDismissedSends: () => log.push("closeDismissedSends"),
     renderDismissedSends: () => log.push("renderDismissedSends"),
-    renderJumpNewest: () => log.push("renderJumpNewest"),
+    renderJumpsShown: () => log.push("renderJumpsShown"),
     placeChipsOverComposer: () => log.push("placeChipsOverComposer"),
     renderControlBar: () => log.push("renderControlBar"),
     renderColumns: () => log.push("renderColumns"),
@@ -2982,7 +2992,7 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
   });
   showing.showScreen("settings");
   assert.deepStrictEqual(log, ["closeOverscroll", "stopReading", "disarmClear",
-    "renderJumpNewest", "placeChipsOverComposer", "renderControlBar", "placePostCard", "pointSettingsAtReading",
+    "renderJumpsShown", "placeChipsOverComposer", "renderControlBar", "placePostCard", "pointSettingsAtReading",
     "refreshUpstreamClear", "refreshChannelHistory", "refreshAgentPrefix", "refreshLabels", "renderDismissedSends",
     "renderIdentities", "settleFocus", "scheduleBackSync"], "leaving sign-in for Settings, in order");
   assert.deepStrictEqual([el("screen-signin").hidden, el("screen-settings").hidden, el("screen-main").hidden,
@@ -2994,14 +3004,14 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
   log.length = 0;
   showing.showScreen("main");
   assert.deepStrictEqual(log, ["postCardBackToMain", "closeDismissedSends",
-    "placeChipsOverComposer", "renderControlBar", "renderColumns", "placePostCard", "renderJumpNewest",
+    "placeChipsOverComposer", "renderControlBar", "renderColumns", "placePostCard", "renderJumpsShown",
     "settleFocus", "scheduleBackSync"], "back to the main screen: card back before it is shown, jump decided last");
   assert.deepStrictEqual([el("screen-main").hidden, el("control-pane").hidden, el("topbar-title").hidden],
     [false, false, true]);
   log.length = 0;
   showing.showScreen("main");
   assert.deepStrictEqual(log, ["closeDismissedSends", "placeChipsOverComposer", "renderControlBar",
-    "renderColumns", "placePostCard", "renderJumpNewest", "scheduleBackSync"],
+    "renderColumns", "placePostCard", "renderJumpsShown", "scheduleBackSync"],
     "the screen already up: no focus settled again, nothing noted or put back");
 });
 

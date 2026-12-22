@@ -3900,6 +3900,27 @@ test("`#344 search-shortcut`: Ctrl+/ AND Cmd+/ OPEN THE SEARCH FROM ANYWHERE, wh
   assert.equal(event.defaulted, false, "Ctrl+/ on sign-in was left to the browser");
   assert.equal(signin.screen(), "signin");
   assert.equal(signin.el("search-field").hidden, true, "Ctrl+/ on sign-in opened the search");
+  // `#3359 vibe-talk-mode-popup`. Settings and Help over sign-in are the same
+  // nothing with a screen in front of it. The layout behind them still names
+  // a channel in sight, so the chord closed either screen on its way there
+  // and then found no main screen to search.
+  await press(signin, signin.el("api-token"), ",", { ctrlKey: true });
+  assert.equal(signin.screen(), "settings", "fixture: Settings didn't open from sign-in");
+  event = await press(signin, focused(signin), "/", { ctrlKey: true });
+  assert.equal(event.defaulted, false, "Ctrl+/ in Settings over sign-in was left to the browser");
+  assert.equal(signin.screen(), "settings", "Ctrl+/ closed Settings over sign-in on its way to nothing");
+  assert.equal(signin.el("search-field").hidden, true, "Ctrl+/ in Settings over sign-in opened the search");
+  const bare = await press(signin, signin.el("screen-settings"), "/");
+  assert.equal(bare.defaulted, true, "a bare / in Settings over sign-in was taken");
+  assert.equal(signin.screen(), "settings", "a bare / closed Settings over sign-in");
+  await press(signin, signin.el("screen-settings"), ",", { ctrlKey: true });
+  assert.equal(signin.screen(), "signin", "fixture: Settings didn't go back to sign-in");
+  await press(signin, signin.el("screen-signin"), "?", { shiftKey: true });
+  assert.equal(signin.screen(), "help", "fixture: ? didn't open Help from sign-in");
+  event = await press(signin, focused(signin), "/", { ctrlKey: true });
+  assert.equal(event.defaulted, false, "Ctrl+/ in Help over sign-in was left to the browser");
+  assert.equal(signin.screen(), "help", "Ctrl+/ closed Help over sign-in on its way to nothing");
+  assert.equal(signin.el("search-field").hidden, true, "Ctrl+/ in Help over sign-in opened the search");
 });
 
 test("`#344 search-shortcut`: THE SEARCH CHORD IS HEARD FIRST, at the window in the capture phase, so a listener that stops the key cannot keep it from the search", async () => {

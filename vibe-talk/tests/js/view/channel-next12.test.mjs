@@ -66,7 +66,7 @@ test("leaving Settings blurs a held field and goes back where it was opened from
     closeOverscroll: noop, holdChannelPlace: noop, postCardBackToMain: noop,
     placePostCard: noop, disarmClear: noop, browserReading: () => false,
     stopReading: noop, closeDismissedSends: noop, renderDismissedSends: noop,
-    renderJumpNewest: noop, placeChipsOverComposer: noop, renderControlBar: noop,
+    renderJumpsShown: noop, placeChipsOverComposer: noop, renderControlBar: noop,
     renderColumns: noop, pointSettingsAtReading: noop, refreshUpstreamClear: noop,
     refreshChannelHistory: noop, refreshAgentPrefix: noop, renderIdentities: noop,
     focusLost: () => false, settleFocus: noop, scheduleBackSync: noop,

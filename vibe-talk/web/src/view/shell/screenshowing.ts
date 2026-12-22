@@ -39,8 +39,14 @@ export interface ScreenShowingDependencies {
   closeDismissedSends(): void;
   /** Draw Settings' Recently dismissed (`dismissedSendsView.render`, `#193 compose-draft-loss`). */
   renderDismissedSends(): void;
-  /** Decide the jump to the newest line for the list on screen (`renderJumpNewest`, `#207 scrollback-jump`). */
-  renderJumpNewest(): void;
+  /**
+   * Decide the jump to the newest line for every list shown, each in its own
+   * column (`renderJumpNewest`, `#207 scrollback-jump`; `#3359
+   * vibe-talk-mode-popup`). Which lists those are is the page's to say, since
+   * a screen can be shown from either column now and the key's column alone
+   * left the other one's jump as it was before the visit.
+   */
+  renderJumpsShown(): void;
   /** Stand the chips on the channel's message box (`placeChipsOverComposer`, `#245 done-feedback`). */
   placeChipsOverComposer(): void;
   /** Decide what the control bar shows (`renderControlBar`, `#58 control-bar`). */
@@ -148,9 +154,9 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     // a `?` in Settings, goes back to Settings. Here rather than in each way out, so that a way out
     // added later cannot leave a stale answer behind (`Screens.arrive`).
     screens.arrive(name, previous);
-    // The jump is about the list on the main screen, and is gone with it. `#207 scrollback-jump`. Back on
-    // the main screen it is decided at the end, on the list as it is then laid out (below).
-    if (!main) deps.renderJumpNewest();
+    // The jumps are about the lists on the main screen, and are gone with it. `#207 scrollback-jump`. Back on
+    // the main screen they are decided at the end, on the lists as they are then laid out (below).
+    if (!main) deps.renderJumpsShown();
     // ...and so is the channel's message box the chips stand on. `#245 done-feedback`.
     deps.placeChipsOverComposer();
     // LAST, and after `currentScreen` is set: the bar decides what it shows from the screen that is
@@ -166,12 +172,12 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     if (main) deps.renderColumns();
     // `#269 approval-card-inline`. A waiting draft follows the owner to the screen now up.
     deps.placePostCard();
-    // `#207 scrollback-jump` x `#280 scroll-stability`. The jump over the list now shown, decided once the
+    // `#207 scrollback-jump` x `#280 scroll-stability`. The jumps over the lists now shown, decided once the
     // header has collapsed (`renderControlBar`) and the columns and the card are in place. Decided as the
     // screen was un-hidden, it measured the list under the header the screen being left kept, 54px shorter
     // at a desk and 8px on a phone: a reader 40px above the foot read as 94px up, past `SCROLLBACK_PX`, and
     // was offered the jump, whose own room under the box then held it there.
-    if (main) deps.renderJumpNewest();
+    if (main) deps.renderJumpsShown();
     // `#355 provider-grouped-channels`. Settings opens on the service of the channel being read; not on
     // the way back from Help, which is the same visit, where the reader's choice stands.
     if (name === "settings" && previous !== "settings" && previous !== "help") deps.pointSettingsAtReading();

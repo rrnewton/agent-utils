@@ -1784,7 +1784,15 @@ const screenShowing = createScreenShowing({
   stopReading: () => readAloudOwner().stopReading(),
   closeDismissedSends: () => dismissedSendsView.close(false),
   renderDismissedSends: () => dismissedSendsView.render(),
-  renderJumpNewest: () => renderJumpNewest(),
+  // `#3359`: the jumps of the lists the layout shows, each in its own column,
+  // whichever column the key showing the screen was for. A held thread that
+  // comes back unchanged redraws nothing, so its jump is this pass's to
+  // decide again; the cards have no jump, and a thread waiting behind the
+  // call's view isn't shown at all. Off the main screen both go with it.
+  renderJumpsShown: () => {
+    inColumn(columns.main, renderJumpNewest);
+    if (screens.view() === "discord" && sideShowing()) inColumn(columns.side, renderJumpNewest);
+  },
   placeChipsOverComposer: () => placeChipsOverComposer(),
   renderControlBar: () => renderControlBar(),
   renderColumns: () => renderColumns(),
