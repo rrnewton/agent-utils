@@ -3,8 +3,9 @@
 Build output leaves mode-0555 directories.  Forward removal makes the
 fenced tree's own directories writable after every judgment and before
 the first deletion, so Git can empty what it unregisters.  A removal
-that still dies inside ``git worktree remove`` -- ``.git`` and the
-registration gone, files left, the journal already naming the checkout
+that still dies inside ``git worktree remove`` -- the registration
+gone, ``.git`` gone or left dangling by the filesystem's directory
+order, files left, the journal already naming the checkout
 in ``removing`` -- is finished by recovery by archiving that residue,
 never by deleting it unseen.  Beside that fence another slot's hold
 proceeds, but a removal that would write a journal of its own refuses
@@ -133,15 +134,26 @@ def _recover(project: Path) -> int:
     )
 
 
+def _git_admin(tree: Path) -> Path:
+    admin = Path(
+        (tree / ".git").read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+    )
+    return admin if admin.is_absolute() else tree / admin
+
+
+def _delete_registration(tree: Path) -> Path:
+    """Delete only the registration, leaving ``.git`` naming what is gone."""
+
+    admin = _git_admin(tree)
+    shutil.rmtree(admin)
+    return admin
+
+
 def _delete_git_and_registration(tree: Path) -> None:
     """Leave only a checkout's files, as a failed ``git worktree remove`` does."""
 
-    git_file = tree / ".git"
-    admin = Path(git_file.read_text(encoding="utf-8").removeprefix("gitdir:").strip())
-    if not admin.is_absolute():
-        admin = tree / admin
-    shutil.rmtree(admin)
-    git_file.unlink()
+    _delete_registration(tree)
+    (tree / ".git").unlink()
 
 
 def _residue_directory(config: cli.Config, slot: str, fenced_name: str) -> Path:
@@ -304,8 +316,8 @@ def test_recovery_archives_the_real_git_midpoint(
         ) -> None:
             # The forward walk already ran; put the tree back the way a
             # removal without it met Git.  The root stays writable, so
-            # Git deletes .git and the registration and then fails on
-            # a, exactly the audited midpoint.
+            # Git deletes the registration and then fails emptying the
+            # tree at a, exactly the audited midpoint.
             (fenced_tree / "a" / "b").chmod(0o555)
             (fenced_tree / "a").chmod(0o555)
             original(self, source, fenced_tree, force=force)
@@ -331,7 +343,15 @@ def test_recovery_archives_the_real_git_midpoint(
         journal, raw, fenced = _fenced_journal(project)
         assert raw["removing"] == ["product"]
         assert raw["removed"] == []
-        assert not (fenced / "product" / ".git").exists()
+        # Git stops emptying the tree at the first entry it cannot
+        # delete, in directory order, so whether .git went first is the
+        # filesystem's choice: btrfs puts it before a, ext4 after it.
+        # Either way the registration is gone, and a surviving .git is
+        # only a file naming that deleted registration.
+        git_file = fenced / "product" / ".git"
+        if git_file.exists() or git_file.is_symlink():
+            assert git_file.is_file() and not git_file.is_symlink()
+            assert not _git_admin(fenced / "product").exists()
         assert (fenced / "product" / "a" / "b" / "f").is_file()
         listed = git(repository, "worktree", "list", "--porcelain").stdout
         assert str(tree) not in listed
@@ -460,6 +480,65 @@ def test_recovery_refuses_missing_git_while_git_still_lists_it(
         assert journal.is_file()
         assert (fenced / "product" / "a" / "b" / "f").is_file()
         assert active_slots(project) != []
+    finally:
+        _restore_write(tmp_path)
+
+
+def test_recovery_archives_journaled_residue_with_a_dangling_git_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The ext4 spelling of the real midpoint, made by hand so a btrfs
+    # host exercises it too: Git deleted the registration, then stopped
+    # emptying the tree before directory order reached .git.  The
+    # journal's removing intent is what licenses archiving an agent
+    # checkout, and only a gitfile naming the deleted registration
+    # counts, so the same tree refuses first unjournaled and then with
+    # a malformed .git.
+    try:
+        project, repository, journal, raw, fenced = _fenced_agent(tmp_path)
+        tree = fenced / "product"
+        head = git(repository, "rev-parse", "refs/heads/codex/task").stdout.strip()
+        git_file = tree / ".git"
+        gitfile = git_file.read_bytes()
+        admin = _delete_registration(tree)
+        assert not admin.exists()
+        assert str(tree) not in git(
+            repository, "worktree", "list", "--porcelain"
+        ).stdout
+        (tree / "a" / "b").chmod(0o555)
+        (tree / "a").chmod(0o555)
+        assert raw.get("removing", []) == []
+
+        assert _recover(project) == 3
+        capsys.readouterr()
+        assert journal.is_file()
+        assert (tree / "a" / "b" / "f").is_file()
+
+        raw["removing"] = ["product"]
+        cli._write_journal(_config(project), raw, journal_path=journal)
+        git_file.write_text("not a gitfile\n", encoding="utf-8")
+        assert _recover(project) == 3
+        capsys.readouterr()
+        assert journal.is_file()
+        assert (tree / "a" / "b" / "f").is_file()
+
+        git_file.write_bytes(gitfile)
+        assert _recover(project) == 0, capsys.readouterr().err
+
+        assert not fenced.exists()
+        assert not journal.exists()
+        assert active_slots(project) == []
+        assert git(
+            repository, "rev-parse", "--verify", "refs/heads/codex/task"
+        ).stdout.strip() == head
+        residue = _residue_directory(_config(project), "slot01", fenced.name)
+        receipt = json.loads((residue / "receipt.json").read_text(encoding="utf-8"))
+        assert receipt["kind"] == "fenced-slot-residue"
+        assert receipt["entries"] == ["product"]
+        assert (residue / "product" / "a" / "b" / "f").read_text(
+            encoding="utf-8"
+        ) == "f\n"
+        assert (residue / "product" / ".git").read_bytes() == gitfile
     finally:
         _restore_write(tmp_path)
 

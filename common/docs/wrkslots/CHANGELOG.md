@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- Recovery archives a read-only removal's residue on ext4 too (#1598
+  remove-readonly-trees). Git deletes the registration, then stops
+  emptying the tree at the first entry it can't delete, in directory
+  order, so `.git` may still stand naming that deleted registration;
+  the journaled midpoint now accepts that dangling gitfile beside an
+  absent one, while an unjournaled, listed or malformed `.git` still
+  refuses. Finish recovery remains Python's.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed
