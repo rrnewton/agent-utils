@@ -27,6 +27,7 @@ import pytest
 
 from wrkslots import cli
 from wrkslots.tests.test_lifecycle import (
+    age_heartbeat,
     control_directory,
     create,
     make_project,
@@ -644,6 +645,7 @@ def test_heartbeat_busy_fallback_tolerates_registry_churn_while_queueing(
 ) -> None:
     """Other writers' churn is the storm the fallback exists for: it succeeds."""
     project = _project_with_slots(tmp_path)
+    age_heartbeat(project, "slot01")
     before = _active_row(project, "slot01")
     _force_busy_then(monkeypatch, project, "registry")
     rc = cli.main(

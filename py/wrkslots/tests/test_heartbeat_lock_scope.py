@@ -26,6 +26,7 @@ import pytest
 from wrkslots import cli
 from wrkslots.tests.test_lifecycle import (
     active_slots,
+    age_heartbeat,
     checkout,
     command,
     control_directory,
@@ -359,6 +360,7 @@ def test_heartbeat_busy_fallback_scan_never_blocks_a_second_writer(
     refused as busy. Now every second writer acquires the locks.
     """
     project = _project_with_slots(tmp_path)
+    age_heartbeat(project, "slot01")
     monkeypatch.setattr(cli, "REGISTRY_VALIDATION_ATTEMPTS", 1)
     ledger = _LockLedger(monkeypatch, project)
     outcomes: list[tuple[int, str]] = []

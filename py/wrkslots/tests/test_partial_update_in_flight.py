@@ -39,6 +39,7 @@ from wrkslots.tests.rust_binary import rust_wrkslotsd
 from wrkslots.tests.test_lifecycle import (
     _absent_batch_refused_after_its_archives,
     active_slots,
+    age_heartbeat,
     command,
     control_directory,
     create,
@@ -291,6 +292,8 @@ def test_a_writer_queues_behind_a_real_peer_holding_its_temp(
 ) -> None:
     """Both editions' lock-free prepares: a real peer holds the locks and a temp."""
     project = _project_for(tmp_path, name)
+    if name == "heartbeat":
+        age_heartbeat(project, "slot01")
     ready, release = tmp_path / "peer-ready", tmp_path / "peer-release"
     peer = subprocess.Popen(
         [sys.executable, "-c", _PEER, str(PY_ROOT), str(project), str(ready), str(release)],
