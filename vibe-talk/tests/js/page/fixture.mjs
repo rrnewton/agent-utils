@@ -570,6 +570,10 @@ const FIXTURE_TREE = {
     "search-older-note",
     "timeline-notice",
     "channel-loading",
+    // `#1608`/`#3359`: Transcripts shares #scroll-area with the channel lists it
+    // covers, in markup order before them. Left out of this tree, a day had no
+    // height in the scroller and no test could see its offset outliving it.
+    "transcripts-view",
     "thread-list",
     "discord-log",
     // `#2385 vibe-talk-thread-open-layout-first`. The boxes for an open thread's replies on their
@@ -583,6 +587,8 @@ const FIXTURE_TREE = {
     // stream: the reply's own box moves in while it is open, so the reader's place counts it.
     "column-reply",
   ],
+  "transcripts-view": ["transcripts-search", "transcripts-note", "transcripts-list", "transcripts-day"],
+  "transcripts-day": ["transcripts-back", "transcripts-title", "transcripts-older", "transcripts-log"],
   "channel-composer": ["channel-compose-text", "channel-send", "channel-compose-state"],
   // `#59 text-entry-button` and `#60 canned-prompt-buttons` put their buttons in the pack, and
   // web/voice.js hides and shows them by ITERATING it rather than by name — which is what makes a

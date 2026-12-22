@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { BOTTOM_SLACK_PX, CSS_CODE, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, PAGE_IDS, SCRIPT,
+import { BOTTOM_SLACK_PX, CSS_CODE, DISCORD_POLL_MS, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, PAGE_IDS, SCRIPT,
   THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, compose, cssBlock, cssBlockIn,
   chooseMode, cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
   inTwoColumns, inlineAnchors, json, keyboardMedia, keyboardSaid, litCards, mainMessagesPage,
@@ -1418,6 +1418,7 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
     const page = newPage(new Map([[THREADS_MAIN_STORAGE, main]]), SCRIPT, (p) => p.enableHistory({}));
     const data = threadData();
     page.threadingSupported = true;
+    page.discussAvailable = true;
     page.threads = data.threads;
     page.messages = data.messages;
     nameTranscriptDay(page);
@@ -1495,11 +1496,210 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
     "with Main channel off, the reply reopened in Main behind the thread list");
   assert.equal(waiting.el("channel-composer").hidden, false,
     "a reply with nowhere in sight to go still hid the channel's box");
+  // The keys are the list's, and rightly: with Main off the box stands
+  // in the left column behind the cards, whatever the reply does. The
+  // box in sight a nowhere reply used to blur is the thread case below.
+  assert.ok(nodeIn(waiting.el("side-column"), focused(waiting)),
+    "Escape with Main off didn't leave the keys on the list in sight");
+  // A reader's press gives the chip the keys first, as a browser does;
+  // a box merely held would rightly keep a redraw from taking it.
+  waiting.el("side-main").focus();
   await waiting.el("side-main").click();
   await waiting.settle();
   assert.deepStrictEqual(inlineAnchors(waiting), ["side-cards:200"],
     "turning Main channel on didn't give the waiting reply the cards");
   assert.equal(waiting.el("reply-text").value, "waiting words", "the waiting reply lost its words with Main off");
+
+  // The whole life of a waiting reply (`#3359` review of the delta
+  // above). Visible-only was right, but only two routes asked again,
+  // so Escape to Main left the reply for a poll to revive unasked,
+  // Ctrl+1 and Ctrl+2 did the same against their own rule that an
+  // explicit view puts a reply down, and Voice or Documents decided
+  // it by whether Main happened to be on. A passive return asks once
+  // the layout settles now; an explicit mode or non-columns view
+  // puts the waiting reply down with the docked one, and no poll
+  // brings it back. Its words stay a draft either way.
+  const pendingUnderTranscripts = async (main = "on") => {
+    const page = await twoPage(main);
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    await press(page, page.el("scroll-area"), ",", { ctrlKey: true });
+    await page.setDesk(false);
+    await press(page, page.el("screen-settings"), "s", { ctrlKey: true });
+    assert.equal(focused(page), page.el("channel-compose-text"),
+      `fixture: Ctrl+S narrowed with Main ${main} didn't write at Transcripts' foot`);
+    assert.deepStrictEqual(inlineAnchors(page), [], "fixture: the reply isn't waiting");
+    return page;
+  };
+  const poll = async (page) => {
+    page.expireTimers(DISCORD_POLL_MS);
+    await page.settle();
+    await page.settle();
+  };
+
+  // Out of the Main-off list: Escape is a passive return, so Main
+  // drawing 200 gives the reply back at once, empty foot box and
+  // all — not one poll later. Ctrl+1, Ctrl+2 and Ctrl+3 are views
+  // the reader chose to read, so each puts it down for good.
+  for (const act of ["Escape", "1", "2", "3"]) {
+    const page = await pendingUnderTranscripts("off");
+    await press(page, page.el("channel-compose-text"), "Escape");
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "fixture: the list isn't up");
+    if (act === "Escape") {
+      await press(page, focused(page), "Escape");
+      await page.settle();
+      assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+        "Escape to Main didn't give the waiting reply back until a poll");
+      assert.equal(page.el("reply-text").value, "waiting words", "the returned reply lost its words");
+      assert.notEqual(focused(page), page.el("channel-compose-text"),
+        "Escape left the focus in the box the reply put away");
+      continue;
+    }
+    await press(page, focused(page) || page.el("side-scroll"), act, { ctrlKey: true });
+    await page.settle();
+    if (act === "3") {
+      // Still the list the reader chose: the way back to Main is what
+      // would have revived a reply Ctrl+3 only left waiting.
+      assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "fixture: Ctrl+3 left the list");
+      await press(page, focused(page) || page.el("side-scroll"), "Escape");
+      await page.settle();
+    }
+    assert.deepStrictEqual(inlineAnchors(page), [], `Ctrl+${act} reopened a reply the reader put down by choosing a view`);
+    await poll(page);
+    assert.deepStrictEqual(inlineAnchors(page), [], `a poll revived the reply Ctrl+${act} put down`);
+    assert.equal(page.el("channel-composer").hidden, false, `Ctrl+${act} left the channel's box hidden`);
+  }
+
+  // Straight out of Transcripts, Main on and off alike. Ctrl+1 used
+  // to reopen the reply among the uncovered cards and put it down
+  // again where Main was on, and leave it for a poll where it was
+  // off; Voice and Documents split the same way, turning Main on
+  // after the return reviving a reply from a trip it never took.
+  for (const main of ["on", "off"]) {
+    const direct = await pendingUnderTranscripts(main);
+    await press(direct, direct.el("channel-compose-text"), "1", { ctrlKey: true });
+    await direct.settle();
+    assert.deepStrictEqual(inlineAnchors(direct), [], `Ctrl+1 from Transcripts with Main ${main} kept the reply`);
+    await poll(direct);
+    assert.deepStrictEqual(inlineAnchors(direct), [], `a poll revived the reply Ctrl+1 put down with Main ${main}`);
+
+    for (const mode of ["voice", "docs"]) {
+      const page = await pendingUnderTranscripts(main);
+      if (mode === "voice") await press(page, page.el("channel-compose-text"), "0", { ctrlKey: true });
+      else await chooseMode(page, "docs");
+      await page.settle();
+      await chooseMode(page, "discord");
+      await page.settle();
+      await poll(page);
+      assert.deepStrictEqual(inlineAnchors(page), [],
+        `a trip to ${mode} with Main ${main} brought the waiting reply back`);
+      if (main === "off" && page.el("screen-main").getAttribute("data-columns") === "list") {
+        page.el("side-main").focus();
+        await page.el("side-main").click();
+        await page.settle();
+        assert.deepStrictEqual(inlineAnchors(page), [],
+          `turning Main on after ${mode} revived a reply that trip put down`);
+      }
+      assert.equal(page.el("channel-composer").hidden, false,
+        `${mode} with Main ${main} left the channel's box hidden`);
+    }
+  }
+
+  // Words in the foot box, said exactly. While the box holds the
+  // keys nothing takes it — Ctrl+[ closes Transcripts and the reply
+  // waits behind it — but the first Escape leaves the box for the
+  // list, so the second is an ordinary close and the reply returns,
+  // the words kept as the box's draft while it stands hidden. The
+  // records promised the first case for both.
+  {
+    const held = await pendingUnderTranscripts("on");
+    await held.el("channel-compose-text").setValue("foot words");
+    await press(held, held.el("channel-compose-text"), "[", { ctrlKey: true });
+    await held.settle();
+    assert.equal(held.el("transcripts-view").hidden, true, "fixture: Ctrl+[ didn't close Transcripts");
+    assert.deepStrictEqual(inlineAnchors(held), [], "the reply took a box with words from under the reader's hands");
+    assert.equal(held.el("channel-composer").hidden, false, "the box with words went away");
+    assert.equal(focused(held), held.el("channel-compose-text"), "Ctrl+[ took the keys out of the box with words");
+
+    const left = await pendingUnderTranscripts("on");
+    await left.el("channel-compose-text").setValue("foot words");
+    await press(left, left.el("channel-compose-text"), "Escape");
+    assert.notEqual(focused(left), left.el("channel-compose-text"),
+      "fixture: the first Escape didn't leave the box with words");
+    await press(left, focused(left), "Escape");
+    await left.settle();
+    assert.deepStrictEqual(inlineAnchors(left), ["side-cards:200"],
+      "the second Escape didn't give the waiting reply its cards");
+    assert.equal(left.el("channel-compose-text").value, "foot words",
+      "the returning reply lost the foot box's words, rather than hiding its draft");
+  }
+
+  // The box in sight, with nowhere for the reply to go (`#3359`
+  // review). A thread answer's reply waits while the cards draw Main
+  // and the thread roots, never the answer, and the channel's box
+  // stands at the cards' foot. The old blur ran before anything knew
+  // whether a list in sight drew the message, so that box lost the
+  // focus to a reply that never came back; the decision belongs to
+  // the pass that finds the row, and here it finds none.
+  {
+    const page = newPage(new Map([[THREADS_MAIN_STORAGE, "on"]]), SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    page.messages = data.messages;
+    nameTranscriptDay(page);
+    await signIn(page);
+    await page.settle();
+    await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
+    await page.settle();
+    page.wideDesk = true;
+    await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+    await page.settle();
+    await threadBadge(rowWithId(page, "201")).click();
+    await page.settle();
+    await replyButton(sideRow(page, "202")).click();
+    await page.settle();
+    assert.deepStrictEqual(inlineAnchors(page), ["side-log:202"], "fixture: no reply stands in the thread");
+    await page.el("reply-text").setValue("waiting words");
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    await press(page, page.el("scroll-area"), ",", { ctrlKey: true });
+    await page.setDesk(false);
+    await press(page, page.el("screen-settings"), "s", { ctrlKey: true });
+    await page.settle();
+    assert.equal(focused(page), page.el("channel-compose-text"), "fixture: the foot box doesn't hold the keys");
+    assert.deepStrictEqual(inlineAnchors(page), [], "fixture: the thread reply isn't waiting");
+    await press(page, page.el("channel-compose-text"), "Escape");
+    await page.settle();
+    assert.equal(page.el("transcripts-view").hidden, true, "fixture: Escape didn't close Transcripts");
+    assert.deepStrictEqual(inlineAnchors(page), [], "the thread reply reopened where no list draws its answer");
+    assert.equal(page.el("channel-composer").parentNode, page.el("side-list"),
+      "fixture: the box isn't at the cards' foot, in sight");
+    assert.equal(focused(page), page.el("channel-compose-text"),
+      "a reply with nowhere to go took the focus out of the box in sight");
+  }
+
+  // Discuss's follow-up isn't a box a returning reply hides, so the
+  // empty-box exception never lets go of it: closing Transcripts
+  // with the follow-up held keeps the keys there and the reply goes
+  // on waiting, where the old blur named every composer.
+  {
+    const page = await pendingUnderTranscripts("on");
+    await page.el("discuss-open").click();
+    await page.settle();
+    assert.equal(page.el("discuss-panel").hidden, false, "fixture: Discuss didn't open");
+    await page.moveFocus(page.el("discuss-followup"));
+    // The place key, not the popup: the popup rightly takes the focus
+    // for its own list, so it can't show who blurred what.
+    await press(page, page.el("discuss-followup"), "[", { ctrlKey: true });
+    await page.settle();
+    assert.equal(page.el("transcripts-view").hidden, true, "fixture: Channel didn't close Transcripts");
+    assert.equal(focused(page), page.el("discuss-followup"),
+      "closing Transcripts took the keys out of Discuss's empty follow-up");
+    assert.deepStrictEqual(inlineAnchors(page), [],
+      "the reply reopened under a reader holding Discuss's follow-up");
+  }
 });
 
 // --- `#1135 raw-message-page`: the row under the box, and sending raw --------------------------------

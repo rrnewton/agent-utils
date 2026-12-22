@@ -61,7 +61,7 @@ export interface ThreadListDependencies {
   /** `#1608`: whether the Transcripts view is the one on screen. */
   transcriptsOpen?(): boolean;
   /** `#1608`: leave the Transcripts view for another picker choice. */
-  closeTranscripts?(): void;
+  closeTranscripts?(askReply?: boolean): void;
   /** `#2251`: the search field names the view it searches; redrawn with the picker. Optional for doubles. */
   renderSearchScope?(): void;
   openThreadFromList(id: string, summary: unknown): unknown;
@@ -1153,7 +1153,13 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       if (deps.openTranscripts) deps.openTranscripts();
       return undefined;
     }
-    if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) deps.closeTranscripts();
+    // As the view chords have it (`#3359` review): two columns ask for a
+    // waiting reply and a chosen view puts it down. A thread asks too,
+    // because `#410 inline-reply-editor` promises the reply again as
+    // soon as its message is drawn, and the thread may be what draws it.
+    if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
+      deps.closeTranscripts(value === "columns" || value.startsWith("thread:"));
+    }
     if (VIEW_CHOICES.some(([view]) => view === value)) {
       deps.chooseView(value);
       return undefined;
