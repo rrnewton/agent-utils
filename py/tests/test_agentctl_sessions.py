@@ -3984,6 +3984,34 @@ def test_globals_stand_before_adv_or_after_the_full_verb(
         assert _run_cli(capsys, arguments) == (2, "", message), arguments
 
 
+def _root_terminator_ends_options() -> bool:
+    """Whether this interpreter's argparse drops a root ``--`` (#236 root-terminator-parser).
+
+    Newer argparse ends option parsing at a ``--`` before the command
+    word and hands what follows to the subcommand parser. Older
+    releases (3.10, and 3.12.3) take the ``--`` itself as the command,
+    which makes it an invalid choice whatever follows it. The product
+    leaves that word to the parser either way, so this asks a minimal
+    parser of the same shape instead of naming a version, since the
+    behaviour has changed inside a patch series before. The cross
+    suite asks the same question in test_cross_env_is_hermetic; this
+    copy keeps the agentctl component from importing that component's
+    tests just to learn what its own interpreter does.
+    """
+    import argparse
+    import contextlib
+    import io
+
+    probe = argparse.ArgumentParser(prog="probe")
+    probe.add_subparsers(dest="command").add_parser("start", help="probe start subcommand (test only)", description="Test-only probe subparser: a single start subcommand used to check how this Python's argparse treats a leading -- before a subcommand name; not a user command.")
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        try:
+            namespace = probe.parse_args(["--", "start"])
+        except SystemExit:
+            return False
+    return bool(namespace.command == "start")
+
+
 def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -4016,14 +4044,33 @@ def test_adv_in_a_tail_a_value_or_a_directory_never_transforms(
     # is only that the prescan didn't claim the line first.
     code, out, err = _run_cli(capsys, ["--userguide", "adv"])
     assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
-    # A -- in command position ends the scan, so the parser answers for
-    # what follows: a registered command still runs, and adv, which the
-    # parser doesn't register, is its invalid choice.
-    code, out, _err = _run_cli(capsys, ["--", "list", "--json",
-                                       "--registry", str(project / ".agentctl")])
-    assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
-    code, out, err = _run_cli(capsys, ["--", "adv", "ops", "watch"])
-    assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
+    # A -- in command position ends the scan, so neither prescan
+    # touches the line and the parser answers for what follows. Pin
+    # the untouched line directly, because under the older reading
+    # below the parser refuses the -- itself, and that refusal alone
+    # couldn't tell an untouched adv from one the prescan had quietly
+    # canonicalised behind the terminator.
+    terminated = (["--", "list", "--json", "--registry", str(project / ".agentctl")],
+                  ["--", "adv", "ops", "watch"])
+    for arguments in terminated:
+        assert cli._apply_adv_tier(
+            *cli._apply_chdir_prefix(list(arguments))) == (arguments, 0)
+    if _root_terminator_ends_options():
+        # The parser drops the --: a registered command still runs,
+        # and adv, which the parser doesn't register, is its invalid
+        # choice rather than a command the prescan claimed first.
+        code, out, _err = _run_cli(capsys, terminated[0])
+        assert code == 0 and json.loads(out)["schema"] == "agentctl-list/v1"
+        code, out, err = _run_cli(capsys, terminated[1])
+        assert (code, out) == (2, "") and "invalid choice: 'adv'" in err
+    else:
+        # The older reading (#236 root-terminator-parser): the -- is
+        # itself the invalid choice, so a registered command and adv
+        # meet the same usage error and neither one runs.
+        for arguments in terminated:
+            code, out, err = _run_cli(capsys, arguments)
+            assert (code, out) == (2, ""), arguments
+            assert "invalid choice: '--'" in err, arguments
 
 
 def test_adv_chat_keeps_bridge_state_and_the_herdr_bin_refusal(
