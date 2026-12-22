@@ -36,9 +36,11 @@ Safety, rechecked after the harvest and again before the deletion:
   read.
 - The identity doesn't move. ``DONE``, the tarball, and each checkout's
   head, tree, status, binary diff, and submodules have to read exactly
-  as they did before the harvest, and the receipts can't change while
-  they're being hashed. A rerun that starts during a long harvest keeps
-  its folder whole.
+  as they did before the harvest. The receipts are snapshotted before
+  any of that work and can't change afterwards either, apart from the
+  harvest the reaper itself rewrites, because fast controls that leave
+  the commit alone move receipts and nothing else. A rerun that starts
+  during a long harvest keeps its folder whole.
 - ``DONE`` present and no ``KEEP-TREE`` marker.
 - No running systemd user unit naming the folder (an exited
   ``RemainAfterExit`` unit is fine) and no process outside the reaper's
@@ -96,11 +98,20 @@ blocker text turned that shell into a keep and left two real farms
 with neither marker nor reaper. Arming can't fail silently
 either, even though the trap ends in ``|| true``. A reap unit that's
 still loaded may be a waiter that saw ``KEEP-TREE`` and is on its way
-out, or one that's still polling because short controls came and went
-between polls, so ``--detach`` retries while a collected unit clears
-and then asks systemd whether a live waiter for this folder remains.
-When neither answer arms anybody, ``REAPER-FAILED`` in the folder
-names the reason, because a journal nobody can read isn't a record.
+out, or a live one that isn't polling at all, since fast controls can
+finish inside its harvest and remove their own keep there. So
+``--detach`` retries while a collected unit clears, then accepts a
+collision only when the unit's argv is the waiter it launches itself,
+for this root and this folder. The argv proves what the process is;
+the waiter loop carries the rest. A folder that changed, went live or
+hasn't served its grace since the wait sends that process back to
+waiting on a fresh bound, and a folder waiting can't fix gets
+``REAPER-FAILED`` naming the reason, because a journal nobody can
+read isn't a record. A folder that moves under every attempt gets the
+marker too, rather than a unit that waits forever. Controls that
+arrive between the last recheck and the deletion itself stay a real
+window, since closing it would take a lock the controls also hold, so
+this doesn't promise more than the loop gives.
 Nothing here touches the standing farmd worker, whose own retention
 already prunes its finished attempts.
 
@@ -147,6 +158,12 @@ KEEP_BLOCKER = "KEEP-TREE marker present"
 NO_DONE_BLOCKER = "no DONE (not terminal)"
 MARKER_BLOCKERS = {KEEP_BLOCKER, NO_DONE_BLOCKER}
 HARVEST_TIMEOUT = 1800.0
+# How many reap attempts a waiter makes when the folder keeps
+# changing under it. Controls arriving during a harvest earn a
+# fresh grace each time, but a harvest that moves the folder on every
+# run is broken, and REAPER-FAILED ends that by name instead of
+# leaving a unit waiting forever.
+REWAIT_ATTEMPTS = 8
 
 
 class _Refusal(RuntimeError):
@@ -422,16 +439,21 @@ def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
 
 
-def _receipt_fingerprint(d: Path) -> tuple[tuple[object, ...], ...]:
+def _receipt_fingerprint(
+        d: Path, harvest: bool = True) -> tuple[tuple[object, ...], ...]:
     """Every receipt the run owns, so a rerun's fresh marker shows.
 
     The reaper's own output is left out, since writing a bundle between
-    the two looks isn't the folder moving.
+    the two looks isn't the folder moving. The snapshot taken before
+    the harvest leaves ``harvest.tar.gz`` out as well, because the
+    reaper itself rewrites that file; the later snapshot puts it back,
+    so a harvest that moves during preservation still shows.
     """
     rows = []
     for p in _receipts(d):
         rel = p.relative_to(d)
-        if rel.parts[0] in GENERATED:
+        if rel.parts[0] in GENERATED or \
+                (not harvest and rel.parts == ("harvest.tar.gz",)):
             continue
         rows.append((str(rel), *_stat_key(p.lstat()),
                      os.readlink(p) if p.is_symlink() else ""))
@@ -751,11 +773,51 @@ def _preserve_tree(d: Path, identity: _Identity, actions: list[str]) -> None:
                        "rides in reap-head.bundle")
 
 
-def _kept(d: Path, why: list[str], actions: list[str] | None = None) -> dict[str, object]:
+def _kept(d: Path, why: list[str], actions: list[str] | None = None,
+          rewait: bool = False) -> dict[str, object]:
     row: dict[str, object] = {"name": d.name, "kept": why}
     if actions:
         row["actions"] = actions
+    if rewait:
+        # Waiting is what this folder needs, not a person: something
+        # arrived, is live, or hasn't served its grace yet. The waiter
+        # loop consumes the flag; a sweep simply reports it.
+        row["rewait"] = True
     return row
+
+
+def _moved_since(d: Path,
+                 receipts: tuple[tuple[object, ...], ...] | None) -> bool:
+    """Did a receipt arrive after the snapshot, whoever brought it?
+
+    A mount that arrived meanwhile stays unread and counts as moved,
+    since the wait knows how to poll through one.
+    """
+    if receipts is None:
+        return False
+    if _mount_blockers(d):
+        return True
+    try:
+        return _receipt_fingerprint(d, harvest=False) != receipts
+    except OSError:
+        return True
+
+
+def _grace_blocker(d: Path, grace: float) -> str | None:
+    """Grace judged inside the reap, on the run's own receipts.
+
+    The reaper's output and the harvest it rewrites don't count here,
+    or every reap would refuse itself. What does count is what the
+    wait measures, so controls that finished in the gap between the
+    wait and this snapshot still earn their hour.
+    """
+    if not grace:
+        return None
+    age = time.time() - newest_receipt_mtime(d, own=False)
+    if age >= grace:
+        return None
+    return (f"grace not elapsed (receipts {int(age)}s old, "
+            f"want {int(grace)}s)")
 
 
 def _still_the_same(d: Path, before: _Identity, when: str) -> list[str]:
@@ -772,10 +834,10 @@ def _still_the_same(d: Path, before: _Identity, when: str) -> list[str]:
     return [changed] if changed else []
 
 
-def reap(d: Path, apply: bool) -> dict[str, object]:
+def reap(d: Path, apply: bool, grace: float = 0.0) -> dict[str, object]:
     why = blockers(d)
     if why:
-        return _kept(d, why)
+        return _kept(d, why, rewait=True)
     tree, tar = d / "tree", d / "tree.tar.gz"
     if not tree.is_dir() and not tar.exists():
         return _kept(d, ["already reaped (no tree or tree.tar.gz)"])
@@ -783,35 +845,56 @@ def reap(d: Path, apply: bool) -> dict[str, object]:
         return _kept(d, ["tree/ is gone but tree.tar.gz remains; its "
                          "identity can't be judged, so a person decides"])
     actions: list[str] = []
+    receipts: tuple[tuple[object, ...], ...] | None = None
     try:
+        # The receipts come first, before the identity, the sizing and
+        # the harvest, because every one of those can take minutes on
+        # a hot host. Fast controls that finish inside any of them
+        # remove their own keep and leave no unit or process behind,
+        # so a snapshot taken after the harvest made their receipts
+        # the baseline and deleted the tree seconds later, grace
+        # unserved. Grace is judged against the same moment, for the
+        # controls that finished in the gap before this snapshot.
+        receipts = _receipt_fingerprint(d, harvest=False)
+        if blocker := _grace_blocker(d, grace):
+            return _kept(d, [blocker], rewait=True)
         before = _identity(d)
         if (d / "RETENTION.txt").is_symlink():
             raise _Refusal("RETENTION.txt is a symlink; the record wouldn't "
                            "stay with the receipts")
         blocker = _harvest_blocker(d)
         if blocker:
-            return _kept(d, [blocker])
+            return _kept(d, [blocker], rewait=_moved_since(d, receipts))
         sizes = {n: du(d / n) for n in DISPOSABLE if (d / n).exists()}
         if apply:
             blocker = _refresh_harvest(d, actions)
             if blocker:
-                return _kept(d, [blocker], actions)
+                return _kept(d, [blocker], actions,
+                             rewait=_moved_since(d, receipts))
             # The world may have moved while the harvest ran; judge again,
-            # identity included, because a finished rerun leaves no unit
-            # or process behind to notice it by.
+            # identity and receipts included, because a finished rerun
+            # leaves no unit or process behind to notice it by. The
+            # identity alone isn't enough: controls that leave the
+            # commit alone move neither DONE nor the tree.
             why = _still_the_same(d, before, "during the harvest")
             if why:
-                return _kept(d, why, actions)
-            receipts = _receipt_fingerprint(d)
+                return _kept(d, why, actions, rewait=True)
+            preserved = _receipt_fingerprint(d)
+            if tuple(r for r in preserved
+                     if r[0] != "harvest.tar.gz") != receipts:
+                return _kept(d, ["a receipt changed after the reap began, "
+                                 "during the identity, the sizing or the "
+                                 "harvest; a rerun may own the folder now, "
+                                 "so it stays whole"], actions, rewait=True)
             _preserve_tree(d, before, actions)
             hashed, links = preserve_hashes(d)
             why = _still_the_same(d, before, "while it was being preserved")
             if why:
-                return _kept(d, why, actions)
-            if _receipt_fingerprint(d) != receipts:
+                return _kept(d, why, actions, rewait=True)
+            if _receipt_fingerprint(d) != preserved:
                 return _kept(d, ["a receipt changed while the folder was "
                                  "being preserved; a rerun may own it now, "
-                                 "so it stays whole"], actions)
+                                 "so it stays whole"], actions, rewait=True)
             _write_retention(d, sizes, hashed, links, before, actions)
             r = run("nice", "-n", "19", "ionice", "-c", "3", "rm", "-rf",
                     "--one-file-system", "--", str(tree))
@@ -831,7 +914,10 @@ def reap(d: Path, apply: bool) -> dict[str, object]:
                 d, f"completed={time.strftime('%Y-%m-%dT%H:%M:%S%z')} "
                    "deleted tree/ and tree.tar.gz only\n\n")
     except (_Refusal, OSError) as e:
-        return _kept(d, [str(e)], actions)
+        # A refusal judged against a folder that has since moved may
+        # not be a refusal at all, since controls mid-flight hold
+        # untracked files and half-written receipts of their own.
+        return _kept(d, [str(e)], actions, rewait=_moved_since(d, receipts))
     main = before.repos[0]
     return {"name": d.name, "reaped_bytes": sum(sizes.values()), "sizes": sizes,
             "head": main.head, "tree": main.tree,
@@ -876,22 +962,28 @@ def _write_retention(d: Path, sizes: dict[str, int], hashed: int,
         + "".join(a + "\n" for a in actions))
 
 
-def newest_receipt_mtime(d: Path) -> float:
+def newest_receipt_mtime(d: Path, own: bool = True) -> float:
     """Newest receipt write, so a rerun's fresh markers restart grace.
 
     Top-level files plus ``logs/`` only; the tree itself is disposable,
     and walking it is exactly what this script exists to avoid. Links
     count by their own times, since following one could lead anywhere.
+    The wait counts the reaper's own files too, which can only make
+    it wait longer; the reap's own grace check leaves them out, since
+    a harvest it just rewrote isn't the run asking for another hour.
     """
-    def times(here: Path) -> list[float]:
+    def times(here: Path, top: bool = False) -> list[float]:
         found = []
         for e in here.iterdir():
+            if top and not own and (e.name in GENERATED
+                                    or e.name == "harvest.tar.gz"):
+                continue
             st = e.lstat()
             if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
                 found.append(st.st_mtime)
         return found
 
-    found = times(d)
+    found = times(d, top=True)
     logs = d / "logs"
     if logs.is_dir() and not logs.is_symlink():
         found += times(logs)
@@ -925,7 +1017,12 @@ def wait_terminal(d: Path, grace: float, bound: float,
                     or not (d / "DONE").is_file():
                 return why
             if time.monotonic() - start >= bound:
-                return why
+                # The markers are gone, so the stale sample isn't a
+                # record anyone can lean on. What comes back has to
+                # make the caller leave REAPER-FAILED instead.
+                return [w for w in why if w not in MARKER_BLOCKERS] or \
+                    ["the keep went away as the bound ran out, before "
+                     "grace could be judged again"]
             continue
         if not why:
             age = time.time() - newest_receipt_mtime(d)
@@ -938,12 +1035,19 @@ def wait_terminal(d: Path, grace: float, bound: float,
         time.sleep(min(poll, max(0.05, bound - (time.monotonic() - start))))
 
 
-def _unit_is_waiter(unit: str, name: str) -> bool:
+def _unit_is_waiter(unit: str, name: str, root: Path) -> bool:
     """Is this loaded unit a live waiter for this folder?
 
-    A name alone doesn't prove it. The unit has to be up, and its
-    command has to be this script waiting on this folder, before a
-    collision counts as a reaper already armed.
+    A name alone doesn't prove it, and neither does a command that
+    merely names the script and the folder: a run with no wait in it
+    passed that test, and so did a same-named folder under another
+    root. The unit has to be up and not exited, and its argv has to
+    be the one ``detach`` itself launches -- applying, waiting a
+    real bound, for this root and this folder -- before a collision
+    counts as a reaper already armed. Even that only proves what the
+    process is. What makes the collision safe is the waiter loop,
+    which polls again whenever the folder changes under its reap and
+    leaves a marker when it can't.
     """
     r = run("systemctl", "--user", "show", unit,
             "--property=LoadState,ActiveState,SubState,ExecStart")
@@ -954,12 +1058,20 @@ def _unit_is_waiter(unit: str, name: str) -> bool:
         key, found, value = line.partition("=")
         if found:
             props[key] = value
-    start = props.get("ExecStart", "")
-    return props.get("ActiveState") in ("active", "activating",
+    if props.get("ActiveState") not in ("active", "activating",
                                         "reloading") \
-        and "farm_reaper.py" in start \
-        and re.search(r"--only " + re.escape(name) +
-                      r"(?![A-Za-z0-9._-])", start) is not None
+            or props.get("SubState") in ("exited", "dead", "failed"):
+        return False
+    argv = props.get("ExecStart", "")
+    if shown := re.search(r"argv\[\]=(.*?) ;", argv):
+        argv = shown.group(1)
+    number = r"[0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?"
+    m = re.search(
+        r"(?:^|[\s/])farm_reaper\.py --apply --root " + re.escape(str(root)) +
+        r" --grace-seconds " + number +
+        r" --wait-terminal (" + number + r") --only " + re.escape(name) +
+        r"(?=$|[\s;])", argv)
+    return m is not None and float(m.group(1)) > 0
 
 
 def _arming_failed(name: str, root: Path, why: str) -> None:
@@ -969,7 +1081,7 @@ def _arming_failed(name: str, root: Path, why: str) -> None:
             "the tree stays whole until a manual sweep or another "
             "script exit arms one\n")
     try:
-        if (root / name).is_dir():
+        if (root / name).is_dir() and not (root / name).is_symlink():
             (root / name / "REAPER-FAILED").write_text(text)
     except OSError as e:
         text += f"(REAPER-FAILED couldn't be written either: {e})\n"
@@ -981,6 +1093,67 @@ def _clear_arming_failed(name: str, root: Path) -> None:
         (root / name / "REAPER-FAILED").unlink()
     except OSError:
         pass
+
+
+def _wait_and_reap(d: Path, root: Path, apply: bool, grace: float,
+                   bound: float) -> dict[str, object]:
+    """Wait, reap, and wait again when the folder changed under the reap.
+
+    This loop is what a loaded unit's name couldn't prove. The
+    detached process spends its last phase outside the wait entirely,
+    in a harvest that may run for minutes, and fast controls finishing
+    there remove their own keep before anyone rechecks. Their trap
+    collides with this unit and returns success, so this process owns
+    the outcome either way: a folder that changed, went live or hasn't
+    served its grace gets a fresh bound and another wait, and a folder
+    that waiting can't fix gets ``REAPER-FAILED`` naming the reason. A
+    marker is its own record, a mount mustn't be written to, and an
+    already reaped folder needs nobody, so those three get no file.
+    The window between the last recheck and the deletion itself stays,
+    since closing it would take a lock the controls also hold; the
+    docs promise no more than this loop gives.
+    """
+    row: dict[str, object] = {}
+    for _attempt in range(REWAIT_ATTEMPTS):
+        # The wait judges mounts before it stats anything, so a
+        # transient one is polled through rather than ending the
+        # detached reaper on its first look. What a folder is gets
+        # checked only once the wait comes back clean.
+        why = wait_terminal(d, grace, bound)
+        if why:
+            row = {"name": d.name, "kept": why}
+            if apply and not MARKER_BLOCKERS & set(why) \
+                    and not _mount_blockers(d):
+                # The bound ran out on grace or a live blocker, a
+                # polling waiter near its bound included.
+                _arming_failed(d.name, root,
+                               "the waiter's bound ran out with "
+                               + "; ".join(why))
+            return row
+        if d.is_symlink() or not d.is_dir():
+            return {"name": d.name,
+                    "kept": ["not a top-level farm-* directory"]}
+        row = reap(d, apply, grace)
+        if not row.pop("rewait", False):
+            kept = row.get("kept")
+            if apply and isinstance(kept, list) and kept \
+                    and not _mount_blockers(d) \
+                    and ((d / "tree").exists()
+                         or (d / "tree.tar.gz").exists()):
+                _arming_failed(d.name, root,
+                               "the waiter kept the folder: "
+                               + "; ".join(str(x) for x in kept))
+            return row
+    kept = row.get("kept")
+    if apply and not _mount_blockers(d):
+        _arming_failed(
+            d.name, root,
+            f"the folder changed or went live under {REWAIT_ATTEMPTS} "
+            "reap attempts, so the waiter stopped rather than waiting "
+            "forever; last word was "
+            + ("; ".join(str(x) for x in kept)
+               if isinstance(kept, list) else "a changed folder"))
+    return row
 
 
 def detach(name: str, root: Path, grace: float) -> int:
@@ -996,11 +1169,12 @@ def detach(name: str, root: Path, grace: float) -> int:
     # two ways that happens need opposite answers. A waiter that saw
     # the controls' KEEP-TREE ended its wait and is being collected,
     # so a plain collision followed by || true left nobody behind.
-    # Short controls that came and went between polls leave the same
-    # waiter still polling, and that waiter will see the fresh
-    # receipts at its next poll. Retrying separates them: a collected
-    # unit clears in well under this window, while a live one is
-    # still there to be asked about afterwards.
+    # The other waiter may not be polling at all, since it can be
+    # inside its reap while fast controls finish; its loop is what
+    # sends it back to waiting when the receipts have moved, and a
+    # marker is what it leaves when waiting can't fix the folder.
+    # Retrying separates a collected unit from that live one, and the
+    # argv check says the live one really is this folder's waiter.
     r = run(*cmd)
     why = (r.stdout + r.stderr).strip()
     for delay in (0.1, 0.3, 0.7, 1.5):
@@ -1015,11 +1189,12 @@ def detach(name: str, root: Path, grace: float) -> int:
             print(why)
         return 0
     unit = f"reap-{name}.service"
-    if "already" in why and _unit_is_waiter(unit, name):
+    if "already" in why and _unit_is_waiter(unit, name, root):
         _clear_arming_failed(name, root)
-        print(f"farm-reaper: {unit} is already armed and still "
-              f"waiting on {name}; its next poll sees the fresh "
-              "receipts, so no second waiter is needed")
+        print(f"farm-reaper: {unit} is already armed for {name}; "
+              "that waiter waits again if the folder changed under "
+              "its reap, and leaves REAPER-FAILED when waiting can't "
+              "fix it, so no second waiter is needed")
         return 0
     _arming_failed(name, root,
                    why or f"systemd-run failed rc={r.returncode}")
@@ -1080,28 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
             # Before is_dir, which would follow a link into the mount.
             row = {"name": name, "kept": mount_why}
         elif args.wait_terminal:
-            # The wait judges mounts before it stats anything, so a
-            # transient one is polled through rather than ending
-            # the detached reaper on its first look. What a folder
-            # is gets checked only once the wait comes back clean.
-            why = wait_terminal(d, grace, args.wait_terminal)
-            if why:
-                row = {"name": name, "kept": why}
-                if args.apply and not MARKER_BLOCKERS & set(why) \
-                        and not _mount_blockers(d):
-                    # The bound ran out on grace or a live blocker.
-                    # A marker is its own record and a mount mustn't
-                    # be written to, but everything else leaves the
-                    # reason where a sweep or a person finds it.
-                    _arming_failed(
-                        name, root,
-                        "the waiter's bound ran out with "
-                        + "; ".join(why))
-            elif d.is_symlink() or not d.is_dir():
-                row = {"name": name,
-                       "kept": ["not a top-level farm-* directory"]}
-            else:
-                row = reap(d, args.apply)
+            row = _wait_and_reap(d, root, args.apply, grace,
+                                 args.wait_terminal)
         elif d.is_symlink() or not d.is_dir():
             if not args.only and not d.is_symlink():
                 continue  # a sweep doesn't report every farm-*.log beside them
@@ -1111,7 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
         elif grace and time.time() - newest_receipt_mtime(d) < grace:
             row = {"name": name, "kept": ["grace not elapsed"]}
         else:
-            row = reap(d, args.apply)
+            row = reap(d, args.apply, grace)
         rows.append(row)
         print(json.dumps(row), flush=True)
     total = sum(v for r in rows

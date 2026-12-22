@@ -83,12 +83,18 @@ when it finishes, so controls may arrive long after the grace hour; their
 own trap then arms the reaper again, and the harvest carries their receipts.
 That rearm doesn't get to fail quietly. Controls refuse a folder without
 `DONE`, since it hasn't finished, and the wrapper restores `DONE` if their
-body moves it and rechecks the shipped files before it exits. The first
-waiter may also still be loaded when controls finish, either on its way out
-because `KEEP-TREE` ended its wait or still polling because short controls
-came and went between polls, so `--detach` retries while a collected unit
-clears, asks systemd whether a live waiter remains, and writes
-`REAPER-FAILED` into the folder when neither answer arms anybody. The
+body moves it, verifies the restore, and rechecks the shipped files before
+it exits. The first waiter may also still be loaded when controls finish,
+and it may not be polling at all: fast controls can run to completion
+inside its harvest and remove their own keep there, which an active unit
+says nothing about. So `--detach` retries while a collected unit clears
+and then believes a collision only when the unit's argv is the waiter it
+launches itself, for this root and this folder. The loop carries the rest,
+because the reap snapshots the receipts before it does any slow work and
+judges grace again at that moment. A folder that changed under the reap
+sends the waiter back to waiting on a fresh bound, while one that waiting
+can't fix gets `REAPER-FAILED` naming the reason, as does one that moves
+under every attempt. The
 waiter it arms only ends its wait early for the markers themselves,
 never for their names in blocker text: a process blocker quotes a
 command line, and the shell that launches controls guards on
@@ -135,14 +141,16 @@ root resolves once, and mount blockers return before anything stats the
 folder, so a hung FUSE mount is refused unread instead of hanging the
 reaper. A sweep refuses a root it can't judge at all before listing it.
 
-Two blind spots stay, and they're worth knowing rather than papering
+A few blind spots stay, and they're worth knowing rather than papering
 over. Ignored files go with the tree, because ignored means disposable:
 that's mostly the point for build output, but anything only an ignored
 file holds goes too. A process holding an open file in the tree from
 another directory also stays invisible, since the process check reads
 command lines and working directories rather than scanning every
-descriptor on the host. The grace hour and `KEEP-TREE` are the answer for
-a tree somebody is still sitting in.
+descriptor on the host. Controls that arrive between the last recheck and
+the deletion itself are the third one, because closing that window would
+take a lock the controls also hold when they stamp `KEEP-TREE`. The grace
+hour and `KEEP-TREE` are the answer for a tree somebody is still sitting in.
 
 ```bash
 python3 scripts/disposable-farm/farm_reaper.py                    # dry run, whole root

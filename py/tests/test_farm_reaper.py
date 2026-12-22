@@ -1086,8 +1086,9 @@ def test_controls_rearm_through_a_loaded_reap_unit(
         d = stamped(st, tmp_path, f"farm-{tag}-4", controls="expected")
         state, env = stub_systemd(tmp_path, tag)
         unit = state / f"reap-{d.name}.service"
-        old = (f"python3 {d}/farm_reaper.py --apply --root {tmp_path} "
-               f"--only {d.name}")
+        old = (f"python3 {d}/farm_reaper.py --apply "
+               f"--root {tmp_path.resolve()} --grace-seconds 3600.0 "
+               f"--wait-terminal 25200.0 --only {d.name}")
         unit.write_text(old)
         if seed == "exiting":
             (state / "exiting").touch()
@@ -1312,3 +1313,218 @@ def test_a_waiter_whose_bound_runs_out_leaves_the_reason(
                     "--wait-terminal", "0.1"]) == 2
     failed = (d / "REAPER-FAILED").read_text()
     assert "grace not elapsed" in failed and (d / "tree").is_dir()
+
+
+def _age_receipts(d: Path, seconds: float = 7200) -> None:
+    old = time.time() - seconds
+    for p in d.rglob("*"):
+        if "tree" not in p.relative_to(d).parts and p.is_file() \
+                and not p.is_symlink():
+            os.utime(p, (old, old))
+
+
+def test_controls_finishing_during_the_harvest_earn_a_fresh_wait(
+        st: ModuleType, fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The fast-controls race an active unit can't answer. The waiter
+    # is past its wait and inside a slow harvest when unplanned
+    # controls run to completion and remove their own keep, so their
+    # trap collides with the reaping unit and is told that waiter
+    # still owns the folder. Grace was only judged in the wait, and
+    # the receipts fingerprint came after the harvest, so the fresh
+    # receipts became the baseline and the tree went seconds later.
+    # The waiter has to notice what arrived, go back to waiting, and
+    # harvest the controls on the attempt that finally deletes.
+    d = stamped(st, tmp_path, "farm-race-1")
+    state, env = stub_systemd(tmp_path, "race")
+    unit = state / f"reap-{d.name}.service"
+    waiter = (f"python3 {d}/farm_reaper.py --apply "
+              f"--root {tmp_path.resolve()} --grace-seconds 2.0 "
+              f"--wait-terminal 3.0 --only {d.name}")
+    unit.write_text(waiter)  # this very process, as systemd reports it
+    (d / "harvest.py").write_text(
+        "import pathlib, subprocess\n"
+        "b = pathlib.Path(__file__).parent\n"
+        "with (b.parent / 'harvests.log').open('a') as f:\n"
+        "    f.write('harvest\\n')\n"
+        "if not (b / 'CONTROLS-DONE').exists():\n"
+        "    subprocess.run(['bash', str(b / 'run-controls.sh')],"
+        " check=True)\n"
+        "log = (b / 'logs' / 'control.log')\n"
+        "(b / 'harvest.tar.gz').write_bytes(\n"
+        "    b'harvest:' + (log.read_bytes() if log.exists() else b''))\n")
+    _age_receipts(d)
+    monkeypatch.setenv("PATH", env["PATH"])
+    monkeypatch.delenv("FARM_KEEP_TREE", raising=False)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", d.name,
+                    "--grace-seconds", "2",
+                    "--wait-terminal", "3"]) == 0
+    # Two harvests are the proof: the first attempt saw the receipts
+    # arrive under it and deleted nothing, and only the second,
+    # after a fresh grace, took the tree.
+    assert (tmp_path / "harvests.log").read_text().splitlines() == \
+        ["harvest", "harvest"]
+    assert not (d / "tree").exists()
+    assert (d / "CONTROLS-DONE").is_file()
+    assert b"control" in (d / "harvest.tar.gz").read_bytes()
+    assert not (d / "KEEP-TREE").exists()
+    assert not (d / "REAPER-FAILED").exists()
+    assert unit.read_text() == waiter  # no second waiter was armed
+
+
+def test_controls_in_the_gap_before_the_reap_still_earn_their_grace(
+        fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # Snapshotting at reap entry isn't enough on its own. Controls
+    # that finish while reap()'s own blocker scan is running are
+    # already in that snapshot, so only judging grace again inside
+    # the reap catches them; the wait that passed them is over.
+    d = folder(tmp_path, "farm-gap-2")
+    _age_receipts(d)
+    scans = 0
+
+    def procs() -> dict[int, tuple[str, str]]:
+        nonlocal scans
+        scans += 1
+        if scans == 2:  # the wait has passed; this scan is reap()'s
+            (d / "CONTROLS-DONE").write_text("0\n")
+            (d / "logs" / "control.log").write_text("control\n")
+        return {}
+
+    monkeypatch.setattr(fr, "farm_procs", procs)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", d.name,
+                    "--grace-seconds", "3600",
+                    "--wait-terminal", "0.2"]) == 2
+    assert (d / "tree").is_dir()
+    assert "grace not elapsed" in (d / "REAPER-FAILED").read_text()
+
+
+def test_a_folder_kept_past_the_wait_gets_a_waiter_or_a_marker(
+        fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The controls' trap already returned success on the collision,
+    # so the waiter itself owns every outcome past its wait. A change
+    # during preservation used to stay whole with neither a reaper
+    # nor a marker, and a plain refusal did the same.
+    d = folder(tmp_path, "farm-hash-3")
+    real = cast(Callable[[Path], tuple[int, list[str]]], fr.preserve_hashes)
+    calls = 0
+
+    def hashing_then_moving(folder_path: Path) -> tuple[int, list[str]]:
+        nonlocal calls
+        calls += 1
+        out = real(folder_path)
+        if calls == 1:
+            (folder_path / "CONTROLS-DONE").write_text("0\n")
+        return out
+
+    monkeypatch.setattr(fr, "preserve_hashes", hashing_then_moving)
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", d.name,
+                    "--grace-seconds", "0",
+                    "--wait-terminal", "1"]) == 0
+    assert calls == 2 and not (d / "tree").exists()
+    assert not (d / "REAPER-FAILED").exists()
+
+    # What waiting can't fix leaves its reason in the folder instead.
+    monkeypatch.setattr(fr, "preserve_hashes", real)
+    e = folder(tmp_path, "farm-held-4")
+    (e / "tree" / "only-here.txt").write_text("evidence\n")
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", e.name,
+                    "--grace-seconds", "0",
+                    "--wait-terminal", "1"]) == 2
+    assert (e / "tree").is_dir()
+    assert "untracked" in (e / "REAPER-FAILED").read_text()
+
+    # And a harvest that moves the folder every time it runs can't
+    # keep the unit waiting forever; the marker ends it by name.
+    f = folder(tmp_path, "farm-loop-5")
+    (f / "harvest.py").write_text(
+        "import pathlib\n"
+        "b = pathlib.Path(__file__).parent\n"
+        "with (b.parent / 'loops.log').open('a') as out:\n"
+        "    out.write('harvest\\n')\n"
+        "(b / 'harvest.tar.gz').write_bytes(b'h')\n"
+        "with (b / 'tree' / 'big.bin').open('ab') as out:\n"
+        "    out.write(b'x')\n")
+    assert fr.main(["--root", str(tmp_path), "--apply", "--only", f.name,
+                    "--grace-seconds", "0",
+                    "--wait-terminal", "1"]) == 2
+    assert len((tmp_path / "loops.log").read_text().splitlines()) == \
+        fr.REWAIT_ATTEMPTS
+    assert (f / "tree").is_dir()
+    assert "changed" in (f / "REAPER-FAILED").read_text()
+
+
+def test_a_keep_that_goes_as_the_bound_runs_out_still_leaves_a_reason(
+        fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # The recheck knows the marker is gone, so returning the stale
+    # marker blocker would tell main() a record is standing when
+    # none is, and the folder would get neither waiter nor file.
+    d = folder(tmp_path, "farm-bound-7")
+    (d / "KEEP-TREE").touch()
+
+    def procs() -> dict[int, tuple[str, str]]:
+        (d / "KEEP-TREE").unlink(missing_ok=True)
+        return {}
+
+    monkeypatch.setattr(fr, "farm_procs", procs)
+    why = fr.wait_terminal(d, grace=0, bound=0)
+    assert why and not fr.MARKER_BLOCKERS & set(why), why
+
+
+def test_a_loaded_unit_proves_a_waiter_only_with_its_own_argv(
+        fr: ModuleType, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    # An active unit whose command merely names the script and the
+    # folder proves very little: a same-named folder under another
+    # root passed, and so did a run with no wait in it at all. The
+    # collision counts as a waiter only when the argv is the one
+    # detach itself launches, for this root and this folder.
+    root = tmp_path.resolve()
+    name = "farm-unit-8"
+    good = (f"/usr/bin/python3 {root}/{name}/farm_reaper.py --apply "
+            f"--root {root} --grace-seconds 3600.0 "
+            f"--wait-terminal 25200.0 --only {name}")
+    shown = {"argv": good, "active": "active", "sub": "running"}
+
+    def show(*_a: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            _a, 0,
+            "LoadState=loaded\n"
+            f"ActiveState={shown['active']}\nSubState={shown['sub']}\n"
+            f"ExecStart={{ path=/usr/bin/python3 ; argv[]={shown['argv']} ; "
+            "ignore_errors=no ; }\n", "")
+
+    monkeypatch.setattr(fr, "run", show)
+    assert fr._unit_is_waiter(f"reap-{name}.service", name, root)
+    for argv in (good.replace(" --apply", ""),
+                 good.replace(" --wait-terminal 25200.0", ""),
+                 good.replace("--wait-terminal 25200.0",
+                              "--wait-terminal 0"),
+                 good.replace(f"--root {root}", f"--root {root}-other"),
+                 good.replace(f"--only {name}", "--only farm-other-9"),
+                 f"python3 {root}/{name}/farm_reaper.py --only {name}"):
+        shown["argv"] = argv
+        assert not fr._unit_is_waiter(f"reap-{name}.service", name, root), argv
+    shown.update(argv=good, sub="exited")
+    assert not fr._unit_is_waiter(f"reap-{name}.service", name, root)
+
+
+def test_a_done_the_wrapper_cant_restore_gets_a_named_keep(
+        st: ModuleType, tmp_path: Path) -> None:
+    # The restore didn't verify itself. A body that deletes DONE and
+    # the wrapper's backup under $A left cp failing, the wrapper
+    # saying "DONE restored" anyway, the keep pair removed, and the
+    # trap arming nobody because DONE was gone.
+    d = stamped(st, tmp_path, "farm-done-9", controls="expected")
+    state, env = stub_systemd(tmp_path, "done")
+    (d / "controls-body.sh").write_text(
+        'rm "$B/DONE"; rm -f "$A"/DONE.controls.*\n')
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (d / "DONE").exists()
+    assert (d / "KEEP-TREE").exists() and (d / "UNIDENTIFIED").exists()
+    assert "DONE" in (d / "UNIDENTIFIED").read_text()
+    assert "DONE restored" not in r.stdout
+    assert not (state / f"reap-{d.name}.service").exists()

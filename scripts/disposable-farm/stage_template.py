@@ -50,13 +50,16 @@ the controls wrapper removes the pair when it finishes, and its own
 trap then arms the reaper the first ``KEEP-TREE`` turned away. That
 rearm can't fail silently. Controls need ``DONE`` before their body
 runs, because a folder without it is staged, live, or crashed, and
-the wrapper restores ``DONE`` if the body moves it, rechecks the
-shipped files it checked at preflight, and leaves a named keep
-rather than a folder nobody will reap. The reaper's ``--detach``
-answers the remaining case itself: a reap unit that's still loaded
-may be a waiter on its way out or one that's still polling, so it
-retries, then asks systemd which one it has, and writes
-``REAPER-FAILED`` into the folder when neither answer arms anybody.
+the wrapper restores ``DONE`` if the body moves it and verifies the
+restore, rechecks the shipped files it checked at preflight, and
+leaves a named keep rather than a folder nobody will reap. The
+reaper answers the remaining case itself. A reap unit that's still
+loaded may be a waiter on its way out, or a live one that's inside
+its harvest while fast controls finish, so ``--detach`` retries and
+then believes only its own waiter argv for this root and folder. That
+waiter doesn't need to be polling to be safe, because it waits again
+whenever the folder changed under its reap and leaves
+``REAPER-FAILED`` when waiting can't fix the folder.
 The waiter only ends its wait early for the markers themselves,
 since a process blocker quotes a command line and the shell that
 launches controls has ``KEEP-TREE`` in its own guard while it
@@ -263,8 +266,19 @@ rm -f "$B/CONTROLS-DONE" "$B/FAILED-CONTROLS"
 if [ "$rc" != 0 ]; then echo "rc=$rc at=$(date -Is) body=controls-body.sh" > "$B/FAILED-CONTROLS"; fi
 echo "$rc" > "$B/.CONTROLS-DONE.tmp.$$" && mv "$B/.CONTROLS-DONE.tmp.$$" "$B/CONTROLS-DONE"
 # The wrapper owns DONE through the body: a body that deletes or
-# rewrites it can't turn the trap off or restate the run's code.
-if ! cmp -s "$A/DONE.controls.$$" "$B/DONE"; then cp "$A/DONE.controls.$$" "$B/DONE"; say "DONE restored: the controls body moved it, and the wrapper owns the terminal marker"; fi
+# rewrites it can't turn the trap off or restate the run's code. The
+# restore verifies itself, since a body that also clobbers the backup
+# under $A would otherwise leave cp failing, a cheerful "restored",
+# the keep pair removed, and a trap that arms nobody.
+if ! cmp -s "$A/DONE.controls.$$" "$B/DONE"; then
+  cp "$A/DONE.controls.$$" "$B/DONE" 2>/dev/null || true
+  if cmp -s "$A/DONE.controls.$$" "$B/DONE"; then
+    say "DONE restored: the controls body moved it, and the wrapper owns the terminal marker"
+  else
+    say "UNIDENTIFIED at terminal: DONE couldn't be restored from the wrapper's backup, so the trap can't arm a reaper and KEEP-TREE stays"
+    echo "DONE couldn't be restored after controls" > "$B/UNIDENTIFIED"; touch "$B/KEEP-TREE"
+  fi
+fi
 rm -f "$A/DONE.controls.$$"
 ''' + _terminal_guard_bash() + '''
 if [ -e "$B/CONTROLS-EXPECTED" ] && [ ! -e "$B/UNIDENTIFIED" ]; then rm -f "$B/CONTROLS-EXPECTED" "$B/KEEP-TREE"; fi
