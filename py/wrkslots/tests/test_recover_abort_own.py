@@ -11,6 +11,7 @@ runs for validate slots, so an agent create never triggers it.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 
@@ -221,7 +222,7 @@ def test_owner_pid_does_not_unlock_abort_import_or_resume(
 
 @pytest.mark.ordinary_environment(reason="owner liveness is judged by host-visible process IDs (#2065)")
 def test_abort_without_coordinator_refuses_a_foreign_journal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     project, _repository, _remote = make_project(tmp_path)
     update_configuration(project, post_provision_hooks=["false"])
@@ -232,29 +233,50 @@ def test_abort_without_coordinator_refuses_a_foreign_journal(
 
     # Rewrite the recorded owner to a process identity not in the
     # invoking process ancestry: the caller must not be able to pass.
-    owner = wrkslots._read_process_identity(999999 % 4096 + 1)
-    import json
+    # A sleeper this test spawns is live by construction and, as the
+    # caller's child, can never be its ancestor. A hard-coded low PID
+    # is live only by luck on the host that chose it, so a host without
+    # that process failed setup here with "owner PID ... is not live".
+    # The rewrite goes through _write_journal, which records the
+    # matching append-only progress first: editing the file alone is
+    # refused as tampered provenance before the owner check runs, so
+    # the old form never exercised the ancestry proof at all.
+    sleeper = subprocess.Popen(["sleep", "60"])
+    try:
+        owner = wrkslots._read_process_identity(sleeper.pid)
 
-    raw = json.loads(journal.read_text(encoding="utf-8"))
-    raw["owner"] = {
-        "pid": owner.pid,
-        "start_ticks": owner.start_ticks,
-        "boot_id": owner.boot_id,
-        "host_id": owner.host_id,
-        "cgroup_path": owner.cgroup_path,
-    }
-    journal.write_text(json.dumps(raw))
+        raw = json.loads(journal.read_text(encoding="utf-8"))
+        raw["owner"] = {
+            "pid": owner.pid,
+            "start_ticks": owner.start_ticks,
+            "boot_id": owner.boot_id,
+            "host_id": owner.host_id,
+            "cgroup_path": owner.cgroup_path,
+        }
+        wrkslots._write_journal(
+            wrkslots._load_config(str(project), "testhost"),
+            raw,
+            journal_path=journal,
+        )
 
-    denied = wrkslots.main(
-        [
-            "--project-root",
-            str(project),
-            "recover",
-            "--slot",
-            "slot01",
-            "--abort-create",
-        ]
-    )
+        denied = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "recover",
+                "--slot",
+                "slot01",
+                "--abort-create",
+            ]
+        )
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=10)
+
     assert denied != 0
+    assert (
+        f"create journal owner PID {sleeper.pid} is not in the "
+        "invoking process ancestry" in capsys.readouterr().err
+    )
     assert journal.is_file()
     assert checkout(project).exists()
