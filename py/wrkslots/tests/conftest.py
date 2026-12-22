@@ -167,6 +167,65 @@ def pinned_process_evidence(
     monkeypatch.setattr(cli, "_capture_process_path_census", census)
 
 
+#: Setting this takes the controlled user bus down; the fixture returns it.
+_USER_BUS_DOWN = "WRKSLOTS_TEST_USER_BUS_DOWN"
+
+
+@pytest.fixture
+def controlled_user_bus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """One `busctl` answer for both editions (#3253 hosted-flake-conditions).
+
+    `shell-command` reads its fixture, then asks `busctl --user status`
+    whether the boxed shell can keep the pane's process ID; that call
+    is shell-command's only bus call in either edition. The shell
+    differential ran the editions one after the other against the
+    runner's real bus and treated Python's answer as the host's
+    settled state, so a bus that dropped Python's probe and answered
+    Rust's a moment later reddened the Eden case on hosted run
+    50850395178 -- Python refused, Rust printed slot-a's line, and
+    the assertion didn't even show Python's stderr. The same Eden
+    registry printed fine in shards 13 and 23, which is what left the
+    sequential probes as the only moving part.
+
+    Nothing in a printed-line case needs a real user manager: the
+    probe's whole effect is one boolean, and no scope is ever
+    entered. The stand-in answers only the exact status call, argument
+    count included, so a changed probe in either edition fails the
+    printed-line cases instead of skipping them. The returned
+    environment name gives the refusal its own case: set it and the
+    bus is down, whatever the inherited environment said.
+
+    This is a named fixture rather than an autouse one because
+    `test_slot_images` shells genuinely need the real bus, and a case
+    that really enters a scope mustn't have its StartTransientUnit
+    call answered here; the census callers go by absolute path either
+    way. The shell-command differential requests it for its whole
+    module, while a case elsewhere that prints one shell line among
+    other work, like the validate-root legacy case, requests it by
+    name. Every edition subprocess inherits the caller's PATH, with
+    the session's git stand-in still findable behind this directory.
+    """
+    directory = tmp_path / "user-bus-bin"
+    directory.mkdir()
+    busctl = directory / "busctl"
+    busctl.write_text(
+        "#!/bin/sh\n"
+        'if [ "$#" -ne 3 ] || [ "$*" != "--user status org.freedesktop.systemd1" ]; then\n'
+        '    echo "unexpected busctl call: $*" >&2\n'
+        "    exit 97\n"
+        "fi\n"
+        f'[ -n "${{{_USER_BUS_DOWN}:-}}" ] && exit 1\n'
+        "exit 0\n"
+    )
+    busctl.chmod(0o755)
+    monkeypatch.delenv(_USER_BUS_DOWN, raising=False)
+    inherited = os.environ.get("PATH", "")
+    monkeypatch.setenv(
+        "PATH", f"{directory}{os.pathsep}{inherited}" if inherited else str(directory)
+    )
+    return _USER_BUS_DOWN
+
+
 #: Opt-in for load-quarantined cases (#1267 wrkslots-load-robust).
 _QUARANTINE_ENV = "WRKSLOTS_INCLUDE_QUARANTINED"
 
