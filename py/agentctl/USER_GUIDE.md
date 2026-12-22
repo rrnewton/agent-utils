@@ -4549,7 +4549,13 @@ no registered agent the own workspace cannot resolve and enable refuses
 naming that. The keeper is the
 `agentctl adv ops watch` daemon (unit `agent-watch.service`) with its `tab_hygiene`
 duty on, installed by `install-units`; `tabs enable` prints the listing dry
-run first, refuses changing nothing when the dry run is not safe to act on
+run first, and that dry run names the order moves a pass takes in
+`would_do`, ahead of the planner's actions, because a pass reconciles order
+before the planner runs. It re-reads the shown order and the labels after its
+census, the way the pass does, so `tab_order_unproven` names why no moves
+could be proven when either read fails or no guarded socket stands, and
+`would_do` then carries none rather than ranking tabs on labels nobody read.
+Enable refuses changing nothing when the dry run is not safe to act on
 (an unresolved own workspace, an incomplete records census, a proposed close
 that fails the close-time re-check rules, an existing opt-out pin, or the
 other runner already active), then installs and starts the keeper, records

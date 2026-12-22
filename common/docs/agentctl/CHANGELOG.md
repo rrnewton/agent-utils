@@ -16,6 +16,12 @@ again.
 
 ## [Unreleased]
 
+## [0.51.17] - 2026-12-24
+
+### Fixed
+
+- A tabs dry run names the order moves a pass takes, because the pass reconciles order before the planner and the listing used to report only planner actions. Enabling through the keeper now names the timer route too, since forcing it would drop hand-added unit lines.
+
 ## [0.51.16] - 2026-12-24
 
 ### Fixed
