@@ -688,8 +688,8 @@ def walk_taps(page: Page) -> None:
     # A tap deep in a long paragraph starts at its sentence's piece,
     # and the reader's scroll does not move for it.
     long_para = page.locator("#doc-body > p", has_text="LONGtapsSTART").first
-    scroll_body_to_centre(long_para, 0.8)
-    # Let follow-scroll settle: the top holds still across three looks.
+    long_para.evaluate("el => el.scrollIntoView({ block: 'center' })", timeout=20_000)
+    # Follow-scroll may lift it clear of strip; settle before no-move claim.
     before = scroll_top()
     stable = 0
     deadline = time.time() + 20
