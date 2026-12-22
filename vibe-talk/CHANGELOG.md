@@ -18,9 +18,13 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.1 — 2026-12-22
+
+Escape acts in the column holding the keys while Transcripts stands on the left, so the right column's reply, thread or empty box gets its own Back instead of closing a view the reader isn't looking at; the browser's Back has no column and still takes Transcripts from anywhere. An open transcript day is a level of its own, as each open document is, so Back, Escape and the place key find the index first. Transcripts over the thread list is painted over the cards too, where the button used to name a view the list still covered. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.0 — 2026-12-22
 
-The lower-right button opens a checked list of modes — Voice, Channel, Documents and Transcripts — instead of cycling on every press, and nothing changes until a row is chosen. Shell stands in the list disabled, since it has no backend yet, and a read-scope page doesn't see it at all. Ctrl+7 (Cmd+7 on a Mac) goes to Transcripts, Back, Escape and Tab leave the list or Transcripts itself before anything underneath, while the other view chords and deep links land where they always did. (#3359 vibe-talk-mode-popup)
+The lower-right button opens a checked list of modes — Voice, Channel, Documents and Transcripts — instead of cycling on every press, and nothing changes until a row is chosen. Shell stands in the list disabled, since it has no backend yet, and a read-scope page doesn't see it at all. Ctrl+7 (Cmd+7 on a Mac) goes to Transcripts, Tab leaves the list choosing nothing, and Back and Escape leave Transcripts itself before anything underneath, while the other view chords and deep links land where they always did. (#3359 vibe-talk-mode-popup)
 
 ## 0.13.4 — 2026-12-21
 

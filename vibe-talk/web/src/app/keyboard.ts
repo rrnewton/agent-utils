@@ -221,6 +221,8 @@ export interface KeyboardCompositionDependencies<
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
   closeTranscripts?(): void;
+  transcriptDayOpen?(): boolean;
+  closeTranscriptDay?(): void;
   cycleReadMode(): void;
   readModeSaid(): string;
   searchOpen(): boolean;
@@ -794,6 +796,7 @@ export function createKeyboardComposition<
     closeRowMenuOnEscape: (event) => deps.closeRowMenuOnEscape(event),
     replyDocked: () => deps.replyDocked(),
     replyKeysHere: () => deps.replyKeysHere(),
+    inSide: () => deps.inSide(),
     closeReply: () => deps.closeReply(),
     threadListOnScreen: () => deps.threadListOnScreen(),
     threadListBack: () => deps.threadListBack(),
@@ -803,6 +806,8 @@ export function createKeyboardComposition<
     leaveThread: () => leaveThread(),
     transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
     closeTranscripts: () => { if (deps.closeTranscripts) deps.closeTranscripts(); },
+    transcriptDayOpen: () => (deps.transcriptDayOpen ? deps.transcriptDayOpen() : false),
+    closeTranscriptDay: () => { if (deps.closeTranscriptDay) deps.closeTranscriptDay(); },
     keyContext: (target) => keyContext(target),
     selectRow: (pane, row, bring) => selectRow(pane, row, bring),
     settleFocus: () => settleFocus(),

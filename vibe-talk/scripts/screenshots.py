@@ -544,7 +544,8 @@ def record_capture(path: Path, data: bytes, label: str) -> Verdict:
 #: timeout=...)`) is a deadline for a state the page is to reach, never a measure of how fast it gets
 #: there, so each is stretched by this much: on a host running several validation gates at once a
 #: fresh load took more than the 10 s it was given to show the control pane. A state that is never
-#: reached still fails, only later.
+#: reached still fails, only later. The walks' hang backstop is already the outer bound, so a wait
+#: given it (`_hang_backstop_ms`) isn't stretched past it.
 WAIT_PATIENCE = 3
 
 #: How long a scene's expectations are looked at again, all together, before it is called unreached.
@@ -580,6 +581,18 @@ def _browser_waits() -> "ModuleType":
     return cast("ModuleType", module)
 
 
+def _hang_backstop_ms() -> int:
+    """The browser walks' hang backstop (`#2077`, owner rule 346), for a gating wait.
+
+    A wait the popup's own walk also takes — the settle below is called from a page
+    this harness never wrapped — can't lean on `WAIT_PATIENCE` stretching it, and a
+    state the page is to reach shouldn't be judged by how fast a loaded host gets
+    there. Best-effort waits, whose timeout is the answer rather than a failure,
+    keep their own clocks.
+    """
+    return int(_browser_waits().HANG_BACKSTOP_MS)
+
+
 def _patient_waits(page: Page) -> None:
     """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`, and
     remember the condition of each wait, so a scene that times out can say which wait it was.
@@ -591,6 +604,7 @@ def _patient_waits(page: Page) -> None:
     never observed and the wait times out over a correct page. Interval polling asks
     the condition itself, which is what these waits mean."""
     wait = page.wait_for_function
+    backstop = _hang_backstop_ms()
 
     def patient(
         expression: str,
@@ -600,7 +614,7 @@ def _patient_waits(page: Page) -> None:
         polling: float | Literal["raf"] | None = None,
     ) -> object:
         _LAST_WAIT[id(page)] = " ".join(str(expression).split())[:300]
-        stretched = None if timeout is None else timeout * WAIT_PATIENCE
+        stretched = None if timeout is None else timeout if timeout >= backstop else timeout * WAIT_PATIENCE
         return wait(expression, arg=arg, timeout=stretched, polling=100 if polling is None else polling)
 
     setattr(page, "wait_for_function", patient)
@@ -1651,7 +1665,7 @@ def settle_ui(driver: Driver, keep_status: bool = False) -> None:
             pass
     driver.page.wait_for_function(
         "() => !window.__visible('mode-popup') && !window.__visible('docs-fetch-menu')",
-        timeout=5_000,
+        timeout=_hang_backstop_ms(),
     )
     # The freshness pill ("Live · updated …") leaves on its own clock, like "Ready." does:
     # wait for that condition. A pill still up after it is a warning state the page means
@@ -1690,11 +1704,11 @@ def _ensure_pane(driver: Driver, pane: str) -> None:
         return
     view = {"pane-voice": "voice", "pane-discord": "discord", "pane-docs": "docs"}[pane]
     driver.click("view-switch")
-    driver.page.click(f"#mode-popup [data-view='{view}']")
+    driver.page.click(f"#mode-popup [data-view='{view}']", timeout=_hang_backstop_ms())
     driver.page.wait_for_function(
         "(pane) => window.__visible(pane)",
         arg=pane,
-        timeout=5_000,
+        timeout=_hang_backstop_ms(),
     )
 
 def _act_signed_out(driver: Driver) -> None:
@@ -2214,14 +2228,16 @@ def _act_mode_popup(driver: Driver) -> None:
     of the lower-right button, which changes nothing until a row is chosen.
     """
     _act_open_channel(driver)
-    driver.page.wait_for_function("() => !window.__visible('status-line')", timeout=15_000)
+    driver.page.wait_for_function("() => !window.__visible('status-line')", timeout=_hang_backstop_ms())
+    # Best effort, as the settle's own freshness wait is: a pill still up is a
+    # warning state the page means to show, so its clock isn't the backstop.
     try:
         driver.page.wait_for_function(
             "() => !window.__visible('channel-freshness')", timeout=10_000)
     except Exception:
         pass
     driver.click("view-switch")
-    driver.page.wait_for_function("() => window.__visible('mode-popup')", timeout=5_000)
+    driver.page.wait_for_function("() => window.__visible('mode-popup')", timeout=_hang_backstop_ms())
     driver.settle(300)
 
 
@@ -15168,6 +15184,7 @@ def check_stub_controls() -> list[str]:
 
 SELF_TEST_CHECKS = (
     "a scene that fails names its last wait, the page's state and a failure screenshot (#2655)",
+    "the hang backstop is the outer bound on a gating wait, never stretched past itself (#3359)",
     "the label long press settles the channel's reads before every press and presses again only on a redraw (#2540)",
     "the PNG decoder reconstructs all five row filters correctly",
     "the pop-out's dim check fails a control drawn bright, dimmed twice or moved, and passes one dimmed once",
@@ -15276,6 +15293,23 @@ def check_failure_report_controls(tmp: Path) -> list[str]:
                 problems.append(f"a failed scene's report lacks {needed!r}: {text[:300]}")
     if not (tmp / "failures" / "dark--laptop-1280--82-control.png").exists():
         problems.append("a failed scene left no failure screenshot")
+    # `#3359`: an ordinary deadline is stretched, and the hang backstop isn't —
+    # it's already the outer bound, and the settle the popup's walk calls on a
+    # page this harness never wrapped has to mean the same wait here.
+    seen: list[float | None] = []
+
+    class WaitProbe:
+        def wait_for_function(self, expression: str, *, arg: object = None, timeout: float | None = None,
+                              polling: object = None) -> object:
+            seen.append(timeout)
+            return None
+
+    probe = WaitProbe()
+    _patient_waits(cast("Page", probe))
+    probe.wait_for_function("() => true", timeout=15_000)
+    probe.wait_for_function("() => true", timeout=_hang_backstop_ms())
+    if seen != [15_000 * WAIT_PATIENCE, _hang_backstop_ms()]:
+        problems.append(f"the patient waits stretched {seen}, not an ordinary deadline alone")
     return problems
 
 
