@@ -95,6 +95,8 @@ export interface ReplySessionDependencies {
    */
   resumeAfterSend?: () => void;
   sideColumnUp(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   queueOutgoingMessage(entry: Record<string, unknown>, column?: ReplyColumnLike | null): Promise<unknown>;
   /** The people picked to mention in the reply to message `id` (`#2859`), and letting them go or moving them with its draft. */
   mentionPicksFor(id: string): MentionPick[];
@@ -1762,7 +1764,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
 
   /**
    * Open again the reply put away when its list went (`replyState.pending`), as soon as its message is drawn on a
-   * list on screen: the left column's, or the right one's where it is up. In the stream as Reply opens it,
+   * list in sight where one draws it: the left column's, or the right one's where it is up. In the stream as Reply opens it,
    * words, quote and route and all being the message's draft. The focus goes back into the box only where
    * it was there when the list went and this follows at once; a reply reopened later, its message drawn
    * again when the reader came back to it, leaves the keys where the reader has them. Run after every
@@ -1779,7 +1781,21 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     /** @type {Array<{column: any, list: () => HTMLElement}>} */
     const lists = [{ column: deps.columns.main, list: () => deps.el(deps.pinsView().only ? "pinned-log" : "discord-log") }];
     if (deps.sideColumnUp()) lists.push({ column: deps.columns.side, list: () => deps.leftEl(deps.columns.side.mode === "thread" ? "side-log" : "side-cards") });
-    for (const { column, list } of lists) {
+    // `#3359`: a list in sight first, and no list at all where none is.
+    // `hidden` alone counted Main behind the thread list and the cards
+    // under Transcripts alike, since the stylesheet covers both with
+    // visibility, so a window narrowed out of two columns handed its
+    // reply to a list nobody could see — ahead of the cards in sight
+    // where the list stood alone, and under a day it hid both columns'
+    // boxes for a reply that couldn't take the focus. Under Transcripts
+    // covering the list no channel is in sight in either column, so the
+    // reply waits and closing the view asks again (`closeTranscripts`).
+    // Where a list is in sight but doesn't draw the message — the layout
+    // button back to cards with Main channel off — the drawn list behind
+    // it still takes the hand-off, words and all, as it always did.
+    const sighted = lists.map((one) => ({ ...one, inSight: deps.inColumn(one.column, () => deps.channelInSight()) }));
+    if (!sighted.some((one) => one.inSight)) return;
+    for (const { column, list } of [...sighted.filter((one) => one.inSight), ...sighted.filter((one) => !one.inSight)]) {
       const row = deps.inColumn(column, () => {
         const shown = list();
         return shown && deps.shownNode(shown) ? deps.rowIn(shown, id) : null;

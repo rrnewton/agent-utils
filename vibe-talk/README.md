@@ -9017,7 +9017,7 @@ scrolls from the keyboard the way any web page does:
 | Home, End | The top of the list, or its newest message |
 | Ctrl+Home, Ctrl+End (Cmd on a Mac) | The same from anywhere, a message box included |
 | `/` | Open the search with its field ready; pressed again, back to what you typed |
-| Ctrl+/ (Cmd+/ on a Mac) | The search from anywhere, whatever holds the focus: a message box with a draft (no slash is typed), a picker or slider, Settings, Help, Reply (its draft kept), an open menu or the reading-pace popover (closed first); single keys on or off |
+| Ctrl+/ (Cmd+/ on a Mac) | The search wherever the channel's bar can show, whatever holds the focus there: a message box with a draft (no slash is typed), a picker or slider, Settings, Help, Reply (its draft kept), an open menu or the reading-pace popover (closed first); single keys on or off. On sign-in or Welcome, in Documents, or where no list is in sight it does nothing and closes no menu itself; the mode popup still goes, as it does on any chord. While the full-screen glossary covers the page, or an input method is composing, it doesn't act and the browser keeps its default |
 | Enter, in the search field | Search older messages, a few pages at a time; the button at the head of the list says Stop meanwhile |
 | `,` or Ctrl+, (Cmd+,) | Settings; pressed again, or Esc, back to where you were |
 | Esc | Closes a menu, the search or a sheet; leaves Settings, Help, Reply or a thread (one opened from the thread list goes back to it); leaves the thread list for the view it was chosen from; never marks anything read |
@@ -9037,19 +9037,26 @@ beside the box while the box keeps the focus and the draft, unless the draft is 
 when they page the draft. Every control in Settings keeps its value the moment it changes, so leaving
 Settings, with Back or Esc, is all that saving needs. A key that types a character (`/`, `,`) never
 acts while you are typing in a field, and nothing acts while an input method is composing a word.
-Ctrl+/ (Cmd+/) does: it is the way to the search from wherever you are.
+Ctrl+/ (Cmd+/) does, wherever the channel's bar can show: it is the way to the search from whatever holds the focus there.
 
 `#344 search-shortcut`. The owner: "want reliable cmd-/ for search ... Sometimes just pressing '/'
 doesn't work ... prefer it to just be Cmd-/. Currently that pops open help ... map it to Cmd-? (i.e.
 Cmd-shift-/)." A bare `/` searches only from the list: right after a send the focus is still in the
 message box, where `/` is a slash, and after a channel chosen with the mouse it is on the picker,
-where `/` is the picker's type-to-find. The chord has no such exceptions. It is heard at the window in
-the capture phase, before any other listener of the page, so nothing on the page can swallow it, and
-its browser default is always refused. A held chord opens the search once. An open menu, the pace
-popover or the prompts tray closes first; a reply open in the list, and a message's details sheet,
-stay open. On sign-in and Welcome, in Settings or Help over either, and in
+where `/` is the picker's type-to-find. The chord has no such focus exceptions, wherever the
+channel's bar can show. It is heard at the window in the capture phase, before any other listener
+of the page, so nothing on the page can swallow it, and
+its browser default is refused wherever dispatch hears it. Dispatch stands
+down while the full-screen glossary covers the page, or an input method is
+composing, though, and it returns before it swallows anything there, so the
+browser keeps the chord. A held chord opens the search once. Where it searches, an
+open menu, the pace popover or the prompts tray closes first; a reply open in the list, and a
+message's details sheet,
+stay open. On sign-in and Welcome, in Settings or Help over either, in
 Documents — where the stylesheet hides the channel's bar, and `#3362
-documents-search-chord` owns where the chord ought to go instead — there is
+documents-search-chord` owns where the chord ought to go instead — and
+where no list the bar filters is in sight, or will be when Settings or Help
+closes, a list Transcripts covers and Transcripts alone included, there is
 nothing this bar may search, so the chord does nothing and closes no menu
 itself, though the mode popup still goes, because the selector dismisses
 its list on any chord (`#3359 vibe-talk-mode-popup`). The list of keys
@@ -9119,8 +9126,8 @@ from, so it cannot name a key the page does not answer.
 | `;`, `:`; Ctrl+;, Ctrl+: (Cmd on a Mac) | The long messages, a step a press: expand all, then the unread open and the read folded, then collapse all, and round again; `:` goes the other way. The chords do the same from anywhere, a message box or the search included. See below |
 | `b` | Back to the bookmark, with the message under it selected |
 | `m` | Write to the channel (or the thread you are in); on Reply, the reply; in the call view, to the agent |
-| Ctrl+S (Cmd+S) | The same box from anywhere: typing in the search, on a button, a thread card, Settings, Help or the thread list too. In two columns, the box of the column you are in, or of the one with the selected message; Main's from the thread cards. It never changes the view when the view has a box: in the thread list with **Main channel** on, the box at the foot of the cards. The browser's "Save page" never opens |
-| Ctrl+Enter (Cmd+Enter) | In a message box, send; anywhere else, the message box, as Ctrl+S |
+| Ctrl+S (Cmd+S) | The same box, wherever one waits: typing in the search, on a button, a thread card, Settings, Help or the thread list too. In two columns, the box of the column you are in, or of the one with the selected message; Main's from the thread cards. It never changes the view when the view has a box: in the thread list with **Main channel** on, the box at the foot of the cards. The browser's "Save page" doesn't open, except while the full-screen glossary covers the page, or an input method is composing, when the chord doesn't act and the browser keeps its default |
+| Ctrl+Enter (Cmd+Enter) | In a message box, send; outside a text field and off a link, the message box wherever one waits, as Ctrl+S |
 | ↑ in the empty message box | Select the newest message |
 | Alt+↓, Alt+↑ (Option on a Mac) | The next or previous channel |
 | Ctrl+K (Cmd+K) | Choose a channel; once chosen, the keys are back on the messages |
@@ -9199,30 +9206,38 @@ still leaves the page.
 Ctrl and Cmd both work for every chord on every platform (the owner asked for Ctrl+S on his Mac),
 with one exception: in a text field on a Mac, Ctrl and a letter that macOS uses for text editing
 (Ctrl+K deletes to the end of the line, Ctrl+A and Ctrl+E go to its ends, and the rest) belong to the
-field. There, Cmd+K chooses a channel. Ctrl+S is not one of those keys, so it goes to the message box
-from anywhere on a Mac too.
+field. There, Cmd+K chooses a channel. Ctrl+S is not one of those keys, so on a Mac too it goes to
+the message box wherever one waits.
 
 `#248 composer-key`. Ctrl+S (Cmd+S) opened the search from `#224 keyboard-shortcuts` until the owner
 asked for it to do what it does in other chat clients: "When I'm using keyboard, I want to jump to text
 entry and start typing." It now goes to the box `m` goes to (the channel's, the thread's you are in,
-the reply's while one is open in the list, or on the call's view the agent's box under the transcript), from
-anywhere, including while you are typing in the search, and leaves Settings or Help first. Going to
-the agent's box starts nothing: a conversation starts only when you send. Ctrl+Enter (Cmd+Enter) does the same when the focus is not in a text box;
-in a message box it sends, as before. Held down from outside a box, it goes to the box and leaves the
-draft there unsent: its repeats arrive in the box, and a repeat never sends. The search keeps `/` and
-the magnifying glass, and Ctrl+/ (Cmd+/) from anywhere since `#344 search-shortcut`; the Help list
+the reply's while one is open in the list, or on the call's view the agent's box under the transcript),
+wherever one waits and whatever holds the focus there, including while you are typing in the search;
+it leaves Settings or Help first where a box waits behind them. Going to
+the agent's box starts nothing: a conversation starts only when you send. Ctrl+Enter (Cmd+Enter) does the same outside a text field and off a link;
+in a message box it sends, as before, while in another text field — the search included, where Ctrl+S would go to the box — it stays the field's, and on a link it stays the browser's new tab. Held down where it does go to a waiting box, it leaves the
+draft there unsent: its repeats arrive in the box, and a repeat never sends. Neither write chord acts while the full-screen glossary covers the page, or an input method is composing, because dispatch stands down before it swallows anything there, so the browser keeps Ctrl+S's default. The search keeps `/` and
+the magnifying glass, and Ctrl+/ (Cmd+/) wherever its bar can show since `#344 search-shortcut`; the Help list
 says where Ctrl+S went.
 
 `#403 composer-key-global`. The owner found Cmd+S "selective" in two columns: it did nothing from
-the right column's thread cards or from the thread list. Now it works from everywhere. In two columns it goes to the box of the column the focus is in.
+the right column's thread cards or from the thread list. Now it works from either column and the thread list, wherever a box waits. In two columns it goes to the box of the column the focus is in.
 With the focus in neither column (on the bar, or on the page itself) it goes to the box of the column with the selected message.
 From the thread cards, which have no box, it goes to Main's. With a reply open, it goes to the reply's box, the one box drawn. The
-thread list is left first, as Settings and Help are, for the view it was chosen from, but only where it has no box of its own:
+thread list is left first, as Settings and Help are where a box waits behind them, for the view it was chosen from, but only where it has no box of its own:
 `#422 composer-key-stay` states the rule for every view, that the chord never changes the view when the view on screen has a
 box. With **Main channel** on (`#419 threads-view-main-messages`) the main channel's box is the last card, and Ctrl+S goes to
-it (or to a reply open among the cards) and the thread list stays. The chord is
-heard at the window before any element's own listener, as the search's is, so nothing on the page
-can keep it from the box or let the browser's Save page open. `make -C vibe-talk
+it (or to a reply open among the cards) and the thread list stays. Where no box waits at all —
+Documents, sign-in or Welcome, or a reply among cards Transcripts covers (`#3359
+vibe-talk-mode-popup`) — the chord decides that before it closes anything and leaves Settings or Help
+standing, Ctrl+Enter keeping its browser default without a screen changed for it. A resize behind either
+screen is judged by the layout closing it will show, as the search judges it: widened, the covered cards
+come back beside Transcripts and the chord writes in their reply, while narrowed beside a day it writes
+at Transcripts' foot, because a pending reply reopens nowhere while no channel is in sight and waits for cards it
+can't be seen among yet. The chord is
+heard at the window before any element's own listener, as the search's is, so where dispatch hears it no listener on the page
+can keep it from a box that waits or let the browser's Save page open; the glossary and composition stand-down above comes first. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the
 right and left columns' selected messages, the search glass, the page body, the search field, both
 boxes with a draft, and the thread list.

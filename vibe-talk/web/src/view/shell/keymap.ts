@@ -88,7 +88,7 @@ export interface KeymapActs<Target> {
   jumpList(target: Target, end: boolean): unknown;
   searchFromAnywhere(): unknown;
   searchFromKeyboard(): unknown;
-  /** `#2927 goto-message`. Open the Go to message box, from anywhere. */
+  /** `#2927 goto-message`. Open the Go to message box, wherever the main screen is up or waits behind Settings or Help. */
   gotoMessageFromKeyboard(): unknown;
   settingsFromKeyboard(): unknown;
   keysFromKeyboard(): unknown;
@@ -208,13 +208,18 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       run: (event, target) => jumpList(target, event.key === "End"),
     },
     {
-      // `#344 search-shortcut`. The chord is heard first, at the window, so it searches whatever holds
-      // the focus (`keyDispatch.onEverywhereKey`); the bare "/" is as it was, a character in a field.
+      // `#344 search-shortcut`. The chord is heard first, at the window, so whatever holds the focus
+      // doesn't keep it from a search whose bar can show (`keyDispatch.onEverywhereKey`, `#3359`);
+      // the bare "/" is as it was, a character in a field.
       group: KEYS_PAGE, chords: [{ key: "/" }, { key: "/", mod: true }], everywhere: true,
       // `#248 composer-key`. Ctrl+S was the search's too, from `#224 keyboard-shortcuts`; it is the
       // message box's now, and the list of keys says so, for a reader whose hands still reach for it.
       does: () => `Search the messages; pressed again, back to what you typed. ${modKeyName()}+/ searches from ` +
-        "anywhere: a message box, Settings, Help, Reply (its draft kept), an open menu, with single keys on or off. " +
+        "a message box, Settings, Help, Reply (its draft kept), an open menu, with single keys on or off — " +
+        "wherever the channel's bar can show. On sign-in or Welcome, in Documents, or where no list is in " +
+        "sight, it does nothing and closes no menu itself; the mode popup still goes, as it does on any chord. " +
+        "While the full-screen glossary covers the page, or an input method is composing, the chord doesn't " +
+        "act and the browser keeps its default. " +
         `${modKeyName()}+S, which searched until now, goes to the message box`,
       controls: ["search-toggle"],
       run: (event) => (modHeld(event) ? searchFromAnywhere() : searchFromKeyboard()),
@@ -222,12 +227,15 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     {
       // `#2927 goto-message`. Ctrl+Cmd+M on a Mac (Cmd+M alone is the
       // browser's minimise), Ctrl+Alt+M off one, heard first at the window
-      // as the search's chord is, so it opens whatever holds the focus.
+      // as the search's chord is, so whatever holds the focus doesn't keep it
+      // from opening where the main screen is reachable (`#3359`).
       group: KEYS_PAGE,
       chords: [{ key: "m", mod: true, ctrlMeta: true }, { key: "m", mod: true, alt: true }],
       everywhere: true,
       does: () => `Go to a message by its number: ${modKeyName() === "Cmd" ? "Ctrl+Cmd+M" : "Ctrl+Alt+M"} opens a box ` +
-        "to paste a number, a short reference or a message link into, from anywhere, a message box included. " +
+        "to paste a number, a short reference or a message link into, from anywhere the main screen is up " +
+        "or waits behind Settings or Help, a message box and Documents included; on sign-in or Welcome it " +
+        "does nothing. " +
         "Enter jumps to it, expanded and highlighted as a tapped reference lands, and Back returns. " +
         "The Go to message button on the bar does the same",
       controls: ["goto-message-open"],
@@ -256,7 +264,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     },
     {
       // `#1038 documents-outline-popup`. The reader's outline without the button: g toggles wherever the
-      // single keys reach, and the modified chord from anywhere, as for / and ? (a message box included).
+      // single keys reach, and the modified chord heard at the window (a message box included).
       group: KEYS_PAGE, chords: [{ key: "g" }, { key: "g", mod: true }], everywhere: true,
       does: () => `In Documents, the document outline: opens the section list (with where you are marked), ` +
         "and again closes it. Inside it the arrow keys move, Enter jumps to a section, and Esc closes it. " +
@@ -737,15 +745,20 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     },
     {
       // `#403 composer-key-global`. Heard first, at the window, so nothing the focus is on keeps it
-      // from the box (`keyDispatch.onEverywhereKey`), and a held chord's repeats are refused there too: each is the
-      // browser's Save page as well. The box is focused once.
+      // from the box where dispatch hears it (`keyDispatch.onEverywhereKey`), and a held chord's repeats are
+      // refused there too: each is the browser's Save page as well. The box is focused once. Dispatch
+      // stands down under the full-screen glossary and while an input method composes, though, and it
+      // returns before it swallows anything there, so the browser keeps the chord.
       group: KEYS_WRITING, chords: [{ key: "s", mod: true }], everywhere: true,
-      does: "The message box, from anywhere: typing in the search, on a button, a thread card, Settings, Help or " +
-        "the thread list too. In two columns, the box of the column you are in, or of the one with the selected " +
-        "message; Main's from the thread cards. With a reply open, its box, the one box drawn. It never changes " +
-        "the view when the view has a box: in the Thread list with Main channel on, the box at the foot of the " +
-        "cards; with neither that nor a reply there, back to the view the list was chosen from. " +
-        "Never the Save page of the browser",
+      does: "The message box, wherever one waits: typing in the search, on a button, a thread card, Settings, " +
+        "Help or the thread list too. In two columns, the box of the column you are in, or of the one with the " +
+        "selected message; Main's from the thread cards. With a reply open, its box, the one box drawn. It " +
+        "never changes the view when the view has a box: in the Thread list with Main channel on, the box at " +
+        "the foot of the cards; with neither that nor a reply there, back to the view the list was chosen " +
+        "from. In Documents, on sign-in or Welcome, or with a reply among cards Transcripts covers, there's " +
+        "no box to go to, and it leaves the screen standing. The browser's Save page doesn't open, except " +
+        "while the full-screen glossary covers the page, or an input method is composing, when the chord " +
+        "doesn't act and the browser keeps its default",
       controls: ["channel-compose-text", "reply-text", "compose-text"],
       repeats: true,
       run: (event) => {
@@ -759,7 +772,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     },
     {
       group: KEYS_WRITING, chords: [{ key: "Enter", mod: true }],
-      does: () => `In a message box: send, whatever Enter does. Anywhere else, the message box, as ${modKeyName()}+S does`,
+      does: () => `In a message box: send, whatever Enter does. Outside a text field and off a link, the message box wherever one waits, as ${modKeyName()}+S does`,
       // In a message box the box's own handler sends (`onComposerKey`) and the key never gets here. In
       // another field it is that field's, and on a link it is the browser's (open it in a new tab).
       run: (_event, target) => !isTextField(target) && !isLink(target) && writeFromKeyboard(),

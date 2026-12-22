@@ -200,6 +200,8 @@ export interface TwoColumns {
   channelInSight(): boolean;
   /** Whether the channel will be in sight in that column once the main screen returns (`#3359`). */
   channelInSightOnReturn(): boolean;
+  /** Whether an open reply will still stand among cards Transcripts covers once the main screen returns (`#3359`). */
+  replyCoveredOnReturn(): boolean;
   readonly sideThreads: Map<string, { id: string; summary: unknown }>;
   sideShowing(): boolean;
   readonly COLUMNS_TOO_NARROW: string;
@@ -364,12 +366,36 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * through are hidden with the screen. Only a key judging a return asks
    * this; everything on the main screen keeps the layout that's up.
    */
+  const layoutOnReturn = (): LayoutName => layoutWanted(deps.columnsFitNow(), threadListOffered()) || "one";
   const channelInSightOnReturn = (): boolean => {
     if (deps.view() !== "discord") return false;
-    const layout = layoutWanted(deps.columnsFitNow(), threadListOffered()) || "one";
+    const layout = layoutOnReturn();
     if (deps.columnSide()) return layout === "two" || (layout === "list" && !deps.transcriptsOpen());
     return !deps.transcriptsOpen() && layout !== "list";
   };
+
+  /**
+   * Whether the reply open now will leave writing with nowhere in sight to
+   * go once the main screen returns (`#3359`). A reply among cards the
+   * return still covers is the one box drawn, both columns' own hidden
+   * while it stands, so Ctrl+S in Settings or Help over it used to close
+   * the screen and only then find that out. The layout the return decides
+   * is the one asked, as the search asks it: widened from the covered
+   * list with two columns waiting, the cards — the reply among them —
+   * come back beside Transcripts and the chord writes there.
+   *
+   * Two columns up now are the other direction, and they aren't this
+   * case however narrow the window has become. Closing the screen moves
+   * the layout, and leaving two columns puts a docked reply away as a
+   * pending one (`leaveColumns`); no pending reply reopens while no
+   * channel is in sight (`reopenPendingReply`), so it waits rather than standing
+   * among the covered cards, and the channel's box at Transcripts' foot
+   * is there to write in. Refusing on the return's layout alone would
+   * have taken that box away from a reader who narrowed beside a day.
+   */
+  const replyCoveredOnReturn = (): boolean =>
+    deps.view() === "discord" && deps.transcriptsOpen() && deps.replyState().docked
+    && layoutShown.layout() !== "two" && layoutOnReturn() === "list";
 
   /**
    * By channel, the thread the right column shows, as `{id, summary}`, for this session: two columns
@@ -1127,7 +1153,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
 
 
   return {
-    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, sideThreads, sideShowing,
+    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, replyCoveredOnReturn, sideThreads, sideShowing,
     COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn,
     threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns,
     moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore,

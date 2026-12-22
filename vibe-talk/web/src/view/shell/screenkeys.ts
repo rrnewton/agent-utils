@@ -100,37 +100,42 @@ export interface ScreenKeys {
   /**
    * "/": the search, with its field ready to type in. It was Ctrl+S (Cmd+S) as well until `#248
    * composer-key` gave that chord to the message box; the glass over the list is the other way in, and
-   * Ctrl+/ (Cmd+/) the way in from anywhere (`searchFromAnywhere`). Settings and Help are left
-   * first, as their Back button leaves them, where the main screen waits behind them: the search is
-   * over the list they cover. On Welcome and sign-in themselves, in Documents — where the stylesheet
+   * Ctrl+/ (Cmd+/) the way in wherever the channel's bar can show (`searchFromAnywhere`).
+   * Settings and Help are left first, as their Back button leaves them, where the guards let the
+   * search through to the main screen behind them: the search is over the list they cover.
+   * On Welcome and sign-in themselves, in Documents — where the stylesheet
    * hides the channel's bar — and over a list that isn't in sight, there is nothing this bar may
    * search, and nothing happens (`#3359`). Pressed again while the search is
    * open, the field takes the focus back with its text selected, ready to be typed over.
    */
   searchFromKeyboard(): boolean;
   /**
-   * Ctrl+/ (Cmd+/): the search from anywhere, whatever holds the focus. `#344 search-shortcut`. The owner:
+   * Ctrl+/ (Cmd+/): the search wherever the channel's bar can show, whatever holds the focus there.
+   * `#344 search-shortcut`, narrowed by `#3359`. The owner:
    * "want reliable cmd-/ for search ... Sometimes just pressing '/' doesn't work". A bare "/" is a character
    * in a field, the type-to-find of a picker, a step of a slider, and nothing with single keys off, so
    * after a send (the focus stays in the box) or a channel chosen with the mouse (it stays on the picker)
-   * it searched nothing. The chord has none of those exceptions.
+   * it searched nothing. The chord has none of those focus exceptions; its screen and view
+   * refusals are `searchFromKeyboard`'s above.
    *
    * An open ⋯ menu, the pace popover or the prompts tray closes first, as the back gesture closes them, so
    * the back stack stays in step (`#304 back-gesture-in-app`) — once the guards have let it through, since a
    * press the guards refuse shouldn't put Recently dismissed's pop-out down on its way to nothing
    * (`#3359`). The mode popup is the one menu a refused chord still loses, and it isn't the search's
-   * doing: the selector's own listener dismisses its list on any Ctrl or Cmd chord, so no chord acts
-   * underneath it. A reply open in a list stays open: the
+   * doing: the selector's own listener dismisses its list on any Ctrl or Cmd chord, so no chord
+   * leaves it standing. A reply open in a list stays open: the
    * search is over the list it is in. So does a message's details sheet, which is part of its row, not
-   * something over the list. Then it is "/" (`searchFromKeyboard`). True wherever it is pressed, on sign-in
-   * too, where there is nothing to search: the chord is never the browser's.
+   * something over the list. Then it is "/" (`searchFromKeyboard`). True wherever dispatch reaches it,
+   * on sign-in too, where there is nothing to search. Dispatch itself stands down under the full-screen
+   * glossary and while an input method composes, before it swallows anything, so the browser keeps
+   * the chord there.
    */
   searchFromAnywhere(): boolean;
   /**
-   * Ctrl+Cmd+M (Ctrl+Alt+M off a Mac): the Go to message box, from anywhere
-   * (`#2927 goto-message`). As the search's chord: open menus close first
-   * once the screen has let it through, Settings and Help are left as their
-   * Back leaves them, and the chord is taken wherever it is pressed, on
+   * Ctrl+Cmd+M (Ctrl+Alt+M off a Mac): the Go to message box, from anywhere the main screen
+   * is up or waits behind Settings or Help (`#2927 goto-message`, `#3359`). As the search's
+   * chord: open menus close first once the screen has let it through, Settings and Help are
+   * left as their Back leaves them, and the chord is taken wherever dispatch reaches it, on
    * Welcome and sign-in too, where there is nothing to jump to and this
    * chord closes no menu for it (`#3359`). Documents keeps the box, which shows there
    * where the channel's search bar doesn't. A reply open in a list stays
@@ -307,10 +312,10 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     searchFromKeyboard,
     searchFromAnywhere() {
       // The guards first (`#3359`): this code closes no menu for a chord
-      // that won't search, and the chord is still taken, so the browser
-      // never gets it. The mode popup goes anyway, because the selector
+      // that won't search, and dispatch has still taken the chord, so the
+      // browser doesn't get it here. The mode popup goes anyway, because the selector
       // dismisses its own list on any Ctrl or Cmd chord — its rule, and a
-      // chord must never act underneath an open list.
+      // chord must never leave an open list standing over what it did.
       if (searchRefused()) return true;
       for (const name of deps.openMenus()) deps.closeOpenMenu(name);
       openSearch();

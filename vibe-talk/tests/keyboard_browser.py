@@ -17,8 +17,8 @@ under a person's fingers, and measures the list that is on screen:
   than pressing the switch -> "/" opens the search with its field focused, Escape closes it and the
   list has the focus again -> `#248 composer-key`: Ctrl+S goes to the message box from the list,
   from the search field while typing in it, and from Settings, the browser's own Save page refused
-  every time, and Ctrl+Enter off any box goes there too, a held one sending nothing from the box it
-  reached, from the list or from Reply; on the call's view Ctrl+S goes to the agent's box ->
+  every time, and Ctrl+Enter from the list goes there too, a held one sending nothing from the box it
+  reached, from the list or beside an open reply; on the call's view Ctrl+S goes to the agent's box ->
   "," opens Settings with its screen focused, PgDn scrolls Settings, Escape returns to the list
   where the reader was; Ctrl+, does the same -> `#332 settings-voice-agent-section`: on Settings, Tab
   from Resuming's ? goes through Resuming, Arriving messages during a call (`#347 settings-prose`) and
@@ -630,7 +630,7 @@ def search_keys(walk: Walk) -> None:
 
 
 def write_keys(walk: Walk) -> None:
-    """`#248 composer-key`: Ctrl+S, and Ctrl+Enter off any box, go to the message box; Save page refused."""
+    """`#248 composer-key`: Ctrl+S, and Ctrl+Enter from the list, go to the message box; Save page refused."""
 
     def to_box(chord: str, where: str) -> None:
         state = walk.key_until(chord, "() => document.activeElement && document.activeElement.id === 'channel-compose-text'",
@@ -662,7 +662,7 @@ def write_keys(walk: Walk) -> None:
 
 
 def held_send_key(walk: Walk, api: FakeApi) -> None:
-    """`#248 composer-key`: a HELD Ctrl+Enter off a box goes to the box, and its repeats send nothing.
+    """`#248 composer-key`: a HELD Ctrl+Enter from the list goes to the box, and its repeats send nothing.
 
     The first keydown puts the focus in the box; every auto-repeat after it is a keydown IN the box,
     where Ctrl+Enter is the send, so a key held past the repeat delay used to send the draft the box
@@ -713,8 +713,8 @@ def held_send_key(walk: Walk, api: FakeApi) -> None:
     if walk.page.is_visible("#reply-discard"):
         walk.page.keyboard.press("Escape")
     walk.page.wait_for_function("() => document.getElementById('column-reply').hidden")
-    walk.notes.append("a held Ctrl+Enter (one press, three auto-repeats) went to the box from the list and from "
-                      "Reply, and sent neither draft")
+    walk.notes.append("a held Ctrl+Enter (one press, three auto-repeats) went to the box from the list and beside "
+                      "an open reply, and sent neither draft")
 
 
 def call_view_write_keys(walk: Walk) -> None:
