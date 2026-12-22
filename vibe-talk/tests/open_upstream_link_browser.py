@@ -471,7 +471,7 @@ def deep_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
                 if page.locator("#api-token").is_visible():
                     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
                 if page.evaluate("() => document.getElementById('pane-discord').hidden"):
-                    page.click("#view-switch")
+                    browser_waits.cycle_view(page)
                 desk.settled()
 
             origin = serve()
@@ -497,7 +497,7 @@ def deep_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
             page.reload(wait_until="load")
             desk.settled()
             if page.evaluate("() => document.getElementById('pane-discord').hidden"):
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
                 desk.settled()
             desk.wait_for("() => document.getElementById('thread-select').value === 'flat'",
                           "a reload did not reopen the addressed view")
@@ -512,7 +512,7 @@ def deep_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
             if page2.locator("#api-token").is_visible():
                 browser_waits.sign_in(page2, TOKEN, browser_waits.SetupWatch(page2), ready="#search-toggle")
             if page2.evaluate("() => document.getElementById('pane-discord').hidden"):
-                page2.click("#view-switch")
+                browser_waits.cycle_view(page2)
             page2.wait_for_function(
                 f"() => {{ const row = document.querySelector('#discord-log > li[data-id=\"{DEEP_REPLY_ID}\"]');"
                 " return row && row.getAttribute('data-landed') === 'true'; }", timeout=15_000)

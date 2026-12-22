@@ -102,7 +102,11 @@ function makeNavigation(state) {
     // `#2261`: wired only where a test asks, as a host may leave it unwired.
     ...(state.leaveLanding ? { leaveLanding: () => calls.push("leaveLanding") } : {}),
     viewRestored: () => false, stopDiscordPolling: () => {}, storedOpenInView: () => "flat",
-    cycleView: () => calls.push("cycleView"),
+    toggleModePopup: () => calls.push("toggleModePopup"),
+    modePopupOpen: () => state.modePopup === true,
+    closeModePopup: () => { state.modePopup = false; calls.push("closeModePopup"); },
+    transcriptsOpen: () => state.transcripts === true,
+    closeTranscripts: () => { state.transcripts = false; calls.push("closeTranscripts"); },
     loadDiscord: async (options) => calls.push(["loadDiscord", options]),
     readSideColumn: async (reason, since) => calls.push(["readSide", reason, since]),
     scheduleDiscordPoll: () => calls.push("schedulePoll"),
@@ -117,7 +121,7 @@ function makeNavigation(state) {
     resetSideColumn: () => {}, renderColumns: () => {}, startChannelStream: () => {},
     viewScroll: () => ({ leave: () => {}, enter: () => state.viewTop }), atBottom: () => false,
     viewMark: () => state.viewMark, setViewMark: () => {}, holdChannelPlace: () => {},
-    placePostCard: () => {}, syncDocumentsSelector: () => {}, syncDiscussView: () => {},
+    placePostCard: () => {}, syncDocumentsSelector: () => calls.push("syncModeSelector"), syncDiscussView: () => {},
     forgetJumpNewest: () => {}, dismissStatus: () => {},
     readAloudOwner: () => ({ nowPlaying: null, pendingRead: null, readingMode: false, stopReading: () => calls.push("stopReading") }),
     renderCallControls: () => {}, renderControlBar: () => {}, renderChannelNavigation: () => {},
@@ -195,6 +199,47 @@ test("`#1038 documents-outline-popup`: the open outline is a menu level on top, 
   assert.equal(state.outline, false, "the outline stayed open after Back");
 });
 
+test("`#3359 vibe-talk-mode-popup`: the open mode list is a menu level, and Back closes it alone", () => {
+  const state = freshState();
+  state.selection = { view: "thread", threadId: "T1", origin: "main" };
+  state.modePopup = true;
+  const { nav, calls } = makeNavigation(state);
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "menu:mode"],
+    "the mode popup is not a level on top of the thread under it");
+  assert.equal(nav.closeOpenMenu("menu:mode"), true);
+  assert.equal(state.modePopup, false);
+  assert.equal(state.view, "discord", "closing the popup changed the mode");
+  assert.ok(calls.some((call) => Array.isArray(call) && call[0] === "focus" && call[1] === "view-switch"),
+    "closing the popup did not give the focus back to its button");
+  assert.equal(nav.closeOpenMenu("menu:mode"), false, "a closed popup still takes an Escape");
+  // Transcripts is a level over the thread it opened over, the popup above that: one
+  // Back leaves Transcripts and finds the thread still there, and the place key
+  // takes the same top level rather than walking the channel underneath.
+  state.transcripts = true;
+  state.replyDocked = true;
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply", "transcripts"],
+    "Transcripts is not the top channel level");
+  state.modePopup = true;
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply", "transcripts", "menu:mode"],
+    "a menu is not above Transcripts");
+  nav.closeBackLevel("menu:mode");
+  assert.equal(state.transcripts, true, "closing the popup left Transcripts too");
+  assert.equal(nav.placeFromKeyboard(1), true);
+  assert.equal(state.transcripts, true, "forward walked the channel under Transcripts");
+  assert.ok(calls.some((call) => Array.isArray(call) && call[1] === "Nothing to go forward to."),
+    "forward over Transcripts said nothing");
+  assert.equal(nav.placeFromKeyboard(-1), true);
+  assert.equal(state.transcripts, false, "the place key didn't leave Transcripts first");
+  assert.equal(state.replyDocked, true, "leaving Transcripts closed the reply under it");
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply"]);
+  state.transcripts = true;
+  nav.closeBackLevel("transcripts");
+  assert.equal(state.transcripts, false);
+  assert.deepStrictEqual(calls.filter((call) => call === "leaveThread"), [],
+    "a Back from Transcripts closed the thread underneath");
+  assert.ok(calls.includes("settleFocus"), "leaving Transcripts left the focus on a hidden view");
+});
+
 test("`#1082 documents-back-chain`: channel -> document is a jump, a second document stacks over it, and Back walks both steps home", async () => {
   const state = freshState();
   const { nav, calls } = makeNavigation(state);
@@ -262,7 +307,7 @@ test("`#624` shell navigation: changing channel clears the old channel's records
     "schedulePoll",
   ]);
   nav.pressViewSwitch();
-  assert.equal(calls.at(-1), "cycleView");
+  assert.equal(calls.at(-1), "toggleModePopup", "a press did something other than open the popup");
 });
 
 test("`#624` shell navigation: showView swaps the panes and names the view now up", () => {
@@ -277,8 +322,8 @@ test("`#624` shell navigation: showView swaps the panes and names the view now u
     [["showView", "discord"]]);
   assert.equal(elements.get("pane-discord").hidden, false, "the channel pane did not come up");
   assert.equal(elements.get("pane-voice").hidden, true, "the call pane stayed up");
-  assert.equal(elements.get("view-switch-label").textContent, "Channel");
-  assert.equal(elements.get("view-switch").attrs["aria-pressed"], "false");
+  // `#3359`: the selector names the mode on the button, so showView only has to ask it.
+  assert.ok(calls.includes("syncModeSelector"), "showView did not sync the mode button");
   // A return restores the captured mark whole, anchorId included, so a redrawn
   // row can be re-found by its message id.
   const anchor = { id: "row" };

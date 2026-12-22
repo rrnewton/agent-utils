@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.0 — 2026-12-22
+
+The lower-right button opens a checked list of modes — Voice, Channel, Documents and Transcripts — instead of cycling on every press, and nothing changes until a row is chosen. Shell stands in the list disabled, since it has no backend yet, and a read-scope page doesn't see it at all. Ctrl+7 (Cmd+7 on a Mac) goes to Transcripts, Back, Escape and Tab leave the list or Transcripts itself before anything underneath, while the other view chords and deep links land where they always did. (#3359 vibe-talk-mode-popup)
+
 ## 0.13.4 — 2026-12-21
 
 A document's end stays where the reader put it when the chips or the read strip change the room under it. That room is new, and the keepers still treated Documents like the call transcript: the Newest chip going at the end let the browser's clamp drop every block by the chip's room, and Read pressed there lit the first block on screen before the strip's measure took the reader down to the new foot its own room had just made. Documents now hold the block being read through both changes, as a channel list holds its row, while the call transcript still follows its foot.

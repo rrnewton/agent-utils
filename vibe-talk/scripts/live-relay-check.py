@@ -1269,11 +1269,13 @@ class Walk:
             pass
 
     def ensure_view(self, name: str) -> None:
-        """`channel` or `voice`, through the bar's Voice/Channel switch, as the owner does."""
+        """`channel` or `voice`, through the bar's mode popup, as the owner does."""
         state = self.state()
         visible = state.get("discord_pane_visible") if name == "channel" else state.get("voice_pane_visible")
         if not visible:
             self.tab.click("#view-switch", timeout=10_000)
+            view = "discord" if name == "channel" else "voice"
+            self.tab.click(f"#mode-popup [data-view='{view}']", timeout=10_000)
             self.tab.wait_for_timeout(400)
 
     # Setup ----------------------------------------------------------------------------------------

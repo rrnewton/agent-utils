@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { CHANNEL, CSS_CODE, DISCORD_POLL_MS, DONE_FLASH_FADE_MS, DONE_FLASH_HOLD_MS, HTML,
+import { cycleView, CHANNEL, CSS_CODE, DISCORD_POLL_MS, DONE_FLASH_FADE_MS, DONE_FLASH_HOLD_MS, HTML,
   HTML_CODE, KEYMAP_TABLE, LINE_PX, PAGE_ELEMENTS, RUN_TAIL, PAGE_CODE, SCRIPT, SCRIPT_CODE, SCROLL_VIEWPORT_PX,
   SHORT_MESSAGE, UNPACK_STORAGE, asksFor, atBottomOf, backlog, bid, bodyOf, bookmarkAt, bookmarkRow,
   brokenModule, brokenScript, brokenScriptEach, builtSince, cardIds, cardRow, channelRow, chooseReadMode, compose,
@@ -332,10 +332,11 @@ test("A BOX THE READER IS TYPING IN keeps the focus through a sign-in, and throu
   await page.settle();
   assert.equal(page.screen(), "main");
   assert.equal(focused(page), page.el("channel-compose-text"), `a sign-in took the focus to ${focusName(page)}`);
-  // The search field, which stays on screen through a view switch.
+  // The search field, which stays on screen through a view chord. The popup takes the
+  // focus on purpose — it's a menu — so the chords are the way a typist changes mode.
   await press(page, page.el("scroll-area"), "/");
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await press(page, page.el("search-field"), "5", { ctrlKey: true });
+  await press(page, page.el("search-field"), "0", { ctrlKey: true });
   assert.equal(page.tab(), "voice");
   assert.equal(focused(page), page.el("search-field"), `a view switch took the focus from the search to ${focusName(page)}`);
 });
@@ -2637,8 +2638,8 @@ test("`#301 semicolon-expand-cycle`: THE FIRST PRESS in a list goes to the first
   assert.equal(event.defaulted, false);
   assert.equal(statusSaid(short), "No long messages here to expand or collapse.");
   // On the call's view the keys are not the page's, as before.
-  await short.el("view-switch").click();
-  await short.el("view-switch").click();
+  await cycleView(short);
+  await cycleView(short);
   assert.equal(short.tab(), "voice");
   assert.equal((await press(short, short.el("scroll-area"), ";")).defaulted, true, "; acted on the call's view");
 });
@@ -3131,8 +3132,8 @@ test("`#301 semicolon-expand-cycle`: THE CHORD WORKS WITH THE SINGLE KEYS OFF an
   event = await press(page, page.el("channel-compose-text"), ":", { metaKey: true, shiftKey: true });
   assert.deepStrictEqual(foldState(page), steps.collapse, "Cmd+: did not step the list back with the single keys off");
   // The call's view: none of the channel's lists is on screen, and the chord is left to the browser.
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
   assert.equal(page.tab(), "voice");
   event = await press(page, page.el("compose-text"), ";", { ctrlKey: true });
   assert.equal(event.defaulted, true, "Ctrl+; acted on the call's view");
@@ -4111,13 +4112,15 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     await press(page, page.el("scroll-area"), "1", modFields);
     await page.settle();
     assert.equal(page.el("thread-select").value, "main", `${platform}: ${mod}+1 from All did not choose Main`);
-    // The view switch's cells: Voice and Documents have chords, Channel has no single one.
+    // The mode popup's rows: Voice, Documents and Transcripts have chords, Channel has no single one.
     await page.el("view-switch").click();
     await page.settle();
-    const cards = page.el("view-cards").children.filter((one) => String(one.className || "").split(/\s+/).includes("view-card"));
-    await shows(cards.find((one) => one.getAttribute("data-view") === "voice"), `${mod}+0`, "the Voice cell");
-    await shows(cards.find((one) => one.getAttribute("data-view") === "docs"), `${mod}+5 or ${mod}+9`, "the Documents cell");
-    await showsNothing(cards.find((one) => one.getAttribute("data-view") === "discord"), "the Channel cell");
+    assert.equal(page.tab(), "discord", `${platform}: pressing the mode button changed the mode`);
+    const rows = page.el("mode-popup").children.filter((one) => String(one.className || "").split(/\s+/).includes("mode-option"));
+    await shows(rows.find((one) => one.getAttribute("data-view") === "voice"), `${mod}+0`, "the Voice row");
+    await shows(rows.find((one) => one.getAttribute("data-view") === "docs"), `${mod}+5 or ${mod}+9`, "the Documents row");
+    await shows(rows.find((one) => one.getAttribute("data-view") === "transcripts"), `${mod}+7`, "the Transcripts row");
+    await showsNothing(rows.find((one) => one.getAttribute("data-view") === "discord"), "the Channel row");
     await press(page, page.el("scroll-area"), "1", { [mod === "Cmd" ? "metaKey" : "ctrlKey"]: true });
     await page.settle();
     // Settings: its Back, the keys link, and the collapsed-lines steppers.
@@ -4824,9 +4827,9 @@ test("`#240 reading-bookmark`: a screen cleared under a bookmark write still on 
   await reReadChannel(page);
   assert.deepStrictEqual(shownIds(page), [], "the fixture's refused read left the rows standing");
   // `documents-view-client`: leaving and coming back is the full rotation now.
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
+  await cycleView(page);
   await page.settle();
   assert.deepStrictEqual(shownIds(page), [bid(0), bid(1), bid(2), bid(3), bid(4)]);
   assert.deepStrictEqual(bookmarkAt(page), { id: bid(1), place: "above" },
@@ -4968,7 +4971,7 @@ test("`#423 back-key-consistency` negative controls: a new place drops the ones 
   assert.ok(!menuOpen(), "Forward with a menu open did not close it");
   assert.equal(whereNow(page), "main", "Forward with a menu open went on to a place");
   // The call's view: the keys say so, and nothing moves.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.el("pane-discord").hidden, true, "the premise is the call's view");
   await backKey(page);

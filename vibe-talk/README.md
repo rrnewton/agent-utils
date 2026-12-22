@@ -9105,7 +9105,8 @@ from, so it cannot name a key the page does not answer.
 | Shift+B | Put the bookmark just above the selected message; on the message right under it, take it away |
 | `r`, `p`, `s`, `.`, `i` | Reply, pin, read aloud, the ⋯ menu, the message details |
 | Ctrl+C (Cmd+C), `c` or `y` | Copy the highlighted message, all of its text as written; on a thread card, its first message. With text selected, the text (`c`, `y` and Ctrl+C alike); in a text box, Ctrl+C is the box's copy as ever (see below) |
-| Ctrl+0 (Cmd+0 on a Mac) | The voice (call) view, as the view switch goes there — from anywhere, a message box or the search included |
+| Ctrl+0 (Cmd+0 on a Mac) | The voice (call) view, as the mode popup goes there — from anywhere, a message box or the search included |
+| Ctrl+5 or Ctrl+9, Ctrl+7 (Cmd on a Mac) | Documents, and Transcripts (`#3359 vibe-talk-mode-popup`). The button at the lower right opens the same modes as a checked list, and nothing changes until a row is chosen |
 | Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4 (Cmd on a Mac) | Main, All, the thread list, two columns — from anywhere, a message box or the search included. The bare `1`, `2`, `3` are retired |
 | `u`, `^` | In the Thread list, Packed or Unpacked; `^` packs the thread of the selected card or message into its card (`#440 thread-card-pack-toggle`) |
 | `h` | Show read, Fold read, Hide read, in turn, as the button in the bar does, in every view, the Threads view's cards included; the status line says which (`#432 read-mode-unify`) |

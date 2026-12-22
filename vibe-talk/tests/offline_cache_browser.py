@@ -3759,8 +3759,8 @@ def dock_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
             page.wait_for_selector("#view-switch", state="visible", timeout=10_000)
             # `#1781`: sign-in lands on the Channel; the dock this walk measures is the call
             # view's, two presses away through Documents.
-            browser_waits.click_when_clear(page, "#view-switch")
-            browser_waits.click_when_clear(page, "#view-switch")
+            browser_waits.cycle_view(page)
+            browser_waits.cycle_view(page)
             until("() => !document.getElementById('pane-voice').hidden", "the call view did not appear")
             until("() => !document.getElementById('control-pane').hidden", "the call view's pane did not appear")
 
@@ -3812,15 +3812,18 @@ def dock_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
             spot = switches["call view, idle"]
             spot_x, spot_y = spot["left"] + spot["width"] / 2, spot["top"] + spot["height"] / 2
 
-            def flick(checked: str, why: str) -> None:
+            def flick(mode: str, why: str) -> None:
+                # `#3359`: the click in the same spot opens the popup, which is what proves
+                # the button is still under the pointer; the row then makes the choice.
                 if desk:
                     page.mouse.click(spot_x, spot_y)
-                else:
-                    browser_waits.click_when_clear(page, "#view-switch")
-                until("() => document.getElementById('view-switch').getAttribute('aria-pressed') === "
-                      f"{json.dumps(checked)}", why)
+                    until("() => !document.getElementById('mode-popup').hidden",
+                          "a click where the button stood did not open its popup")
+                browser_waits.cycle_view(page)
+                until("() => document.getElementById('view-switch').getAttribute('data-mode') === "
+                      f"{json.dumps(mode)}", why)
 
-            flick("false", "a click where the switch stood on the call view did not open the channel")
+            flick("discord", "a click where the switch stood on the call view did not open the channel")
             page.wait_for_selector("#discord-log > li[data-id]", timeout=10_000)
             check(page.evaluate("() => document.getElementById('discord-channel').selectedOptions[0].textContent")
                   == LONG_CHANNEL["label"] and len(str(LONG_CHANNEL["label"])) >= 30,
@@ -3855,10 +3858,10 @@ def dock_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width
                 until("() => document.getElementById('speed-popover').hidden", "Pace did not close its popover")
                 # The same spot again is the switch again: back to the call, and back to the channel.
                 # `documents-view-client`: Channel -> Documents -> Voice, so one extra flick first.
-                flick("false", "the flick through Documents left the channel's pressed state")
-                flick("true", "a second click in the same spot did not switch back to the call")
+                flick("docs", "the flick through Documents did not land there")
+                flick("voice", "a second click in the same spot did not switch back to the call")
                 until("() => !document.getElementById('talk').hidden", "the call view's Talk did not come back")
-                flick("false", "a third click in the same spot did not open the channel again")
+                flick("discord", "a third click in the same spot did not open the channel again")
                 until("() => document.getElementById('read-aloud').hidden === false",
                       "the channel's Read did not come back")
             # A thread open in the view picker beside the long name: one row still, the channel's
@@ -4627,8 +4630,8 @@ def links_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
 
             # Over the call view there are no pins: Links stands beside the glass on its own.
             # `documents-view-client`: Channel -> Documents -> Voice takes two presses.
-            browser_waits.click_when_clear(page, "#view-switch")
-            browser_waits.click_when_clear(page, "#view-switch")
+            browser_waits.cycle_view(page)
+            browser_waits.cycle_view(page)
             page.wait_for_selector("#pane-voice", state="visible", timeout=5_000)
             tap("#search-toggle")
             until("() => !document.getElementById('links-filter').hidden", "the call view's bar has no Links filter")
@@ -4938,14 +4941,13 @@ def kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
             # There by keyboard, not by tap (#2077): at 150% root the Documents view lays out
             # 518px wide on a 360px screen, so once that frame commits the switch stands past
             # the visual viewport's edge — a hand can pan to it, but no coordinate click can be
-            # aimed at it, and on a fast host the tap only lands by racing the frame. What this
-            # walk proves is where the kinds stand over the call, reached either way.
-            page.focus("#view-switch")
-            page.keyboard.press("Enter")
-            until("() => document.getElementById('view-switch').title.includes('Showing Documents')",
-                  "a press on the switch did not show Documents")
-            page.focus("#view-switch")
-            page.keyboard.press("Enter")
+            # aimed at it, and on a fast host the tap only lands by racing the frame. Enter alone
+            # isn't the old cycle's press either, since `#3359` it only opens the mode list, so
+            # the shared helper makes the reader's whole keyboard choice and reads `data-mode`
+            # rather than the title. What this walk proves is where the kinds stand over the
+            # call, reached either way.
+            browser_waits.choose_mode_from_keyboard(page, "docs")
+            browser_waits.choose_mode_from_keyboard(page, "voice")
             page.wait_for_selector("#pane-voice", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             links_on()
             call = page.evaluate(KINDS_JS, {"pinned": False})

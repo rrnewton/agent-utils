@@ -216,9 +216,9 @@ a.search-hit-link {
   white-space: normal;
 }
 
-/* The view switch: ONE control with two positions, carrying the word for the position it is in.
-   Two differently-styled text labels read as one item being disabled, which is what the previous
-   header did. */
+/* The mode button: ONE control carrying the word for the mode it is in, opening the mode
+   popup (`#3359`). Two differently-styled text labels read as one item being disabled, which
+   is what the previous header did. */
 .switch {
   display: inline-flex;
   align-items: center;
@@ -239,19 +239,23 @@ a.search-hit-link {
   -webkit-user-select: none;
 }
 
-/* `#820 voice-page-action-menu`, `#845 voice-toggle-colours`. Pressed means the call's view: lit, filled in
-   the accent, and the word says Voice; the channel's view is the darker, quiet one, and says Channel.
-   Both say the same thing, so the state survives being read quickly. */
-.switch[aria-pressed="true"] {
+/* `#820 voice-page-action-menu`, `#845 voice-toggle-colours`. Voice is lit, filled in the
+   accent, and every other mode is the darker, quiet one. Both say the same thing, so the
+   state survives being read quickly. */
+.switch[data-mode="voice"] {
   background: var(--accent);
   border-color: var(--accent);
   color: var(--on-accent);
 }
 
-/* Wide enough for the longest word, "Documents", so the switch is ONE box in every view
-   (`#1078 bottom-bar-switcher`): priced from the word alone it grew leftward from its fixed
-   right edge as the word lengthened, and a thumb tapping through met a moving target — the
-   defect the desk's fixed switch width already answers. Shorter words centre in the box. */
+/* Wide enough for the longest word, so the button is ONE box in every mode
+   (`#1078 bottom-bar-switcher`, repriced by `#3359`): "Documents" measures 87.3px in
+   DejaVu Sans at this size, one of the widest common faces, and "Transcripts" 86.7px,
+   so 5.5rem holds either. Priced from the word alone the button grew leftward from its
+   fixed right edge as the word lengthened, and a thumb met a moving target — the defect
+   the desk's fixed switch width already answers. No regime narrows the word below this;
+   the phone's bar finds the room in its spacing instead (`18-control-bar.css`). Shorter
+   words centre in the box. */
 .switch-word {
   min-width: 5.5rem;
   text-align: center;

@@ -97,13 +97,13 @@ export interface KeyTooltip {
 
 const CANDIDATE_TAGS = new Set(["BUTTON", "SELECT", "INPUT", "A"]);
 
-/** The button `target` is on, or null: the nearest ancestor that is a button, select, input, link or `role="button"`. */
+/** The button `target` is on, or null: the nearest ancestor that is a button, select, input, link, `role="button"` or a mode popup row. */
 function candidateOf(target: unknown): TooltipCandidate | null {
   let node = target as TooltipNode | null;
   while (node !== null && typeof node === "object") {
     const tag = String(node.tagName || "").toUpperCase();
     const role = typeof node.getAttribute === "function" ? node.getAttribute("role") : null;
-    if (CANDIDATE_TAGS.has(tag) || role === "button") return node as TooltipCandidate;
+    if (CANDIDATE_TAGS.has(tag) || role === "button" || role === "menuitemradio") return node as TooltipCandidate;
     node = (node.parentNode as TooltipNode | null) ?? null;
   }
   return null;

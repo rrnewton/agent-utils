@@ -164,23 +164,18 @@ def wait_top_card(page: Page, want: tuple[str, float], label: str, what: str) ->
 
 
 def wait_settled(page: Page) -> None:
-    """The settled screen: the view-switch tab row has put itself away.
-
-    The row stays up 600ms after the last switch press by design (its settle),
-    so an after shot taken at once would show it open over the bar without
-    anything being wrong; the shots show the settled screen instead.
-    """
+    """The settled screen: the mode popup is away, as choosing a mode leaves it (`#3359`)."""
     page.wait_for_function(
-        "() => { const cards = document.getElementById('view-cards'); return !cards || cards.hidden; }",
+        "() => { const popup = document.getElementById('mode-popup'); return !popup || popup.hidden; }",
         timeout=20_000)
 
 
 def show_pane(page: Page, pane: str, has_touch: bool, label: str) -> None:
-    """Tap the view switch until `pane` is the visible one (at most a full cycle)."""
+    """Choose through the mode popup until `pane` is the visible one (at most a full cycle)."""
     for _ in range(4):
         if page.evaluate(f"() => !document.getElementById('{pane}').hidden"):
             return
-        page.tap("#view-switch") if has_touch else page.click("#view-switch")
+        browser_waits.cycle_view(page, touch=True) if has_touch else browser_waits.cycle_view(page)
         try:
             page.wait_for_function(f"() => !document.getElementById('{pane}').hidden", timeout=3_000)
             return

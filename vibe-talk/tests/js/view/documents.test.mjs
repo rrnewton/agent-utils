@@ -1,8 +1,8 @@
 // Tests for web/src/view/documents/ on its own: the modules built as the page build builds them
 // and held directly, with no page around them (`#624 voice-page-modularity` style, as in
 // voice.test.mjs / dom.test.mjs). Covers the Documents view draft contracts:
-//   1. selector: nextView rotates voice->discord->docs->voice; otherViews gives the two others in
-//      next-rotation order; VIEW_LABELS are Voice/Channel/Documents.
+//   1. selector (`#3359 vibe-talk-mode-popup`): a press opens the checked mode list and
+//      changes nothing; a row chooses, Shell stands disabled on a write scope alone.
 //   2. render: renderDocumentMarkdown renders heading/paragraph/bold/code/link, and a malicious
 //      document renders INERT (no <script, onerror, javascript:, <style, <img) while its visible
 //      text still appears as text.
@@ -45,46 +45,33 @@ function requireModule(loaded, entry) {
 
 // ---- 1. selector -----------------------------------------------------------------------------
 
-test("documents selector: nextView rotates voice -> discord -> docs -> voice", () => {
-  const { nextView } = requireModule(SELECTOR, "src/view/documents/selector.ts");
-  assert.equal(typeof nextView, "function", "selector does not export a nextView function");
-  assert.equal(nextView("voice"), "discord");
-  assert.equal(nextView("discord"), "docs");
-  assert.equal(nextView("docs"), "voice");
-  // Three steps from anywhere come back to the start.
-  for (const view of ["voice", "discord", "docs"]) {
-    assert.equal(nextView(nextView(nextView(view))), view, `rotation does not close at ${view}`);
-  }
+test("documents selector: the modes stand in order, with their words", () => {
+  const { MODE_ORDER, MODE_LABELS } = requireModule(SELECTOR, "src/view/documents/selector.ts");
+  assert.deepEqual([...MODE_ORDER], ["voice", "discord", "docs", "transcripts"]);
+  assert.deepEqual(MODE_ORDER.map((view) => MODE_LABELS[view]),
+    ["Voice", "Channel", "Documents", "Transcripts"]);
 });
 
-test("documents selector: otherViews returns the two others in next-rotation order", () => {
-  const { otherViews } = requireModule(SELECTOR, "src/view/documents/selector.ts");
-  assert.equal(typeof otherViews, "function", "selector does not export an otherViews function");
-  assert.deepEqual([...otherViews("voice")], ["discord", "docs"]);
-  assert.deepEqual([...otherViews("discord")], ["docs", "voice"]);
-  assert.deepEqual([...otherViews("docs")], ["voice", "discord"]);
-});
-
-test("documents selector: VIEW_LABELS are Voice/Channel/Documents", () => {
-  const { VIEW_LABELS } = requireModule(SELECTOR, "src/view/documents/selector.ts");
-  assert.ok(VIEW_LABELS, "selector does not export VIEW_LABELS");
-  const label = (view) => (VIEW_LABELS instanceof Map ? VIEW_LABELS.get(view) : VIEW_LABELS[view]);
-  assert.equal(label("voice"), "Voice");
-  assert.equal(label("discord"), "Channel");
-  assert.equal(label("docs"), "Documents");
-});
-
-// The switcher's tab row (#1078 bottom-bar-switcher): three cells in rotation order, the current
-// one marked, shown on a press and taken away 600ms after the LAST press. Timers are injected so
-// the test drives the settle itself.
-function selectorFixture(start = "voice") {
-  const doc = { createElement: (tag) => fakeElement(tag) };
+// The mode popup (`#3359`): checked rows over a fake page, with the entry work recorded so
+// a test can say exactly what a press did and didn't do. `current` is the mode, as the page
+// computes it — Transcripts while its view stands in the channel pane.
+function selectorFixture(start = "voice", { shell = true } = {}) {
+  const focused = [];
+  const doc = { activeElement: null, createElement: (tag) => {
+    const el = fakeElement(tag);
+    el.focus = () => { focused.push(el); doc.activeElement = el; };
+    el.scrollIntoView = (options) => { el.scrolledIntoView = options; };
+    return el;
+  } };
   const button = fakeElement("button");
+  button.id = "view-switch";
   button.ownerDocument = doc;
+  button.focus = () => { focused.push(button); doc.activeElement = button; };
   const label = fakeElement("span");
-  const cards = fakeElement("div");
-  cards.hidden = true;
-  const byId = (id) => ({ "view-switch": button, "view-switch-label": label, "view-cards": cards })[id];
+  const popup = fakeElement("div");
+  popup.id = "mode-popup";
+  popup.hidden = true;
+  const byId = (id) => ({ "view-switch": button, "view-switch-label": label, "mode-popup": popup })[id];
   let current = start;
   const chosen = [];
   const docListeners = [];
@@ -101,14 +88,7 @@ function selectorFixture(start = "voice") {
   let restoredFlag = false;
   const entry = [];
   let search = "";
-  let nextTimer = 1;
-  const timers = new Map();
-  const scheduler = {
-    setTimer: (run, ms) => { const id = nextTimer; nextTimer += 1; timers.set(id, { run, ms }); return id; },
-    clearTimer: (id) => timers.delete(id),
-    fire: () => { const pending = [...timers.values()]; timers.clear(); for (const one of pending) one.run(); },
-    delays: () => [...timers.values()].map((one) => one.ms),
-  };
+  let shellOffered = shell;
   const deps = {
     byId,
     current: () => current,
@@ -118,63 +98,203 @@ function selectorFixture(start = "voice") {
     restored: () => { entry.push(`restored=${restoredFlag}`); return restoredFlag; },
     stopDiscordPolling: () => entry.push("stop-poll"),
     showDocuments: async (key) => { entry.push(`docs=${key}`); },
+    openTranscripts: () => { entry.push("open-transcripts"); current = "transcripts"; },
+    closeTranscripts: () => {
+      if (current !== "transcripts") return;
+      entry.push("close-transcripts");
+      current = "discord";
+    },
+    shellOffered: () => shellOffered,
+    onPopupChange: () => entry.push("popup-change"),
+    settleFocus: () => entry.push("settle-focus"),
     locationSearch: () => search,
     documentTarget: () => docTarget,
-    setTimer: scheduler.setTimer,
-    clearTimer: scheduler.clearTimer,
   };
-  return { button, label, cards, chosen, entry, docListeners, dispatchDoc, scheduler, deps, setCurrent: (view) => { current = view; }, setSearch: (value) => { search = value; } };
+  return { button, label, popup, chosen, entry, docListeners, dispatchDoc, focused, deps,
+    setCurrent: (view) => { current = view; }, setSearch: (value) => { search = value; },
+    setShell: (on) => { shellOffered = on; } };
 }
 
-test("documents selector: a press shows Voice/Channel/Documents cells with the landed view current", () => {
-  const { createViewSelector, VIEW_CARDS_SETTLE_MS } = requireModule(SELECTOR, "src/view/documents/selector.ts");
-  assert.equal(typeof createViewSelector, "function", "selector does not export createViewSelector");
-  assert.equal(VIEW_CARDS_SETTLE_MS, 600, "the settle delay is not today's 600ms");
-  const fx = selectorFixture("voice");
+const rowOf = (fx, view) => fx.popup.children.find((one) => one.getAttribute("data-view") === view);
+const rowKey = (row, event) => {
+  let prevented = false;
+  for (const fn of row.listeners.keydown || []) fn({ preventDefault: () => { prevented = true; }, ...event });
+  return prevented;
+};
+
+test("documents selector: a press opens the checked list and changes nothing until a row is chosen", () => {
+  const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
+  const fx = selectorFixture("discord");
   const selector = createViewSelector(fx.deps);
-  selector.cycle();
-  assert.deepEqual(fx.chosen, ["discord"], "a press did not rotate to the channel");
-  assert.equal(fx.cards.hidden, false, "the tab row stayed hidden after a press");
-  assert.deepEqual(fx.cards.children.map((cell) => cell.textContent), ["Voice", "Channel", "Documents"]);
-  assert.deepEqual(fx.cards.children.map((cell) => cell.getAttribute("data-view")), ["voice", "discord", "docs"]);
-  const currents = fx.cards.children.filter((cell) => cell.getAttribute("aria-current") === "true");
-  assert.equal(currents.length, 1, "exactly one cell is current");
-  assert.equal(currents[0].getAttribute("data-view"), "discord", "the landed view is not the current cell");
-  assert.ok(currents[0].className.split(/\s+/).includes("view-card-current"), "the current cell wears no highlight class");
-  assert.equal(fx.button.getAttribute("aria-expanded"), "true", "the switch does not say the row is up");
-  assert.deepEqual(fx.scheduler.delays(), [600], "no single 600ms settle was armed");
-  // Tapping on steps the highlight right and re-arms the settle from the last press.
-  selector.cycle();
-  assert.deepEqual(fx.chosen, ["discord", "docs"]);
-  assert.equal(fx.cards.children.find((cell) => cell.getAttribute("aria-current") === "true")?.getAttribute("data-view"), "docs");
-  assert.deepEqual(fx.scheduler.delays(), [600], "the settle was not re-armed as one timer from the last press");
-  // Wrapping lands back on the leftmost cell.
-  selector.cycle();
-  assert.equal(fx.cards.children.find((cell) => cell.getAttribute("aria-current") === "true")?.getAttribute("data-view"), "voice");
-  // The settle takes the row away and says so on the switch.
-  fx.scheduler.fire();
-  assert.equal(fx.cards.hidden, true, "the row stayed up after the settle");
-  assert.equal(fx.button.getAttribute("aria-expanded"), "false", "the switch still says the row is up after the settle");
+  selector.togglePopup();
+  assert.deepEqual(fx.entry, ["popup-change"], "the press ran entry work before a choice");
+  assert.deepEqual(fx.chosen, [], "the press changed the mode");
+  assert.equal(fx.popup.hidden, false);
+  assert.equal(selector.popupOpen(), true);
+  assert.deepEqual(fx.popup.children.map((one) => one.getAttribute("data-view")),
+    ["voice", "discord", "docs", "transcripts", "shell"]);
+  assert.deepEqual(fx.popup.children.map((one) => one.getAttribute("role")),
+    ["menuitemradio", "menuitemradio", "menuitemradio", "menuitemradio", "menuitemradio"]);
+  const checked = fx.popup.children.filter((one) => one.getAttribute("aria-checked") === "true");
+  assert.equal(checked.length, 1, "exactly one row is checked");
+  assert.equal(checked[0].getAttribute("data-view"), "discord");
+  assert.equal(checked[0].textContent, "✓Channel");
+  assert.ok(checked[0].className.split(/\s+/).includes("mode-option-current"));
+  assert.equal(fx.focused.at(-1), checked[0], "the popup did not open on the current mode");
+  assert.equal(fx.button.getAttribute("aria-expanded"), "true");
+  assert.equal(fx.button.getAttribute("aria-haspopup"), "menu");
+  assert.equal(fx.button.getAttribute("aria-pressed"), null, "a menu button claims to be a toggle");
+  assert.equal(fx.button.getAttribute("data-mode"), "discord");
+  assert.equal(fx.button.getAttribute("aria-label"), "Mode: Channel");
+  // Shell: disabled, saying why, and its press neither chooses nor dismisses.
+  const shell = rowOf(fx, "shell");
+  assert.equal(shell.getAttribute("aria-disabled"), "true");
+  assert.equal(shell.textContent, "ShellNot available yet");
+  dispatchClick(shell);
+  assert.deepEqual(fx.chosen, []);
+  assert.equal(fx.popup.hidden, false);
+  // A second press puts it away, still choosing nothing.
+  selector.togglePopup();
+  assert.equal(fx.popup.hidden, true);
+  assert.deepEqual(fx.chosen, []);
+  // Choosing runs the mode's entry work once, and the button follows.
+  selector.togglePopup();
+  dispatchClick(rowOf(fx, "docs"));
+  assert.deepEqual(fx.chosen, ["docs"]);
+  assert.equal(fx.popup.hidden, true, "choosing left the popup up");
+  assert.equal(fx.label.textContent, "Documents");
   selector.unmount();
 });
 
-test("documents selector: choosing a cell directly lands there and puts the row away at once", () => {
+test("documents selector: Transcripts enters through the channel pane, and every other mode leaves it", () => {
   const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
   const fx = selectorFixture("voice");
   const selector = createViewSelector(fx.deps);
-  selector.cycle();
-  const docsCell = fx.cards.children.find((cell) => cell.getAttribute("data-view") === "docs");
-  dispatchClick(docsCell);
-  assert.deepEqual(fx.chosen, ["discord", "docs"], "the cell did not choose its view");
-  assert.equal(fx.cards.hidden, true, "the row stayed up after a direct choice");
-  assert.deepEqual(fx.scheduler.delays(), [], "a settle was left armed after a direct choice");
-  // The current cell only dismisses: no second choice is recorded.
-  selector.cycle();
-  const before = fx.chosen.length;
-  const currentCell = fx.cards.children.find((cell) => cell.getAttribute("aria-current") === "true");
-  dispatchClick(currentCell);
-  assert.equal(fx.chosen.length, before, "the current cell chose the view it already shows");
-  assert.equal(fx.cards.hidden, true, "the current cell did not dismiss the row");
+  selector.chooseMajorView("transcripts");
+  assert.deepEqual(fx.entry, ["settle", "show=discord", "restored=true", "read=true", "open-transcripts"],
+    "Transcripts did not enter the channel, read it, and then open");
+  assert.equal(fx.label.textContent, "Transcripts");
+  fx.entry.length = 0;
+  selector.chooseMajorView("discord");
+  assert.deepEqual(fx.entry, ["settle", "close-transcripts", "show=discord", "restored=true", "read=true"],
+    "Channel kept the overlay up, or didn't re-read the channel");
+  // Already in the channel pane, Transcripts needs no pane change and no second read.
+  fx.entry.length = 0;
+  selector.chooseMajorView("transcripts");
+  assert.deepEqual(fx.entry, ["settle", "open-transcripts"]);
+  fx.entry.length = 0;
+  selector.chooseMajorView("voice");
+  assert.deepEqual(fx.entry, ["settle", "close-transcripts", "show=voice", "stop-poll"],
+    "leaving for Voice left Transcripts up underneath");
+  selector.unmount();
+});
+
+test("documents selector: Shell needs a write scope, and the menu's keys skip it", () => {
+  const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
+  const read = selectorFixture("discord", { shell: false });
+  const readSelector = createViewSelector(read.deps);
+  readSelector.togglePopup();
+  assert.deepEqual(read.popup.children.map((one) => one.getAttribute("data-view")),
+    ["voice", "discord", "docs", "transcripts"], "a read-scope page was offered Shell");
+  readSelector.unmount();
+
+  const fx = selectorFixture("discord");
+  const selector = createViewSelector(fx.deps);
+  selector.togglePopup();
+  const focusedView = () => fx.focused.at(-1)?.getAttribute("data-view");
+  assert.equal(rowKey(rowOf(fx, "discord"), { key: "ArrowDown" }), true, "the menu left its arrow to the page");
+  assert.equal(focusedView(), "docs");
+  rowKey(rowOf(fx, "docs"), { key: "End" });
+  assert.equal(focusedView(), "transcripts", "End landed on the disabled Shell");
+  rowKey(rowOf(fx, "transcripts"), { key: "ArrowDown" });
+  assert.equal(focusedView(), "voice", "the arrows did not wrap");
+  rowKey(rowOf(fx, "voice"), { key: "ArrowUp" });
+  assert.equal(focusedView(), "transcripts");
+  rowKey(rowOf(fx, "transcripts"), { key: "Home" });
+  assert.equal(focusedView(), "voice");
+  // A chord isn't the menu's: the row leaves it alone for the keymap.
+  assert.equal(rowKey(rowOf(fx, "voice"), { key: "ArrowDown", ctrlKey: true }), false);
+  // Enter chooses; the current row only dismisses.
+  rowKey(rowOf(fx, "voice"), { key: "Enter" });
+  assert.deepEqual(fx.chosen, ["voice"]);
+  selector.togglePopup();
+  const before = fx.entry.length;
+  dispatchClick(rowOf(fx, "voice"));
+  assert.equal(fx.popup.hidden, true, "the current row did not dismiss");
+  assert.deepEqual(fx.entry.slice(before), ["popup-change", "settle-focus"],
+    "the current row re-entered the mode it already shows");
+  selector.unmount();
+});
+
+test("documents selector: Space chooses a row, every row navigates, and a scope redraw keeps the focus", () => {
+  const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
+  const fx = selectorFixture("discord");
+  const selector = createViewSelector(fx.deps);
+  const focusedView = () => fx.focused.at(-1)?.getAttribute("data-view");
+  // Space on a row chooses it, as Enter does, and the menu takes the key.
+  selector.togglePopup();
+  assert.equal(rowKey(rowOf(fx, "docs"), { key: " " }), true, "the menu left its Space to the page");
+  assert.deepEqual(fx.chosen, ["docs"], "Space on a row did not choose it");
+  assert.equal(fx.popup.hidden, true);
+  // Tab leaves: the list closes choosing nothing, the focus stands on the button, and
+  // the key isn't refused, so the browser's own Tab moves on from the button. Shift+Tab
+  // is the same door the other way.
+  for (const event of [{ key: "Tab" }, { key: "Tab", shiftKey: true }]) {
+    selector.togglePopup();
+    assert.equal(rowKey(rowOf(fx, "docs"), event), false, "the menu swallowed Tab");
+    assert.equal(fx.popup.hidden, true, "Tab left the popup up");
+    assert.equal(fx.focused.at(-1), fx.button, "Tab did not stand on the button for the browser to move from");
+    assert.deepEqual(fx.chosen, ["docs"], "Tab changed the mode");
+  }
+  // The disabled Shell row navigates too: a click can focus it, so the arrows, Home
+  // and End work from there and Tab still leaves, while Enter and Space choose
+  // nothing and leave the list standing.
+  selector.togglePopup();
+  rowOf(fx, "shell").focus();
+  assert.equal(rowKey(rowOf(fx, "shell"), { key: "ArrowUp" }), true, "an arrow on Shell died");
+  assert.equal(focusedView(), "transcripts", "up from Shell did not reach the last choosable row");
+  rowOf(fx, "shell").focus();
+  rowKey(rowOf(fx, "shell"), { key: "ArrowDown" });
+  assert.equal(focusedView(), "voice", "down from Shell did not wrap to the first row");
+  rowOf(fx, "shell").focus();
+  rowKey(rowOf(fx, "shell"), { key: "Home" });
+  assert.equal(focusedView(), "voice");
+  rowOf(fx, "shell").focus();
+  rowKey(rowOf(fx, "shell"), { key: "End" });
+  assert.equal(focusedView(), "transcripts");
+  for (const key of ["Enter", " "]) {
+    rowOf(fx, "shell").focus();
+    assert.equal(rowKey(rowOf(fx, "shell"), { key }), true, `${key} on Shell was left to the page`);
+    assert.equal(fx.popup.hidden, false, `${key} on Shell dismissed the list`);
+    assert.deepEqual(fx.chosen, ["docs"], `${key} chose the disabled Shell`);
+  }
+  rowOf(fx, "shell").focus();
+  assert.equal(rowKey(rowOf(fx, "shell"), { key: "Tab" }), false, "the menu swallowed Tab on Shell");
+  assert.equal(fx.popup.hidden, true, "Tab on Shell left the popup open");
+  assert.equal(fx.focused.at(-1), fx.button);
+  // The focused row is scrolled into the capped panel, so End can't land out of sight.
+  selector.togglePopup();
+  rowKey(rowOf(fx, "docs"), { key: "End" });
+  assert.equal(focusedView(), "transcripts");
+  assert.deepEqual(rowOf(fx, "transcripts").scrolledIntoView, { block: "nearest" },
+    "End focused a row without scrolling it into the panel");
+  // A client-config answer landing while the list stands: the rows follow the scope
+  // at once, and the reader keeps the row they were on through the redraw.
+  fx.setShell(false);
+  selector.sync();
+  assert.equal(fx.popup.hidden, false, "the scope redraw closed the popup");
+  assert.deepEqual(fx.popup.children.map((one) => one.getAttribute("data-view")),
+    ["voice", "discord", "docs", "transcripts"], "a scope change under an open list kept Shell");
+  assert.equal(focusedView(), "transcripts", "the redraw dropped the focus");
+  fx.setShell(true);
+  selector.sync();
+  assert.equal(rowOf(fx, "shell").getAttribute("aria-disabled"), "true");
+  assert.equal(focusedView(), "transcripts");
+  // Even standing on Shell itself, losing it lands on the current row, not on nothing.
+  rowOf(fx, "shell").focus();
+  fx.setShell(false);
+  selector.sync();
+  assert.equal(focusedView(), "docs", "losing the focused Shell row left the focus nowhere");
   selector.unmount();
 });
 
@@ -4198,7 +4318,7 @@ test("documents selector: the address's query, its deep link, and choosing a maj
   selector.unmount();
 });
 
-test("documents selector: its document listeners put the cards away; the Documents chords are the keymap's", () => {
+test("documents selector: its document listeners dismiss before a chord acts; the chords are the keymap's", () => {
   const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
   const fx = selectorFixture("voice");
   const selector = createViewSelector(fx.deps);
@@ -4207,28 +4327,41 @@ test("documents selector: its document listeners put the cards away; the Documen
   assert.deepEqual(fx.docListeners.map((one) => [one.type, one.capture]),
     [["keydown", true], ["pointerdown", true]],
     "mount did not wire exactly the two document listeners once");
-  // `#2107 vibe-talk-shortcut-hover-hints`: Ctrl+5 and Cmd+9 choose Documents from the keymap
-  // (`docsFromKeyboard`), so the selector's own listeners leave them alone.
+  // `#2107 vibe-talk-shortcut-hover-hints`: Ctrl+5, Cmd+9 and Ctrl+7 choose from the keymap,
+  // so the selector takes no key itself — it only gets out of the way first.
   let prevented = false;
-  fx.dispatchDoc("keydown", { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: "5", preventDefault: () => { prevented = true; } }, false);
+  fx.dispatchDoc("keydown", { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: "5", target: { id: "scroll-area" }, preventDefault: () => { prevented = true; } }, true);
   assert.equal(prevented, false, "the selector still takes Ctrl+5 itself");
   assert.deepEqual(fx.chosen, [], "the selector still chooses Documents on Ctrl+5");
-  selector.cycle();
-  assert.equal(fx.cards.hidden, false, "the cards are not up to be put away");
-  fx.dispatchDoc("keydown", {}, true);
-  assert.equal(fx.cards.hidden, true, "a key did not put the cards away");
-  selector.cycle();
-  fx.dispatchDoc("pointerdown", { target: { closest: (selector) => (selector === "#view-switch" ? {} : null) } }, true);
-  assert.equal(fx.cards.hidden, false, "a tap on the switch put the cards away");
-  fx.dispatchDoc("pointerdown", { target: { closest: (selector) => (selector === "#view-cards" ? {} : null) } }, true);
-  assert.equal(fx.cards.hidden, false, "a tap on the cards put them away");
-  fx.dispatchDoc("pointerdown", { target: { closest: () => null } }, true);
-  assert.equal(fx.cards.hidden, true, "a tap away from the switch did not put the cards away");
-  const chosenBefore = fx.chosen.length;
-  let prevented9 = false;
-  fx.dispatchDoc("keydown", { ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, key: "9", preventDefault: () => { prevented9 = true; } }, false);
-  assert.equal(prevented9, false, "the selector still takes Cmd+9 itself");
-  assert.equal(fx.chosen.length, chosenBefore, "the selector still chooses a view on Cmd+9");
+  selector.togglePopup();
+  assert.equal(fx.popup.hidden, false, "the popup is not up to be put away");
+  // A chord on a row dismisses in the capture phase, before dispatch can act underneath.
+  fx.dispatchDoc("keydown", { ctrlKey: true, key: "2", target: rowOf(fx, "voice") }, true);
+  assert.equal(fx.popup.hidden, true, "a view chord chose underneath an open popup");
+  // The redraw replaced the focused row, and a chord that acts settles the focus on
+  // its own list — but one that chooses nowhere new, or no binding at all, has no
+  // list to settle on, so the dismissal itself puts the focus back on the button.
+  assert.equal(fx.focused.at(-1), fx.button, "a chord dismissal dropped the focus on nothing");
+  selector.togglePopup();
+  fx.dispatchDoc("keydown", { ctrlKey: true, key: "6", target: rowOf(fx, "voice") }, true);
+  assert.equal(fx.popup.hidden, true, "an unbound chord left the popup up");
+  assert.equal(fx.focused.at(-1), fx.button, "an unbound chord dropped the focus on nothing");
+  // The menu's own keys and Escape stay: Escape is the page's menu level, not a dismissal here.
+  selector.togglePopup();
+  fx.dispatchDoc("keydown", { key: "ArrowDown", target: rowOf(fx, "voice") }, true);
+  assert.equal(fx.popup.hidden, false, "an arrow in the menu dismissed it");
+  fx.dispatchDoc("keydown", { key: "Escape", target: rowOf(fx, "voice") }, true);
+  assert.equal(fx.popup.hidden, false, "the selector took Escape from the page's menu levels");
+  fx.dispatchDoc("keydown", { key: "j", target: { id: "scroll-area" } }, true);
+  assert.equal(fx.popup.hidden, true, "a key outside the popup left it up");
+  selector.togglePopup();
+  fx.dispatchDoc("pointerdown", { target: fx.button }, true);
+  assert.equal(fx.popup.hidden, false, "a tap on the button put the popup away before its click could toggle");
+  fx.dispatchDoc("pointerdown", { target: rowOf(fx, "docs") }, true);
+  assert.equal(fx.popup.hidden, false, "a tap on a row dismissed it");
+  fx.dispatchDoc("pointerdown", { target: { id: "scroll-area" } }, true);
+  assert.equal(fx.popup.hidden, true, "a tap away from the popup did not put it away");
+  assert.deepEqual(fx.chosen, [], "a dismissal chose a mode");
   selector.unmount();
   assert.deepEqual(fx.docListeners, [], "unmount left document listeners behind");
 });

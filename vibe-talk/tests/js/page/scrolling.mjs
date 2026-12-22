@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, CSS_CODE, CSS_UNCONDITIONAL, DESKTOP_QUERY,
+import { cycleView, BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, CSS_CODE, CSS_UNCONDITIONAL, DESKTOP_QUERY,
   DISCORD_POLL_MS, HTML_CODE, LINE_PX, PAGE_CODE, PAGE_ELEMENTS, PAGE_IDS, PULL_ARM_PX,
   PULL_WAIT_MS, RELAY_FENCE_OPEN, SCRIPT, SCROLLBACK_PX, SCROLL_VIEWPORT_PX,
   SHORT_MESSAGE, assertMarkupContains, assistantSays, atBottomOf, brokenModule, brokenScript, brokenScriptEach,
@@ -187,7 +187,7 @@ test("ONE COLLAPSING IDIOM: the transcript and the channel fold a long message i
   const spoken = page.el("transcript").children.at(-1);
 
   page.messages = [message({ id: "1", content: longMessage("posted") })];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const posted = page.el("discord-log").children.at(-1);
 
@@ -231,7 +231,7 @@ test("a short message gets no fold control at all, in either list", async () => 
   const spoken = page.el("transcript").children.at(-1);
 
   page.messages = [message({ id: "1", content: SHORT_MESSAGE })];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const posted = page.el("discord-log").children.at(-1);
 
@@ -305,11 +305,11 @@ test("SWITCHING VIEWS AND COMING BACK KEEPS YOUR PLACE", async () => {
   const parked = parkMidway(page);
 
   // `documents-view-client`: the rotation runs Channel -> Documents -> Voice -> Channel.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
 
   assert.equal(area.scrollTop, parked, "coming back to the channel lost the reader's place");
@@ -458,12 +458,12 @@ test("SWITCHING VIEWS AND COMING BACK KEEPS YOUR PLACE IN THE TRANSCRIPT TOO", a
   const parked = parkMidway(page);
   assert.ok(parked > 0, "the transcript is not tall enough to have a place to lose");
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "discord", "the switch did not reach the channel");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice");
 
@@ -479,7 +479,7 @@ test("...but a reader who left ON THE NEWEST TURN comes back to the NEWEST TURN"
   const area = await talkingBesideAChannel(page);
   assert.ok(atBottomOf(area), "the reader is not on the newest turn, so this is not the case here");
 
-  await page.el("view-switch").click(); // over to the channel...
+  await cycleView(page); // over to the channel...
   await page.settle();
   assert.equal(page.tab(), "discord", "the switch did not reach the channel");
   area.scrollTop = 0; // ...and up to the top of the backlog, far from the transcript's own bottom
@@ -487,9 +487,9 @@ test("...but a reader who left ON THE NEWEST TURN comes back to the NEWEST TURN"
     assistantSays(page, longMessage(`while you were away ${n}`));
   }
 
-  await page.el("view-switch").click(); // and back, through Documents
+  await cycleView(page); // and back, through Documents
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice");
 
@@ -522,7 +522,7 @@ test("A TURN ARRIVING WHILE YOU READ THE CHANNEL SAYS SO WHEN YOU COME BACK", as
   const parked = parkMidway(page);
   assert.ok(parked > 0, "the transcript is not tall enough to have a place to lose");
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "discord", "the switch did not reach the channel");
   assert.ok(atBottomOf(area), "the reader is not at the bottom of the channel, which is the case");
@@ -532,9 +532,9 @@ test("A TURN ARRIVING WHILE YOU READ THE CHANNEL SAYS SO WHEN YOU COME BACK", as
 
   assert.equal(area.scrollTop, inTheChannel, "a voice turn moved the channel the reader was on");
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
 
   assert.equal(area.scrollTop, parked, "coming back to the transcript lost the reader's place");
@@ -2566,7 +2566,7 @@ test("a VOICE turn does not raise a chip over the channel list", async () => {
   const page = newPage();
   const socket = await startTalking(page);
   countingChannel(page, channelOf(12));
-  await page.el("view-switch").click(); // now reading the channel
+  await cycleView(page); // now reading the channel
   await page.settle();
   assert.equal(page.tab(), "discord");
 
@@ -2589,9 +2589,9 @@ test("a VOICE turn does not raise a chip over the channel list", async () => {
   );
 
   // ...and the offer is waiting for them when they go back to the list it was about.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice");
 });
@@ -2873,22 +2873,22 @@ test("a restore that lands up the history shows the jump at once; one that lands
   assert.equal(jumpShown(page), false, "...and a first entry that lands on the newest offered the jump");
 
   // Away and back from the newest message: back on the newest, and nothing offered.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(jumpShown(page), false, "coming back to the newest message offered a jump to it");
 
   // Away and back from halfway up: back halfway up, and the jump is there on arrival.
   await scrollToGap(page, halfway(page));
   const parked = area.scrollTop;
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(area.scrollTop, parked, "the premise: coming back keeps the reader's place");
   assert.equal(jumpShown(page), true, "coming back to a place up the channel showed no way back");
@@ -3077,15 +3077,15 @@ test("a tap on the jump only scrolls: no refresh, no fold, nothing read aloud", 
 test("each list has its own jump: scrolled back in the channel, the transcript shows its own state", async () => {
   const page = newPage();
   await talkingBesideAChannel(page);
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "discord");
   await scrollToGap(page, halfway(page));
   assert.equal(jumpWords(page), "Newest (6) / Jump to the newest message, 6 below", "the premise: up the channel");
 
-  await page.el("view-switch").click(); // to the transcript, through Documents
+  await cycleView(page); // to the transcript, through Documents
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice");
   assert.equal(jumpShown(page), false, "the channel's scrollback was shown over the transcript's newest turn");
@@ -3095,13 +3095,13 @@ test("each list has its own jump: scrolled back in the channel, the transcript s
   assistantSays(page, longMessage("said while you read back"));
   assert.equal(jumpWords(page), "1 new / Jump to the newest message, 1 new");
 
-  await page.el("view-switch").click(); // the channel: its own place, its own words
+  await cycleView(page); // the channel: its own place, its own words
   await page.settle();
   assert.equal(jumpWords(page), "Newest (6) / Jump to the newest message, 6 below", "the transcript's arrival followed the reader to the channel");
   assert.equal(jumpShown(page), true);
-  await page.el("view-switch").click(); // and back: the transcript's arrival is still waiting there
+  await cycleView(page); // and back: the transcript's arrival is still waiting there
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(jumpWords(page), "1 new / Jump to the newest message, 1 new");
 });
@@ -3304,7 +3304,7 @@ test("an arriving message reaches a live call only when the reader has asked for
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   assert.ok(stream, "no live stream was attached");
@@ -3342,7 +3342,7 @@ test("the three modes differ in WHAT THE AGENT IS ASKED TO DO, and off asks noth
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
 
@@ -3397,7 +3397,7 @@ test("WHAT IS RELAYED IS THE PREPARED BODY, not the raw one", async () => {
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
 
@@ -3428,7 +3428,7 @@ test("WHAT IS RELAYED IS THE PREPARED BODY, not the raw one", async () => {
   // And the ROW still shows what was written. The letter is only recoverable because the real id
   // is on screen beside it; a page that showed the prepared body in both places would have made
   // the substitution lossy instead of merely quiet.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const shown = page.el("discord-log").text();
   assert.match(shown, /1000000000000000009/, "the screen lost the id the letter stands for");
@@ -3442,7 +3442,7 @@ test("a server too old to prepare a body still gets its messages read", async ()
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
 
@@ -3462,7 +3462,7 @@ test("A BURST OF ARRIVALS IS ONE SPOKEN TURN, NOT ONE EACH", async () => {
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "full");
@@ -3499,7 +3499,7 @@ test("switching the selector off during the burst window cancels what was held",
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "gist");
@@ -3592,7 +3592,7 @@ test("a message this server posted is shown but never relayed back to the agent"
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "gist");
@@ -3625,7 +3625,7 @@ test("THE REPLAY TAIL IS SHOWN BUT NEVER ANNOUNCED TO A LIVE CALL AS NEWS", asyn
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "gist");
@@ -3890,7 +3890,7 @@ test("the relay is cut to a budget rather than sending a whole essay into a call
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await setReadNew(page, "gist");
 

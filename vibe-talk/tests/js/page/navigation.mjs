@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { brokenModule, ALIAS_NOTICE, CHANNEL, CSS_CODE, DISCORD_POLL_MS, HTML, HTML_CODE, MESSAGE_CACHE_KEY,
+import { chooseMode, cycleView, brokenModule, ALIAS_NOTICE, CHANNEL, CSS_CODE, DISCORD_POLL_MS, HTML, HTML_CODE, MESSAGE_CACHE_KEY,
   OTHER_CHANNEL, PAGE_CODE, SCRIPT, SCRIPT_CODE, SPACE_A, SPACE_B, TEAM_A, TEAM_B, TOKEN_STORAGE_KEY,
   UI_STATE_KEY, assertCurrent, assistantSays, atBottomOf, backFacts, backlog, beforeOf,
   brokenScript, browsingPage, cardsUp, changeChannelTo, channelBoxCode, channelReads, channelRow,
@@ -2756,7 +2756,7 @@ test("Main drawn before threads were known gives way to All once the provider sa
 
 test("a reload left on the call view reopens there, and reads no channel", async () => {
   const first = await threadPage();
-  await first.el("view-switch").click();
+  await cycleView(first);
   const page = reloadWith(first.storage, threadData().messages, (p) => { p.threadingSupported = true; });
   await page.settle();
   assert.equal(page.tab(), "voice");
@@ -3464,8 +3464,11 @@ async function backPage({ script = SCRIPT, closeWatcher = false, history = {}, a
   const data = threadData();
   page.threadingSupported = true;
   page.threads = data.threads;
+  // The messages stand before sign-in, so the channel the page opens on reads them itself.
+  // Entering it through the mode popup instead would push the popup's entry (`#3359`), and
+  // a push cuts off the forward entries some of these tests are about.
+  page.messages = data.messages;
   await signIn(page);
-  await showDiscord(page, data.messages);
   await page.settle();
   return page;
 }
@@ -3476,9 +3479,9 @@ const openFirstThread = (page) => pickThread(page, `thread:${page.threads[0].id}
 /** A thread opened, and one gesture after it, on `script`: what each came to, for the walk and its controls. */
 async function threadThenGesture(script = SCRIPT) {
   const page = await backPage({ script });
-  const before = { length: page.history.length, facts: backFacts(page) };
+  const before = { index: page.history.index, facts: backFacts(page) };
   await openFirstThread(page);
-  const opened = { grew: page.history.length - before.length, facts: backFacts(page),
+  const opened = { grew: page.history.index - before.index, facts: backFacts(page),
     thread: !page.el("thread-heading").hidden };
   await page.browserBack();
   const after = { thread: !page.el("thread-heading").hidden, picker: page.el("thread-select").value,
@@ -3526,6 +3529,68 @@ test("`#304 back-gesture-in-app`: a thread opened is one entry at the page's own
   assert.equal(flat.opened.grew, 0, "the control that pushes nothing pushed an entry");
   assert.equal(flat.after.left, true, "the control that pushes nothing did not leave the app from the thread");
   assert.equal(flat.after.thread, true);
+});
+
+test("`#3359 vibe-talk-mode-popup`: Back over a thread closes the popup, then Transcripts, and the picker keeps the button's word", async () => {
+  const page = await backPage();
+  await openFirstThread(page);
+  const thread = `thread:${page.threads[0].id}`;
+  assert.equal(page.el("thread-heading").hidden, false, "fixture: the thread didn't open");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" });
+  // The popup over the thread is the top level: one gesture closes the list alone.
+  await page.el("view-switch").click();
+  await page.settle();
+  assert.equal(page.el("mode-popup").hidden, false);
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "menu:mode" },
+    "the popup over a thread took no entry of its own");
+  await page.browserBack();
+  assert.equal(page.el("mode-popup").hidden, true, "Back left the popup up");
+  assert.equal(page.el("thread-heading").hidden, false, "Back closed the thread under the popup");
+  assert.equal(page.el("thread-select").value, thread);
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" });
+  // The thread picker's own Transcripts entry: the button says Transcripts, the
+  // picker agrees, and Transcripts is one entry over the thread. Before this level
+  // existed, the gesture here closed the thread underneath while the button went
+  // on saying Transcripts.
+  await pickThread(page, "transcripts");
+  assert.equal(page.el("transcripts-view").hidden, false, "the picker didn't open Transcripts");
+  assert.equal(page.el("view-switch-label").textContent, "Transcripts",
+    "the picker's entry left the button naming another mode");
+  assert.equal(page.el("view-switch").getAttribute("data-mode"), "transcripts");
+  assert.equal(page.el("thread-select").value, "transcripts");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "transcripts" },
+    "Transcripts over a thread is not a history level");
+  await page.browserBack();
+  assert.equal(page.el("transcripts-view").hidden, true, "Back left Transcripts up");
+  assert.equal(page.el("thread-heading").hidden, false, "Back closed the thread under Transcripts");
+  assert.equal(page.el("thread-select").value, thread, "the picker didn't come back to the thread");
+  assert.equal(page.el("view-switch-label").textContent, "Channel");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" });
+  // Escape and the place key take the same top level, however Transcripts was
+  // reached: the popup here, then Ctrl+7. Forward has nowhere to go over it.
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false);
+  await press(page, page.el("scroll-area"), "Escape");
+  assert.equal(page.el("transcripts-view").hidden, true, "Escape left Transcripts up");
+  assert.equal(page.el("thread-heading").hidden, false, "Escape closed the thread underneath");
+  await page.settle();
+  await press(page, page.el("scroll-area"), "7", { ctrlKey: true });
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false, "Ctrl+7 didn't reopen Transcripts");
+  await press(page, page.el("scroll-area"), "]", { ctrlKey: true });
+  assert.equal(page.el("transcripts-view").hidden, false, "forward walked the channel under Transcripts");
+  await press(page, page.el("scroll-area"), "[", { ctrlKey: true });
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, true, "the place key didn't leave Transcripts");
+  assert.equal(page.el("thread-heading").hidden, false, "the place key closed the thread underneath");
+  // And out through the picker, its word following that way too.
+  await pickThread(page, "transcripts");
+  assert.equal(page.el("view-switch-label").textContent, "Transcripts");
+  await pickThread(page, thread);
+  assert.equal(page.el("transcripts-view").hidden, true);
+  assert.equal(page.el("view-switch-label").textContent, "Channel",
+    "leaving through the picker left the button saying Transcripts");
 });
 
 /** The thread list, a thread opened from its first card, and the gesture three times, on `script`. */
