@@ -1744,7 +1744,7 @@ const documentsSelector = createViewSelector({
   stopDiscordPolling: () => stopDiscordPolling(),
   showDocuments: (key) => documentsView.show(key),
   openTranscripts: () => openTranscripts(),
-  closeTranscripts: (askReply) => closeTranscripts(askReply),
+  closeTranscripts: (reply) => closeTranscripts(reply),
   // `#2865`: a read-scope page never learns a shell exists, and neither does one whose
   // scope the server hasn't said.
   shellOffered: () => serverFacts.tokenScope() === "write",
@@ -2448,8 +2448,10 @@ let transcriptRestored = false;
 // `#3359` review: where the reader was in the left column's list when
 // Transcripts covered it. The view shares #scroll-area with that list,
 // so without a mark of its own the day's offset was simply what the
-// channel came back at.
-/** @type {import("../view/channel/index.ts").ScrollMark | null} */
+// channel came back at. The rows in sight ride beside the mark, since
+// the layout can move under the day and leave a list that doesn't draw
+// the mark's row at all, and the channel names whose place it is.
+/** @type {{channel: string, mark: import("../view/channel/index.ts").ScrollMark, seen: import("../view/channel/index.ts").ReaderPlaceResult} | null} */
 let transcriptsChannelPlace = null;
 const channelViews = createChannelViews({
   // `#2251`: a view put up from held rows is searched again, inside the filter place-keeper.
@@ -4293,7 +4295,7 @@ const keyboard = createKeyboardComposition({
   showMajorView: (view) => chooseMajorView(view),
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
-  closeTranscripts: (askReply) => closeTranscripts(askReply),
+  closeTranscripts: (reply) => closeTranscripts(reply),
   transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
   closeTranscriptDay: () => transcriptsView.closeDay(),
   cycleReadMode: () => cycleReadMode(),
@@ -5449,8 +5451,13 @@ const transcriptsView = createTranscriptsView({
   intoView: (element, block) => scrollKeeping.intoView(element, block),
   setStatus: (text) => setStatus(text),
   openSentThread: (message) => {
-    closeTranscripts();
+    // A thread destination, as the picker's is (`#3359` review): the
+    // waiting reply stays waiting through the close, and the thread
+    // drawn here is what asks for it. A thread with nothing to draw
+    // yet asks again as its read redraws it.
+    closeTranscripts("keep");
     openThread(String(message.thread.id));
+    reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
   },
   // The day's follow, as the freeze watch's heartbeat is given below: a shell
   // with no interval timer gets a day that doesn't follow itself, not a day
@@ -5478,13 +5485,17 @@ function openTranscripts() {
   // compensate it away and leave the day's offset standing. The
   // composer's top goes too: the place is the list's, not the box's.
   // A search hit or a second open while the view stands captures
-  // nothing, or the day would become the place it covered.
+  // nothing, or the day would become the place it covered. The rows in
+  // sight go with it (`#3359` review): Ctrl+\\ under a day puts Main on
+  // the left, and a mark taken on a thread reply in All then names a
+  // row Main doesn't draw, while a root below it was in sight all along.
   if (!transcriptsViewActive && screens.view() === "discord") {
     transcriptsChannelPlace = inColumn(columns.main, () => {
       const mark = captureScroll();
-      return { ...mark,
-        anchorId: mark.anchorId ?? (mark.anchor ? mark.anchor.getAttribute("data-id") : null),
-        composerTop: null, inputAt: undefined, actAt: undefined, userCaused: false, cause: undefined };
+      return { channel: String(selectedChannelId()), seen: readerPlace(),
+        mark: { ...mark,
+          anchorId: mark.anchorId ?? (mark.anchor ? mark.anchor.getAttribute("data-id") : null),
+          composerTop: null, inputAt: undefined, actAt: undefined, userCaused: false, cause: undefined } };
     });
   }
   transcriptsViewActive = true;
@@ -5510,9 +5521,21 @@ function openTranscripts() {
   // Transcripts is a history level over the channel's place, so the entries follow it.
   scheduleBackSync();
 }
-/** @param {boolean} [askReply] Whether this close is the reader coming back to the channel. */
-function closeTranscripts(askReply = true) {
+/**
+ * @param {"ask" | "keep" | "down"} [reply] What a waiting reply does on this
+ * close: "ask" where the reader comes back to the channel standing
+ * here, "down" where they chose somewhere else outright, and "keep"
+ * where a destination that may draw it is still on its way — a thread,
+ * two columns — so that destination asks once it has drawn, rather
+ * than this close asking in the layout being left (`#3359` review).
+ */
+function closeTranscripts(reply = "ask") {
   if (!transcriptsViewActive) return;
+  // Before anything below redraws a list in sight (`#3359` review): a
+  // reply kept for a destination still on its way isn't ready for any
+  // list this close, or the transition after it, happens to draw.
+  // The destination makes it ready as it asks (`destinationDrawn`).
+  if (reply === "keep") holdPendingReply();
   transcriptsViewActive = false;
   leftEl("screen-main").removeAttribute("data-transcripts");
   transcriptsView.close();
@@ -5529,7 +5552,30 @@ function closeTranscripts(askReply = true) {
   if (transcriptsChannelPlace) {
     const place = transcriptsChannelPlace;
     transcriptsChannelPlace = null;
-    inColumn(columns.main, () => restoreScroll(place));
+    // A channel chosen under the day isn't this place's channel, and
+    // what its picker should do there is `#3360`'s decision: neither
+    // the old mark nor its offset belongs in the new channel.
+    if (place.channel === String(selectedChannelId())) {
+      inColumn(columns.main, () => {
+        // The mark first, deliberately (`#3359` review): it alone knows
+        // about the foot, a landed jump, a held filter and the search
+        // walk, and a fling still standing in the day mustn't queue the
+        // return behind the reply or filter below. Only a mark naming
+        // no row standing now falls through — to the first row that was
+        // in sight and this list also draws, as a layout change keeps
+        // it (`keepReaderPlace`, its foot answer left to the mark), and
+        // with no row in common to the offset the reader left, clamped
+        // to the list now standing. Every answer beats the day's offset,
+        // which is what a missing anchor used to leave.
+        if (restoreScroll(place.mark, { deliberate: true })) return;
+        if (keepReaderPlace({ ...place.seen, pinned: false })) return;
+        const area = el("scroll-area");
+        const furthest = Math.max(0, area.scrollHeight - area.clientHeight);
+        scrollKeeping.toPosition(area,
+          Math.min(Math.max(place.mark.scrollTop ?? 0, 0), furthest));
+        renderJumpNewest();
+      });
+    }
   }
   // `#3359`: a reply that waited rather than reopen among the covered
   // cards (`reopenPendingReply`) gets its chance here, where a list now
@@ -5542,11 +5588,16 @@ function closeTranscripts(askReply = true) {
   // whoever called decided the reply by accident — reopened among the
   // cards and put down again with Main on, left for a poll with it off.
   // Those destinations put a waiting reply down, as they put a docked
-  // one down; two columns ask, since they keep the column it is in,
-  // and a thread asks too, since `#410` promises the reply again as
-  // soon as its message is drawn.
-  if (askReply) reopenPendingReply({ emptyBoxLetsGo: true });
-  else replyState.pending = null;
+  // one down. Two columns and a thread neither ask here nor put it
+  // down (`#3359` review): asking in the layout being left docked the
+  // reply among the uncovered cards with Main on, where opening the
+  // thread then put that docked reply away for good, while Main off
+  // left it waiting — the very split the modes lost. They keep it
+  // waiting through the close, and the destination asks once it has
+  // drawn, since `#410` promises the reply again as soon as its
+  // message is drawn.
+  if (reply === "ask") reopenPendingReply({ emptyBoxLetsGo: true });
+  else if (reply === "down") replyState.pending = null;
   documentsSelector.sync();
   scheduleBackSync();
 }
@@ -5566,7 +5617,9 @@ const threadList = createThreadList({
   renderSearchScope: () => renderSearchScope(),
   openTranscripts: () => openTranscripts(),
   transcriptsOpen: () => transcriptsViewActive,
-  closeTranscripts: (askReply) => closeTranscripts(askReply),
+  closeTranscripts: (reply) => closeTranscripts(reply),
+  reopenPendingReply: (options) => reopenPendingReply(options),
+  holdPendingReply: () => holdPendingReply(),
   byId: el,
   leftById: leftEl,
   inThisColumn,
@@ -7523,7 +7576,7 @@ const {
   noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, cancelQuickReply,
   answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
   cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply, placeRowsInPlaceAgain,
-  fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
+  fitInlineRoom, reopenPendingReply, holdPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
   markReplying, followReplyStore, anchorUnder, replySight,
 } = replySession;
 /**

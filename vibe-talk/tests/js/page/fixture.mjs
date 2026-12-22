@@ -1038,6 +1038,28 @@ class FakeElement {
   }
 
   /**
+   * The element's classes as the DOM's own list, over the same string
+   * `className` holds (`#3359` review). Without it a page path that
+   * adds a word the ordinary way simply threw here, so no test could
+   * expand a sent transcript card and press its Thread chip at all.
+   */
+  get classList() {
+    const element = this;
+    const words = () => element.className.split(/\s+/).filter(Boolean);
+    const put = (next) => { element.className = [...new Set(next)].join(" "); };
+    return {
+      add: (...names) => put([...words(), ...names]),
+      remove: (...names) => put(words().filter((word) => !names.includes(word))),
+      contains: (name) => words().includes(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !words().includes(name) : Boolean(force);
+        put(on ? [...words(), name] : words().filter((word) => word !== name));
+        return on;
+      },
+    };
+  }
+
+  /**
    * Every child, text included. A text node here is a `#text` element whose `textContent` is its
    * data; one the page makes with `createTextNode` or the template parser makes from markup.
    */
@@ -10263,7 +10285,10 @@ const listCardSays = (page, id) => {
   return {
     text: cardPart(page, id, "side-card-text"),
     age: cardPart(page, id, "side-card-facts"),
-    count: openerOf(row).text(),
+    // The whole opener, not its count button alone: where the unread is its own
+    // press (`#2691`) the words stand in a sibling button, which a fixture with
+    // no `classList` used to leave inside the count (`#3359` review).
+    count: row.descendants().find((node) => node.hasClass("side-card-open")).text(),
     hue: row.style.getPropertyValue("--thread-hue"),
   };
 };
