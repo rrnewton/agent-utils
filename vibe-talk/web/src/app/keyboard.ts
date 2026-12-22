@@ -126,6 +126,8 @@ export interface KeyboardCompositionDependencies<
   threadListShown(): boolean;
   sideColumnUp(): boolean;
   threadListOnScreen(): boolean;
+  /** Whether the reader can see the thread list: Transcripts covers it whole (`#3359`). */
+  threadListInSight(): boolean;
   // Selection and rows.
   rowShown(row: HTMLElement): boolean;
   idsOf(row: HTMLElement): string[];
@@ -416,8 +418,14 @@ export function createKeyboardComposition<
   const channelPane: KeyPane = {
     name: "channel",
     scroller: () => deps.leftEl("scroll-area"),
+    // `#3359`: while Transcripts stands in this column its lists are hidden, so the pane offers
+    // the keys no list at all. Offered one, settling the focus after a day closed picked the
+    // drawn row of a hidden log, focusing it did nothing, and the focus stayed on the body; the
+    // row keys acted on those rows unseen as well. The scroller is still the column's, which is
+    // where the scroll keys and the focus go, and the selection is kept by id for the way back.
     list: () => deps.inColumn(deps.mainColumn(), () =>
       (deps.screens.screen() === "main" && deps.screens.view() === "discord" && !deps.threadListShown() &&
+        !(deps.transcriptsOpen && deps.transcriptsOpen()) &&
         (deps.pinsOnly() || deps.selectionView() !== "threads") ? deps.shownChannelList() : null)),
     head: () => deps.floatingClearance(deps.leftEl("scroll-area")),
     foot: () => {
@@ -463,7 +471,9 @@ export function createKeyboardComposition<
     lastPane: () => lastPane.current(),
     takeLastPane: (pane) => lastPane.take(pane),
     threadListOnScreen: () => deps.threadListOnScreen(),
+    threadListInSight: () => deps.threadListInSight(),
     sideColumnUp: () => deps.sideColumnUp(),
+    transcriptsOpen: () => Boolean(deps.transcriptsOpen && deps.transcriptsOpen()),
     replyDocked: () => deps.replyDocked(),
     replyPane: () => deps.replyPane(),
     screen: () => deps.screens.screen(),
@@ -524,6 +534,7 @@ export function createKeyboardComposition<
     rowTimeTabStop: (row, on) => deps.rowTimeTabStop(row, on),
     visibleScroller: () => visibleScroller(),
     threadListOnScreen: () => deps.threadListOnScreen(),
+    threadListInSight: () => deps.threadListInSight(),
     sideColumnUp: () => deps.sideColumnUp(),
   });
   const {
@@ -692,7 +703,9 @@ export function createKeyboardComposition<
   const highlightCopy = createHighlightCopy<Message>({
     isTextField: (node) => deps.isTextField(node as HTMLElement),
     selectedText: () => selectedText(),
-    activePane: () => activePane(),
+    // The selection the keys can reach: the covered cards keep theirs for the way back, and a
+    // copy key must not copy a message nobody can see (`#3359`). Drawing keeps `activePane`.
+    activePane: () => (deps.threadListOnScreen() && !deps.threadListInSight() ? null : activePane()),
     rowShown: (row) => deps.rowShown(row),
     rowMessages: (row) => deps.rowMessages(row),
     combinedContent: (messages) => deps.combinedContent(messages),
@@ -753,6 +766,7 @@ export function createKeyboardComposition<
     replyOnScreen: () => replyOnScreen(),
     channelOnScreen: () => channelOnScreen(),
     threadListOnScreen: () => deps.threadListOnScreen(),
+    threadListInSight: () => deps.threadListInSight(),
     threadListBack: () => deps.threadListBack(),
     mainRowsOnScreen: () => deps.mainRowsOnScreen(),
     behindThreadList: (node) => behindThreadList(node),

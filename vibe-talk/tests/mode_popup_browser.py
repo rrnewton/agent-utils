@@ -16,8 +16,10 @@ The owner's priority-0 ask, measured rather than assumed, on a phone
   a short window caps the panel and scrolls it instead of clipping the
   top rows, with Home, End and the wrapping arrows landing in sight;
   an open day is a level of its own, so Back, Escape and the place key find
-  the index first, and Transcripts over the thread list is painted over the
-  cards rather than merely unhidden behind them;
+  the index first with the keys on the view in sight, and Transcripts over
+  the thread list is painted over the cards rather than merely unhidden
+  behind them, with the scroll, card and writing keys all landing on
+  Transcripts whether Main channel is on or not;
   `scripts/screenshots.py`'s settle puts the Fetch menu
   away in Documents and the popup away over Discuss, which stays up;
   Transcripts is entered and left through the popup, Ctrl+7 goes there
@@ -142,6 +144,67 @@ class State(TypedDict):
     focus: str | None
 
 
+class Keys(TypedDict):
+    """Where the keys are, and what the covered cards still hold (`#3359`)."""
+
+    focus: str | None
+    focusSide: bool
+    scroll: float
+    scrollHeight: float
+    scrollClient: float
+    side: float
+    main: str | None
+    order: str | None
+    unpack: str | None
+    composerParent: str
+    composerShown: bool
+    selected: list[str]
+    cards: int
+    chunks: int
+    tag: str | None
+    depth: int | None
+
+
+KEYS_JS = """() => {
+  const el = (id) => document.getElementById(id);
+  const active = document.activeElement;
+  const back = (history.state && history.state.vibeTalkBack) || {};
+  return {
+    focus: active ? (active.id || active.getAttribute('data-id') || active.tagName) : null,
+    focusSide: Boolean(active && active.closest('#side-column')),
+    scroll: el('scroll-area').scrollTop, scrollHeight: el('scroll-area').scrollHeight,
+    scrollClient: el('scroll-area').clientHeight, side: el('side-scroll').scrollTop,
+    main: el('side-main').getAttribute('aria-pressed'),
+    order: el('side-order').getAttribute('aria-label'),
+    unpack: el('side-unpack').getAttribute('aria-pressed'),
+    composerParent: el('channel-composer').parentNode.id,
+    composerShown: el('channel-composer').checkVisibility({checkVisibilityCSS: true}),
+    selected: [...document.querySelectorAll('[data-selected]')].map((row) =>
+      `${row.closest('#side-column') ? 'side' : 'main'}:${row.getAttribute('data-id')}`),
+    cards: document.querySelectorAll('#side-cards > li').length,
+    chunks: document.querySelectorAll('#transcripts-log .transcript-chunk').length,
+    tag: back.tag || null, depth: back.depth ?? null,
+  };
+}"""
+
+# The scroll keys animate, and Home in a day loads the window before it, so a
+# reading taken two frames after a key is a reading of the journey. Fifteen
+# frames saying the same thing about both scrollers and the day is the end.
+SCROLL_STABLE_JS = """() => new Promise((done) => {
+  let last = '', same = 0;
+  const tick = () => {
+    const left = document.getElementById('scroll-area');
+    const side = document.getElementById('side-scroll');
+    const now = [left.scrollTop, side.scrollTop, left.scrollHeight, side.scrollHeight,
+      document.querySelectorAll('#transcripts-log .transcript-chunk').length].join('/');
+    same = now === last ? same + 1 : 0;
+    last = now;
+    if (same >= 15) done(); else requestAnimationFrame(tick);
+  };
+  tick();
+})"""
+
+
 STATE_JS = """() => {
   const box = (el) => { const r = el.getBoundingClientRect();
     return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height}; };
@@ -190,6 +253,12 @@ class Walk:
 
     def state(self) -> State:
         found: State = self.page.evaluate(STATE_JS)
+        return found
+
+    def keys(self) -> Keys:
+        """The keys' state, after the scroll a key started has finished."""
+        self.page.evaluate(SCROLL_STABLE_JS)
+        found: Keys = self.page.evaluate(KEYS_JS)
         return found
 
     def popup(self, state: State) -> Popup:
@@ -373,6 +442,12 @@ def walk_through(walk: Walk, url: str) -> None:
                "choosing the channel back didn't land")
 
     # Transcripts through the popup, and out again: Channel means the channel.
+    # The keys have drawn a channel row first, because that's the reader a
+    # day's close used to hand back to the body (`#3359`).
+    page.keyboard.press("j")
+    drawn = walk.keys()
+    walk.check(bool(drawn["selected"]) and drawn["focus"] == drawn["selected"][0].removeprefix("main:"),
+               f"fixture: j drew no channel row for the day to stand over: {drawn}")
     browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
     walk.until("() => !document.getElementById('transcripts-view').hidden "
                "&& document.querySelectorAll('#transcripts-log .transcript-chunk, #transcripts-list > *').length > 0",
@@ -399,6 +474,14 @@ def walk_through(walk: Walk, url: str) -> None:
         now = walk.state()
         walk.check(now["transcripts"] and not now["day"] and now["mode"] == "transcripts",
                    f"{why}: {now}")
+        # Transcripts is still up when a day closes, so settling the focus
+        # picked the drawn row of a hidden log, focusing it did nothing, and
+        # the keys were left on the body (`#3359`). Each of the three ways out
+        # of a day leaves them on the view in sight instead, with the
+        # channel's selection kept by id for the way back.
+        keys = walk.keys()
+        walk.check(keys["focus"] == "scroll-area" and keys["selected"] == drawn["selected"],
+                   f"{why}, or the keys didn't land on Transcripts: {keys}")
 
     open_day()
     walk.shot("2-transcript-day")
@@ -410,13 +493,27 @@ def walk_through(walk: Walk, url: str) -> None:
     open_day()
     page.keyboard.press("Control+BracketLeft")
     at_index("the place key from a day skipped the index")
-    # Back from Transcripts is its own level, before the channel under it.
+    # From its own search field, which is in sight and keeps the keys.
+    open_day()
+    page.locator("#transcripts-search").focus()
+    page.keyboard.press("Escape")
+    walk.until("() => document.getElementById('transcripts-day').hidden "
+               "&& history.state?.vibeTalkBack?.tag === 'transcripts'",
+               "Escape from the transcripts search skipped the index")
+    keys = walk.keys()
+    walk.check(keys["focus"] == "transcripts-search",
+               f"the visible transcripts search lost the focus when its day closed: {keys}")
+    # Back from Transcripts is its own level, before the channel under it, and
+    # the row the keys had drawn is where they land again.
     page.evaluate("() => history.back()")
     walk.until("() => document.getElementById('transcripts-view').hidden",
                "Back didn't leave Transcripts")
     now = walk.state()
     walk.check(now["mode"] == "discord" and now["pane"] == "pane-discord",
                f"Back from Transcripts left {now}")
+    keys = walk.keys()
+    walk.check(keys["focus"] == drawn["focus"] and keys["selected"] == drawn["selected"],
+               f"Back didn't give the keys back to the channel row they'd drawn: {keys}")
     browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
     walk.until("() => !document.getElementById('transcripts-view').hidden",
                "Transcripts didn't reopen after its Back")
@@ -433,36 +530,140 @@ def walk_through(walk: Walk, url: str) -> None:
     # Over the thread list, painted rather than merely unhidden. The list keeps
     # the left column laid out behind it out of sight, so Transcripts has to
     # cover the cards the way the list covers the channel; before it did, the
-    # button said Transcripts over a screen still showing the list. Escape
-    # takes the view on screen, and Back finds the list where it was.
+    # button said Transcripts over a screen still showing the list. The cover
+    # isn't paint alone either (`#3359`): the keys used to go on reaching the
+    # cards behind it, so PgUp, Home and End moved or selected unseen cards,
+    # a changed a kept choice nobody could see, and Ctrl+S took the list down
+    # underneath the view with Main channel off while it sent the focus to the
+    # covered box at the cards' foot with Main on. Both settings are walked, and
+    # Escape and Back each find the list, its place and its focus where they were.
     page.keyboard.press("Control+3")
     walk.until("() => document.getElementById('screen-main').getAttribute('data-columns') === 'list' "
                "&& document.getElementById('side-column').checkVisibility({checkVisibilityCSS: true})",
                "Ctrl+3 didn't show the thread list")
-    browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
-    walk.until("() => history.state?.vibeTalkBack?.tag === 'transcripts'",
-               "Transcripts over the list took no history level")
-    now = walk.state()
-    walk.check(now["layout"] == "list" and now["shown"]["transcripts-view"]
-               and not now["shown"]["side-column"],
-               f"Transcripts isn't painted over the thread list: {now}")
+
+    def covered(before: Keys, why: str) -> None:
+        """A day over the covered cards: every key lands on Transcripts, Ctrl+S included."""
+        def held_of(keys: Keys) -> tuple[float, str | None, str | None, str | None, list[str], int]:
+            return (keys["side"], keys["main"], keys["order"], keys["unpack"], keys["selected"], keys["cards"])
+
+        held = held_of(before)
+        browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
+        walk.until("() => history.state?.vibeTalkBack?.tag === 'transcripts'",
+                   f"{why}: Transcripts over the list took no history level")
+        now = walk.state()
+        walk.check(now["layout"] == "list" and now["shown"]["transcripts-view"]
+                   and not now["shown"]["side-column"],
+                   f"{why}: Transcripts isn't painted over the thread list: {now}")
+        keys = walk.keys()
+        walk.check(keys["focus"] == "scroll-area" and keys["composerParent"] == "pane-discord"
+                   and keys["composerShown"] and keys["depth"] == (before["depth"] or 0) + 1,
+                   f"{why}: the index hasn't the keys and the channel's box in sight: {keys}")
+        open_day()
+        day = walk.keys()
+        walk.check(day["tag"] == "transcript-day" and day["depth"] == (before["depth"] or 0) + 2
+                   and day["scroll"] > 100,
+                   f"{why}: fixture: the day didn't open at its foot as its own level: {day}")
+        # The scroll keys move the day. Home loads the window before the one
+        # drawn, which only reaching that day's top can do, and End is its foot.
+        page.keyboard.press("PageUp")
+        keys = walk.keys()
+        walk.check(keys["focus"] == "scroll-area" and keys["scroll"] < day["scroll"] - 100,
+                   f"{why}: PgUp didn't move Transcripts: {day} to {keys}")
+        page.keyboard.press("End")
+        keys = walk.keys()
+        walk.check(keys["scrollHeight"] - keys["scrollClient"] - keys["scroll"] <= 2,
+                   f"{why}: End didn't find the day's foot: {keys}")
+        page.keyboard.press("Home")
+        keys = walk.keys()
+        walk.check(keys["focus"] == "scroll-area" and keys["chunks"] > day["chunks"],
+                   f"{why}: Home didn't reach the day's top and load what came before: {day} to {keys}")
+        page.keyboard.press("End")
+        keys = walk.keys()
+        walk.check(keys["scrollHeight"] - keys["scrollClient"] - keys["scroll"] <= 2,
+                   f"{why}: End after Home didn't find the day's foot: {keys}")
+        # The cards' own keys, and a row key: nothing behind the view changes,
+        # their place, selection, kept choices and history included.
+        for key in ("a", "d", "u", "j"):
+            page.keyboard.press(key)
+            keys = walk.keys()
+            walk.check(held_of(keys) == held and keys["focus"] == "scroll-area"
+                       and keys["tag"] == "transcript-day" and keys["depth"] == day["depth"],
+                       f"{why}: {key} acted on covered cards: {held} to {keys}")
+        page.keyboard.press("Control+s")
+        keys = walk.keys()
+        walk.check(keys["focus"] == "channel-compose-text" and keys["composerShown"]
+                   and keys["composerParent"] == "pane-discord" and not keys["focusSide"]
+                   and keys["tag"] == "transcript-day" and keys["depth"] == day["depth"]
+                   and held_of(keys) == held,
+                   f"{why}: Ctrl+S didn't write in the box in sight with both levels standing: {keys}")
+        # A day closed from that box: the box is in sight, so it keeps the keys
+        # rather than losing them to a card behind the view.
+        page.keyboard.press("Escape")
+        walk.until("() => document.getElementById('transcripts-day').hidden "
+                   "&& history.state?.vibeTalkBack?.tag === 'transcripts'",
+                   f"{why}: Escape from a covered day skipped the index")
+        keys = walk.keys()
+        walk.check(keys["focus"] == "channel-compose-text" and keys["depth"] == (before["depth"] or 0) + 1,
+                   f"{why}: closing the day lost the keys: {keys}")
+
+    held_before = walk.keys()
+    walk.check(held_before["main"] == "false" and held_before["tag"] == "list" and held_before["focusSide"],
+               f"fixture: the list isn't up with Main channel off: {held_before}")
+    covered(held_before, "Main off")
     walk.shot("5-transcripts-over-list")
     page.keyboard.press("Escape")
     walk.until("() => document.getElementById('transcripts-view').hidden "
                "&& history.state?.vibeTalkBack?.tag === 'list'",
                "Escape didn't leave Transcripts for the list")
     now = walk.state()
+    keys = walk.keys()
     walk.check(now["layout"] == "list" and now["shown"]["side-column"]
-               and now["picker"] == "threads" and now["mode"] == "discord",
-               f"Escape didn't find the thread list still there: {now}")
-    browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
-    walk.until("() => history.state?.vibeTalkBack?.tag === 'transcripts'",
-               "Transcripts didn't reopen over the list")
+               and now["picker"] == "threads" and now["mode"] == "discord"
+               and keys["focus"] == held_before["focus"] and keys["side"] == held_before["side"]
+               and keys["main"] == "false" and keys["depth"] == held_before["depth"],
+               f"Escape didn't find the thread list still there: {now} {keys}")
+    # Main channel on, through the same key the covered walk presses: its rows
+    # stand among the cards with the box at their foot, and the reader is part
+    # way down them with a row drawn, so a stray key has somewhere to show.
+    page.keyboard.press("a")
+    walk.until("() => document.getElementById('side-main').getAttribute('aria-pressed') === 'true' "
+               "&& document.querySelectorAll('#side-cards > li').length > 0",
+               "a in sight didn't put Main's messages among the cards")
+    for key in ("j", "Home", "PageDown"):
+        page.keyboard.press(key)
+        walk.keys()
+    held_before = walk.keys()
+    walk.check(held_before["main"] == "true" and held_before["composerParent"] == "side-list"
+               and held_before["side"] > 100 and len(held_before["selected"]) == 1 and held_before["focusSide"],
+               f"fixture: Main's rows aren't among the cards with a row drawn part way down: {held_before}")
+    covered(held_before, "Main on")
     page.evaluate("() => history.back()")
     walk.until("() => document.getElementById('transcripts-view').hidden "
                "&& history.state?.vibeTalkBack?.tag === 'list'",
                "Back closed the thread list under Transcripts")
-    walk.check(walk.state()["shown"]["side-column"], "Back didn't repaint the thread list")
+    keys = walk.keys()
+    walk.check(walk.state()["shown"]["side-column"] and keys["focus"] == held_before["focus"]
+               and keys["side"] == held_before["side"] and keys["selected"] == held_before["selected"]
+               and keys["composerParent"] == "side-list" and keys["main"] == "true"
+               and keys["cards"] == held_before["cards"] and keys["depth"] == held_before["depth"],
+               f"Back didn't find the list, its place, its row and its box where they were: {held_before} to {keys}")
+    # At the cards' foot, where the box going to the left column shortens the
+    # covered list: the reader's place is kept through that move and back.
+    page.keyboard.press("End")
+    held_before = walk.keys()
+    browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
+    walk.until("() => history.state?.vibeTalkBack?.tag === 'transcripts'",
+               "Transcripts didn't reopen over the foot of the list")
+    page.evaluate("() => history.back()")
+    walk.until("() => document.getElementById('transcripts-view').hidden "
+               "&& history.state?.vibeTalkBack?.tag === 'list'",
+               "Back closed the list at its foot")
+    keys = walk.keys()
+    walk.check(keys["focus"] == held_before["focus"] and keys["side"] == held_before["side"]
+               and keys["selected"] == held_before["selected"]
+               and keys["composerParent"] == "side-list",
+               f"the box's move left a reader at the cards' foot above it: {held_before} to {keys}")
     page.evaluate("() => history.back()")
     walk.until("() => document.getElementById('screen-main').getAttribute('data-columns') === null",
                "the next Back didn't leave the thread list")
@@ -737,8 +938,8 @@ def main() -> int:
                     else:
                         walk_through(walk, url)
                         report.append(f"{name} {width}x{height}: a press changed nothing, 44px checked rows "
-                                      "above the button, five dismissals, Space, a day and the thread list under "
-                                      "Transcripts, chords and ?v=docs")
+                                      "above the button, five dismissals, Space, a day's focus and every key "
+                                      "over the covered thread list in both Main settings, chords and ?v=docs")
                     check(not errors, f"{name}: the page threw: {errors}")
                     context.close()
             finally:
