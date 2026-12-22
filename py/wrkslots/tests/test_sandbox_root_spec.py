@@ -5,6 +5,8 @@ the spec and their own files. One test per review finding: trusted
 roots only, resolve-strict paths, spec policy refused, the seal.
 """
 
+import errno
+import functools
 import inspect
 import json
 import os
@@ -202,9 +204,6 @@ def test_strict_verification_uses_pinned_bind_records(tmp_path: Path) -> None:
     # Review finding 3: verification compares the post-build target fd
     # with the identity recorded from the pinned source/open_tree fds,
     # including when source and target are different paths.
-    import subprocess
-    import sys
-
     py = str(Path(__file__).resolve().parents[2])
     script = r'''
 import os, sys
@@ -242,15 +241,7 @@ else:
     raise AssertionError("a bind record was accepted at another target")
 print("VERIFY-RECORDS-OK")
 '''
-    completed = subprocess.run(
-        [sys.executable, "-c", script, py, str(tmp_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    if completed.returncode != 0 and "unshare" in completed.stderr:
-        pytest.skip("user namespaces unavailable on this host")
+    completed = _userns_completed(script, py, str(tmp_path))
     assert completed.returncode == 0, completed.stderr
     assert "VERIFY-RECORDS-OK" in completed.stdout
 
@@ -300,9 +291,6 @@ def test_strict_limit_propagation_refuses_resolution_failure(
 def test_fd_mounts_survive_source_and_target_swaps(tmp_path: Path) -> None:
     # I1: inside a throwaway user namespace, bind by resolved fd after
     # both names are swapped: the fd, not the name, is mounted.
-    import subprocess
-    import sys
-
     py = str(Path(__file__).resolve().parents[2])
     script = r'''
 import os, sys
@@ -346,12 +334,7 @@ assert not os.path.ismount(victim)
 assert open(os.path.join(victim, "marker"), encoding="utf-8").read() == "V"
 print("FD-MOUNTS-OK")
 '''
-    completed = subprocess.run(
-        [sys.executable, "-c", script, py, str(tmp_path)],
-        capture_output=True, text=True, check=False, timeout=60,
-    )
-    if completed.returncode != 0 and "unshare" in completed.stderr:
-        pytest.skip("user namespaces unavailable on this host")
+    completed = _userns_completed(script, py, str(tmp_path))
     assert completed.returncode == 0, completed.stderr
     assert "FD-MOUNTS-OK" in completed.stdout
 
@@ -360,9 +343,6 @@ def test_strict_fd_build_view_in_a_user_namespace() -> None:
     # I1/I2 end-to-end for the strict builder without sudo: build a
     # real view with fd mounts inside a throwaway user namespace and
     # check the visible result (binds show, masks hide, /tmp is fresh).
-    import subprocess
-    import sys
-
     py = str(Path(__file__).resolve().parents[2])
     script = r'''
 import os, sys
@@ -410,32 +390,407 @@ print("STRICT-VIEW-OK")
         (base / "layer").mkdir()
         (base / "slot").mkdir()
         (base / "slot" / "file").write_text("slot", encoding="utf-8")
-        completed = subprocess.run(
-            [sys.executable, "-c", script, py, str(base)],
-            capture_output=True, text=True, check=False, timeout=60,
-        )
+        completed = _userns_completed(script, py, str(base))
     finally:
         shutil.rmtree(base, ignore_errors=True)
-    if completed.returncode != 0 and "unshare" in completed.stderr:
-        pytest.skip("user namespaces unavailable on this host")
     assert completed.returncode == 0, completed.stderr
     assert "STRICT-VIEW-OK" in completed.stdout
 
 
+#: The exact entry every real-mount case in this file makes, plus one
+#: tmpfs mount to prove the namespace it lands in can mount at all. Each
+#: step tags itself before it runs, because the skip below may trust a
+#: refusal only once it knows which step refused. The probe loads libc
+#: before the try, because a host where that fails hasn't refused a
+#: namespace -- it's broken in a way the cases should show. Production
+#: _mount loads it again inside the try, but that load can only repeat
+#: one that already succeeded, and a failure there carries no errno, so
+#: the classifier reds it either way.
+_USERNS_PROBE = r'''
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from wrkslots import sandbox
+uid, gid = os.getuid(), os.getgid()
+libc = sandbox._libc()
+step = "unshare"
+try:
+    sandbox._check(libc.unshare(sandbox._CLONE_NEWUSER | sandbox._CLONE_NEWNS), "unshare")
+    step = "setgroups"
+    sandbox._write("/proc/self/setgroups", "deny")
+    step = "uid_map"
+    sandbox._write("/proc/self/uid_map", f"{uid} {uid} 1\n")
+    step = "gid_map"
+    sandbox._write("/proc/self/gid_map", f"{gid} {gid} 1\n")
+    step = "mount"
+    sandbox._mount("tmpfs", sys.argv[2], "tmpfs", 0, "size=1m")
+except (OSError, sandbox.MountError) as exc:
+    print(f"USERNS-REFUSED step={step} errno={exc.errno} {type(exc).__name__}: {exc}")
+    raise SystemExit(3)
+print("USERNS-OK")
+'''
+
+#: The errnos each probe step may honestly return on a host that won't
+#: grant the capability, and no others. The probe calls the production
+#: wrappers (_check, _write, _mount), so a flat list would let EINVAL
+#: back in through the mount and a bad flag in _mount would skip nine
+#: cases instead of reddening them. Unshare also answers the namespace
+#: count limits; the id maps answer only a permission refusal, since
+#: anything else is our own format; the mount may find no tmpfs. ENOMEM
+#: and EIO stay red everywhere, as they do for the twin namespace probe
+#: in test_unit_proof_teardown.py, because they're host trouble worth
+#: seeing rather than a capability the runner lacks.
+_USERNS_CAPABILITY_ERRNOS: dict[str, frozenset[int]] = {
+    "unshare": frozenset(
+        {errno.EPERM, errno.ENOSYS, errno.EINVAL, errno.ENOSPC, errno.EUSERS}
+    ),
+    "setgroups": frozenset({errno.EACCES, errno.EPERM}),
+    "uid_map": frozenset({errno.EACCES, errno.EPERM}),
+    "gid_map": frozenset({errno.EACCES, errno.EPERM}),
+    "mount": frozenset({errno.EPERM, errno.EACCES, errno.ENODEV}),
+}
+
+
+def _userns_probe_refusal(completed: subprocess.CompletedProcess[str]) -> str | None:
+    """The capability refusal from a probe run, None when the probe
+    proved the namespace, and an error for anything else. A probe that
+    exits 0 without its token as a whole line has proved nothing, and an
+    import error, a refusal the table doesn't list for its step, or a
+    bug in the probe itself must never read as a missing capability."""
+
+    if completed.returncode == 0 and "USERNS-OK" in completed.stdout.splitlines():
+        return None
+    if completed.returncode == 3:
+        for line in completed.stdout.splitlines():
+            if not line.startswith("USERNS-REFUSED "):
+                continue
+            detail = line.removeprefix("USERNS-REFUSED ")
+            fields = detail.split(" ", 2)
+            if (
+                len(fields) == 3
+                and fields[0].startswith("step=")
+                and fields[1].startswith("errno=")
+            ):
+                try:
+                    error: int | None = int(fields[1].removeprefix("errno="))
+                except ValueError:
+                    error = None  # no errno, as when libc won't load
+                step = fields[0].removeprefix("step=")
+                if error is not None and error in _USERNS_CAPABILITY_ERRNOS.get(
+                    step, frozenset()
+                ):
+                    return detail
+            break  # the first refusal decides; a later line can't rescue it
+    raise AssertionError(
+        f"the user-namespace probe failed unexpectedly (rc {completed.returncode}): "
+        f"{completed.stdout.strip()} {completed.stderr.strip()}"
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _userns_refusal(py: str) -> str | None:
+    import sys
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="wrkslots-userns-probe-") as base:
+        completed = subprocess.run(
+            [sys.executable, "-c", _USERNS_PROBE, py, base],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    return _userns_probe_refusal(completed)
+
+
 def _userns_completed(script: str, py: str, *args: str) -> subprocess.CompletedProcess[str]:
-    import subprocess
     import sys
 
-    completed = subprocess.run(
+    # Asking whether unshare failed wasn't asking enough. A hosted
+    # runner lets the unshare through and then refuses
+    # the setgroups write with EACCES, so stderr held no "unshare" and
+    # every real-mount case in this file failed instead of skipping
+    # (nightly 50794774776). The probe makes the cases' own entry, and
+    # only a refusal its step may honestly return skips: once the probe
+    # has proved this host, a case that still can't enter is a real
+    # failure.
+    refusal = _userns_refusal(py)
+    if refusal is not None:
+        pytest.skip(
+            "capability missing: an unprivileged user+mount namespace with an id map "
+            f"and a tmpfs mount ({refusal}); this case's real fd mounts can't run "
+            "here, so that coverage comes from local validation"
+        )
+    return subprocess.run(
         [sys.executable, "-c", script, py, *args],
         capture_output=True,
         text=True,
         check=False,
         timeout=60,
     )
-    if completed.returncode != 0 and "unshare" in completed.stderr:
-        pytest.skip("user namespaces unavailable on this host")
-    return completed
+
+
+def test_userns_probe_names_a_refused_id_map_and_nothing_else(tmp_path: Path) -> None:
+    # The skip can't quietly eat local coverage. The probe runs through
+    # the production wrappers, and this file holds their only real mount
+    # coverage, so a refusal counts only when its step and errno are
+    # ones a host that won't grant the capability honestly returns; a
+    # regression in _mount, a transient ENOMEM or a missing libc fails
+    # by name instead. A proved namespace runs the cases. Classifying
+    # synthetic lines can't hold that alone, though, because the step
+    # tags live in the probe script: delete every tag after unshare and
+    # the classifier still looks perfect while the probe itself skips a
+    # mount EINVAL as an unshare refusal. The second half of this case
+    # therefore executes _USERNS_PROBE against a fake sandbox.
+    def completed(returncode: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+    def refused(step: str, error: int | None, message: str = "MountError: refused") -> subprocess.CompletedProcess[str]:
+        return completed(3, f"USERNS-REFUSED step={step} errno={error} {message}\n")
+
+    assert _userns_probe_refusal(completed(0, "USERNS-OK\n")) is None
+    hosted = refused(
+        "setgroups",
+        errno.EACCES,
+        "PermissionError: [Errno 13] Permission denied: '/proc/self/setgroups'",
+    )
+    assert _userns_probe_refusal(hosted) == (
+        "step=setgroups errno=13 PermissionError: "
+        "[Errno 13] Permission denied: '/proc/self/setgroups'"
+    )
+    # The honest errnos differ by step, so the table's per step rather
+    # than flat: EINVAL from unshare means no user namespaces, while
+    # EINVAL from an id map or the mount means our own call was wrong.
+    capability = {
+        "unshare": (errno.EPERM, errno.ENOSYS, errno.EINVAL, errno.ENOSPC, errno.EUSERS),
+        "setgroups": (errno.EACCES, errno.EPERM),
+        "uid_map": (errno.EACCES, errno.EPERM),
+        "gid_map": (errno.EACCES, errno.EPERM),
+        "mount": (errno.EPERM, errno.EACCES, errno.ENODEV),
+    }
+    # Equality, not just the sampled lines below: adding ELOOP or
+    # EOPNOTSUPP to the mount would pass every line this case feeds the
+    # classifier, since no sampled negative can name an errno nobody
+    # thought to sample.
+    assert _USERNS_CAPABILITY_ERRNOS == {
+        step: frozenset(errors) for step, errors in capability.items()
+    }
+    for step, errors in capability.items():
+        for error in errors:
+            assert _userns_probe_refusal(refused(step, error)) == (
+                f"step={step} errno={error} MountError: refused"
+            ), (step, error)
+    # A tmpfs EINVAL wears the hosted shape's clothing -- rc 3, the
+    # refusal token, a real errno -- and still fails by name, because
+    # a bad flag or a swapped argument in _mount is what produces it.
+    with pytest.raises(AssertionError, match=r"failed unexpectedly.*step=mount errno=22"):
+        _userns_probe_refusal(
+            refused("mount", errno.EINVAL, "MountError: mount tmpfs on X: Invalid argument")
+        )
+    broken = [
+        completed(0),  # exits 0 without proving anything
+        # The token is a whole line or it isn't the token, the same
+        # reading the recovery probe uses: a longer word that starts
+        # with it, or the token quoted inside an error line, proves no
+        # host.
+        completed(0, "USERNS-OKAY\n"),
+        completed(0, "error: the probe never printed USERNS-OK\n"),
+        completed(3, "something else\n"),
+        completed(1, stderr="ModuleNotFoundError: No module named 'wrkslots'"),
+        # The pre-step spelling names no step, so it proves nothing.
+        completed(3, "USERNS-REFUSED PermissionError errno=13: '/proc/self/setgroups'\n"),
+    ] + [
+        refused(step, error)
+        for step, error in (
+            ("unshare", errno.ENOMEM),  # host trouble worth seeing
+            ("setgroups", errno.EINVAL),  # our format, not the host
+            ("setgroups", errno.EIO),
+            ("setgroups", errno.ENODEV),  # honest only from the mount
+            ("uid_map", errno.EINVAL),
+            ("gid_map", errno.EIO),
+            ("mount", errno.ENOMEM),
+            ("mount", errno.ENOENT),
+            ("mount", errno.EUSERS),  # honest only from unshare
+            ("mount", None),  # a missing libc carries no errno
+            ("libc", errno.EPERM),  # no such step in the refusal path
+        )
+    ]
+    for probe in broken:
+        with pytest.raises(AssertionError, match="failed unexpectedly"):
+            _userns_probe_refusal(probe)
+    # Now the probe itself, and the wiring around it, through one fake
+    # wrkslots.sandbox that only logs its calls and fails the step its
+    # control file names. Nothing here enters a namespace or mounts
+    # anything, but everything else is the real path: _userns_completed
+    # runs _USERNS_PROBE in a subprocess against the fake root as its
+    # py argument, in the probe's own temporary directory, and the
+    # classifier judges whatever the script actually prints. That's
+    # what holds the step tags, the entry's order and arguments, and
+    # the tmpfs mount -- none of which a synthetic line can see.
+    fake_sandbox = r'''
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+FAIL = (ROOT / "fail").read_text(encoding="utf-8").split()
+_CLONE_NEWNS = 0x00020000
+_CLONE_NEWUSER = 0x10000000
+
+
+class MountError(RuntimeError):
+    def __init__(self, message, error):
+        super().__init__(message)
+        self.errno = error
+
+
+def _log(line):
+    with open(ROOT / "calls.log", "a", encoding="utf-8") as handle:
+        handle.write(line + "\n")
+
+
+def _error(step):
+    return int(FAIL[1]) if FAIL[0] == step else None
+
+
+class _Libc:
+    def unshare(self, flags):
+        _log(f"unshare flags={flags}")
+        return -1 if _error("unshare") is not None else 0
+
+
+def _libc():
+    _log("libc")
+    error = _error("libc")
+    if error is not None:
+        raise OSError(error, os.strerror(error))
+    return _Libc()
+
+
+def _check(result, what):
+    _log(f"check result={result} what={what!r}")
+    if result != 0:
+        error = _error("unshare")
+        raise MountError(f"{what}: {os.strerror(error)}", error)
+
+
+def _write(path, text):
+    _log(f"write path={path!r} text={text!r}")
+    error = _error(path.rsplit("/", 1)[1])
+    if error is not None:
+        raise OSError(error, os.strerror(error), path)
+
+
+def _mount(source, target, fstype, flags, data=None):
+    probe_dir = os.path.isdir(target) and os.path.basename(target).startswith(
+        "wrkslots-userns-probe-"
+    )
+    _log(
+        f"mount source={source!r} fstype={fstype!r} flags={flags} "
+        f"data={data!r} probe_dir={probe_dir}"
+    )
+    error = _error("mount")
+    if error is not None:
+        raise MountError(
+            f"mount {source or fstype} on {target}: {os.strerror(error)}", error
+        )
+'''
+
+    def fake_py(name: str, fail: str | None = None, error: int | None = None) -> Path:
+        # A root per scenario, because _userns_refusal caches by the py
+        # path: one shared root would hand every later scenario the
+        # first scenario's answer.
+        root = tmp_path / name
+        (root / "wrkslots").mkdir(parents=True)
+        (root / "wrkslots" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "wrkslots" / "sandbox.py").write_text(fake_sandbox, encoding="utf-8")
+        control = "none\n" if fail is None else f"{fail} {error}\n"
+        (root / "fail").write_text(control, encoding="utf-8")
+        return root
+
+    def calls(root: Path) -> list[str]:
+        return (root / "calls.log").read_text(encoding="utf-8").splitlines()
+
+    def must_not_skip(root: Path, script: str) -> subprocess.CompletedProcess[str]:
+        # An unexpected skip has to become a failure here, because a
+        # skip exception that escapes turns this pinning case itself
+        # into a skip -- and a skipped pin is a green suite, which is
+        # the quiet coverage loss the pin exists to prevent.
+        try:
+            return _userns_completed(script, str(root))
+        except pytest.skip.Exception as skipped:
+            raise AssertionError(
+                f"the probe skipped a scenario that must not skip: {skipped}"
+            ) from skipped
+
+    uid, gid = os.getuid(), os.getgid()
+    uid_map, gid_map = f"{uid} {uid} 1\n", f"{gid} {gid} 1\n"
+    # The cases' own entry, whole and in order, ending in the tmpfs
+    # mount on the probe directory that existed while it was attempted.
+    # A probe that stopped mounting would leave the last line off and
+    # fail here, rather than fail closed somewhere downstream.
+    entry = [
+        "libc",
+        f"unshare flags={0x10000000 | 0x00020000}",
+        "check result=0 what='unshare'",
+        "write path='/proc/self/setgroups' text='deny'",
+        f"write path='/proc/self/uid_map' text={uid_map!r}",
+        f"write path='/proc/self/gid_map' text={gid_map!r}",
+        "mount source='tmpfs' fstype='tmpfs' flags=0 data='size=1m' probe_dir=True",
+    ]
+    # A proved host really runs the case's script. Checking only the
+    # skips would let an always-skip helper pass here and take all nine
+    # real cases with it.
+    proved = fake_py("proved")
+    ran = must_not_skip(proved, "print('CASE-RAN')")
+    assert ran.returncode == 0, ran.stderr
+    assert "CASE-RAN" in ran.stdout.splitlines()
+    assert calls(proved) == entry
+    # Failing each step in turn reports that step's own name, with the
+    # calls stopping at the refusal. This is the tag-deleting accident,
+    # caught directly: under an all-unshare probe the setgroups EACCES
+    # would red instead of skipping, and the two id maps couldn't be
+    # told apart at all.
+    refused_steps = (
+        ("unshare", errno.EPERM, 3),
+        ("setgroups", errno.EACCES, 4),
+        ("uid_map", errno.EACCES, 5),
+        ("gid_map", errno.EACCES, 6),
+        ("mount", errno.ENODEV, 7),
+    )
+    messages: dict[str, str] = {}
+    for step, error, through in refused_steps:
+        root = fake_py(f"refused-{step}", step, error)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            _userns_completed(
+                "raise AssertionError('the script ran anyway')", str(root)
+            )
+        messages[step] = str(skipped.value)
+        assert f"step={step} errno={error}" in messages[step], messages[step]
+        assert "capability missing" in messages[step]
+        wanted = entry[:through]
+        if step == "unshare":
+            wanted[-1] = "check result=-1 what='unshare'"
+        assert calls(root) == wanted, step
+    # The hosted shape, now produced by the probe rather than recited
+    # to it: the skip names the refused write and the lost mounts.
+    assert "/proc/self/setgroups" in messages["setgroups"]
+    assert "real fd mounts can't run here" in messages["setgroups"]
+    # And the regression this commit exists to keep red, through the
+    # real wiring from the probe script to the helper: a tmpfs EINVAL
+    # fails by name instead of skipping nine cases. Under an all-unshare
+    # probe this same run would print step=unshare errno=22 and skip.
+    einval = fake_py("mount-einval", "mount", errno.EINVAL)
+    with pytest.raises(AssertionError, match=r"failed unexpectedly.*step=mount errno=22"):
+        must_not_skip(einval, "raise AssertionError('the script ran anyway')")
+    assert calls(einval) == entry
+    # Loading libc sits before the try, so even an EPERM there -- honest
+    # from unshare, the first tag -- crashes the probe with no refusal
+    # token at all. Moving the load inside would skip this instead.
+    libc = fake_py("libc-eperm", "libc", errno.EPERM)
+    with pytest.raises(AssertionError) as broken_libc:
+        must_not_skip(libc, "raise AssertionError('the script ran anyway')")
+    assert "failed unexpectedly (rc 1)" in str(broken_libc.value)
+    assert "USERNS-REFUSED" not in str(broken_libc.value)
+    assert calls(libc) == ["libc"]
 
 
 def test_strict_noatime_remount_and_recursive_nosuid_in_a_user_namespace(tmp_path: Path) -> None:
@@ -770,11 +1125,67 @@ print(f"MOUNT-READS-OK reads={reads[0]}")
     assert "MOUNT-READS-OK" in completed.stdout
 
 
-def test_strict_bind_with_a_stale_mount_id_is_refused() -> None:
+def test_strict_bind_with_a_stale_mount_id_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # #2191: the build's mount table is cached, so the bind proof must
     # fail closed: a mount id that was already known at the target
     # before the move is not proof the bind landed, and the build
-    # refuses instead of leaving the entry unprotected.
+    # refuses instead of leaving the entry unprotected. The refusal
+    # itself is table logic over a resolved target, so it needs no
+    # mount and runs everywhere; a hosted runner refusing the id map
+    # used to take the whole case down with it, and the namespace case
+    # below still checks the same proof against real mounts wherever
+    # the host grants them.
+    base = tmp_path.resolve()
+    source, target = base / "src", base / "dst"
+    source.mkdir()
+    target.mkdir()
+    known = 424242
+    monkeypatch.setattr(sandbox, "_STRICT_MOUNT_IDS", {str(target): [known]})
+    monkeypatch.setattr(sandbox, "_STRICT_BIND_RECORDS", [])
+    # No build is in progress in this process, so no cached root or
+    # box /tmp from another case may steer the resolution.
+    monkeypatch.setattr(sandbox, "_STRICT_ROOT_FDS", {})
+    monkeypatch.setattr(sandbox, "_STRICT_BOX_TMP_FD", None)
+    mount_ids = iter([known, known + 1])
+
+    def bind(source_fd: int, target_fd: int, *, recursive: bool = True) -> int:
+        # The move's stubbed, but the fds it receives aren't: a bind
+        # that resolved the source as its target must fail here too,
+        # not only where the host grants the real mount below.
+        held, wanted = os.fstat(source_fd), os.stat(source)
+        assert (held.st_dev, held.st_ino) == (wanted.st_dev, wanted.st_ino)
+        held, wanted = os.fstat(target_fd), os.stat(target)
+        assert (held.st_dev, held.st_ino) == (wanted.st_dev, wanted.st_ino)
+        return next(mount_ids)
+
+    monkeypatch.setattr(sandbox, "_bind_resolved_fd", bind)
+    source_fd = sandbox._resolve_fd(str(source), [str(base)])
+    try:
+        with pytest.raises(sandbox.SandboxError, match="did not land"):
+            sandbox._bind_fd_strict(source_fd, str(target), [str(base)])
+        # The refused bind is neither recorded nor noted in the table,
+        # so nothing later in a build can trust it.
+        assert sandbox._STRICT_BIND_RECORDS == []
+        assert sandbox._STRICT_MOUNT_IDS == {str(target): [known]}
+        # A fresh id at the same target is the proof the stale one
+        # wasn't, and it lands in both the table and the records.
+        sandbox._bind_fd_strict(source_fd, str(target), [str(base)])
+    finally:
+        os.close(source_fd)
+    info = os.stat(source)
+    assert sandbox._STRICT_MOUNT_IDS == {str(target): [known, known + 1]}
+    assert sandbox._STRICT_BIND_RECORDS == [
+        {"target": str(target), "dev": info.st_dev, "ino": info.st_ino, "mount_id": known + 1}
+    ]
+
+
+def test_strict_bind_mount_ids_are_checked_against_real_mounts() -> None:
+    # The case above against the kernel: a real tmpfs already sits at
+    # the first target, so its id is the one the build's table reads,
+    # and a real bind at the second target shows a fresh id accepted
+    # and the source visible through it.
     import shutil
     import tempfile
 
