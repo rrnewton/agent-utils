@@ -43,6 +43,8 @@ export interface TranscriptsDependencies {
   openSentThread?(message: TranscriptMessage): void;
   /** Note where the reader is, for a reload to restore (`#2153`). */
   notePlace?(place: TranscriptPlace | null): void;
+  /** The open levels changed (a day opened or closed): sync the history (`#3359`). */
+  onLevelChange?(): unknown;
 }
 
 /** Chunks asked for per window, the server's own page size. */
@@ -69,6 +71,8 @@ export function chunkWhen(chunk: { timestamp: string }): string {
 export interface TranscriptsView {
   /** Whether the Transcripts screen is the one showing. */
   active(): boolean;
+  /** Whether a day is open over the index: its own history level (`#3359`). */
+  dayOpen(): boolean;
   /** Show the index, loading it first where it has never loaded. */
   open(): Promise<void>;
   /** Leave the screen (the caller shows another view). */
@@ -389,6 +393,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     if (atMessage === "") toBottom();
     notePlace();
     startFollow();
+    deps.onLevelChange?.();
   }
 
   async function loadOlder(): Promise<void> {
@@ -511,6 +516,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
 
   return {
     active: () => active,
+    dayOpen: () => active && openRow !== null,
     async open() {
       active = true;
       panel().hidden = false;
@@ -568,6 +574,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       deps.el("transcripts-list").hidden = false;
       deps.el("transcripts-title").textContent = "";
       notePlace();
+      deps.onLevelChange?.();
     },
     loadOlder,
     place: () => currentPlace(),
@@ -607,6 +614,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
       }
       notePlace();
       startFollow();
+      deps.onLevelChange?.();
     },
   };
 }

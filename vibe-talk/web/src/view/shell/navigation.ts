@@ -325,6 +325,13 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
    */
   transcriptsOpen?(): boolean;
   closeTranscripts?(): void;
+  /**
+   * Whether a day is open over the Transcripts index, and its way back there
+   * (`#3359`): a level over the view's own, as each open document is, so Back
+   * from a day finds the index and the next Back leaves Transcripts.
+   */
+  transcriptDayOpen?(): boolean;
+  closeTranscriptDay?(): void;
   /** Close the open document one step: the previous one, or its list. */
   closeDocument(): void;
   threadListBack(): void;
@@ -797,8 +804,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     if (deps.replyDocked()) levels.push("reply");
     // `#3359`: the view the reader is looking at is the top level, whatever channel
-    // place stands under it. Menus still go above it, in `screenLevelsNow`.
-    if (deps.transcriptsOpen?.()) levels.push("transcripts");
+    // place stands under it, and a day open over its index is one level more.
+    // Menus still go above them, in `screenLevelsNow`.
+    if (deps.transcriptsOpen?.()) {
+      levels.push("transcripts");
+      if (deps.transcriptDayOpen?.()) levels.push("transcript-day");
+    }
     return levels;
   }
 
@@ -832,6 +843,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     else if (tag === "list") deps.threadListBack();
     else if (tag === "thread") deps.leaveThread();
     else if (tag === "document") deps.closeDocument();
+    else if (tag === "transcript-day") {
+      deps.closeTranscriptDay?.();
+      deps.settleFocus();
+    }
     else if (tag === "transcripts") {
       deps.closeTranscripts?.();
       deps.settleFocus();
@@ -1027,11 +1042,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       return true;
     }
     // `#3359`: Transcripts is a level over the channel's places, not one of them, so
-    // the place keys never move the channel underneath it. Back leaves Transcripts
-    // as the gesture does; forward has nowhere to go until it's left.
+    // the place keys never move the channel underneath it. Back takes the top of
+    // it as the gesture does — an open day to its index, then the view itself;
+    // forward has nowhere to go until it's left.
     if (deps.screens().screen() === "main" && deps.transcriptsOpen?.()) {
       if (step < 0) {
-        closeBackLevel("transcripts");
+        closeBackLevel(deps.transcriptDayOpen?.() ? "transcript-day" : "transcripts");
         scheduleBackSync();
       } else {
         deps.setStatus("Nothing to go forward to.");
