@@ -4375,8 +4375,16 @@ fn revive_heals_a_slot_project_recorded_as_the_slot_itself() {
     let project = fixture.root.join("project");
     let slot_dir = project.join("worktrees/slots/existing_slot");
     fs::create_dir_all(&slot_dir).unwrap();
-    fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
-    fs::write(slot_dir.join(".wrkslots.yml"), "slot copy\n").unwrap();
+    fs::write(
+        project.join(".wrkslots.yml"),
+        "schema: 2\nworktrees_dir: worktrees\n",
+    )
+    .unwrap();
+    fs::write(
+        slot_dir.join(".wrkslots.yml"),
+        "schema: 2\nworktrees_dir: worktrees\n",
+    )
+    .unwrap();
     let slot_dir = fs::canonicalize(&slot_dir).unwrap();
     old.cwd = slot_dir.display().to_string();
     old.slot = Some("existing_slot".to_owned());

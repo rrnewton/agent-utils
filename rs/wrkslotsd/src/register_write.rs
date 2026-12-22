@@ -51,11 +51,25 @@ fn checkout_destination(
 }
 
 /// Whether a nested slot entry is named by the record or allowed
-/// beside it: an agent handoff, or the consumer-owned cargo home
-/// of every validate row (#2698).
-fn slot_entry_allowed(slot_type: &str, name: &str, expected: &[&str]) -> bool {
+/// beside it: an agent handoff, the exact `build-out` link strict
+/// provisioning made for that agent slot (#3333), or the
+/// consumer-owned cargo home of every validate row (#2698).
+/// Registration is where Python applies its shared contents check,
+/// so this copy asks the shared link rule too rather than knowing
+/// the name on its own.
+fn slot_entry_allowed(
+    cfg: &Cfg,
+    slot: &str,
+    slot_dir: &Path,
+    slot_type: &str,
+    name: &str,
+    expected: &[&str],
+) -> bool {
     expected.contains(&name)
         || (slot_type == "agent" && name == "HANDOFF.md")
+        || (slot_type == "agent"
+            && name == "build-out"
+            && crate::finish_write::exact_build_out_link(cfg, slot, slot_dir))
         || (slot_type == "validate" && name == "cargo-home")
 }
 
@@ -580,7 +594,7 @@ pub(crate) fn register_slot(
         let mut extras: Vec<&str> = actual
             .iter()
             .map(String::as_str)
-            .filter(|name| !slot_entry_allowed(&slot_type, name, &expected))
+            .filter(|name| !slot_entry_allowed(&cfg, slot, &slot_dir, &slot_type, name, &expected))
             .collect();
         let mut missing: Vec<&str> = expected
             .iter()
@@ -779,9 +793,15 @@ mod validate_root_tests {
                 .1,
             "worktrees/a1/repo"
         );
-        assert!(slot_entry_allowed("validate", "cargo-home", &["repo"]));
-        assert!(!slot_entry_allowed("agent", "cargo-home", &["repo"]));
-        assert!(!slot_entry_allowed("validate", "HANDOFF.md", &["repo"]));
+        let slot_dir = root.join("worktrees/a1");
+        let allowed = |slot_type: &str, name: &str| {
+            slot_entry_allowed(&cfg, "a1", &slot_dir, slot_type, name, &["repo"])
+        };
+        assert!(allowed("validate", "cargo-home"));
+        assert!(!allowed("agent", "cargo-home"));
+        assert!(!allowed("validate", "HANDOFF.md"));
+        // No link stands there, so the name alone allows nothing.
+        assert!(!allowed("agent", "build-out"));
         let _ = root;
     }
 }

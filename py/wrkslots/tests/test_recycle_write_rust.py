@@ -203,6 +203,37 @@ def _flat_fixture(home: Path) -> Fixture:
     return project, repository, tree
 
 
+def _provisioned_fixture(home: Path) -> Fixture:
+    """A dead slot in strict-provision's shape (#3333).
+
+    Provisioning stays with Python and needs real image mounts, so
+    the fixture stands up what it leaves: this slot's cargo
+    directory under the configured base, with an artifact in it,
+    and the exact ``build-out`` link beside the checkout. The base
+    is spelled relative to the project, so the paired
+    configurations read the same.
+    """
+
+    project, repository, _remote = make_project(home)
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + 'build_cache_root: "../targets"\n',
+        encoding="utf-8",
+    )
+    ignore(repository, "*.log", "scratch/")
+    assert create(project).returncode == 0
+    tree = checkout(project)
+    commit_task(repository, tree, "codex/task")
+    config = wrkslots_cli._load_config(str(project), "testhost")
+    cache = wrkslots_cli._slot_build_cache_root(config, "slot01")
+    assert cache is not None
+    (cache / "cargo").mkdir(parents=True)
+    (cache / "cargo" / "artifact").write_bytes(b"built")
+    (tree.parent / "build-out").symlink_to(cache)
+    mark_owner_dead(project)
+    return project, repository, tree
+
+
 def _rust_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ)
     env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
@@ -687,6 +718,27 @@ def test_recycle_flat_slot_matches_python(tmp_path: Path) -> None:
         for fixture in pair:
             assert not (fixture[2] / "run.log").exists()
             _assert_recycled(fixture, main)
+        _assert_same_state(pair)
+
+
+@pytest.mark.git_stand_in
+def test_recycle_a_provisioned_slot_matches_python(tmp_path: Path) -> None:
+    # #3333: recycle has no storage census in front of it, so the
+    # shared contents check was always the whole question here --
+    # but nobody had run it over a provisioned slot, and the copies
+    # that did run (the census, the fenced checks) refused the link.
+    # The slot survives a recycle, and so do the link and its cache.
+    with _own_fs(tmp_path) as base:
+        pair = _pair(base, _provisioned_fixture)
+        main = git(pair[1][1], "rev-parse", "main").stdout.strip()
+        _expected, done = _same_recycle(pair, "--json")
+        assert done.returncode == 0, done.stderr
+        for fixture in pair:
+            _assert_recycled(fixture, main)
+            slot_dir = fixture[2].parent
+            assert (slot_dir / "build-out").is_symlink()
+            artifact = slot_dir / "build-out" / "cargo" / "artifact"
+            assert artifact.read_bytes() == b"built"
         _assert_same_state(pair)
 
 

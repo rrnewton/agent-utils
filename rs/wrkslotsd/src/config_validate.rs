@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.26.4";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.27.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// The release whose readers understand `planned.attach_existing` in a
@@ -74,7 +74,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 43] = [
+const OPTIONAL: [&str; 44] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -85,6 +85,7 @@ const OPTIONAL: [&str; 43] = [
     "eden_hand_unit_patterns",
     "eden_probe_slice",
     "build_cache_root",
+    "strict_disk",
     "kache",
     "kache_store",
     "kache_daemon_unit",
@@ -312,6 +313,20 @@ fn as_int(value: &Value, label: &str, minimum: i64) -> Result<i64> {
     match value.as_i64() {
         Some(number) if !matches!(value, Value::Bool(_)) && number >= minimum => Ok(number),
         _ => Err(format!("{label} must be an integer >= {minimum}")),
+    }
+}
+
+/// `strict_disk` (#3333), typed as the Python loader types it:
+/// absence stays absent, and a present value that isn't a boolean
+/// refuses by name, null included. The neighbouring
+/// `eden_in_image_mounts` reads null as absent in this edition, so
+/// copying that match whole would let the editions disagree about
+/// `strict_disk: null`.
+fn strict_disk_value(raw: &Map<String, Value>) -> Result<Option<Value>> {
+    match raw.get("strict_disk") {
+        None => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(json!(value))),
+        Some(_) => Err("configuration.strict_disk must be a boolean".to_owned()),
     }
 }
 
@@ -2881,6 +2896,7 @@ pub(crate) fn load_config_with_sha(
         Some(Value::Bool(value)) => Some(json!(value)),
         Some(_) => return Err("configuration.eden_in_image_mounts must be a boolean".to_owned()),
     };
+    let strict_disk = strict_disk_value(raw)?;
     if eden_in_image_mounts == Some(json!(true))
         && !matches!(raw.get("worktrees_image"), Some(Value::Object(_)))
     {
@@ -3310,6 +3326,12 @@ pub(crate) fn load_config_with_sha(
             .expect("config payload object")
             .insert("build_cache_root".to_owned(), value);
     }
+    if let Some(value) = strict_disk {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("strict_disk".to_owned(), value);
+    }
     if let Some(value) = kache {
         payload
             .as_object_mut()
@@ -3474,6 +3496,39 @@ pub(crate) fn remote_ssh_command_for(entries: &[Value], remote: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_disk_is_typed_as_python_types_it() {
+        let raw = |value: Option<Value>| {
+            let mut raw = Map::new();
+            if let Some(value) = value {
+                raw.insert("strict_disk".to_owned(), value);
+            }
+            raw
+        };
+        assert_eq!(strict_disk_value(&raw(None)).unwrap(), None);
+        assert_eq!(
+            strict_disk_value(&raw(Some(json!(true)))).unwrap(),
+            Some(json!(true))
+        );
+        assert_eq!(
+            strict_disk_value(&raw(Some(json!(false)))).unwrap(),
+            Some(json!(false))
+        );
+        for value in [
+            Value::Null,
+            json!("true"),
+            json!("yes"),
+            json!(1),
+            json!([]),
+        ] {
+            assert_eq!(
+                strict_disk_value(&raw(Some(value.clone()))).unwrap_err(),
+                "configuration.strict_disk must be a boolean",
+                "{value}"
+            );
+        }
+    }
 
     #[test]
     fn validated_home_shared_default_matches_the_sandbox_default() {

@@ -3768,6 +3768,93 @@ def test_unexpected_eden_slot_entry_refuses_before_eden_remove(
     assert mount.is_dir() and daemon.calls == []
 
 
+def test_eden_teardown_takes_only_the_exact_build_out_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3333: a provisioned Eden agent slot can actually leave.
+
+    The entry check refused the link before Eden ran, and the
+    teardown behind it passed every entry to ``rmtree``, which
+    won't take a symlink at all. A sibling target and a directory
+    by that name still refuse while nothing has been touched; the
+    exact link is unlinked, so the cache behind it is still there
+    for removal's own cleanup rather than followed into.
+    """
+
+    config, record, slot_path, mount = _gone_eden_agent(tmp_path)
+    config = dataclasses.replace(config, build_cache_root=tmp_path / "targets")
+    cache = wrkslots_cli._slot_build_cache_root(config, "eden-a")
+    assert cache is not None
+    (cache / "cargo").mkdir(parents=True)
+    (cache / "cargo" / "artifact").write_bytes(b"built")
+    sibling = cache.parent / "eden-b"
+    (sibling / "cargo").mkdir(parents=True)
+    (sibling / "cargo" / "keep").write_bytes(b"sibling")
+    daemon = _StubEdenGone(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    def finish() -> dict[str, object]:
+        return wrkslots_cli._finish_remove_paths(
+            config,
+            record,
+            {"removed": [], "removing": ["main"]},
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(
+                mode="remove", actor="coordinator", journaled_resume=True
+            ),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    link = slot_path / "build-out"
+    link.symlink_to(sibling)
+    with pytest.raises(wrkslots_cli.Refusal, match="unexpected entry"):
+        finish()
+    assert daemon.calls == [] and (slot_path / ".eden-state").is_dir()
+    link.unlink()
+    link.mkdir()
+    with pytest.raises(wrkslots_cli.Refusal, match="unexpected entry"):
+        finish()
+    assert daemon.calls == []
+    link.rmdir()
+    link.symlink_to(cache)
+
+    result = finish()
+
+    assert result["removed"] == ["main"] and result["removing"] == []
+    assert not slot_path.exists()
+    assert (cache / "cargo" / "artifact").read_bytes() == b"built"
+    assert (sibling / "cargo" / "keep").read_bytes() == b"sibling"
+
+
+def test_eden_validate_teardown_refuses_its_own_build_out_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3333: the link is an agent slot's, however exact it is."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    config = dataclasses.replace(config, build_cache_root=tmp_path / "targets")
+    _write_row(config, record)
+    cache = wrkslots_cli._slot_build_cache_root(config, "eden-a")
+    assert cache is not None
+    (cache / "cargo").mkdir(parents=True)
+    (slot_path / "build-out").symlink_to(cache)
+    daemon = _StubEdenRemoval(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    with pytest.raises(wrkslots_cli.Refusal, match="unexpected entry"):
+        wrkslots_cli._finish_remove_paths(
+            config,
+            record,
+            {"removed": [], "removing": []},
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    assert mount.is_dir() and daemon.calls == []
+
+
 # ------------------------------------------- discovery guard (#1555)
 
 

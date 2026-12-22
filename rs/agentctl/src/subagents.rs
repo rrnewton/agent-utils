@@ -2064,6 +2064,11 @@ pub trait ManagedApi: AgentApi {
             "masked-path namespace entry is unavailable on this terminal backend",
         ))
     }
+    /// Move a fresh pane shell into its own scope. Test fakes and hosts
+    /// without the route return false; pause later refuses by name.
+    fn enter_agent_scope(&self, _pane: &str, _unit: &str) -> crate::error::Result<bool> {
+        Ok(false)
+    }
     /// Type one environment line into a fresh pane's interactive shell before the harness
     /// starts (the registry's `launch_env`), and wait for the shell to take it.
     fn prepare_launch_shell(
@@ -2670,6 +2675,9 @@ impl ManagedApi for HerdrClient {
         timeout: Duration,
     ) -> crate::error::Result<u64> {
         HerdrClient::enter_slot_sandbox(self, pane, command_line, timeout)
+    }
+    fn enter_agent_scope(&self, pane: &str, unit: &str) -> crate::error::Result<bool> {
+        HerdrClient::enter_agent_scope(self, pane, unit).map(|_| true)
     }
     fn prepare_launch_shell(
         &self,
@@ -15831,6 +15839,45 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "agentcloud settings apply only with harness agentcloud (--harness agentcloud)",
             ));
         }
+        // Strict disk invariants (#3333): this start is where an
+        // interactive lane is created, so the gate lives here rather
+        // than in each caller. Cloud returned above, the designated
+        // coordinator is the one named exception, and ad-hoc launches
+        // count as lanes. Planning only parses the declaration and
+        // names the slot; provisioning waits until the resolver below
+        // has proved the directory, so a checkout imitating the
+        // `slots` convention can't get a real slot provisioned for it.
+        // Revive and restore replay a recorded slot rather than
+        // creating one, and they don't reach this start.
+        let strict_plan = crate::strict_disk::plan_creation(
+            &self.registry,
+            &cwd,
+            agent_name,
+            options.slot.as_ref().map(|launch| launch.slot.as_str()),
+            options
+                .slot
+                .as_ref()
+                .is_some_and(|launch| launch.project_box),
+        )?;
+        if let Some(plan) = &strict_plan {
+            match &mut options.slot {
+                None => {
+                    options.slot = Some(SlotLaunch {
+                        slot: plan.slot.clone(),
+                        // The registry's project, never a config copy
+                        // the lane could write inside its own slot.
+                        project: Some(plan.project.clone()),
+                        derived_slot_path: plan.derived_slot_path.clone(),
+                        write_sandbox: true,
+                        ..SlotLaunch::default()
+                    });
+                }
+                Some(launch) if launch.project.is_none() => {
+                    launch.project = Some(plan.project.clone());
+                }
+                Some(_) => {}
+            }
+        }
         if options.harness == "claude"
             && options
                 .harness_args
@@ -16018,6 +16065,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     project,
                     recorded_project,
                 } = resolve_slot_launch(&self.registry, launch, &cwd, &options.harness, false)?;
+                if let Some(plan) = &strict_plan {
+                    crate::strict_disk::provision(
+                        &self.registry,
+                        plan,
+                        launch.executable.as_deref(),
+                        Some(&slot_path),
+                    )?;
+                }
                 let launch = &launch;
                 let line = shell.line.clone();
                 if launch.project_box {
@@ -17140,6 +17195,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         self.create_presentation(record, options, project_workspace)?;
         let pane_id = record.pane_id.clone().expect("new tab has pane");
+        if slot_command.is_none() && relay_command.is_none() && cfg!(target_os = "linux") {
+            // Every interactive agent gets its own scope at launch
+            // (#3334). Slotted agents already have wrkslots'; without
+            // this, an unslotted pane shares Herdr's session scope and
+            // can never be paused alone. Failure is recorded, not
+            // hidden, and pause refuses an agent with no proved scope.
+            let unit = crate::agent_scope::unit_name(&self.registry, &record.name, &record.token);
+            match self.client.enter_agent_scope(&pane_id, &unit) {
+                Ok(true) => {
+                    record.extra.insert("agent_scope".to_owned(), Value::String(unit));
+                    self.save(record)?;
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "agentctl: warning: {} has no per-agent scope: {error}; freeze pause won't apply",
+                    record.name
+                ),
+            }
+        }
         if let Some(line) = slot_command {
             // Entering the slot box waits on host-wide slot work under
             // load; give it a generous backstop instead of the harness
@@ -30335,8 +30409,16 @@ fi
                 fs::create_dir_all(directory).unwrap();
             }
             fs::set_permissions(&alias_root, fs::Permissions::from_mode(0o700)).unwrap();
-            fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
-            fs::write(slot_path.join(".wrkslots.yml"), "slot copy\n").unwrap();
+            fs::write(
+                project.join(".wrkslots.yml"),
+                "schema: 2\nworktrees_dir: worktrees\n",
+            )
+            .unwrap();
+            fs::write(
+                slot_path.join(".wrkslots.yml"),
+                "schema: 2\nworktrees_dir: worktrees\n",
+            )
+            .unwrap();
             fs::create_dir_all(slot_path.join(".eden-state")).unwrap();
             let canonical = |path: &Path| fs::canonicalize(path).unwrap();
             let (project, slot_path, mount, alias) = (
@@ -30474,9 +30556,17 @@ printf '{"command":"exec wrkslots run s1 --slot-type %s --cwd %s --isolation %s%
         let project = fixture.root.join("project");
         let slot = project.join("worktrees/slots/s1");
         fs::create_dir_all(&slot).unwrap();
-        fs::write(slot.join(".wrkslots.yml"), "slot copy\n").unwrap();
+        fs::write(
+            slot.join(".wrkslots.yml"),
+            "schema: 2\nworktrees_dir: worktrees\n",
+        )
+        .unwrap();
         assert_eq!(discovered_slot_project(&slot), None);
-        fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
+        fs::write(
+            project.join(".wrkslots.yml"),
+            "schema: 2\nworktrees_dir: worktrees\n",
+        )
+        .unwrap();
         assert_eq!(
             discovered_slot_project(&slot),
             Some(fs::canonicalize(&project).unwrap())

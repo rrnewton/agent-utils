@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-21
+
+### Added
+
+- Strict provision reports slot images and build caches, and every copy
+  of both editions' slot-contents rule -- the contents check, the storage
+  and unregistered-cache censuses, fenced removal, registration and Eden
+  teardown -- allows the `build-out` symlink only where it resolves to
+  that agent slot's own derived cache root. A provisioned slot therefore
+  finishes, recycles and leaves, one that lost its registry row still has
+  its caches cleaned and counted, and removal unlinks the link rather
+  than following it.
+
 ## [0.26.4] - 2026-12-22
 
 ### Fixed

@@ -105,6 +105,7 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         # and marker correctness itself is pinned per edition. The
         # dead_native_recovery command (#3000) likewise embeds its own
         # root's raw-record digest; see _normalize_recovery_text.
+        value = re.sub(r"agentctl-agent-[0-9a-f]{8,16}-[A-Za-z0-9-]+-[A-Za-z0-9]+\.scope", "<AGENT_SCOPE>", value)
         return _normalize_recovery_text(value)
     if isinstance(value, list):
         return [_normalize(item, conversations) for item in value]
@@ -673,7 +674,7 @@ def _adv_orientation(harness: Harness, report: Report) -> None:
          {"anchor", "promote", "bind-session", "bind-profile"}, {"rebind-slot"}),
         ("ops", "Operations",
          {"watch", "watch-agents", "install-units", "redact", "kill-pid", "migrate",
-          "migrate-layout"},
+          "migrate-layout", "strict-check", "strict-resume", "trampoline"},
          {"tabs", "services", "health", "shutdown"}),
         ("recovery", "Recovery", {"restore", "restore-teams", "reset", "repair"},
          {"team", "recovery", "takeover"}),

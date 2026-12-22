@@ -346,7 +346,7 @@ coordination surface a lane types all day:
 | --- | --- |
 | `adv delivery` | Delivery evidence: `failed`, `queue`, `receipt`, `prompts`, `answer`, `cancel`, `requests`, `pacing` |
 | `adv session` | Naming internals: `anchor`, `promote`, `bind-session`, `bind-profile`, `rebind-slot` |
-| `adv ops` | Operations: `watch`, `watch-agents`, `tabs`, `health`, `services`, `install-units`, `turnover`, `run-headless`, `shutdown`, `redact`, `kill-pid`, `migrate`, `migrate-layout`, `retire-stale-registration` |
+| `adv ops` | Operations: `watch`, `watch-agents`, `tabs`, `health`, `services`, `install-units`, `turnover`, `run-headless`, `shutdown`, `redact`, `kill-pid`, `migrate`, `migrate-layout`, `retire-stale-registration`, `strict-check`, `strict-resume`, `trampoline` |
 | `adv recovery` | Recovery: `restore`, `restore-teams`, `team`, `recovery`, `start-recovery`, `takeover`, `handback`, `handover`, `reset`, `repair` |
 | `adv chat` | Chat administration: `init`, `grant`, `grants`, `revoke`, `grant-limit`, the gap repairs, `repoint`, `health`, `latency`, `jam`, `inspect`, `stranded`, `settle`, `retire`, `late-blocks`, `held`, `alarm`, `publish`, `open-thread`, the binding commands, `tick`, `run`, `migrate-state`, `deregister`, `launch` |
 
@@ -7304,3 +7304,68 @@ Low-level compatibility arguments remain discoverable with each entry point's
 Use `agentctl COMMAND --help` for argument descriptions, defaults, units, and
 examples. These installed documentation commands are the operator reference;
 they do not require access to a source checkout or a web manual.
+
+## Strict disk creation
+
+A workspace whose `.wrkslots.yml` declares `strict_disk: true` gives every
+created agent a registered slot on a nested image, plus its own build-cache
+directory linked from the slot as `build-out`. That covers an interactive
+start, a headless start in any harness the wrapper runs — a headless lane
+takes a slot since #3328, so it isn't an exception — and a child asked for
+through the spawn trampoline. A lane either names its slot with `--slot` or
+starts inside `worktrees/slots/<name>`, where the directory it was derived
+from rides along and the slot manager has to agree that's the slot it keeps
+there. Provisioning waits for that proof, so a checkout imitating the
+`slots` convention can't get a real slot provisioned for it, and a lane
+without a slot, or in a project box, refuses before any record stands.
+
+Sub-coordinators get slots like every lane. The registry's designated top
+coordinator is the one named, temporary exception, because it owns the
+registry and bridges today; a boxed agent that needs a sibling asks the
+infrastructure trampoline (#3334) rather than receiving registry access.
+Revive, restore and restart replay a slot a record already holds instead
+of creating one, and adoption registers a pane somebody else started, so
+none of those is a creation the gate judges. A cloud lane runs on its own
+node and takes no local slot.
+
+Agentctl parses the declaration itself, with the suite's own YAML reader,
+and the registry's project wins over any config copy a lane wrote inside
+its slot. Absence and `strict_disk: false` both keep ordinary behaviour
+and neither needs wrkslots configured or current, while a value that isn't
+a boolean refuses by name. The Python edition can't provision a slot, so
+it reads the same declaration the same way and then refuses its own start,
+adopt, revive, restart and headless repair or migrate paths in a strict
+workspace, pointing at the Rust agentctl rather than launching a lane
+unboxed. A dry-run revive still plans, since it creates nothing.
+
+`agentctl adv ops strict-check` reports what a strict registry actually
+holds. A project that isn't strict answers from the declaration alone, and
+only running or starting lanes are judged, since a stopped or failed record
+is history. Detection creates nothing: it asks wrkslots with `--check`, in
+the project each record's own `slot_project` and `slot_path` name, and
+verifies both the directory that proof is for and the compiler cache
+directory the check skips creating. A namesake slot in the registry's
+project therefore neither clears a plain foreign lane nor condemns a
+provisioned one, while a record holding only a slot name can't be checked
+at all. A provable violation and a checker that couldn't answer stay apart
+in the report, and no inferred signal is collected yet. A checker
+traceback, a timeout, a missing binary or an answer that doesn't name the
+slot is could-not-check, never a provable refusal, so none of them can age
+into a freeze.
+
+Pausing stays default off, and it reaches only one shape today. An
+unslotted interactive pane gets its own systemd scope at launch on Linux,
+where the user manager allows one, because it would otherwise share the
+terminal server's scope; the record holds that unit as `agent_scope`. A
+slotted pane enters its wrkslots scope and a headless lane runs under its
+wrapper unit, but launch records neither as `agent_scope`, and nothing in
+the check proves either unit holds that lane alone. With `--pause-opt-in`,
+a provable violation aged past `--grace-secs` (default 3600) therefore
+freezes only a lane whose harness still sits in its recorded `agent_scope`.
+A slotted or headless violation aged just as far reports the freeze refused
+by name instead of freezing a slot or wrapper unit, and inferred signals, a
+checker that couldn't answer, and harnesses that escaped their recorded
+scope never freeze neighbours. `agentctl adv ops strict-resume NAME` thaws
+a frozen lane with its session and queue intact.
+Both commands, and `trampoline`, are the Rust edition's; the Python edition
+registers them so they're discoverable, then refuses them by name.

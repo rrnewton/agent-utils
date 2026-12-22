@@ -1321,6 +1321,15 @@ pub(crate) fn parse_storage(root: Option<&Path>) -> Result<Value> {
                     let mut allowed = wanted.clone();
                     if slot_type == "agent" {
                         allowed.insert("HANDOFF.md".to_string());
+                        // The exact link strict provisioning made
+                        // (#3333), judged as the contents check
+                        // judges it. Finish and remove run this
+                        // census first, so without it they refused
+                        // every provisioned slot as an unexpected
+                        // entry however exact the link was.
+                        if crate::finish_write::exact_build_out_link(&cfg, slot, &slot_path) {
+                            allowed.insert("build-out".to_string());
+                        }
                     }
                     if slot_type == "validate" {
                         allowed.insert("cargo-home".to_string());

@@ -355,7 +355,8 @@ _ADV_GROUPS: tuple[_AdvGroup, ...] = (
         "ops", "Operations",
         "Operations: watchers, units, redaction, and process and registry maintenance.",
         ("watch", "watch-agents", "tabs", "services", "install-units", "redact",
-         "kill-pid", "migrate", "migrate-layout"),
+         "kill-pid", "migrate", "migrate-layout", "strict-check",
+         "strict-resume", "trampoline"),
         ("tabs", "services"),
     ),
     _AdvGroup(
@@ -1079,6 +1080,12 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
+        ("strict-check", "Report strict disk violations in this registry, a provable violation and a checker that couldn't answer apart, with no inferred signal collected yet (Rust edition only; this edition refuses): `agentctl strict-check [--pause-opt-in] [--grace-secs SECONDS]`, where --grace-secs defaults to 3600 and --pause-opt-in (default: off) freezes an aged provable violation only in its recorded agent_scope, which slotted and headless lanes don't hold. A project that doesn't declare strict_disk, or declares it false, answers from the declaration alone, and only running or starting lanes are judged, each in the project its own record names.",
+         "agentctl --registry ~/project/.agentctl strict-check"),
+        ("strict-resume", "Thaw an agent strict-check froze, preserving its session and queue (Rust edition only; this edition refuses): `agentctl strict-resume NAME`.",
+         "agentctl strict-resume reviewer"),
+        ("trampoline", "Serve the spawn trampoline socket, or ask it for a properly provisioned child (Rust edition only; this edition refuses): `agentctl trampoline serve --socket PATH [--profile NAME]... [--cap COUNT] [--dry-run] [--once]`, where --cap defaults to 8 direct reports and 0 turns the cap off, or `agentctl trampoline spawn --socket PATH --parent NAME --child NAME --profile NAME --slot NAME`.",
+         "agentctl trampoline serve --socket ~/.local/state/agentctl/trampoline.sock --profile worker"),
         ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
          "with whether it reached the pane, or set aside. This edition answers with `agentctl status "
          "NAME --message ID` (the same document and exit statuses); the receipt spelling itself is "
@@ -1215,7 +1222,8 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "org", "set",
-              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace")
+              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace",
+              "strict-check", "strict-resume", "trampoline")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.

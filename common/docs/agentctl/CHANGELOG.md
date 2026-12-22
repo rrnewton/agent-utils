@@ -7,6 +7,24 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-21
+
+### Added
+
+- Strict disk creation (#3333 strict-agent-creation, #3334
+  spawn-trampoline): a project declaring `strict_disk: true` gives every
+  created lane a registered image slot and its own build cache, headless
+  lanes in every harness included, while `adv ops strict-check` judges
+  each record's own slot project and path and reports provable violations
+  apart from a checker that couldn't answer. Only an aged provable
+  violation may freeze under `--pause-opt-in`, and only in a recorded
+  `agent_scope`, so slotted and headless lanes refuse the freeze by name.
+  Creation, detection and the Python edition share one parsed declaration,
+  with the registry's project winning over a config copy in a slot; Python
+  refuses its own creation and relaunch paths in a strict workspace rather
+  than launching a lane unboxed. An unslotted interactive pane also gets
+  its own systemd scope on Linux, named identically in both editions.
+
 ## [0.50.2] - 2026-12-22
 
 ### Fixed

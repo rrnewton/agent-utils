@@ -1660,7 +1660,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         agent_name: &str,
         cwd: &Path,
-        options: HeadlessStart,
+        mut options: HeadlessStart,
     ) -> Result<Value> {
         name(agent_name)?;
         // #2590: a brief's sender is refused before any record or queue
@@ -1779,8 +1779,36 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         // #3015: the cap preflight, unlocked, before any slot query,
-        // record or queue.
+        // record or queue. Strict planning follows it and asks the
+        // slot manager nothing; provisioning waits for the resolver.
         self.direct_report_preflight(agent_name, options.record_edges, options.brief.as_deref())?;
+        let strict_plan = crate::strict_disk::plan_creation(
+            &self.registry,
+            &cwd,
+            agent_name,
+            options.slot.as_ref().map(|l| l.slot.as_str()),
+            options
+                .slot
+                .as_ref()
+                .is_some_and(|launch| launch.project_box),
+        )?;
+        if let Some(plan) = &strict_plan {
+            match &mut options.slot {
+                None => {
+                    options.slot = Some(super::SlotLaunch {
+                        slot: plan.slot.clone(),
+                        project: Some(plan.project.clone()),
+                        derived_slot_path: plan.derived_slot_path.clone(),
+                        write_sandbox: true,
+                        ..super::SlotLaunch::default()
+                    });
+                }
+                Some(launch) if launch.project.is_none() => {
+                    launch.project = Some(plan.project.clone());
+                }
+                Some(_) => {}
+            }
+        }
         // #3328 headless-slot-box: the slot is resolved through the slot
         // manager before any record exists, by the same path a pane start
         // takes, and the lane works where the slot lands whatever
@@ -1828,6 +1856,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 let resolved =
                     resolve_slot_launch(&self.registry, &launch, &cwd, &options.harness, true)?;
+                if let Some(plan) = &strict_plan {
+                    crate::strict_disk::provision(
+                        &self.registry,
+                        plan,
+                        resolved.launch.executable.as_deref(),
+                        Some(&resolved.slot_path),
+                    )?;
+                }
                 (resolved.cwd.clone(), Some(resolved), wrkslots_bin)
             }
             None => (cwd, None, None),

@@ -732,6 +732,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "eden_host_cap",
         "eden_mount_root",
         "eden_in_image_mounts",
+        "strict_disk",
         "eden_mount_protocol",
         "eden_hand_unit_patterns",
         "eden_probe_slice",
@@ -872,6 +873,12 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "stay in the slot directory; only the mount moves. Absent derives a per-host "
         "default under the user's local directory. List the key in ignorable_keys so an "
         "older wrkslots ignores it instead of refusing."
+    ),
+    "strict_disk": (
+        "Strict disk usage for agent creation: every lane needs a registered slot on a "
+        "nested image plus its own build-cache directory, and launchers refuse lanes "
+        "without one. Absent or false keeps historical behaviour. Needs a configured "
+        "build_cache_root. List the key in ignorable_keys so an older wrkslots ignores it."
     ),
     "eden_in_image_mounts": (
         "Mount Eden checkouts inside the worktrees image (#2975 eden-in-image-mounts): "
@@ -1928,6 +1935,7 @@ class Config:
     #: create proves Sapling discovery from the host namespace
     #: before it records the slot. Requires worktrees_image.
     eden_in_image_mounts: bool = False
+    strict_disk: bool = False
     #: Eden mount protocol for new slots (#2974): "fuse" or "nfs".
     eden_mount_protocol: str = "fuse"
     #: Hand-made per-slot daemon unit patterns (#2758): unit names with
@@ -6818,6 +6826,8 @@ def _config_from_raw(
     ):
         raise StateError("configuration.eden_in_image_mounts must be a boolean")
     eden_in_image_mounts = raw.get("eden_in_image_mounts", False) is True
+    if "strict_disk" in raw and not isinstance(raw["strict_disk"], bool):
+        raise StateError("configuration.strict_disk must be a boolean")
     eden_mount_protocol = _as_str(
         raw.get("eden_mount_protocol", "fuse"), "configuration.eden_mount_protocol"
     )
@@ -6911,6 +6921,7 @@ def _config_from_raw(
             )
         ),
         eden_in_image_mounts=eden_in_image_mounts,
+        strict_disk=raw.get("strict_disk", False) is True,
         eden_mount_protocol=eden_mount_protocol,
         eden_hand_unit_patterns=(
             ()
@@ -7200,6 +7211,63 @@ def _slot_build_cache_root(config: "Config", slot: str) -> Path | None:
     if base is None:
         return None
     return base / _build_cache_project_slug(config) / slot
+
+
+def _exact_build_out_link(config: "Config", slot: str, slot_path: Path) -> bool:
+    """Whether ``build-out`` is the exact link strict provisioning makes.
+
+    Only a symlink resolving to this slot's own derived cache root
+    counts, so the name alone allows nothing: a directory, a sibling
+    target, or no derived cache at all still reads as stray contents.
+    Resolution is non-strict ``realpath``, so an exact link whose
+    cache isn't there yet matches. Every copy of the slot-contents
+    rule asks this one function -- the contents check itself, the
+    storage and unregistered-cache censuses, the fenced-removal
+    checks and Eden teardown -- because a copy that only knew the
+    name, or didn't know it at all, is what kept a provisioned slot
+    from finishing. Callers judge the slot type; the link belongs
+    in agent slots only.
+    """
+
+    cache = _slot_build_cache_root(config, slot)
+    link = slot_path / "build-out"
+    return (
+        cache is not None
+        and link.is_symlink()
+        and os.path.realpath(link) == os.path.realpath(cache)
+    )
+
+
+def _dispose_exact_build_out_link(
+    config: "Config", slot: str, slot_type: str, slot_path: Path
+) -> None:
+    """Unlink the exact ``build-out`` link, never following it.
+
+    Removal's directory deleters can't take the link: a plain slot's
+    ``rmdir`` refuses a directory that still holds it, and Eden's
+    teardown passes each entry to ``shutil.rmtree``, which won't
+    take a symlink at all. The link is re-proved exact here, right
+    where it dies, so one that changed after the contents checks
+    refuses instead of riding through on their evidence; ``unlink``
+    then removes the link itself, and the cache behind it stays for
+    removal's own cache cleanup, which deletes it by identity.
+    """
+
+    if slot_type != "agent":
+        return
+    link = slot_path / "build-out"
+    if not os.path.lexists(link):
+        return
+    if not _exact_build_out_link(config, slot, slot_path):
+        raise Refusal(
+            f"{link} isn't slot {slot}'s exact build-cache symlink; "
+            "preserve the slot for inspection"
+        )
+    try:
+        link.unlink()
+    except OSError as exc:
+        raise Refusal(f"cannot remove the build-out link {link}: {exc}") from exc
+    _fsync_directory(slot_path)
 
 
 def _slot_buck_out_root(config: "Config", slot: str) -> Path | None:
@@ -19312,6 +19380,13 @@ def _registry_storage_inconsistencies(
                     )
                 if record.slot_type == "agent":
                     allowed.add("HANDOFF.md")
+                    # The exact link strict provisioning made (#3333),
+                    # judged as the contents check judges it. This
+                    # census runs first, so without it finish and
+                    # remove refused every provisioned slot as an
+                    # unexpected entry however exact the link was.
+                    if _exact_build_out_link(config, record.slot, slot_path):
+                        allowed.add("build-out")
                 if record.slot_type == "validate":
                     allowed.add("cargo-home")
                 for name in sorted(wanted - actual):
@@ -53385,6 +53460,10 @@ def _assert_slot_contents_values(
         allowed_names.add(".eden-state")
     if slot_type == "agent":
         allowed_names.add("HANDOFF.md")
+        # Strict disk provisioning links build-out to this slot's exact
+        # cache directory (#3333), and only that symlink is allowed.
+        if _exact_build_out_link(config, slot, slot_path):
+            allowed_names.add("build-out")
     if slot_type == "validate":
         # Consumer-owned build home inside the slot root (#2698); never
         # a storage finding, never a barrier to removal.
@@ -55271,6 +55350,569 @@ def _cmd_slot_blockers(args: argparse.Namespace) -> int:
             checkout = blocker.get("checkout")
             where = f" [{checkout}]" if isinstance(checkout, str) else ""
             print(f"- {blocker['kind']}{where}: {blocker['detail']}")
+    return 0
+
+
+
+def _strict_not_on_image(
+    record: ActiveRecord, slot_dir: Path, detail: str
+) -> Refusal:
+    """One provable strict refusal, in the wording agentctl types.
+
+    ``main`` prints every ``Refusal`` as exit 3 with ``REFUSED:``, but
+    agentctl's detector (``rs/agentctl/src/strict_disk.rs``) reads
+    only the provisioning facts it names -- ``isn't on an image
+    mount`` and its siblings in ``PROVISION_REFUSALS`` -- as proof a
+    lane is unprovisioned. A corrupt config or a checker that
+    couldn't answer must never borrow that wording, or a traceback
+    could age into a freeze; those go through
+    :func:`_strict_could_not_check` instead.
+    """
+
+    return Refusal(
+        f"slot {record.slot} at {slot_dir} isn't on an image mount "
+        f"wrkslots recorded for it: {detail}; strict disk mode needs a "
+        "nested image slot, so migrate it with wrkslots migrate or "
+        "recreate it as an image slot"
+    )
+
+
+def _strict_could_not_check(detail: str) -> Refusal:
+    """A strict refusal that proves nothing about the lane itself.
+
+    The mount table wouldn't read, a loop device can't be identified,
+    a record is corrupt or mid-relocation. Creation still fails
+    closed on it, exactly as it does on a corrupt configuration, but
+    the wording names no provisioning fact, so the detector reports
+    a checker to fix rather than a violation to escalate.
+    """
+
+    return Refusal(f"strict-provision couldn't judge this lane: {detail}")
+
+
+def _strict_mount_document(
+    entry: slotimage.MountEntry, kind: str
+) -> dict[str, str]:
+    return {
+        "source": entry.source,
+        "mount_point": str(entry.mount_point),
+        "fstype": entry.fstype,
+        "kind": kind,
+    }
+
+
+def _strict_mount_table() -> list[slotimage.MountEntry]:
+    try:
+        return slotimage.mount_table()
+    except slotimage.ImageError as exc:
+        raise _strict_could_not_check(
+            f"the mount table cannot be read ({exc})"
+        ) from exc
+
+
+def _strict_top_mount(
+    table: Sequence[slotimage.MountEntry],
+    point: Path,
+    record: ActiveRecord,
+    slot_dir: Path,
+    absent: str,
+) -> slotimage.MountEntry:
+    """The visible topmost mount at ``point``, or a typed refusal.
+
+    A listed layer nobody can reach proves nothing, so the stack
+    order and the mount a lookup actually reaches are checked the
+    way the removal census checks them (#2392). A mount hidden under
+    another one is a provable fact about the lane; a stack in no
+    provable order, or a point that can't be opened, isn't.
+    """
+
+    top, why = _topmost_mount_at(table, point)
+    if top is None:
+        if why.startswith("nothing is mounted"):
+            raise _strict_not_on_image(record, slot_dir, absent)
+        raise _strict_could_not_check(why)
+    hidden = _mount_visible_at(top, point)
+    if hidden is not None:
+        if "not the listed mount" in hidden:
+            raise _strict_not_on_image(record, slot_dir, hidden)
+        raise _strict_could_not_check(hidden)
+    return top
+
+
+def _strict_loop_backing(
+    entry: slotimage.MountEntry,
+    image_file: Path,
+    point: Path,
+    record: ActiveRecord,
+    slot_dir: Path,
+) -> None:
+    mismatch = _loop_backing_mismatch(entry.source, image_file, point)
+    if mismatch is None:
+        return
+    if "cannot be compared" in mismatch:
+        raise _strict_could_not_check(mismatch)
+    raise _strict_not_on_image(record, slot_dir, mismatch)
+
+
+def _strict_slot_image_mount(
+    config: Config,
+    record: ActiveRecord,
+    slot_dir: Path,
+    table: Sequence[slotimage.MountEntry],
+) -> dict[str, str]:
+    """The slot's own recorded image mount, and only that one.
+
+    Any loop or fuse mount used to count, which an Eden mount and a
+    slot merely sitting under somebody else's image both satisfied.
+    The machinery already knows the three shapes a slot's storage
+    takes, so each is proved against its own record: a per-slot
+    image by the identity check ``slotimage.mount_state`` runs for
+    every other caller (kernel loop or fuse2fs, this slot's file,
+    its root rather than a bind of part of it); a worktrees-image
+    bind by its recorded subvolume on a loop backed by this
+    project's image file; and the direct layout by the project's
+    image mounted at the slots directory, with the slot reached on
+    that very mount as its own subvolume -- a plain directory inside
+    the image has no quota of its own and doesn't count. No record
+    at all is a plain slot, whatever happens to be mounted over it.
+    """
+
+    try:
+        image = slotimage.load(config.control, record.slot_type, record.slot)
+    except slotimage.ImageError as exc:
+        raise _strict_could_not_check(
+            f"the slot image record cannot be read ({exc})"
+        ) from exc
+    if image is not None:
+        if Path(os.path.abspath(image.location)) != Path(os.path.abspath(slot_dir)):
+            raise _strict_could_not_check(
+                f"slot {record.slot} records its image at {image.location}, "
+                f"not at {slot_dir}; a relocation or removal may hold it"
+            )
+        if image.phase != "ready":
+            raise _strict_could_not_check(
+                f"slot {record.slot} has an image record in phase "
+                f"{image.phase!r}, not a finished image"
+            )
+        top = _strict_top_mount(
+            table,
+            slot_dir,
+            record,
+            slot_dir,
+            f"nothing is mounted there, though the slot records the "
+            f"image {image.slot_image}",
+        )
+        if posixpath.normpath(top.root) != "/":
+            raise _strict_not_on_image(
+                record,
+                slot_dir,
+                f"the mount there shows {top.root} of a file system, "
+                "not the root of this slot's recorded image",
+            )
+        # The topmost layer alone: mount_state's own table reader
+        # takes the last line at a point, and a stacked mount's last
+        # line needn't be the one a lookup reaches.
+        state, detail = slotimage.mount_state(image.slot_image, slot_dir, [top])
+        if state in ("kernel", "fuse"):
+            return _strict_mount_document(top, "slot-image")
+        if state == "unverifiable":
+            raise _strict_could_not_check(detail)
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the mount there is {detail}, which is not this slot's "
+            f"recorded image {image.slot_image}",
+        )
+    settings = config.worktrees_image
+    if settings is None:
+        raise _strict_not_on_image(
+            record, slot_dir, "no per-slot image is recorded for it"
+        )
+    if settings.direct:
+        return _strict_direct_image_mount(config, settings, record, slot_dir, table)
+    try:
+        binds = worktreesimage.load_bind_records(config.control)
+    except worktreesimage.WorktreesImageError as exc:
+        raise _strict_could_not_check(
+            f"the worktrees-image bind records cannot be read ({exc})"
+        ) from exc
+    bind = binds.get(record.slot)
+    if bind is None:
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            "no per-slot image and no worktrees-image bind is recorded "
+            "for it",
+        )
+    subvolume = bind.subvolume
+    if (
+        not subvolume
+        or subvolume in (".", "..")
+        or "/" in subvolume
+        or os.path.isabs(subvolume)
+    ):
+        raise _strict_could_not_check(
+            f"the bind record of slot {record.slot} names an invalid "
+            f"subvolume {subvolume!r}"
+        )
+    if bind.target is not None and Path(os.path.abspath(bind.target)) != Path(
+        os.path.abspath(slot_dir)
+    ):
+        raise _strict_could_not_check(
+            f"slot {record.slot} records its bind at {bind.target}, "
+            f"not at {slot_dir}; a relocation or removal may hold it"
+        )
+    top = _strict_top_mount(
+        table,
+        slot_dir,
+        record,
+        slot_dir,
+        f"nothing is mounted there, though the slot records a bind "
+        f"of subvolume {subvolume}",
+    )
+    if top.fstype != "btrfs" or posixpath.normpath(top.root) != f"/{subvolume}":
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the mount there is {top.fstype} from {top.source} "
+            f"(device {top.device}, root {top.root}), not the slot's "
+            f"own bind of subvolume {subvolume}",
+        )
+    _strict_loop_backing(
+        top, settings.image_file(config.root), slot_dir, record, slot_dir
+    )
+    return _strict_mount_document(top, "worktrees-bind")
+
+
+def _strict_direct_image_mount(
+    config: Config,
+    settings: worktreesimage.WorktreesImageSettings,
+    record: ActiveRecord,
+    slot_dir: Path,
+    table: Sequence[slotimage.MountEntry],
+) -> dict[str, str]:
+    """The direct layout's proof: the project's image, the slot's subvolume.
+
+    No mount stands at the slot itself here, so the image mounted at
+    the slots directory has to be this project's own file -- btrfs,
+    its root, a loop backed by the configured image -- and a lookup
+    of the slot has to reach that very mount, not something mounted
+    inside it. The inode-256 check then keeps a plain directory at
+    the slot's place from counting as the slot's storage, exactly as
+    ``_is_owned_direct_subvolume_root`` judges it for the census.
+    """
+
+    if Path(os.path.abspath(slot_dir)).parent != Path(
+        os.path.abspath(config.worktrees)
+    ):
+        raise _strict_could_not_check(
+            f"slot {record.slot} lives at {slot_dir}, not directly "
+            f"under the slots directory {config.worktrees} the worktrees "
+            "image mounts at"
+        )
+    top = _strict_top_mount(
+        table,
+        config.worktrees,
+        record,
+        slot_dir,
+        f"the worktrees image is not mounted at {config.worktrees}",
+    )
+    if top.fstype != "btrfs" or posixpath.normpath(top.root) != "/":
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the mount at {config.worktrees} is {top.fstype} from "
+            f"{top.source} (device {top.device}, root {top.root}), not "
+            "this project's worktrees image",
+        )
+    _strict_loop_backing(
+        top, settings.image_file(config.root), config.worktrees, record, slot_dir
+    )
+    if top.mount_id is None:
+        raise _strict_could_not_check(
+            f"the mount listed at {config.worktrees} has no mount id "
+            "to compare the slot against"
+        )
+    try:
+        fd = os.open(
+            slot_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except FileNotFoundError:
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            "the slot directory does not exist in the mounted "
+            "worktrees image",
+        ) from None
+    except OSError as exc:
+        raise _strict_could_not_check(
+            f"{slot_dir} cannot be opened to check which mount it "
+            f"reaches ({exc})"
+        ) from exc
+    try:
+        try:
+            reached = _fd_mount_id(fd, str(slot_dir))
+        except Refusal as exc:
+            raise _strict_could_not_check(str(exc)) from exc
+    finally:
+        os.close(fd)
+    if reached != top.mount_id:
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            f"the slot directory reaches mount {reached}, not the "
+            f"worktrees image's mount {top.mount_id}: another mount "
+            "covers the slot",
+        )
+    if not worktreesimage.is_subvolume(slot_dir):
+        raise _strict_not_on_image(
+            record,
+            slot_dir,
+            "the slot is a plain directory inside the worktrees image, "
+            "not its own subvolume",
+        )
+    return _strict_mount_document(top, "worktrees-direct")
+
+
+def _strict_cache_shape(cache: Path) -> None:
+    """Refuse anything but directories where the cache will stand.
+
+    The configured base may itself be a symlink an operator chose,
+    so it only has to reach a directory. The project, slot and cargo
+    directories under it are wrkslots' own, and a symlink there would
+    send the lane's builds outside the cache the link names, so a
+    file or a link standing in one of those places is a provisioning
+    fact in its own right -- in ``--check`` and in provisioning
+    alike, before anything is created.
+    """
+
+    cargo = cache / "cargo"
+    base = cache.parent.parent
+    if os.path.lexists(base) and not base.is_dir():
+        raise Refusal(
+            f"the cargo directory {cargo} is absent; strict-provision "
+            f"would create it, but {base} is not a directory"
+        )
+    for path in (cache.parent, cache, cargo):
+        try:
+            metadata = path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _strict_could_not_check(
+                f"{path} cannot be inspected ({exc})"
+            ) from exc
+        if stat.S_ISDIR(metadata.st_mode):
+            continue
+        kind = (
+            "symlink"
+            if stat.S_ISLNK(metadata.st_mode)
+            else "file"
+            if stat.S_ISREG(metadata.st_mode)
+            else "non-directory"
+        )
+        raise Refusal(
+            f"the cargo directory {cargo} is absent; strict-provision "
+            f"would create it, but a {kind} stands at {path}"
+        )
+
+
+def _strict_build_cache_mount(
+    cache: Path, table: Sequence[slotimage.MountEntry]
+) -> dict[str, str]:
+    """The image holding the configured build cache, reached for real.
+
+    No record names the centralized build image the way a slot's
+    record names its own, so the configured ``build_cache_root`` is
+    the authority here and this only proves the mount holding it is
+    an image at all: a loop device, or a fuse2fs mount of a regular
+    file. An Eden mount, an sshfs mount and the host file system
+    itself all refuse, which ``fstype.startswith("fuse")`` couldn't
+    say. The nearest existing ancestor has to reach the listed
+    mount too, so a layer hidden under a later mount proves nothing
+    about where the cargo directory would land.
+    """
+
+    target = Path(os.path.realpath(cache))
+    hits = [
+        entry
+        for entry in table
+        if target == entry.mount_point or target.is_relative_to(entry.mount_point)
+    ]
+    if not hits:
+        raise _strict_could_not_check(f"no mount in the table holds {cache}")
+    point = max((entry.mount_point for entry in hits), key=lambda p: len(str(p)))
+    top, why = _topmost_mount_at(table, point)
+    if top is None:
+        raise _strict_could_not_check(why)
+    if top.mount_id is None:
+        raise _strict_could_not_check(
+            f"the mount listed at {point} has no mount id to compare "
+            "the build cache against"
+        )
+    ancestor = target
+    while not ancestor.exists():
+        ancestor = ancestor.parent
+    try:
+        fd = os.open(
+            ancestor, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except OSError as exc:
+        raise _strict_could_not_check(
+            f"{ancestor} cannot be opened to check which mount the "
+            f"build cache reaches ({exc})"
+        ) from exc
+    try:
+        try:
+            reached = _fd_mount_id(fd, str(ancestor))
+        except Refusal as exc:
+            raise _strict_could_not_check(str(exc)) from exc
+    finally:
+        os.close(fd)
+    if reached != top.mount_id:
+        raise Refusal(
+            f"build cache {cache} isn't on an image mount wrkslots can "
+            f"reach: {ancestor} reaches mount {reached}, not the listed "
+            f"mount {top.mount_id} at {point}"
+        )
+    if re.fullmatch(r"/dev/loop[0-9]+(p[0-9]+)?", top.source) or (
+        top.fstype == "fuse.ext4" and Path(top.source).is_file()
+    ):
+        return _strict_mount_document(top, "build-cache")
+    raise Refusal(
+        f"build cache {cache} isn't on an image mount: the mount "
+        f"holding it is {top.fstype} from {top.source} at "
+        f"{top.mount_point}; configure build_cache_root inside the "
+        "centralized build image"
+    )
+
+
+def _strict_build_out_link(slot_dir: Path, cache: Path) -> bool:
+    """Whether an exact ``build-out`` link already stands in the slot.
+
+    Judged before anything is created, so a bad link refuses without
+    the cache directory appearing beside it first. The link names
+    exactly this slot's cache directory, so it can't reach a sibling,
+    and a link pointing anywhere else refuses rather than being
+    replaced.
+    """
+
+    link = slot_dir / "build-out"
+    try:
+        metadata = link.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _strict_could_not_check(
+            f"{link} cannot be inspected ({exc})"
+        ) from exc
+    if not stat.S_ISLNK(metadata.st_mode):
+        raise Refusal(f"{link} exists and isn't the build-cache symlink")
+    if os.path.realpath(link) != os.path.realpath(cache):
+        raise Refusal(f"{link} points at {os.readlink(link)}, not {cache}")
+    return True
+
+
+def _cmd_strict_provision(args: argparse.Namespace) -> int:
+    """Prove strict disk mode and provision one slot's build cache.
+
+    Without SLOT it reports whether this workspace declares strict
+    mode, which is how launchers ask without parsing this file. With
+    one, the slot must be an active agent slot standing on the image
+    wrkslots recorded for it, and the configured build cache must
+    sit in an image of its own; then <base>/<slug>/<slot>/cargo is
+    created and linked from the slot as build-out. Validate slots
+    refuse here rather than in every caller: no lane may be boxed
+    into validation storage, and a caller that forgot to ask about
+    the type shouldn't be the difference.
+
+    The registry locks span the record read, both mount proofs, the
+    link judgement and the writes, so no other mutation can remove,
+    recycle or relocate the slot between the proof and the cache
+    landing in it. ``--check`` takes them shared and creates
+    nothing, which means it has to verify the cargo directory it
+    skips creating: a slot with a link and no cache fails its own
+    report instead of passing it.
+    """
+
+    config = _load_config(args.project_root, args.machine)
+    document: dict[str, object] = {"strict_disk": config.strict_disk}
+    if args.slot is None:
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    if not config.strict_disk:
+        raise Refusal(
+            "this workspace doesn't declare strict_disk; nothing to provision"
+        )
+    _validate_name(args.slot, "slot")
+    check = bool(getattr(args, "check", False))
+    wait = getattr(args, "wait_lock", None)
+    # Queues without the configuration locks (#2833); the SHA gate
+    # pins the values judged below: strict_disk, build_cache_root and
+    # the image sections the slot's storage is proved against.
+    with _mutation_locks(
+        config, 30.0 if wait is None else float(wait), shared=check
+    ):
+        state = _load_active(config, require_repository=False)
+        record = next((item for item in state.slots if item.slot == args.slot), None)
+        if record is None:
+            raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+        if record.slot_type != "agent":
+            raise Refusal(
+                f"slot {args.slot} is a {record.slot_type} slot, so it "
+                f"is not an active slot on {config.machine} that "
+                "strict-provision can provision for a lane; create an "
+                "agent slot and provision that one"
+            )
+        slot_dir = _record_slot_directory(config, record)
+        if config.build_cache_root is None:
+            raise Refusal("strict_disk needs a configured build_cache_root")
+        cache = _slot_build_cache_root(config, args.slot)
+        assert cache is not None
+        table = _strict_mount_table()
+        mount = _strict_slot_image_mount(config, record, slot_dir, table)
+        # Everything is judged before anything is created, so a bad
+        # link or a cache on the host file system refuses without a
+        # cargo directory appearing first.
+        _strict_cache_shape(cache)
+        cache_mount = _strict_build_cache_mount(cache, table)
+        link_present = _strict_build_out_link(slot_dir, cache)
+        cargo = cache / "cargo"
+        link = slot_dir / "build-out"
+        if check:
+            if not link_present:
+                raise Refusal(f"{link} is absent; strict-provision would create it")
+            if not cargo.is_dir():
+                raise Refusal(f"{cargo} is absent; strict-provision would create it")
+        else:
+            try:
+                cargo.mkdir(parents=True, exist_ok=True)
+                if not link_present:
+                    link.symlink_to(cache)
+            except OSError as exc:
+                raise _strict_could_not_check(
+                    f"provisioning {cargo} and {link} failed ({exc}); "
+                    "fix the cause and retry, because provisioning is "
+                    "idempotent"
+                ) from exc
+            _fsync_directory_may_be_committed(cache, "the cargo directory")
+            if not link_present:
+                _fsync_directory_may_be_committed(slot_dir, "the build-out link")
+            # The writes are re-proved rather than assumed: a success
+            # document naming a cache that isn't there is what the
+            # detector would otherwise have to catch for us.
+            _strict_cache_shape(cache)
+            if not cargo.is_dir() or not _strict_build_out_link(slot_dir, cache):
+                raise _strict_could_not_check(
+                    f"{cargo} or {link} changed while strict-provision "
+                    "was writing them"
+                )
+        document.update(
+            slot=args.slot, slot_dir=str(slot_dir), image_mount=mount,
+            build_cache=str(cache), build_cache_mount=cache_mount,
+            build_out_link=str(link),
+        )
+    print(json.dumps(document, indent=2, sort_keys=True))
     return 0
 
 
@@ -62760,11 +63402,26 @@ def _clean_eden_derived_redirections(
     return tuple(problems)
 
 
-def _assert_eden_slot_entries(record: ActiveRecord, slot_path: Path) -> None:
-    """Refuse an Eden slot entry teardown cannot take, before it starts."""
+def _assert_eden_slot_entries(
+    config: Config, record: ActiveRecord, slot_path: Path
+) -> None:
+    """Refuse an Eden slot entry teardown cannot take, before it starts.
+
+    An agent slot's exact ``build-out`` link is the one entry here
+    that isn't a directory (#3333). Teardown unlinks it by name
+    rather than passing it to ``rmtree``, so the cache behind it is
+    never followed; a directory by that name, a sibling target, or
+    the link in a validate slot still refuses like anything else.
+    """
 
     if slot_path.is_dir() and not slot_path.is_symlink():
         for entry in sorted(slot_path.iterdir()):
+            if (
+                entry.name == "build-out"
+                and record.slot_type == "agent"
+                and _exact_build_out_link(config, record.slot, slot_path)
+            ):
+                continue
             if not (
                 (
                     entry.name in {".eden-state", "checkout"}
@@ -75565,6 +76222,16 @@ def _unregistered_cache_roots(config: Config, slot: str) -> tuple[Path, ...]:
     candidates = (
         (slot_path,) if config.layout == "flat" else tuple(sorted(slot_path.iterdir()))
     )
+    if config.layout != "flat" and _exact_build_out_link(config, slot, slot_path):
+        # A provisioned slot that lost its registry row still holds
+        # the exact link (#3333), and this census only reaches agent
+        # slots, so the link isn't a checkout it has to judge, and
+        # nothing here follows it into the cache. Only the one entry
+        # the shared rule proved goes: a sibling target or a
+        # directory by that name still refuses below.
+        candidates = tuple(
+            candidate for candidate in candidates if candidate.name != "build-out"
+        )
     roots: list[Path] = []
     vcs = _GitVcs()
     for candidate in candidates:
@@ -91241,7 +91908,7 @@ def _finish_remove_paths_in_policy(
         slot_path = _record_slot_directory(config, record)
         # An entry teardown cannot take refuses while the checkout
         # still stands, never after Eden has taken it (#3076).
-        _assert_eden_slot_entries(record, slot_path)
+        _assert_eden_slot_entries(config, record, slot_path)
 
         def judge_agent_checkout(checkout: Checkout, mount: Path) -> None:
             with _eden_item_stretch("Eden proof"):
@@ -91586,8 +92253,14 @@ def _finish_remove_paths_in_policy(
         # in-slot redirection targets) so the slot directory can go.
         # Anything else refuses and stays for inspection (#1554).
         with _eden_item_stretch("Eden removal"):
-            _assert_eden_slot_entries(record, slot_path)
+            _assert_eden_slot_entries(config, record, slot_path)
             if slot_path.is_dir() and not slot_path.is_symlink():
+                # The link goes first, by unlink (#3333): rmtree won't
+                # take a symlink, and nothing here may follow it into
+                # the slot's build cache.
+                _dispose_exact_build_out_link(
+                    config, record.slot, record.slot_type, slot_path
+                )
                 for entry in sorted(slot_path.iterdir()):
                     shutil.rmtree(entry)
             for checkout in record.checkouts:
@@ -92089,6 +92762,15 @@ def _finish_remove_paths_in_policy(
             expected = {item.name for item in remaining}
             if record.slot_type == "agent" and (fenced_slot / "HANDOFF.md").is_file():
                 expected.add("HANDOFF.md")
+            # The fence moved the slot, not the cache, so the exact
+            # link still resolves to this slot's own root (#3333).
+            # It's judged at the fenced path rather than trusted from
+            # the canonical check, which an interruption may have
+            # separated from this one by days.
+            if record.slot_type == "agent" and _exact_build_out_link(
+                config, record.slot, fenced_slot
+            ):
+                expected.add("build-out")
             if record.slot_type == "validate":
                 actual.discard("cargo-home")
             if actual != expected:
@@ -92457,6 +93139,15 @@ def _finish_remove_paths_in_policy(
     elif fenced_slot.exists():
         remaining_entries = {entry.name for entry in fenced_slot.iterdir()}
         allowed = {"HANDOFF.md"} if record.slot_type == "agent" else set()
+        # A resume finds the checkouts already gone and the exact
+        # link still standing (#3333); it isn't checkout residue, so
+        # it mustn't be archived as some, and the disposal below
+        # unlinks it. Anything else by that name keeps the residue
+        # rules it already had.
+        if record.slot_type == "agent" and _exact_build_out_link(
+            config, record.slot, fenced_slot
+        ):
+            allowed.add("build-out")
         if _is_owned_image_root(fenced_slot):
             # The slot's own image root may keep mkfs residue; destroying the
             # image still refuses anything else it holds.
@@ -92737,6 +93428,15 @@ def _finish_remove_paths_in_policy(
             expected_underlay=_policy_underlay(journal_path, journal),
         )
     else:
+        # Before the directory deleter, and only by unlink (#3333):
+        # a plain slot's rmdir can't take a directory still holding
+        # the link, while an image destroy shouldn't have to be what
+        # disposes of it. The writable and root-owned walks above
+        # never follow symlinks, so the cache stood untouched until
+        # removal's own cleanup deletes it by identity.
+        _dispose_exact_build_out_link(
+            config, record.slot, record.slot_type, fenced_slot
+        )
         _remove_fenced_directory(config, fenced_slot)
     _interrupt_for_test("after-remove-fenced-directory")
     journal["phase"] = "removed"
@@ -134092,6 +134792,30 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="print {slot, generation, removable, blockers} as JSON (default: human list)",
     )
     slot_blockers.set_defaults(handler=_cmd_slot_blockers)
+
+    strict_provision = subparsers.add_parser(
+        "strict-provision",
+        help="report strict disk mode, or provision one slot's build cache",
+        description=(
+            "Without SLOT, print whether this workspace declares strict_disk. "
+            "With one, prove the active agent slot stands on the image "
+            "wrkslots recorded for it (its per-slot image, its worktrees-image "
+            "bind, or its subvolume in the direct layout) and that the "
+            "configured build cache sits in an image, create "
+            "<build_cache_root>/<project>/<slot>/cargo, and link the cache "
+            "from the slot as build-out, all under the registry locks. "
+            "Validate slots refuse. --check creates nothing and still "
+            "verifies the link and the cargo directory, so a slot with a "
+            "link and no cache fails its own report. Launchers call this "
+            "before creating a lane, and the detector reads only the named "
+            "provisioning refusals as proof a lane is unprovisioned; a "
+            "corrupt configuration or a mount table that can't be read says "
+            "the checker couldn't judge the lane."
+        ),
+    )
+    strict_provision.add_argument("slot", nargs="?", help="active agent slot name to provision")
+    strict_provision.add_argument("--check", action="store_true", help="report only; create nothing, and verify the link and cargo directory")
+    strict_provision.set_defaults(handler=_cmd_strict_provision)
 
     capture_remote_proof = subparsers.add_parser(
         "capture-remote-proof",

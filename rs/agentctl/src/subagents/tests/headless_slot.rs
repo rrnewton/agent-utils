@@ -79,6 +79,11 @@ if "shell-command" in argv:
     rendered += ["--", *command]
     print(json.dumps({{"command": "exec " + shlex.join(rendered), "argv": rendered,
                        "slot_path": {slot:?}, "slot_type": "agent", "cwd": {slot:?}, "isolation": value("--isolation", {isolation:?})}}))
+elif "strict-provision" in argv:
+    if "--check" not in argv:
+        os.makedirs({cache:?} + "/cargo", exist_ok=True)
+    print(json.dumps({{"strict_disk": True, "slot": "lane1", "slot_dir": {slot:?},
+                       "build_cache": {cache:?}, "build_out_link": {slot:?} + "/build-out"}}))
 elif "status" in argv:
     print(json.dumps({{"active": [{{"slot": value("--slot"), "generation": 3,
                                     "agent": "lane1", "purpose": "the slot purpose"}}]}}))
@@ -1623,4 +1628,175 @@ fn a_direct_wrapper_spawns_its_box_without_the_callers_identity() {
         ["EXAMPLE_ROOT"]
     );
     assert!(super::headless::boxed_unset_env(Vec::new(), false).is_empty());
+}
+
+/// A strict project over the slot fixture, with the registry inside
+/// it the way a real team's is, so the registry's project is the one
+/// that decides and a config copy in the slot proves nothing.
+fn strict_lane<'f>(fixture: &'f Fixture) -> (SlotProject, ManagedAgents<'f, Fake>) {
+    let project = SlotProject::new(fixture, "cgroup");
+    fs::write(
+        project.project.join(".wrkslots.yml"),
+        "schema: 2\nstrict_disk: true\n",
+    )
+    .unwrap();
+    fs::write(
+        project.slot_path.join(".wrkslots.yml"),
+        "strict_disk: false\n",
+    )
+    .unwrap();
+    let mut manager =
+        ManagedAgents::new(&fixture.client, &project.project.join(".agentctl")).unwrap();
+    manager.revive_wrkslots_executable = Some(project.script.clone());
+    (project, manager)
+}
+
+#[test]
+fn strict_codex_and_agy_lanes_record_the_slot_they_were_provisioned() {
+    // The gate is generic, but nobody had started the two harnesses
+    // main added through it: Codex with an explicit slot from the
+    // project root, Antigravity derived from a working directory
+    // inside the slot, beside a config copy there saying off.
+    for (harness, arguments, explicit) in [
+        (
+            "codex",
+            vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()],
+            true,
+        ),
+        (
+            "agy",
+            vec!["--dangerously-skip-permissions".to_owned()],
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let (project, manager) = strict_lane(&fixture);
+        let cwd = if explicit {
+            &project.project
+        } else {
+            &project.slot_path
+        };
+        manager
+            .start_headless(
+                "lane",
+                cwd,
+                HeadlessStart {
+                    harness: harness.to_owned(),
+                    arguments,
+                    reasoning_effort: Some("high".to_owned()),
+                    launch: false,
+                    slot: explicit.then(|| project.launch()),
+                    ..HeadlessStart::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{harness}: {error}"));
+        let record = manager.load("lane").unwrap();
+        assert_eq!(record.harness, harness);
+        assert_eq!(record.adapter, "harness-wrapper");
+        assert_eq!(record.lifecycle, "running");
+        assert_eq!(record.slot.as_deref(), Some("lane1"), "{harness}");
+        assert_eq!(
+            record.slot_isolation.as_deref(),
+            Some("cgroup"),
+            "{harness}"
+        );
+        assert_eq!(
+            record.slot_project.as_deref(),
+            Some(project.project.display().to_string().as_str()),
+            "{harness}: the registry's project, not the slot copy"
+        );
+        assert_eq!(
+            record.slot_path.as_deref(),
+            Some(project.slot_path.display().to_string().as_str()),
+            "{harness}"
+        );
+        assert_eq!(
+            record.cwd,
+            project.slot_path.display().to_string(),
+            "{harness}"
+        );
+        assert_eq!(
+            record.extra["headless"]["schema"], "agentctl-headless/v2-slot",
+            "{harness}"
+        );
+        assert_eq!(record.extra["headless"]["harness"], harness);
+        // The resolver asked first, and provisioning followed it.
+        let asked: Vec<String> = project
+            .calls()
+            .iter()
+            .filter_map(|call| {
+                call.iter()
+                    .find(|word| matches!(word.as_str(), "shell-command" | "strict-provision"))
+                    .cloned()
+            })
+            .collect();
+        assert_eq!(asked, ["shell-command", "strict-provision"], "{harness}");
+        assert!(
+            fixture
+                .root
+                .join("cachebase/project-x/lane1/cargo")
+                .is_dir(),
+            "{harness}"
+        );
+    }
+}
+
+#[test]
+fn a_strict_lane_without_a_proved_slot_leaves_no_record_or_cache() {
+    // No slot at all, from the project root.
+    let fixture = Fixture::new();
+    let (project, manager) = strict_lane(&fixture);
+    let error = manager
+        .start_headless(
+            "lane",
+            &project.project,
+            HeadlessStart {
+                harness: "codex".to_owned(),
+                arguments: vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()],
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("without a slot"), "{error}");
+    assert!(manager.load("lane").is_err());
+    assert!(project.calls().is_empty(), "{:?}", project.calls());
+
+    // A checkout imitating the slots convention: the name derives,
+    // the resolver refuses the directory, and provisioning never
+    // runs for the real slot nobody was standing in.
+    let fixture = Fixture::new();
+    let (project, manager) = strict_lane(&fixture);
+    let imitated = project.slot_path.join("slots/lane1");
+    fs::create_dir_all(&imitated).unwrap();
+    let error = manager
+        .start_headless(
+            "lane",
+            &imitated,
+            HeadlessStart {
+                harness: "agy".to_owned(),
+                arguments: vec!["--dangerously-skip-permissions".to_owned()],
+                reasoning_effort: Some("high".to_owned()),
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("only to the slot it's standing in"),
+        "{error}"
+    );
+    assert!(manager.load("lane").is_err());
+    assert!(
+        project.calls_named("strict-provision").is_empty(),
+        "{:?}",
+        project.calls()
+    );
+    assert!(!fixture
+        .root
+        .join("cachebase/project-x/lane1/cargo")
+        .exists());
 }

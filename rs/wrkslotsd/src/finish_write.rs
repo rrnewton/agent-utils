@@ -3882,6 +3882,65 @@ pub(crate) fn assert_record_paths(cfg: &Cfg, record: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Whether `build-out` is the exact link strict provisioning makes,
+/// mirroring Python `_exact_build_out_link` (#3333).
+///
+/// Only a symlink resolving to this slot's own derived cache root
+/// counts, so the name alone allows nothing: a directory, a sibling
+/// target, or no derived cache at all still reads as stray contents.
+/// The cache root comes from [`Cfg::slot_build_cache_root`], which
+/// keeps Python's configured, environment and scratch derivations
+/// rather than requiring the config key itself. Resolution is
+/// Python's non-strict `realpath`, so an exact link whose cache
+/// isn't there yet matches here exactly as it does there. Callers
+/// judge the slot type; Python allows the link in agent slots only.
+pub(crate) fn exact_build_out_link(cfg: &Cfg, slot: &str, slot_dir: &Path) -> bool {
+    let Some(cache) = cfg.slot_build_cache_root(slot) else {
+        return false;
+    };
+    let link = slot_dir.join("build-out");
+    link.symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && crate::config_validate::resolve_existing_prefix(&link)
+            == crate::config_validate::resolve_existing_prefix(&cache)
+}
+
+/// Unlink the exact `build-out` link, never following it, mirroring
+/// Python `_dispose_exact_build_out_link` (#3333).
+///
+/// Removal re-proves the link here, right where it dies, so one that
+/// changed after the contents checks refuses instead of riding
+/// through on their evidence -- `remove_dir_all` would otherwise
+/// delete a directory by that name recursively. `remove_file` on a
+/// symlink removes the link itself, and the cache behind it stays
+/// for removal's own cache cleanup, which deletes it by identity.
+pub(crate) fn dispose_exact_build_out_link(
+    cfg: &Cfg,
+    slot: &str,
+    slot_type: &str,
+    slot_dir: &Path,
+) -> Result<()> {
+    if slot_type != "agent" {
+        return Ok(());
+    }
+    let link = slot_dir.join("build-out");
+    if link.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    if !exact_build_out_link(cfg, slot, slot_dir) {
+        return Err(format!(
+            "{} isn't slot {slot}'s exact build-cache symlink; preserve the slot for inspection",
+            link.display()
+        ));
+    }
+    std::fs::remove_file(&link).map_err(|error| {
+        format!(
+            "cannot remove the build-out link {}: {error}",
+            link.display()
+        )
+    })
+}
+
 pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf> {
     let slot = record
         .get("slot")
@@ -3984,6 +4043,11 @@ pub(crate) fn assert_slot_contents(cfg: &Cfg, record: &Value) -> Result<PathBuf>
     let mut allowed: Vec<String> = expected_names.clone();
     if slot_type == "agent" {
         allowed.push("HANDOFF.md".to_string());
+        // Strict disk provisioning links build-out to this slot's
+        // exact cache directory (#3333), as Python allows it.
+        if exact_build_out_link(cfg, slot, &slot_dir) {
+            allowed.push("build-out".to_string());
+        }
     }
     if slot_type == "validate" {
         allowed.push("cargo-home".to_string());
@@ -5606,6 +5670,133 @@ mod validate_root_contents_tests {
             "checkouts": [{"name": "repo", "path": "worktrees/a1/repo"}],
         });
         assert!(assert_slot_contents(&cfg, &agent).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod build_out_contents_tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_slot_allows_only_its_exact_build_out_link() {
+        // The Rust half of Python's
+        // test_nested_slot_allows_only_its_exact_build_out_link
+        // (#3333). Finish, recycle, remove, slot-blockers and audit
+        // share this contents check, so this is the rule each of
+        // them applies to a provisioned nested-bind or direct slot.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-build-out-contents-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        // A configured base keeps the derived root off the
+        // environment and the host scratch tree.
+        cfg.build_cache_root = Some(base.join("cache-base"));
+        let slot_dir = project.join("worktrees/a1");
+        std::fs::create_dir_all(slot_dir.join("repo")).unwrap();
+        let agent = json!({
+            "slot": "a1", "slot_type": "agent",
+            "checkouts": [{"name": "repo", "path": "worktrees/a1/repo"}],
+        });
+        let cache = cfg.slot_build_cache_root("a1").expect("derived cache");
+        let link = slot_dir.join("build-out");
+        let refused = |cfg: &Cfg, record: &Value| {
+            let error = assert_slot_contents(cfg, record).expect_err("stray build-out");
+            assert!(error.contains("unexpected entries build-out"), "{error}");
+        };
+        // Exact before the cache exists, as Python's realpath reads
+        // it, and exact once provisioning has made the cache.
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        assert_eq!(
+            assert_slot_contents(&cfg, &agent).expect("dangling exact link"),
+            slot_dir
+        );
+        std::fs::create_dir_all(cache.join("cargo")).unwrap();
+        assert_eq!(
+            assert_slot_contents(&cfg, &agent).expect("exact link"),
+            slot_dir
+        );
+        // A sibling target is stray contents, not provisioning.
+        std::fs::remove_file(&link).unwrap();
+        let sibling = cfg.slot_build_cache_root("a2").expect("sibling cache");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        refused(&cfg, &agent);
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        refused(&cfg, &agent);
+        // No derived cache allows no link, however exact it was.
+        std::fs::remove_dir(&link).unwrap();
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        let mut off = cfg.clone();
+        off.build_cache_root = Some(PathBuf::from("none"));
+        refused(&off, &agent);
+        // Agent slots only: a validate row refuses its own exact link.
+        let validate_dir = project.join("worktrees/validate/v1");
+        std::fs::create_dir_all(validate_dir.join("repo")).unwrap();
+        let validate_cache = cfg.slot_build_cache_root("v1").expect("validate cache");
+        std::fs::create_dir_all(&validate_cache).unwrap();
+        std::os::unix::fs::symlink(&validate_cache, validate_dir.join("build-out")).unwrap();
+        let validate = json!({
+            "slot": "v1", "slot_type": "validate",
+            "checkouts": [{"name": "repo", "path": "worktrees/validate/v1/repo"}],
+        });
+        refused(&cfg, &validate);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn disposing_of_the_link_never_follows_it_into_the_cache() {
+        // Removal's fenced directory deleter would take a directory
+        // by this name recursively, so the link dies on its own
+        // first (#3333). The real lifecycle runs in
+        // test_build_cache_roots_rust.py, where removal's cache
+        // cleanup then deletes the cache by identity; this is the
+        // one place that can see the cache between the two.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslotsd-build-out-dispose-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let project = base.join("project");
+        let mut cfg = crate::active_state::test_cfg(project.clone());
+        cfg.build_cache_root = Some(base.join("cache-base"));
+        let slot_dir = project.join("worktrees/a1");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let cache = cfg.slot_build_cache_root("a1").expect("derived cache");
+        std::fs::create_dir_all(cache.join("cargo")).unwrap();
+        std::fs::write(cache.join("cargo/artifact"), b"built").unwrap();
+        let link = slot_dir.join("build-out");
+        std::os::unix::fs::symlink(&cache, &link).unwrap();
+        dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir).expect("exact link");
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(
+            std::fs::read(cache.join("cargo/artifact")).unwrap(),
+            b"built"
+        );
+        // Absent is the ordinary unprovisioned slot, not a refusal.
+        dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir).expect("no link");
+        // A link that changed after the checks refuses intact,
+        // whether it now names a sibling or stands as a directory.
+        let sibling = cfg.slot_build_cache_root("a2").expect("sibling cache");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("keep"), b"sibling").unwrap();
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        let error = dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir)
+            .expect_err("sibling target");
+        assert!(error.contains("exact build-cache symlink"), "{error}");
+        assert_eq!(std::fs::read(sibling.join("keep")).unwrap(), b"sibling");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join("keep"), b"directory").unwrap();
+        assert!(dispose_exact_build_out_link(&cfg, "a1", "agent", &slot_dir).is_err());
+        assert_eq!(std::fs::read(link.join("keep")).unwrap(), b"directory");
+        // A validate slot's entry isn't removal's to dispose of here.
+        dispose_exact_build_out_link(&cfg, "a1", "validate", &slot_dir).expect("validate no-op");
+        assert!(link.is_dir());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

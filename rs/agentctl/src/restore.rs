@@ -14537,7 +14537,11 @@ mod tests {
         for directory in [&slot, &other, &mount] {
             fs::create_dir_all(directory).unwrap();
         }
-        fs::write(project.join(".wrkslots.yml"), "project\n").unwrap();
+        fs::write(
+            project.join(".wrkslots.yml"),
+            "schema: 2\nworktrees_dir: worktrees\n",
+        )
+        .unwrap();
         fs::create_dir_all(slot.join(".eden-state")).unwrap();
         let canonical = |path: &Path| fs::canonicalize(path).unwrap();
         let (project, slot, other, mount) = (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -86,6 +87,76 @@ def test_rust_remove_deletes_root(tmp_path: Path) -> None:
     )
     assert removed.returncode == 0, removed.stdout + removed.stderr
     assert not root.exists()
+
+
+def test_rust_a_provisioned_slot_finishes_and_is_removed(tmp_path: Path) -> None:
+    # The Rust lifecycle over strict-provision's shape (#3333), which
+    # stays with Python: the cargo directory and the exact build-out
+    # link stand as it leaves them. The contents check alone passed
+    # while storage_state's census called the link an unexpected
+    # entry and remove_write's fenced check required the checkouts
+    # exactly, so status, finish and remove all run here for real.
+    project, root = _project_with_cache(tmp_path)
+    (root / "cargo").mkdir(parents=True)
+    (root / "cargo" / "artifact").write_bytes(b"built")
+    sibling = root.parent / "slot02"
+    (sibling / "cargo").mkdir(parents=True)
+    (sibling / "cargo" / "keep").write_bytes(b"sibling")
+    config = cli._load_config(str(project), "testhost")
+    slot_dir = cli._slot_directory(config, "slot01")
+    link = slot_dir / "build-out"
+    link.symlink_to(root)
+
+    def rust_finish() -> subprocess.CompletedProcess[str]:
+        return _rust(
+            project,
+            "finish",
+            "slot01",
+            "--agent",
+            "agent-1",
+            "--owner-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+            "--validation",
+            "pytest",
+        )
+
+    status = _rust(project, "status", "--format", "json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert json.loads(status.stdout)["registry_storage_inconsistencies"] == []
+
+    # A sibling target still refuses, and leaves the slot standing.
+    link.unlink()
+    link.symlink_to(sibling)
+    refused = rust_finish()
+    assert refused.returncode != 0
+    assert "build-out" in refused.stdout + refused.stderr
+    assert (slot_dir / "product").is_dir()
+    link.unlink()
+    link.symlink_to(root)
+
+    finished = rust_finish()
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+    removed = _rust(
+        project,
+        "remove",
+        "slot01",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+    )
+    assert removed.returncode == 0, removed.stdout + removed.stderr
+    assert not slot_dir.exists()
+    # Removal's cache cleanup took this slot's root by identity;
+    # the sibling the link never named is untouched. That the
+    # disposal itself doesn't follow the link is pinned where the
+    # cache can be seen between the two, in finish_write's unit test.
+    assert not root.exists()
+    assert (sibling / "cargo" / "keep").read_bytes() == b"sibling"
 
 
 def test_rust_none_disables_root(tmp_path: Path) -> None:

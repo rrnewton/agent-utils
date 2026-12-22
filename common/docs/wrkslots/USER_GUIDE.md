@@ -5951,3 +5951,11 @@ that owner. Partial evidence, a changed generation, or a writer
 outside the named descent refuses before mutation. Owner proof
 without the coordinator trio refuses by name, and batch, retire, and
 recover don't accept it. Host-context removal stays Python-only.
+
+## Strict disk mode
+
+`strict_disk: true` declares that every agent lane needs a registered slot
+on a nested image. `wrkslots strict-provision SLOT` proves the image mount,
+creates `<build_cache_root>/<project>/<slot>`, and links it from the slot as
+`build-out`; without a slot it reports the declaration as JSON. Launchers
+call it before creation, so this file stays the one authority.

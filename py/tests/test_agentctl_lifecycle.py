@@ -3568,8 +3568,8 @@ def test_revive_heals_a_slot_project_recorded_as_the_slot_itself(
     project = tmp_path / "project"
     slot_dir = project / "worktrees/slots/worker-slot"
     slot_dir.mkdir(parents=True)
-    (project / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
-    (slot_dir / ".wrkslots.yml").write_text("slot copy\n", encoding="utf-8")
+    (project / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
+    (slot_dir / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     slot_dir = slot_dir.resolve()
     old.cwd = str(slot_dir)
     old.slot, old.slot_project, old.slot_isolation = "worker-slot", str(slot_dir), "userns"

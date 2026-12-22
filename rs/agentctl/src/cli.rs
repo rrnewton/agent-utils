@@ -498,6 +498,24 @@ enum Commands {
     /// Pause automation input without suspending the harness or its running work
     #[command(after_help = "Example: agentctl pause reviewer")]
     Pause(Named),
+    /// Report strict disk violations in this registry, a provable violation and a checker that couldn't answer apart; no inferred signal is collected yet. A project that doesn't declare strict_disk, or declares it false, answers from the declaration alone and needs no wrkslots; only running or starting lanes are judged, each in the project its own record names, detection creates nothing, and a checker that couldn't answer never ages into a freeze. Pausing is default off (#3334) and reaches only a recorded agent_scope; exit 1 when a violation stands, else 0
+    #[command(after_help = "Example: agentctl --registry ~/project/.agentctl strict-check")]
+    StrictCheck {
+        /// Freeze a provable violation aged past the grace period, in its recorded agent_scope alone; slotted and headless lanes hold none and refuse by name (default: off, report only)
+        #[arg(long)]
+        pause_opt_in: bool,
+        /// Seconds a provable violation may age before an opt-in freeze (default: 3600)
+        #[arg(long, default_value_t = 3600)]
+        grace_secs: i64,
+    },
+    /// Thaw an agent strict-check froze, preserving its session and queue
+    #[command(after_help = "Example: agentctl strict-resume reviewer")]
+    StrictResume(Named),
+    /// Serve the spawn trampoline socket, or ask it for a properly provisioned child (#3334)
+    #[command(
+        after_help = "Examples:\n  agentctl trampoline serve --socket ~/.local/state/agentctl/trampoline.sock --profile worker\n  agentctl trampoline spawn --socket ~/.local/state/agentctl/trampoline.sock --parent lead --child lane --profile worker --slot lane1"
+    )]
+    Trampoline(TrampolineArgs),
     /// Reset an idle headless turn-runner worker's conversation context
     #[command(after_help = "Example: agentctl reset worker")]
     Reset(Named),
@@ -549,6 +567,50 @@ struct Requests {
     json: bool,
 }
 
+#[derive(clap::Args)]
+struct TrampolineArgs {
+    #[command(subcommand)]
+    command: TrampolineCommand,
+}
+#[derive(clap::Subcommand)]
+enum TrampolineCommand {
+    /// Run the host-side validator and spawner
+    Serve {
+        /// Unix socket to serve on; its directory must be visible inside the callers' boxes
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        /// Launch profile a boxed caller may ask for; repeatable, and a profile nobody allowlisted refuses
+        #[arg(long)]
+        profile: Vec<String>,
+        /// Direct-report cap per parent; 0 turns it off (default: 8)
+        #[arg(long, default_value_t = 8)]
+        cap: usize,
+        /// Validate and audit requests without starting the child (default: off)
+        #[arg(long)]
+        dry_run: bool,
+        /// Serve one request, then exit (default: keep serving)
+        #[arg(long)]
+        once: bool,
+    },
+    /// Ask infrastructure for a properly provisioned sibling
+    Spawn {
+        /// The trampoline's Unix socket
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        /// The calling agent, proved from the peer process rather than trusted
+        #[arg(long)]
+        parent: String,
+        /// Name for the child agent
+        #[arg(long)]
+        child: String,
+        /// Allowlisted launch profile for the child
+        #[arg(long)]
+        profile: String,
+        /// Registered image slot the child gets
+        #[arg(long)]
+        slot: String,
+    },
+}
 #[derive(Args)]
 struct Named {
     /// Registered agent name (1-32 lowercase letters, digits, and hyphens)
@@ -8240,6 +8302,86 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             write_json(&report).map_err(Failure::Output)?;
             return Ok(if report["ok"] == true { 0 } else { 1 });
         }
+        Commands::Trampoline(value) => {
+            use std::io::{BufRead, Write};
+            match value.command {
+                TrampolineCommand::Serve {
+                    socket,
+                    profile,
+                    cap,
+                    dry_run,
+                    once,
+                } => {
+                    let mut global_args = vec![
+                        "--herdr-bin".to_owned(),
+                        args.herdr_bin.display().to_string(),
+                        "--tmux-bin".to_owned(),
+                        args.tmux_bin.display().to_string(),
+                    ];
+                    if let Some(backend) = &args.term_backend {
+                        global_args.extend(["--term-backend".to_owned(), backend.clone()]);
+                    }
+                    if let Some(socket_name) = &args.tmux_socket {
+                        global_args.extend(["--tmux-socket".to_owned(), socket_name.clone()]);
+                    }
+                    crate::trampoline::serve(
+                        &args.registry,
+                        &global_args,
+                        &socket,
+                        &profile,
+                        cap,
+                        dry_run,
+                        once,
+                    )?;
+                }
+                TrampolineCommand::Spawn {
+                    socket,
+                    parent,
+                    child,
+                    profile,
+                    slot,
+                } => {
+                    let mut stream = std::os::unix::net::UnixStream::connect(&socket)
+                        .map_err(|e| Failure::Agent(AgentError::Delivery(e.to_string())))?;
+                    writeln!(
+                        stream,
+                        "{}",
+                        serde_json::json!({"parent": parent, "child": child,
+                        "profile": profile, "slot": slot})
+                    )
+                    .map_err(Failure::Output)?;
+                    let mut line = String::new();
+                    std::io::BufReader::new(stream)
+                        .read_line(&mut line)
+                        .map_err(Failure::Output)?;
+                    print!("{line}");
+                    if !line.contains("\"ok\":true") && !line.contains("\"ok\": true") {
+                        return Ok(1);
+                    }
+                }
+            }
+            return Ok(0);
+        }
+        Commands::StrictResume(value) => {
+            let report = crate::strict_disk::resume(&args.registry, &value.name)?;
+            write_json(&report).map_err(Failure::Output)?;
+            return Ok(0);
+        }
+        Commands::StrictCheck {
+            pause_opt_in,
+            grace_secs,
+        } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let report = crate::strict_disk::detect(&args.registry, now, grace_secs, pause_opt_in)?;
+            let bad = report["violations"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty());
+            write_json(&report).map_err(Failure::Output)?;
+            return Ok(if bad { 1 } else { 0 });
+        }
         Commands::Health(value) => {
             if !value.blank_working {
                 return Err(Failure::Usage(
@@ -10855,6 +10997,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         | Commands::WatchAgents(_)
         | Commands::Tabs(_)
         | Commands::Health(_)
+        | Commands::StrictCheck { .. }
+        | Commands::StrictResume(_)
+        | Commands::Trampoline(_)
         | Commands::Hold(_)
         | Commands::Tail(_)
         | Commands::History(_)
@@ -14667,9 +14812,9 @@ mod tests {
             .flat_map(|tier| tier.verbs.iter().copied())
             .collect();
         // Fifty commands stayed, `adv` and clap's `help` beside them,
-        // and thirty-seven moved.
+        // and forty moved.
         assert_eq!(grouped.len(), 52, "{grouped:?}");
-        assert_eq!(moved.len(), 37, "{moved:?}");
+        assert_eq!(moved.len(), 40, "{moved:?}");
         let mut top = grouped.clone();
         top.retain(|name| *name != "adv");
         top.extend(&moved);

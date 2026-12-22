@@ -452,6 +452,83 @@ def test_register_matches_python(tmp_path: Path) -> None:
     assert _active_normalized(rust_root) == _active_normalized(oracle_root)
 
 
+def test_register_takes_only_the_exact_build_out_link(tmp_path: Path) -> None:
+    """#3333: register_write's own copy of the contents rule.
+
+    Python registration applies the shared check, so a slot that
+    strict provisioning already linked registers there; the Rust
+    copy knew only checkouts, a handoff and cargo-home. A sibling
+    target refuses in both editions first, which is what says the
+    name alone isn't doing the work.
+    """
+
+    rust_root, oracle_root = _pair(tmp_path)
+    caches: dict[Path, Path] = {}
+    for root in (rust_root, oracle_root):
+        upstream = root.parent / "upstream-repo"
+        _git(
+            upstream, "worktree", "add", "-q", "-b", "suite/work-b",
+            str(root / "worktrees" / "slot-b" / "repo"), "HEAD",
+        )
+        config_path = root / ".wrkslots.yml"
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8")
+            + f'build_cache_root: "{root.parent / "targets"}"\n',
+            encoding="utf-8",
+        )
+        config = wrkslots_cli._load_config(str(root), "node-a")
+        cache = wrkslots_cli._slot_build_cache_root(config, "slot-b")
+        assert cache is not None
+        (cache / "cargo").mkdir(parents=True)
+        (cache.parent / "slot-a" / "cargo").mkdir(parents=True)
+        caches[root] = cache
+
+    def python_register() -> tuple[int, str]:
+        return _run(
+            wrkslots_cli._cmd_register,
+            argparse.Namespace(
+                project_root=str(oracle_root), machine="node-a", slot="slot-b",
+                slot_type="agent", coordinator_authorized=True,
+                agent="agent-slot-b", task="do work", purpose="testing",
+                owner_pid=os.getpid(), coordinator_pid=os.getpid(),
+                verified_live=True, repo=["repo=../upstream-repo"], remote=[],
+                remote_url=[], task_scope_unit=None,
+                task_scope_invocation_id=None, wait_lock=0.0,
+            ),
+        )
+
+    def rust_register() -> subprocess.CompletedProcess[str]:
+        return _rust(
+            rust_root, "register", "slot-b", "--slot-type", "agent",
+            "--coordinator-authorized", "--agent", "agent-slot-b",
+            "--task", "do work", "--purpose", "testing",
+            "--owner-pid", str(os.getpid()),
+            "--coordinator-pid", str(os.getpid()), "--verified-live",
+            "--repo", "repo=../upstream-repo",
+        )
+
+    for root in (rust_root, oracle_root):
+        (root / "worktrees" / "slot-b" / "build-out").symlink_to(
+            caches[root].parent / "slot-a"
+        )
+    with pytest.raises(Exception, match="unexpected entries build-out"):
+        python_register()
+    refused = rust_register()
+    assert refused.returncode == 1, refused.stdout + refused.stderr
+    assert "unexpected entries build-out" in refused.stderr
+
+    for root in (rust_root, oracle_root):
+        link = root / "worktrees" / "slot-b" / "build-out"
+        link.unlink()
+        link.symlink_to(caches[root])
+    code, expected = python_register()
+    assert code == 0
+    result = rust_register()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout == expected
+    assert _active_normalized(rust_root) == _active_normalized(oracle_root)
+
+
 def test_register_already_active_refuses(tmp_path: Path) -> None:
     rust_root, oracle_root = _pair(tmp_path)
     with pytest.raises(Exception) as caught:

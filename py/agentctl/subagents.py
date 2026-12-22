@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import __version__, _chat_skill_links, _doctor_fixes, agent, launch_spec, registry_layout
+from agentctl import __version__, _chat_skill_links, _doctor_fixes, agent, launch_spec, registry_layout, strict_disk
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -2334,6 +2334,39 @@ def _latest_confirmed_delivery(queue: Path) -> float | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
             latest = float(value) if latest is None else max(latest, float(value))
     return latest
+
+def _agent_scope_unit(registry: Path, agent: str, token: str) -> str:
+    """Name one agent scope exactly as the other edition does."""
+    value = 0xCBF29CE484222325
+    for byte in str(registry).encode():
+        value = ((value ^ byte) * 0x100000001B3) & ((1 << 64) - 1)
+    clean = "".join(c if c.isascii() and (c.isalnum() or c == "-") else "-" for c in agent)
+    generation = "".join(c for c in token if c.isascii() and c.isalnum())[:12]
+    return f"agentctl-agent-{value:08x}-{clean}-{generation}.scope"
+
+
+def _enter_agent_scope(client: object, pane_id: str, unit: str) -> bool:
+    """Move a fresh pane shell into its own transient scope."""
+    if not hasattr(client, "process_info"):
+        return False
+    info = client.process_info(pane_id)
+    pid = info.shell_pid
+    def landed() -> bool:
+        try:
+            return f"/{unit}" in Path(f"/proc/{pid}/cgroup").read_text()
+        except OSError:
+            return False
+    if landed():
+        return True
+    run = subprocess.run(["busctl", "--user", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "1", "PIDs", "au", "1", str(pid), "0"], capture_output=True, text=True, timeout=60)
+    if run.returncode:
+        raise RuntimeError(run.stderr.strip())
+    for _ in range(100):
+        if landed():
+            return True
+        time.sleep(0.01)
+    raise RuntimeError(f"pid {pid} didn't land in {unit}")
+
 
 @dataclass
 class AgentRecord:
@@ -6625,6 +6658,10 @@ class ManagedAgents:
         _planned_conversation: str | None = None,
     ) -> dict[str, object]:
         """Resume one positively dead owned harness in a fresh tab."""
+        if not dry_run:
+            strict_disk.refuse_strict(
+                self.registry, strict_disk.record_cwd(self.registry, name), name,
+                action="revive the agent")
         from agentctl.revive import _deliver_carried, revive
         result = revive(self, name, dry_run=dry_run, expected_token=expected_token,
                         startup_timeout=startup_timeout,
@@ -6640,6 +6677,9 @@ class ManagedAgents:
         discard_queued_input: bool = False,
     ) -> dict[str, object]:
         """Restart one live agent in its own pane with its recorded session."""
+        strict_disk.refuse_strict(
+            self.registry, strict_disk.record_cwd(self.registry, name), name,
+            action="restart the agent")
         from agentctl.revive import restart
         return restart(self, name, when_idle=when_idle, wait_timeout=wait_timeout,
                        startup_timeout=startup_timeout,
@@ -6651,6 +6691,8 @@ class ManagedAgents:
         wait_timeout: float = 3600.0, startup_timeout: float = 30.0,
     ) -> dict[str, object]:
         """Restart every agent managed by `caller`, workers first."""
+        strict_disk.refuse_strict(
+            self.registry, self.registry.parent, None, action="restart the team")
         from agentctl.revive import restart_team
         return restart_team(self, caller, when_idle=when_idle, wait_timeout=wait_timeout,
                             startup_timeout=startup_timeout)
@@ -6659,6 +6701,9 @@ class ManagedAgents:
         self, *, dry_run: bool = False, startup_timeout: float = 30.0,
     ) -> dict[str, object]:
         """Plan or resume each recoverable generation, preserving failed plans."""
+        if not dry_run:
+            strict_disk.refuse_strict(
+                self.registry, self.registry.parent, None, action="revive the agents")
         from agentctl.revive import revive_all
         return revive_all(self, dry_run=dry_run, startup_timeout=startup_timeout)
 
@@ -6773,6 +6818,8 @@ class ManagedAgents:
         root = str(Path(cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
+        strict_disk.refuse_strict(
+            self.registry, Path(root), name, action="start the agent")
         if not math.isfinite(startup_timeout) or not 0 < startup_timeout <= 300:
             raise AgentDeliveryError("startup timeout must be between 0 and 300 seconds")
         if profile is not None and not _NAME.fullmatch(profile):
@@ -7158,6 +7205,14 @@ class ManagedAgents:
             record, workspace_id, environment, project_workspace
         )
         assert record.pane_id is not None
+        if slot_command is None and relay_command is None and sys.platform == "linux":
+            unit = _agent_scope_unit(self.registry, record.name, record.token)
+            try:
+                if _enter_agent_scope(self.client, record.pane_id, unit):
+                    record._unknown["agent_scope"] = unit
+                    self._save(record)
+            except Exception as exc:
+                print(f"agentctl: warning: {record.name} has no per-agent scope: {exc}; freeze pause won't apply", file=sys.stderr)
         if slot_command is not None:
             self.client.enter_slot_sandbox(
                 record.pane_id, slot_command, timeout=startup_timeout
@@ -7321,6 +7376,8 @@ class ManagedAgents:
         root = str(Path(expected_cwd).expanduser().resolve())
         if not Path(root).is_dir():
             raise AgentDeliveryError(f"cwd is not a directory: {root}")
+        strict_disk.refuse_strict(
+            self.registry, Path(root), name, action="adopt the agent")
         if session is not None and (not session or "\0" in session):
             raise AgentDeliveryError("native session id must be nonempty and contain no NUL")
         target = agent.Target(

@@ -4,6 +4,7 @@
 //! Chat and headless adapters are supplied by the optional runtime extensions.
 
 pub mod agent;
+pub(crate) mod agent_scope;
 pub mod agent_watch;
 pub mod blank_working;
 pub(crate) mod build_info;
@@ -66,6 +67,7 @@ pub(crate) mod skill_install;
 pub mod stale_composer;
 pub(crate) mod stale_draft;
 pub mod status_requests;
+pub(crate) mod strict_disk;
 pub mod stuck;
 pub mod subagents;
 pub mod submission;
@@ -79,12 +81,15 @@ pub mod team_model;
 pub mod team_shepherd;
 pub mod team_verify;
 pub mod term;
+pub(crate) mod trampoline;
 pub mod tui_prompts;
 pub mod turn_state;
 pub(crate) mod unit_cleanup;
 pub mod units;
 pub mod unknown_harness;
 pub mod work_state;
+#[allow(dead_code)] // agentctl reads documents; wrkslots owns the emitter half
+pub(crate) mod yamlconfig;
 
 /// Reference for the canonical command and its supported adapters.
 pub const USER_GUIDE: &str = include_str!("embedded_userguide.md");

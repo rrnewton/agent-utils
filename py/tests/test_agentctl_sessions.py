@@ -1188,10 +1188,10 @@ def _eden_layout(tmp_path: Path, *, make_slot: bool = True, make_mount: bool = T
     slot = project / "worktrees/slots/eden-slot"
     mount = tmp_path / "mounts/eden-slot"
     project.mkdir(parents=True, exist_ok=True)
-    (project / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
+    (project / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     if make_slot:
         slot.mkdir(parents=True)
-        (slot / ".wrkslots.yml").write_text("slot copy\n", encoding="utf-8")
+        (slot / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     if make_mount:
         mount.mkdir(parents=True)
     return _EdenLayout(project.resolve(), slot.resolve(), mount.resolve())
@@ -1398,9 +1398,9 @@ def test_discovered_slot_project_finds_the_holding_root_never_the_slot_itself(tm
     project = tmp_path / "project"
     slot = project / "worktrees/slots/s1"
     slot.mkdir(parents=True)
-    (slot / ".wrkslots.yml").write_text("slot copy\n", encoding="utf-8")
+    (slot / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     assert discovered_slot_project(slot) is None
-    (project / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
+    (project / ".wrkslots.yml").write_text("schema: 2\nworktrees_dir: worktrees\n", encoding="utf-8")
     assert discovered_slot_project(slot) == str(project.resolve())
 
 
@@ -2981,7 +2981,7 @@ def _visible_commands(root: object) -> tuple[object, list[str]]:
 def test_the_grouped_top_level_is_the_parser_exactly() -> None:
     # The tables hold names and headings and the parser holds everything
     # else, so they have to agree exactly: the top level lists 39 of the
-    # 57 registered commands plus adv, the 18 moved ones sit in the adv
+    # 60 registered commands plus adv, the 21 moved ones sit in the adv
     # table, and no command is in both places or neither. This is what
     # keeps the next command from landing in no tier.
     _commands, visible = _visible_commands(cli.parser())
@@ -2991,8 +2991,8 @@ def test_the_grouped_top_level_is_the_parser_exactly() -> None:
     assert grouped[-1] == "adv" and "adv" not in visible
     assert sorted(grouped[:-1] + moved) == sorted(visible)
     assert len(grouped) == len(set(grouped)) == 40
-    assert len(moved) == len(set(moved)) == 18
-    assert len(visible) == 57
+    assert len(moved) == len(set(moved)) == 21
+    assert len(visible) == 60
     assert not set(grouped) & set(moved)
 
 
@@ -3675,8 +3675,8 @@ def _chat_listed(text: str) -> list[str]:
 def test_the_tier_table_is_the_parsers_exactly() -> None:
     from agentctl import chat as chat_module
 
-    # The table itself, exact: a recount at this base found 57 top-level
-    # commands, 18 of which move, plus four names refused by name.
+    # The table itself, exact: 60 top-level commands, 21 of which
+    # move, plus four names refused by name.
     assert [(group.name, group.heading, group.commands, group.refused)
             for group in cli._ADV_GROUPS] == [
         ("delivery", "Delivery evidence",
@@ -3685,7 +3685,8 @@ def test_the_tier_table_is_the_parsers_exactly() -> None:
          ("anchor", "promote", "bind-session", "bind-profile"), ()),
         ("ops", "Operations",
          ("watch", "watch-agents", "tabs", "services", "install-units", "redact",
-          "kill-pid", "migrate", "migrate-layout"), ("tabs", "services")),
+          "kill-pid", "migrate", "migrate-layout", "strict-check",
+          "strict-resume", "trampoline"), ("tabs", "services")),
         ("recovery", "Recovery",
          ("restore", "restore-teams", "team", "reset", "repair"), ("team",)),
         ("chat", "Chat administration",
@@ -3953,8 +3954,8 @@ def test_prefixes_work_only_inside_adv_and_an_exact_name_wins(
 
 @pytest.mark.parametrize("group,verb,prefix", (
     ("delivery", "pacing", "pac"),
-    ("ops", "tabs", "t"),
-    ("ops", "services", "s"),
+    ("ops", "tabs", "ta"),
+    ("ops", "services", "se"),
     ("recovery", "team", "t"),
 ))
 def test_a_name_refused_by_name_refuses_identically_under_adv(
@@ -4290,3 +4291,186 @@ def test_harness_verbs_name_their_harness_or_mode_first(
         code, out, err = _run_cli(capsys, arguments)
         assert (code, out) == (2, ""), arguments
         assert "implemented only by the Rust edition" in err
+
+
+def _strict_project(tmp_path: Path, config: str = "strict_disk: true\n") -> tuple[Path, Path]:
+    project = tmp_path / "project"
+    registry = project / ".agentctl"
+    registry.mkdir(parents=True)
+    (project / ".wrkslots.yml").write_text(config, encoding="utf-8")
+    return project, registry
+
+
+def test_the_strict_declaration_is_parsed_not_scanned(tmp_path: Path) -> None:
+    from agentctl import strict_disk
+
+    project, registry = _strict_project(tmp_path)
+    # The identical table the Rust edition pins, because a spelling
+    # one edition refuses can't launch unboxed in the other. The old
+    # regular expression read the first four of these as strict and
+    # missed the escaped key entirely.
+    for config, expected in (
+        ("schema: 2\n", strict_disk.Declaration.ABSENT),
+        ("# strict_disk: true\nschema: 2\n", strict_disk.Declaration.ABSENT),
+        ('notes: "strict_disk: true"\n', strict_disk.Declaration.ABSENT),
+        ("nested:\n  strict_disk: true\n", strict_disk.Declaration.ABSENT),
+        ("", strict_disk.Declaration.ABSENT),
+        ("strict_disk: false # true\n", strict_disk.Declaration.OFF),
+        ("strict_disk: FALSE\n", strict_disk.Declaration.OFF),
+        ("strict_disk: true\n", strict_disk.Declaration.ON),
+        ("strict_disk: True # on purpose\n", strict_disk.Declaration.ON),
+        ("'strict_disk': TRUE\n", strict_disk.Declaration.ON),
+        ('"strict\\u005fdisk": true\n', strict_disk.Declaration.ON),
+        ('{"strict_disk": true}\n', strict_disk.Declaration.ON),
+    ):
+        (project / ".wrkslots.yml").write_text(config, encoding="utf-8")
+        assert strict_disk.declaration(registry, project) == (project, expected), config
+    for config in (
+        "strict_disk: yes\n",
+        'strict_disk: "true"\n',
+        "strict_disk: null\n",
+        "strict_disk: 1\n",
+        "strict_disk: true\nstrict_disk: false\n",
+        "- strict_disk\n",
+        "strict_disk: [true\n",
+    ):
+        (project / ".wrkslots.yml").write_text(config, encoding="utf-8")
+        with pytest.raises(AgentDeliveryError):
+            strict_disk.declaration(registry, project)
+    # Bytes that aren't UTF-8 refuse by name, as the Rust edition's
+    # read does, rather than escaping as a bare decode traceback.
+    (project / ".wrkslots.yml").write_bytes(b"strict_disk: true\n\xff\xfe\n")
+    with pytest.raises(AgentDeliveryError, match="isn't valid UTF-8") as caught:
+        strict_disk.declaration(registry, project)
+    assert str(project / ".wrkslots.yml") in str(caught.value)
+
+
+def test_a_slot_copy_cant_defeat_the_python_strict_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, registry = _strict_project(tmp_path)
+    slot = project / "worktrees" / "slots" / "s1"
+    slot.mkdir(parents=True)
+    sessions, _fake, calls = setup(tmp_path, monkeypatch)
+    sessions.registry = registry
+    for copy in ("schema: 2\n", "strict_disk: false\n"):
+        (slot / ".wrkslots.yml").write_text(copy, encoding="utf-8")
+        with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+            sessions.start_session(
+                "lane", cwd=str(slot), mode="headless", harness="codex")
+        with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+            sessions.start("lane", cwd=str(slot))
+    assert calls == [], "a worker ran in a strict workspace"
+    assert not (registry / "agents" / "lane").exists()
+    # The converse: a copy can't invent strict mode either.
+    from agentctl import strict_disk
+
+    (project / ".wrkslots.yml").write_text("strict_disk: false\n", encoding="utf-8")
+    (slot / ".wrkslots.yml").write_text("strict_disk: true\n", encoding="utf-8")
+    assert strict_disk.declaration(registry, slot) == (
+        project, strict_disk.Declaration.OFF)
+
+
+def test_every_python_creation_path_refuses_a_strict_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project, registry = _strict_project(tmp_path)
+    sessions, _fake, calls = setup(tmp_path, monkeypatch)
+    sessions.registry = registry
+    record = registry / "agents" / "lane"
+    record.mkdir(parents=True)
+    (record / "agent.json").write_text(
+        json.dumps({"name": "lane", "cwd": str(project)}), encoding="utf-8")
+    paths: list[Callable[[], object]] = [
+        lambda: sessions.start("new", cwd=str(project)),
+        lambda: sessions.start_session(
+            "new", cwd=str(project), mode="headless", harness="agy"),
+        lambda: sessions.adopt(
+            "new", pane_id="w1:p1", expected_workspace="project",
+            expected_cwd=str(project), harness="codex"),
+        lambda: sessions.revive("lane"),
+        lambda: sessions.revive_all(),
+        lambda: sessions.restart("lane"),
+        lambda: sessions.restart_team("lead"),
+        lambda: sessions.runtime_operation("lane", "repair"),
+        lambda: sessions.runtime_operation("lane", "migrate", backend="tmux"),
+    ]
+    for path in paths:
+        with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+            path()
+    assert calls == []
+    # The designated coordinator keeps its one named exception, and a
+    # dry-run revive still plans: neither creates a lane here, so the
+    # guard lets both through to whatever they meet next.
+    from agentctl import strict_disk
+
+    (registry / "coordinator.json").write_text('{"name": "top"}', encoding="utf-8")
+    strict_disk.refuse_strict(registry, project, "top", action="start the agent")
+    with pytest.raises(AgentDeliveryError, match="declares strict_disk"):
+        strict_disk.refuse_strict(registry, project, None, action="revive the agents")
+    # The dry runs the comment above promises, exercised rather than
+    # asserted: planning creates nothing, so both reach the ordinary
+    # record load for this malformed lane instead of the strict guard.
+    registry.chmod(0o700)
+    with pytest.raises(Exception) as dry:
+        sessions.revive("lane", dry_run=True)
+    assert "strict_disk" not in str(dry.value)
+    planned = sessions.revive_all(dry_run=True)
+    assert planned["dry_run"] is True and planned["revived"] == 0
+    assert planned["blocked"] == 1 and '"action": "blocked"' in json.dumps(planned)
+    assert "strict_disk" not in json.dumps(planned)
+    # A reset only clears a standing lane's conversation, so it isn't
+    # refused as a creation; it meets the ordinary record load instead.
+    with pytest.raises(Exception) as caught:
+        sessions.runtime_operation("lane", "reset")
+    assert "strict_disk" not in str(caught.value)
+
+
+def test_strict_commands_are_registered_and_refused_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _chdir_project(tmp_path, monkeypatch)
+    for verb in ("strict-check", "strict-resume", "trampoline"):
+        old = _run_cli(capsys, [verb])
+        assert old[0] == 2 and old[1] == ""
+        assert f"agentctl: {verb} is implemented only by the Rust edition" in old[2]
+        assert _run_cli(capsys, ["adv", "ops", verb]) == old
+        # Registered, so its help answers and the listing promises it.
+        code, text, err = _run_cli(capsys, ["adv", "ops", verb, "--help"])
+        assert (code, err) == (0, "") and "Rust edition only" in text
+        assert verb in _listed(_run_cli(capsys, ["adv", "ops"])[1])
+
+
+def test_scope_names_match_the_rust_edition_exactly() -> None:
+    from agentctl.subagents import _agent_scope_unit
+
+    # The differentials erase the scope name from both sides, so they
+    # can't prove the editions name the same scope. These vectors
+    # can: rs/agentctl/src/agent_scope.rs pins the identical table.
+    for registry, agent, token, expected in (
+        ("/work/project/.agentctl", "lane-1", "abc123",
+         "agentctl-agent-f95ea9d1047bba62-lane-1-abc123.scope"),
+        ("/wörk/pro ject/.agentctl", "la/ne_2", "t-1.2.3.4.5.6.7.8.9.0",
+         "agentctl-agent-c386b009f4094a6e-la-ne-2-t1234567890.scope"),
+        ("/a", "lane", "t1", "agentctl-agent-7d66707b49cd92d-lane-t1.scope"),
+        ("relative/.agentctl", "a", "", "agentctl-agent-8baf630805e471f6-a-.scope"),
+    ):
+        assert _agent_scope_unit(Path(registry), agent, token) == expected
+
+
+def test_the_scope_manager_call_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agentctl import subagents
+
+    seen: dict[str, object] = {}
+
+    def run(argv: list[str], **options: object) -> CompletedProcess[str]:
+        seen.update(options)
+        return CompletedProcess(argv, 1, "", "manager said no")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    client = type("Client", (), {
+        "process_info": lambda _self, _pane: type("Info", (), {"shell_pid": 424242})(),
+    })()
+    with pytest.raises(RuntimeError, match="manager said no"):
+        subagents._enter_agent_scope(client, "w1:p1", "agentctl-agent-x.scope")
+    assert seen["timeout"] == 60

@@ -6744,7 +6744,7 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
     drop(locks);
     // Contents re-check at the fenced path.
     {
-        let expected: BTreeSet<String> = current
+        let mut expected: BTreeSet<String> = current
             .get("checkouts")
             .and_then(Value::as_array)
             .map(|items| {
@@ -6754,6 +6754,15 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
                     .collect()
             })
             .unwrap_or_default();
+        // The fence moved the slot, not the cache, so the exact link
+        // still resolves to this slot's own root (#3333). It's judged
+        // at the fenced path rather than trusted from the canonical
+        // check, and only that symlink joins the expected set.
+        if slot_type == "agent"
+            && crate::finish_write::exact_build_out_link(&cfg, slot, &fenced_path)
+        {
+            expected.insert("build-out".to_string());
+        }
         if layout == "nested" {
             let actual: BTreeSet<String> = std::fs::read_dir(&fenced_path)
                 .map_err(|error| {
@@ -6854,6 +6863,12 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         write_journal(&cfg, &selected, &journal)?;
     }
     if fenced_path.exists() {
+        // The link goes first, by unlink (#3333). The writable walk
+        // above never follows symlinks, so the cache stood untouched
+        // until removal's own cleanup deletes it by identity, and a
+        // link that changed since the fenced check refuses here
+        // instead of dying recursively as a directory.
+        crate::finish_write::dispose_exact_build_out_link(&cfg, slot, &slot_type, &fenced_path)?;
         std::fs::remove_dir_all(&fenced_path).map_err(|error| {
             format!(
                 "cannot remove fenced slot directory {}: {error}",
