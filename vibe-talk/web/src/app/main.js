@@ -1282,11 +1282,11 @@ const shellNavigation = createPageNavigation({
   noteReadJump: ({ id, ms }) => console.info(`[readjump] click-to-reading-start ${Math.round(ms)}ms message=${id}`),
   nowMs: () => performance.now(),
   cardsCycle: () => cardsCycle(),
+  sideCardsUp: () => sideColumnUp() && columns.side.mode === "list",
   channelInSight: () => channelInSight(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   visibleList: () => visibleList(),
   rowOnScreen: (row) => rowOnScreen(row),
-  eachColumn: (act) => eachColumn(act),
   openReadRun: (row) => openReadRun(/** @type {any} */ (row)),
   setSearchOpen: (open) => setSearchOpen(open),
   finishPackSlide: () => finishPackSlide(),
@@ -4382,7 +4382,7 @@ const {
   paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
   drawSelection, takeRow, noteRow, currentRow, drawnRow, nearRow, rowInView, firstRowInView, selectRow, bringIntoView,
   keepSelection, inputKinds, pointerSelection,
-  drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
+  drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, onColumnFocus, selectLanded, followPageScroll,
   focusList, settleFocus, behindThreadList, inColumnGone, scrollKeys, selectionKeys,
   menuItems, stepFromKeyboard, keyContext, rowForAct, doneKeys, nextUnreadFromKeyboard, doneFromKeyboard,
   readCollapse, readCollapseFromKeyboard, foldKeys, foldForRead, foldOneFromKeyboard, rowKeys,
@@ -5432,10 +5432,15 @@ const transcriptsView = createTranscriptsView({
     closeTranscripts();
     openThread(String(message.thread.id));
   },
-  every: (ms, fn) => {
-    const timer = setInterval(fn, ms);
-    return () => clearInterval(timer);
-  },
+  // The day's follow, as the freeze watch's heartbeat is given below: a shell
+  // with no interval timer gets a day that doesn't follow itself, not a day
+  // that can't open (`#3359`).
+  every: typeof setInterval === "function" && typeof clearInterval === "function"
+    ? (ms, fn) => {
+      const timer = setInterval(fn, ms);
+      return () => clearInterval(timer);
+    }
+    : undefined,
   notePlace: (place) => {
     transcriptPlace = place;
     saveUiState();
@@ -8088,6 +8093,7 @@ const litCardsOwner = createLitCards({
   selectionView: () => selection().view,
   pinsOnly: () => pinsView().only,
   paneFor: (target) => paneFor(/** @type {any} */ (target)),
+  inSide: () => columnWork.side(),
   nodeWithin: (root, node) => nodeWithin(root, node),
   keyRow: (target) => keyContext(/** @type {any} */ (target)).row,
   rowInView: (pane, row) => rowInView(/** @type {any} */ (pane), row),
@@ -10100,6 +10106,7 @@ application.track(mountKeyListeners({
   keyPanes: () => KEY_PANES,
   noteClickedRow: (pane, node) => noteClickedRow(pane, node),
   onPaneFocus: (pane, event) => onPaneFocus(pane, event),
+  onColumnFocus: (event) => onColumnFocus(event),
   onPointerMove: (event) => onPointerMove(event),
   onPointerDown: (event) => onPointerDown(event),
   mountKeyTooltip: () => mountKeyTooltip(),

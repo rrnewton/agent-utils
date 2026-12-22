@@ -56,6 +56,8 @@ export interface PointerSelectionDependencies<Pane extends PointedPane, Column, 
   keyPanes(): readonly Pane[];
   /** The list's pane `node` is in, or null. */
   paneFor(node: unknown): Pane | null;
+  /** The reachable pane `node` itself stands in — scroller, heading, chips or reply — or null (`#3359`). */
+  paneOf(node: unknown): Pane | null;
   /** The channel's list, and the right column's. */
   channelPane(): Pane;
   sidePane(): Pane;
@@ -156,6 +158,15 @@ export interface PointerSelection<Pane> {
    */
   onPaneFocus(pane: Pane, event: { readonly target?: unknown } | null | undefined): void;
   /**
+   * The focus arrived anywhere on the page (`#3359`): where it lands in a column — the
+   * right column's heading or a chip over either foot, which stand outside the scrollers
+   * `onPaneFocus` listens on — that column is the one in use, so a focus lost from there
+   * and a key from the body go back to the column the reader was actually in. A scroller's
+   * own focus is already `onPaneFocus`'s by the time this hears it bubble past, and
+   * claiming the same column again does nothing.
+   */
+  onColumnFocus(event: { readonly target?: unknown } | null | undefined): void;
+  /**
    * A jump landed on `row` (`revealRow`): it becomes the selection, drawn and with the focus as a
    * mouse's would be, or silently after a tap. Not a row of the list on screen (the Pinned filter's
    * stands in front of the channel's): nothing.
@@ -216,6 +227,13 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
     } catch (_error) {
       return true;
     }
+  }
+
+  /** `pane` is the one in use, its selection the one lit (`#3359`). */
+  function claim(pane: Pane | null): void {
+    if (!pane || deps.lastPane() === pane) return;
+    deps.takeLastPane(pane);
+    deps.drawSelection();
   }
 
   function focusFollowsSelection(): boolean {
@@ -321,20 +339,14 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       else if (kind) kinds.touch();
       const target = event && event.target;
       if (deps.screen() !== "main" || !target) return;
-      // `#3359`: a press in a column is the reader standing there, even on something that
-      // takes no focus. A day's chunks are exactly that, so without this a reader who clicked
-      // back into Transcripts after the right thread still had that thread in use, and a live
-      // redraw handed it the focus the click had just dropped on the body.
-      if (deps.transcriptsOpen()) {
-        const stood = deps.keyPanes().find((each) =>
-          (each === deps.channelPane() || !(deps.threadListOnScreen() && !deps.threadListInSight())) &&
-          (nodeWithin(each.scroller(), target) ||
-            nodeWithin(deps.leftById(each === deps.sidePane() ? "side-tools" : "scroll-tools"), target)));
-        if (stood && deps.lastPane() !== stood) {
-          deps.takeLastPane(stood);
-          deps.drawSelection();
-        }
-      }
+      // `#3359`: a press in a column is the reader standing there, even on something
+      // that takes no focus — a day's chunks, the right column's heading, the room over
+      // a foot. Without this a reader who clicked back into Transcripts after the right
+      // thread still had that thread in use, and a reader who pressed the heading beside
+      // a day still had Transcripts in use, so the next key from the body went to the
+      // column they'd just left either way. `paneOf` says what a column is made of, and
+      // a column the keys can't reach claims nothing.
+      claim(deps.paneOf(target));
       const pane = deps.keyPanes().find((each) => { const list = each.list(); return list !== null && nodeWithin(list, target); });
       if (pane) {
         deps.notePointerAct(pane);
@@ -364,10 +376,11 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       } else if (row && !(same && mark && mark.drawn && pane.row === row)) {
         deps.takeRow(pane, row, false);
       }
-      if (deps.lastPane() !== pane && (pane.list() !== null || (deps.transcriptsOpen() && pane === deps.channelPane()))) {
-        deps.takeLastPane(pane);
-        deps.drawSelection();
-      }
+      if (pane.list() !== null || (deps.transcriptsOpen() && pane === deps.channelPane())) claim(pane);
+    },
+    onColumnFocus(event) {
+      if (deps.screen() !== "main") return;
+      claim(deps.paneOf(event && event.target));
     },
     selectLanded(row) {
       const pane = deps.inSide() ? deps.sidePane() : deps.channelPane();

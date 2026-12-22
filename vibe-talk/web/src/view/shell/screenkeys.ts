@@ -51,8 +51,11 @@ export interface ScreenKeysDependencies<Pane> {
   /** Whether the channel's view is on screen. */
   channelOnScreen(): boolean;
   /**
-   * Whether a list the one search bar filters is in sight for the keys (`#3359`): the channel
-   * in the column they're in, or the thread list, whose cards the bar marks from Settings too.
+   * Whether a list the one search bar filters is in sight for the keys, by the layout
+   * (`#3359`): on the main screen the channel in the column dispatch put the key in,
+   * and off it — where the reader stands in no column — any list that will be in
+   * sight when Settings or Help closes. Asking the thread list whether it was on a
+   * screen Settings hadn't returned to yet covered neither.
    */
   searchInSight(): boolean;
   /** The view the channel's list shows ("thread" in a thread). */
@@ -160,9 +163,10 @@ export interface ScreenKeys {
    * popover, the prompts tray, or a details sheet closes; then the search; then a message box with text
    * in it is left, the draft kept and the focus back on the list (question 4), while an empty one goes
    * Back at once, there being nothing to keep; a picker on the bar is left for the list, whatever it
-   * holds (`isBarPicker`); then a highlighted thread card on screen is put out (`#277
-   * thread-card-focus`); then a thread selected in All by its strip is let go (`#299 all-thread-strip`);
-   * then the linked message's mark on screen is put out (`#890 voice-page-linked-highlight`); then Back: out of Settings, Help or Reply, out of the thread list to what it
+   * holds (`isBarPicker`); then a highlighted thread card of the keys' own column is put out (`#277
+   * thread-card-focus`); then a thread selected in All by its strip is let go, in All's column (`#299
+   * all-thread-strip`); then the linked message's mark in that column is put out (`#890
+   * voice-page-linked-highlight`); then Back: out of Settings, Help or Reply, out of the thread list to what it
    * was chosen from, or out of a thread — to the thread list, for one opened from it (`#281 view-keys`).
    * With none of those it does nothing: in particular it marks nothing read, which is the proposal's
    * answer to the clients whose Escape does.
@@ -177,7 +181,9 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     // `#3359`: one bar filters both columns, so / from the right thread beside Transcripts
     // searches what the reader can see there, while / from Transcripts itself does nothing.
     // Asked before Settings is left, since a chord that finds no visible list shouldn't close
-    // Settings on its way to nothing. The call's view keeps its own search, as before.
+    // Settings on its way to nothing — and off the main screen any list that will be in
+    // sight on return counts, so a plain list and a right thread both answer. The call's
+    // view keeps its own search, as before.
     if (screens.view() === "discord" && !deps.searchInSight()) return false;
     if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
     if (screens.screen() !== "main") return false;

@@ -3200,7 +3200,7 @@ test("`#298 thread-card-header` x `#284 redraw-keeps-pane`: a click on a card's 
     find: "    if (deps.sideShowing()) deps.focusList(deps.sidePane());\n", replace: "" }]));
   assert.equal(stayed.closed, false, "the negative control closed the thread anyway, so the check above proves nothing");
   const heading = await run(await brokenModule([{ file: "src/view/shell/keyselection.ts",
-    find: "      if (pane === side && node && nodeWithin(deps.leftById(\"side-heading\"), node)) return pane;\n", replace: "" }]));
+    find: "      if (pane === side && nodeWithin(deps.leftById(\"side-heading\"), node)) return pane;\n", replace: "" }]));
   assert.equal(heading.fromCard, false, "the negative control closed the thread from its card anyway, so the check above proves nothing");
 });
 

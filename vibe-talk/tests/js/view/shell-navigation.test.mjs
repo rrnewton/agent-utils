@@ -91,10 +91,11 @@ function makeNavigation(state) {
       putOutLinkedMark: () => { state.mark = null; calls.push(["markOut"]); },
     } : {}),
     cardsCycle: () => state.cardsCycle === true,
+    sideCardsUp: () => state.sideCards === true,
     channelInSight: () => state.column === "side" ? state.sideInSight !== false : state.transcripts !== true && state.layout !== "list",
     rowShown: () => true, visibleList: () => state.visibleList ?? { children: state.listRows ?? [] },
     rowOnScreen: () => true,
-    eachColumn: (act) => { for (const column of state.columns ?? ["main"]) { const held = state.column; state.column = column; try { act(); } finally { state.column = held; } } }, openReadRun: () => {}, setSearchOpen: () => {},
+    openReadRun: () => {}, setSearchOpen: () => {},
     finishPackSlide: () => {}, headOfList: () => 0, renderScrollTools: () => {},
     revealRow: (_row, center) => { (state.reveals ??= []).push(center); },
     toPosition: (area, top) => { area.scrollTop = top; },
@@ -752,10 +753,10 @@ test("`#2080`: a jump short of loaded history offers Load older as its next step
     "a further-back jump did not name its reason");
 });
 
-test("`#3359 shell navigation`: a linked row is in sight by its own column, so covered cards don't take Escape and cards beside Transcripts do", () => {
+test("`#3359 shell navigation`: a linked row answers only its own column's Escape, covered cards don't take it, and cards beside Transcripts do", () => {
   const state = freshState();
   state.transcripts = true;
-  state.cardsCycle = true;
+  state.sideCards = true;
   const { nav, elements } = makeNavigation(state);
   // The factory asks for these by id, so the test holds the same elements it does.
   nav.linkedRowShown({ parentNode: null });
@@ -763,19 +764,32 @@ test("`#3359 shell navigation`: a linked row is in sight by its own column, so c
   assert.ok(cards, "fixture: the navigation never asked for the cards");
   elements.set("side-scroll", { getBoundingClientRect: () => ({ top: 0, bottom: 600 }) });
   const card = { parentNode: cards, getBoundingClientRect: () => ({ top: 40, bottom: 120 }) };
-  // Two columns: no thread list is laid out, and the cards are the reader's all the same.
+  // Two columns: no thread list is laid out and the cards don't cycle, and the cards
+  // are the reader's all the same — but only from their own column, since Escape in
+  // the day beside them has the index to go back to.
   state.layout = "two";
   state.sideInSight = true;
+  state.column = "side";
   assert.equal(nav.linkedRowShown(card), true, "a linked card beside Transcripts wasn't in sight");
+  state.column = "main";
+  assert.equal(nav.linkedRowShown(card), false, "a linked card beside a day swallowed the day's Escape");
   // The list layout covered whole: the same box measures, and nobody can see it.
   state.layout = "list";
   state.sideInSight = false;
+  state.column = "side";
   assert.equal(nav.linkedRowShown(card), false, "a linked card behind Transcripts took Escape");
-  // A plain row in the hidden left log is the same case without any cards.
+  // A plain row is its column's list, and no other: under Transcripts it answers
+  // nobody, in sight it answers the left column, and the right thread's Escape
+  // doesn't reach back into it.
   state.layout = "one";
   state.visibleList = { children: [] };
   const row = { parentNode: state.visibleList };
+  state.column = "main";
   assert.equal(nav.linkedRowShown(row), false, "a linked row under Transcripts took Escape");
   state.transcripts = false;
   assert.equal(nav.linkedRowShown(row), true, "the linked row wasn't in sight once the view went");
+  state.layout = "two";
+  state.column = "side";
+  state.visibleList = { children: [] };
+  assert.equal(nav.linkedRowShown(row), false, "the right column's Escape put out the left column's mark");
 });
