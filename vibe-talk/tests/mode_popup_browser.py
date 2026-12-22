@@ -15,6 +15,9 @@ The owner's priority-0 ask, measured rather than assumed, on a phone
   has no timer on it;
   a short window caps the panel and scrolls it instead of clipping the
   top rows, with Home, End and the wrapping arrows landing in sight;
+  an open day is a level of its own, so Back, Escape and the place key find
+  the index first, and Transcripts over the thread list is painted over the
+  cards rather than merely unhidden behind them;
   `scripts/screenshots.py`'s settle puts the Fetch menu
   away in Documents and the popup away over Discuss, which stays up;
   Transcripts is entered and left through the popup, Ctrl+7 goes there
@@ -129,6 +132,11 @@ class State(TypedDict):
     channel: Box
     discuss: bool
     fetchMenu: bool
+    layout: str | None
+    picker: str
+    day: bool
+    shown: dict[str, bool]
+    history: dict[str, object] | None
     button: Box
     rows: list[Row]
     focus: str | None
@@ -150,6 +158,15 @@ STATE_JS = """() => {
       scrollTop: popup.scrollTop, scrollHeight: popup.scrollHeight, clientHeight: popup.clientHeight},
     channel: box(document.getElementById('discord-channel')),
     discuss: !document.getElementById('discuss-panel').hidden,
+    layout: document.getElementById('screen-main').getAttribute('data-columns'),
+    picker: document.getElementById('thread-select').value,
+    day: !document.getElementById('transcripts-day').hidden,
+    // Painted, not merely unhidden: the thread list keeps the left column
+    // laid out behind it with `visibility: hidden`, so `hidden` alone would
+    // call an invisible Transcripts open.
+    shown: Object.fromEntries(['transcripts-view', 'side-column', 'scroll-area'].map((id) =>
+      [id, document.getElementById(id).checkVisibility({checkVisibilityCSS: true})])),
+    history: (history.state && history.state.vibeTalkBack) || null,
     fetchMenu: !document.getElementById('docs-fetch-menu').hidden,
     button: box(button),
     rows: [...popup.children].map((row) => ({
@@ -305,8 +322,18 @@ def walk_through(walk: Walk, url: str) -> None:
     walk.check(walk.state()["mode"] == "discord", "Back changed the mode instead of closing the list")
     # Tab leaves the menu for real, from the disabled row a tap landed on as much as
     # from a choosable one: it closes choosing nothing, and the browser's own Tab
-    # moves on from the button the menu stood on, so the focus is on neither a row
-    # nor the button itself. Space on a row chooses it, as Enter does.
+    # moves on from the button the menu stood on. Where an ordinary Tab from the
+    # button lands is measured first, in this same browser at this same size —
+    # the speaker on a phone, the read speed on a desk — because "neither a row
+    # nor the button" would also pass the body, which is the focus dropped rather
+    # than moved. Space on a row chooses it, as Enter does.
+    page.evaluate("() => document.getElementById('view-switch').focus()")
+    page.keyboard.press("Tab")
+    walk.settled()
+    onward = walk.state()["focus"]
+    walk.check(onward not in (None, "BODY", "HTML", "view-switch",
+                              "voice", "discord", "docs", "transcripts", "shell"),
+               f"fixture: an ordinary Tab from the button landed on {onward}")
     now = walk.open_popup()
     walk.tap_box(now["rows"][4])
     walk.check(walk.state()["focus"] == "shell", "fixture: the tap didn't focus Shell for Tab")
@@ -315,8 +342,9 @@ def walk_through(walk: Walk, url: str) -> None:
     now = walk.state()
     walk.check(now["popup"] is None and now["mode"] == "discord",
                f"Tab left {now}, or changed the mode")
-    walk.check(now["focus"] not in ("view-switch", "voice", "discord", "docs", "transcripts", "shell"),
-               f"Tab didn't move the focus on from the button: {now['focus']}")
+    walk.check(now["focus"] == onward,
+               f"Tab from the menu landed on {now['focus']}, not where the browser's own Tab "
+               f"from the button lands ({onward})")
     walk.open_popup()
     page.keyboard.press("ArrowUp")
     walk.check(walk.state()["focus"] == "voice", "the arrow didn't land on Voice for Space")
@@ -355,6 +383,33 @@ def walk_through(walk: Walk, url: str) -> None:
     widths["Transcripts"] = now["button"]["width"]
     walk.check(abs(now["channel"]["width"] - channel_width) <= 1,
                f"Transcripts squeezed the channel name: {channel_width} to {now['channel']['width']}")
+    # An open day is one level more, as each open document is: Back, Escape and
+    # the place key each find the index first, and only the next one leaves
+    # Transcripts. The history entry itself says so, not just what's painted.
+    def open_day() -> None:
+        walk.press("#transcripts-list .transcript-row")
+        walk.until("() => !document.getElementById('transcripts-day').hidden "
+                   "&& document.querySelectorAll('#transcripts-log .transcript-chunk').length > 0 "
+                   "&& history.state?.vibeTalkBack?.tag === 'transcript-day'",
+                   "the day didn't open as a history level of its own")
+
+    def at_index(why: str) -> None:
+        walk.until("() => document.getElementById('transcripts-day').hidden "
+                   "&& history.state?.vibeTalkBack?.tag === 'transcripts'", why)
+        now = walk.state()
+        walk.check(now["transcripts"] and not now["day"] and now["mode"] == "transcripts",
+                   f"{why}: {now}")
+
+    open_day()
+    walk.shot("2-transcript-day")
+    page.evaluate("() => history.back()")
+    at_index("Back from a day skipped the index")
+    open_day()
+    page.keyboard.press("Escape")
+    at_index("Escape from a day skipped the index")
+    open_day()
+    page.keyboard.press("Control+BracketLeft")
+    at_index("the place key from a day skipped the index")
     # Back from Transcripts is its own level, before the channel under it.
     page.evaluate("() => history.back()")
     walk.until("() => document.getElementById('transcripts-view').hidden",
@@ -365,15 +420,52 @@ def walk_through(walk: Walk, url: str) -> None:
     browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
     walk.until("() => !document.getElementById('transcripts-view').hidden",
                "Transcripts didn't reopen after its Back")
-    walk.shot("2-transcripts")
+    walk.shot("3-transcripts")
     now = walk.open_popup()
     walk.check([row["view"] for row in now["rows"] if row["checked"] == "true"] == ["transcripts"],
                f"the list does not check Transcripts while it's up: {now['rows']}")
-    walk.shot("3-popup-transcripts")
+    walk.shot("4-popup-transcripts")
     walk.press("#mode-popup [data-view='discord']")
     walk.until("() => document.getElementById('transcripts-view').hidden", "choosing Channel kept Transcripts up")
     now = walk.state()
     walk.check(now["mode"] == "discord" and now["pane"] == "pane-discord", f"leaving Transcripts left {now}")
+
+    # Over the thread list, painted rather than merely unhidden. The list keeps
+    # the left column laid out behind it out of sight, so Transcripts has to
+    # cover the cards the way the list covers the channel; before it did, the
+    # button said Transcripts over a screen still showing the list. Escape
+    # takes the view on screen, and Back finds the list where it was.
+    page.keyboard.press("Control+3")
+    walk.until("() => document.getElementById('screen-main').getAttribute('data-columns') === 'list' "
+               "&& document.getElementById('side-column').checkVisibility({checkVisibilityCSS: true})",
+               "Ctrl+3 didn't show the thread list")
+    browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
+    walk.until("() => history.state?.vibeTalkBack?.tag === 'transcripts'",
+               "Transcripts over the list took no history level")
+    now = walk.state()
+    walk.check(now["layout"] == "list" and now["shown"]["transcripts-view"]
+               and not now["shown"]["side-column"],
+               f"Transcripts isn't painted over the thread list: {now}")
+    walk.shot("5-transcripts-over-list")
+    page.keyboard.press("Escape")
+    walk.until("() => document.getElementById('transcripts-view').hidden "
+               "&& history.state?.vibeTalkBack?.tag === 'list'",
+               "Escape didn't leave Transcripts for the list")
+    now = walk.state()
+    walk.check(now["layout"] == "list" and now["shown"]["side-column"]
+               and now["picker"] == "threads" and now["mode"] == "discord",
+               f"Escape didn't find the thread list still there: {now}")
+    browser_waits.choose_mode(page, "transcripts", touch=walk.touch)
+    walk.until("() => history.state?.vibeTalkBack?.tag === 'transcripts'",
+               "Transcripts didn't reopen over the list")
+    page.evaluate("() => history.back()")
+    walk.until("() => document.getElementById('transcripts-view').hidden "
+               "&& history.state?.vibeTalkBack?.tag === 'list'",
+               "Back closed the thread list under Transcripts")
+    walk.check(walk.state()["shown"]["side-column"], "Back didn't repaint the thread list")
+    page.evaluate("() => history.back()")
+    walk.until("() => document.getElementById('screen-main').getAttribute('data-columns') === null",
+               "the next Back didn't leave the thread list")
 
     # The chords, from the keys: Ctrl+7 there, Ctrl+2 out (with the list open, which the
     # chord dismisses first), then Documents and the call as they always were.
@@ -397,7 +489,7 @@ def walk_through(walk: Walk, url: str) -> None:
     now = walk.open_popup()
     walk.check([row["view"] for row in now["rows"] if row["checked"] == "true"] == ["voice"],
                f"the list does not check Voice: {now['rows']}")
-    walk.shot("4-popup-voice")
+    walk.shot("6-popup-voice")
     page.keyboard.press("Escape")
     walk.settled()
 
@@ -569,18 +661,21 @@ def settle_walk(walk: Walk) -> None:
 def write_build_stamp(folder: Path, web_root: Path) -> None:
     """BUILD.txt, in run.sh's format: the commit, and the page build the shots show."""
     def git(*argv: str) -> str:
-        return subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), *argv],
-                              capture_output=True, text=True, check=False).stdout.strip() or "unknown"
+        done = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), *argv],
+                              capture_output=True, text=True, check=False)
+        # An empty answer from a git that failed isn't an empty status: the
+        # stamp would call the screenshots clean on no evidence at all.
+        return done.stdout.strip() if done.returncode == 0 else "unknown"
 
     manifest = web_root / "assets.json"
     assets = json.loads(manifest.read_text(encoding="utf-8")) if manifest.is_file() else {}
     dirty = git("status", "--porcelain")
     (folder / "BUILD.txt").write_text(
-        f"commit {git('rev-parse', 'HEAD')}\n"
-        f"commit-date {git('log', '-1', '--format=%cI', 'HEAD')}\n"
+        f"commit {git('rev-parse', 'HEAD') or 'unknown'}\n"
+        f"commit-date {git('log', '-1', '--format=%cI', 'HEAD') or 'unknown'}\n"
         f"page-build {assets.get('page_build', 'unknown') if isinstance(assets, dict) else 'unknown'}\n"
         f"assets.json sha256 {hashlib.sha256(manifest.read_bytes()).hexdigest() if manifest.is_file() else 'unknown'}\n"
-        f"working-tree {'dirty' if dirty != 'unknown' and dirty else 'clean'}\n",
+        f"working-tree {'unknown' if dirty == 'unknown' else 'dirty' if dirty else 'clean'}\n",
         encoding="utf-8",
     )
 
@@ -642,7 +737,8 @@ def main() -> int:
                     else:
                         walk_through(walk, url)
                         report.append(f"{name} {width}x{height}: a press changed nothing, 44px checked rows "
-                                      "above the button, five dismissals, Space, Transcripts in and out, chords and ?v=docs")
+                                      "above the button, five dismissals, Space, a day and the thread list under "
+                                      "Transcripts, chords and ?v=docs")
                     check(not errors, f"{name}: the page threw: {errors}")
                     context.close()
             finally:

@@ -63,10 +63,19 @@ place, so a half-wired link would be overwritten by the next sync.
 That link wants its own change through visits and places.
 
 Transcripts is a history level over the channel's place as well, because
-a top-level mode can't be something Back looks through. One gesture,
-Escape, or the place key leaves Transcripts and finds the thread, list or
-reply it opened over still there; forward doesn't walk the channel
-underneath it. The button is one box in every mode on a phone too, with
+a top-level mode can't be something Back looks through. The browser's Back
+or the place key leaves Transcripts and finds the thread, list or reply it
+opened over still there, and forward doesn't walk the channel underneath
+it. Escape keeps its deliberate order first — an open menu, then the search,
+then the box or picker holding the keys — and only then takes that same
+level, in the column holding the keys: while two columns are up, Escape on
+the right does that column's Back and leaves Transcripts on the left
+standing. An open day is one level more, as each open document is, so Back,
+Escape and the place key find the index before they leave the view. Over
+the thread list the view covers the cards the way the list covers the
+channel, since the list otherwise kept the left column laid out behind it
+out of sight and the button named a view nobody could see. The button
+is one box in every mode on a phone too, with
 the bar's spacing paying for the longest word rather than the channel
 name, and a short window caps the popup and scrolls it instead of
 clipping the top rows.
@@ -98,7 +107,9 @@ toggle semantics were rewritten to the popup contract instead.
   second press, Escape, Back and Tab each leave the mode alone. Space on
   a row chooses it, the disabled Shell row still navigates, a short
   window scrolls the panel, and Back over a thread closes the popup and
-  then Transcripts before the thread.
+  then Transcripts before the thread. Back over the thread list finds
+  the list still there, an open day goes back to its index first, and
+  Escape in the right column of two does that column's Back.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

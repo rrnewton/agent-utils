@@ -2275,6 +2275,20 @@ li.discord-message[data-root-continuation] .thread-replies {
   visibility: hidden;
 }
 
+/* `#3359 vibe-talk-mode-popup`. Transcripts is a level over the thread list, so
+ * it covers the list the way the list covers the channel: the left column the
+ * view lives in comes back into sight whole, the cards stay laid out behind it,
+ * and closing the view finds the list where the reader left it. Without this
+ * the button said Transcripts over a screen still showing the cards. */
+#screen-main[data-columns="list"][data-transcripts] > #scroll-area,
+#screen-main[data-columns="list"][data-transcripts] > #scroll-tools {
+  visibility: visible;
+}
+
+#screen-main[data-columns="list"][data-transcripts] > #side-column {
+  visibility: hidden;
+}
+
 #screen-main[data-columns="list"] > #width-grip,
 #screen-main[data-columns="list"] #labels-button,
 #screen-main[data-columns="list"] #labels-panel,

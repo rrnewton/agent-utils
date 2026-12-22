@@ -3593,6 +3593,78 @@ test("`#3359 vibe-talk-mode-popup`: Back over a thread closes the popup, then Tr
     "leaving through the picker left the button saying Transcripts");
 });
 
+test("`#3359 vibe-talk-mode-popup` x `#277`: Escape in the right column does that column's Back, and Back over the thread list finds the list still there", async () => {
+  // Two columns stay up while Transcripts is open on the left, so the right
+  // column's Escape is still its X — from its list and from its empty box
+  // alike — and never the view the reader isn't looking at.
+  const page = await backPage();
+  await twoColumns(page);
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the right column holds no thread");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "side" });
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false, "Transcripts didn't open beside the thread");
+  assert.equal(layoutOf(page), "two", "Transcripts took two columns away");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "Transcripts changed the right column's thread");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "transcripts" });
+  await press(page, page.el("side-scroll"), "Escape");
+  await page.settle();
+  assert.ok(cardsUp(page), "Escape in the right column didn't close its thread");
+  assert.equal(page.el("transcripts-view").hidden, false,
+    "Escape in the right column closed Transcripts on the left");
+  // The thread again, and Escape from its empty box: the same column's Back.
+  await openerOf(page.el("side-cards").children.find((li) => li.hasAttribute("data-card"))).click();
+  await page.settle();
+  assert.equal(cardsUp(page), false, "fixture: the card didn't reopen a thread on the right");
+  page.el("side-compose-text").value = "";
+  await press(page, page.el("side-compose-text"), "Escape");
+  await page.settle();
+  assert.ok(cardsUp(page), "Escape in the right column's empty box didn't close its thread");
+  assert.equal(page.el("transcripts-view").hidden, false,
+    "Escape in the right column's empty box closed Transcripts");
+  // The browser's Back has no column, so it still takes the top level from
+  // wherever the keys are; the cards are what's under it here.
+  if (page.history.asked.length > 0) await page.traverse();
+  await page.browserBack();
+  assert.equal(page.el("transcripts-view").hidden, true, "Back left Transcripts up in two columns");
+  assert.equal(layoutOf(page), "two", "Back left two columns with Transcripts");
+  assert.ok(cardsUp(page), "Back changed the right column under Transcripts");
+
+  // The thread list, not just a thread: Transcripts is one entry over the
+  // list, the first gesture finds the list still there, and only the next
+  // leaves it. Escape takes the same top, since the view covers the cards.
+  const list = await backPage();
+  await press(list, list.el("scroll-area"), "3", { ctrlKey: true });
+  await list.settle();
+  assert.equal(layoutOf(list), "list", "fixture: Ctrl+3 did not show the thread list");
+  assert.deepStrictEqual(backFacts(list), { depth: 1, tag: "list" });
+  await chooseMode(list, "transcripts");
+  await list.settle();
+  assert.equal(list.el("transcripts-view").hidden, false, "Transcripts didn't open over the list");
+  assert.equal(layoutOf(list), "list", "Transcripts took the thread list's place away");
+  assert.deepStrictEqual(backFacts(list), { depth: 2, tag: "transcripts" },
+    "Transcripts over the thread list is not a history level");
+  await press(list, list.el("side-scroll"), "Escape");
+  await list.settle();
+  assert.equal(list.el("transcripts-view").hidden, true, "Escape left Transcripts covering the list");
+  assert.equal(layoutOf(list), "list", "Escape left the thread list under Transcripts");
+  assert.equal(list.el("thread-select").value, "threads", "the picker didn't come back to the list");
+  if (list.history.asked.length > 0) await list.traverse();
+  assert.deepStrictEqual(backFacts(list), { depth: 1, tag: "list" });
+  await chooseMode(list, "transcripts");
+  await list.settle();
+  await list.browserBack();
+  assert.equal(list.el("transcripts-view").hidden, true, "Back left Transcripts up over the list");
+  assert.equal(layoutOf(list), "list", "Back closed the thread list underneath");
+  assert.deepStrictEqual(backFacts(list), { depth: 1, tag: "list" });
+  await list.browserBack();
+  assert.equal(layoutOf(list), null, "the next Back didn't leave the thread list");
+  assert.equal(list.el("thread-select").value, "flat");
+  assert.deepStrictEqual(backFacts(list), { depth: 0, tag: "top" });
+});
+
 /** The thread list, a thread opened from its first card, and the gesture three times, on `script`. */
 async function listThreadWalk(script = SCRIPT) {
   const page = await backPage({ script });

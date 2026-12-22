@@ -949,7 +949,7 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   const log = [];
   let screen = "main";
   let helpReturn = "main";
-  const state = { search: false, docked: false, keysHere: true, threadList: false, channel: true, view: "all", cards: false,
+  const state = { search: false, docked: false, keysHere: true, side: false, transcripts: false, day: false, threadList: false, channel: true, view: "all", cards: false,
     menus: [], rowMenu: false, litCard: false, allFocus: false, composer: null, place: { pane: null, row: null } };
   const field = { focus: () => log.push("field focus"), select: () => log.push("field select") };
   const keys = createScreenKeys({
@@ -966,6 +966,7 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
     closeRowMenuOnEscape: () => state.rowMenu,
     replyDocked: () => state.docked,
     replyKeysHere: () => state.keysHere,
+    inSide: () => state.side,
     closeReply: () => log.push("reply closed"),
     threadListOnScreen: () => state.threadList,
     threadListBack: () => log.push("thread list back"),
@@ -973,6 +974,10 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
     selectionView: () => state.view,
     sideShowsCards: () => state.cards,
     leaveThread: () => log.push("thread left"),
+    transcriptsOpen: () => state.transcripts,
+    closeTranscripts: () => { log.push("transcripts closed"); state.transcripts = false; },
+    transcriptDayOpen: () => state.day,
+    closeTranscriptDay: () => { log.push("day closed"); state.day = false; },
     keyContext: () => state.place,
     selectRow: (_pane, row, bring) => log.push(`select ${row.id} ${bring}`),
     settleFocus: () => log.push("focus settled"),
@@ -1097,6 +1102,36 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.linked = true;
   assert.deepStrictEqual(run(() => keys.onEscape({}, target)), [true], "Escape left the linked message's mark on screen");
   state.linked = false;
+  // `#3359` x `#277`: Transcripts lives in the left pane, so while two columns are
+  // up Escape in the right one does that column's Back — its reply, then its
+  // thread — and leaves the day on the left standing. Over the thread list the
+  // view covers the cards whole, so Escape takes the day to its index and then
+  // the view, whichever column held the keys; the left column does the same.
+  state.side = true;
+  state.transcripts = true;
+  state.day = true;
+  state.docked = true;
+  state.keysHere = true;
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "reply closed"],
+    "Escape in the right column closed Transcripts instead of that column's reply");
+  state.docked = false;
+  state.view = "thread";
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "thread left"],
+    "Escape in the right column closed Transcripts instead of that column's thread");
+  assert.equal(state.day, true, "the right column's Back took the day on the left");
+  state.threadList = true;
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "day closed", "focus settled"],
+    "Escape over the thread list left the list under an open day");
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "transcripts closed", "focus settled"],
+    "Escape over the thread list did not then leave Transcripts");
+  state.side = false;
+  state.threadList = false;
+  state.transcripts = true;
+  state.day = true;
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "day closed", "focus settled"],
+    "Escape in the left column skipped the index");
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "transcripts closed", "focus settled"]);
+  state.view = "all";
   assert.deepStrictEqual(run(() => keys.onEscape({}, target)), [false], "Escape with nothing to do did something");
 });
 
