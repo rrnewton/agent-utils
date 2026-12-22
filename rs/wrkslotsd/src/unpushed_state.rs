@@ -38,7 +38,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         .env_clear();
     for (key, value) in crate::config_validate::caller_env() {
-        if !key.starts_with("GIT_") {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -76,7 +76,7 @@ fn git_check(repo: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         .args(args)
         .env_clear();
     for (key, value) in crate::config_validate::caller_env() {
-        if !key.starts_with("GIT_") {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }

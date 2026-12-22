@@ -44,7 +44,7 @@ fn git_toplevel(directory: &Path) -> Result<Option<PathBuf>> {
         .current_dir(directory)
         .env_clear();
     for (key, value) in crate::config_validate::caller_env() {
-        if !key.starts_with("GIT_") {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -508,7 +508,7 @@ pub(crate) fn committed_project_file(path: &Path) -> bool {
             .args(args)
             .env_clear();
         for (key, value) in crate::config_validate::caller_env() {
-            if !key.starts_with("GIT_") {
+            if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
                 command.env(key, value);
             }
         }

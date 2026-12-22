@@ -1992,7 +1992,9 @@ fn git_text(repo: &Path, args: &[&str]) -> Result<String> {
         .envs(
             crate::config_validate::caller_env()
                 .into_iter()
-                .filter(|(key, _)| !key.starts_with("GIT_")),
+                .filter(|(key, _)| {
+                    !crate::config_validate::env_key_matches(key, |name| name.starts_with("GIT_"))
+                }),
         )
         .env("LC_ALL", "C")
         .output()
@@ -3861,7 +3863,11 @@ print(json.dumps(out, sort_keys=True))
                 .envs(
                     crate::config_validate::caller_env()
                         .into_iter()
-                        .filter(|(key, _)| !key.starts_with("GIT_")),
+                        .filter(|(key, _)| {
+                            !crate::config_validate::env_key_matches(key, |name| {
+                                name.starts_with("GIT_")
+                            })
+                        }),
                 )
                 .env("LC_ALL", "C")
                 .output()

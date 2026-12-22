@@ -43,7 +43,7 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
         .args(args)
         .env_clear();
     for (key, value) in crate::config_validate::caller_env() {
-        if !key.starts_with("GIT_") {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }
@@ -78,7 +78,12 @@ fn git_ssh(
     }
     command.arg("-C").arg(repo).args(args).env_clear();
     for (key, value) in crate::config_validate::caller_env() {
-        if !key.starts_with("GIT_") && !crate::finish_write::is_caller_proxy_env(&key) {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_"))
+            && !crate::config_validate::env_key_matches(
+                &key,
+                crate::finish_write::is_caller_proxy_env,
+            )
+        {
             command.env(key, value);
         }
     }
@@ -126,7 +131,7 @@ fn git_output(repo: &Path, args: &[&str]) -> (bool, String, String) {
         .args(args)
         .env_clear();
     for (key, value) in crate::config_validate::caller_env() {
-        if !key.starts_with("GIT_") {
+        if !crate::config_validate::env_key_matches(&key, |name| name.starts_with("GIT_")) {
             command.env(key, value);
         }
     }

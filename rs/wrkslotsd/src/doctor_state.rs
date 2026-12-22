@@ -1137,7 +1137,7 @@ fn effective_git_setting(path: &Path, key: &str) -> EffectiveSetting {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     for (name, _value) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("GIT_") {
+        if crate::config_validate::env_key_matches(&name, |name| name.starts_with("GIT_")) {
             command.env_remove(name);
         }
     }
