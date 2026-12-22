@@ -128,6 +128,8 @@ export interface KeyboardCompositionDependencies<
   threadListOnScreen(): boolean;
   /** Whether the reader can see the thread list: Transcripts covers it whole (`#3359`). */
   threadListInSight(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   // Selection and rows.
   rowShown(row: HTMLElement): boolean;
   idsOf(row: HTMLElement): string[];
@@ -536,6 +538,7 @@ export function createKeyboardComposition<
     threadListOnScreen: () => deps.threadListOnScreen(),
     threadListInSight: () => deps.threadListInSight(),
     sideColumnUp: () => deps.sideColumnUp(),
+    transcriptsOpen: () => Boolean(deps.transcriptsOpen && deps.transcriptsOpen()),
   });
   const {
     drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
@@ -679,6 +682,7 @@ export function createKeyboardComposition<
     threadListOnScreen: () => deps.threadListOnScreen(),
     selectionView: () => deps.selectionView(),
     channelOnScreen: () => channelOnScreen(),
+    channelInSight: () => deps.channelInSight(),
     replyOnScreen: () => replyOnScreen(),
     byId: (id) => deps.el(id),
     menuItems: () => menuItems(),
@@ -729,6 +733,7 @@ export function createKeyboardComposition<
     showMajorView: (view) => deps.showMajorView(view),
     selectedChannelId: () => deps.selectedChannelId(),
     channelOnScreen: () => channelOnScreen(),
+    channelInSight: () => deps.channelInSight(),
     chooseView: (which) => deps.chooseView(which),
     transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
     closeTranscripts: () => { if (deps.closeTranscripts) deps.closeTranscripts(); },
@@ -815,6 +820,7 @@ export function createKeyboardComposition<
     threadListOnScreen: () => deps.threadListOnScreen(),
     threadListBack: () => deps.threadListBack(),
     channelOnScreen: () => channelOnScreen(),
+    searchInSight: () => deps.channelInSight() || deps.threadListInSight(),
     selectionView: () => deps.selectionView(),
     sideShowsCards: () => deps.inSide() && deps.sideColumn().mode === "list",
     leaveThread: () => leaveThread(),

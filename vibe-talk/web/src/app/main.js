@@ -1282,7 +1282,7 @@ const shellNavigation = createPageNavigation({
   noteReadJump: ({ id, ms }) => console.info(`[readjump] click-to-reading-start ${Math.round(ms)}ms message=${id}`),
   nowMs: () => performance.now(),
   cardsCycle: () => cardsCycle(),
-  threadListInSight: () => threadListInSight(),
+  channelInSight: () => channelInSight(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   visibleList: () => visibleList(),
   rowOnScreen: (row) => rowOnScreen(row),
@@ -2259,7 +2259,7 @@ const twoColumns = createTwoColumns({
   reopenedViewsIncludes: (view) => REOPENED_VIEWS.includes(view),
   channelOnScreen: () => channelOnScreen(),
 });
-const { sideColumnUp, threadListOnScreen, threadListInSight, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
+const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
 
 /**
  * The separator between the two columns, dragged to change their widths: web/src/view/channel's
@@ -3342,6 +3342,7 @@ const folding = createFolding({
   renderSendUndo: () => renderSendUndo(),
   renderBookmarkUndo: () => renderBookmarkUndo(),
   channelOnScreen: (...args) => channelOnScreen(...args),
+  channelInSight: () => channelInSight(),
   rowIsRead: (row) => rowIsRead(row),
   markedRow: (pane, mark) => markedRow(/** @type {any} */ (pane), /** @type {any} */ (mark)),
   markOf: (pane) => markOf(/** @type {any} */ (pane)),
@@ -4176,6 +4177,7 @@ const keyboard = createKeyboardComposition({
   sideColumnUp: () => sideColumnUp(),
   threadListOnScreen: () => threadListOnScreen(),
   threadListInSight: () => threadListInSight(),
+  channelInSight: () => channelInSight(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   shownRowFor: (row) => shownRowFor(row),
@@ -5446,13 +5448,19 @@ function openTranscripts() {
   // Named on the screen by its one owner (`#2283`): the stylesheet covers the
   // thread list with this view without a root-anchored `:has()` searching for it.
   leftEl("screen-main").setAttribute("data-transcripts", "");
+  // Opening the view is the reader moving into the left column, however it was reached
+  // (`#3359`): that column is in use now, so a live redraw beside it lights nothing there
+  // and can't hand it a focus the reader lost in a day. The focus or a press in either
+  // column claims that one afterwards.
+  lastPane.take(channelPane);
+  drawSelection();
   // `#3359`: the channel's box comes back to the left column while the view covers the cards it
   // stood under, the reader's place in those cards kept as it goes.
-  keepingCardPlace(() => placeMainCard());
+  placeMainCard();
   void transcriptsView.open();
   // A left-column act wherever the keys were: rendered in the right column, the
   // navigation pass would redraw that column alone and leave the picker stale.
-  inColumn(columns.main, () => renderChannelNavigation());
+  inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
   // `#3359`: the mode button says Transcripts however the view was reached — the popup,
   // Ctrl+7, the thread picker, or a search hit.
   documentsSelector.sync();
@@ -5466,8 +5474,8 @@ function closeTranscripts() {
   transcriptsView.close();
   // The box back under the cards in sight, their place kept; and the selection lit again, since
   // the left pane offered the keys no list while the view stood there (`#3359`).
-  keepingCardPlace(() => placeMainCard());
-  inColumn(columns.main, () => renderChannelNavigation());
+  placeMainCard();
+  inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
   drawSelection();
   documentsSelector.sync();
   scheduleBackSync();
@@ -5615,6 +5623,7 @@ const threadStripOwner = createThreadStrip({
   threadName,
   knownThreadChoice,
   channelOnScreen,
+  channelInSight,
   layoutThreadList: () => layoutShown.threadList(),
   pinsOnly: () => pinsView().only,
   rowForAct,
@@ -6247,6 +6256,7 @@ const readingBookmark = createReadingBookmark({
   seekMessage,
   guardQuietly,
   channelOnScreen,
+  channelInSight,
   keyContext,
   rowForAct,
   drawnBy,

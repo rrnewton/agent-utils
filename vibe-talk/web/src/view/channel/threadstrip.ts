@@ -28,6 +28,8 @@ export interface ThreadStripDependencies {
   threadName(choice: unknown): string;
   knownThreadChoice(id: string, summary: unknown): unknown;
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   layoutThreadList(): boolean;
   pinsOnly(): boolean;
   rowForAct(target: unknown): { row: HTMLElement | null; took: boolean };
@@ -159,7 +161,7 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
     // `#2920` (liaison 2219): while the mark is up the list keeps a lane at its foot for the chips row, so
     // at rest the mark covers no row's words or controls anywhere in the list (the rule in the `#299` block).
     const screen = el("screen-main");
-    if (id === null || !deps.channelOnScreen() || deps.layoutThreadList() || deps.pinsOnly()) {
+    if (id === null || !deps.channelOnScreen() || !deps.channelInSight() || deps.layoutThreadList() || deps.pinsOnly()) {
       if (!mark.hidden) mark.hidden = true;
       if (screen.hasAttribute("data-thread-mark")) screen.removeAttribute("data-thread-mark");
       return;
@@ -207,7 +209,7 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
 
   function clearAllThreadFocus(): boolean {
     return deps.inColumn(deps.mainColumn(), () => {
-      if (!deps.channelOnScreen() || deps.layoutThreadList() || deps.pinsOnly() || deps.selection().view !== "flat") return false;
+      if (!deps.channelOnScreen() || !deps.channelInSight() || deps.layoutThreadList() || deps.pinsOnly() || deps.selection().view !== "flat") return false;
       const channel = String(deps.selectedChannelId());
       if (!allThreadFocus.has(channel)) return false;
       allThreadFocus.delete(channel);

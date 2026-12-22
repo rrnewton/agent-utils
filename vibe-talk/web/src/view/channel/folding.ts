@@ -132,6 +132,8 @@ export interface FoldingDependencies {
   renderSendUndo(): void;
   renderBookmarkUndo(): void;
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   rowIsRead(li: Element): boolean;
   markedRow(pane: unknown, mark: unknown): HTMLElement | null;
   markOf(pane: unknown): unknown;
@@ -735,6 +737,11 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   function visibleFolds(): FoldEntry[] {
     if (deps.searchLinks()) return [];
+    // `#3359`: the channel's folds are only the ones in sight. `visibleList` happily returns
+    // Transcripts' hidden log, and over the covered list the dispatch runs in the main column,
+    // so ; changed its target from the covered cards to Main behind them. The call's transcript
+    // isn't the channel and keeps its folds, which is why this asks the view first.
+    if (deps.view() === "discord" && !deps.channelInSight()) return [];
     const list = deps.side() && deps.sideMode() !== "thread" ? leftEl("side-cards") : deps.visibleList();
     return foldsOf(list).filter((entry) => !entry.li.hasAttribute("data-read-run"));
   }
@@ -815,6 +822,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function setAllFolded(folded: boolean): void {
+    if (deps.view() === "discord" && !deps.channelInSight()) return;
     deps.readerActed();
     if (deps.beginUserChange) deps.beginUserChange();
     foldBuildStep = folded ? "collapse" : "expand";
@@ -903,7 +911,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function foldStepFromKeyboard(way: number, event?: { repeat?: boolean }, target: EventTarget | null = null): boolean {
-    if (!deps.channelOnScreen()) return false;
+    if (!deps.channelOnScreen() || !deps.channelInSight()) return false;
     if (event && event.repeat) return deps.modHeld(event);
     const folds = visibleFolds();
     if (folds.length === 0) {

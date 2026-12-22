@@ -15,7 +15,7 @@ export interface KeyPlace<Pane> {
 
 export interface ScreenKeysDependencies<Pane> {
   /** Which screen is up, the screen Help returns to, and setting where it returns. */
-  readonly screens: Pick<Screens, "screen" | "helpReturn" | "setHelpReturn">;
+  readonly screens: Pick<Screens, "screen" | "helpReturn" | "setHelpReturn" | "view">;
   /** Show the screen `name`. */
   showScreen(name: string): void;
   /** Leave Settings or Help, as their Back button does. */
@@ -50,6 +50,11 @@ export interface ScreenKeysDependencies<Pane> {
   threadListBack(): void;
   /** Whether the channel's view is on screen. */
   channelOnScreen(): boolean;
+  /**
+   * Whether a list the one search bar filters is in sight for the keys (`#3359`): the channel
+   * in the column they're in, or the thread list, whose cards the bar marks from Settings too.
+   */
+  searchInSight(): boolean;
   /** The view the channel's list shows ("thread" in a thread). */
   selectionView(): string;
   /** Whether the code works in the right column and that column shows the thread cards. */
@@ -169,6 +174,11 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
   const screens = deps.screens;
 
   function searchFromKeyboard(): boolean {
+    // `#3359`: one bar filters both columns, so / from the right thread beside Transcripts
+    // searches what the reader can see there, while / from Transcripts itself does nothing.
+    // Asked before Settings is left, since a chord that finds no visible list shouldn't close
+    // Settings on its way to nothing. The call's view keeps its own search, as before.
+    if (screens.view() === "discord" && !deps.searchInSight()) return false;
     if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
     if (screens.screen() !== "main") return false;
     if (!deps.searchOpen()) deps.setSearchOpen(true);

@@ -217,6 +217,10 @@ export function createKeySelection<Pane extends KeyPane>(deps: KeySelectionDepen
       // `#298 thread-card-header`. The right column's heading, and the card at the top of its thread in
       // it, are that column's: a key pressed there acts there, whichever column the keys moved last.
       if (pane === side && node && nodeWithin(deps.leftById("side-heading"), node)) return pane;
+      // The chips over a column's foot sit outside its scroller and are still that column's, as
+      // Ctrl+S already knew (`#3359`): PgUp from the right column's own Newest chip scrolls that
+      // column, not the Transcripts beside it that a key from nowhere would go to.
+      if (node && nodeWithin(deps.leftById(pane === side ? "side-tools" : "scroll-tools"), node)) return pane;
     }
     // `#410 inline-reply-editor`. A reply open in the stream is its list's: Escape out of its box goes to
     // that list, and the page keys there move it. Not a reply among cards Transcripts covers, whose
@@ -280,6 +284,14 @@ export function createKeySelection<Pane extends KeyPane>(deps: KeySelectionDepen
   }
 
   function activePane(): Pane | null {
+    // `#3359`: while Transcripts stands, the pane in use is the one the reader used last,
+    // full stop. The left pane offers the keys no list there, and the fallback below read that
+    // as the reader having moved to the right column whatever they last touched — a live reply
+    // then lit its kept selection, handed a lost focus to it, and let c in Transcripts copy a
+    // message from a column the reader wasn't in. Opening Transcripts claims the left column
+    // and the focus or a press in either column claims that one, so last used is where the
+    // reader actually is, and a merely lost focus comes back only there.
+    if (deps.transcriptsOpen()) return deps.lastPane();
     if (deps.lastPane().list() !== null) return deps.lastPane();
     return deps.keyPanes().find((pane) => pane.list() !== null) || null;
   }
@@ -287,6 +299,12 @@ export function createKeySelection<Pane extends KeyPane>(deps: KeySelectionDepen
   function drawSelection(): void {
     const active = activePane();
     for (const pane of deps.keyPanes()) {
+      // `#3359`: a pane the keys can't reach under Transcripts keeps its highlight untouched.
+      // Its list is hidden or covered, so nothing here can judge the row, and clearing it on
+      // every poll meant the selection the reader returns to was only kept by luck. The column
+      // beside the view is reachable and draws as ever, which is what puts its ring out when
+      // the reader moves into Transcripts and back on when they return.
+      if (deps.transcriptsOpen() && (pane.list() === null || !paneTakesKeys(pane))) continue;
       const mark = pane === active ? markOf(pane) : null;
       const held = pane.row;
       let row: HTMLElement | null = null;

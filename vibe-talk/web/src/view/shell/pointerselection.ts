@@ -107,6 +107,8 @@ export interface PointerSelectionDependencies<Pane extends PointedPane, Column, 
   threadListOnScreen(): boolean;
   threadListInSight(): boolean;
   sideColumnUp(): boolean;
+  /** Whether Transcripts stands in the left column (`#3359`). */
+  transcriptsOpen(): boolean;
 }
 
 /** The selection the mouse and the keys share. */
@@ -269,8 +271,10 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       row.setAttribute("tabindex", "0");
       deps.rowTimeTabStop(row, true);
     }
-    // The pane handed the keys is the one in use, and its selection the one lit.
-    if (pane && pane.list() !== null && deps.lastPane() !== pane) {
+    // The pane handed the keys is the one in use, and its selection the one lit. Transcripts'
+    // column counts although its pane offers no list (`#3359`), or settling there would leave
+    // the right column in use and a live redraw could hand it a lost focus back.
+    if (pane && (pane.list() !== null || (deps.transcriptsOpen() && pane === deps.channelPane())) && deps.lastPane() !== pane) {
       deps.takeLastPane(pane);
       deps.drawSelection();
     }
@@ -317,6 +321,20 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       else if (kind) kinds.touch();
       const target = event && event.target;
       if (deps.screen() !== "main" || !target) return;
+      // `#3359`: a press in a column is the reader standing there, even on something that
+      // takes no focus. A day's chunks are exactly that, so without this a reader who clicked
+      // back into Transcripts after the right thread still had that thread in use, and a live
+      // redraw handed it the focus the click had just dropped on the body.
+      if (deps.transcriptsOpen()) {
+        const stood = deps.keyPanes().find((each) =>
+          (each === deps.channelPane() || !(deps.threadListOnScreen() && !deps.threadListInSight())) &&
+          (nodeWithin(each.scroller(), target) ||
+            nodeWithin(deps.leftById(each === deps.sidePane() ? "side-tools" : "scroll-tools"), target)));
+        if (stood && deps.lastPane() !== stood) {
+          deps.takeLastPane(stood);
+          deps.drawSelection();
+        }
+      }
       const pane = deps.keyPanes().find((each) => { const list = each.list(); return list !== null && nodeWithin(list, target); });
       if (pane) {
         deps.notePointerAct(pane);
@@ -346,7 +364,7 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       } else if (row && !(same && mark && mark.drawn && pane.row === row)) {
         deps.takeRow(pane, row, false);
       }
-      if (deps.lastPane() !== pane && pane.list() !== null) {
+      if (deps.lastPane() !== pane && (pane.list() !== null || (deps.transcriptsOpen() && pane === deps.channelPane()))) {
         deps.takeLastPane(pane);
         deps.drawSelection();
       }

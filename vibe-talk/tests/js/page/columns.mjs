@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { cycleView, CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HTML, HTML_CODE, LINE_PX,
   PAGE_CODE, RUN_TAIL, SCRIPT, SCRIPT_CODE, THREADS_MAIN_STORAGE, TWO_COLUMN_QUERY, UI_STATE_KEY,
   assertCurrent, assertMarkupContains, backlog, brokenModule, brokenScript, brokenScriptEach,
-  builtSince, cardIds, cardOf, cardPart, cardRow, cardsListed, cardsUp, chooseReadMode, cssBlock,
+  builtSince, cardIds, chooseMode, cardOf, cardPart, cardRow, cardsListed, cardsUp, chooseReadMode, cssBlock,
   cssBlockIn, cssBlockOutside, cssRules, cssRulesElsewhere, cssWithoutIn, deliver, doneButton,
   drawnLinks, errorResponse, firstCardInView, focusName, focused, forwardTimeline, freshMessageData,
   headerCard, inTwoColumns, json, layColumnsOut, listCardSays, litCards, litRows, liveReply,
@@ -3561,4 +3561,91 @@ test("`#3207`: a hung thread-list read times out once, with no blip retry, and t
   server.hold = null;
   await pollOnce(page);
   assert.equal(page.el("side-freshness").hidden, true, "the next poll did not land");
+});
+
+test("`#3359 vibe-talk-mode-popup`: a live redraw beside Transcripts doesn't light the right column or hand it a lost focus, and a poll doesn't clear the selection under the view", async () => {
+  // Taking the hidden list away from the left pane had a cost the row keys didn't show:
+  // the pane in use fell back to the only pane left with a list, so the right column was
+  // in use whatever the reader last touched. A live reply then lit its kept selection
+  // and handed it a focus the reader had lost in a day, c copied from that column, and
+  // in one column an unchanged poll cleared the highlight under the view outright. The
+  // pane in use is the one last used while the view stands, and a pane the keys can't
+  // reach keeps its highlight untouched.
+  const lit = (page) => ["discord-log", "side-log", "side-cards"].flatMap((id) =>
+    page.el(id).children.filter((li) => li.hasAttribute("data-selected")).map((li) => `${id}:${li.getAttribute("data-id")}`));
+  const rightThread = async () => {
+    const { page, server, data } = await twoColumnServer();
+    const card = page.el("side-cards").children.find((li) => li.hasAttribute("data-card"));
+    await openerOf(card).click();
+    await page.settle();
+    assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the card didn't open its thread");
+    return { page, server, data };
+  };
+
+  // The reader was last in Main, which is what makes the fallback visible: with the
+  // right column used last, lighting it again would look right.
+  const { page, server, data } = await rightThread();
+  await mouseTo(page, sideRow(page, "202"));
+  await mouseTo(page, rowWithId(page, "200"));
+  assert.deepStrictEqual(lit(page), ["discord-log:200"], "fixture: Main doesn't hold the selection");
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  await page.loseFocus();
+  await liveReply(page, server, data.messages[1], "205");
+  await page.settle();
+  assert.ok(sideIds(page).includes("205"), "fixture: the live reply never redrew the right column");
+  assert.equal(focused(page), null, "a live reply handed a focus lost in Transcripts to the right thread");
+  assert.deepStrictEqual(lit(page), ["discord-log:200"], "a live reply lit the column the reader wasn't in");
+  // And c in Transcripts copies nothing, rather than that column's message.
+  page.clipboard = undefined;
+  await press(page, page.el("scroll-area"), "c");
+  assert.equal(page.clipboard, undefined, "c in Transcripts copied a message from the right column");
+  assert.match(page.el("status").textContent, /Nothing to copy/);
+
+  // The right column used last is a different reader, and the day is where their focus
+  // goes: opening Transcripts claims the left column, so the reply can't pull the keys
+  // out of it either. Standing in the right column again is what gives the focus back.
+  const again = await rightThread();
+  await mouseTo(again.page, sideRow(again.page, "202"));
+  await chooseMode(again.page, "transcripts");
+  await again.page.settle();
+  await again.page.loseFocus();
+  await liveReply(again.page, again.server, again.data.messages[1], "205");
+  await again.page.settle();
+  assert.equal(focused(again.page), null, "a live reply pulled the keys out of Transcripts");
+  assert.deepStrictEqual(lit(again.page), [], "the right column stayed lit while the reader was in Transcripts");
+  await mouseTo(again.page, sideRow(again.page, "202"));
+  assert.deepStrictEqual(lit(again.page), ["side-log:202"], "returning to the right column didn't light it");
+  await again.page.loseFocus();
+  await liveReply(again.page, again.server, again.data.messages[1], "206");
+  await again.page.settle();
+  assert.equal(focused(again.page), sideRow(again.page, "202"),
+    "a lost focus didn't come back to the right column the reader was actually in");
+  // A press in a day claims the left column again, though a chunk takes no focus: the
+  // click itself drops the focus on the body, and the next reply must leave it there.
+  await again.page.documentEvent("pointerdown", { target: again.page.el("scroll-area"), pointerType: "mouse" });
+  await again.page.loseFocus();
+  await liveReply(again.page, again.server, again.data.messages[1], "207");
+  await again.page.settle();
+  assert.equal(focused(again.page), null, "a click back into Transcripts didn't claim its column");
+  // The right column's own chips sit outside its scroller and are still its keys.
+  await press(again.page, again.page.el("side-tools"), "PageUp");
+  assert.equal(focused(again.page), again.page.el("side-scroll"), "PgUp from the right column's chips scrolled Transcripts");
+
+  // One column, where there's no fallback pane at all: the highlight under the view
+  // survives an unchanged poll, rather than being cleared by a draw that can't judge it.
+  const one = newPage();
+  const held = threadData();
+  one.threadingSupported = true;
+  one.threads = held.threads;
+  one.messages = held.messages;
+  await signIn(one);
+  await one.settle();
+  await mouseTo(one, rowWithId(one, "200"));
+  assert.deepStrictEqual(lit(one), ["discord-log:200"], "fixture: nothing is selected in one column");
+  await chooseMode(one, "transcripts");
+  await one.settle();
+  await pollOnce(one);
+  await one.settle();
+  assert.deepStrictEqual(lit(one), ["discord-log:200"], "an unchanged poll cleared the selection under Transcripts");
 });
