@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 
-import { CSS_CODE, HTML_CODE, backlog, channelReads, channelRow, hold, message, newPage, reReadChannel, rowMoreButton, showDiscord, signIn, test, unfiltered } from "./fixture.mjs";
+import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, press, reReadChannel, rowMoreButton, showDiscord, signIn, test, threadData, unfiltered } from "./fixture.mjs";
 
 const labelItem = (li) => li.descendants().find((node) => node.className === "row-label-button");
 const chipTexts = (li) => li.descendants().filter((node) => node.hasClass && node.hasClass("label-chip")).map((node) => node.textContent);
@@ -233,4 +233,141 @@ test("`#2279`: offline, the picker writes nothing and says so, as Pin does", asy
   page.networkDown = false;
   await page.settle();
   assert.equal(page.labelCalls.filter((call) => call.method !== "GET").length, 0, "the offline label was queued and sent later");
+});
+
+test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered channel from Documents, Voice and Transcripts, and stays put over sign-in", async () => {
+  // A click, which is why this survived a thorough keyboard suite: the
+  // callback showed the main screen and filtered, so Documents got the
+  // channel's hidden bar with `data-searching` set behind it, Voice
+  // stood under a channel-label query, and Transcripts went on covering
+  // the filtered list. The reader chose a label outright, so refusal
+  // isn't the answer the keys got — the channel is entered whole, and
+  // only then filtered.
+  const labelButton = (page) => page.el("labels-list").children
+    .flatMap((li) => li.children).find((node) => node.className === "label-name" && node.textContent === "#kvm");
+  const openSettings = async (page) => {
+    await press(page, page.el("scroll-area"), ",", { ctrlKey: true });
+    await page.settle();
+    await page.settle();
+    assert.equal(page.screen(), "settings", "fixture: Ctrl+, didn't open Settings");
+    assert.ok(labelButton(page), "fixture: Settings drew no #kvm label");
+  };
+  const filtered = (page, what) => {
+    assert.equal(page.screen(), "main", `${what}: the label didn't leave Settings`);
+    assert.equal(page.tab(), "discord", `${what}: the label filtered behind another view`);
+    assert.equal(page.el("transcripts-view").hidden, true, `${what}: Transcripts still covers the filtered list`);
+    assert.equal(page.el("search-field").hidden, false, `${what}: the search bar didn't open`);
+    assert.equal(page.el("search-field").value, "label:#kvm", `${what}: the bar doesn't hold the label query`);
+    assert.notEqual(page.el("screen-main").getAttribute("data-searching"), null, `${what}: the screen isn't marked as searching`);
+    assert.equal(focused(page), page.el("search-field"), `${what}: the search field doesn't hold the keys`);
+  };
+  const backlogPage = async () => {
+    const page = newPage();
+    const messages = backlog(3);
+    messages[0].labels = ["kvm"];
+    messages[1].labels = ["kvm", "perf"];
+    page.documents = [{ key: "field-notes", title: "Field notes",
+      content: "# Field notes\n\nAlpha.\n\n## Results\n\nBeta.\n", outline: ["Field notes", "Results"] }];
+    nameTranscriptDay(page);
+    await signIn(page);
+    await showDiscord(page, messages);
+    return { page, messages };
+  };
+
+  // Documents, in the reader, with the entry read the channel's entry
+  // owes counted: entering through the selector is the whole point, and
+  // a filter applied before that read landed would be the read's to lose.
+  {
+    const { page, messages } = await backlogPage();
+    await chooseMode(page, "docs");
+    await page.settle();
+    let card;
+    for (let tries = 0; tries < 10 && !card; tries += 1) {
+      await page.settle();
+      card = page.el("documents-list").querySelectorAll(".doc-card")[0];
+    }
+    assert.ok(card, "fixture: no document card was drawn");
+    await card.click();
+    await page.settle();
+    assert.equal(page.el("docs-reader").hidden, false, "fixture: the reader didn't open");
+    await openSettings(page);
+    const enters = () => page.requests.filter((one) => one.includes("reason=enter")).length;
+    const before = enters();
+    await labelButton(page).click();
+    await page.settle();
+    await page.settle();
+    filtered(page, "Documents");
+    assert.equal(enters(), before + 1, "Documents: the label entered the channel without its entry read");
+    assert.deepStrictEqual(unfiltered(page, "discord-log").map((li) => li.getAttribute("data-id")),
+      [String(messages[0].id), String(messages[1].id)], "Documents: the entry read lost the label filter");
+  }
+
+  // Voice and the plain channel beside it: the same jump, and a channel
+  // already up keeps the filter its re-entry reads over.
+  for (const mode of ["voice", "discord"]) {
+    const { page, messages } = await backlogPage();
+    if (mode !== "discord") {
+      await chooseMode(page, mode);
+      await page.settle();
+    }
+    await openSettings(page);
+    await labelButton(page).click();
+    await page.settle();
+    await page.settle();
+    filtered(page, mode);
+    assert.deepStrictEqual(unfiltered(page, "discord-log").map((li) => li.getAttribute("data-id")),
+      [String(messages[0].id), String(messages[1].id)], `${mode}: the list isn't filtered to the label`);
+  }
+
+  // Transcripts over the thread list, the layout the view covers whole:
+  // the jump closes the view and finds the list it stood over, filtered.
+  {
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    const data = threadData();
+    data.messages[0].labels = ["kvm"];
+    data.messages[1].labels = ["kvm"];
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    page.messages = data.messages;
+    nameTranscriptDay(page);
+    await signIn(page);
+    await page.settle();
+    await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "list", "fixture: Ctrl+3 didn't show the thread list");
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    assert.equal(page.el("transcripts-view").hidden, false, "fixture: Transcripts didn't cover the list");
+    await openSettings(page);
+    await labelButton(page).click();
+    await page.settle();
+    await page.settle();
+    filtered(page, "Transcripts over the list");
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "list",
+      "Transcripts over the list: the label took the list's layout away");
+    assert.deepStrictEqual(unfiltered(page, "discord-log").map((li) => li.getAttribute("data-id")), ["200", "201"],
+      "Transcripts over the list: the list isn't filtered to the label");
+  }
+
+  // Over sign-in there's no channel to jump to, whatever labels list an
+  // earlier visit left drawn: the press stays in Settings and opens no
+  // bar inside a main screen nobody signed in to.
+  {
+    const page = newPage();
+    const messages = backlog(2);
+    messages[0].labels = ["kvm"];
+    page.messages = messages;
+    await page.settle();
+    await press(page, page.el("screen-signin"), ",", { ctrlKey: true });
+    await page.settle();
+    await page.settle();
+    assert.equal(page.screen(), "settings", "fixture: Settings didn't open over sign-in");
+    assert.ok(labelButton(page), "fixture: no label stands in Settings over sign-in");
+    await labelButton(page).click();
+    await page.settle();
+    assert.equal(page.screen(), "settings", "a label over sign-in showed the main screen");
+    assert.equal(page.el("search-field").hidden, true, "a label over sign-in opened the channel's bar");
+    assert.equal(page.el("screen-main").getAttribute("data-searching"), null,
+      "a label over sign-in marked the hidden main screen as searching");
+  }
 });

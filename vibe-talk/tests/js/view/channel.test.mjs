@@ -2738,7 +2738,7 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
     renderOutgoingMessages() {}, outbox: { storageOkay: () => true, values: () => [] },
     openThread() {}, closeThread() {}, jumpToMessageLink: () => Promise.resolve(),
     focusAtEnd() {}, focusList() {}, followFoot() {}, restoreScroll() {}, captureScroll: () => null,
-    atBottom: () => true, shownNode: () => true, sideShowing: () => false, sideColumnUp: () => false,
+    atBottom: () => true, shownNode: () => true, sideShowing: () => false, sideColumnUp: () => false, channelInSight: () => true,
     layoutShown: { columns: () => false }, pinsView: () => ({ only: false }),
     channelContexts: { values: () => [] }, rowMessages: () => [message], idsOf: () => ["m1"],
     rowShown: () => true, paneRowFor: () => null, nodeWithin: () => false, paneColumn: () => null,
@@ -3597,7 +3597,9 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   let sideUp = false;
   let major = "discord";
   let fitNow = true;
-  const shown = { columns: false, threadList: () => listLayout, layout: () => "one", noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => sideUp, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
+  let layoutNow = "one";
+  let replyDocked = false;
+  const shown = { columns: false, threadList: () => listLayout, layout: () => layoutNow, noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => sideUp, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
   const choice = { picked: "two", chosen: () => choice.picked, beforeColumns: () => "list", choose: (l) => { choice.picked = l; log.push(`choose:${l}`); }, noteListBefore() {}, listBefore: () => ({ layout: "one" }), restoreBeforeColumns() {} };
   const owner = createTwoColumns({
     el: () => button, leftEl: () => button,
@@ -3619,7 +3621,7 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
     configApplied: () => true, hydrateChannelScope: () => {}, restoreChannelComposer: () => {},
     selectSideThread: () => {}, showSideList: () => log.push("cards"),
     renderSearchInAll: () => {}, refreshSearchCount: () => {},
-    closeReply: () => {}, replyState: () => ({ docked: false, target: null, pending: null, focusTaken: false }),
+    closeReply: () => {}, replyState: () => ({ docked: replyDocked, target: null, pending: null, focusTaken: false }),
     nodeWithin: () => false, focusLost: () => false,
     endSearchWalk: () => {}, endRepliesWalk: () => {},
     dropReplyArrowTap: () => {}, putRepliesBack: () => {},
@@ -3696,6 +3698,32 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   assert.equal(owner.channelInSightOnReturn(), true, "the list two columns wait as wasn't in sight on return");
   side = false;
   assert.equal(owner.channelInSightOnReturn(), false, "Main behind that list was in sight on return");
+  // `#3359`: a reply the return still covers, judged by that same
+  // layout and by the one up now. Narrow, two columns wait as the
+  // covered list and a reply already among its cards stays covered;
+  // widened, the cards come back beside Transcripts. Two columns up
+  // now are never the case, however narrow it has become, since
+  // leaving them puts the reply away pending, and no pending reply
+  // reopens while no channel is in sight.
+  transcripts = true;
+  assert.equal(owner.replyCoveredOnReturn(), false, "no reply was covered on return");
+  replyDocked = true;
+  layoutNow = "list";
+  fitNow = false;
+  assert.equal(owner.replyCoveredOnReturn(), true, "a reply among the covered cards wasn't covered on return");
+  fitNow = true;
+  assert.equal(owner.replyCoveredOnReturn(), false, "a wider window didn't bring the covered reply back");
+  fitNow = false;
+  layoutNow = "two";
+  assert.equal(owner.replyCoveredOnReturn(), false,
+    "two columns narrowed beside a day refused the box their hand-off leaves");
+  layoutNow = "one";
+  assert.equal(owner.replyCoveredOnReturn(), true, "a reply the return covers from one column wasn't covered");
+  transcripts = false;
+  assert.equal(owner.replyCoveredOnReturn(), false, "the thread list in sight covered its reply");
+  transcripts = true;
+  major = "docs";
+  assert.equal(owner.replyCoveredOnReturn(), false, "Documents answered for the channel's reply");
 });
 
 test("`#624 voice-page-modularity`: a card says its thread's replies and unread by the tally it is handed, and a fresh pass draws nothing twice", () => {

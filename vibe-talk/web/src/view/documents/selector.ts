@@ -77,8 +77,8 @@ export interface ViewSelector {
   popupOpen(): boolean;
   /**
    * Wire the document-level listeners: a tap away from the button and its popup puts the popup
-   * away, and so does a key the popup doesn't answer itself, view chords included — a chord
-   * must never choose a view underneath an open list. Escape and Back are the page's, through
+   * away, and so does a key the popup doesn't answer itself, view chords included — no chord
+   * leaves an open list standing over what it did. Escape and Back are the page's, through
    * its menu levels. Idempotent.
    */
   mount(): void;
@@ -333,10 +333,14 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     mounted = true;
     const { listen } = ensureListening();
     // The view chords are the keymap's (`#2107 vibe-talk-shortcut-hover-hints`), so the
-    // selector never takes a key here; it only gets out of the way first. A chord, or any
-    // key landing outside the popup, dismisses it in the capture phase, before dispatch.
-    // Escape stays the page's, which closes the popup through its menu levels and puts the
-    // focus back on the button.
+    // selector never takes a key here. A chord, or any key landing outside the popup,
+    // dismisses it in the document's capture phase: ahead of ordinary dispatch, the view
+    // chords included, but behind the everywhere chords the window hears first (search,
+    // Go to message, Ctrl+S, `#344`). Those settle the focus themselves where they act, and
+    // a focus this dismissal finds inside the popup goes back to the button, so the order
+    // changes no end state — the list simply never stands over what a chord did. Escape
+    // stays the page's, which closes the popup through its menu levels and puts the focus
+    // back on the button.
     listen(target, "keydown", (event: KeyboardEvent) => {
       if (!shown || event.key === "Escape") return;
       if (event.ctrlKey || event.metaKey || !onSelector(event)) hidePopup();

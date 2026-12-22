@@ -21,6 +21,8 @@ export interface WriteKeysDependencies<Pane, Column> {
   closeSettings(): void;
   /** Whether the reply's box is on screen (`#410 inline-reply-editor`). */
   replyOnScreen(): boolean;
+  /** Whether an open reply will still stand among cards Transcripts covers once the main screen returns (`#3359`). */
+  replyCoveredOnReturn(): boolean;
   /** Whether the list of the channel is the one on screen. */
   channelOnScreen(): boolean;
   /** Whether the thread list is the layout, and whether the reader can see it (Transcripts covers it, `#3359`). */
@@ -71,17 +73,22 @@ export interface WriteKeys {
    */
   composeFromKeyboard(): boolean;
   /**
-   * Ctrl+S (Cmd+S), and Ctrl+Enter (Cmd+Enter) outside a text box: the message box, ready to type in,
-   * from anywhere. `#248 composer-key`. The owner: "When I'm using keyboard, I want to jump to text
+   * Ctrl+S (Cmd+S), and Ctrl+Enter (Cmd+Enter) outside a text field and off a link: the message box,
+   * ready to type in,
+   * wherever one waits. `#248 composer-key`, narrowed by `#3359` below. The owner: "When I'm
+   * using keyboard, I want to jump to text
    * entry and start typing. Google chat uses Cmd-s for that and I'm ok with that. Or maybe Cmd-enter
    * could jump to it if it's not highlighted (or send message if it is highlighted with non-zero chars
    * in it)."
    *
    * The box is the one m chooses (`composeFromKeyboard`): the channel's, the thread's the reader is in
    * (on the right, in two columns, when the keys are there), the reply's on Reply, or the agent's on
-   * the call's view. Settings and Help are left first, as their Back leaves them, because the box is on
-   * the screen they cover. Returns whether it did anything; the bindings that call it keep the
-   * browser's own default for the chord shut either way.
+   * the call's view. Settings and Help are left first where a box waits behind them, as their Back
+   * leaves them, because the box is on the screen they cover. Returns whether it did anything:
+   * Ctrl+S keeps the browser's Save page shut either way where dispatch reaches it — dispatch stands
+   * down under the full-screen glossary and while an input method composes, before it swallows
+   * anything — while Ctrl+Enter stays the field's or the browser's in another text field or on a
+   * link, and the browser's where no box waits.
    *
    * `#403 composer-key-global`. The owner, in two columns: "when a message in the right column is
    * highlighted and focus is elsewhere. But if focus was in the left column it worked. It seemed
@@ -99,7 +106,8 @@ export interface WriteKeys {
    * The rule in every view: the chord never changes the view when the view on screen has a box. Main, All,
    * a thread and two columns always have one. The thread list has one while Main channel puts the main
    * channel's box at the foot of its cards (`#419`), or while a reply is open among them (`#410`): it is
-   * left only where it has neither. Settings and Help are screens over the view, not views, and are left.
+   * left only where it has neither. Settings and Help are screens over the view, not views, and are
+   * left where a box waits behind them (`#3359` below).
    *
    * `#3359 vibe-talk-mode-popup`. Transcripts over the list is the view on screen, and it has the
    * channel's box at its foot whether Main channel is on or not (`placeMainCard` puts it back in
@@ -107,6 +115,12 @@ export interface WriteKeys {
    * standing. It used to take the list down underneath the view where Main was off, and to send the
    * focus to the covered box at the cards' foot where Main was on. A reply among the covered cards
    * is the one box with nowhere in sight to write, so the key does nothing until Transcripts goes.
+   * Settings and Help over that reply, or over Documents, stay standing for the same reason: the
+   * chord decides whether a box waits on return before it leaves either screen, where it used to
+   * close the screen and only then find no box — Ctrl+Enter changing the screen for a key it still
+   * left to the browser. Documents has neither the voice box nor a channel on screen, and a reply
+   * the return still covers is judged by the layout that return decides (`replyCoveredOnReturn`),
+   * so a resize behind the screen neither strands the chord nor refuses a box about to come back.
    */
   writeFromKeyboard(): boolean;
   /** ↑ in the box of the channel while it is empty: the newest message selected, as a preference of Slack has it. */
@@ -152,11 +166,22 @@ export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, 
   return {
     composeFromKeyboard,
     writeFromKeyboard() {
-      // The search's guard (`#3359`): Settings or Help over sign-in stays
-      // standing, since closing either goes back to no box at all. Ctrl+Enter
-      // comes through here too, and does nothing there for the same reason.
-      if ((deps.screen() === "settings" || deps.screen() === "help") && deps.beforeSettings() !== "main") return false;
-      if (deps.screen() === "settings" || deps.screen() === "help") deps.closeSettings();
+      // Whether a box waits, decided before anything closes (`#3359`).
+      // Settings or Help over sign-in was only the first of these:
+      // Documents has no message box either, and neither does a return
+      // that still leaves a reply among the cards Transcripts covers,
+      // so the chord closed either screen and only then found nothing
+      // to write in. Ctrl+Enter comes through here too, and a refusal
+      // leaves it to the browser without having changed the screen for
+      // it. On the main screen itself there's nothing to close, and
+      // `composeFromKeyboard` refuses those states as it always did;
+      // Voice always has the agent's box, and the channel has its own
+      // in every layout the reply doesn't cover, the thread list with
+      // no box being left for its view below.
+      if (deps.screen() === "settings" || deps.screen() === "help") {
+        if (deps.beforeSettings() !== "main" || deps.view() === "docs" || deps.replyCoveredOnReturn()) return false;
+        deps.closeSettings();
+      }
       // In sight, not merely the layout: a list under Transcripts keeps its level (`#3359`).
       if (deps.threadListInSight() && !threadListHasBox()) deps.threadListBack();
       const held = document.activeElement;

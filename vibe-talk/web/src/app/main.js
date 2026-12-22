@@ -1793,7 +1793,7 @@ const { chooseMajorView, documentsQueryValue, documentsDeepLinkKey } = documents
 
 
 
-// The selector's document-level listeners (putting its popup away before a chord acts):
+// The selector's document-level listeners (putting its popup away on any chord):
 // web/src/view/documents/selector.ts (`createViewSelector`), wired here where they stood.
 documentsSelector.mount();
 
@@ -2306,7 +2306,7 @@ const twoColumns = createTwoColumns({
   reopenedViewsIncludes: (view) => REOPENED_VIEWS.includes(view),
   channelOnScreen: () => channelOnScreen(),
 });
-const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
+const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, replyCoveredOnReturn, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
 
 /**
  * The separator between the two columns, dragged to change their widths: web/src/view/channel's
@@ -4048,8 +4048,8 @@ const { composerGrowth, storedComposerGrow, applyComposerGrow, renderComposerGro
  *     message with that word still uncommitted. `isComposing` is the standard signal, and keyCode
  *     229 is what Safari and older Chromium report for the same keystroke instead.
  *   * NEVER ON A REPEAT. One press is one send. A key held down past the repeat delay fires its
- *     repeats as keydowns too, and since `#248 composer-key` a Ctrl+Enter pressed outside a box
- *     puts the focus IN the box, so its own repeats arrive here: they sent whatever draft the box
+ *     repeats as keydowns too, and since `#248 composer-key` a Ctrl+Enter that takes the reader to
+ *     a box puts the focus IN it, so its own repeats arrive here: they sent whatever draft the box
  *     was holding, a quarter of a second after the reader only asked to go to it. A held send
  *     key's repeats still have their default taken, so they type no run of new lines either.
  *
@@ -4093,7 +4093,8 @@ const { composerGrowth, storedComposerGrow, applyComposerGrow, renderComposerGro
 // using keyboard, I want to jump to text entry and start typing. Google chat uses Cmd-s for that and
 // I'm ok with that." The search keeps "/" and its glass. See `writeFromKeyboard`.
 //
-// `#344 search-shortcut` gave the search Ctrl+/ (Cmd+/), from anywhere, at the owner's word: "want
+// `#344 search-shortcut` gave the search Ctrl+/ (Cmd+/) — wherever its bar can show now,
+// `#3359` — at the owner's word: "want
 // reliable cmd-/ for search ... Sometimes just pressing '/' doesn't work ... prefer it to just be Cmd-/.
 // Currently that pops open help ... map it to Cmd-? (i.e. Cmd-shift-/)." So the list of keys is "?" and
 // Ctrl+? (Cmd+?) now. See `searchFromAnywhere` and `keyDispatch.onEverywhereKey`.
@@ -4127,8 +4128,9 @@ const { composerGrowth, storedComposerGrow, applyComposerGrow, renderComposerGro
 // what the keys do. The message boxes keep their own Enter (`onComposerKey`), the reading-width handle
 // its arrows and the search field its Escape; each runs first, at its element, and a key it handled
 // arrives here with `defaultPrevented` and is left alone. The table names those keys too, as answered
-// by someone else, so that the list is whole. The keys heard before all of them are the search's
-// chord and the message box's, which a binding marked `everywhere` hands to a second listener, at the
+// by someone else, so that the list is whole. The keys heard before all of them are the chords of
+// the six bindings marked `everywhere` — the places, the search, Go to message, the document
+// outline, Discuss and the message box — which that mark hands to a second listener, at the
 // window, in the capture phase (`keyDispatch.onEverywhereKey`, `#344 search-shortcut`, `#403 composer-key-global`);
 // it walks the same table.
 //
@@ -4226,6 +4228,7 @@ const keyboard = createKeyboardComposition({
   threadListInSight: () => threadListInSight(),
   channelInSight: () => channelInSight(),
   channelInSightOnReturn: () => channelInSightOnReturn(),
+  replyCoveredOnReturn: () => replyCoveredOnReturn(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   shownRowFor: (row) => shownRowFor(row),
@@ -5530,6 +5533,11 @@ function closeTranscripts() {
   placeMainCard();
   inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
   drawSelection();
+  // `#3359`: a reply that waited rather than reopen among the covered
+  // cards (`reopenPendingReply`) gets its list back here. No redraw was
+  // owed one — the cards never changed under the view — so closing the
+  // view is the pass that has to ask.
+  reopenPendingReply();
   documentsSelector.sync();
   scheduleBackSync();
 }
@@ -6400,7 +6408,25 @@ const ownReadSwitch = createKeptSwitch({
 const labelsView = mountLabels({
   lookup: (id) => el(id),
   request: (path, options) => /** @type {any} */ (api(path, options)),
-  openLabel: (label) => { showScreen("main"); filterToLabel(label); },
+  // `#3359 vibe-talk-mode-popup`: the jump the comment above promises,
+  // whole. Showing the main screen alone returned the reader to
+  // whatever view Settings stood over and then filtered behind it —
+  // the channel's hidden bar in Documents, Voice standing under a
+  // channel-label query, Transcripts still covering the filtered
+  // list. A label chosen outright isn't a key to refuse, so the
+  // callback leaves Settings as its Back does, enters the channel
+  // through `chooseMajorView` (Transcripts closed, the entry read
+  // made) and only then filters. Where Settings would return
+  // somewhere other than the main screen — sign-in, with a labels
+  // list an earlier visit left drawn — there's no channel to jump
+  // to, and the press stays put rather than showing a main screen
+  // nobody signed in to.
+  openLabel: (label) => {
+    if (screens.beforeSettings() !== "main") return;
+    closeSettings();
+    chooseMajorView("discord");
+    filterToLabel(label);
+  },
   guard: (run) => guardQuietly(run),
 });
 
@@ -7462,6 +7488,7 @@ const replySession = createReplySession({
   shownNode: (node) => shownNode(node),
   sideShowing: () => sideShowing(),
   sideColumnUp: () => sideColumnUp(),
+  channelInSight: () => channelInSight(),
   layoutShown: { columns: () => layoutShown.columns() },
   pinsView: () => pinsView(),
   channelContexts,

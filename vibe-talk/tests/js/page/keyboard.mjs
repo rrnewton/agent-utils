@@ -601,7 +601,7 @@ test("Ctrl+S AND Cmd+S GO TO THE MESSAGE BOX from the list, the search field and
     assert.equal(page.screen(), "main", `Ctrl+S on ${screen} did not go back to the list`);
     assert.equal(focused(page), page.el("channel-compose-text"), `Ctrl+S on ${screen} left the focus on ${focusName(page)}`);
   }
-  // With a reply open in the list, the reply's box, from anywhere on the screen (`#410
+  // With a reply open in the list, the reply's box, from the list (`#410
   // inline-reply-editor`); and "/" on the list is the search, the reply left open under it.
   const reply = await keyboardPage();
   await openReplyOn(reply, tallChannel(30), 2);
@@ -638,7 +638,7 @@ test("Ctrl+S AND Cmd+S GO TO THE MESSAGE BOX from the list, the search field and
   }
 });
 
-test("Ctrl+Enter OUTSIDE A BOX goes to the message box; in a box it sends, as it always has", async () => {
+test("Ctrl+Enter OUTSIDE A TEXT FIELD AND OFF A LINK goes to the message box; in a box it sends, and the search field keeps it", async () => {
   // `#248 composer-key`. "Or maybe Cmd-enter could jump to it if it's not highlighted (or send message
   // if it is highlighted with non-zero chars in it)."
   for (const fields of [{ ctrlKey: true }, { metaKey: true }]) {
@@ -658,12 +658,12 @@ test("Ctrl+Enter OUTSIDE A BOX goes to the message box; in a box it sends, as it
   await pressHere(atTop, "Enter", { ctrlKey: true });
   assert.equal(focused(atTop), atTop.el("channel-compose-text"), `Ctrl+Enter on a message left the focus on ${focusName(atTop)}`);
   assert.equal(channelRow(atTop, "1").getAttribute("data-collapsed"), collapsed, "Ctrl+Enter opened the message as Enter does");
-  // In the reply box it sends; on the reply screen outside it, it goes to it.
+  // In the reply box it sends; from the list beside it, it goes to it.
   const reply = await keyboardPage();
   await openReplyOn(reply, tallChannel(30), 2);
   let event = await press(reply, reply.el("scroll-area"), "Enter", { ctrlKey: true });
   assert.equal(focused(reply), reply.el("reply-text"), `Ctrl+Enter on Reply left the focus on ${focusName(reply)}`);
-  assert.equal(reply.repliesPosted.length, 0, "Ctrl+Enter outside the box sent the reply");
+  assert.equal(reply.repliesPosted.length, 0, "Ctrl+Enter from the list beside the reply sent it");
   await reply.el("reply-text").setValue("on it");
   event = await press(reply, reply.el("reply-text"), "Enter", { ctrlKey: true });
   assert.equal(event.defaulted, false);
@@ -676,7 +676,7 @@ test("Ctrl+Enter OUTSIDE A BOX goes to the message box; in a box it sends, as it
   assert.equal(focused(search), search.el("search-field"), `Ctrl+Enter in the search field moved the focus to ${focusName(search)}`);
 });
 
-test("a HELD Ctrl+Enter outside a box goes to the box and sends NOTHING: its repeats land in the box", async () => {
+test("a HELD Ctrl+Enter from the LIST goes to the box and sends NOTHING: its repeats land in the box", async () => {
   // `#248 composer-key`. The first keydown of a held chord puts the focus in the box; every repeat
   // after it is a keydown IN the box, where Ctrl+Enter is the send. They sent the draft the box
   // held, a quarter of a second after the reader asked only to go to it. One press is one send.
@@ -3629,7 +3629,7 @@ test("ON A MAC, Ctrl+K in a message box is the box's own (delete to the end of t
   assert.equal(event.defaulted, false);
   assert.equal(focused(page), picker, `Ctrl+K on the list on a Mac left the focus on ${focusName(page)}`);
   await press(page, picker, "Escape");
-  // Ctrl+S edits nothing on a Mac, and is the message box there as everywhere: from the box, the box.
+  // Ctrl+S edits nothing on a Mac, and is the message box's there as elsewhere: from the box, the box.
   // `#248 composer-key`.
   event = await press(page, box, "s", { ctrlKey: true, code: "KeyS" });
   assert.equal(event.defaulted, false, "Ctrl+S in the box on a Mac was left to the browser's Save page");
@@ -3735,12 +3735,13 @@ test("? AND Ctrl+? open the list of every key, and Esc goes back to where they w
   assert.ok(replyInStream(reply), "back from Help, the reply was put away");
 });
 
-// --- the search from anywhere (#344 search-shortcut) ---------------------------------------------
+// --- the search wherever its bar can show (#344 search-shortcut, #3359) ---------------------------
 //
 // The owner: "want reliable cmd-/ for search ... Sometimes just pressing '/' doesn't work ... prefer it
 // to just be Cmd-/. Currently that pops open help ... map it to Cmd-? (i.e. Cmd-shift-/)." A bare "/"
-// is a character in a field, the picker's type-to-find and nothing with single keys off; the chord is
-// none of those. tests/search_chord_browser.py presses the same chords in Chromium through CDP.
+// is a character in a field, the picker's type-to-find and nothing with single keys off; the chord has
+// none of those focus exceptions, wherever the bar can show. tests/search_chord_browser.py presses
+// the same chords in Chromium through CDP, and holds the list to the same qualified promise.
 
 /** Whether the search is open with its field holding the focus. */
 const searchReady = (page) => !page.el("search-field").hidden && focused(page) === page.el("search-field");
@@ -3753,7 +3754,7 @@ async function keyboardPageOn(script, platform = "Linux x86_64") {
   return page;
 }
 
-test("`#344 search-shortcut`: Ctrl+/ AND Cmd+/ OPEN THE SEARCH FROM ANYWHERE, whatever holds the focus, and a bare / is as it was", async () => {
+test("`#344 search-shortcut`: Ctrl+/ AND Cmd+/ OPEN THE SEARCH WHEREVER ITS BAR CAN SHOW, whatever holds the focus there, and a bare / is as it was", async () => {
   for (const [platform, mod] of [["Linux x86_64", "ctrlKey"], ["MacIntel", "metaKey"]]) {
     const said = `${platform}, ${mod === "ctrlKey" ? "Ctrl" : "Cmd"}+/`;
     /** The chord on `target`: the key taken, the main screen up, the search open and its field focused. */
@@ -3922,9 +3923,9 @@ test("`#344 search-shortcut`: Ctrl+/ AND Cmd+/ OPEN THE SEARCH FROM ANYWHERE, wh
   assert.equal(signin.screen(), "help", "Ctrl+/ closed Help over sign-in on its way to nothing");
   assert.equal(signin.el("search-field").hidden, true, "Ctrl+/ in Help over sign-in opened the search");
   // The chords beside it keep the same guard: Go to message and Ctrl+S (and
-  // Ctrl+Enter, which is Ctrl+S outside a box) both left Settings or Help
-  // first and only then found no main screen, so each closed a screen on its
-  // way to nothing. None of them opens anything there.
+  // Ctrl+Enter, which is Ctrl+S outside a text field and off a link) both
+  // left Settings or Help first and only then found no main screen, so each
+  // closed a screen on its way to nothing. None of them opens anything there.
   for (const [what, key, fields, taken] of [
     ["Go to message", "m", { ctrlKey: true, altKey: true }, true],
     ["Ctrl+S", "s", { ctrlKey: true }, true],
@@ -4037,7 +4038,7 @@ test("`#3359 vibe-talk-mode-popup`: WELCOME AND DOCUMENTS REFUSE THE CHANNEL'S S
   // The one menu a refused chord still loses, by the selector's own rule
   // rather than the search's: its document-capture listener dismisses the
   // mode popup on any Ctrl or Cmd chord, refused or not, so a chord never
-  // acts underneath an open list. The records name that exception now.
+  // leaves an open list standing. The records name that exception now.
   await page.el("view-switch").click();
   await page.settle();
   assert.equal(page.el("mode-popup").hidden, false, "fixture: the mode popup didn't open in Documents");
@@ -4133,7 +4134,40 @@ test("THE LIST OF KEYS IS THE KEYMAP: every binding's words and meaning, in the 
     // `#344 search-shortcut` gave it ${mod}+/, and the list says where that chord went from Help.
     // `#2107`: the title is its base again; the hover hint adds the words at show time (below).
     assert.equal(page.el("search-toggle").getAttribute("title"), "Search messages", platform);
-    assert.ok(list.includes(`${mod}+/ searches from anywhere`), `${platform}: the list of keys does not say ${mod}+/ searches`);
+    // `#3359`: wherever the bar can show, not anywhere — the list used
+    // to promise Settings and Help without the Documents, sign-in and
+    // covered-list refusals the chord actually makes, and Ctrl+S made
+    // the same promise for a box that isn't always there.
+    assert.ok(list.includes(`${mod}+/ searches from a message box`), `${platform}: the list of keys does not say ${mod}+/ searches`);
+    assert.ok(!list.includes(`${mod}+/ searches from anywhere`), `${platform}: the list still promises the search anywhere`);
+    assert.ok(list.includes("in Documents, or where no list is in sight, it does nothing"),
+      `${platform}: the list doesn't name the search's refusals`);
+    assert.ok(list.includes("The message box, wherever one waits"), `${platform}: the list doesn't name the write chord`);
+    assert.ok(!list.includes("The message box, from anywhere"), `${platform}: the list still promises a box anywhere`);
+    assert.ok(list.includes("there's no box to go to, and it leaves the screen standing"),
+      `${platform}: the list doesn't name the write chord's refusals`);
+    // The other two chords this commit unpromised: the first pass didn't
+    // change Ctrl+Enter at all, so it kept "anywhere else", and Go to
+    // message's refusal stood unheld in either suite. Ctrl+Enter's screen
+    // qualification isn't the whole binding either — the search field and
+    // a link refuse it where Ctrl+S acts, as the tests above and dom.test
+    // hold by hand — so the pin names the focus exceptions too. Ctrl+S
+    // and Ctrl+/, two of the six everywhere bindings, also say the glossary
+    // keeps their browser defaults, since dispatch returns there before it
+    // swallows anything.
+    assert.ok(list.includes("Outside a text field and off a link, the message box wherever one waits"),
+      `${platform}: the list doesn't qualify Ctrl+Enter's focus`);
+    assert.ok(!list.includes("Anywhere else, the message box") && !list.includes("Elsewhere, the message box"),
+      `${platform}: the list still promises Ctrl+Enter a box elsewhere`);
+    assert.ok(list.split("full-screen glossary covers the page").length - 1 >= 2,
+      `${platform}: the list doesn't name the glossary for Ctrl+S and Ctrl+/`);
+    assert.ok(!list.includes("Never the Save page"), `${platform}: the list still promises Save page away`);
+    assert.ok(list.includes("from anywhere the main screen is up or waits behind Settings or Help"),
+      `${platform}: the list doesn't qualify Go to message`);
+    assert.ok(list.includes("on sign-in or Welcome it does nothing"),
+      `${platform}: the list doesn't name Go to message's refusals`);
+    assert.ok(!list.includes("into, from anywhere, a message box included"),
+      `${platform}: the list still promises Go to message anywhere`);
     assert.ok(list.includes(`${mod}+? is ${mod}+Shift+/; ${mod}+/, which opened this list until now, searches`),
       `${platform}: the list of keys does not say where ${mod}+/ went`);
     assert.ok(list.includes(`${mod}+S, which searched until now, goes to the message box`),
@@ -4143,6 +4177,22 @@ test("THE LIST OF KEYS IS THE KEYMAP: every binding's words and meaning, in the 
   }
   assert.ok(markupHolds("screen-help", "keyboard-keys"), "the list of keys is not on the Help screen");
   assert.match(helpEntry("keyboard"), /id="keyboard-keys"/);
+  // `#3359`: Help's own paragraph above the list made both old promises
+  // in its own words, and a generated list can't correct prose it doesn't
+  // write. Hold the paragraph to the same qualifications.
+  const prose = helpEntry("keyboard").replace(/\s+/g, " ");
+  for (const words of ["goes to the message box wherever one waits",
+    "there's no box to go to, and it leaves the screen standing",
+    "Ctrl+Enter does the same outside a text field and off a link",
+    "opens the search wherever the channel's bar can show",
+    "in Documents, or where no list is in sight, it does nothing and closes no menu itself, though the mode popup still goes",
+    "While the full-screen glossary covers the page, or an input method is composing, Ctrl+S and Ctrl+/ don't act and the browser keeps their defaults"]) {
+    assert.ok(prose.includes(words), `Help's paragraph doesn't say "${words}"`);
+  }
+  for (const old of ["goes to the message box from anywhere", "opens the search from anywhere",
+    "never saves the page", "when you are not in a box"]) {
+    assert.ok(!prose.includes(old), `Help's paragraph still promises "${old}"`);
+  }
 });
 
 test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows it on hover, with the reader's modifier, and the switch and a coarse pointer turn it off", async () => {
