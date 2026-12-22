@@ -18,8 +18,9 @@ The owner's priority-0 ask, measured rather than assumed, on a phone
   an open day is a level of its own, so Back, Escape and the place key find
   the index first with the keys on the view in sight, and Transcripts over
   the thread list is painted over the cards rather than merely unhidden
-  behind them, with the scroll, card and writing keys all landing on
-  Transcripts whether Main channel is on or not;
+  behind them, with the scroll keys moving the day and the card, row and
+  channel-global keys doing nothing behind it, whether Main channel is on
+  or not;
   `scripts/screenshots.py`'s settle puts the Fetch menu
   away in Documents and the popup away over Discuss, which stays up;
   Transcripts is entered and left through the popup, Ctrl+7 goes there
@@ -161,6 +162,12 @@ class Keys(TypedDict):
     selected: list[str]
     cards: int
     chunks: int
+    searchHidden: bool
+    readMode: str | None
+    pinned: bool
+    links: str | None
+    author: str | None
+    folded: int
     tag: str | None
     depth: int | None
 
@@ -183,13 +190,22 @@ KEYS_JS = """() => {
       `${row.closest('#side-column') ? 'side' : 'main'}:${row.getAttribute('data-id')}`),
     cards: document.querySelectorAll('#side-cards > li').length,
     chunks: document.querySelectorAll('#transcripts-log .transcript-chunk').length,
+    searchHidden: el('search-field').hidden,
+    readMode: el('todo-filter').getAttribute('data-read-mode'),
+    pinned: el('pane-discord').hasAttribute('data-pinned-only'),
+    links: el('links-filter').getAttribute('aria-pressed'),
+    author: el('author-filter').getAttribute('data-author'),
+    folded: document.querySelectorAll('#discord-log > li[data-collapsed="true"]').length,
     tag: back.tag || null, depth: back.depth ?? null,
   };
 }"""
 
-# The scroll keys animate, and Home in a day loads the window before it, so a
-# reading taken two frames after a key is a reading of the journey. Fifteen
-# frames saying the same thing about both scrollers and the day is the end.
+# The scroll keys animate, so a reading taken two frames after a key is a
+# reading of the journey, and fifteen frames saying the same thing about both
+# scrollers settles one. That isn't proof an asynchronous load landed, though:
+# on a hot host a day's fetch can outlast any frame count while nothing on
+# screen moves, so wherever a check asserts chunks or the foot, the walk waits
+# for that condition itself first and only then takes a stable reading.
 SCROLL_STABLE_JS = """() => new Promise((done) => {
   let last = '', same = 0;
   const tick = () => {
@@ -543,7 +559,7 @@ def walk_through(walk: Walk, url: str) -> None:
                "Ctrl+3 didn't show the thread list")
 
     def covered(before: Keys, why: str) -> None:
-        """A day over the covered cards: every key lands on Transcripts, Ctrl+S included."""
+        """A day over the covered cards: the scroll keys move it, and the channel's keys do nothing."""
         def held_of(keys: Keys) -> tuple[float, str | None, str | None, str | None, list[str], int]:
             return (keys["side"], keys["main"], keys["order"], keys["unpack"], keys["selected"], keys["cards"])
 
@@ -560,6 +576,9 @@ def walk_through(walk: Walk, url: str) -> None:
                    and keys["composerShown"] and keys["depth"] == (before["depth"] or 0) + 1,
                    f"{why}: the index hasn't the keys and the channel's box in sight: {keys}")
         open_day()
+        walk.until("() => { const a = document.getElementById('scroll-area');"
+                   " return a.scrollHeight - a.clientHeight - a.scrollTop <= 2; }",
+                   f"{why}: the day didn't open at its foot")
         day = walk.keys()
         walk.check(day["tag"] == "transcript-day" and day["depth"] == (before["depth"] or 0) + 2
                    and day["scroll"] > 100,
@@ -567,29 +586,48 @@ def walk_through(walk: Walk, url: str) -> None:
         # The scroll keys move the day. Home loads the window before the one
         # drawn, which only reaching that day's top can do, and End is its foot.
         page.keyboard.press("PageUp")
+        walk.until(f"() => document.getElementById('scroll-area').scrollTop < {day['scroll'] - 100}",
+                   f"{why}: PgUp didn't move the day")
         keys = walk.keys()
         walk.check(keys["focus"] == "scroll-area" and keys["scroll"] < day["scroll"] - 100,
                    f"{why}: PgUp didn't move Transcripts: {day} to {keys}")
         page.keyboard.press("End")
+        walk.until("() => { const a = document.getElementById('scroll-area');"
+                   " return a.scrollHeight - a.clientHeight - a.scrollTop <= 2; }",
+                   f"{why}: End didn't find the day's foot")
         keys = walk.keys()
         walk.check(keys["scrollHeight"] - keys["scrollClient"] - keys["scroll"] <= 2,
                    f"{why}: End didn't find the day's foot: {keys}")
         page.keyboard.press("Home")
+        # The asserted condition itself, since the window before the day arrives
+        # by fetch and a stable scroll says nothing about whether it landed.
+        walk.until(f"() => document.querySelectorAll('#transcripts-log .transcript-chunk').length > {day['chunks']}",
+                   f"{why}: Home didn't load the window before the day")
         keys = walk.keys()
         walk.check(keys["focus"] == "scroll-area" and keys["chunks"] > day["chunks"],
                    f"{why}: Home didn't reach the day's top and load what came before: {day} to {keys}")
         page.keyboard.press("End")
+        walk.until("() => { const a = document.getElementById('scroll-area');"
+                   " return a.scrollHeight - a.clientHeight - a.scrollTop <= 2; }",
+                   f"{why}: End after Home didn't find the day's foot")
         keys = walk.keys()
         walk.check(keys["scrollHeight"] - keys["scrollClient"] - keys["scroll"] <= 2,
                    f"{why}: End after Home didn't find the day's foot: {keys}")
-        # The cards' own keys, and a row key: nothing behind the view changes,
-        # their place, selection, kept choices and history included.
-        for key in ("a", "d", "u", "j"):
+        # The cards' own keys, a row key, and the keys no pane owns, which ask the
+        # channel directly and went on folding, filtering, searching and leaving
+        # threads nobody could see: nothing behind the view changes, their place,
+        # selection, kept choices, search bar and history included.
+        channel = (keys["searchHidden"], keys["readMode"], keys["pinned"], keys["links"],
+                   keys["author"], keys["folded"], keys["scroll"])
+        for key in ("a", "d", "u", "j", "^", "ArrowLeft", "b", ";", ":", "Control+;", "h",
+                    "Shift+P", "Shift+L", "Shift+M", "/", "Control+/"):
             page.keyboard.press(key)
             keys = walk.keys()
             walk.check(held_of(keys) == held and keys["focus"] == "scroll-area"
+                       and (keys["searchHidden"], keys["readMode"], keys["pinned"], keys["links"],
+                            keys["author"], keys["folded"], keys["scroll"]) == channel
                        and keys["tag"] == "transcript-day" and keys["depth"] == day["depth"],
-                       f"{why}: {key} acted on covered cards: {held} to {keys}")
+                       f"{why}: {key} acted behind Transcripts: {held} {channel} to {keys}")
         page.keyboard.press("Control+s")
         keys = walk.keys()
         walk.check(keys["focus"] == "channel-compose-text" and keys["composerShown"]
@@ -938,8 +976,9 @@ def main() -> int:
                     else:
                         walk_through(walk, url)
                         report.append(f"{name} {width}x{height}: a press changed nothing, 44px checked rows "
-                                      "above the button, five dismissals, Space, a day's focus and every key "
-                                      "over the covered thread list in both Main settings, chords and ?v=docs")
+                                      "above the button, five dismissals, Space, a day's focus, and the scroll, "
+                                      "card, row and channel-global keys over the covered thread list in both "
+                                      "Main settings, chords and ?v=docs")
                     check(not errors, f"{name}: the page threw: {errors}")
                     context.close()
             finally:

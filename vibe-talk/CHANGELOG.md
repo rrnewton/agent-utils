@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.3 — 2026-12-22
+
+The keys no pane owns don't reach the channel Transcripts covers either. The left arrow used to leave a hidden thread and move its history, Escape cleared All's invisible thread selection, and the bookmark, fold steps, read mode, filters and search all acted unseen; each now asks whether the column it changes is in sight, so the right thread beside Transcripts keeps its own fold, read-mode, search and way back while the left column's bookmark and filters stay refused from either side. A live reply also can't light that right column, hand it a focus you lost in a day, or let `c` copy from it, because the pane in use is the one you last used while the view stands, and a poll no longer clears the selection under it. The channel's box stands at Transcripts' foot unless a reply is open among the covered cards, since an open reply hides both column boxes and has nowhere in sight to go. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.2 — 2026-12-22
 
 Transcripts covers what it stands over for the keys as well as the eye. Its cover of the thread list was paint alone, so PgUp, Home and End moved or selected unseen cards, `a` changed a kept choice nobody could see, and Ctrl+S either took the list down underneath the view or sent the focus to the covered box at the cards' foot, depending on Main channel; the view has the channel's box at its foot in both settings now, and closing it finds the list, its place and its focus where they were. A poll or a reopen in the right column no longer blanks that column's thread while Transcripts stands on the left, closing a day leaves the keys on the view in sight rather than the body, and a lit card nobody can see doesn't take the first Escape. (#3359 vibe-talk-mode-popup)

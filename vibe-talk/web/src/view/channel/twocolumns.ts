@@ -194,6 +194,8 @@ export interface TwoColumns {
   threadListOnScreen(): boolean;
   /** Whether the reader can see the thread list: on screen, and Transcripts not covering it (`#3359`). */
   threadListInSight(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   readonly sideThreads: Map<string, { id: string; summary: unknown }>;
   sideShowing(): boolean;
   readonly COLUMNS_TOO_NARROW: string;
@@ -325,6 +327,24 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * none of them can act on cards nobody can see. On screen and not in sight is the covered list.
    */
   const threadListInSight = () => threadListOnScreen() && !deps.transcriptsOpen();
+
+  /**
+   * Whether the reader can SEE the channel in the column being worked on (`#3359`), which is what
+   * a key no pane owns must ask about the column its act changes. The row keys funnel through a
+   * pane, so a hidden list left them nothing; ←, the thread strip, the bookmark, the fold steps,
+   * the read mode, the filters and the search ask the channel directly, and each went on acting
+   * on rows Transcripts had hidden — ← even left a hidden thread and moved its history. The
+   * column is the whole point, since a blanket Transcripts check would take the right thread's
+   * keys away beside the view: the left channel is out of sight under Transcripts or behind the
+   * thread list, while the right one is in sight whenever it's drawn and the list isn't covered.
+   * The screen isn't asked here, as the callers that care already ask it, and the search chord
+   * has to judge the channel under Settings before it leaves Settings for it.
+   */
+  const channelInSight = (): boolean => {
+    if (deps.view() !== "discord") return false;
+    if (deps.columnSide()) return sideColumnUp() && !(layoutShown.threadList() && deps.transcriptsOpen());
+    return !deps.transcriptsOpen() && !layoutShown.threadList();
+  };
 
   /**
    * By channel, the thread the right column shows, as `{id, summary}`, for this session: two columns
@@ -1060,7 +1080,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
 
 
   return {
-    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, sideThreads, sideShowing,
+    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, sideThreads, sideShowing,
     COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn,
     threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns,
     moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore,

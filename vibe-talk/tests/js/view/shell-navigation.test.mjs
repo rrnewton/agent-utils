@@ -45,7 +45,8 @@ function makeNavigation(state) {
     }),
     root: () => el("root"),
     el, leftEl: el,
-    inSide: () => false, mainColumn: () => "main", inColumn: (_c, act) => act(), sideColumn: () => "side",
+    inSide: () => state.column === "side", mainColumn: () => "main", sideColumn: () => "side",
+    inColumn: (column, act) => { const held = state.column; state.column = column; try { return act(); } finally { state.column = held; } },
     sideMode: () => state.sideMode, sideThreadId: () => state.sideThread,
     selectedChannelId: () => state.channel, selection: () => state.selection,
     layoutColumns: () => state.layout === "two", layoutThreadList: () => state.layout === "list",
@@ -89,9 +90,11 @@ function makeNavigation(state) {
       linkedMark: () => state.mark,
       putOutLinkedMark: () => { state.mark = null; calls.push(["markOut"]); },
     } : {}),
-    cardsCycle: () => false, threadListInSight: () => state.layout === "list" && state.transcripts !== true,
-    rowShown: () => true, visibleList: () => ({ children: state.listRows ?? [] }),
-    rowOnScreen: () => true, eachColumn: (act) => act(), openReadRun: () => {}, setSearchOpen: () => {},
+    cardsCycle: () => state.cardsCycle === true,
+    channelInSight: () => state.column === "side" ? state.sideInSight !== false : state.transcripts !== true && state.layout !== "list",
+    rowShown: () => true, visibleList: () => state.visibleList ?? { children: state.listRows ?? [] },
+    rowOnScreen: () => true,
+    eachColumn: (act) => { for (const column of state.columns ?? ["main"]) { const held = state.column; state.column = column; try { act(); } finally { state.column = held; } } }, openReadRun: () => {}, setSearchOpen: () => {},
     finishPackSlide: () => {}, headOfList: () => 0, renderScrollTools: () => {},
     revealRow: (_row, center) => { (state.reveals ??= []).push(center); },
     toPosition: (area, top) => { area.scrollTop = top; },
@@ -747,4 +750,32 @@ test("`#2080`: a jump short of loaded history offers Load older as its next step
   assert.ok(calls.some((call) => Array.isArray(call) && call[0] === "error" &&
     call[1] === "That message is further back than what's loaded."),
     "a further-back jump did not name its reason");
+});
+
+test("`#3359 shell navigation`: a linked row is in sight by its own column, so covered cards don't take Escape and cards beside Transcripts do", () => {
+  const state = freshState();
+  state.transcripts = true;
+  state.cardsCycle = true;
+  const { nav, elements } = makeNavigation(state);
+  // The factory asks for these by id, so the test holds the same elements it does.
+  nav.linkedRowShown({ parentNode: null });
+  const cards = elements.get("side-cards");
+  assert.ok(cards, "fixture: the navigation never asked for the cards");
+  elements.set("side-scroll", { getBoundingClientRect: () => ({ top: 0, bottom: 600 }) });
+  const card = { parentNode: cards, getBoundingClientRect: () => ({ top: 40, bottom: 120 }) };
+  // Two columns: no thread list is laid out, and the cards are the reader's all the same.
+  state.layout = "two";
+  state.sideInSight = true;
+  assert.equal(nav.linkedRowShown(card), true, "a linked card beside Transcripts wasn't in sight");
+  // The list layout covered whole: the same box measures, and nobody can see it.
+  state.layout = "list";
+  state.sideInSight = false;
+  assert.equal(nav.linkedRowShown(card), false, "a linked card behind Transcripts took Escape");
+  // A plain row in the hidden left log is the same case without any cards.
+  state.layout = "one";
+  state.visibleList = { children: [] };
+  const row = { parentNode: state.visibleList };
+  assert.equal(nav.linkedRowShown(row), false, "a linked row under Transcripts took Escape");
+  state.transcripts = false;
+  assert.equal(nav.linkedRowShown(row), true, "the linked row wasn't in sight once the view went");
 });
