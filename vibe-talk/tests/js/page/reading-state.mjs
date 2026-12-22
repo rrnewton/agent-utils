@@ -588,6 +588,52 @@ test("`#3359 vibe-talk-mode-popup`: an empty right thread doesn't hide Main's Un
     "the side jump pass on the way back from Settings hid Main's Unread chip");
 });
 
+test("`#3359 vibe-talk-mode-popup`: a reply dealt with in the right thread decides Main's Unread chip again, both ways", async () => {
+  // The chip is Main's alone, but a side pass isn't always just a scroll.
+  // Main doesn't draw the reply, so the mirror only redraws its roots'
+  // counts, and that count is the whole of what the chip was offered for:
+  // Done left the chip standing over nothing, and putting the reply back
+  // never offered it again, which is the worse direction. A real browser
+  // won't reliably rescue either one, since the count and the button
+  // beside it share a line and nothing usually resizes.
+  const page = newPage();
+  const data = threadData();
+  data.messages.push(...Array.from({ length: 6 }, (_unused, at) =>
+    message({ id: `30${at}`, content: longMessage(`later ${at}`) })));
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  for (const m of data.messages) if (m.id !== "202") page.dealtWith.add(m.id);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await chooseReadMode(page, "Show read");
+  await twoColumns(page);
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the first thread isn't on the right");
+  const area = page.el("scroll-area");
+  area.scrollTop = area.scrollHeight - area.clientHeight;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), "1",
+    "fixture: Main's root doesn't count the unread reply");
+  assert.ok(rowWithId(page, "201").getBoundingClientRect().bottom <= 0,
+    "fixture: the root is still on Main's screen, so the chip has nothing to offer");
+  assert.equal(page.el("jump-unread").hidden, false, "fixture: Main at its foot offers no Unread chip");
+  await doneButton(sideRow(page, "202")).click();
+  await page.settle();
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), null,
+    "fixture: Done in the thread didn't take the count off Main's root");
+  assert.equal(page.el("jump-unread").hidden, true,
+    "Done in the right thread left Main's Unread chip standing over nothing");
+  await doneButton(sideRow(page, "202")).click();
+  await page.settle();
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), "1",
+    "fixture: putting the reply back didn't count it on Main's root again");
+  assert.equal(page.el("jump-unread").hidden, false,
+    "putting a reply back in the right thread didn't offer Main's Unread chip again");
+});
+
 test("#1167 jump-to-unread-chip: in a single thread too, at its foot the chip jumps back up to its unread message", async () => {
   const page = newPage();
   const messages = runThread(page, { tail: [["own", true], ["agent", true], ["agent", true], ["own", true]] });

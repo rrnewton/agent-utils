@@ -1018,7 +1018,37 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.searchInSight = true;
   screen = "help";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Help over sign-in for a list nobody signed in to");
+  // `#3359`: Ctrl+/ is taken either way, but it decides whether the search
+  // will act before a menu closes. A refused chord used to put down
+  // Recently dismissed's pop-out on its way to nothing, over sign-in and
+  // over a covered list alike, and the action menu over Transcripts alone.
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ left Settings over sign-in, or closed its pop-out on the way");
+  state.menus = [];
+  screen = "help";
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true], "Ctrl+/ left Help over sign-in");
   beforeSettings = "main";
+  state.searchInSight = false;
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ left Settings for a covered channel, or closed its pop-out on the way");
+  screen = "main";
+  state.menus = ["menu:actions"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ closed the action menu over a channel that isn't in sight");
+  // The call's view isn't the sight check's to refuse, so there the chord
+  // still closes the pop-out and leaves Settings for the search.
+  state.major = "voice";
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()),
+    [true, "closed menu:dismissed", "close settings", "search true", "field focus", "field select"],
+    "Ctrl+/ in the call's view didn't close the pop-out and then open the search");
+  state.major = "discord";
+  state.searchInSight = true;
   state.search = false;
   screen = "call";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ searched off the main screen");

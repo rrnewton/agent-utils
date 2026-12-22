@@ -5650,6 +5650,7 @@ const threadStripOwner = createThreadStrip({
   readFilterKeeps,
   renderCachedTimeline: () => renderCachedTimeline(),
   renderChannelRows: () => renderChannelRows(),
+  renderJumpUnread: () => renderJumpUnread(),
   hiddenEmpty: (m) => hiddenEmpty(m),
   drawnIds: () => [...el("discord-log").children].flatMap(idsOf),
   fromGatheredThread,
