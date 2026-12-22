@@ -164,9 +164,8 @@ def open_page(browser: Browser, url: str, width: int, height: int, mobile: bool 
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the channel already; this walk measures the bar as an
     # entry renders it, so enter it the way a reader arriving does — away and back.
-    page.click("#view-switch")
-    page.click("#view-switch")
-    page.click("#view-switch")
+    for _ in range(3):
+        browser_waits.cycle_view(page)
     page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     return page
 
@@ -230,13 +229,8 @@ def large_font_after_call(browser: Browser, url: str, width: int, height: int, n
     """The widest the pane gets — after a call, its note under Talk — in a 24px default font: past the
     bar's floor the pane wraps its own buttons, as a last resort, and nothing is drawn over anything."""
     page = open_page(browser, url, width, height)
-    # `documents-view-client`: the switch rotates Channel -> Documents -> Voice; press until the call is up.
-    for _ in range(3):
-        if page.get_attribute("#view-switch", "aria-pressed") != "false":
-            break
-        page.click("#view-switch")
-        page.wait_for_timeout(300)
-    page.wait_for_function("() => document.getElementById('view-switch').getAttribute('aria-pressed') !== 'false'",
+    browser_waits.choose_mode(page, "voice")
+    page.wait_for_function("() => document.getElementById('view-switch').getAttribute('data-mode') === 'voice'",
                            timeout=10_000)
     page.evaluate("() => { document.documentElement.style.fontSize = '24px'; }")
     page.evaluate(AFTER_CALL_JS)
@@ -266,7 +260,8 @@ MENU_JS = """() => {
     dock: box('dock'), barHeight: document.getElementById('control-bar').getBoundingClientRect().height,
     list: box('scroll-area'), mode: document.getElementById('todo-filter').getAttribute('data-read-mode'),
     focus: document.activeElement ? document.activeElement.id : null,
-    pressed: document.getElementById('view-switch').getAttribute('aria-pressed'),
+    viewMode: document.getElementById('view-switch').getAttribute('data-mode'),
+    popup: shown('mode-popup'),
     word: document.getElementById('view-switch-label').textContent,
   };
 }"""
@@ -363,7 +358,7 @@ def hide_reader(page: Page, where: str, touch: bool, shots: Path | None, width: 
     # Kept: a reload opens with it hidden.
     page.reload()
     page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-    check(page.get_attribute("#view-switch", "aria-pressed") == "false", f"{where}: the reload left the channel")
+    check(page.get_attribute("#view-switch", "data-mode") == "discord", f"{where}: the reload left the channel")
     page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_timeout(300)
     now = menu_state(page)
@@ -385,7 +380,7 @@ def action_menu(browser: Browser, url: str, width: int, height: int, touch: bool
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.wait_for_timeout(300)
     now = menu_state(page)
-    check(now["pressed"] == "false" and now["word"] == "Channel", f"{where}: the view button on the channel says {now}")
+    check(now["viewMode"] == "discord" and now["word"] == "Channel", f"{where}: the mode button on the channel says {now}")
     check(now["open"] is False and now["expanded"] == "false", f"{where}: the menu is open before it is asked for: {now}")
     check(now["floating"] == [], f"{where}: {now['floating']} still float in the chip row")
     beside(now, where)
@@ -433,40 +428,52 @@ def action_menu(browser: Browser, url: str, width: int, height: int, touch: bool
     now = menu_state(page)
     check(now["open"] is False and now["focus"] == "action-menu-open", f"{where}: Escape left {now}")
     hide_reader(page, where, touch, shots, width, height)
-    # The view button: presses rotate Channel -> Documents -> Voice (`documents-view-client`),
-    # then Enter and Space from the keys.
-    for _ in range(3):
-        if page.get_attribute("#view-switch", "aria-pressed") != "false":
-            break
-        press(page, "#view-switch", touch)
-        page.wait_for_timeout(300)
+    # The mode button (`#3359 vibe-talk-mode-popup`): a tap opens the checked list and
+    # changes nothing, a row chooses, and Enter and Space work the menu from the keys.
+    press(page, "#view-switch", touch)
+    page.wait_for_timeout(200)
     now = menu_state(page)
-    check(now["pressed"] == "true" and now["word"] == "Voice", f"{where}: a press on the view button left {now}")
+    check(now["popup"] is True and now["viewMode"] == "discord" and now["word"] == "Channel",
+          f"{where}: pressing the mode button changed the mode before a choice: {now}")
+    shot(page, shots, f"{width}x{height}-mode-popup")
+    press(page, "#mode-popup [data-view='voice']", touch)
+    page.wait_for_timeout(300)
+    now = menu_state(page)
+    check(now["popup"] is False and now["viewMode"] == "voice" and now["word"] == "Voice",
+          f"{where}: choosing Voice left {now}")
+    # Enter on the button opens on the current row; an arrow and Enter choose the channel.
     page.focus("#view-switch")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    check(menu_state(page)["popup"] is True and menu_state(page)["viewMode"] == "voice",
+          f"{where}: Enter on the mode button changed the mode")
+    page.keyboard.press("ArrowDown")
     page.keyboard.press("Enter")
     page.wait_for_timeout(300)
     now = menu_state(page)
-    check(now["pressed"] == "false" and now["word"] == "Channel", f"{where}: Enter on the view button left {now}")
-    # Coming to the channel puts the keys in its list, as it always has: back on the button for Space.
-    # Space rotates Channel -> Documents -> Voice, so it takes two presses now.
+    check(now["viewMode"] == "discord" and now["word"] == "Channel", f"{where}: the menu's keys left {now}")
+    # Space opens it too, and Escape puts it away choosing nothing.
     page.focus("#view-switch")
     page.keyboard.press(" ")
-    page.wait_for_timeout(300)
-    page.focus("#view-switch")
-    page.keyboard.press(" ")
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(200)
+    check(menu_state(page)["popup"] is True, f"{where}: Space opened no popup")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
     now = menu_state(page)
-    check(now["pressed"] == "true" and now["word"] == "Voice", f"{where}: Space on the view button left {now}")
+    check(now["popup"] is False and now["viewMode"] == "discord" and now["focus"] == "view-switch",
+          f"{where}: Escape left {now}")
+    browser_waits.choose_mode(page, "voice", touch=touch)
+    page.wait_for_timeout(300)
     # The call's transcript folds too: the menu is on the call's view as well.
     check(page.is_visible("#action-menu-open"), f"{where}: no action menu on the call's view")
-    check(page.get_attribute("#view-switch", "aria-label") == "Voice view",
-          f"{where}: the view button's name changed with it: {page.get_attribute('#view-switch', 'aria-label')!r}")
+    check(page.get_attribute("#view-switch", "aria-label") == "Mode: Voice",
+          f"{where}: the mode button does not name its mode: {page.get_attribute('#view-switch', 'aria-label')!r}")
     check(not errors, f"{where}: the page threw: {errors}")
     page.context.close()
     notes.append(f"{where}: the hamburger immediately left of the view button opened the menu, Hide reader took the "
                  "row away with no band, kept its keys and a reload, Show reader put it back, Expand all opened {folded} folded "
                  "messages and shut it, Collapse all folded them again, Summaries offered, none of them in the chip "
-                 "row, Escape shut it onto the hamburger; the view button pressed on the call's view and not on the channel's, by a tap, Enter and Space")
+                 "row, Escape shut it onto the hamburger; the mode button opened its checked list changing nothing, and a tap, Enter, an arrow and Space worked it")
 
 
 # `#1355 phone-bar-discuss-slot`: the phone bar at 375, 393 and 412px — Discuss a fixed

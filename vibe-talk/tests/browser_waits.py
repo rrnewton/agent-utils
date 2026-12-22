@@ -88,6 +88,82 @@ def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTO
             page.wait_for_timeout(int(_POLL_S * 1000))
 
 
+def choose_mode(page: Page, view: str, *, touch: bool = False) -> None:
+    """Choose a mode through the popup (`#3359 vibe-talk-mode-popup`): press the lower-right
+    button where the list isn't up, then press the mode's row. The press itself changes
+    nothing, which the popup's own walk holds; this is the reader's whole choice."""
+    if page.evaluate("() => document.getElementById('mode-popup').hidden"):
+        if touch:
+            page.tap("#view-switch")
+        else:
+            click_when_clear(page, "#view-switch")
+    page.wait_for_selector("#mode-popup", state="visible", timeout=HANG_BACKSTOP_MS)
+    row = f"#mode-popup [data-view='{view}']"
+    if touch:
+        page.tap(row)
+    else:
+        click_when_clear(page, row)
+
+
+# The popup's choosable rows, top to bottom (`MODE_ORDER` in `selector.ts`); the disabled
+# Shell row stands after them and the arrows wrap past it, so it isn't one of these.
+_POPUP_MODES = ("voice", "discord", "docs", "transcripts")
+
+
+def choose_mode_from_keyboard(page: Page, view: str) -> None:
+    """Choose a mode through the popup from the keyboard alone (`#3359 vibe-talk-mode-popup`),
+    for a walk that can't aim a click at the button: at 150% root the Documents view lays out
+    518px wide on a 360px screen, so the switch stands past the visual viewport's edge and a
+    coordinate click would only land by racing the frame, while a hand can pan to it.
+
+    Enter on the focused button opens the list standing on the current row, which is why this
+    isn't the old cycle's press — the press itself changes nothing. Home puts the choice on
+    ground that doesn't depend on where the list opened, the arrows walk down to the mode's
+    row, and Enter chooses it. Each step waits on its own condition — the list standing with
+    the focus inside it, each row the focus lands on, then the button's `data-mode` with the
+    list put away — never a dwell, and never the title, which now names the mode for a reader
+    rather than carrying the fact a walk should read."""
+    if view not in _POPUP_MODES:
+        raise ValueError(f"{view!r} isn't a mode the popup offers: {', '.join(_POPUP_MODES)}")
+    if page.evaluate("() => document.getElementById('mode-popup').hidden"):
+        page.focus("#view-switch")
+        page.keyboard.press("Enter")
+    elif not page.evaluate(
+            "() => document.getElementById('mode-popup').contains(document.activeElement)"):
+        # The list is up but the focus isn't in it, and a key landing outside dismisses it,
+        # so stand on a row first as opening it would have.
+        page.focus(f"#mode-popup [data-view='{_POPUP_MODES[0]}']")
+    wait_until(page,
+               "() => { const popup = document.getElementById('mode-popup');"
+               " return !popup.hidden && popup.contains(document.activeElement); }",
+               "the mode popup standing with the focus inside it")
+    page.keyboard.press("Home")
+    for row in _POPUP_MODES[:_POPUP_MODES.index(view) + 1]:
+        if row != _POPUP_MODES[0]:
+            page.keyboard.press("ArrowDown")
+        wait_until(page,
+                   "() => document.activeElement"
+                   f" && document.activeElement.getAttribute('data-view') === '{row}'",
+                   f"the popup's keys landing on {row}")
+    page.keyboard.press("Enter")
+    wait_until(page,
+               "() => document.getElementById('mode-popup').hidden"
+               f" && document.getElementById('view-switch').getAttribute('data-mode') === '{view}'",
+               f"Enter on the {view} row showing that mode")
+
+
+def cycle_view(page: Page, *, touch: bool = False) -> None:
+    """One step of the rotation the switch used to make on a press — Voice, Channel,
+    Documents, Voice — chosen through the popup instead. Walks written against the cycle
+    kept their presses' intent exactly when `#3359` landed, entry reads and polling
+    included, rather than each being rewritten to name a destination it didn't care about.
+    Transcripts stands in the channel pane, so a step from there goes to Documents, as the
+    cycle did."""
+    pane = page.evaluate(
+        "() => !document.getElementById('pane-docs').hidden ? 'docs'"
+        " : document.getElementById('pane-discord').hidden ? 'voice' : 'discord'")
+    choose_mode(page, {"voice": "discord", "discord": "docs", "docs": "voice"}[str(pane)], touch=touch)
+
 # --- the channel reads a page has out (`#2540 screenshots-label-longpress-detached`) ----------------------------------
 
 CHANNEL_READS_JS = r"""(() => {

@@ -295,8 +295,8 @@ def walk_saved_voice(context: BrowserContext, url: str, shots: Path | None) -> N
     expect_welcome(page, "saved-voice setup")
     # Choose Voice, so the record the page keeps says so, then reload.
     dismiss(page, "saved-voice setup")
-    page.click("#view-switch")  # Channel -> Documents
-    page.click("#view-switch")  # Documents -> Voice
+    browser_waits.cycle_view(page)  # Channel -> Documents
+    browser_waits.cycle_view(page)  # Documents -> Voice
     page.wait_for_function("() => !document.getElementById('pane-voice').hidden", timeout=10_000)
     page.reload(wait_until="load")
     page.wait_for_function("""() => !document.getElementById('screen-main').hidden

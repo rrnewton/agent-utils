@@ -203,9 +203,10 @@
    * hamburger, switch, the switch the same width in the same corner whatever the bar holds. Placed against the dock and kept clear by the pane, never over anything: the dock is
    * still the frame's third grid row, and the switch's room is in its flow.
    *
-   * 7.5rem holds "Channel" in DejaVu Sans, one of the widest common faces, at the 0.85rem every
-   * other word in the desktop dock is set in, with a little air after it: the width the switch had
-   * in the bar, give or take a few pixels, so the row that fitted still fits.
+   * 7.5rem holds the longest mode word in DejaVu Sans, one of the widest common faces, at the
+   * 0.85rem every other word in the desktop dock is set in, with air after it ("Documents"
+   * measures 87.3px of the 120px, `#3359`): the width the switch had in the bar, give or take
+   * a few pixels, so the row that fitted still fits.
    *
    * Every row stands on one floor (`align-items: end`, on the dock and in the pane): the switch is
    * set at the foot of the dock, so the controls beside it stand there too. The floor only shows
@@ -265,7 +266,7 @@
     padding-bottom: 0;
   }
 
-  /* A fixed width needs a word that cannot push past it: "Channel" fits with room to spare, and a
+  /* A fixed width needs a word that cannot push past it: every mode fits with room to spare, and a
      wider face ends it in an ellipsis inside the pill rather than across the column's edge. */
   #control-bar[data-placement="bottom"] .switch-word {
     min-width: 0;

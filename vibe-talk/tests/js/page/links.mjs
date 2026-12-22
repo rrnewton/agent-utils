@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
-import { CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
+import { cycleView, CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
   cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
@@ -140,7 +140,7 @@ test("`#543 in-app-message-links`: a marked link to a channel this app reads is 
 test("`#543 in-app-message-links`: a tap jumps to a reply — its thread opens over All and the message is landed — as ONE history entry, and Back puts the reader back in All on the message their eye was on, at the same height", async () => {
   const page = await linkedPage();
   const area = page.el("scroll-area");
-  const before = { length: page.history.length, facts: backFacts(page), top: rowWithId(page, "300").getBoundingClientRect().top,
+  const before = { index: page.history.index, facts: backFacts(page), top: rowWithId(page, "300").getBoundingClientRect().top,
     scroll: area.scrollTop };
   assert.equal(page.el("thread-select").value, "flat", "fixture: the channel did not open in All");
   assert.ok(before.scroll > 0, "fixture: the reader is not scrolled up the list");
@@ -150,7 +150,9 @@ test("`#543 in-app-message-links`: a tap jumps to a reply — its thread opens o
   assert.equal(page.el("thread-heading").hidden, false, "the jump did not open the reply's thread");
   assert.equal(page.el("thread-select").value, "thread:spaces/A/threads/another");
   assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the linked reply was not landed on");
-  assert.equal(page.history.length - before.length, 1, "the jump did not push exactly one entry");
+  // The index, not the length (`#3359`): choosing a mode goes back through the popup's
+  // entry, so a forward entry may stand above the reader and a push cuts it off.
+  assert.equal(page.history.index - before.index, 1, "the jump did not push exactly one entry");
   assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the jump is not one level over the channel");
 
   await page.browserBack();
@@ -198,14 +200,14 @@ test("`#1082 documents-back-chain`: a document link in a message opens the reade
   area.scrollTop += row.getBoundingClientRect().top - area.getBoundingClientRect().top - 40;
   await area.dispatch("scroll");
   await page.settle();
-  const before = { length: page.history.length, top: rowWithId(page, "300").getBoundingClientRect().top };
+  const before = { index: page.history.index, top: rowWithId(page, "300").getBoundingClientRect().top };
   assert.ok(area.scrollTop > 0, "fixture: the reader is not scrolled up to the link");
 
   const tap = await tapLink(page, linkIn(rowWithId(page, "300")));
   assert.equal(tap.prevented, true, "the document link was left to the browser");
   await untilDeepLink(page, () => !page.el("docs-reader").hidden && page.el("doc-title").text().includes("The guide"));
   assert.equal(page.tab(), "docs", "the document link did not open the Documents view");
-  assert.equal(page.history.length - before.length, 1, "the document jump did not push exactly one entry");
+  assert.equal(page.history.index - before.index, 1, "the document jump did not push exactly one entry");
   assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the document open is not one jump level over the channel");
 
   await page.browserBack();
@@ -488,13 +490,13 @@ test("`#2815 vibe-talk-draft-jump-pushes-back` R1: a composer draft in thread B 
 
 test("`#2815 vibe-talk-draft-jump-pushes-back` R3: a reply draft whose row is drawn but scrolled off lands in place as a jump, and two Backs return to the eye's message", async () => {
   const page = await linkedPage({ stored: replyDraftStored("204", "draft words for 204") });
-  const before = { top: rowWithId(page, "300").getBoundingClientRect().top, length: page.history.length };
+  const before = { top: rowWithId(page, "300").getBoundingClientRect().top, index: page.history.index };
   await tapDraftChip(page);
   await untilDeepLink(page, () => replyInStream(page) && page.el("reply-text").value === "draft words for 204");
   assert.equal(page.el("thread-select").value, "flat", "a drawn-row Draft jump left All for the thread");
   assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the draft's row was not landed through the one landing");
   assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "reply" }, "the Draft jump is not a jump with the reply over it");
-  assert.equal(page.history.length - before.length, 2, "the jump and its reply did not push their two entries");
+  assert.equal(page.history.index - before.index, 2, "the jump and its reply did not push their two entries");
 
   await page.browserBack();
   await untilDeepLink(page, () => !replyInStream(page));
@@ -1002,12 +1004,12 @@ test("the Links filter sits right beside Pinned, only while the bar is open, and
   await page.settle();
   assert.equal(filter.getAttribute("aria-pressed"), "true", "the filter does not say it is on");
   // Over the call view too — it filters what the search filters — where Pinned is not offered.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, false, "the Links filter is not offered over the call view");
   assert.equal(page.el("labels-button").hidden, true);
   assert.equal(filter.getAttribute("aria-pressed"), "true", "switching views turned the filter off");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
 
   // Closing the bar turns it off with the text, and so does Escape: no filter is ever left in force
@@ -1635,13 +1637,13 @@ test("the Links menu pops open with its checkboxes, and PRs, Commits, Actions, I
   assert.equal(room(), false, "the list kept room for kinds that are gone");
   // Over the call view, with Links.
   await page.el("links-filter").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(kinds.hidden, false, "the menu is not over the call view, where Links is");
   assert.equal(page.el("links-urls-only").checked, false, "turning Links on again kept URLs only");
   await urlsOnly(page);
   assert.equal(page.el("link-kind-chips").hidden, false, "the kinds are not over the call view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   // Off with the bar, by the glass and by Escape.
   await page.el("search-toggle").click();

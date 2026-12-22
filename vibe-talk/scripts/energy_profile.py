@@ -948,6 +948,7 @@ path = "{self.workdir}/state/vibe-talk.sqlite3"
         cdp.wait_for("document.getElementById('discord-channel').options.length > 0", 30)
         if cdp.eval("document.getElementById('pane-discord').hidden"):
             self.tap("#view-switch")
+            self.tap("#mode-popup [data-view='discord']")
         cdp.wait_for("document.querySelectorAll('#discord-log > li').length > 10", 30)
         self.choose_view("main")
         time.sleep(2)
@@ -1375,6 +1376,7 @@ def scenario_f(rig: Rig, opts: argparse.Namespace, out: list[Json]) -> None:
     rig.open_channel()
     time.sleep(opts.settle)
     rig.tap("#view-switch")
+    rig.tap("#mode-popup [data-view='voice']")
     cdp = rig.cdp
     assert cdp is not None
     cdp.wait_for("document.getElementById('pane-discord').hidden", 10)

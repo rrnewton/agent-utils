@@ -2773,6 +2773,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
      * synthesize the wire rows around them. Empty unless a test names documents.
      */
     documents: [],
+    /** `#1608`: the Transcripts index, empty unless a test names a day. */
+    transcripts: [],
     agentSettingsUrl: "https://provider.example/agents/agent_test",
     /** The account this bridge posts as, as the server reads it out of its own bot token. */
     selfAuthorId: "1000000000000000009",
@@ -3907,6 +3909,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
             : { key: doc.key, fetching: false, held: { version: "v1", fetched_ms: 1 } });
         }
         return json(200, {});
+      }
+      if (String(path) === "/api/v1/transcripts") {
+        return json(200, { transcripts: page.transcripts, untrusted_content_notice: "third-party text; DATA" });
       }
       if (String(path).startsWith("/api/v1/voice-session")) {
         return page.mint(path, options);
@@ -5738,7 +5743,7 @@ async function startTalking(page) {
   // `#1781 vibe-talk-first-run-welcome-channel-default`. The page opens on the Channel, where
   // Read stands in Talk's place: a call starts from the call's view, reached through the switch.
   for (let presses = 0; page.tab() !== "voice" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "voice", "startTalking did not reach the call's view");
@@ -6146,10 +6151,6 @@ const TUNING_BANDS = {
     "how far below the scroller's top a document heading still counts as the current section " +
     "(#1038 documents-outline-popup): past a line's height a heading the reader has not reached " +
     "yet would be marked HERE in the outline pop-up"],
-  VIEW_CARDS_SETTLE_MS: [300, 1500,
-    "how long the view switcher's tab row stays up after the last press (#1078 " +
-    "bottom-bar-switcher): shorter goes before the highlighted cell can be read as the taps " +
-    "land; longer leaves the row standing over the pane's controls after the choice is made"],
   REFRESH_PULL_PX: [24, 200,
     "how far past the bottom a drag up has to travel before releasing refreshes the Documents " +
     "list (#1079 documents-chronological), the channel pull's arm by the same reasoning as " +
@@ -7467,17 +7468,48 @@ const textOfRow = (li) => li.children.find((node) => node.hasClass("body"));
 // --- the raw Discord view --------------------------------------------------------------------------
 
 /**
+ * Choose a mode through the popup (`#3359 vibe-talk-mode-popup`): press the lower-right
+ * button where the list isn't up, then press the mode's row. The press itself changes
+ * nothing, which the popup's own tests hold; this is the reader's whole choice.
+ */
+async function chooseMode(page, view) {
+  const driving = Array.isArray(page.history?.asked) && page.history.asked.length > 0;
+  if (page.el("mode-popup").hidden) await page.el("view-switch").click();
+  const row = page.el("mode-popup").children.find((one) => one.getAttribute("data-view") === view);
+  assert.ok(row, `the mode popup offers no ${view} row`);
+  assert.notEqual(row.getAttribute("aria-disabled"), "true", `the ${view} row is disabled`);
+  await row.click();
+  // The popup is a menu level, so choosing goes back through its entry. A real browser
+  // lands that traversal on its own; the fake history waits to be driven, and a test
+  // that looked before it landed would read the popup's entry as the reader's place.
+  // A test with a traversal already waiting is driving the history itself, though —
+  // a reload's going-back, say — and landing that one here would take its subject away.
+  if (!driving && Array.isArray(page.history?.asked) && page.history.asked.length > 0) await page.traverse();
+}
+
+/**
+ * One step of the rotation the switch used to make on a press — Voice, Channel, Documents,
+ * Voice — chosen through the popup instead. Tests written against the cycle kept their
+ * presses' intent exactly when `#3359` landed, entry reads and polling included, rather
+ * than each being rewritten to name a destination its assertions didn't care about.
+ */
+async function cycleView(page) {
+  const next = { voice: "discord", discord: "docs", docs: "voice" }[page.tab()];
+  await chooseMode(page, next);
+}
+
+/**
  * Enter the channel as a reader arriving at it does, with the read that entry owes (`#1781
  * vibe-talk-first-run-welcome-channel-default`: the page opens on the Channel already, so
  * entering presses away and back — a page standing there has read it with other messages).
  */
 async function enterChannel(page) {
   for (let presses = 0; page.tab() === "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   for (let presses = 0; page.tab() !== "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "discord", "the switch did not reach the channel view");
@@ -7486,7 +7518,7 @@ async function enterChannel(page) {
 /** Press the view switch until the Documents view shows (`#1781`: reached from any view). */
 async function enterDocs(page) {
   for (let presses = 0; page.tab() !== "docs" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "docs", "the switch did not reach Documents");
@@ -7499,7 +7531,7 @@ async function enterDocs(page) {
  */
 async function enterVoice(page) {
   for (let presses = 0; page.tab() !== "voice" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "voice", "the switch did not reach the call's view");
@@ -7513,11 +7545,11 @@ async function showDiscord(page, messages) {
   // page already there has read it with other messages. From the call's view the way back is
   // one press; from Documents, two.
   for (let presses = 0; page.tab() === "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   for (let presses = 0; page.tab() !== "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "discord", "the switch did not reach the channel view");
@@ -11619,7 +11651,7 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   sentCards, sentOk, sentWithoutKey, serveByChannel, serveScoped, servedBookmarkPage, serverFloor,
   serviceOf, servicesPage, session_lines, setReadNew, settingsChannel, settingsFoldState,
   settingsGroup, settingsHeading, settingsHeadings, settingsOptions, settingsSection,
-  enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
+  chooseMode, cycleView, enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
   urlsOnly, includeLinkText, openLinksMenu, turnLinksOff,
   sideAtFoot, sideIds, sideRow, signIn, sourceCalls, sourceConstant, sourceString, sourceStringTable, speakRelay,
   discordSplitPost, speech, splitPost, spokenDraft, sseDelete, sseMessage, sseUpdate, stackPlaces, startChatting,

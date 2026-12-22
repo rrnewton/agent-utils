@@ -144,7 +144,7 @@ def open_device(chromium: BrowserType, args: argparse.Namespace, origin: str, me
     page.on("pageerror", lambda error: errors.append(str(error)))
     page.goto(f"{origin}/", wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     deadline = time.monotonic() + 10
     badges: list[Json] = []
     while time.monotonic() < deadline:

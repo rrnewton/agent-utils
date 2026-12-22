@@ -513,6 +513,7 @@ export interface ElementById {
   "mic-echo-cancellation": HTMLInputElement;
   "mic-noise-suppression": HTMLInputElement;
   "mic-settings-state": HTMLParagraphElement;
+  "mode-popup": HTMLDivElement;
   "msg-scale": HTMLInputElement;
   "msg-scale-larger": HTMLButtonElement;
   "msg-scale-smaller": HTMLButtonElement;
@@ -903,7 +904,6 @@ export interface ElementById {
   "upstream-clear-threads-provider": HTMLSpanElement;
   "upstream-clear-warning": HTMLParagraphElement;
   "upstream-clear-warning-provider": HTMLSpanElement;
-  "view-cards": HTMLDivElement;
   "view-switch": HTMLButtonElement;
   "view-switch-label": HTMLSpanElement;
   "voice-ask-before-send": HTMLInputElement;

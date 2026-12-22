@@ -175,8 +175,8 @@ def shot(page: Page, shots: Path | None, name: str) -> None:
 def sign_in(page: Page, url: str) -> None:
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
-    if page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
-        page.click("#view-switch")
+    if page.evaluate("() => document.getElementById('view-switch').getAttribute('data-mode')") == "voice":
+        browser_waits.cycle_view(page)
     page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
 
 

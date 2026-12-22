@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import { WEB } from "../../../web/page_sources.mjs";
 
-import { BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHARS, CSS_CODE, DESKTOP_QUERY,
+import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHARS, CSS_CODE, DESKTOP_QUERY,
   DISCORD_POLL_MS, HTML_CODE, MODULE_CODE, NOISE_MATCHING, OWN, OWN_READ_APPLY_ARM_MS, PAGE_ELEMENTS, PULL_ARM_PX,
   RUN_THREAD, SCRIPT, SCRIPT_CODE, SPEECH_PIECES, assertMarkupContains, atBottomOf, bookmarkAt,
   PAGE_CODE, brokenModule, brokenScript, channelRow, cssBlock, cssBlockIn, cssBlockOutside, cssRules,
@@ -455,7 +455,7 @@ for (const action of ["stop", "view", "settings"]) {
     await rows[0].dispatch("click", {});
     // Stop, beside Read: Read itself is the read's Pause while it plays (`#434 read-aloud-pause`).
     if (action === "stop") await page.el("read-aloud-stop").click();
-    if (action === "view") await page.el("view-switch").click();
+    if (action === "view") await cycleView(page);
     if (action === "settings") await page.el("open-settings").click();
     page.deviceSpeech.utterances[0].end();
     assert.equal(page.deviceSpeech.cancellations, 1);
@@ -3395,7 +3395,7 @@ test("leaving the channel view stops the reading rather than playing over the tr
   await rows[0].dispatch("click", {});
   await page.settle();
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
 
   assert.equal(page.players[0].paused, true, "audio kept playing after leaving the channel");
@@ -5614,7 +5614,7 @@ test("a placeholder arriving during a call is shown but never relayed to the age
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "full");

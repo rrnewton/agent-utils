@@ -54,6 +54,12 @@ export interface ScreenKeysDependencies<Pane> {
   sideShowsCards(): boolean;
   /** Leave the thread on screen. */
   leaveThread(): void;
+  /**
+   * Whether Transcripts stands over the channel, and leaving it (`#3359`): Escape
+   * takes the same top level Back does. Unwired, there is no Transcripts view.
+   */
+  transcriptsOpen?(): boolean;
+  closeTranscripts?(): void;
   /** The pane and row the keys act on from `target`. */
   keyContext(target: HTMLElement): KeyPlace<Pane>;
   /** Select `row` of `pane`; `bring` false leaves the scroll where it is. */
@@ -178,7 +184,12 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
   function goBack(): boolean {
     if (screens.screen() === "settings") deps.closeSettings();
     else if (screens.screen() === "help") closeHelp();
-    else if (replyOnScreen() && deps.replyKeysHere()) deps.closeReply();
+    // `#3359`: Transcripts stands over the channel's thread, list and reply alike,
+    // so it goes first — Escape must never close a thread the reader can't see.
+    else if (screens.screen() === "main" && deps.transcriptsOpen?.()) {
+      deps.closeTranscripts?.();
+      deps.settleFocus();
+    } else if (replyOnScreen() && deps.replyKeysHere()) deps.closeReply();
     else if (deps.threadListOnScreen()) deps.threadListBack();
     // Not over the right column's cards, whose column still holds the thread it showed last: that Back
     // was the X with nothing to close, and put the cards back at their foot. `#277 thread-card-focus`.
@@ -252,6 +263,8 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
       if (deps.closeOpenMenu("menu:goto")) return true;
       // `#1038 documents-outline-popup`. The document outline, before the rest.
       if (deps.closeOpenMenu("menu:outline")) return true;
+      // `#3359 vibe-talk-mode-popup`. The mode list, choosing nothing.
+      if (deps.closeOpenMenu("menu:mode")) return true;
       // The pace popover and the prompts tray, as the back gesture closes them (`#304 back-gesture-in-app`).
       if (deps.closeOpenMenu("menu:pace") || deps.closeOpenMenu("menu:prompts") || deps.closeOpenMenu("menu:actions")) return true;
       // `#348 settings-dynamic-lists`. The pop-out over Recently dismissed, before Settings itself.

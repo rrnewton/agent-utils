@@ -578,7 +578,7 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
   assert.deepStrictEqual([chordShortcuts({ key: "s", mod: true }), chordShortcuts({ key: " " }), chordShortcuts({ key: "e", shift: true })],
     [["Control+S", "Meta+S"], ["Space"], ["Shift+E"]]);
   assert.match(viewKeysNote("Cmd"), /^Cmd\+0 goes to the voice view, and Cmd\+1 to Cmd\+4/);
-  assert.match(viewKeysNote("Cmd"), /Cmd\+5 and Cmd\+9 go to Documents\./, "the views note does not name the Documents chords");
+  assert.match(viewKeysNote("Cmd"), /Cmd\+5 and Cmd\+9 go to Documents, and Cmd\+7 goes to Transcripts\./, "the views note does not name the Documents and Transcripts chords");
   const node = (tag = "div") => ({
     tag, attributes: {}, children: [], textContent: "", className: "",
     setAttribute(name, value) { this.attributes[name] = value; },
@@ -1274,6 +1274,20 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.transcripts = true;
   assert.deepStrictEqual(run(() => keys.viewFromKeyboard("flat", false)), [true, "close transcripts", "view flat", "settled"], "a view chord from Transcripts did not leave the Transcripts view");
   assert.equal(state.transcripts, false);
+  // `#3359`: Ctrl+7 opens Transcripts from any pane, stays where it is, and its repeats
+  // choose nothing. The fake's showMajorView records the pane by name, so transcripts
+  // stands in for the channel pane plus its overlay here.
+  state.view = "voice";
+  // The repeat first, from somewhere the chord would otherwise leave: a repeat tested
+  // on Transcripts itself can't fail, since the chord is a no-op there either way.
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(true)), [true], "a held Ctrl+7's repeat switched the view");
+  assert.equal(state.view, "voice", "the repeat moved the reader anyway");
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(false)), [true, "major transcripts", "settled"],
+    "Ctrl+7 did not open Transcripts");
+  state.view = "discord";
+  state.transcripts = true;
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(false)), [true], "Ctrl+7 on Transcripts left it");
+  state.transcripts = false;
   state.channel = "";
   assert.deepStrictEqual(run(() => keys.viewFromKeyboard("main", false)), [false], "a view was chosen with no channel");
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "major voice"], "Ctrl+0 needed a channel, or did not go to the call's view");
@@ -1287,6 +1301,7 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.screen = "signin";
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [false]);
   assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [false], "Ctrl+5 chose Documents from the sign-in screen");
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(false)), [false], "Ctrl+7 chose Transcripts from the sign-in screen");
   state.screen = "main";
   state.channel = "c1";
   state.view = "discord";
@@ -2393,6 +2408,8 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
   // `#2107`: the Documents chords dispatch through the keymap like the other view chords.
   assert.deepStrictEqual([given("5", {}, { mod: true }), given("9", { repeat: true }, { mod: true })],
     [[["docsFromKeyboard", undefined]], [["docsFromKeyboard", true]]], "Ctrl+5 and Ctrl+9 do not dispatch to Documents");
+  assert.deepStrictEqual(given("7", { repeat: true }, { mod: true }), [["transcriptsFromKeyboard", true]],
+    "Ctrl+7 does not dispatch to Transcripts");
   assert.deepStrictEqual(["p", "l", "m"].map((key) => given(key, {}, { shift: true })),
     [[["filterFromKeyboard", "pinned"]], [["filterFromKeyboard", "links"]], [["filterFromKeyboard", "author"]]]);
   assert.deepStrictEqual([press("Enter", { ctrlKey: true }, field, { mod: true }), press("Enter", { ctrlKey: true }, link, { mod: true }), press("Enter", { ctrlKey: true }, target, { mod: true })],
@@ -2420,7 +2437,7 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
     "placeFromKeyboard", "pressRowButton", "readCollapseFromKeyboard", "readFromKeyboard", "readModeFromKeyboard",
     "quoteFromKeyboard",
     "replyFromKeyboard", "searchFromAnywhere", "searchFromKeyboard", "settingsFromKeyboard", "stepChannel", "stepFromKeyboard", "stepReadingFromKeyboard", "stepUnreadFromKeyboard",
-    "threadFromKeyboard", "threadOutFromKeyboard", "threadStripFromKeyboard", "undoFromKeyboard", "unpackFromKeyboard",
+    "threadFromKeyboard", "threadOutFromKeyboard", "threadStripFromKeyboard", "transcriptsFromKeyboard", "undoFromKeyboard", "unpackFromKeyboard",
     "viewFromKeyboard", "voiceFromKeyboard", "writeFromKeyboard"];
   const wording = ["afterDone", "chatServiceName", "manyChatServices", "maxCollapsedLines", "minCollapsedLines", "modKeyName", "standalone",
     "threadOrderWords"];

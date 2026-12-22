@@ -77,10 +77,10 @@ def call(base: str, method: str, path: str, token: str,
 def walk(page: Page, base: str, label: str) -> None:
     page.goto(base + "/", wait_until="load")
     browser_waits.enter_main(page, browser_waits.SetupWatch(page))
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#pane-voice:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#pane-discord:not([hidden])", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.wait_for_function(
         "() => document.getElementById('discord-log').children.length >= 10",
