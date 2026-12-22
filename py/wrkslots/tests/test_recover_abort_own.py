@@ -99,8 +99,6 @@ def test_abort_own_explicit_owner_pid_refuses_a_guessed_live_pid(
         sleeper.terminate()
         sleeper.wait(timeout=10)
 
-    foreign.kill()
-    foreign.wait()
     assert denied != 0
     assert journal.is_file()
     assert checkout(project).exists()
@@ -236,29 +234,33 @@ def test_abort_without_coordinator_refuses_a_foreign_journal(
     # descend from, spawned here rather than guessed from a pid number
     # another host may not have running.
     foreign = subprocess.Popen(["sleep", "60"])
-    owner = wrkslots._read_process_identity(foreign.pid)
-    import json
+    try:
+        owner = wrkslots._read_process_identity(foreign.pid)
+        import json
 
-    raw = json.loads(journal.read_text(encoding="utf-8"))
-    raw["owner"] = {
-        "pid": owner.pid,
-        "start_ticks": owner.start_ticks,
-        "boot_id": owner.boot_id,
-        "host_id": owner.host_id,
-        "cgroup_path": owner.cgroup_path,
-    }
-    journal.write_text(json.dumps(raw))
+        raw = json.loads(journal.read_text(encoding="utf-8"))
+        raw["owner"] = {
+            "pid": owner.pid,
+            "start_ticks": owner.start_ticks,
+            "boot_id": owner.boot_id,
+            "host_id": owner.host_id,
+            "cgroup_path": owner.cgroup_path,
+        }
+        journal.write_text(json.dumps(raw))
 
-    denied = wrkslots.main(
-        [
-            "--project-root",
-            str(project),
-            "recover",
-            "--slot",
-            "slot01",
-            "--abort-create",
-        ]
-    )
+        denied = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "recover",
+                "--slot",
+                "slot01",
+                "--abort-create",
+            ]
+        )
+    finally:
+        foreign.terminate()
+        foreign.wait(timeout=10)
     assert denied != 0
     assert journal.is_file()
     assert checkout(project).exists()
