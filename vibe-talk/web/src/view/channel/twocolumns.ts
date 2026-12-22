@@ -147,7 +147,7 @@ export interface TwoColumnsDependencies {
   putRepliesBack(): void;
   rememberChannelDraft(): void;
   rememberChannelContext(): void;
-  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean }): void;
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
   renderMainToggle(): void;
   renderOrderToggle(): void;
   placeMainCard(): void;
@@ -847,13 +847,20 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    */
   function chooseView(which: string): void {
     deps.noteDeepLinkReaderMove();
+    // Two columns ask for a waiting reply only once the layout stands
+    // (`#3359` review): no redraw on the way may dock it in a list
+    // being left, where the layout would then put it away.
+    const waiting = which === "columns" ? deps.replyState().pending : null;
+    if (waiting) waiting.ready = false;
     if (which !== "main" && !deps.threading()) {
       deps.setStatus("No threads here: Main is all of it.");
+      if (which === "columns") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
       deps.renderThreadSelect();
       return;
     }
     if ((which === "threads" || which === "columns") && !threadListOffered()) {
       deps.setStatus("This channel is a single thread: there is no list of threads to show.");
+      if (which === "columns") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
       deps.renderThreadSelect();
       return;
     }
@@ -875,6 +882,12 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     }
     if (which === "columns") {
       setLayout("two");
+      // The layout standing is what asks for a waiting reply (`#3359`
+      // review): `moveLayout` asked where the layout moved, and a
+      // window too narrow for two columns never moves it — a refused
+      // choice above asks the same way — so a reply kept waiting through Transcripts' close would otherwise wait
+      // for a poll in a list already drawing its message.
+      deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
       if (!layoutShown.columns()) deps.setStatus(COLUMNS_TOO_NARROW);
       return;
     }

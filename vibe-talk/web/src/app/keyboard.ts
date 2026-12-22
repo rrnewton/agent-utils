@@ -228,7 +228,7 @@ export interface KeyboardCompositionDependencies<
   chooseView(which: "main" | "flat" | "threads" | "columns"): void;
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
-  closeTranscripts?(askReply?: boolean): void;
+  closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
   transcriptDayOpen?(): boolean;
   closeTranscriptDay?(): void;
   cycleReadMode(): void;
@@ -743,7 +743,7 @@ export function createKeyboardComposition<
     channelInSight: () => deps.channelInSight(),
     chooseView: (which) => deps.chooseView(which),
     transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
-    closeTranscripts: (askReply) => { if (deps.closeTranscripts) deps.closeTranscripts(askReply); },
+    closeTranscripts: (reply) => { if (deps.closeTranscripts) deps.closeTranscripts(reply); },
     settleFocus: () => settleFocus(),
     readModeHidden: () => deps.el("todo-filter").hidden,
     cycleReadMode: () => deps.cycleReadMode(),

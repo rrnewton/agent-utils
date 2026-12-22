@@ -9,7 +9,7 @@ import { BOTTOM_SLACK_PX, CSS_CODE, DISCORD_POLL_MS, DESKTOP_QUERY, HTML, HTML_C
   THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, compose, cssBlock, cssBlockIn,
   chooseMode, cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
   inTwoColumns, inlineAnchors, json, keyboardMedia, keyboardSaid, litCards, mainMessagesPage,
-  markupHolds, message, nameTranscriptDay, newPage, nodeIn, openReplyOn, pickThread, press, reloadPage, reloadWith,
+  markupHolds, message, nameTranscriptDay, newPage, nodeIn, openReplyOn, openTranscriptDay, pickThread, press, reloadPage, reloadWith,
   reopenedChannel, replyBoxAt,
   replyButton, replyColumnsPage, replyInStream, rowWithId, sentWithoutKey, settingsGroup,
   showDiscord, sideRow, signIn, sourceConstant, startTalking, tallChannel, test, threadBadge,
@@ -1414,7 +1414,7 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
   // the channel's box at Transcripts' foot is there, and refusing on
   // the return's layout alone would have taken it away. Closing
   // Transcripts gives the reply its cards back.
-  const twoPage = async (main = "on") => {
+  const twoPage = async (main = "on", replyId = "200", chunks = null) => {
     const page = newPage(new Map([[THREADS_MAIN_STORAGE, main]]), SCRIPT, (p) => p.enableHistory({}));
     const data = threadData();
     page.threadingSupported = true;
@@ -1422,6 +1422,7 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
     page.threads = data.threads;
     page.messages = data.messages;
     nameTranscriptDay(page);
+    if (chunks) page.transcriptChunks = chunks;
     await signIn(page);
     await page.settle();
     await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
@@ -1430,9 +1431,16 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
     await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
     await page.settle();
     assert.equal(page.el("screen-main").getAttribute("data-columns"), "two", "fixture: two columns didn't come up");
-    await replyButton(rowWithId(page, "200")).click();
+    if (replyId === "202") {
+      await threadBadge(rowWithId(page, "201")).click();
+      await page.settle();
+      await replyButton(sideRow(page, "202")).click();
+    } else {
+      await replyButton(rowWithId(page, replyId)).click();
+    }
     await page.settle();
-    assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"], "fixture: no reply stands in Main");
+    assert.deepStrictEqual(inlineAnchors(page), [replyId === "202" ? "side-log:202" : `discord-log:${replyId}`],
+      "fixture: no reply stands where this case needs it");
     await page.el("reply-text").setValue("waiting words");
     return page;
   };
@@ -1519,8 +1527,8 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
   // the layout settles now; an explicit mode or non-columns view
   // puts the waiting reply down with the docked one, and no poll
   // brings it back. Its words stay a draft either way.
-  const pendingUnderTranscripts = async (main = "on") => {
-    const page = await twoPage(main);
+  const pendingUnderTranscripts = async (main = "on", replyId = "200", chunks = null) => {
+    const page = await twoPage(main, replyId, chunks);
     await chooseMode(page, "transcripts");
     await page.settle();
     await press(page, page.el("scroll-area"), ",", { ctrlKey: true });
@@ -1699,6 +1707,128 @@ test("`#3359 vibe-talk-mode-popup`: Ctrl+S and Ctrl+Enter leave Settings and Hel
       "closing Transcripts took the keys out of Discuss's empty follow-up");
     assert.deepStrictEqual(inlineAnchors(page), [],
       "the reply reopened under a reader holding Discuss's follow-up");
+  }
+  // A thread from the picker, which was the one destination still
+  // deciding a waiting reply by accident (`#3359` review). Asking as
+  // Transcripts closed docked it among the uncovered cards with Main
+  // on, where opening the thread put that docked reply away for good,
+  // while Main off left it waiting — and holding it through the close
+  // alone wasn't enough either, because leaving the list redraws Main
+  // in sight before the thread is shown, a transient ask with the
+  // same end. The reply isn't ready for any list on the way now, and
+  // the thread that drew is what asks, with Main on and off alike.
+  const T1 = "spaces/A/threads/one & two";
+  const T2 = "spaces/A/threads/another";
+  const pick = async (page, value) => {
+    page.el("thread-select").focus();
+    page.el("thread-select").value = value;
+    await page.el("thread-select").dispatch("change");
+    await page.settle();
+    await page.settle();
+  };
+  for (const main of ["on", "off"]) {
+    for (const thread of [T1, T2]) {
+      const page = await pendingUnderTranscripts(main);
+      await pick(page, `thread:${thread}`);
+      assert.equal(page.el("thread-select").value, `thread:${thread}`,
+        `fixture: the picker didn't open the thread with Main ${main}`);
+      await poll(page);
+      assert.deepStrictEqual(inlineAnchors(page), [],
+        `a thread drawing no 200 reopened its reply with Main ${main}`);
+      // Back toward a list that draws it: the first Escape leaves the
+      // picker, the second reaches the cards, and Main off needs All.
+      await press(page, focused(page) || page.el("scroll-area"), "Escape");
+      await page.settle();
+      await press(page, focused(page) || page.el("scroll-area"), "Escape");
+      await page.settle();
+      if (main === "off") {
+        assert.deepStrictEqual(inlineAnchors(page), [],
+          "the Main-off cards reopened a reply no card draws");
+        await press(page, focused(page) || page.el("scroll-area"), "Escape");
+        await page.settle();
+      }
+      assert.deepStrictEqual(inlineAnchors(page), [main === "on" ? "side-cards:200" : "discord-log:200"],
+        `returning from a picker thread with Main ${main} didn't give the waiting reply its list`);
+      assert.equal(page.el("reply-text").value, "waiting words",
+        `the thread trip with Main ${main} lost the reply's words`);
+    }
+
+    // Its own thread is the destination that draws it, and another
+    // thread first keeps it waiting until its own does.
+    const own = await pendingUnderTranscripts(main, "202");
+    await pick(own, `thread:${T1}`);
+    assert.deepStrictEqual(inlineAnchors(own), ["discord-log:202"],
+      `its own thread didn't give the answer's reply back with Main ${main}`);
+    const other = await pendingUnderTranscripts(main, "202");
+    await pick(other, `thread:${T2}`);
+    await poll(other);
+    assert.deepStrictEqual(inlineAnchors(other), [],
+      `another thread reopened the answer's reply with Main ${main}`);
+    await pick(other, `thread:${T1}`);
+    assert.deepStrictEqual(inlineAnchors(other), ["discord-log:202"],
+      `its own thread after another didn't give the reply back with Main ${main}`);
+
+    // Two columns ask once the layout stands, narrow included: Ctrl+4
+    // in a window too narrow never moves the layout, so no settle
+    // there could ask for a reply kept through the close.
+    const narrow = await pendingUnderTranscripts(main);
+    await press(narrow, narrow.el("channel-compose-text"), "4", { ctrlKey: true });
+    await narrow.settle();
+    assert.equal(narrow.el("screen-main").getAttribute("data-columns"), "list",
+      "fixture: a narrow Ctrl+4 moved the layout");
+    assert.deepStrictEqual(inlineAnchors(narrow), main === "on" ? ["side-cards:200"] : [],
+      `a narrow Ctrl+4 decided the waiting reply wrongly with Main ${main}`);
+    if (main === "off") {
+      narrow.el("side-main").focus();
+      await narrow.el("side-main").click();
+      await narrow.settle();
+      assert.deepStrictEqual(inlineAnchors(narrow), ["side-cards:200"],
+        "turning Main on after a narrow Ctrl+4 didn't give the reply its cards");
+    }
+
+    const pickedColumns = await pendingUnderTranscripts(main);
+    await pick(pickedColumns, "columns");
+    assert.deepStrictEqual(inlineAnchors(pickedColumns), main === "on" ? ["side-cards:200"] : [],
+      `the picker's narrow Two columns decided the reply wrongly with Main ${main}`);
+
+    // The sent card's Thread chip has the picker's shape, and the
+    // fixture can expand the card now: it had no `classList`, so the
+    // card threw here and no test could press the chip at all.
+    const sent = await pendingUnderTranscripts(main, "200", [{ id: "s1",
+      timestamp: "2026-11-15T12:00:00Z", content: "sent words", author: "coordx",
+      sent_vestigial: true, thread: { id: T1 } }]);
+    await openTranscriptDay(sent);
+    await sent.el("transcripts-log").children[0].click();
+    await sent.settle();
+    const chip = sent.el("transcripts-log").children[0].descendants()
+      .find((node) => node.textContent === "Thread");
+    assert.ok(chip, "fixture: the expanded sent card drew no Thread chip");
+    chip.focus();
+    await chip.dispatch("click", { stopPropagation() {} });
+    await sent.settle();
+    await sent.settle();
+    assert.equal(sent.el("thread-select").value, `thread:${T1}`, "fixture: the chip didn't open its thread");
+    await poll(sent);
+    assert.deepStrictEqual(inlineAnchors(sent), [], `the chip's thread reopened a reply it doesn't draw with Main ${main}`);
+    await press(sent, focused(sent) || sent.el("scroll-area"), "Escape");
+    await sent.settle();
+    if (main === "off") {
+      await press(sent, focused(sent) || sent.el("scroll-area"), "Escape");
+      await sent.settle();
+    }
+    assert.deepStrictEqual(inlineAnchors(sent), [main === "on" ? "side-cards:200" : "discord-log:200"],
+      `returning from the chip's thread with Main ${main} didn't give the waiting reply its list`);
+
+    // In two columns the thread stands beside Main, which draws 200
+    // the whole time: the destination asks there, not Transcripts'
+    // close among whatever it happened to uncover.
+    const wide = await pendingUnderTranscripts(main);
+    await wide.setDesk(true);
+    await wide.settle();
+    assert.equal(wide.el("screen-main").getAttribute("data-columns"), "two", "fixture: widening didn't draw two columns");
+    await pick(wide, `thread:${T1}`);
+    assert.deepStrictEqual(inlineAnchors(wide), ["discord-log:200"],
+      `a thread beside Main didn't keep the reply in Main with Main ${main}`);
   }
 });
 
