@@ -1371,9 +1371,40 @@ mod tests {
         let body = create_message_body("say \"hi\"\nnow", None, "n1");
         let config = transport.config_text("POST", "/channels/1/messages", Some(&body));
         assert!(config.contains("header = \"Authorization: Bot abc.DEF.ghi\"\n"));
-        // The JSON body's quotes and the escaped newline survive curl's quoting.
-        assert!(
-            config.contains(r#"data-binary = "{\"allowed_mentions\""#),
+        // The JSON body's quotes and the escaped newline survive curl's quoting. Key order
+        // isn't part of that: this crate doesn't ask serde_json to preserve it, so it sorts
+        // the keys alone and keeps insertion order in any build where another crate turns
+        // `preserve_order` on (the MSRV shard carries agent-teams, which does). Decoding
+        // the quoted value and comparing the JSON says more than naming the first key.
+        let quoted = config
+            .lines()
+            .find_map(|line| line.strip_prefix("data-binary = \""))
+            .and_then(|line| line.strip_suffix('"'))
+            .expect("a quoted data-binary line");
+        let mut decoded = String::with_capacity(quoted.len());
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                decoded.push(c);
+                continue;
+            }
+            decoded.push(match chars.next().expect("an escape") {
+                '\\' => '\\',
+                '"' => '"',
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                other => panic!("curl_quote wrote an unknown escape \\{other}"),
+            });
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&decoded).expect("the body is JSON"),
+            json!({
+                "content": "say \"hi\"\nnow",
+                "nonce": "n1",
+                "enforce_nonce": true,
+                "allowed_mentions": {"parse": [], "replied_user": false},
+            }),
             "{config}"
         );
         assert!(config.contains(r#"say \\\"hi\\\"\\nnow"#), "{config}");
