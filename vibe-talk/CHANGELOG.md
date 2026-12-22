@@ -18,9 +18,13 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.8 — 2026-12-22
+
+The search's guards answer for Welcome, sign-in and Documents too, not only for Settings and Help. A Go to message box left open on the way to Welcome used to go down to a Ctrl+/ that then found no main screen, and the Go to message chord closed the pace popover there for a box it didn't open; both chords now ask whether the main screen is up or waits behind a covering screen, before either closes anything. In Documents, where the stylesheet hides the channel's floating bar, Ctrl+/ no longer loses the outline to a search nobody can see and a bare / doesn't open that hidden bar, in Settings or Help over Documents either. Go to message keeps its box in Documents, since that one shows there. The mode popup is still the exception a refused chord loses, by the selector's own rule for every chord. (#3359 vibe-talk-mode-popup)
+
 ## 0.14.7 — 2026-12-22
 
-A search chord the guards refuse no longer takes an open menu with it. Ctrl+/ used to close every menu and only then check whether Settings stood over sign-in or a list was in sight, so Recently dismissed's pop-out went down on a press that searched nothing, and the action menu over Transcripts standing alone did too; the chord is still the page's either way. Main's Unread chip also follows a reply dealt with in the thread beside it now, because the pass that redraws the roots' counts decides the chip with them — marking the last unread reply Done takes the chip away, and putting it back offers it again. (#3359 vibe-talk-mode-popup)
+A search chord the guards refuse no longer takes an open menu with it, apart from the mode popup itself, which the selector dismisses on any chord so nothing acts underneath its list. Ctrl+/ used to close every menu and only then check whether Settings stood over sign-in or a list was in sight, so Recently dismissed's pop-out went down on a press that searched nothing, and the action menu over Transcripts standing alone did too; the chord is still the page's either way. Main's Unread chip also follows a reply dealt with in the thread beside it now, because the pass that redraws the roots' counts decides the chip with them — marking the last unread reply Done takes the chip away, and putting it back offers it again. (#3359 vibe-talk-mode-popup)
 
 ## 0.14.6 — 2026-12-22
 

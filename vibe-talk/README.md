@@ -9047,8 +9047,13 @@ where `/` is the picker's type-to-find. The chord has no such exceptions. It is 
 the capture phase, before any other listener of the page, so nothing on the page can swallow it, and
 its browser default is always refused. A held chord opens the search once. An open menu, the pace
 popover or the prompts tray closes first; a reply open in the list, and a message's details sheet,
-stay open. On sign-in,
-where there is nothing to search, it does nothing. The list of keys moved to `?` and Ctrl+? (Cmd+?,
+stay open. On sign-in and Welcome, in Settings or Help over either, and in
+Documents — where the stylesheet hides the channel's bar, and `#3362
+documents-search-chord` owns where the chord ought to go instead — there is
+nothing this bar may search, so the chord does nothing and closes no menu
+itself, though the mode popup still goes, because the selector dismisses
+its list on any chord (`#3359 vibe-talk-mode-popup`). The list of keys
+moved to `?` and Ctrl+? (Cmd+?,
 which is Cmd+Shift+/), and says where Ctrl+/ went.
 
 The chords read the character a key types, so on a layout where `/` takes Shift (Shift+7 on a German
