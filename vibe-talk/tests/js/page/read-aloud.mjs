@@ -2562,7 +2562,7 @@ test("`scrubber-full-width`: on a phone the strip playing is a full-width row on
   // blocks can scroll clear of the navigator, and a landing never puts
   // its block under it.
   assert.match(cssBlock("#doc-body"),
-    /padding:[^;]*var\(--scroll-tools-clearance, 0px\)[^;]*var\(--read-steer-clearance, 0px\);/,
+    /padding:[^;]*var\(--scroll-tools-clearance, 0px\)[^;]*var\(--read-steer-clearance, 0px\)\);/,
     "the document keeps no foot room for what floats over it");
   assert.match(cssBlock(':root[data-pane="docs"] #screen-main #scroll-area'),
     /scroll-padding-bottom:\s*calc\(var\(--scroll-tools-clearance, 0px\) \+ var\(--read-steer-clearance, 0px\)\);/,
