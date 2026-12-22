@@ -60,8 +60,17 @@ export interface ThreadListDependencies {
   openTranscripts?(): void;
   /** `#1608`: whether the Transcripts view is the one on screen. */
   transcriptsOpen?(): boolean;
-  /** `#1608`: leave the Transcripts view for another picker choice. */
-  closeTranscripts?(askReply?: boolean): void;
+  /** `#1608`: leave the Transcripts view for another picker choice. A thread
+   * or two columns keeps a waiting reply waiting through the close, and the
+   * destination asks once it has drawn (`#3359` review). */
+  closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
+  /** Ask for a reply still waiting for a list in sight (`reopenPendingReply`):
+   * a thread this picker opened is a transition the reader made, so an empty
+   * box the reply will hide lets go of the keys. Optional for doubles. */
+  reopenPendingReply?(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
+  /** Hold a waiting reply through a thread's or columns' transition
+   * (`holdPendingReply`). Optional for doubles. */
+  holdPendingReply?(): void;
   /** `#2251`: the search field names the view it searches; redrawn with the picker. Optional for doubles. */
   renderSearchScope?(): void;
   openThreadFromList(id: string, summary: unknown): unknown;
@@ -1153,12 +1162,18 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       if (deps.openTranscripts) deps.openTranscripts();
       return undefined;
     }
-    // As the view chords have it (`#3359` review): two columns ask for a
-    // waiting reply and a chosen view puts it down. A thread asks too,
-    // because `#410 inline-reply-editor` promises the reply again as
-    // soon as its message is drawn, and the thread may be what draws it.
+    // As the view chords have it (`#3359` review): a chosen view puts a
+    // waiting reply down, while two columns and a thread keep it
+    // waiting through the close. Asking here decided a thread by the
+    // layout being left — with Main on the reply docked among the
+    // uncovered cards and opening the thread put that docked reply
+    // away for good, and with Main off it waited — so the destination
+    // asks below, once it has drawn, as `chooseView` does for columns.
+    // Held whether Transcripts stands or not: leaving the list redraws
+    // Main in sight before a thread is shown either way.
+    if ((value === "columns" || value.startsWith("thread:")) && deps.holdPendingReply) deps.holdPendingReply();
     if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
-      deps.closeTranscripts(value === "columns" || value.startsWith("thread:"));
+      deps.closeTranscripts(value === "columns" || value.startsWith("thread:") ? "keep" : "down");
     }
     if (VIEW_CHOICES.some(([view]) => view === value)) {
       deps.chooseView(value);
@@ -1166,14 +1181,29 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     }
     if (!value.startsWith("thread:")) return undefined;
     const id = value.slice("thread:".length);
-    if (!deps.layoutColumns() && !deps.layoutThreadList() && deps.selection().view === "thread" && String(deps.selection().threadId) === id) return undefined;
+    // `#410 inline-reply-editor` promises the reply again as soon as
+    // its message is drawn, and this thread may be what draws it. The
+    // redraws that draw it ask too; this ask covers the thread already
+    // standing, which redraws nothing, and frees an empty box the
+    // reply will hide on a transition the reader made. A thread with
+    // nothing to draw yet asks again as its read redraws it.
+    const askReply = (): void => { if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true }); };
+    if (!deps.layoutColumns() && !deps.layoutThreadList() && deps.selection().view === "thread" && String(deps.selection().threadId) === id) {
+      askReply();
+      return undefined;
+    }
     // `#2919`: a pinned thread the store does not hold opens with the summary
     // the pinned route fetched for it.
     const summary = deps.currentCanon().threads.find((held) => String((held as { id: unknown }).id) === id)
       || pickerState().pinnedById.get(id) || null;
-    if (deps.layoutThreadList()) return deps.openThreadFromList(id, summary);
+    if (deps.layoutThreadList()) {
+      const opened = deps.openThreadFromList(id, summary);
+      askReply();
+      return opened;
+    }
     const opened = openThread(id, summary);
     renderThreadSelect();
+    askReply();
     return opened;
   }
 

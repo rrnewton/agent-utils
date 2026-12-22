@@ -429,6 +429,141 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
       `${what}: a later pass moved the reader from ${parked} to ${area.scrollTop}`);
   }
 
+  // A fling still standing when the label is pressed (`#3359` review).
+  // Ordinary corrections wait for momentum, and this restore used to
+  // queue behind it too, so the label's filter read the day's offset
+  // and the queued delta landed on whatever the filter made of it.
+  // The reader's own way back takes the scroll over instead, as a
+  // deliberate jump does; the fixture runs no frames and hears no
+  // `scrollend` until the test sends one, so the gesture really is
+  // still standing at the press.
+  {
+    const what = "a tall day left mid-fling";
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    nameTranscriptDay(page);
+    page.transcriptChunks = Array.from({ length: 30 }, (_unused, i) => ({
+      id: `c${i}`, timestamp: "2026-11-15T12:00:00Z",
+      content: `chunk ${i} of a long day, with enough words in it to take a line or two`,
+      author: "coordx" }));
+    await signIn(page);
+    await showDiscord(page, Array.from({ length: 40 }, (_unused, i) =>
+      message({ id: String(i + 1), content: `note ${i}`, labels: ["kvm"] })));
+    const area = page.el("scroll-area");
+    area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) / 2);
+    await page.settle();
+    const parked = area.scrollTop;
+    const anchorRow = page.el("discord-log").children.find((li) => li.getBoundingClientRect().bottom > area.getBoundingClientRect().top);
+    const anchorTop = anchorRow.getBoundingClientRect().top;
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    await openTranscriptDay(page);
+    await area.dispatch("wheel", { deltaY: -300 });
+    area.scrollTop -= 300;
+    await area.dispatch("scroll");
+    assert.ok(Math.abs(area.scrollTop - parked) > 100,
+      `${what}: the flung day stands where the channel did, so this proves nothing`);
+    await openSettings(page);
+    await labelButton(page).click();
+    await page.settle();
+    await page.settle();
+    filtered(page, what);
+    assert.ok(Math.abs(area.scrollTop - parked) <= 2,
+      `${what}: the filter read ${area.scrollTop}, the fling's offset, not ${parked}`);
+    assert.ok(Math.abs(anchorRow.getBoundingClientRect().top - anchorTop) <= 2,
+      `${what}: the row under the reader's eye moved`);
+    await page.documentEvent("scrollend", { target: area });
+    await passTime(page, 1000);
+    assert.ok(Math.abs(area.scrollTop - parked) <= 2,
+      `${what}: something queued through the fling landed after the filter, at ${area.scrollTop}`);
+  }
+
+  // The layout moves under the day (`#3359` review). Ctrl+\\ still works
+  // under Transcripts and puts Main on the left, while the place read
+  // for that change measures a hidden list and sees no rows. A mark
+  // taken on a thread reply in All then names a row Main doesn't draw,
+  // and closing used to leave the day's offset standing after all.
+  // The mark stays primary where it stands; only a missing one falls
+  // through, first to a row that was in sight and Main also draws —
+  // the row below the anchor is another reply here, so the common row
+  // is what answers — and with replies filling the screen, to the
+  // offset the reader left, clamped to the list now standing.
+  for (const [target, after, way] of [["505", 20, "label"], ["501", 2, "popup"]]) {
+    const what = target === "505" ? "All's replies over a root in sight, two columns under the day"
+      : "replies filling the screen, two columns under the day";
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    nameTranscriptDay(page);
+    page.transcriptChunks = Array.from({ length: 30 }, (_unused, i) => ({
+      id: `c${i}`, timestamp: "2026-11-15T12:00:00Z",
+      content: `chunk ${i} of a long day, with enough words in it to take a line or two`,
+      author: "coordx" }));
+    const record = { id: "spaces/A/threads/t1", root_message_id: "500", is_root: true,
+      reply_count: 6, reply_count_exact: true };
+    const messages = [];
+    for (let i = 0; i < 15; i += 1) messages.push(message({ id: String(100 + i), content: `plain before ${i}`, labels: ["kvm"] }));
+    const root = message({ id: "500", content: "thread root", thread: record, labels: ["kvm"] });
+    messages.push(root);
+    for (let i = 0; i < 6; i += 1) {
+      messages.push(message({ id: String(501 + i), content: `thread answer ${i}`,
+        thread: { ...record, is_root: false }, labels: ["kvm"] }));
+    }
+    for (let i = 0; i < after; i += 1) messages.push(message({ id: String(600 + i), content: `plain after ${i}`, labels: ["kvm"] }));
+    page.threadingSupported = true;
+    page.threads = [{ id: record.id, root, title: "T", reply_count: 6,
+      reply_count_exact: true, updated_at: messages[21].timestamp }];
+    await signIn(page);
+    await showDiscord(page, messages);
+    assert.equal(page.el("thread-select").value, "flat", `fixture: ${what} didn't open in All`);
+    const area = page.el("scroll-area");
+    const rowOf = (id) => page.el("discord-log").children.find((li) => li.getAttribute("data-id") === id);
+    area.scrollTop += rowOf(target).getBoundingClientRect().top - area.getBoundingClientRect().top;
+    await page.settle();
+    const parked = area.scrollTop;
+    const seen = page.el("discord-log").children
+      .filter((li) => li.getBoundingClientRect().bottom > area.getBoundingClientRect().top
+        && li.getBoundingClientRect().top < area.getBoundingClientRect().top + area.clientHeight)
+      .map((li) => li.getAttribute("data-id"));
+    assert.deepStrictEqual(seen, target === "505" ? ["505", "506", "600"] : ["501", "502", "503"],
+      `fixture: ${what} doesn't park the reader where this case needs them`);
+    const commonTop = target === "505" ? rowOf("600").getBoundingClientRect().top : null;
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    await openTranscriptDay(page);
+    const dayTop = area.scrollTop;
+    assert.ok(Math.abs(dayTop - parked) > 100, `${what}: the day stands where All did, so this proves nothing`);
+    page.wideDesk = true;
+    await press(page, area, "\\", { ctrlKey: true });
+    await page.settle();
+    await page.settle();
+    assert.equal(page.el("screen-main").getAttribute("data-columns"), "two",
+      `fixture: Ctrl+\\ under the day didn't give two columns`);
+    assert.equal(page.el("transcripts-view").hidden, false, "fixture: the layout chord closed Transcripts");
+    assert.ok(!rowOf(target), `fixture: Main draws ${target}, so the anchor isn't missing`);
+    if (way === "label") {
+      await openSettings(page);
+      await labelButton(page).click();
+    } else {
+      await chooseMode(page, "discord");
+    }
+    await page.settle();
+    await page.settle();
+    if (way === "label") filtered(page, what);
+    assert.notEqual(area.scrollTop, dayTop, `${what}: closing left the day's offset standing`);
+    if (commonTop !== null) {
+      assert.ok(Math.abs(rowOf("600").getBoundingClientRect().top - commonTop) <= 2,
+        `${what}: the first row both lists show came back at ${rowOf("600").getBoundingClientRect().top}, not ${commonTop}`);
+    } else {
+      // All was taller than Main is, so the offset the reader left
+      // isn't one Main can stand at: its foot is the clamped answer.
+      assert.ok(parked > area.scrollHeight - area.clientHeight,
+        `fixture: ${what} doesn't engage the clamp`);
+      assert.equal(area.scrollTop, area.scrollHeight - area.clientHeight,
+        `${what}: no row in common didn't give the clamped offset`);
+    }
+    const closed = area.scrollTop;
+    await passTime(page, 1000);
+    assert.equal(area.scrollTop, closed, `${what}: a later pass moved the reader`);
+  }
+
   // Transcripts over the thread list, the layout the view covers whole:
   // the jump closes the view and finds the list it stood over, filtered.
   {

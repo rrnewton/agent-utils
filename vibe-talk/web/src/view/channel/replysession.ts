@@ -214,7 +214,11 @@ export interface ReplySession {
   placeInlineReply(): void;
   placeRowsInPlaceAgain(): void;
   fitInlineRoom(): void;
-  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean }): void;
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
+  /** Hold a waiting reply through a destination's transition: no redraw on the
+   * way may dock it in a list being left (`#3359` review). The destination
+   * makes it ready as it asks (`destinationDrawn`). */
+  holdPendingReply(): void;
   noteReplyFocusLeaving(event: FocusEvent): void;
   putDockedReplyAway(): void;
   replyingTo(message: ReplyMessageLike): boolean;
@@ -1770,7 +1774,18 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * again when the reader came back to it, leaves the keys where the reader has them. Run after every
    * redraw of a list while one waits, and by the layout two deps.columns went to once it is drawn.
    */
-  function reopenPendingReply(options: { emptyBoxLetsGo?: boolean } = {}): void {
+  function holdPendingReply(): void {
+    if (replyState.pending) replyState.pending.ready = false;
+  }
+
+  function reopenPendingReply(options: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean } = {}): void {
+    // `#3359` review: a destination that has drawn makes a reply kept
+    // waiting through its transition ready again, as a layout hand-off
+    // does (`leaveColumns`). Until then no redraw on the way may ask:
+    // leaving the thread list redraws Main in sight before the thread
+    // is shown, and that transient ask docked the reply there, where
+    // the thread then put it away for good.
+    if (options.destinationDrawn && replyState.pending) replyState.pending.ready = true;
     const pendingNow = replyState.pending;
     if (pendingNow === null || !pendingNow.ready || replyState.docked || deps.screens.screen() !== "main" || deps.screens.view() !== "discord") return;
     // Not under a reader writing in a box: the box would go from under their hands. A later redraw asks again.
@@ -1945,7 +1960,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, draftsOffScreen, openDraft, cancelQuickReply, placeRowsInPlaceAgain,
     answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
     cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply,
-    fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
+    fitInlineRoom, reopenPendingReply, holdPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
     markReplying, followReplyStore, anchorUnder, replySight: deps.replySight,
   };
 }
