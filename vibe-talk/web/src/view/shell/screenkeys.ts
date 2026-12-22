@@ -101,8 +101,10 @@ export interface ScreenKeys {
    * "/": the search, with its field ready to type in. It was Ctrl+S (Cmd+S) as well until `#248
    * composer-key` gave that chord to the message box; the glass over the list is the other way in, and
    * Ctrl+/ (Cmd+/) the way in from anywhere (`searchFromAnywhere`). Settings and Help are left
-   * first, as their Back button leaves them: the search is over the list they cover. Anywhere else off
-   * the main screen there is nothing to search, and nothing happens. Pressed again while the search is
+   * first, as their Back button leaves them, where the main screen waits behind them: the search is
+   * over the list they cover. On Welcome and sign-in themselves, in Documents — where the stylesheet
+   * hides the channel's bar — and over a list that isn't in sight, there is nothing this bar may
+   * search, and nothing happens (`#3359`). Pressed again while the search is
    * open, the field takes the focus back with its text selected, ready to be typed over.
    */
   searchFromKeyboard(): boolean;
@@ -116,7 +118,9 @@ export interface ScreenKeys {
    * An open ⋯ menu, the pace popover or the prompts tray closes first, as the back gesture closes them, so
    * the back stack stays in step (`#304 back-gesture-in-app`) — once the guards have let it through, since a
    * press the guards refuse shouldn't put Recently dismissed's pop-out down on its way to nothing
-   * (`#3359`). A reply open in a list stays open: the
+   * (`#3359`). The mode popup is the one menu a refused chord still loses, and it isn't the search's
+   * doing: the selector's own listener dismisses its list on any Ctrl or Cmd chord, so no chord acts
+   * underneath it. A reply open in a list stays open: the
    * search is over the list it is in. So does a message's details sheet, which is part of its row, not
    * something over the list. Then it is "/" (`searchFromKeyboard`). True wherever it is pressed, on sign-in
    * too, where there is nothing to search: the chord is never the browser's.
@@ -124,11 +128,14 @@ export interface ScreenKeys {
   searchFromAnywhere(): boolean;
   /**
    * Ctrl+Cmd+M (Ctrl+Alt+M off a Mac): the Go to message box, from anywhere
-   * (`#2927 goto-message`). As the search's chord: open menus close first,
-   * Settings and Help are left as their Back leaves them, and the chord is
-   * taken wherever it is pressed, on sign-in too, where there is nothing to
-   * jump to. A reply open in a list stays open; the box is over the list it
-   * is in, and the jump keeps its Back level.
+   * (`#2927 goto-message`). As the search's chord: open menus close first
+   * once the screen has let it through, Settings and Help are left as their
+   * Back leaves them, and the chord is taken wherever it is pressed, on
+   * Welcome and sign-in too, where there is nothing to jump to and this
+   * chord closes no menu for it (`#3359`). Documents keeps the box, which shows there
+   * where the channel's search bar doesn't. A reply open in a list stays
+   * open; the box is over the list it is in, and the jump keeps its Back
+   * level.
    */
   gotoMessageFromKeyboard(): boolean;
   /**
@@ -179,34 +186,58 @@ export interface ScreenKeys {
 export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): ScreenKeys {
   const screens = deps.screens;
 
+  /** Whether Settings or Help covers whatever the reader was on. */
+  function covering(): boolean {
+    return screens.screen() === "settings" || screens.screen() === "help";
+  }
+
   /**
-   * Whether either guard refuses the search, decided before anything closes
+   * Whether the main screen is up, or waits behind Settings or Help — the
+   * whole screen predicate the view chords carry (`#3359`). The covering
+   * half alone wasn't it: Welcome and sign-in themselves passed, so a chord
+   * there closed the menus that had survived inside the main screen and
+   * only then found no main screen to act on.
+   */
+  function mainReachable(): boolean {
+    return screens.screen() === "main" || (covering() && screens.beforeSettings() === "main");
+  }
+
+  /**
+   * Whether any guard refuses the search, decided before anything closes
    * (`#3359`). Ctrl+/ used to put every menu down and only then ask, so a
    * refused press still took Recently dismissed's pop-out with it — over
    * sign-in, and over a covered list or Transcripts alone just the same.
-   * The chord asks this once and doesn't ask again after the menus close,
-   * since giving the focus back to a menu's button isn't a new layout for
-   * it to judge.
+   * This holds all four answers now: the screen, the return behind a
+   * covering one, the view, and the sight of a list. The chord asks once
+   * and doesn't ask again after the menus close, since giving the focus
+   * back to a menu's button isn't a new layout for it to judge.
    */
   function searchRefused(): boolean {
+    // Settings or Help over sign-in goes back to sign-in, whatever list the
+    // layout names behind it, and Welcome and sign-in have no main screen
+    // under them to return to at all.
+    if (!mainReachable()) return true;
+    // Documents is the third view, and the stylesheet hides the floating
+    // bar there because the glass is the channel's. Ctrl+/ in the reader
+    // therefore lost the outline to a search nobody could see, and a bare
+    // / opened that hidden bar without the menus. Settings and Help over
+    // Documents belong here too, since the view doesn't change under them.
+    // Refusing the channel's bar is only the floor: where the chord ought
+    // to go in a view with a search field of its own is #3362
+    // documents-search-chord's decision.
+    if (screens.view() === "docs") return true;
     // One bar filters both columns, so / from the right thread beside Transcripts
     // searches what the reader can see there, while / from Transcripts itself does nothing.
     // Asked before Settings is left, since a chord that finds no visible list shouldn't close
     // Settings on its way to nothing — and off the main screen any list that will be in
     // sight on return counts, so a plain list and a right thread both answer. The call's
-    // view keeps its own search, as before. Settings or Help over sign-in
-    // goes back to sign-in, though, whatever list the layout names behind
-    // it — the same check the view chords make — so the chord leaves either
-    // screen standing there rather than closing it on the way to nothing.
-    const covering = screens.screen() === "settings" || screens.screen() === "help";
-    if (covering && screens.beforeSettings() !== "main") return true;
+    // view keeps its own search, as before.
     return screens.view() === "discord" && !deps.searchInSight();
   }
 
   /** The search itself, for a press `searchRefused` has already let through. */
   function openSearch(): boolean {
-    if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
-    if (screens.screen() !== "main") return false;
+    if (covering()) deps.closeSettings();
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     const field = deps.byId("search-field") as HTMLInputElement;
     field.focus();
@@ -275,9 +306,11 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
   return {
     searchFromKeyboard,
     searchFromAnywhere() {
-      // The guards first (`#3359`), as Go to message already had them: a
-      // chord that won't search leaves every menu where it stood, and it's
-      // still taken, so the browser never gets it.
+      // The guards first (`#3359`): this code closes no menu for a chord
+      // that won't search, and the chord is still taken, so the browser
+      // never gets it. The mode popup goes anyway, because the selector
+      // dismisses its own list on any Ctrl or Cmd chord — its rule, and a
+      // chord must never act underneath an open list.
       if (searchRefused()) return true;
       for (const name of deps.openMenus()) deps.closeOpenMenu(name);
       openSearch();
@@ -287,15 +320,16 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
       // Every menu but the box itself: pressed again while it is open, the
       // box keeps its text and takes the focus back, as the search does.
       // `#2884`: over the Drafts list, the jump's Back reopens it.
-      // The search's guard (`#3359`), before any menu closes: Settings or
-      // Help over sign-in stays standing as it is, since closing either
-      // goes back to nothing to jump to.
-      const covering = screens.screen() === "settings" || screens.screen() === "help";
-      if (covering && screens.beforeSettings() !== "main") return true;
+      // The search's screen check (`#3359`), before any menu closes, but
+      // not its view one: Settings or Help over sign-in stays standing,
+      // Welcome and sign-in keep the menus that survived inside the main
+      // screen, and Documents still gets the box, which shows there.
+      if (!mainReachable()) return true;
+      const covers = covering();
       const drafts = [...deps.openMenus()].includes("menu:drafts");
       for (const name of deps.openMenus()) if (name !== "menu:goto") deps.closeOpenMenu(name);
-      if (covering) deps.closeSettings();
-      if (screens.screen() === "main") deps.openGotoMessage(drafts);
+      if (covers) deps.closeSettings();
+      deps.openGotoMessage(drafts);
       return true;
     },
     settingsFromKeyboard() {

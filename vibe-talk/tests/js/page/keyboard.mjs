@@ -3951,6 +3951,108 @@ test("`#344 search-shortcut`: Ctrl+/ AND Cmd+/ OPEN THE SEARCH FROM ANYWHERE, wh
   }
 });
 
+test("`#3359 vibe-talk-mode-popup`: WELCOME AND DOCUMENTS REFUSE THE CHANNEL'S SEARCH before a menu closes, and Go to message keeps its own answer in each", async () => {
+  // The review's reachable case, not a state a fake invented: the Go to
+  // message box stays open inside the main screen while Ctrl+, and then
+  // Welcome take the reader away from it, so a Ctrl+/ on Welcome used to
+  // close the box and only then find no main screen to search.
+  let page = await keyboardPage();
+  let event = await press(page, page.el("scroll-area"), "m", { ctrlKey: true, altKey: true });
+  assert.equal(page.el("goto-message").hidden, false, "fixture: the Go to message box didn't open");
+  await press(page, focused(page), ",", { ctrlKey: true });
+  assert.equal(page.screen(), "settings", "fixture: Ctrl+, didn't open Settings over the box");
+  await page.el("open-welcome").click();
+  await page.settle();
+  assert.equal(page.screen(), "welcome", "fixture: Welcome didn't open from Settings");
+  assert.equal(page.el("goto-message").hidden, false, "fixture: the box didn't survive inside the main screen");
+  event = await press(page, page.el("screen-welcome"), "/", { ctrlKey: true });
+  assert.equal(event.defaulted, false, "Ctrl+/ on Welcome was left to the browser");
+  assert.equal(page.screen(), "welcome", "Ctrl+/ left Welcome on its way to nothing");
+  assert.equal(page.el("goto-message").hidden, false, "Ctrl+/ on Welcome closed the box for a search it refused");
+  assert.equal(page.el("search-field").hidden, true, "Ctrl+/ on Welcome opened the search");
+  assert.equal(focused(page), page.el("screen-welcome"), "Ctrl+/ on Welcome handed the focus to the hidden main screen");
+  // The pace popover survives the same journey, and Go to message has the
+  // Welcome half of the defect too: it closed the popover there and then
+  // opened nothing.
+  page = await keyboardPage();
+  await page.el("read-speed").click();
+  await page.settle();
+  assert.equal(page.el("speed-popover").hidden, false, "fixture: the pace popover didn't open");
+  await press(page, focused(page), ",", { ctrlKey: true });
+  await page.el("open-welcome").click();
+  await page.settle();
+  assert.equal(page.screen(), "welcome", "fixture: Welcome didn't open the second time");
+  assert.equal(page.el("speed-popover").hidden, false, "fixture: the pace popover didn't survive inside the main screen");
+  event = await press(page, page.el("screen-welcome"), "m", { ctrlKey: true, altKey: true });
+  assert.equal(event.defaulted, false, "Go to message on Welcome was left to the browser");
+  assert.equal(page.screen(), "welcome", "Go to message left Welcome on its way to nothing");
+  assert.equal(page.el("speed-popover").hidden, false, "Go to message on Welcome closed the pace popover for a box it didn't open");
+  assert.equal(page.el("goto-message").hidden, true, "Go to message on Welcome opened its box inside the hidden main screen");
+  assert.equal(focused(page), page.el("screen-welcome"), "Go to message on Welcome handed the focus to the hidden main screen");
+  // Documents: the stylesheet hides the channel's floating bar there, so
+  // neither key may open it. The fixture has no HTML parser for a document
+  // body, so no headings stand here for an outline; the unit test names
+  // `menu:outline` itself, and the action menu proves the real wiring
+  // knows which view it's in.
+  page = newPage();
+  page.documents = [{ key: "field-notes", title: "Field notes",
+    content: "# Field notes\n\nAlpha.\n\n## Results\n\nBeta.\n", outline: ["Field notes", "Results"] }];
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1000000000000000001", content: "one message" })]);
+  await cycleView(page);
+  await page.settle();
+  assert.equal(page.tab(), "docs", "fixture: the switch didn't reach Documents");
+  let card;
+  for (let tries = 0; tries < 10 && !card; tries += 1) {
+    await page.settle();
+    card = page.el("documents-list").querySelectorAll(".doc-card")[0];
+  }
+  assert.ok(card, "fixture: no document card was drawn");
+  await card.click();
+  await page.settle();
+  assert.equal(page.el("docs-reader").hidden, false, "fixture: the reader didn't open");
+  await page.el("action-menu-open").click();
+  await page.settle();
+  assert.equal(page.el("action-menu").hidden, false, "fixture: the action menu didn't open in Documents");
+  event = await press(page, page.el("action-menu-open"), "/", { ctrlKey: true });
+  assert.equal(event.defaulted, false, "Ctrl+/ in Documents was left to the browser");
+  assert.equal(page.el("action-menu").hidden, false, "Ctrl+/ in Documents closed the action menu for the channel's hidden bar");
+  assert.equal(page.el("search-field").hidden, true, "Ctrl+/ in Documents opened the channel's hidden bar");
+  assert.equal(page.el("screen-main").getAttribute("data-searching"), null,
+    "Ctrl+/ in Documents marked the main screen as searching");
+  assert.equal(focused(page), page.el("action-menu-open"), "Ctrl+/ in Documents gave the focus to a field that can't take it");
+  const bareDoc = await press(page, page.el("scroll-area"), "/");
+  assert.equal(bareDoc.defaulted, true, "a bare / in Documents was taken for a search that can't show");
+  assert.equal(page.el("search-field").hidden, true, "a bare / in Documents opened the channel's hidden bar");
+  // Settings over Documents belongs in the same clause, or the chord
+  // leaves Settings for that bar.
+  await press(page, focused(page), ",", { ctrlKey: true });
+  assert.equal(page.screen(), "settings", "fixture: Ctrl+, didn't open Settings over Documents");
+  event = await press(page, page.el("screen-settings"), "/", { ctrlKey: true });
+  assert.equal(event.defaulted, false, "Ctrl+/ in Settings over Documents was left to the browser");
+  assert.equal(page.screen(), "settings", "Ctrl+/ left Settings over Documents for the channel's hidden bar");
+  assert.equal(page.el("search-field").hidden, true, "Ctrl+/ in Settings over Documents opened the hidden bar");
+  await press(page, page.el("screen-settings"), ",", { ctrlKey: true });
+  assert.equal(page.screen(), "main", "fixture: Settings didn't go back to Documents");
+  // The one menu a refused chord still loses, by the selector's own rule
+  // rather than the search's: its document-capture listener dismisses the
+  // mode popup on any Ctrl or Cmd chord, refused or not, so a chord never
+  // acts underneath an open list. The records name that exception now.
+  await page.el("view-switch").click();
+  await page.settle();
+  assert.equal(page.el("mode-popup").hidden, false, "fixture: the mode popup didn't open in Documents");
+  event = await press(page, focused(page), "/", { ctrlKey: true });
+  assert.equal(event.defaulted, false, "Ctrl+/ with the mode popup up was left to the browser");
+  assert.equal(page.el("mode-popup").hidden, true, "the selector stopped dismissing its own popup on a chord");
+  assert.equal(page.el("search-field").hidden, true, "Ctrl+/ in Documents opened the hidden bar once the popup went");
+  // Go to message isn't the search: its box shows in Documents, so the
+  // view guard doesn't reach it.
+  event = await press(page, page.el("scroll-area"), "m", { ctrlKey: true, altKey: true });
+  assert.equal(event.defaulted, false, "Go to message in Documents was left to the browser");
+  assert.equal(page.el("goto-message").hidden, false, "Go to message in Documents lost its box to the search's view guard");
+  assert.equal(focused(page), page.el("goto-message-field"), "the Go to message box in Documents doesn't hold the focus");
+});
+
 test("`#344 search-shortcut`: THE SEARCH CHORD IS HEARD FIRST, at the window in the capture phase, so a listener that stops the key cannot keep it from the search", async () => {
   const page = await keyboardPage();
   assert.equal(page.windowListenersFor("keydown", true).length, 1, "not one keydown listener in the window's capture phase");

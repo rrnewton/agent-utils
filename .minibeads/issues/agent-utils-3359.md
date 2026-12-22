@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-22T11:18:54+00:00
-updated_at: 2026-12-22T15:33:32+00:00
+updated_at: 2026-12-22T15:49:16+00:00
 ---
 
 # Description
@@ -117,15 +117,27 @@ decides a layout off the main screen and the layout up is the one the
 visit began with. The chord decides all of that before any menu closes,
 since a refused press was still putting Recently dismissed's pop-out
 down on its way to nothing, and the action menu over Transcripts
-standing alone with it. Main's Unread chip belongs to the pass that
+standing alone with it. That predicate is the whole one now — the screen
+itself, the return behind Settings or Help, the view, and the sight of a
+list — because the covering half alone let Welcome and sign-in close the
+menus that had survived inside the main screen, and Documents wasn't in it
+at all: the stylesheet hides the channel's bar there, so Ctrl+/ lost the
+outline to a search nobody could see and a bare / opened the hidden bar.
+Go to message asks the same screen question and deliberately not the view
+one, since its box shows in Documents. The mode popup is the one menu a
+refused chord still loses, and the selector's listener rather than the
+search does that, on any Ctrl or Cmd chord. Main's Unread chip
+belongs to the pass that
 redraws its roots' counts for the same reason: the right thread's jump
 pass can't decide a chip an empty thread would get wrong, but a reply
 marked Done or put back beside Main is exactly what that chip is
-offered for, and neither one reached it. Two boundaries
-remain follow-ups rather than guesses here. #3361 off-main-toggles owns
-Ctrl+8 and Ctrl+g, which still toggle Discuss and the document outline
-inside the hidden main screen, and #3360
-transcripts-shared-controls owns the other: the shared read-mode and search
+offered for, and neither one reached it. Three boundaries
+remain follow-ups rather than guesses here. #3362
+documents-search-chord owns where Ctrl+/ ought to go in Documents, whose
+own search field is the obvious candidate and not an obvious answer;
+#3361 off-main-toggles owns Ctrl+8 and Ctrl+g, which still toggle Discuss
+and the document outline inside the hidden main screen; and #3360
+transcripts-shared-controls owns the third: the shared read-mode and search
 controls still stand over Transcripts in every layout, although their
 keys now refuse a covered column, while the fold and Summarise items
 quietly went the other way and hide over the uncovered list and beside
@@ -189,8 +201,15 @@ toggle semantics were rewritten to the popup contract instead.
   both directions — narrowed beside a day it leaves Settings standing,
   widened from the covered list it searches the cards coming back —
   and Go to message and Ctrl+S leave both screens standing over
-  sign-in too, and a refused search chord leaves every open menu where
-  it stood while still taking the chord. An empty right thread leaves
+  sign-in too, and a refused search chord closes no menu itself while
+  still taking the chord — the mode popup goes anyway, because the
+  selector dismisses its list on any chord. Welcome and sign-in
+  themselves keep the box and popover that survived inside the main
+  screen for the search and for Go to message both, whatever view stands
+  behind them, and Documents keeps its outline: neither search key opens
+  the channel's hidden bar there or in Settings or Help over it, while
+  Go to message still opens the box that does show. An empty right
+  thread leaves
   Main's Unread chip up, on its scroll and on the Settings return, its
   jump keeps its count rather than naming a draft standing in the left
   column, and a reply marked Done or put back in that thread decides
