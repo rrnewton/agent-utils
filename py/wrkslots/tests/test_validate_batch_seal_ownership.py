@@ -1517,6 +1517,30 @@ _EARLIER_BOOT = "earlier-boot-before-reboot"
 _RENUMBERED_DEV = 1048744  # an anonymous (major 0) device, unlike any live one
 
 
+def _require_anonymous_device(device: int, coverage: str) -> None:
+    """Skip by name an end-to-end case the relaxed match can't reach here.
+
+    The cross-boot relaxation only exists for an anonymous device, and
+    recover runs in a subprocess that reads the target's live identity
+    off disk, so a fixture can't lend it one. A btrfs tmpdir gives it
+    0:48, while a hosted runner's gives it 252:0, where production
+    correctly refuses a renumbered seal whatever the handle and the
+    filesystem say. The cases therefore run whole where tmpdir is
+    anonymous, and the unit case below pins every rule on any device.
+    """
+
+    if os.major(device) != 0:
+        pytest.skip(
+            f"{coverage} coverage lost: the relaxed cross-boot match "
+            "needs an anonymous (major 0) device on both sides (#1764 "
+            "wrkslots-seal-identity-st-dev-after-reboot), and the sealed "
+            f"target is on {os.major(device)}:{os.minor(device)} here; "
+            "it still runs where tmpdir is anonymous, and "
+            "test_private_cleanup_identity_matches_cross_boot_rules "
+            "pins the rules themselves whatever device tmpdir is on"
+        )
+
+
 def _crash_sealed(project: Path, seal: Path) -> dict[str, object]:
     crashed = raw_command_with_census_authority_stub(
         project,
@@ -1572,6 +1596,7 @@ def test_cross_boot_seal_with_renumbered_device_recovers(
     renumbered by the reboot; recover must restore the sealed mode.
     """
     project, target, seal = _prepare(tmp_path, monkeypatch)
+    _require_anonymous_device(target.stat().st_dev, "cross-boot renumbered-device recovery")
     original = target.stat().st_mode & 0o777
     payload = _crash_sealed(project, seal)
     assert target.stat().st_mode & 0o777 == 0o700
@@ -1597,6 +1622,7 @@ def test_cross_boot_seal_with_recorded_fs_id_recovers(
 ) -> None:
     """A new journal's recorded filesystem id proves the same filesystem."""
     project, target, seal = _prepare(tmp_path, monkeypatch)
+    _require_anonymous_device(target.stat().st_dev, "cross-boot recorded-filesystem recovery")
     original = target.stat().st_mode & 0o777
     payload = _crash_sealed(project, seal)
     assert _seal_target(payload).get("fs_id")
@@ -1649,8 +1675,13 @@ def test_cross_boot_seal_with_different_handle_still_refuses(
 def test_cross_boot_seal_with_different_filesystem_still_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A recorded filesystem id that is not the live one proves nothing."""
+    """A recorded filesystem id that is not the live one proves nothing.
+
+    Without an anonymous device the match refuses before it ever reads
+    the filesystem id, so the refusal wouldn't be this case's to claim.
+    """
     project, target, seal = _prepare(tmp_path, monkeypatch)
+    _require_anonymous_device(target.stat().st_dev, "cross-boot different-filesystem refusal")
     payload = _crash_sealed(project, seal)
     _seal_actor(payload)["boot_id"] = _EARLIER_BOOT
     _seal_identity(_seal_target(payload))[0] = _RENUMBERED_DEV
@@ -1686,36 +1717,71 @@ def test_earlier_boot_actor_is_orphaned_regardless_of_pid(
 
 
 def test_private_cleanup_identity_matches_cross_boot_rules(tmp_path: Path) -> None:
-    """The relaxed match needs inode, handle and filesystem, never device."""
+    """The relaxed match needs inode, handle, filesystem and anonymous devices.
+
+    The match takes both identities as arguments and reads the path only
+    for its filesystem, so the fixture chooses the device numbers
+    instead of borrowing tmpdir's. It used to keep the live one, which
+    passed on btrfs (0:48) and failed hosted (252:0), where refusing a
+    renumbered seal is exactly what production should do. The inode,
+    the handle and the filesystem stay the real directory's.
+    """
     target = tmp_path / "slot"
     target.mkdir()
-    live = wrkslots._stable_directory_identity(target, "slot")
-    recorded = (_RENUMBERED_DEV, live[1], live[2], live[3])
-    assert wrkslots._private_cleanup_identity_matches(
-        target, live, recorded,
-        cross_boot=True, recorded_fs_id=wrkslots._filesystem_id(target),
-        fs_anchor=None,
+    real = wrkslots._stable_directory_identity(target, "slot")
+    fs_id = wrkslots._filesystem_id(target)
+    live = (os.makedev(0, 425), real[1], real[2], real[3])
+    recorded = (_RENUMBERED_DEV, real[1], real[2], real[3])
+    real_device = os.makedev(252, 0)  # device-mapper, as a hosted tmpdir gives
+
+    def matches(
+        live_id: wrkslots._PrivateCleanupIdentity,
+        recorded_id: wrkslots._PrivateCleanupIdentity,
+        *,
+        cross_boot: bool = True,
+        recorded_fs_id: int | None,
+        fs_anchor: Path | None = None,
+    ) -> bool:
+        return wrkslots._private_cleanup_identity_matches(
+            target, live_id, recorded_id,
+            cross_boot=cross_boot, recorded_fs_id=recorded_fs_id,
+            fs_anchor=fs_anchor,
+        )
+
+    # The exact tuple always matches, even in one boot on a real device,
+    # and the renumbering matches across a boot by either proof.
+    exact = (real_device, real[1], real[2], real[3])
+    assert matches(exact, exact, cross_boot=False, recorded_fs_id=None)
+    assert matches(live, recorded, recorded_fs_id=fs_id)
+    assert matches(live, recorded, recorded_fs_id=None, fs_anchor=tmp_path)
+
+    # Nothing else relaxes: the same boot, a legacy three-field identity,
+    # another inode, handle type or handle bytes, another or an absent
+    # filesystem proof, and a real device on either side.
+    handle = ("0" if real[3][0] != "0" else "1") + real[3][1:]
+    assert not matches(live, recorded, cross_boot=False, recorded_fs_id=fs_id)
+    assert not matches(live, recorded[:3], recorded_fs_id=fs_id)
+    for other in (
+        (_RENUMBERED_DEV, real[1] + 1, real[2], real[3]),
+        (_RENUMBERED_DEV, real[1], real[2] + 1, real[3]),
+        (_RENUMBERED_DEV, real[1], real[2], handle),
+        (real_device, real[1], real[2], real[3]),
+    ):
+        assert not matches(live, other, recorded_fs_id=fs_id), other
+    assert not matches(
+        (real_device, real[1], real[2], real[3]), recorded, recorded_fs_id=fs_id
     )
-    assert not wrkslots._private_cleanup_identity_matches(
-        target, live, recorded,
-        cross_boot=False, recorded_fs_id=wrkslots._filesystem_id(target),
-        fs_anchor=None,
-    )
-    different_inode = (_RENUMBERED_DEV, live[1] + 1, live[2], live[3])
-    assert not wrkslots._private_cleanup_identity_matches(
-        target, live, different_inode,
-        cross_boot=True, recorded_fs_id=wrkslots._filesystem_id(target),
-        fs_anchor=None,
-    )
-    assert not wrkslots._private_cleanup_identity_matches(
-        target, live, recorded,
-        cross_boot=True, recorded_fs_id=wrkslots._filesystem_id(target) + 1,
-        fs_anchor=None,
-    )
-    assert wrkslots._private_cleanup_identity_matches(
-        target, live, recorded,
-        cross_boot=True, recorded_fs_id=None, fs_anchor=tmp_path,
-    )
+    assert not matches(live, recorded, recorded_fs_id=fs_id + 1)
+    assert not matches(live, recorded, recorded_fs_id=0)
+    assert not matches(live, recorded, recorded_fs_id=None)
+
+    # The end-to-end guard fires only for a real device, and names what
+    # it loses, so it can't quietly eat the btrfs coverage either.
+    _require_anonymous_device(os.makedev(0, 48), "cross-boot recovery")
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _require_anonymous_device(real_device, "cross-boot recovery")
+    assert "cross-boot recovery coverage lost" in str(skipped.value)
+    assert "252:0" in str(skipped.value)
 
 def _adopt_target(project: Path) -> int:
     config = wrkslots._load_config(str(project), "testhost")
