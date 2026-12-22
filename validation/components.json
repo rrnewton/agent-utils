@@ -49,6 +49,7 @@
         "py/bin/herdr-agent",
         "py/bin/herdr-chat",
         "py/bin/herdr-subagents",
+        "py/tests/fixtures/right-UTC.tzif",
         "py/tests/rust_binary.py",
         "rs/agent-harness/",
         "rs/agent-queue/",
