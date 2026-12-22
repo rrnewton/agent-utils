@@ -76071,7 +76071,7 @@ def _allocated_open_directory(
     mount_id: int,
     *,
     allow_git_metadata: bool = False,
-    disposable_git: Mapping[Path, tuple[int, int]] | None = None,
+    disposable_git: Mapping[Path, tuple[int, int, int]] | None = None,
     git_metadata_found: list[Path] | None = None,
 ) -> int:
     try:
@@ -76130,7 +76130,7 @@ def _allocated_cache_bytes(
     config: Config,
     cache: CacheDirectory,
     *,
-    disposable_git: Mapping[Path, tuple[int, int]] | None = None,
+    disposable_git: Mapping[Path, tuple[int, int, int]] | None = None,
 ) -> int:
     path = cache.path
     opened = _open_cache_directory(config, cache)
@@ -78517,7 +78517,7 @@ def _clear_open_directory(
     mount_id: int,
     *,
     allow_git_metadata: bool = False,
-    disposable_git: Mapping[Path, tuple[int, int]] | None = None,
+    disposable_git: Mapping[Path, tuple[int, int, int]] | None = None,
 ) -> int:
     metadata = os.fstat(directory_fd)
     if metadata.st_dev != device:
@@ -78598,7 +78598,7 @@ def _remove_cache_directory(
     cache: CacheDirectory,
     *,
     allow_git_metadata: bool = False,
-    disposable_git: Mapping[Path, tuple[int, int]] | None = None,
+    disposable_git: Mapping[Path, tuple[int, int, int]] | None = None,
     expected_identity: tuple[int, int, int] | None = None,
     expected_stable_identity: _PrivateCleanupIdentity | None = None,
     expected_absent_path: Path | None = None,
@@ -78655,7 +78655,7 @@ def _clear_bound_cache_directory(
     allow_git_metadata: bool,
     expected_identity: tuple[int, int, int] | None,
     expected_stable_identity: _PrivateCleanupIdentity | None,
-    disposable_git: Mapping[Path, tuple[int, int]] | None = None,
+    disposable_git: Mapping[Path, tuple[int, int, int]] | None = None,
 ) -> tuple[os.stat_result, int, int]:
     """Validate and empty an already-open cache directory without reopening it."""
 
@@ -78858,6 +78858,19 @@ class _NestedSalvage:
     reason: str
 
 
+def _judged_git_identity(metadata: os.stat_result) -> tuple[int, int, int]:
+    """Name one judged ``.git`` entry by device, inode and file type.
+
+    The type belongs in the identity because a judged entry may be a
+    directory or a ``gitdir:`` file, and a filesystem may hand the inode
+    the judged directory used to the file that replaced it.  Device and
+    inode alone would then call that unjudged file the repository that was
+    judged disposable.
+    """
+
+    return (metadata.st_dev, metadata.st_ino, stat.S_IFMT(metadata.st_mode))
+
+
 @dataclasses.dataclass(frozen=True)
 class _DisposableNestedRepository:
     """One nested repository holding no commit or change that exists only there.
@@ -78869,7 +78882,7 @@ class _DisposableNestedRepository:
     """
 
     path: Path
-    identity: tuple[int, int]
+    identity: tuple[int, int, int]
     head: str | None
     remote_ref: str | None
     ignored_entries: int
@@ -78882,7 +78895,7 @@ def _assert_judged_git_metadata(
     directory_fd: int,
     path: Path,
     name: str,
-    disposable_git: Mapping[Path, tuple[int, int]] | None,
+    disposable_git: Mapping[Path, tuple[int, int, int]] | None,
 ) -> None:
     """Refuse a cache's ``.git`` entry unless it is the exact one judged disposable."""
 
@@ -78896,9 +78909,8 @@ def _assert_judged_git_metadata(
         raise Refusal(
             f"cannot inspect nested Git metadata judged disposable: {entry}: {exc}"
         ) from exc
-    if not (stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode)) or (
-        observed.st_dev,
-        observed.st_ino,
+    if not (stat.S_ISDIR(observed.st_mode) or stat.S_ISREG(observed.st_mode)) or _judged_git_identity(
+        observed
     ) != expected:
         raise Refusal(
             f"nested Git repository changed after it was judged disposable: {entry}"
@@ -79513,7 +79525,7 @@ def _judge_nested_git_repository_unchecked(
         )
         return _DisposableNestedRepository(
             dotgit,
-            (metadata.st_dev, metadata.st_ino),
+            _judged_git_identity(metadata),
             gitfile_head.stdout.decode().strip()
             if gitfile_head.returncode == 0
             else None,
@@ -79610,7 +79622,7 @@ def _judge_nested_git_repository_unchecked(
         completed_head = run(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
         return _DisposableNestedRepository(
             dotgit,
-            (metadata.st_dev, metadata.st_ino),
+            _judged_git_identity(metadata),
             completed_head.stdout.decode().strip() if completed_head.returncode == 0 else None,
             None,
             0,
@@ -79922,7 +79934,7 @@ def _judge_nested_git_repository_unchecked(
         )
     return _DisposableNestedRepository(
         dotgit,
-        (metadata.st_dev, metadata.st_ino),
+        _judged_git_identity(metadata),
         head,
         remote_ref,
         len(ignored),
@@ -81630,7 +81642,7 @@ def _audit_record(
         cache_status = "complete"
         try:
             caches = _cache_directories(config, record.checkouts, vcs=selected_vcs)
-            disposable_git: dict[Path, tuple[int, int]] = {}
+            disposable_git: dict[Path, tuple[int, int, int]] = {}
             if record.slot_type == "validate":
                 # As completed validation removal judges them (see _cmd_audit).
                 own_slot = _record_slot_directory(config, record)
@@ -92239,7 +92251,7 @@ def _finish_remove_paths_in_policy(
             )
             if subvolume_deleted:
                 remaining = ()
-            disposable_git: dict[Path, tuple[int, int]] = {}
+            disposable_git: dict[Path, tuple[int, int, int]] = {}
             nested_by_cache: dict[Path, tuple[_DisposableNestedRepository, ...]] = {}
             nested_evidence: dict[Path, dict[str, object]] = {}
             nested_budget = _NestedGitBudget()

@@ -1196,7 +1196,7 @@ def test_non_utf8_refs_in_salvage_and_record_evidence_are_persisted(
     evidence = wrkslots_cli._nested_git_evidence_item(
         "repo",
         wrkslots_cli._DisposableNestedRepository(
-            path=nested, identity=(1, 2), head=sha,
+            path=nested, identity=(1, 2, stat.S_IFDIR), head=sha,
             remote_ref=os.fsdecode(b"refs/remotes/origin/bad-\xff"),
             ignored_entries=0, ignored_sample=(),
         ),

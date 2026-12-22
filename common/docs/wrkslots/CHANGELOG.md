@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- A nested `.git` judged disposable keeps its file type in its
+  identity (#1790 wrkslots-self-contained-nested-repo-in-cache-disposable).
+  Removal rechecks device and inode before it deletes a cache, but a
+  filesystem can hand the judged directory's inode straight to the
+  `gitdir:` file that replaced it, so those two alone called an
+  unjudged file the repository that had been cleared. The judgment
+  now records whether it judged a directory or a file, and the
+  recheck refuses the other one however exactly the numbers match.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

@@ -34016,7 +34016,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.26.1\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.26.2\ncommit ")
 
     repaired = _repair(project)
 
@@ -35245,7 +35245,7 @@ def test_flat_layout_keeps_controls_beside_slots_and_completes_lifecycle(
         cache_directory: wrkslots.CacheDirectory,
         *,
         allow_git_metadata: bool = False,
-        disposable_git: Mapping[Path, tuple[int, int]] | None = None,
+        disposable_git: Mapping[Path, tuple[int, int, int]] | None = None,
     ) -> int:
         removed_caches.append((cache_directory.path, allow_git_metadata))
         return original_remove_cache_directory(
@@ -39361,7 +39361,7 @@ def test_assert_judged_git_metadata_requires_the_exact_judged_directory(
     dotgit = cache / ".git"
     dotgit.mkdir(parents=True)
     observed = dotgit.stat()
-    identity = (observed.st_dev, observed.st_ino)
+    identity = (observed.st_dev, observed.st_ino, stat.S_IFDIR)
     unjudged = f"cache directory contains nested Git metadata: {dotgit}"
     changed = f"nested Git repository changed after it was judged disposable: {dotgit}"
     directory_fd = os.open(cache, os.O_RDONLY | os.O_DIRECTORY)
@@ -39370,7 +39370,10 @@ def test_assert_judged_git_metadata_requires_the_exact_judged_directory(
             (None, unjudged),
             ({}, unjudged),
             ({cache / "other" / ".git": identity}, unjudged),
-            ({dotgit: (identity[0], identity[1] + 1)}, changed),
+            ({dotgit: (identity[0], identity[1] + 1, identity[2])}, changed),
+            # A directory is not the .git file that was judged, however
+            # exactly its device and inode match.
+            ({dotgit: (identity[0], identity[1], stat.S_IFREG)}, changed),
         ):
             with pytest.raises(wrkslots.Refusal) as refused:
                 wrkslots._assert_judged_git_metadata(
@@ -39385,6 +39388,25 @@ def test_assert_judged_git_metadata_requires_the_exact_judged_directory(
                 directory_fd, cache, ".git", {dotgit: identity}
             )
         assert str(replaced.value) == changed
+        # The hosted failure itself, without asking this filesystem to
+        # reproduce it: that runner handed the removed directory's inode
+        # straight to this file, so device and inode agreed and only the
+        # type gave the replacement away.  Naming the file's own device
+        # and inode under a directory judgment is that state on any host.
+        replacement = dotgit.stat()
+        inherited = (replacement.st_dev, replacement.st_ino, stat.S_IFDIR)
+        with pytest.raises(wrkslots.Refusal) as reused:
+            wrkslots._assert_judged_git_metadata(
+                directory_fd, cache, ".git", {dotgit: inherited}
+            )
+        assert str(reused.value) == changed
+        # A judged .git file still passes, so the type is judged, not banned.
+        wrkslots._assert_judged_git_metadata(
+            directory_fd,
+            cache,
+            ".git",
+            {dotgit: (replacement.st_dev, replacement.st_ino, stat.S_IFREG)},
+        )
     finally:
         os.close(directory_fd)
 
