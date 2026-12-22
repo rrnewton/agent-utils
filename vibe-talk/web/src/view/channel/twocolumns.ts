@@ -225,7 +225,7 @@ export interface TwoColumns {
   oneColumnBeforeList(before: ListBefore): OneColumnView;
   columnsFromKeyboard(): boolean;
   toggleColumns(): void;
-  chooseView(which: string): void;
+  chooseView(which: string, reply?: "ask" | "keep"): void;
   chooseOneColumn(target: OneColumnView): void;
   showOneColumnView(target: OneColumnView, record: boolean, place?: ReaderPlace | null): void;
   recordViewChoice(): void;
@@ -845,7 +845,13 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    *
    * @param {"main" | "flat" | "threads" | "columns"} which
    */
-  function chooseView(which: string): void {
+  function chooseView(which: string, reply: "ask" | "keep" = "ask"): void {
+    // "keep" is navigation's (`#3359` review): two columns aren't its
+    // whole destination where a side thread follows, so it asks itself
+    // once that thread stands, refusals included.
+    const askColumns = (): void => {
+      if (reply === "ask") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+    };
     deps.noteDeepLinkReaderMove();
     // Two columns ask for a waiting reply only once the layout stands
     // (`#3359` review): no redraw on the way may dock it in a list
@@ -854,13 +860,13 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     if (waiting) waiting.ready = false;
     if (which !== "main" && !deps.threading()) {
       deps.setStatus("No threads here: Main is all of it.");
-      if (which === "columns") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+      if (which === "columns") askColumns();
       deps.renderThreadSelect();
       return;
     }
     if ((which === "threads" || which === "columns") && !threadListOffered()) {
       deps.setStatus("This channel is a single thread: there is no list of threads to show.");
-      if (which === "columns") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+      if (which === "columns") askColumns();
       deps.renderThreadSelect();
       return;
     }
@@ -887,7 +893,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
       // window too narrow for two columns never moves it — a refused
       // choice above asks the same way — so a reply kept waiting through Transcripts' close would otherwise wait
       // for a poll in a list already drawing its message.
-      deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+      askColumns();
       if (!layoutShown.columns()) deps.setStatus(COLUMNS_TOO_NARROW);
       return;
     }

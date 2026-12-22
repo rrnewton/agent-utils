@@ -5288,6 +5288,8 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
     listBefore: () => ({ layout: "one", columns: null }), columnsFit: () => false,
     restoreBeforeColumns: () => {}, setLayout: () => {}, chooseOneColumn: (place) => log.push(["choose", place]),
     oneColumnBeforeList: () => "back-place", settleFocus: () => log.push("focus"),
+    holdPendingReply: () => log.push("hold-reply"),
+    reopenPendingReply: (options) => log.push(["ask-reply", options]),
     threadSummary: () => null, threadListOnScreen: () => false, cardFlightStart: () => null,
     flyThreadCard: () => {}, leftById: () => ({}),
     postCardShown: () => false, mainFollows: () => false, selectionKey: () => "flat|null",
@@ -5308,9 +5310,16 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
     closeOverextend: () => log.push("close-room"), setSideListMode: () => log.push("mode-list"),
     whileOpeningCards: (act) => act(), renderSideMode: () => log.push("render-side"),
   });
-  // Esc on the list in one column: back to the place it was chosen from, focus settled.
+  // Esc on the list in one column: back to the place it was chosen from, focus settled. A
+  // waiting reply is held before anything redraws and asked in the destination (`#3359`
+  // review), before the focus settles; navigation's preliminary return keeps it instead.
+  const ask = ["ask-reply", { emptyBoxLetsGo: true, destinationDrawn: true }];
   owner.threadListBack();
-  assert.deepStrictEqual(log, [["choose", "back-place"], "focus"]);
+  assert.deepStrictEqual(log, ["hold-reply", ["choose", "back-place"], ask, "focus"]);
+  log.length = 0;
+  owner.threadListBack("keep");
+  assert.deepStrictEqual(log, ["hold-reply", ["choose", "back-place"], "focus"],
+    "a preliminary return asked in a layout navigation was only passing through");
   // Leaving with no held place: the list goes, toggles redrawn, no place put back.
   log.length = 0;
   owner.leaveThreadList("one");
@@ -5332,8 +5341,11 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
   owner.keepingCardPlace(() => { kept = "changed"; });
   assert.equal(kept, "changed", "keeping did not run the change through the places owner");
   assert.equal(owner.placeCardAnchor(null), true);
+  log.length = 0;
   owner.openThreadFromList("t9", { id: "t9" });
-  assert.deepStrictEqual(log.at(-1), ["choose", { view: "thread", thread: "t9", summary: { id: "t9" }, origin: "list" }]);
+  assert.deepStrictEqual(log, ["hold-reply",
+    ["choose", { view: "thread", thread: "t9", summary: { id: "t9" }, origin: "list" }], ask],
+    "a card's thread didn't hold the reply through its transition and ask in the thread");
 });
 
 test("`#624 voice-page-modularity`: the right column's thread — selected, closed, read behind, and answered for — from the module alone", async () => {
@@ -5357,6 +5369,8 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
     selectionView: () => view, selectionThreadId: () => "t1",
     rowsMissDone: () => false, renderCachedTimeline: () => {},
     changeChannelView: (...args) => { log.push(["change", ...args]); return "opened"; },
+    holdPendingReply: () => log.push("hold-reply"),
+    reopenPendingReply: (options) => log.push(["ask-reply", options]),
     endSearchWalk: () => log.push("end-search"), dropReplyArrowTap: () => {}, putRepliesBack: () => {},
     rememberChannelDraft: () => {}, rememberChannelContext: () => {}, bumpLoadGeneration: () => log.push("bump"),
     clearGathered: () => {}, forgetUnpackReads: () => {}, stopUnpackWatch: () => {},
@@ -5373,6 +5387,9 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
   assert.equal(mode, "thread");
   assert.deepStrictEqual(held.get("c1"), { id: "t1", summary: null });
   assert.deepStrictEqual(log.filter((entry) => Array.isArray(entry) && entry[0] === "fly"), [["fly", null]]);
+  // The same destination in two columns holds and asks the same way (`#3359` review).
+  assert.equal(log[0], "hold-reply", "selecting a side thread redrew before holding the reply");
+  assert.deepStrictEqual(log.at(-1), ["ask-reply", { emptyBoxLetsGo: true, destinationDrawn: true }]);
   // A read since answers for nothing yet; one sent after, in full, answers for a later refresh.
   assert.equal(owner.answeredSince(5, "poll"), false);
   owner.columnReadsSent.set("side-col", { context: "ctx", read: 9, full: true });
@@ -5384,9 +5401,13 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
   assert.deepStrictEqual(log, [["load", { keepPosition: true, reason: "poll", readAs: "side" }]]);
   // Closing forgets the thread and shows the cards again.
   view = "thread";
+  log.length = 0;
   owner.closeSideThread();
   assert.equal(held.has("c1"), false);
   assert.ok(log.includes("open-cards"), "closing did not show the cards");
+  assert.equal(log[0], "hold-reply");
+  assert.deepStrictEqual(log.at(-1), ["ask-reply", { emptyBoxLetsGo: true, destinationDrawn: true }],
+    "closing a side thread didn't ask in the cards that came back");
 });
 
 test("`#624 voice-page-modularity`: the cards filtered, their read runs folded, and the links asked after — from the module alone", () => {

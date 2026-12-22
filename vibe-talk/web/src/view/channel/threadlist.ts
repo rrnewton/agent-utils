@@ -1183,27 +1183,22 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const id = value.slice("thread:".length);
     // `#410 inline-reply-editor` promises the reply again as soon as
     // its message is drawn, and this thread may be what draws it. The
-    // redraws that draw it ask too; this ask covers the thread already
-    // standing, which redraws nothing, and frees an empty box the
-    // reply will hide on a transition the reader made. A thread with
-    // nothing to draw yet asks again as its read redraws it.
-    const askReply = (): void => { if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true }); };
+    // thread destinations below hold it through their transition and
+    // ask once they've drawn (`#3359` review), so this ask covers only
+    // the thread already standing, which redraws nothing and opens
+    // nowhere; it also frees an empty box the reply will hide on a
+    // transition the reader made.
     if (!deps.layoutColumns() && !deps.layoutThreadList() && deps.selection().view === "thread" && String(deps.selection().threadId) === id) {
-      askReply();
+      if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
       return undefined;
     }
     // `#2919`: a pinned thread the store does not hold opens with the summary
     // the pinned route fetched for it.
     const summary = deps.currentCanon().threads.find((held) => String((held as { id: unknown }).id) === id)
       || pickerState().pinnedById.get(id) || null;
-    if (deps.layoutThreadList()) {
-      const opened = deps.openThreadFromList(id, summary);
-      askReply();
-      return opened;
-    }
+    if (deps.layoutThreadList()) return deps.openThreadFromList(id, summary);
     const opened = openThread(id, summary);
     renderThreadSelect();
-    askReply();
     return opened;
   }
 
@@ -1306,19 +1301,34 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
 
   function openThread(id: unknown, summary: unknown = null, drill: { id: string; top: number } | null = null): unknown {
     if (!deps.threading() || !id) return;
+    // The shared seam every way into a thread takes (`#3359` review):
+    // a badge, a chip, a drill-in, the picker and a sent card alike.
+    // The list and the right column hold and ask in their own acts;
+    // one column does it here, since clearing Pinned in the view change
+    // redraws the list being left before the thread stands. A thread
+    // with nothing to draw yet is left ready for its read's redraw.
     if (deps.layoutColumns()) return deps.selectSideThread(String(id), summary);
     if (deps.layoutThreadList()) return deps.openThreadFromList(String(id), summary);
-    return deps.changeChannelView("thread", String(id), summary, null, null, drill);
+    if (deps.holdPendingReply) deps.holdPendingReply();
+    const opened = deps.changeChannelView("thread", String(id), summary, null, null, drill);
+    if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+    return opened;
   }
 
   function closeThread(): unknown {
     if (deps.side()) return deps.layoutColumns() ? deps.closeSideThread() : undefined;
     if (deps.selection().view !== "thread") return;
-    if (deps.selection().origin === "list") {
-      if (deps.threadListOffered()) return deps.setLayout("list", true);
-      return deps.changeChannelView(deps.defaultChannelView());
-    }
-    return deps.changeChannelView(deps.selection().origin);
+    // The way back asks at once too (`#3359` review): All put back from
+    // held rows redraws nothing that asks, so a reply the thread kept
+    // waiting came back only on the next poll, where the layout's own
+    // settle gave it back immediately on every other return. Holding
+    // first keeps clearing Pinned in the thread from docking it en route.
+    if (deps.holdPendingReply) deps.holdPendingReply();
+    const closed = deps.selection().origin === "list"
+      ? (deps.threadListOffered() ? deps.setLayout("list", true) : deps.changeChannelView(deps.defaultChannelView()))
+      : deps.changeChannelView(deps.selection().origin);
+    if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+    return closed;
   }
 
   // `#3207`: the column's pending state mirrored, not a second protocol — each
