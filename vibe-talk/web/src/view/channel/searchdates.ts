@@ -384,14 +384,23 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
   /** Write the panel's choice into the text (or take the dates out), run it, and close. */
   function apply(tokens: readonly string[]): void {
     const standing = standingNow();
-    const rest = without(deps.query(), standing.tokens);
-    const joined = [rest, ...tokens].filter((part) => part !== "").join(" ");
     // `#3364`: picking dates shouldn't eat the boundary a leading or trailing
-    // space asked for, so the original edges go back around a text that still
-    // holds words of its own. (A phrase's own edge spaces survive `without`,
-    // which only closes whitespace runs up to one space.)
-    const text = rest === "" ? joined
-      : `${/^\s/.test(deps.query()) ? " " : ""}${joined}${/\s$/.test(deps.query()) ? " " : ""}`;
+    // space asked for. The language's own White_Space decides the edges (not
+    // JavaScript's `\s`, which has U+FEFF and lacks U+0085), an unclosed quote
+    // is closed with its trailing space still inside the phrase, and a stray
+    // trailing OR/AND is dropped rather than making the date an alternative.
+    const SPACE = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000";
+    const typed = deps.query();
+    const lead = SPACE.includes(typed[0] ?? "\0") ? " " : "";
+    let rest = without(typed, standing.tokens);
+    let trail = SPACE.includes(typed[typed.length - 1] ?? "\0") ? " " : "";
+    if ((rest.match(/"/g) ?? []).length % 2 === 1) {
+      rest = `${rest}${trail}"`;
+      trail = "";
+    }
+    rest = rest.replace(/ (?:OR|AND)$/, "");
+    const joined = [rest, ...tokens].filter((part) => part !== "").join(" ");
+    const text = rest === "" ? joined : `${lead}${joined}${trail}`;
     setOpen(false);
     if (text !== deps.query()) deps.applyText(text);
     sync();

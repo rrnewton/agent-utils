@@ -33,7 +33,9 @@ USAGE:
                      [--server URL] [--base-url URL] [--token-file PATH]
 
 Searches what the running server's message cache holds, in the server search language
-(the same terms, phrases, from:/in:/before:/after:/has: as the page's search), and prints
+(the same terms, phrases, from:/in:/before:/after:/has: as the page's search; terms
+match substrings, and a space at the edge of a quoted query, or just inside a phrase's
+quotes, asks for a word boundary on that side, so \" fused\" excludes refused), and prints
 one line per hit, newest first: ET time · author · snippet · the message's permalink in
 its own service · its vibe-talk deep link. The token is the READ token: from --token-file
 when given, else the server's own configuration (the file, then VIBE_TALK_READ_TOKEN,
@@ -149,7 +151,12 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> anyhow::Result<Option<Op
     }
     // `#3364 search-spaces`: a quoted argument's edge spaces ask for word boundaries,
     // so the query isn't trimmed; spaces alone are still no query.
-    options.query = words.join(" ");
+    options.query = words
+        .iter()
+        .filter(|w| !w.is_empty())
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(" ");
     if options.query.trim().is_empty() {
         anyhow::bail!("a query is required\n\n{USAGE}");
     }
@@ -168,18 +175,30 @@ fn folded_query(options: &Options) -> anyhow::Result<String> {
     let day = since_day(since)
         .with_context(|| format!("--since {since:?} is not a date this command can read"))?;
     // `#3364`: the date goes inside the query's edge spaces, or a trailing space the
-    // reader typed would turn into an internal one and lose its boundary.
-    let lead = if options.query.starts_with(crate::search_query::is_space) {
+    // reader typed would turn into an internal one and lose its boundary. An unclosed
+    // quote is closed first (its trailing space stays inside the phrase, where it was
+    // typed), and a stray trailing OR/AND, which the parser ignores alone, is dropped
+    // rather than making the date an alternative.
+    let mut query = options.query.clone();
+    if query.matches('"').count() % 2 == 1 {
+        query.push('"');
+    }
+    let lead = if query.starts_with(crate::search_query::is_space) {
         " "
     } else {
         ""
     };
-    let trail = if options.query.ends_with(crate::search_query::is_space) {
+    let trail = if query.ends_with(crate::search_query::is_space) {
         " "
     } else {
         ""
     };
-    let core = options.query.trim_matches(crate::search_query::is_space);
+    let mut core = query.trim_matches(crate::search_query::is_space);
+    for stray in [" OR", " AND"] {
+        if let Some(shorter) = core.strip_suffix(stray) {
+            core = shorter.trim_end_matches(crate::search_query::is_space);
+        }
+    }
     Ok(format!("{lead}{core} after:{day}{trail}"))
 }
 
@@ -831,6 +850,19 @@ mod tests {
             " fused after:2026-10-30 "
         );
         assert!(parse(["   ".to_owned()]).is_err());
+        // An unclosed quote keeps its trailing boundary inside the phrase, and a
+        // stray OR doesn't make the date an alternative.
+        for (typed, sent) in [
+            ("\"fused ", "\"fused \" after:2026-10-30"),
+            ("fused OR ", "fused after:2026-10-30 "),
+        ] {
+            let options = Options {
+                query: typed.to_owned(),
+                since: Some("2026-10-30".to_owned()),
+                ..Options::default()
+            };
+            assert_eq!(folded_query(&options).expect("folds"), sent, "{typed:?}");
+        }
     }
 
     #[test]

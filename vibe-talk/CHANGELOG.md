@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.14.1 — 2026-12-22
+
+The edge-space search keeps its meaning at the surfaces around it. Picking dates, or `--since` in the search command, no longer swallows the date into an unclosed phrase or makes it an alternative after a stray OR, and the Documents reader reads a block across its inline markup, so bold inside "refused" can't invent the boundary the search rejected. Both search commands explain the rule in their help. (#3364 search-spaces)
+
 ## 0.14.0 — 2026-12-22
 
 A space at the edge of a search asks for a word boundary on that side, so ` fused` finds "fused" without every "refused", and a trailing space drops longer words that merely start with the term. A space just inside a phrase's quotes does the same wherever the phrase stands; internal spaces, field values and plain substring matching didn't change. Loaded rows, the server's copy, full-text Documents search, highlighting and the search commands all read the one rule, where before the parser trimmed those spaces away and there was no way to ask. (#3364 search-spaces)
