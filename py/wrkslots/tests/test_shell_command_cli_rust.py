@@ -7,9 +7,13 @@ so the soak launcher can run the command in Rust. The printed line
 names the Python `run`/`box` entry in both editions: `run` and `box`
 are not ported yet, so the boxed step stays Python until they are.
 
-Both editions probe the systemd user D-Bus on the test host; when it
-is unavailable both refuse with the same text, and the comparison
-follows the Python edition either way.
+Both editions probe the systemd user D-Bus, and that probe is the
+test's to control: a `busctl` stand-in first on PATH answers the one
+status call each edition makes, so the cases print their lines on
+every host and judge the differential rather than the runner. The
+real bus stays covered where a shell actually needs it, in
+`test_slot_images`; here a case of its own takes the stand-in down
+and pins the refusal both editions print.
 """
 
 from __future__ import annotations
@@ -30,6 +34,11 @@ from wrkslots.tests.rust_binary import rust_wrkslotsd
 
 
 AU_ROOT = Path(__file__).resolve().parents[3]
+
+# Every case in this module prints a shell line or judges one, so the
+# controlled bus (conftest) covers the module; cases elsewhere that
+# print one line among other work request it by name.
+pytestmark = pytest.mark.usefixtures("controlled_user_bus")
 
 
 def _upstream(tmp_path: Path) -> None:
@@ -66,10 +75,14 @@ def _both(root: Path, *args: str) -> tuple[subprocess.CompletedProcess[str], sub
     python_result = _python(root, *args)
     rust_result = _rust(root, *args)
     if python_result.returncode != 0:
-        # A refusal (most likely the host has no user D-Bus): the Rust
-        # edition must refuse too, with the same core text. The exact
-        # refusal framing is the wrkslotsd-wide convention and differs.
-        assert rust_result.returncode != 0, rust_result.stdout
+        # A refusal: the Rust edition must refuse too, with the same
+        # core text. The exact refusal framing is the wrkslotsd-wide
+        # convention and differs. The bus is controlled, so a Python
+        # refusal here is judgment, and the message shows it rather
+        # than leaving the next reader to guess which refusal it was.
+        assert rust_result.returncode != 0, (
+            args, python_result.stderr, rust_result.stdout, rust_result.stderr,
+        )
         core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ") if python_result.stderr else ""
         if core:
             assert core.split(" (")[0] in rust_result.stderr, rust_result.stderr
@@ -82,8 +95,7 @@ def test_shell_command_json_and_text_match_python(tmp_path: Path) -> None:
     _upstream(tmp_path)
     _fixture(root)
     python_result, rust_result = _both(root, "slot-a", "--format", "json")
-    if python_result.returncode != 0:
-        return
+    assert python_result.returncode == 0, python_result.stderr
     assert rust_result.returncode == 0, rust_result.stderr
     python_document = cast(dict[str, object], json.loads(python_result.stdout))
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
@@ -114,8 +126,7 @@ def test_shell_command_with_command_matches_python(tmp_path: Path) -> None:
     _fixture(root)
     args = ("slot-a", "--isolation", "root", "--format", "json", "--", "/bin/echo", "a b")
     python_result, rust_result = _both(root, *args)
-    if python_result.returncode != 0:
-        return
+    assert python_result.returncode == 0, python_result.stderr
     assert rust_result.returncode == 0, rust_result.stderr
     python_document = cast(dict[str, object], json.loads(python_result.stdout))
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
@@ -141,9 +152,7 @@ def test_shell_command_argv_carries_require_in_place_and_read_write(tmp_path: Pa
         "--format", "json", "--", "/bin/echo", "a b", "", "--flag",
     )
     python_result, rust_result = _both(root, *args)
-    if python_result.returncode != 0:
-        assert "D-Bus" in python_result.stderr, python_result.stderr
-        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    assert python_result.returncode == 0, python_result.stderr
     assert rust_result.returncode == 0, rust_result.stderr
     document = cast(dict[str, object], json.loads(python_result.stdout))
     assert json.loads(rust_result.stdout) == document
@@ -179,8 +188,7 @@ def test_shell_command_box_matches_python(tmp_path: Path) -> None:
     _fixture(root)
     args = ("--box", "--name", "lead", "--writable", "worktrees", "--format", "json", "--", "/bin/echo", "x")
     python_result, rust_result = _both(root, *args)
-    if python_result.returncode != 0:
-        return
+    assert python_result.returncode == 0, python_result.stderr
     assert rust_result.returncode == 0, rust_result.stderr
     python_document = cast(dict[str, object], json.loads(python_result.stdout))
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
@@ -316,9 +324,7 @@ def test_shell_command_infers_and_carries_the_records_slot_type(tmp_path: Path) 
     }
     for slot, (slot_type, cwd) in expected.items():
         python_result, rust_result = _both(root, slot, "--isolation", "cgroup", "--format", "json")
-        if python_result.returncode != 0:
-            assert "D-Bus" in python_result.stderr, (slot, python_result.stderr)
-            pytest.skip("this host has no user D-Bus, so no shell line can print")
+        assert python_result.returncode == 0, (slot, python_result.stderr)
         assert rust_result.returncode == 0, (slot, rust_result.stderr)
         document = cast(dict[str, object], json.loads(python_result.stdout))
         assert json.loads(rust_result.stdout) == document, slot
@@ -430,8 +436,7 @@ def test_shell_command_eden_backing_does_not_poison_a_git_slot(tmp_path: Path) -
     for slot in ("slot-a", "eden-a"):
         python_result, rust_result = _both(root, slot, "--format", "json")
         assert "direct sibling" not in rust_result.stderr, (slot, rust_result.stderr)
-        if python_result.returncode != 0:
-            continue
+        assert python_result.returncode == 0, (slot, python_result.stderr)
         assert rust_result.returncode == 0, (slot, rust_result.stderr)
         assert json.loads(rust_result.stdout) == json.loads(python_result.stdout)
 
@@ -440,8 +445,7 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
     # #3195 agentctl-eden-slot-launch: the alias payload and the
     # run --cwd line, compared whole. The refusal cases live in their
     # own test below because they run before the D-Bus probe in both
-    # editions; only a printed line needs the user manager, so only
-    # this half can skip, and it says so rather than returning quietly.
+    # editions, which the bus-down case pins directly.
     root = _root(tmp_path)
     _upstream(tmp_path)
     _fixture(root)
@@ -450,9 +454,7 @@ def test_shell_command_eden_alias_matches_python(tmp_path: Path) -> None:
     alias.mkdir()
     args = ("eden-a", "--format", "json", "--checkout-alias", str(alias), "--", "/bin/echo", "x")
     python_result, rust_result = _both(root, *args)
-    if python_result.returncode != 0:
-        assert "D-Bus" in python_result.stderr, python_result.stderr
-        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    assert python_result.returncode == 0, python_result.stderr
     assert rust_result.returncode == 0, rust_result.stderr
     document = cast(dict[str, object], json.loads(python_result.stdout))
     assert json.loads(rust_result.stdout) == document
@@ -561,6 +563,39 @@ def test_shell_command_refusals_match_python(tmp_path: Path) -> None:
         assert core.split(" (")[0] in rust_result.stderr, (args, rust_result.stderr)
 
 
+def test_shell_command_without_a_user_bus_refuses_in_both_editions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, controlled_user_bus: str
+) -> None:
+    # The controlled bus, taken down by the environment name the
+    # fixture returns: both editions refuse the printed
+    # line with the same core text, since the fallback `run` uses
+    # without D-Bus can't keep the pane's process ID. This is the half
+    # the stand-in would otherwise hide, and it discriminates the
+    # probe from the judgment around it -- a slot that isn't active
+    # still refuses by name, because the record is judged first.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    _eden_beside(root, tmp_path)
+    monkeypatch.setenv(controlled_user_bus, "1")
+    for slot in ("slot-a", "eden-a"):
+        python_result, rust_result = _both(root, slot, "--format", "json")
+        assert python_result.returncode != 0, (slot, python_result.stdout)
+        assert rust_result.returncode != 0, (slot, rust_result.stdout)
+        for result in (python_result, rust_result):
+            assert (
+                "shell-command needs the systemd user manager's D-Bus API (busctl --user) "
+                "so the boxed shell keeps the pane's process ID; it is unavailable here"
+                in result.stderr
+            ), (slot, result.stderr)
+            assert "direct sibling" not in result.stderr, (slot, result.stderr)
+    python_result, rust_result = _both(root, "no-such-slot", "--format", "json")
+    assert python_result.returncode != 0 and rust_result.returncode != 0
+    for result in (python_result, rust_result):
+        assert "no-such-slot" in result.stderr, result.stderr
+        assert "D-Bus" not in result.stderr, result.stderr
+
+
 def test_readers_soak_serves_the_headless_call_in_rust(tmp_path: Path) -> None:
     # #3328: the differential above drives wrkslotsd directly, so it
     # can't see the dispatcher a real launch goes through. The soak
@@ -586,9 +621,7 @@ def test_readers_soak_serves_the_headless_call_in_rust(tmp_path: Path) -> None:
         "--read-write", str(handoffs), "--format", "json", "--", *tail,
     )
     python_result = _python(root, *args)
-    if python_result.returncode != 0:
-        assert "D-Bus" in python_result.stderr, python_result.stderr
-        pytest.skip("this host has no user D-Bus, so no shell line can print")
+    assert python_result.returncode == 0, python_result.stderr
     # The dispatcher finds its editions beside itself, so give it a
     # tree of its own: the fixture's wrkslotsd on the Rust side, and a
     # Python side that fails by name, because a silent fallback is

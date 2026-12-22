@@ -2480,6 +2480,7 @@ def test_flat_scratch_contents_and_cargo_home_without_the_key(
     assert "cargo-home" not in result.stdout
 
 
+@pytest.mark.usefixtures("controlled_user_bus")
 def test_legacy_image_storage_shell_and_convert_after_the_key(
     tmp_path: Path,
 ) -> None:
@@ -2489,7 +2490,12 @@ def test_legacy_image_storage_shell_and_convert_after_the_key(
     available here) must load and be judged there in both editions,
     not refused as misplaced; without it the legacy row converts
     past the image guard, and shell-command JSON lands in the legacy
-    directory where the host allows shell-command at all.
+    directory in both editions. The controlled bus is what lets
+    this case say so on every host (#3253 hosted-flake-conditions):
+    it used to probe the runner's real bus once per edition and
+    treat Python's answer as settled, so a bus that dropped the
+    first probe and answered the second reddened a case that has
+    nothing to do with D-Bus.
     """
 
     project, _repository, _remote = make_project(tmp_path)
@@ -2517,12 +2523,10 @@ def test_legacy_image_storage_shell_and_convert_after_the_key(
         project, "shell-command", "leg01", "--slot-type", "validate",
         "--format", "json",
     )
-    if shell.returncode == 0:  # host D-Bus, as in the shell differential
-        assert rust_shell.returncode == 0, rust_shell.stderr
-        assert json.loads(shell.stdout)["slot_path"] == str(legacy)
-        assert json.loads(rust_shell.stdout)["slot_path"] == str(legacy)
-    else:
-        assert rust_shell.returncode != 0
+    assert shell.returncode == 0, shell.stderr
+    assert rust_shell.returncode == 0, rust_shell.stderr
+    assert json.loads(shell.stdout)["slot_path"] == str(legacy)
+    assert json.loads(rust_shell.stdout)["slot_path"] == str(legacy)
 
     config = wrkslots._load_config(str(project), "testhost")
     directory = slotimage.image_directory(config.control, "validate", "leg01")
