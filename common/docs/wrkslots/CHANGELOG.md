@@ -5,6 +5,60 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.4] - 2026-12-22
+
+### Fixed
+
+- Only Git's first non-blank line decides whether discovery found no
+  repository, in both editions (#2895 hosted-recovery-gate). The
+  0.26.3 entry said warnings before the fatal didn't matter, and that
+  turned out to be the remaining hole: Git prints raw paths in
+  warnings too, so when a gitfile points at a real repository under a
+  newline-bearing directory name and its config is unreadable, the
+  warning about that config puts the path's fatal-shaped words above
+  Git's own fatal. Registration then read a real repository as
+  not-a-repository, and strict admission would have skipped a probe
+  it should refuse on. Text before the fatal now deliberately matters
+  and fails closed as indeterminate. Hints after a genuine answer
+  still don't matter, and a genuine stale gitfile classifies by its
+  own first line.
+
+## [0.26.3] - 2026-12-22
+
+### Fixed
+
+- Only Git's first fatal line decides whether discovery found no
+  repository, in both editions (#2895 hosted-recovery-gate). Git
+  prints paths raw, so a newline in a directory name can put a second
+  fatal-shaped line under the fatal it exited on, and 0.26.2 returned
+  the first recognised line anywhere in the answer. An invalid
+  gitfile, or a dubious-ownership repository, at such a path could
+  therefore borrow the no-repository verdict from the path's own
+  words; provenance's marker backstop kept that to a vaguer refusal,
+  but registration would skip a probe strict admission should refuse
+  on. Warnings before the fatal and hints after it still don't
+  matter, and a genuine stale gitfile at a newline-bearing path
+  classifies by its own first line.
+
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- A stale `.git` file refuses by name on a current Git again, in both
+  editions (#2895 hosted-recovery-gate). Through 2.53, Git reported a
+  gitfile pointing at a missing directory as `fatal: not a git
+  repository: <that directory>`; the hosted runner's 2.56.1 names the
+  gitfile itself, `fatal: gitfile does not point to a valid
+  repository: <gitfile>`, and provenance recognised only the first
+  spelling. `write-handoff` therefore fell through to its generic
+  refusal instead of saying Git had rejected the ancestor marker, and
+  registration read the same directory as an indeterminate probe
+  rather than a directory that isn't a repository. One classifier
+  now judges the fatal line wherever Git put a warning around it,
+  while a rejected gitfile with no marker on either side of the probe
+  still refuses, since the tree moved while Git looked, and any
+  other fatal stays indeterminate.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

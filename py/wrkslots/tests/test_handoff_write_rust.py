@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -383,6 +385,44 @@ def test_write_handoff_inside_git_tree_refuses(tmp_path: Path) -> None:
     result = _rust_wh(rust_root, source)
     assert result.returncode == 1
     assert "inside Git working tree" in result.stderr
+    assert _sidecar(rust_root) is None
+
+
+def test_write_handoff_stale_gitfile_refuses_under_a_current_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The hosted runner's Git 2.56.1 names the gitfile itself where Git
+    # through 2.53 named the directory it pointed at, and this host's Git
+    # still speaks the old way. A stand-in first on PATH therefore answers
+    # the one discovery probe in the new spelling and hands every other
+    # call to the real Git, so the binary really walks the hosted path.
+    rust_root = _fixture(tmp_path / "plain")
+    source = _source(tmp_path / "stale-src")
+    (source.parent / ".git").write_text(
+        "gitdir: /definitely/missing/handoff-source-gitdir\n", encoding="utf-8"
+    )
+    real_git = shutil.which("git")
+    assert real_git is not None
+    stand_in = tmp_path / "current-git"
+    stand_in.mkdir()
+    script = stand_in / "git"
+    script.write_text(
+        "#!/bin/sh\n"
+        'case " $* " in\n'
+        '  *" --show-toplevel "*)\n'
+        '    echo "fatal: gitfile does not point to a valid repository: $PWD/.git" >&2\n'
+        "    exit 128 ;;\n"
+        "esac\n"
+        f'exec {shlex.quote(real_git)} "$@"\n',
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{stand_in}{os.pathsep}{os.environ['PATH']}")
+
+    result = _rust_wh(rust_root, source)
+
+    assert result.returncode == 1
+    assert "Git rejected the ancestor marker" in result.stderr, result.stderr
     assert _sidecar(rust_root) is None
 
 
