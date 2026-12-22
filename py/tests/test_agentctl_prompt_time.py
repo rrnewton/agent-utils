@@ -72,8 +72,11 @@ def test_the_opening_matches_the_rust_drain() -> None:
 
 
 def test_the_stamp_uses_calendar_arithmetic_under_a_leap_second_zone(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("TZ", "right/UTC")
+    # IANA right/UTC, shipped because hosted images may lack leap-second zones;
+    # without it glibc invents a zone literally named "right".
+    monkeypatch.setenv("TZ", str(Path(__file__).parent / "fixtures" / "right-UTC.tzif"))
     time.tzset()
+    assert time.localtime(1_483_228_800).tm_sec != 0  # leap seconds really counted
     assert prompt_time.opening("2017-01-01T00:00:00Z", at(1_483_228_800)) == "Sent 2017.01.01:00:00 UTC. "
 
 
