@@ -49,6 +49,7 @@ WRKSLOTS = PACKAGE_ROOT / "__main__.py"
 COMPATIBILITY_COMMAND = PY_ROOT / "wrkslots.py"
 sys.path.insert(0, str(PY_ROOT))
 from wrkslots import cli as wrkslots  # noqa: E402
+from wrkslots import privexec  # noqa: E402
 from wrkslots import slotimage  # noqa: E402
 from wrkslots import yamlconfig  # noqa: E402
 
@@ -1202,6 +1203,79 @@ def _require_root_mounts() -> None:
         )
 
 """The opt-in a fixture needs before these helpers create an image-backed project."""
+
+
+def _require_root_owned_exclusion_guard(coverage: str) -> None:
+    """Skip by name a case whose guard only host root can own (#2685).
+
+    Most exclusion cases run as mapped namespace root, but a case that
+    attacks the sealed guard as the operator needs two real uids: host
+    root owning the mode-000 guard in its sticky root, and the operator
+    refused by that ownership. The namespace shards map only the
+    operator (``--map-root-user``), so there the attacker is the guard's
+    owner: its chmod, rename, and reopen all succeed, and so do an
+    ``fchmod`` and an ``openat`` through a descriptor held from before
+    the seal. A fake root runner leaves the operator owning the guard,
+    which lets the held descriptor's ``fchmod`` through too, so neither
+    stand-in proves anything about the kernel boundary. The
+    guard's no-new-privs backstop also neuters ``newuidmap``, so the
+    session can't build a two-uid namespace for itself.
+
+    Asking the policy with ``record=False`` writes no canary entry. In an
+    admitted gate, where the guard is off for now, and with the owner's
+    ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in, the policy doesn't refuse and
+    the case runs exactly as it did before the guard existed.
+    """
+
+    refused = privexec.refusal(
+        ["/usr/bin/sudo", "-n", "-u", "root", "--", "/usr/bin/id", "-u"],
+        "cli._run_root_owned_command",
+        record=False,
+    )
+    if refused is not None:
+        pytest.skip(
+            f"{coverage} coverage lost: the case needs a guard host root "
+            "owns and the operator doesn't, and the sudo guard (#2685 "
+            "wrkslots-tests-reach-real-sudo) is on in this session; it "
+            "still runs in an admitted gate and with "
+            "WRKSLOTS_ALLOW_ROOT_TESTS=1"
+        )
+
+
+def test_root_owned_exclusion_guard_skips_only_while_the_sudo_guard_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The skip above must not eat gate coverage: it fires only while the
+    # policy actually refuses, names the coverage it loses, and leaves no
+    # canary entry behind.
+    canary = tmp_path / "canary.jsonl"
+    monkeypatch.setenv(privexec.NO_SUDO_ENV, "1")
+    monkeypatch.delenv(privexec.ALLOW_ENV, raising=False)
+    monkeypatch.setenv(privexec.CANARY_ENV, str(canary))
+    coverages = ("late same-uid checkout-entry", "sealed guard-fd late-payload")
+    for coverage in coverages:
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            _require_root_owned_exclusion_guard(coverage)
+        assert f"{coverage} coverage lost" in str(skipped.value)
+    assert not canary.exists()
+
+    # The owner's opt-in runs the cases, and so does an admitted gate,
+    # whose session guard removes the marker (sudo_guard.py). Catch a
+    # skip here rather than letting it skip this pin itself, which
+    # would leave a helper that always skips looking green.
+    def runs(coverage: str) -> None:
+        try:
+            _require_root_owned_exclusion_guard(coverage)
+        except pytest.skip.Exception as skipped:
+            pytest.fail(f"the guard skipped {coverage} while allowed: {skipped}")
+
+    monkeypatch.setenv(privexec.ALLOW_ENV, "1")
+    for coverage in coverages:
+        runs(coverage)
+    monkeypatch.delenv(privexec.ALLOW_ENV)
+    monkeypatch.delenv(privexec.NO_SUDO_ENV)
+    for coverage in coverages:
+        runs(coverage)
 
 
 def _refuse_unrequested_image_fixture(project: Path) -> None:
@@ -6283,6 +6357,10 @@ def test_frozen_validate_excludes_late_same_uid_checkout_entry(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # The attacker below is the operator itself, and the assertions are
+    # the kernel's answers to a non-owner, so this case can't follow its
+    # neighbours into the namespace partition.
+    _require_root_owned_exclusion_guard("late same-uid checkout-entry")
     project, repository, _remote = make_project(tmp_path)
     commit_validation_removal_schema(repository, schema_version=3)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
@@ -6380,6 +6458,11 @@ def test_frozen_validate_sealed_guard_fd_cannot_open_late_payload(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # The holder below is the operator itself, and the assertions are
+    # the kernel's answers to a non-owner holding a descriptor from
+    # before the seal, so this case needs host root the same way its
+    # late-entry neighbour does.
+    _require_root_owned_exclusion_guard("sealed guard-fd late-payload")
     project, repository, _remote = make_project(tmp_path)
     checkout, record, _target_sha = prepare_frozen_validation_checkout(
         project, repository, monkeypatch=monkeypatch, name="held-guard-fd"
