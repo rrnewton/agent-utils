@@ -239,14 +239,18 @@ def wait_stopped(page: Page) -> None:
 
 def wait_lit(page: Page, block: str) -> None:
     """The one block lit in the reader is `block` (`#1330 doc-read-highlight`)."""
-    page.wait_for_function(
-        """(words) => {
+    _wait_lit(page, block)
+
+
+def _wait_lit(page: Page, block: str) -> None:
+    try:
+        page.wait_for_function("""(words) => {
           const lit = [...document.querySelectorAll('#doc-body [data-reading-block="current"]')];
           return lit.length === 1 && lit[0].textContent.trim().startsWith(words);
-        }""",
-        arg=block[:30],
-        timeout=20_000,
-    )
+        }""", arg=block[:30], timeout=20_000)
+    except Exception as error:
+        state = page.evaluate("""() => ({lit:[...document.querySelectorAll('#doc-body [data-reading-block="current"]')].map(e=>e.textContent.trim().slice(0,60)), top:document.getElementById('scroll-area')?.scrollTop, padding:getComputedStyle(document.getElementById('scroll-area')).scrollPaddingBottom})""")
+        raise AssertionError(f"lit state {state!r}") from error
 
 
 def wait_unlit(page: Page) -> None:
@@ -351,6 +355,7 @@ def walk(page: Page, base: str, touch: bool, name: str, blocks: list[str]) -> No
     check(page.locator("#doc-read").count() == 0,
           "the redundant header Read button still stands")
     page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 400; }")
+    browser_waits.wait_until(page, "() => document.getElementById('scroll-area').scrollTop === 400", "scroll settled")
     before = page.evaluate(
         """() => {
           const area = document.getElementById('scroll-area');
