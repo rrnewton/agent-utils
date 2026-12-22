@@ -64,13 +64,11 @@ export interface ThreadListDependencies {
    * or two columns keeps a waiting reply waiting through the close, and the
    * destination asks once it has drawn (`#3359` review). */
   closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
-  /** Ask for a reply still waiting for a list in sight (`reopenPendingReply`):
-   * a thread this picker opened is a transition the reader made, so an empty
-   * box the reply will hide lets go of the keys. Optional for doubles. */
-  reopenPendingReply?(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
   /** Hold a waiting reply through a thread's or columns' transition
-   * (`holdPendingReply`). Optional for doubles. */
-  holdPendingReply?(): void;
+   * (`holdingPendingReply`): the picker's scope covers Transcripts'
+   * close, and the destination's own hold nests inside it. Optional
+   * for doubles. */
+  holdingPendingReply?<T>(act: () => T): T;
   /** `#2251`: the search field names the view it searches; redrawn with the picker. Optional for doubles. */
   renderSearchScope?(): void;
   openThreadFromList(id: string, summary: unknown): unknown;
@@ -177,6 +175,9 @@ export interface ThreadList {
 /** No thread list read, no walk back under way. */
 export function createThreadList(deps: ThreadListDependencies): ThreadList {
   const el = deps.byId;
+  /** The reply session's counted hold, where the page wired one. */
+  const holdingPendingReply = <T>(act: () => T): T =>
+    deps.holdingPendingReply ? deps.holdingPendingReply(act) : act();
   const leftEl = deps.leftById;
 
   const threadDirectoryReadAt = new Map<string, number>();
@@ -1170,36 +1171,42 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // away for good, and with Main off it waited — so the destination
     // asks below, once it has drawn, as `chooseView` does for columns.
     // Held whether Transcripts stands or not: leaving the list redraws
-    // Main in sight before a thread is shown either way.
-    if ((value === "columns" || value.startsWith("thread:")) && deps.holdPendingReply) deps.holdPendingReply();
-    if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
-      deps.closeTranscripts(value === "columns" || value.startsWith("thread:") ? "keep" : "down");
-    }
-    if (VIEW_CHOICES.some(([view]) => view === value)) {
-      deps.chooseView(value);
-      return undefined;
-    }
-    if (!value.startsWith("thread:")) return undefined;
-    const id = value.slice("thread:".length);
-    // `#410 inline-reply-editor` promises the reply again as soon as
-    // its message is drawn, and this thread may be what draws it. The
-    // thread destinations below hold it through their transition and
-    // ask once they've drawn (`#3359` review), so this ask covers only
-    // the thread already standing, which redraws nothing and opens
-    // nowhere; it also frees an empty box the reply will hide on a
-    // transition the reader made.
-    if (!deps.layoutColumns() && !deps.layoutThreadList() && deps.selection().view === "thread" && String(deps.selection().threadId) === id) {
-      if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
-      return undefined;
-    }
-    // `#2919`: a pinned thread the store does not hold opens with the summary
-    // the pinned route fetched for it.
-    const summary = deps.currentCanon().threads.find((held) => String((held as { id: unknown }).id) === id)
-      || pickerState().pinnedById.get(id) || null;
-    if (deps.layoutThreadList()) return deps.openThreadFromList(id, summary);
-    const opened = openThread(id, summary);
-    renderThreadSelect();
-    return opened;
+    // Main in sight before a thread is shown either way. The scope is
+    // below, over the close and the destination together.
+    const choose = (): unknown => {
+      if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
+        deps.closeTranscripts(value === "columns" || value.startsWith("thread:") ? "keep" : "down");
+      }
+      if (VIEW_CHOICES.some(([view]) => view === value)) {
+        deps.chooseView(value);
+        return undefined;
+      }
+      if (!value.startsWith("thread:")) return undefined;
+      const id = value.slice("thread:".length);
+      // `#410 inline-reply-editor` promises the reply again as soon as
+      // its message is drawn, and this thread may be what draws it. The
+      // thread destinations below hold it through their transition
+      // (`#3359` review), nested in this picker's scope. The thread
+      // already standing redraws nothing and opens nowhere, and the
+      // scope's own ask as it ends covers it, empty box letting go
+      // included.
+      if (!deps.layoutColumns() && !deps.layoutThreadList() && deps.selection().view === "thread" && String(deps.selection().threadId) === id) {
+        return undefined;
+      }
+      // `#2919`: a pinned thread the store does not hold opens with the summary
+      // the pinned route fetched for it.
+      const summary = deps.currentCanon().threads.find((held) => String((held as { id: unknown }).id) === id)
+        || pickerState().pinnedById.get(id) || null;
+      if (deps.layoutThreadList()) return deps.openThreadFromList(id, summary);
+      const opened = openThread(id, summary);
+      renderThreadSelect();
+      return opened;
+    };
+    // One scope over the close and the destination (`#3359` review): the
+    // close alone held nothing the destination could release, and a counted
+    // hold needs the caller that spans both. A view chosen outright isn't
+    // scoped, since it puts the reply down rather than asking for it.
+    return value === "columns" || value.startsWith("thread:") ? holdingPendingReply(choose) : choose();
   }
 
   async function refreshThreadDirectory(): Promise<void> {
@@ -1309,10 +1316,8 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // with nothing to draw yet is left ready for its read's redraw.
     if (deps.layoutColumns()) return deps.selectSideThread(String(id), summary);
     if (deps.layoutThreadList()) return deps.openThreadFromList(String(id), summary);
-    if (deps.holdPendingReply) deps.holdPendingReply();
-    const opened = deps.changeChannelView("thread", String(id), summary, null, null, drill);
-    if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
-    return opened;
+    return holdingPendingReply(() =>
+      deps.changeChannelView("thread", String(id), summary, null, null, drill));
   }
 
   function closeThread(): unknown {
@@ -1323,12 +1328,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // waiting came back only on the next poll, where the layout's own
     // settle gave it back immediately on every other return. Holding
     // first keeps clearing Pinned in the thread from docking it en route.
-    if (deps.holdPendingReply) deps.holdPendingReply();
-    const closed = deps.selection().origin === "list"
+    return holdingPendingReply(() => deps.selection().origin === "list"
       ? (deps.threadListOffered() ? deps.setLayout("list", true) : deps.changeChannelView(deps.defaultChannelView()))
-      : deps.changeChannelView(deps.selection().origin);
-    if (deps.reopenPendingReply) deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
-    return closed;
+      : deps.changeChannelView(deps.selection().origin));
   }
 
   // `#3207`: the column's pending state mirrored, not a second protocol — each

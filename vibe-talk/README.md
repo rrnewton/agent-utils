@@ -9247,9 +9247,11 @@ Ctrl+1 to Ctrl+3 put it down for good. Every way into a thread keeps it waiting 
 and asks in the thread that drew — the picker, a card in either layout, a badge, a sent transcript card's
 chip, the list's own Escape — since no list on the way may dock it first, Main redrawn in sight as Pinned
 clears or the thread list goes included; a place key or a link holds it through the whole arrival, whose
-preliminary way back is itself a settled layout, and two columns ask once the layout stands, a window too
-narrow to move it included. Leaving a thread asks at once too, rather than leaving All's held rows for a
-poll to revive it. The chord is
+preliminary way back is itself a settled layout and whose two columns restore the remembered side thread
+on the way to another thread or the cards, because the holds nest and only the outermost destination
+asks. Two columns ask once the layout stands, a window too narrow to move it included, and the right
+column's X takes only a reply open under its thread, not one waiting for a different one. Leaving a
+thread asks at once too, rather than leaving All's held rows for a poll to revive it. The chord is
 heard at the window before any element's own listener, as the search's is, so where dispatch hears it no listener on the page
 can keep it from a box that waits or let the browser's Save page open; the glossary and composition stand-down above comes first. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the

@@ -334,12 +334,12 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   closeTranscriptDay?(): void;
   /** Close the open document one step: the previous one, or its list. */
   closeDocument(): void;
-  threadListBack(reply?: "ask" | "keep"): void;
-  /** A waiting reply held through a whole arrival, asked once its place stands
-   * (`#3359` review): the preliminary way back is itself a settled layout, so
-   * holding only in the thread at the end came too late. */
-  holdPendingReply(): void;
-  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
+  threadListBack(): void;
+  /** A waiting reply held through a whole arrival (`#3359` review): the
+   * preliminary way back is itself a settled layout, and entering two
+   * columns restores the remembered side thread. Every destination on the
+   * way nests its hold in this one, so only the arrival asks. */
+  holdingPendingReply<T>(act: () => T): T;
   leaveThread(): void;
   showScreen(name: string): void;
   showHelp(entry: string | null): void;
@@ -348,7 +348,7 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   threadListOffered(): boolean;
   threadStillKnown(id: string): boolean;
   threading(): boolean;
-  chooseView(which: "main" | "flat" | "threads" | "columns", reply?: "ask" | "keep"): void;
+  chooseView(which: "main" | "flat" | "threads" | "columns"): void;
   selectSideThread(id: string): void;
   openThreadFromList(id: string): void;
   chooseOneColumn(choice: { view: string; thread: string; summary: ThreadLike | null; origin: string }): void;
@@ -991,22 +991,6 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     deepLinks.arrive(() => showChannelPlaceWithin(place));
   }
 
-  /**
-   * Run an arrival with a waiting reply held through the whole of it, asking once the place it
-   * was going to stands (`#3359` review). The finally is the point: an arrival that lands
-   * exactly where its preliminary step put it, a refused layout and a thread with nothing to
-   * draw yet each leave the reply ready, while Main, All and the list chosen outright have
-   * already put it down, so the ask finds nothing to revive.
-   */
-  function holdingReply<T>(act: () => T): T {
-    deps.holdPendingReply();
-    try {
-      return act();
-    } finally {
-      deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
-    }
-  }
-
   /** `showChannelPlace`, with `#462 webapp-deep-links`'s arriving-not-choosing already noted. */
   function showChannelPlaceWithin(place: NavChannelPlace): void {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return;
@@ -1014,19 +998,25 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     // layout (`#3359` review): Back or Forward from the list first went
     // to whatever Escape would show, where clearing Pinned docked a
     // waiting reply in Main or All, and only then opened the thread or
-    // the columns that put that docked reply down. The preliminary
-    // steps say "keep" for the same reason, two columns with a side
-    // thread still to come included.
-    holdingReply(() => {
+    // the columns that put that docked reply down. The count is what
+    // makes the whole arrival one destination: the way back, two
+    // columns and the remembered side thread they restore each nest a
+    // hold here and release it without asking, so a thread-only reply
+    // in that remembered thread isn't docked there for another thread
+    // or the cards to put away. The scope's finally asks whatever
+    // happened, an arrival landing on its preliminary step included,
+    // while Main, All and the list chosen outright have already put
+    // the reply down.
+    deps.holdingPendingReply(() => {
       const now = channelPlace();
       if (now && now.layout === "one" && now.view === "thread" && now.origin === "list" && place.layout === "list") deps.leaveThread();
-      else if (now && now.layout === "list" && place.layout !== "list") deps.threadListBack("keep");
+      else if (now && now.layout === "list" && place.layout !== "list") deps.threadListBack();
       else if (now && now.layout === "two" && now.side && place.layout === "two" && !place.side) closeSideByX();
       if (deps.visitKey(channelPlace()) === deps.visitKey(place)) return;
       if (place.layout === "list") {
         deps.chooseView("threads");
       } else if (place.layout === "two") {
-        if (!deps.layoutColumns()) deps.chooseView("columns", "keep");
+        if (!deps.layoutColumns()) deps.chooseView("columns");
         const shown = deps.sideMode() === "thread" ? deps.sideThreadId(place.channel) : null;
         if (place.side && (!shown || String(shown) !== place.side)) deps.selectSideThread(place.side);
         else if (!place.side && deps.sideMode() === "thread") closeSideByX();
@@ -1377,7 +1367,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         showChannelPlace(place);
       } else if (!standing && place && place.view === "thread" && place.thread) {
         // Not yet known is not gone: a thread named before its channel was read opens by id.
-        holdingReply(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: "main" }));
+        deps.holdingPendingReply(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: "main" }));
       } else if (!standing && place) {
         deps.setStatus("That link's view cannot be shown here; showing the channel instead.");
       }
@@ -1792,7 +1782,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       showChannelPlace(place);
     } else if (place.view === "thread" && place.thread) {
       // Not yet known is not gone: opened by id, as a link's thread is, and named by the read after.
-      deepLinks.arrive(() => holdingReply(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: place.origin || "main" })));
+      deepLinks.arrive(() => deps.holdingPendingReply(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: place.origin || "main" })));
     }
   }
 

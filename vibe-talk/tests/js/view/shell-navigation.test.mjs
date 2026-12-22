@@ -58,9 +58,11 @@ function makeNavigation(state) {
     closeDismissedPopout: () => false, focusList: () => {}, sidePane: () => "side", focusLost: () => false,
     closeSideThread: () => {}, closeHelp: () => calls.push("closeHelp"), closeSettings: () => calls.push("closeSettings"),
     closeReply: () => calls.push("closeReply"),
-    threadListBack: (reply) => { calls.push(["listBack", reply]); if (state.onListBack) state.onListBack(); },
-    holdPendingReply: () => calls.push("holdReply"),
-    reopenPendingReply: (options) => calls.push(["askReply", options]),
+    threadListBack: () => { calls.push("listBack"); if (state.onListBack) state.onListBack(); },
+    // The session's scope as far as order goes; the count itself is driven
+    // for real in the channel session's test and the page's arrival test,
+    // since this fake's destinations restore no remembered thread.
+    holdingPendingReply: (act) => { calls.push("holdReply"); try { return act(); } finally { calls.push("askReply"); } },
     // The Documents view as the page wires it (`#1082 documents-back-chain`): an
     // open chain `state.docs` (keys, current last); opening over one pushes,
     // closing pops one step. `documentDepth` omitted where a test says unwired.
@@ -72,7 +74,7 @@ function makeNavigation(state) {
     openDocument: (key) => { calls.push(["openDocument", key]); state.view = "docs"; state.docs.push(key); },
     leaveThread: () => calls.push("leaveThread"), showScreen: () => {}, showHelp: () => {},
     helpEntries: () => [], threadListOffered: () => true, threadStillKnown: () => true, threading: () => true,
-    chooseView: (which, reply) => { calls.push(["chooseView", which, reply]); if (state.onChooseView) state.onChooseView(which); },
+    chooseView: (which) => { calls.push(["chooseView", which]); if (state.onChooseView) state.onChooseView(which); },
     selectSideThread: (id) => calls.push(["sideThread", id]),
     openThreadFromList: (id) => calls.push(["threadFromList", id]),
     chooseOneColumn: (choice) => calls.push(["oneColumn", choice.view]),
@@ -803,11 +805,13 @@ test("`#3359 vibe-talk-mode-popup`: an arrival holds a waiting reply before its 
   // Back or Forward from the list first goes to whatever Escape would
   // show, and that preliminary layout is settled enough to dock a
   // waiting reply where clearing Pinned redraws Main in sight. The
-  // page test drives a place key to two columns; here the order itself
-  // is held, for a thread, for columns with a side thread still to
-  // come, and for an arrival that lands exactly where its preliminary
-  // step put it, which mustn't strand the reply unready.
-  const ask = ["askReply", { emptyBoxLetsGo: true, destinationDrawn: true }];
+  // page test drives the composition for real, remembered thread and
+  // all; here the order itself is held, for a thread, for columns with
+  // a side thread still to come, and for an arrival that lands exactly
+  // where its preliminary step put it, which mustn't strand the reply
+  // unready. No "keep" travels with any step: the session's count is
+  // what keeps a nested destination from asking.
+  const ask = "askReply";
   const place = (over) => ({ screen: "main", channel: "C1", layout: "one", view: null,
     thread: null, origin: null, side: null, ...over });
   const fromList = () => {
@@ -820,22 +824,22 @@ test("`#3359 vibe-talk-mode-popup`: an arrival holds a waiting reply before its 
   {
     const { nav, calls } = fromList();
     nav.showChannelPlace(place({ view: "thread", thread: "T1", origin: "main" }));
-    assert.deepStrictEqual(calls, ["holdReply", ["listBack", "keep"], ["oneColumn", "thread"], ask],
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ["oneColumn", "thread"], ask],
       "a thread arrival asked in the layout it was only passing through");
   }
   {
     const { state, nav, calls } = fromList();
     state.onChooseView = () => { state.layout = "two"; };
     nav.showChannelPlace(place({ layout: "two", side: "T1" }));
-    assert.deepStrictEqual(calls, ["holdReply", ["listBack", "keep"],
-      ["chooseView", "columns", "keep"], ["sideThread", "T1"], ask],
+    assert.deepStrictEqual(calls, ["holdReply", "listBack",
+      ["chooseView", "columns"], ["sideThread", "T1"], ask],
       "columns asked before their side thread stood");
   }
   {
     // The preliminary step was the destination: the early return still asks.
     const { nav, calls } = fromList();
     nav.showChannelPlace(place({ view: "flat" }));
-    assert.deepStrictEqual(calls, ["holdReply", ["listBack", "keep"], ask],
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ask],
       "an arrival landing on its preliminary step stranded the reply unready");
   }
   {
@@ -843,6 +847,6 @@ test("`#3359 vibe-talk-mode-popup`: an arrival holds a waiting reply before its 
     // through the preliminary return all the same.
     const { nav, calls } = fromList();
     nav.showChannelPlace(place({ view: "thread", thread: "T1", origin: "list" }));
-    assert.deepStrictEqual(calls, ["holdReply", ["listBack", "keep"], ["threadFromList", "T1"], ask]);
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ["threadFromList", "T1"], ask]);
   }
 });

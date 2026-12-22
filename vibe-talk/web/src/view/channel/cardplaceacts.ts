@@ -27,11 +27,11 @@ export interface CardPlaceActsDependencies {
   chooseOneColumn(place: unknown): void;
   oneColumnBeforeList(before: { layout: string; columns?: unknown }): unknown;
   settleFocus(): void;
-  /** Hold a waiting reply through this destination's transition, and ask once it
-   * has drawn (`#3359` review): clearing Pinned on the way redraws Main in
-   * sight, and a reply docked there was put away by the thread that followed. */
-  holdPendingReply(): void;
-  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): void;
+  /** Hold a waiting reply through this destination's transition (`#3359`
+   * review): clearing Pinned on the way redraws Main in sight, and a reply
+   * docked there was put away by the thread that followed. Holds nest, so a
+   * preliminary return inside an arrival releases its own without asking. */
+  holdingPendingReply<T>(act: () => T): T;
   threadSummary(id: string): unknown;
   threadListOnScreen(): boolean;
   cardFlightStart(id: string): { readonly left: number; readonly top: number } | null;
@@ -67,7 +67,7 @@ export interface CardPlaceActsDependencies {
 
 /** The card-place acts and the state they own. */
 export interface CardPlaceActs {
-  threadListBack(reply?: "ask" | "keep"): undefined;
+  threadListBack(): undefined;
   openThreadFromList(id: string, summary?: unknown): void;
   leaveThreadList(next?: string): void;
   cardAnchor(): CardPlace | null;
@@ -86,26 +86,27 @@ export function createCardPlaceActs(deps: CardPlaceActsDependencies): CardPlaceA
    * Two columns, where the window still draws them, their button going back to what it went back to
    * then; else one column, on the view it showed (`oneColumnBeforeList`).
    */
-  function threadListBack(reply: "ask" | "keep" = "ask"): undefined {
-    if (deps.inSideColumn()) return deps.inMainColumn(() => threadListBack(reply));
+  function threadListBack(): undefined {
+    if (deps.inSideColumn()) return deps.inMainColumn(() => threadListBack());
     // The destination asks, not a list on the way (`#3359` review): with
     // Pinned standing behind the cards, the view change that follows
     // clears it and redraws Main in sight before a thread is shown, and
     // that transient ask docked a waiting reply there for the thread to
     // put away. Escape to All or Main happened to draw the message, so
-    // only the thread lost it. Navigation says "keep" where this return
-    // is only its preliminary step, and asks itself once its own place
-    // stands; every other caller gets the ask here, before the focus
-    // settles, as the layout's own ask always came.
-    deps.holdPendingReply();
-    const before = deps.listBefore();
-    if (before.layout === "two" && deps.columnsFit()) {
-      deps.restoreBeforeColumns(before.columns);
-      deps.setLayout("two");
-    } else {
-      deps.chooseOneColumn(deps.oneColumnBeforeList(before));
-    }
-    if (reply === "ask") deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+    // only the thread lost it. Where this return is only an arrival's
+    // preliminary step its hold nests inside navigation's, and entering
+    // two columns may restore the remembered side thread without either
+    // asking there; alone, the ask comes before the focus settles, as the
+    // layout's own ask always came.
+    deps.holdingPendingReply(() => {
+      const before = deps.listBefore();
+      if (before.layout === "two" && deps.columnsFit()) {
+        deps.restoreBeforeColumns(before.columns);
+        deps.setLayout("two");
+      } else {
+        deps.chooseOneColumn(deps.oneColumnBeforeList(before));
+      }
+    });
     deps.settleFocus();
     return undefined;
   }
@@ -121,13 +122,13 @@ export function createCardPlaceActs(deps: CardPlaceActsDependencies): CardPlaceA
     // Pinned en route docked a waiting reply in Main. The thread that
     // drew asks below; one with nothing to draw yet is left ready for
     // the redraw its read brings.
-    deps.holdPendingReply();
-    const known = summary || deps.threadSummary(id) || null;
-    // `#298 thread-card-header`. Its card moves up from the list to the top of the window.
-    const from = deps.threadListOnScreen() ? deps.cardFlightStart(String(id)) : null;
-    deps.chooseOneColumn({ view: "thread", thread: String(id), summary: known, origin: "list" });
-    deps.flyThreadCard(deps.leftById("thread-card"), from, deps.leftById("pane-discord"));
-    deps.reopenPendingReply({ emptyBoxLetsGo: true, destinationDrawn: true });
+    deps.holdingPendingReply(() => {
+      const known = summary || deps.threadSummary(id) || null;
+      // `#298 thread-card-header`. Its card moves up from the list to the top of the window.
+      const from = deps.threadListOnScreen() ? deps.cardFlightStart(String(id)) : null;
+      deps.chooseOneColumn({ view: "thread", thread: String(id), summary: known, origin: "list" });
+      deps.flyThreadCard(deps.leftById("thread-card"), from, deps.leftById("pane-discord"));
+    });
   }
 
   /**
