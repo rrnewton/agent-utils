@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.wrkviz_rust_binary import rust_wrkvizd
+from tests.wrkviz_rust_binary import normalized_argparse, rust_wrkvizd
 
 AU_ROOT = Path(__file__).resolve().parents[2]
 PYTHON_WRKVIZ = AU_ROOT / "py" / "bin" / "wrkviz"
@@ -154,8 +154,8 @@ def _both(
 ) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
     oracle = _run(PYTHON_WRKVIZ, args)
     rust = _run(rust_wrkviz, args)
-    assert (rust.returncode, rust.stdout, rust.stderr) == (
-        oracle.returncode, oracle.stdout, oracle.stderr
+    assert (rust.returncode, rust.stdout, normalized_argparse(rust.stderr)) == (
+        oracle.returncode, oracle.stdout, normalized_argparse(oracle.stderr)
     ), (args, oracle, rust)
     return oracle, rust
 
@@ -207,8 +207,8 @@ def test_discover_json_file_matches(
     ]
     oracle = _run(PYTHON_WRKVIZ, [*base, "--json", str(oracle_file)])
     rust = _run(rust_wrkviz, [*base, "--json", str(rust_file)])
-    assert (rust.returncode, rust.stdout, rust.stderr) == (
-        oracle.returncode, oracle.stdout, oracle.stderr
+    assert (rust.returncode, rust.stdout, normalized_argparse(rust.stderr)) == (
+        oracle.returncode, oracle.stdout, normalized_argparse(oracle.stderr)
     )
     assert rust_file.read_bytes() == oracle_file.read_bytes()
 
