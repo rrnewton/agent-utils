@@ -102,3 +102,9 @@ a mirror failure never changes the delivery, and the receiving ledger
 absorbs the copy quietly (`receipt: delivered`, `delivered already`).
 Replies get at least 24 hours of TTL by default. See `agent-teams
 userguide` for the full rules.
+
+`agent-teams help` groups every command by job, and `agent-teams help send`
+(or `send --help`) gives one command's flags, its `--json` document, and the
+exit codes it returns -- 75 not settled, 76 uncertain, 65 terminal, 77 where
+backpressure queued nothing. Under `--json` stdout is one document even when
+the command fails, so a script never parses prose on the unhappy path.

@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.7.0] - 2026-12-22
+
+### Changed
+
+- One command table drives the help and `--json` (#3358 agent-teams-cli-slice1). The top-level help groups all 32 commands by job -- the old help named 27, missing `relay ban`, `unban`, `alarms`, `keygen` and the whole quarantine group -- and `help <command>` and `<command> --help` exist at last, with the exit codes that command returns, including the states the old table left out of 65, 75 and 76. Nothing was renamed or moved, and no exit code changed its meaning: an unknown ID is still 76 in text `status` and 75 in `status --json`, now pinned and documented rather than surprising.
+- `--json` answers one document on stdout everywhere it has a form, failures included. A failure is one `agent-teams-error/v1` document with the message still on stderr and no `id` or `state` in it, so a backpressure refusal can't read as custody. `retract`, `pump` and `relay confirm` honour the flag they advertised, a same-key retry and a refused or re-keyed `relay trust-key` stay one document, and `seen`, `prune`, `resolve`, `init`, `join`, `link status|up|down`, the relay mutations and `--json --version` gained documents. Existing documents keep their fields. Documents, `body`, `hook`, `serve`, `drain-one`, `ssh enroll`, `link run`, `relay setup` and `relay announce --print` refuse the flag by name before doing anything.
+
+### Breaking
+
+- `--help` and `--version` work in command position only, and an option's value belongs to the command. `--text --version` sends that message instead of printing a version, and a stray late flag no longer stops the command it trails (`prune --version` prunes), everything after init's `--argv` is the deliverer command exactly as typed, `help nosuch` exits 2 instead of printing the full help, and a bare `--json` is an error document rather than a usage page. The globals still stand on either side of the command, unknown flags still aren't refused, and protocol argv didn't change at all.
+
 ## [0.6.1] - 2026-12-16
 
 ### Changed

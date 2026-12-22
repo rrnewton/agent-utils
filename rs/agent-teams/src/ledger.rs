@@ -2233,7 +2233,8 @@ pub fn prune_team(state: &Path, team: &str, now_ms: i64) -> DataResult<usize> {
 }
 
 /// Prune every team's ledger under `state`. Returns `(team, removed)`
-/// pairs for teams that lost entries.
+/// pairs for every team, stores that lost nothing included, since the
+/// JSON answer names them and the text form filters them out.
 pub fn prune_all(state: &Path, now_ms: i64) -> DataResult<Vec<(String, usize)>> {
     let mut out = Vec::new();
     let teams_dir = state.join("teams.d");
@@ -2242,9 +2243,7 @@ pub fn prune_all(state: &Path, now_ms: i64) -> DataResult<Vec<(String, usize)>> 
             let team = entry.file_name().to_string_lossy().into_owned();
             if crate::model::valid_team_name(&team) {
                 let removed = prune_team(state, &team, now_ms)?;
-                if removed > 0 {
-                    out.push((team, removed));
-                }
+                out.push((team, removed));
             }
         }
     }

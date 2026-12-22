@@ -19,7 +19,12 @@ The installed command is the authority for its own usage:
 
 - `agent-teams quickstart`
 - `agent-teams userguide`
-- `agent-teams help`, `agent-teams send --help`-style help text per verb
+- `agent-teams help` for every command grouped by job, and
+  `agent-teams help <command>` or `agent-teams <command> --help` for that
+  command's flags, its `--json` document, and the exit codes it returns.
+  Under `--json` stdout is one document even on failure
+  (`agent-teams-error/v1`, with no `id` or `state` in it), and the commands
+  whose output isn't the tool's to reshape refuse the flag by name
 - `agent-teams check` — declarations, contacts, routes, agentctl lane support
 - `agent-teams show` — teams, hosts, routes, and freshness
 
@@ -106,7 +111,9 @@ agent-teams send FLEET --to-agent lt --text "..."   # one named speaker
   in-custody), `76` uncertain (`possibly_submitted`, `lost` — settle by hand
   with `agent-teams resolve` on the receiving host, never by resending under
   a new key), `65` terminal and undelivered (expired, superseded, retracted,
-  refused).
+  refused, fenced), and `77` where backpressure queued nothing at all. An ID
+  nothing knows is 76 in text `status` and 75 in `status --json` and
+  `receipt`; both are pinned, so branch on the form you ran.
 - `accepted` means the receiving ledger has claimed the ID; it becomes
   `delivered` once typing is confirmed. A message that arrives while the
   coordinator's queue deliverer is an `agentctl` queue starts a bounded
