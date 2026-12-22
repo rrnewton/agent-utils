@@ -1122,9 +1122,15 @@ def test_recycle_clears_a_handoff_and_allows_open_commits(tmp_path: Path) -> Non
     assert git(tree, "rev-parse", "codex/task").returncode == 0
 
 
-def test_failed_recycle_hook_recovers_after_the_fix(tmp_path: Path) -> None:
+def test_failed_recycle_hook_recovers_after_the_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A bare host has no derived build cache root, so clean-caches needs
+    # the project's own cache glob; ~/agent_scratch must not supply it.
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
     project, repository, _remote = make_project(
         tmp_path,
+        cache_globs=("rs/target",),
         post_provision_hooks=(
             'test ! -f "$WRKSLOTS_PROJECT_ROOT/hook-armed"',
         ),
@@ -1146,6 +1152,7 @@ def test_failed_recycle_hook_recovers_after_the_fix(tmp_path: Path) -> None:
     assert status.returncode == 0, status.stderr
     caches = command(project, "clean-caches", "--format", "json")
     assert caches.returncode == 0, caches.stderr
+    assert [item["slot"] for item in json.loads(caches.stdout)["slots"]] == ["slot01"]
     (project / "hook-armed").unlink()
     recovered = recover(project)
     assert recovered.returncode == 0, recovered.stderr
