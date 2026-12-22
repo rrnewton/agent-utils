@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.4 — 2026-12-21
+
+A document's end stays where the reader put it when the chips or the read strip change the room under it. That room is new, and the keepers still treated Documents like the call transcript: the Newest chip going at the end let the browser's clamp drop every block by the chip's room, and Read pressed there lit the first block on screen before the strip's measure took the reader down to the new foot its own room had just made. Documents now hold the block being read through both changes, as a channel list holds its row, while the call transcript still follows its foot.
+
 ## 0.13.3 — 2026-12-21
 
 Tapping a paragraph while a document read stands no longer yanks the reader a moment later. The scroll guard covered only the jump's first position report, while the rebuilt read and the next spoken piece of the same paragraph reported it again, so a paragraph cut off at the top or ending under the read strip got scrolled clear against the reader's own placement. The reader now remembers the tapped block until the read moves to another block, the document draws afresh, or a start that isn't a body tap — a navigator cell, a fresh Read — asks for its own landing.
