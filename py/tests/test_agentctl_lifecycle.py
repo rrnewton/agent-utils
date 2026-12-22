@@ -2858,7 +2858,7 @@ def test_old_process_harness_wrapper_identity_tracks_a_real_child(
     manager, _fake, _old = prepare_revive(tmp_path, monkeypatch)
     record = _as_harness_wrapper(manager.get("worker"))
     client = HerdrClient(herdr_bin="absent-herdr", run=lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no herdr call")))
-    process = subprocess.Popen([os.path.realpath("/usr/bin/sleep"), "300"])
+    process = subprocess.Popen(["/usr/bin/sleep", "300"])  # dispatch name, not the multicall realpath
     try:
         observed = client._process_identity(process.pid)
         assert observed is not None

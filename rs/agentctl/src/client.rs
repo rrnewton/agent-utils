@@ -5580,7 +5580,7 @@ mod tests {
         // it becomes, and liveness rightly reads Unknown for it.
         let herdr = FakeExecutable::new("{}");
         let executable = fs::canonicalize("/usr/bin/sleep").unwrap();
-        let mut process = spawn_long_lived_test_process(&executable);
+        let mut process = spawn_long_lived_test_process(Path::new("/usr/bin/sleep"));
         let pid = u64::from(process.0.id());
         wait_until_execd(process.0.id(), &executable);
         let identity = live_custom_process(pid).unwrap().identity;
@@ -6488,18 +6488,17 @@ elif args[:2] == ["pane", "send-keys"]:
         fs::set_permissions(destination, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// A just-copied executable is briefly busy (ETXTBSY) when another
+    /// test thread forked while the copy was open for writing: that child
+    /// holds the descriptor until it execs.
     #[cfg(target_os = "linux")]
-    fn spawn_test_process(executable: &Path) -> ChildGuard {
-        // A just-copied executable is briefly busy (ETXTBSY) when another test thread forked
-        // while the copy was open for writing: that child holds the descriptor until it execs.
+    fn spawn_busy_retry(executable: &Path, mut build: impl FnMut() -> Command) -> Child {
         for _ in 0..100 {
-            let mut command = Command::new(executable);
-            command.arg("30").process_group(0);
-            match command.spawn() {
+            match build().spawn() {
                 Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                result => return ChildGuard(result.expect("start test executable")),
+                result => return result.expect("start test executable"),
             }
         }
         panic!(
@@ -6508,31 +6507,141 @@ elif args[:2] == ["pane", "send-keys"]:
         );
     }
 
+    /// Install a long-lived ELF that keeps whatever pathname a case needs.
+    ///
+    /// Hosted coreutils is a multicall binary, so a copied `sleep` named
+    /// `muse` exits with "unknown program 'muse'". The shell doesn't
+    /// dispatch on its name, which is what lets these cases keep the
+    /// pathname under test, as the viewer test above already does.
+    #[cfg(target_os = "linux")]
+    fn install_shell_dummy(destination: &Path) {
+        install_test_elf("/bin/sh", destination);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_shell_dummy(executable: &Path) -> ChildGuard {
+        spawn_shell_dummy_in_group(executable, 0)
+    }
+
+    /// Start the shell dummy and wait, boundedly, until it's alive and
+    /// blocked on stdin.
+    ///
+    /// The environment is cleared because it wouldn't isolate a
+    /// non-interactive bash otherwise: `BASH_ENV` runs before the `-c`
+    /// command and an exported `BASH_FUNC_echo%%` replaces `echo`.
+    /// Readiness is the line the child prints before it blocks, not
+    /// [`wait_until_execd`] alone, because a child that's dying passes an
+    /// exec check on its way out. Its lifetime follows the stdin pipe,
+    /// so no scheduling stall can outlast the test.
+    #[cfg(target_os = "linux")]
+    fn spawn_shell_dummy_in_group(executable: &Path, group: i32) -> ChildGuard {
+        let mut process = ChildGuard(spawn_busy_retry(executable, || {
+            let mut command = Command::new(executable);
+            command
+                .args(["-c", "printf 'ready\\n'; while IFS= read -r _; do :; done"])
+                .env_clear()
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .process_group(group);
+            command
+        }));
+        let ready = {
+            let stdout = process.0.stdout.as_mut().expect("dummy stdout");
+            let descriptor = stdout.as_raw_fd();
+            read_line_bounded(stdout, descriptor, Duration::from_secs(30))
+        };
+        assert!(
+            ready == b"ready\n" && process.0.try_wait().unwrap().is_none(),
+            "copied executable {} didn't announce itself alive: {:?}",
+            executable.display(),
+            String::from_utf8_lossy(&ready)
+        );
+        process
+    }
+
+    /// Read one line against a deadline. End of file, a hang and an
+    /// over-long line all come back as what was read, so the caller can
+    /// name it; the bound only reports a hang.
+    #[cfg(target_os = "linux")]
+    fn read_line_bounded(reader: &mut impl Read, descriptor: i32, bound: Duration) -> Vec<u8> {
+        let deadline = Instant::now() + bound;
+        let mut line = Vec::new();
+        while !line.contains(&b'\n') && line.len() <= 4096 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let mut poll = libc::pollfd {
+                fd: descriptor,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: poll is initialized and descriptor is the live pipe
+            // the caller owns for the whole read.
+            let ready = unsafe {
+                libc::poll(
+                    &mut poll,
+                    1,
+                    i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX),
+                )
+            };
+            if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if ready <= 0 {
+                break;
+            }
+            let mut chunk = [0_u8; 512];
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => line.extend_from_slice(&chunk[..count]),
+            }
+        }
+        line
+    }
+
+    /// Spawn `sleep` by its dispatch name, never by a canonicalised or
+    /// copied path: where `sleep` is a symlink to a multicall binary, the
+    /// canonical path asks that binary to run a program called "30", and
+    /// a refusal test would then pass because its child died. Callers
+    /// canonicalise only for comparison, as the dead-adoption test does.
+    #[cfg(target_os = "linux")]
+    fn spawn_test_process(executable: &Path) -> ChildGuard {
+        spawn_sleep(executable, "30")
+    }
+
     /// [`spawn_test_process`] with a life no scheduling stall can
     /// outlast: the guard kills the child at the test's end, so its
     /// own expiry must never be what a test observes.
     #[cfg(target_os = "linux")]
     fn spawn_long_lived_test_process(executable: &Path) -> ChildGuard {
-        for _ in 0..100 {
+        spawn_sleep(executable, "300")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn spawn_sleep(executable: &Path, seconds: &str) -> ChildGuard {
+        let mut process = ChildGuard(spawn_busy_retry(executable, || {
             let mut command = Command::new(executable);
-            command.arg("300").process_group(0);
-            match command.spawn() {
-                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                result => return ChildGuard(result.expect("start long-lived test executable")),
-            }
-        }
-        panic!(
-            "start long-lived test executable: {} stayed busy for 2s",
+            command.arg(seconds).process_group(0);
+            command
+        }));
+        wait_until_execd(
+            process.0.id(),
+            &fs::canonicalize(executable).expect("canonical sleep for comparison"),
+        );
+        assert!(
+            process.0.try_wait().unwrap().is_none(),
+            "sleep spawned as {} died on startup",
             executable.display()
         );
+        process
     }
 
     /// Wait until `pid`'s exec of `executable` has landed — its
     /// `/proc` executable link names it — so an identity pinned
     /// afterwards describes that image, never the pre-exec fork copy
-    /// of this test binary. The bound only reports a hang.
+    /// of this test binary. A child that dies instead fails at once
+    /// rather than spending the whole bound; the bound itself only
+    /// reports a hang.
     #[cfg(target_os = "linux")]
     fn wait_until_execd(pid: u32, executable: &Path) {
         let started = Instant::now();
@@ -6540,6 +6649,19 @@ elif args[:2] == ["pane", "send-keys"]:
             if fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| path == executable) {
                 return;
             }
+            let state = fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    stat.rsplit_once(") ")
+                        .and_then(|(_, fields)| fields.split_whitespace().next().map(str::to_owned))
+                });
+            assert!(
+                state
+                    .as_deref()
+                    .is_some_and(|state| !matches!(state, "Z" | "X" | "x")),
+                "pid {pid} died before exec'ing {}",
+                executable.display()
+            );
             assert!(
                 started.elapsed() < Duration::from_secs(120),
                 "pid {pid} never exec'd {}",
@@ -7411,7 +7533,7 @@ elif args[:2] == ["pane", "send-keys"]:
         // mutex queue nor a pre-exec fork image may decide this test.
         let herdr = FakeExecutable::new("{}");
         let executable = fs::canonicalize("/usr/bin/sleep").unwrap();
-        let process = spawn_long_lived_test_process(&executable);
+        let process = spawn_long_lived_test_process(Path::new("/usr/bin/sleep"));
         let pid = process.0.id();
         wait_until_execd(pid, &executable);
         let response = serde_json::json!({
@@ -7687,9 +7809,9 @@ elif args[:2] == ["pane", "send-keys"]:
     fn recorded_custom_identity_survives_atomic_pathname_replacement() {
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("muse");
-        install_test_elf("/bin/sleep", &harness);
+        install_shell_dummy(&harness);
         let pinned = pin_harness_executable(harness.clone()).unwrap();
-        let process = spawn_test_process(&harness);
+        let process = spawn_shell_dummy(&harness);
         let pid = process.0.id();
         herdr.set_response(&process_info_response(pid, &harness));
         let identity = herdr
@@ -7699,7 +7821,7 @@ elif args[:2] == ["pane", "send-keys"]:
             .expect("observe the pinned launch image");
 
         let replacement = herdr.root.join("muse.replacement");
-        install_test_elf("/bin/true", &replacement);
+        install_shell_dummy(&replacement);
         fs::rename(&replacement, &harness).unwrap();
 
         herdr
@@ -7721,10 +7843,9 @@ elif args[:2] == ["pane", "send-keys"]:
         // the custom-pane path and composer proof are Muse's.
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("harness");
-        install_test_elf("/bin/sleep", &harness);
-        let process = spawn_long_lived_test_process(&harness);
+        install_shell_dummy(&harness);
+        let process = spawn_shell_dummy(&harness);
         let pid = process.0.id();
-        wait_until_execd(pid, &harness);
         let good = process_info_response(pid, &harness);
         let torn = serde_json::json!({
             "result": {"process_info": {
@@ -7824,9 +7945,9 @@ elif args[:2] == ["pane", "send-keys"]:
     fn recorded_custom_identity_refuses_replacement_process_and_field_mismatches() {
         let herdr = FakeExecutable::new("{}");
         let harness = herdr.root.join("muse");
-        install_test_elf("/bin/sleep", &harness);
+        install_shell_dummy(&harness);
         let pinned = pin_harness_executable(harness.clone()).unwrap();
-        let mut original = spawn_test_process(&harness);
+        let mut original = spawn_shell_dummy(&harness);
         let original_pid = original.0.id();
         herdr.set_response(&process_info_response(original_pid, &harness));
         let identity = herdr
@@ -7878,9 +7999,7 @@ elif args[:2] == ["pane", "send-keys"]:
         // A second live process of the same image in the same group, so the refusal is the
         // ambiguity itself. A guessed PID (the original's plus one) was refused only while
         // nothing lived there, and under parallel tests another test's process often did.
-        let mut sibling = Command::new(&harness);
-        sibling.arg("30").process_group(original_pid as i32);
-        let sibling = ChildGuard(sibling.spawn().expect("start second harness process"));
+        let sibling = spawn_shell_dummy_in_group(&harness, original_pid as i32);
         let duplicate = serde_json::json!({
             "result": {
                 "process_info": {
@@ -7929,9 +8048,9 @@ elif args[:2] == ["pane", "send-keys"]:
         original.0.kill().unwrap();
         original.0.wait().unwrap();
         let replacement = herdr.root.join("muse.replacement");
-        install_test_elf("/bin/sleep", &replacement);
+        install_shell_dummy(&replacement);
         fs::rename(&replacement, &harness).unwrap();
-        let replacement = spawn_test_process(&harness);
+        let replacement = spawn_shell_dummy(&harness);
         herdr.set_response(&process_info_response(replacement.0.id(), &harness));
         assert!(herdr
             .client()
