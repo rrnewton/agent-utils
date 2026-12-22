@@ -3975,12 +3975,17 @@ def check_sudo(*, deadline_ns: int | None = None) -> None:
 
     if shutil.which("sudo") is None:
         raise SandboxError("isolation root needs sudo, which is not installed")
+    what = "`sudo -n true`"
+    # A passed deadline would run nothing, so it refuses here, before the test-run
+    # guard can record a sudo site nothing was going to reach (#2685, as entering
+    # the box already does). The run below asks again, so its timeout still
+    # measures from the spawn rather than from this check.
+    _timeout(deadline_ns, what)
     from wrkslots import privexec  # #2685; see _exec_root_helper for why it is imported here
 
     refused = privexec.refusal(["sudo", "-n", "true"], "sandbox.check_sudo")
     if refused is not None:
         raise SandboxError(refused)
-    what = "`sudo -n true`"
     try:
         result = subprocess.run(
             ["sudo", "-n", "true"],

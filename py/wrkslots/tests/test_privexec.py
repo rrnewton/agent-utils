@@ -23,6 +23,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -207,6 +208,22 @@ def test_sandbox_root_helper_exec_and_probe_refuse_before_anything_runs(
         sandbox.check_sudo()
     sites = [entry["site"] for entry in _entries(canary)]
     assert sites == ["sandbox._exec_root_helper", "sandbox.check_sudo"]
+
+
+def test_a_passed_deadline_probe_reaches_no_sudo_site(
+    canary: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("wrkslots.sandbox.subprocess.run", _reached)
+    monkeypatch.setattr("wrkslots.sandbox.shutil.which", lambda name: f"/usr/bin/{name}")
+    # Nothing was going to run, so the probe refuses as late and records no
+    # canary entry, exactly as a passed deadline before the root helper does.
+    with pytest.raises(sandbox.SandboxError, match=r"the deadline passed before `sudo -n true`"):
+        sandbox.check_sudo(deadline_ns=time.monotonic_ns() - 1)
+    assert not canary.exists()
+    # A live deadline excuses nothing: that probe really would run sudo.
+    with pytest.raises(sandbox.SandboxError, match=_starts("sandbox.check_sudo")):
+        sandbox.check_sudo(deadline_ns=time.monotonic_ns() + 60_000_000_000)
+    _assert_one_entry(canary, "sandbox.check_sudo", "sudo")
 
 
 def test_supervised_sudo_command_refuses_before_it_is_spawned(

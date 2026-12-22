@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- A sudo probe whose deadline has already passed refuses as late
+  instead of reaching the test-run sudo guard (#2685
+  wrkslots-tests-reach-real-sudo). Nothing was going to run, so
+  `check_sudo` now judges the deadline before it asks the guard, as
+  entering the box already did, and a marked test session no longer
+  records a canary entry for a probe that never started. A live
+  deadline still refuses at the guard, and production keeps the same
+  messages in the same order.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed
