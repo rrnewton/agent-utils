@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- An audit judges an unregistered slot's entries in sorted order
+  in both editions (#2895 hosted-recovery-gate). Python walked
+  `iterdir()` and Rust walked `read_dir()`, so the first bad
+  entry — the one that names the slot's cache refusal — followed
+  whatever order the filesystem listed, and the checkout roots
+  kept that order too. A slot that is itself a repository earned
+  Git's refusal of its `.git` directory where listings follow
+  creation order, and "not a Git checkout root" for a plain
+  inner directory on the hosted runner, where the same two
+  entries came back the other way round. The editions agreed
+  with each other in both places; what they didn't have was an
+  answer the filesystem couldn't change.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

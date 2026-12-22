@@ -521,15 +521,26 @@ def test_audit_unregistered_cache_matches_python(tmp_path: Path) -> None:
 def test_audit_unregistered_non_checkout_matches_python(tmp_path: Path) -> None:
     root = _fixture(tmp_path)
     ghost = root / "worktrees" / "ghost"
-    _repo(ghost)
+    # `inner` stands before the repository itself, so a listing in
+    # creation or hash order can judge it first, as the hosted
+    # runner's did. Git answers there with `ghost` as the worktree
+    # root, which earns a different refusal from the one its own
+    # `.git` directory earns, so the case tells a sorted judging
+    # order from whatever order the filesystem listed.
+    (ghost / "inner").mkdir(parents=True)
+    _git(ghost, "init", "-q", "-b", "main")
+    (ghost / "file.txt").write_text("one\n")
+    _git(ghost, "add", "file.txt")
+    _git(ghost, "commit", "-q", "-m", "one")
     (ghost / "file.txt").unlink()
-    (ghost / "inner").mkdir()
     actual = _check(root, tmp_path)
     row = {str(item["slot"]): item for item in _rows(actual)}["ghost"]
     assert row["cache_status"] == "error"
-    # The first entry judged (the repository's own .git directory)
-    # is refused by Git in both editions, with the same spelling.
+    # Entries are judged in sorted order, so the repository's own
+    # .git directory is the first one judged on every filesystem.
+    # Git refuses it in both editions, with the same spelling.
     assert "Git refused in" in str(row["cache_error"])
+    assert "/ghost/.git:" in str(row["cache_error"])
 
 
 def test_audit_unregistered_file_entry_matches_python(tmp_path: Path) -> None:
