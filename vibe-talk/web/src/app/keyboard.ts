@@ -306,6 +306,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   paneColumn(pane: KeyPane): Column;
   readonly lastPane: LastPane<KeyPane>;
   readonly keySelection: KeySelectionModel<KeyPane>;
+  readonly paneOf: KeySelectionModel<KeyPane>["paneOf"];
   readonly paneFor: KeySelectionModel<KeyPane>["paneFor"];
   readonly visibleScroller: KeySelectionModel<KeyPane>["visibleScroller"];
   readonly paneRows: KeySelectionModel<KeyPane>["paneRows"];
@@ -335,6 +336,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly onPointerDown: PointerSelection<KeyPane>["onPointerDown"];
   readonly noteClickedRow: PointerSelection<KeyPane>["noteClickedRow"];
   readonly onPaneFocus: PointerSelection<KeyPane>["onPaneFocus"];
+  readonly onColumnFocus: PointerSelection<KeyPane>["onColumnFocus"];
   readonly selectLanded: PointerSelection<KeyPane>["selectLanded"];
   readonly followPageScroll: PointerSelection<KeyPane>["followPageScroll"];
   readonly focusList: PointerSelection<KeyPane>["focusList"];
@@ -472,9 +474,9 @@ export function createKeyboardComposition<
     sidePane: () => sidePane,
     lastPane: () => lastPane.current(),
     takeLastPane: (pane) => lastPane.take(pane),
-    threadListOnScreen: () => deps.threadListOnScreen(),
-    threadListInSight: () => deps.threadListInSight(),
+    threadListLayout: () => deps.threadListShown(),
     sideColumnUp: () => deps.sideColumnUp(),
+    view: () => deps.screens.view(),
     transcriptsOpen: () => Boolean(deps.transcriptsOpen && deps.transcriptsOpen()),
     replyDocked: () => deps.replyDocked(),
     replyPane: () => deps.replyPane(),
@@ -494,7 +496,7 @@ export function createKeyboardComposition<
     landingGap: () => deps.replyLandingGapPx(),
   });
   const {
-    paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
+    paneOf, paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
     drawSelection, takeRow, noteRow, currentRow, drawnRow, nearRow, rowInView, firstRowInView, selectRow, bringIntoView,
     keepSelection,
   } = keySelection;
@@ -508,6 +510,7 @@ export function createKeyboardComposition<
     focusLost: () => deps.focusLost(),
     keyPanes: () => KEY_PANES,
     paneFor: (node) => paneFor(node),
+    paneOf: (node) => paneOf(node),
     channelPane: () => channelPane,
     sidePane: () => sidePane,
     lastPane: () => lastPane.current(),
@@ -541,7 +544,7 @@ export function createKeyboardComposition<
     transcriptsOpen: () => Boolean(deps.transcriptsOpen && deps.transcriptsOpen()),
   });
   const {
-    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
+    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, onColumnFocus, selectLanded, followPageScroll,
     focusList, settleFocus, behindThreadList, inColumnGone,
   } = pointerSelection;
 
@@ -820,7 +823,14 @@ export function createKeyboardComposition<
     threadListOnScreen: () => deps.threadListOnScreen(),
     threadListBack: () => deps.threadListBack(),
     channelOnScreen: () => channelOnScreen(),
-    searchInSight: () => deps.channelInSight() || deps.threadListInSight(),
+    // `#3359`: on the main screen the key's own column, which dispatch has already
+    // chosen. Off it there's no column the reader is standing in — Settings covers both
+    // — so the chord asks whether any list the bar filters will be in sight on return:
+    // a plain list's cards, or a right thread beside Transcripts the reader last left
+    // from the day. A covered list and Transcripts alone still answer no, and the chord
+    // leaves Settings standing there.
+    searchInSight: () => deps.channelInSight() || (deps.screens.screen() !== "main" &&
+      [deps.mainColumn(), deps.sideColumn()].some((column) => deps.inColumn(column, () => deps.channelInSight()))),
     selectionView: () => deps.selectionView(),
     sideShowsCards: () => deps.inSide() && deps.sideColumn().mode === "list",
     leaveThread: () => leaveThread(),
@@ -922,7 +932,6 @@ export function createKeyboardComposition<
     keysInUse: () => keysInUse(),
     modKeyName: () => deps.modKeyName(),
     activeElement: () => document.activeElement as HTMLElement,
-    onMain: () => deps.screens.screen() === "main",
     paneFor: (target) => paneFor(target),
     paneColumn: (pane) => paneColumn(pane),
     mainColumn: () => deps.mainColumn(),
@@ -982,10 +991,10 @@ export function createKeyboardComposition<
 
   return {
     channelPane, sidePane, KEY_PANES, paneColumn, lastPane, keySelection,
-    paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
+    paneOf, paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
     drawSelection, takeRow, noteRow, currentRow, drawnRow, nearRow, rowInView, firstRowInView, selectRow, bringIntoView,
     keepSelection, inputKinds, pointerSelection,
-    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
+    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, onColumnFocus, selectLanded, followPageScroll,
     focusList, settleFocus, behindThreadList, inColumnGone, scrollKeys, selectionKeys,
     menuItems, stepFromKeyboard, keyContext, rowForAct, doneKeys, nextUnreadFromKeyboard, stepUnreadFromKeyboard, doneFromKeyboard,
     readCollapse, readCollapseFromKeyboard, foldKeys, foldForRead, foldOneFromKeyboard, rowKeys,

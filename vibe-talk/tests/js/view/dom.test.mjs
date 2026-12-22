@@ -501,7 +501,6 @@ test("`#624 voice-page-modularity`: the keyboard dispatch runs the first binding
   const inSide = { in: side };
   const slider = { own: true };
   let mod = "Cmd";
-  let main = true;
   const bind = (name, chords, extra = {}) => ({ chords, run: () => { log.push(name); return extra.takes ?? true; }, ...extra });
   const keymap = [
     { chords: [{ key: "?" }] },
@@ -522,7 +521,6 @@ test("`#624 voice-page-modularity`: the keyboard dispatch runs the first binding
     keysInUse: () => log.push("keys"),
     modKeyName: () => mod,
     activeElement: () => field,
-    onMain: () => main,
     paneFor: (target) => (target && target.in) || null,
     paneColumn: (pane) => pane.pane,
     mainColumn: () => "main",
@@ -550,9 +548,9 @@ test("`#624 voice-page-modularity`: the keyboard dispatch runs the first binding
   single = true;
   assert.deepStrictEqual(press({ key: "j", target: slider }), ["keys", "in main", "scroll j", "prevented 0"], "a single key fired on an element that keeps its own keys");
   assert.deepStrictEqual(press({ key: "x", target: field }), ["keys", "in main", "in field", "prevented 1"], "a binding marked inField did not fire in a field");
-  main = false;
-  assert.deepStrictEqual(press({ key: "f", target: inSide }), ["keys", "in main", "filter", "prevented 1"], "off the main screen a key went to a list's column");
-  main = true;
+  // `#3359`: the screen is no part of dispatch. `paneFor` judges the layout, so a chord
+  // under Settings runs in the column closing Settings will show rather than the left one.
+  assert.deepStrictEqual(press({ key: "f", target: inSide }), ["keys", "in side", "filter", "prevented 1"], "a key didn't run in the column paneFor chose");
   assert.deepStrictEqual(press({ key: "k", ctrlKey: true, target: field }), ["keys", "prevented 0"], "a Mac field's own Ctrl edit was taken");
   assert.equal(keys.macFieldEditKey({ key: "л", code: "KeyK", ctrlKey: true }, field), true, "a Mac field's Ctrl edit was not read by place on a layout for another script");
   assert.deepStrictEqual([keys.macFieldEditKey({ key: "k", ctrlKey: true }, {}), keys.macFieldEditKey({ key: "k", ctrlKey: true, metaKey: true }, field),
@@ -2040,7 +2038,8 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
   const transcript = node("transcript", page);
   const leftArea = node("scroll-area", page);
   const sideColumn = node("side-column", page);
-  const ids = { "side-thread-card": header, transcript, "scroll-area": leftArea, "side-column": sideColumn };
+  const sideTools = node("side-tools", page);
+  const ids = { "side-thread-card": header, transcript, "scroll-area": leftArea, "side-column": sideColumn, "side-tools": sideTools };
   const state = { screen: "main", view: "discord", lost: false, last: channel, menu: false, moved: true, drawn: true, marks: new Map(), side: false,
     inView: new Set(["1", "2", "s"]), drawnRow: null, visible: null, threadList: false, transcripts: false, sideUp: true };
   const selection = createPointerSelection({
@@ -2053,6 +2052,14 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     focusLost: () => state.lost,
     keyPanes: () => [channel, side],
     paneFor: (held) => [channel, side].find((pane) => held && pane.scroller() === held.paneScroller) || null,
+    // As `paneOf` reads the page: a scroller, or the heading and chips outside the right one.
+    paneOf: (held) => {
+      for (let at = held; at; at = at.parentNode) {
+        if (at === channel.scroller()) return channel;
+        if (at === side.scroller() || at === header || at === sideTools) return side;
+      }
+      return null;
+    },
     channelPane: () => channel,
     sidePane: () => side,
     lastPane: () => state.last,
@@ -2130,7 +2137,24 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     assert.deepStrictEqual(run(() => selection.onPointerMove({ target: one })), ["mouse"], "a move off the main screen selected");
     state.screen = "main";
     // A press says the pointer's kind, and one in a list or the transcript is the reader acting there.
-    assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "mouse", target: sideRow })), ["mouse", "pointer act side", "in side", "acted"]);
+    assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "mouse", target: sideRow })), ["mouse", "last side", "draw", "pointer act side", "in side", "acted"],
+      "a press in a column didn't claim it");
+    // `#3359`: the heading and the chips claim their column on a press and on the focus
+    // alike, and nowhere claims nothing. The screen still gates the focus: Settings'
+    // controls stand in no column, whatever they bubble through.
+    state.last = channel;
+    assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "mouse", target: header })), ["mouse", "last side", "draw"],
+      "a press on the right heading didn't claim its column");
+    state.last = channel;
+    assert.deepStrictEqual(run(() => selection.onColumnFocus({ target: node("chip", sideTools) })), ["last side", "draw"],
+      "the focus on a chip didn't claim its column");
+    assert.deepStrictEqual([run(() => selection.onColumnFocus({ target: sideTools })), run(() => selection.onColumnFocus({ target: page })), run(() => selection.onColumnFocus(null))],
+      [[], [], []], "the same column was claimed again, or nowhere claimed one");
+    state.screen = "settings";
+    state.last = channel;
+    assert.deepStrictEqual(run(() => selection.onColumnFocus({ target: header })), [], "the focus off the main screen claimed a column");
+    state.screen = "main";
+    state.last = channel;
     state.view = "voice";
     assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "pen", target: node("line", transcript) })), ["touch", "in main", "acted"]);
     assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "", target: node("line", transcript) })), ["in main", "acted"]);
@@ -2263,26 +2287,28 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
   const side = paneOf("side", [rowAt("t", 100, 200, { "data-card": "" }), rowAt("t", 200, 300), rowAt("u", 300, 400)]);
   const reply = paneOf("reply", []);
   const heading = element("side-heading", {}, { parentNode: page });
+  const sideTools = element("side-tools", {}, { parentNode: page });
+  const scrollTools = element("scroll-tools", {}, { parentNode: page });
   const compose = element("reply-compose", {}, { parentNode: page });
   const screenEl = element("screen-settings");
   const [one, two, three, four] = channel.state.list.children;
   const [card, root, other] = side.state.list.children;
-  const state = { last: channel, threadList: false, transcripts: false, sideUp: true, docked: false, screen: "main", lost: false };
+  const state = { last: channel, threadList: false, transcripts: false, sideUp: true, docked: false, screen: "main", view: "discord", lost: false };
   const selection = createKeySelection({
     keyPanes: () => [channel, side],
     channelPane: () => channel,
     sidePane: () => side,
     lastPane: () => state.last,
     takeLastPane: (pane) => { state.last = pane; log.push(`last ${pane.name}`); },
-    threadListOnScreen: () => state.threadList,
-    threadListInSight: () => state.threadList && !state.transcripts,
+    threadListLayout: () => state.threadList,
     sideColumnUp: () => state.sideUp,
+    view: () => state.view,
     transcriptsOpen: () => state.transcripts,
     replyDocked: () => state.docked,
     replyPane: () => reply,
     screen: () => state.screen,
     byId: (id) => (id === "screen-settings" ? screenEl : null),
-    leftById: (id) => ({ "side-heading": heading, "reply-compose": compose })[id],
+    leftById: (id) => ({ "side-heading": heading, "side-tools": sideTools, "scroll-tools": scrollTools, "reply-compose": compose })[id],
     rowShown: (row) => !row.hidden,
     idsOf: (row) => (row.hasAttribute("data-card") ? [] : [row.getAttribute("data-id")]),
     shownRowFor: (row) => (row.getAttribute("data-read-run") === "member" ? three : row),
@@ -2302,6 +2328,11 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
     // Which list a key is for.
     const inChannel = element("text", {}, { parentNode: two });
     assert.deepStrictEqual([selection.paneFor(inChannel), selection.paneFor(root), selection.paneFor(element("x", {}, { parentNode: heading }))], [channel, side, side]);
+    // `paneOf` is stricter: what a column is made of, and nothing for nowhere.
+    assert.deepStrictEqual(
+      [selection.paneOf(element("chip", {}, { parentNode: sideTools })), selection.paneOf(element("chip", {}, { parentNode: scrollTools })),
+        selection.paneOf(heading), selection.paneOf(page), selection.paneOf(null)],
+      [side, channel, side, null, null], "a chip or the heading wasn't its column's, or nowhere was a column");
     state.threadList = true;
     state.last = side;
     assert.equal(selection.paneFor(inChannel), side, "behind the thread list a key in the left column did not go to the pane used last");
@@ -2319,11 +2350,39 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
       [channel, channel, channel, channel, channel.scroller()],
       "a key reached cards Transcripts covers, or the scroll keys didn't land on the view in sight");
     state.docked = false;
-    // Two columns beside a day: the right column keeps a key from itself, while
-    // one from the body — where opening the day leaves the focus — is the day's.
+    // Two columns beside a day: a key from nowhere is the column used last, each way
+    // round. Opening the day claimed the left one, so the body is the day's then; a
+    // reader who has since used the right thread keeps it from the body too, where
+    // Transcripts used to claim every such key for itself.
     state.threadList = false;
-    assert.deepStrictEqual([selection.paneFor(root), selection.paneFor(page)], [side, channel],
-      "PgUp from the body went to the thread beside the day, or the right column lost its own keys");
+    state.last = channel;
+    assert.deepStrictEqual([selection.paneFor(root), selection.paneFor(page), selection.activePane()], [side, channel, channel],
+      "the day the reader last used didn't keep a key from the body");
+    state.last = side;
+    assert.deepStrictEqual([selection.paneFor(page), selection.paneFor(null), selection.visibleScroller(page), selection.activePane()],
+      [side, side, side.scroller(), side], "Transcripts took a key from nowhere away from the right thread used last");
+    // Off the main screen no list stands, and the layout is what's left to judge by:
+    // Settings over a plain list the reader hadn't touched dispatches in the cards'
+    // column, over the covered list in the view's, and over two columns in whichever
+    // column was used last. Behind the call's view the list covers nothing.
+    state.screen = "settings";
+    const sideList = side.state.list;
+    side.state.list = null;
+    assert.equal(selection.paneFor(page), side, "Settings over two columns forgot the column used last");
+    state.last = channel;
+    state.transcripts = false;
+    state.threadList = true;
+    assert.equal(selection.paneFor(page), side, "Settings over a plain list ran in the left column behind it");
+    state.transcripts = true;
+    assert.equal(selection.paneFor(page), channel, "Settings over covered cards ran in their column");
+    state.transcripts = false;
+    state.view = "voice";
+    assert.equal(selection.paneFor(page), null, "the call's view kept a channel pane for a key from nowhere");
+    state.view = "discord";
+    state.screen = "main";
+    side.state.list = sideList;
+    state.transcripts = true;
+    state.last = side;
     state.threadList = true;
     channel.state.list = channelList;
     state.transcripts = false;
@@ -2693,13 +2752,14 @@ test("`#624 voice-page-modularity`: the keys' and the selection's listeners moun
       keyPanes: () => panes,
       noteClickedRow: (pane, node) => log.push(`click ${pane.name} ${node}`),
       onPaneFocus: (pane, event) => log.push(`focus ${pane.name} ${event.target}`),
+      onColumnFocus: (event) => log.push(`column focus ${event.target}`),
       onPointerMove: () => log.push("pointer move"),
       onPointerDown: () => log.push("pointer down"),
       mountKeyTooltip: () => { log.push("mount tooltip"); return { unmount: () => log.push("unmount tooltip") }; },
     });
     assert.deepStrictEqual(log, ["listen document keydown", "listen window keydown capture", "listen document beforecopy", "listen document copy",
       "restore single keys", "say the keys", "listen single-keys change", "listen channel-scroll click", "listen channel-scroll focusin",
-      "listen side-scroll click", "listen side-scroll focusin", "listen document pointermove", "listen document pointerdown", "mount tooltip"],
+      "listen side-scroll click", "listen side-scroll focusin", "listen document focusin", "listen document pointermove", "listen document pointerdown", "mount tooltip"],
       "the listeners were not mounted in the page's order, or the keys were said before the switch was restored");
     log.length = 0;
     fire(doc, "keydown", { key: "j" });
@@ -2711,10 +2771,11 @@ test("`#624 voice-page-modularity`: the keys' and the selection's listeners moun
     fire(panes[1].area, "click", { target: "row" });
     fire(panes[0].area, "focusin", { target: "button" });
     fire(panes[0].area, "click", null);
+    fire(doc, "focusin", { target: "chip" });
     fire(doc, "pointermove");
     fire(doc, "pointerdown");
     assert.deepStrictEqual(log, ["page key j", "everywhere key /", "before copy", "copy", "single keys true", "click side row", "focus channel button",
-      "click channel null", "pointer move", "pointer down"]);
+      "click channel null", "column focus chip", "pointer move", "pointer down"]);
     mounted.unmount();
     assert.deepStrictEqual([doc, win, box, panes[0].area, panes[1].area].map((one) => one.listeners.length), [0, 0, 0, 0, 0], "a listener was left mounted");
     assert.equal(log.at(-1), "unmount tooltip", "the tooltip was left mounted");

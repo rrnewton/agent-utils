@@ -46,9 +46,11 @@ export interface KeyDispatchDependencies<Target, Pane, Column> {
   modKeyName(): string;
   /** The element holding the focus, for a key with no target. */
   activeElement(): Target;
-  /** Whether the main screen is up, where the lists stand in columns. */
-  onMain(): boolean;
-  /** The list's pane `target` is in, or null. */
+  /**
+   * The pane a key on `target` is for (`paneFor`, `#3359`): the column it stands in, else
+   * the one used last that the keys can reach, judged by the layout rather than the
+   * screen, so a key under Settings already knows which column closing it will show.
+   */
   paneFor(target: Target): Pane | null;
   /** The column of `pane`. */
   paneColumn(pane: Pane): Column;
@@ -125,11 +127,18 @@ export function createKeyDispatch<Target, Pane, Column>(deps: KeyDispatchDepende
   const targetOf = (event: DispatchedKey): Target => (event.target || deps.activeElement()) as Target;
 
   /**
-   * `#229 desktop-two-column`. In the column of the list the key is for: the one the focus is in, else
-   * the one the keys moved last.
+   * `#229 desktop-two-column`. In the column of the list the key is for: the one the focus
+   * is in, else the one the reader used last that the keys can reach. The one dispatch
+   * every key goes through, off the main screen too (`#3359`): Settings used to drop the
+   * question and run in the left column, so Ctrl+/ over a plain thread list asked the
+   * covered left channel whether anything was in sight, heard no, and stayed in Settings
+   * — and over a right thread beside Transcripts it asked Transcripts the same. Acts that
+   * are the page's or the left bar's already come back to the left column themselves, and
+   * the rest ask the screen, so knowing the column under Settings changes only the keys
+   * that were judging the wrong one.
    */
   function inColumnOf(target: Target, act: () => void): void {
-    const pane = deps.onMain() ? deps.paneFor(target) : null;
+    const pane = deps.paneFor(target);
     deps.inColumn(pane ? deps.paneColumn(pane) : deps.mainColumn(), act);
   }
 
