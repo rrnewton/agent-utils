@@ -3807,6 +3807,18 @@ test("documents reader highlight: terms are marked and the first mark is returne
     highlightSearchTerms(doc, [" fused "]);
     assert.deepEqual(other.childNodes.filter((kid) => kid.tagName === "MARK").map((kid) => kid.textContent),
       ["fused"], "the reader marked a refused or a longer word");
+    // Inline markup doesn't invent a boundary: re**fused** is one word.
+    const split = mkEl("p");
+    split.appendChild(mkText("re"));
+    const bold = mkEl("strong");
+    bold.appendChild(mkText("fused"));
+    split.appendChild(bold);
+    split.appendChild(mkText(", then fused"));
+    const splitDoc = mkEl("div");
+    splitDoc.appendChild(split);
+    highlightSearchTerms(splitDoc, [" fused"]);
+    assert.equal(bold.childNodes.filter((kid) => kid.tagName === "MARK").length, 0,
+      "a text node's edge counted as a word boundary");
   } finally {
     globalThis.document = savedDocument;
   }

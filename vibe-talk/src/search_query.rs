@@ -79,8 +79,8 @@
 //! - A word or phrase matches when its folded text is a substring of the folded haystack: the
 //!   author's display name, the text the message draws, and every link address, one a line. A
 //!   side that carried a space (`#3364`) must also sit on a word boundary there: the edge of the
-//!   haystack, or a neighbour that isn't alphanumeric, read directly off the folded text (the
-//!   language has no regular expressions). Punctuation counts, a digit or an accented letter
+//!   haystack, or a neighbour that isn't alphanumeric, read directly off the folded text (a typed
+//!   term never becomes a regular expression). Punctuation counts, a digit or an accented letter
 //!   doesn't, and `_` isn't alphanumeric, as [`word_aligned`] already has it.
 //! - `from:x` matches when `x` is the author's id exactly, or its folded form is a substring of the
 //!   author's folded display name.
@@ -418,12 +418,19 @@ pub fn term_ranges(text: &str, marked: &str) -> Vec<(usize, usize)> {
     term_ranges_of(text, marked.trim_matches(' '), before, after)
 }
 
+/// The first occurrence of a term written as [`Term::marked`] writes it, for a snippet
+/// that only needs to know where to centre.
+#[must_use]
+pub fn term_first_range(text: &str, marked: &str) -> Option<(usize, usize)> {
+    let before = marked.starts_with(' ');
+    let after = marked.len() > 1 && marked.ends_with(' ');
+    term_range_from(text, marked.trim_matches(' '), before, after, 0)
+}
+
 /// Whether a term written as [`Term::marked`] writes it occurs in `text`.
 #[must_use]
 pub fn term_matches(text: &str, marked: &str) -> bool {
-    let before = marked.starts_with(' ');
-    let after = marked.len() > 1 && marked.ends_with(' ');
-    term_range_from(text, marked.trim_matches(' '), before, after, 0).is_some()
+    term_first_range(text, marked).is_some()
 }
 
 fn term_ranges_of(text: &str, term: &str, before: bool, after: bool) -> Vec<(usize, usize)> {
