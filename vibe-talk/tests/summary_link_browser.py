@@ -19,8 +19,9 @@ the jump, Back — is the shipped page and router. Condition waits only.
 At phone 412 and desktop 1280, light and dark, the walk asserts: the view
 stays All and Discuss stays open with its scroll kept, the target is on
 screen with the "Linked message" bubble; Back after the stay-jump returns
-to the previous position in All; an explicit thread open (the root's thread
-badge) drills in and Back returns; a not-found link shows the persistent
+to the previous position in All; an explicit thread open (the root's badge,
+with Discuss docked beside the list where its overlay covers it) drills in
+and Back returns; a not-found link shows the persistent
 reason; a stale link shows the Reload offer. A message-body link and a
 thread short-ref injected into one row also land with the bubble or drill
 explicitly, never silently.
@@ -874,21 +875,79 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
     # Explicit thread open (the root's badge) drills in; Back returns to All.
     # The edge threads the rows, so reload before looking for its badge:
     # a live refresh from the real server carries no membership.
+    #
+    # The reload also restores Discuss open, and on a desk it restores it as
+    # the floating overlay: a long summary stands it at its height cap over
+    # the right of the list, where the rows keep their controls, so the
+    # badge is under the panel at every scroll position and no amount of
+    # scrolling into view uncovers it (on a phone the half sheet is a row
+    # of the grid and the list ends at its top edge, which is why the phone
+    # walk never saw this). A reader docks the panel beside the list
+    # (`#1354`) or closes it; the walk docks it, because Discuss staying
+    # open across the drill-in and Back is part of what this step asserts.
+    # Which of those stands is read off the page rather than off the
+    # viewport: the badge's own centre is hit-tested, the panel is docked
+    # only where it is what covers that centre, and the click itself is
+    # retried in short trials (`click_when_clear`'s pattern), because a
+    # read landing late can move the row between the probe and the press.
+    # The hang backstop is the only clock, and failing it names the state.
     page.reload(wait_until="load")
-    page.wait_for_selector("#discord-log li[data-id]", state="visible", timeout=20_000)
-    page.evaluate(f"""() => {{
-      const row = [...document.querySelectorAll('#discord-log li')]
-        .find(r => (r.getAttribute('data-ids') || '').split(' ').includes("{ids['root_msg']}"));
-      row.scrollIntoView({{block: 'center'}});
-    }}""")
-    page.wait_for_function(
-        "() => [...document.querySelectorAll('#discord-log li')]"
-        f".find(r => (r.getAttribute('data-ids') || '').split(' ').includes('{ids['root_msg']}'))"
-        "?.getBoundingClientRect().top > 0", timeout=20_000)
-    page.wait_for_selector("#discord-log li .thread-badge", timeout=20_000)
+    page.wait_for_selector("#discord-log li[data-id]", state="visible",
+                           timeout=browser_waits.HANG_BACKSTOP_MS)
+    page.wait_for_selector("#discuss-panel", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
+    # The summary drawn whole before the badge is priced: an empty panel is
+    # shorter than the one a reader faces, and it takes its standing height
+    # only when the answer lands in it.
+    page.wait_for_function("() => document.querySelectorAll('#discuss-answer a').length === 5",
+                           timeout=browser_waits.HANG_BACKSTOP_MS)
+    page.wait_for_selector("#discord-log li .thread-badge", timeout=browser_waits.HANG_BACKSTOP_MS)
     badge = page.locator("#discord-log li .thread-badge")
     check(badge.count() > 0, f"{label}: root row has no thread badge to open explicitly")
-    badge.first.click()
+    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+    badge_probe = f"""() => {{
+      const row = [...document.querySelectorAll('#discord-log li')]
+        .find(r => (r.getAttribute('data-ids') || '').split(' ').includes("{ids['root_msg']}"));
+      const badge = document.querySelector('#discord-log li .thread-badge');
+      const panel = document.getElementById('discuss-panel');
+      const dock = document.getElementById('discuss-dock-toggle');
+      if (!row || !badge || !panel) return {{clear: false, underPanel: false, dockDrawn: false,
+        mode: panel ? panel.getAttribute('data-mode') : null, missing: {{row: !row, badge: !badge}}}};
+      row.scrollIntoView({{block: 'center'}});
+      const r = badge.getBoundingClientRect();
+      const a = document.getElementById('scroll-area').getBoundingClientRect();
+      const p = panel.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return {{
+        clear: r.width > 0 && r.height > 0 && r.top >= a.top && r.bottom <= a.bottom
+          && (hit === badge || badge.contains(hit)),
+        underPanel: Boolean(hit && panel.contains(hit)),
+        dockDrawn: Boolean(dock && dock.getClientRects().length > 0),
+        mode: panel.getAttribute('data-mode'),
+        badge: [r.left, r.top, r.width, r.height], panel: [p.left, p.top, p.width, p.height],
+        list: [a.left, a.top, a.width, a.height],
+        hit: hit ? (hit.id ? '#' + hit.id : hit.tagName + '.' + String(hit.className).slice(0, 40)) : null,
+      }};
+    }}"""
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+    while True:
+        standing = page.evaluate(badge_probe)
+        if standing["clear"]:
+            try:
+                badge.first.click(timeout=2_000)
+                break
+            except PlaywrightTimeoutError:
+                pass  # the row moved under the press; place it and price it again
+        elif standing["underPanel"] and standing["dockDrawn"] and standing["mode"] != "docked":
+            page.click("#discuss-dock-toggle")
+            page.wait_for_function(
+                "() => document.getElementById('screen-main').dataset.discuss === 'docked'",
+                timeout=browser_waits.HANG_BACKSTOP_MS)
+            continue
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"{label}: the thread badge never stood clear to press"
+                                 f" with Discuss open: {standing}")
+        page.wait_for_timeout(50)
     page.wait_for_selector("#thread-heading", state="visible", timeout=20_000)
     page.go_back()
     page.wait_for_function(
