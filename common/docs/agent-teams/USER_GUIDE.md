@@ -59,6 +59,64 @@ directory sits under a config tree.
 
 ## Commands
 
+### Help, `--json`, and where flags stand
+
+One command table drives the top-level help, each command's help, the
+subcommand lists in usage errors, and how each command answers `--json`, so
+the help can't drift from the parser again (#3358 agent-teams-cli-slice1).
+`agent-teams help` groups every command by job, including the ones routes and
+bridges run, and `agent-teams help send` (or `agent-teams send --help`) gives
+that command's flags, its JSON form, and the exit codes it returns. An
+unknown topic is a usage error naming what does exist. Nothing moved and
+nothing was renamed: tiering the protocol under `adv` is a later slice, with
+aliases of its own.
+
+The global options (`--teams`, `--routes`, `--state-dir`, `--json`) stand
+before or after the command, because that's how callers spell them -- the
+deliverer generates `drain-one ... --state-dir DIR`, and almost everything
+else puts `--json` last. A value is never taken from the line, though:
+`--text --json` is a message whose text is `--json`, everything after init's
+`--argv` belongs to the deliverer command (its flags can't grant a sender
+or pick a registry, and a registry declaration keeps the command), and `--help` and `--version` work
+in command position only, so neither can swallow a send. There's no project
+to discover and no `-C`, since the configuration is this host's and is found
+the same way from any directory.
+
+Under `--json`, stdout is one document and nothing else. A failure is one
+`agent-teams-error/v1` document with the same message still on stderr and the
+exit code unchanged, and it carries no message `id` or `state`, because a
+refusal that queued nothing must not read as custody to a caller that reads
+those fields. Documents that existed keep their fields -- `outbox`,
+`relay teams` and `relay quarantine list` are still bare arrays -- while
+`retract`, `pump` and `relay confirm`, which advertised the flag and ignored
+it, answer documents now, as do `seen`, `prune`, `resolve`, `init`, `join`,
+`link status|up|down`, and the relay mutations. A same-key retry answers JSON
+with `"retry": true` and the retry phrase in the document, and a refused or
+re-keyed `relay trust-key` stays one document instead of prose. `probe`,
+`import`, `receipt`, `fence`, `accept` and `relay-in` were always JSON and
+haven't changed. What refuses the flag by name, before doing anything, is the
+output that isn't ours to reshape: the guides and help, `body` (byte-exact),
+`hook` (prompt text), `serve` (the wire format), `drain-one`, `ssh enroll`
+(an authorized_keys line), `link run`, `relay setup`, and
+`relay announce --print`.
+
+One list of value-taking flags serves the whole tool, so a flag another
+command owns can still swallow the token after it: `status tm-x --text
+--json` answers in text, because `--text` took `--json` as its value
+whether or not `status` has a `--text`. That's the cost of unknown flags
+staying accepted, and a per-command table isn't this slice's to build.
+`--help` stands immediately after the command or a known subcommand,
+however the command spells that subcommand -- `accepts FLEET add-kind
+--help`, `relay quarantine list --help` and `relay --team T status
+--help` all print help -- while a `--help` after an argument belongs to
+the command.
+
+Unknown flags still aren't refused, extra positionals are still ignored, and
+documented-but-ignored flags (`accept --team`, `serve --stdio`,
+`relay setup --repo-url`) stay accepted, because operators copy help text and
+enrolled lines on other hosts carry spellings this host can't rewrite.
+`body` remains the one strict parser.
+
 ### Read-only model
 
 - `show [FLEET] [--json]` — teams, hosts, routes, and freshness (`stale?`
@@ -67,7 +125,7 @@ directory sits under a config tree.
   entries have a live declaration and coordinator, that route names exist,
   and that a spoke has a route to the first hub (`no-hub-link`). Exit 0 when
   every selected entry has at least one verified contact.
-- `probe [--json]` — what this host's own tools say: declarations,
+- `probe` — what this host's own tools say, as JSON with or without `--json`: declarations,
   coordinator liveness, findings. Peers run it through routes; it never
   reads another host's panes.
 - `import --coordinators-file FILE --team NAME` — converts a per-host
@@ -82,7 +140,7 @@ directory sits under a config tree.
 - `join FLEET --registry R [--accepts-from SENDER]...` — one-step team
   setup on this host: writes the declaration like `init`, then adds this
   host's entry to teams.json when it is not there yet.
-- `relay setup|status|announce|teams|confirm|ban|alarms` and `relay-in` —
+- `relay setup|status|announce|teams|confirm|trust-key|keys|keygen|untrust-key|reset-sig-v2|ban|unban|alarms|quarantine|possibly` and `relay-in` —
   the chat relay: onboarding, discovery, stranger alarms, and the bridge's
   inbound hand-off (see "Chat relay" below). A **team** is one host's
   agents under one coordinator; a **fleet** is all the teams across
@@ -687,9 +745,28 @@ States include `claimed`, `accepted`, `typing`/`presented`, `delivered`,
 
 ## Exit status
 
-`send`, `pump` and `status`: 0 delivered; 75 not settled; 76 uncertain; 65
-terminal and undelivered; 2 usage or configuration. `send` and `reply` also
-exit 77 for backpressure, when nothing was queued. `check`: 0 or 1.
+Message commands carry the message's state, through one mapping: 0 delivered
+or journaled; 75 not settled (accepted, deferred, awaiting-pull, in-custody,
+claimed, typing, presented, undeliverable, and any state the build doesn't
+recognize); 76 uncertain (ambiguous, ambiguous-expired, possibly_submitted,
+lost, failed, stranded); 65 terminal and undelivered (expired, superseded,
+retracted, refused, fenced, journaled-halted); 2 usage or configuration.
+`send` and `reply` also exit 77 for backpressure, when nothing was queued,
+and 65 for a key conflict or a repeat under a derived key. `pump` returns
+the numeric maximum of the entries it walked, so 76 masks 75 masks 65, and it stays at 0 where
+nothing was walked -- everything skipped, or another pump holding the
+lock. Checks and lookups use 1 for
+problems found or nothing there (`check`, topology conflicts, `seen`,
+`link up`, a refused `relay confirm` or `trust-key`, an absent key or
+quarantine ID), while the protocol commands answer 0 for every protocol
+answer, refusals included -- `receipt` excepted, since its whole job is the
+state code.
+
+One asymmetry is pinned rather than quietly aligned: an ID nothing knows is
+76 in text `status`, which is the honest answer, and 75 in `status --json`
+and `receipt`, because those map the state name `unknown` through the table
+above. `agent-teams help <command>` spells out the codes that command
+returns, since they aren't the same set twice.
 
 ## The team tag
 

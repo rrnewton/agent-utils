@@ -1,4 +1,9 @@
-//! Command-line entry point: argument parsing, help, and dispatch.
+//! Command-line entry point: argument parsing, help, and dispatch. One
+//! command table drives the top-level help, per-command help, the
+//! subcommand lists in usage errors, and how each command answers
+//! `--json`, because the hand-written help beside the parser is how
+//! five relay commands went undocumented and three commands
+//! advertised a `--json` they ignored (#3358 agent-teams-cli-slice1).
 
 use crate::deliver::deliverer_for_envelope;
 use crate::envelope::{build_envelope, derived_key, message_id_with_agents, team_tag};
@@ -28,7 +33,172 @@ use std::path::{Path, PathBuf};
 const QUICKSTART: &str = include_str!("embedded_quickstart.md");
 const USERGUIDE: &str = include_str!("embedded_userguide.md");
 
-const HELP: &str = "\
+/// Which job a command belongs to, which is what groups the top-level
+/// help. Everything still lives at the top level: grouping says which
+/// commands are yours without moving any of them, and tiering the
+/// protocol under `adv` is a later slice with aliases of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Message,
+    Look,
+    Setup,
+    Relay,
+    Repair,
+    Protocol,
+    Learn,
+}
+
+/// How a command answers `--json`, wherever the flag stands. The flag
+/// has always been accepted after the command (and leading, which one
+/// command-line reader documents), so this slice keeps both positions
+/// and gives the flag an answer everywhere instead of moving it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JsonClass {
+    /// One JSON document on stdout, whether it always printed one or a
+    /// text answer grew a document beside it. A failure is the one
+    /// `agent-teams-error/v1` document, unless the command already
+    /// printed its own document and carries the verdict in its exit
+    /// code, the way `check` and a refused `relay trust-key` do.
+    Answers,
+    /// No JSON form exists, for the stated reason: the output is a
+    /// document, another system's protocol, or bytes that must stay
+    /// exact. The flag refuses before the command does anything, so a
+    /// script can try it and read the answer instead of guessing.
+    Refuses(&'static str),
+    /// The command answers, but the named subcommands don't: a link
+    /// runner never returns, and relay setup prints a walkthrough for
+    /// a person. Each pair is the subcommand and its reason.
+    RefusesSome(&'static [(&'static str, &'static str)]),
+}
+
+/// A command's handler, carried by its table row so the dispatch
+/// can't disagree with the help about which commands exist.
+type Handler = fn(&Globals, &[String]) -> Result<i32, DataError>;
+
+/// One row of the command table. The table drives the top-level help,
+/// `help CMD`, `<command> --help`, the subcommand lists in usage
+/// errors, how each command answers `--json`, and the dispatch itself,
+/// because the hand-written help beside the parser is how five relay
+/// commands went undocumented and three commands advertised a
+/// `--json` they ignored. A row whose arm was never written doesn't
+/// compile: every row but `--version`, which the global scan answers
+/// before a command exists, names its handler.
+struct Command {
+    name: &'static str,
+    group: Group,
+    summary: &'static str,
+    subcommands: &'static [&'static str],
+    json: JsonClass,
+    help: &'static str,
+    run: Option<Handler>,
+}
+
+const fn row(
+    name: &'static str,
+    group: Group,
+    summary: &'static str,
+    subcommands: &'static [&'static str],
+    json: JsonClass,
+    help: &'static str,
+    run: Option<Handler>,
+) -> Command {
+    Command {
+        name,
+        group,
+        summary,
+        subcommands,
+        json,
+        help,
+        run,
+    }
+}
+
+const DOCUMENT: JsonClass = JsonClass::Refuses("it's a document, and prose is the answer");
+
+/// The message-state exit codes, spelled once so the commands that
+/// return them can't describe them differently. The mapping itself is
+/// `sender::exit_code_for`, and nothing here moves a code.
+const STATE_EXITS: &str = "\
+  0 delivered (or journaled) · 75 not settled (accepted, deferred,
+  awaiting-pull, in-custody, claimed, typing, presented, undeliverable,
+  and any state this build doesn't recognize) · 76 uncertain (ambiguous,
+  ambiguous-expired, possibly_submitted, lost, failed, stranded) ·
+  65 terminal and undelivered (expired, superseded, retracted, refused,
+  fenced, journaled-halted) · 2 usage or configuration";
+
+const COMMANDS: &[Command] = &[
+    row("send", Group::Message, "send a message to another team, exactly once", &[], JsonClass::Answers, SEND_HELP, Some(cmd_send)),
+    row("reply", Group::Message, "answer a message this host received", &[], JsonClass::Answers, REPLY_HELP, Some(cmd_reply)),
+    row("retract", Group::Message, "tombstone a local message that hasn't been typed", &[], JsonClass::Answers, RETRACT_HELP, Some(cmd_retract)),
+    row("status", Group::Message, "one message, from the outbox and the recipient", &[], JsonClass::Answers, STATUS_HELP, Some(cmd_status)),
+    row("body", Group::Message, "the stored body of a message, byte-exact", &[], JsonClass::Refuses("the body is byte-exact, and wrapping it in JSON would make stdout something other than what was sent; --out FILE writes the bytes to a file instead"), BODY_HELP, Some(cmd_body)),
+    row("outbox", Group::Message, "list this host's outbox", &[], JsonClass::Answers, OUTBOX_HELP, Some(cmd_outbox)),
+    row("pump", Group::Message, "retry deferred and ambiguous messages", &[], JsonClass::Answers, PUMP_HELP, Some(cmd_pump)),
+    row("seen", Group::Message, "has this host's ledger got a message?", &[], JsonClass::Answers, SEEN_HELP, Some(cmd_seen)),
+    row("show", Group::Look, "teams, hosts, routes and freshness", &[], JsonClass::Answers, SHOW_HELP, Some(cmd_show)),
+    row("coordinators", Group::Look, "who coordinates what here, plus the remote teams", &[], JsonClass::Answers, COORDINATORS_HELP, Some(cmd_coordinators)),
+    row("check", Group::Look, "verify declarations, contacts and delivery targets", &[], JsonClass::Answers, CHECK_HELP, Some(cmd_check)),
+    row("accepts", Group::Look, "this host's accepts_from rules for a fleet, or amend one sender", &["add-kind", "remove-kind"], JsonClass::Answers, ACCEPTS_HELP, Some(cmd_accepts)),
+    row("probe", Group::Look, "what this host's own tools say, as JSON (for peers)", &[], JsonClass::Answers, PROBE_HELP, Some(cmd_probe)),
+    row("topology", Group::Look, "check: merge topology.d fragments, report conflicts", &["check"], JsonClass::Answers, TOPOLOGY_HELP, Some(cmd_topology)),
+    row("import", Group::Look, "convert a coordinators file; prints a proposal only", &[], JsonClass::Answers, IMPORT_HELP, Some(cmd_import)),
+    row("init", Group::Setup, "declare a team on this host", &[], JsonClass::Answers, INIT_HELP, Some(cmd_init)),
+    row("join", Group::Setup, "one-step setup: declaration plus the teams.json entry", &[], JsonClass::Answers, JOIN_HELP, Some(cmd_join)),
+    row("ssh", Group::Setup, "enroll: make a key and print the authorized_keys line", &["enroll"], JsonClass::Refuses("it prints an authorized_keys line for another system's file, with ssh-keygen's own chatter beside it"), SSH_HELP, Some(cmd_ssh)),
+    row("link", Group::Setup, "managed persistent ssh links: run, up, down, status", &["run", "up", "down", "status"], JsonClass::RefusesSome(&[("run", "the link runner pings until it's stopped, so there's no one answer to print; link status is the bounded read")]), LINK_HELP, Some(cmd_link)),
+    row("relay", Group::Relay, "the chat relay: status, keys, quarantine, alarms, strangers", &["setup", "status", "announce", "teams", "confirm", "trust-key", "keys", "untrust-key", "reset-sig-v2", "ban", "unban", "alarms", "keygen", "quarantine", "possibly"], JsonClass::RefusesSome(&[("setup", "it prints a walkthrough with config snippets for a person to follow, and it writes nothing a script could read back")]), RELAY_HELP, Some(cmd_relay)),
+    row("prune", Group::Repair, "drop terminal entries 30 days past not_after", &[], JsonClass::Answers, PRUNE_HELP, Some(cmd_prune)),
+    row("resolve", Group::Repair, "settle one ledger entry by hand, on the receiving host", &[], JsonClass::Answers, RESOLVE_HELP, Some(cmd_resolve)),
+    row("serve", Group::Protocol, "the route endpoint: banner, one frame, one answer", &[], JsonClass::Refuses("stdout is the route protocol itself -- a banner line, then one JSON answer -- and a flag can't reshape a wire format"), SERVE_HELP, Some(cmd_serve)),
+    row("accept", Group::Protocol, "claim an envelope in a ledger and deliver it once", &[], JsonClass::Answers, ACCEPT_HELP, Some(cmd_accept)),
+    row("receipt", Group::Protocol, "one ledger entry as JSON, reconciled first", &[], JsonClass::Answers, RECEIPT_HELP, Some(cmd_receipt)),
+    row("fence", Group::Protocol, "bar a message ID before it arrives", &[], JsonClass::Answers, FENCE_HELP, Some(cmd_fence)),
+    row("drain-one", Group::Protocol, "bounded delivery-on-arrival helper; prints nothing", &[], JsonClass::Refuses("it's a helper the deliverer spawns with stdout discarded, and it prints nothing to give a form to"), DRAIN_ONE_HELP, Some(cmd_drain_one)),
+    row("hook", Group::Protocol, "harness hook for the hook-inbox deliverer", &[], JsonClass::Refuses("stdout becomes prompt text for the harness that ran the hook, so it isn't ours to reshape"), HOOK_HELP, Some(cmd_hook)),
+    row("relay-in", Group::Protocol, "one admitted relay post on stdin, from a chat bridge", &[], JsonClass::Answers, RELAY_IN_HELP, Some(cmd_relay_in)),
+    row("quickstart", Group::Learn, "five minutes: two teams on one host, one message", &[], DOCUMENT, "agent-teams quickstart\n\n  Print the quickstart: set up two teams on one host, send one\n  message, and see what exactly-once buys you. Exit 0.\n", Some(cmd_quickstart)),
+    row("userguide", Group::Learn, "the full guide: routes, relay, exits, exactly-once", &[], DOCUMENT, "agent-teams userguide\n\n  Print the full user guide, including the files each command reads,\n  the route drivers, the chat relay, and the exactly-once rules.\n  Exit 0.\n", Some(cmd_userguide)),
+    row("help", Group::Learn, "this help, or one command's: help [CMD [SUBCOMMAND]]", &[], DOCUMENT, "agent-teams help [CMD [SUBCOMMAND]]\n\n  With no topic, the top-level help. With a command (and a\n  subcommand where one exists), that command's help -- the same text\n  `agent-teams CMD --help` prints. An unknown topic is a usage error\n  (exit 2) that names what does exist, rather than the full help\n  under a name that isn't a command.\n", Some(cmd_help)),
+    row("--version", Group::Learn, "version and build commit, or JSON under --json", &[], JsonClass::Answers, "agent-teams --version\n\n  The version and the build commit the stamp beside the binary\n  names. Either order with --json answers one\n  agent-teams-version/v1 document instead. --version works before\n  the command only, so a message whose text is --version is a\n  message. Exit 0.\n", None),
+];
+
+/// The table row for a name the dispatch accepts.
+fn command(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.name == name)
+}
+
+/// A command's subcommands as a usage error lists them, so an error
+/// can't name fewer verbs than the parser runs.
+fn subcommand_list(name: &str) -> String {
+    command(name)
+        .map(|c| c.subcommands.join(", "))
+        .unwrap_or_default()
+}
+
+/// Why `--json` refuses this call, when it does. Nothing has run yet,
+/// so a refused enroll makes no key and a refused body writes no file.
+fn json_refusal(cmd: &Command, args: &[String]) -> Option<String> {
+    let unsupported = |what: &str, why: &str| format!("{what} has no --json form: {why}");
+    match cmd.json {
+        JsonClass::Answers => None,
+        JsonClass::Refuses(why) => Some(unsupported(cmd.name, why)),
+        JsonClass::RefusesSome(some) => {
+            let sub = positional(args).into_iter().next()?;
+            some.iter()
+                .find(|(name, _)| *name == sub)
+                .map(|(name, why)| unsupported(&format!("{} {name}", cmd.name), why))
+        }
+    }
+}
+
+/// The top-level help, rendered from the table so a command can't exist
+/// without a row or keep a row after it stops existing. The prose
+/// around the rows stays hand-written, since the two things a new user
+/// needs first -- what a fleet is, and which commands aren't theirs --
+/// aren't in any single row.
+fn top_help() -> String {
+    let mut out = String::from(
+        "\
 agent-teams: message another team's coordinator, across hosts, exactly once
 
 A team is one host's agents under one coordinator. A fleet is all the
@@ -40,180 +210,763 @@ only), or a registered service may send; all of them are proved from the
 process ancestry, nearest registered agent first. Mail goes to the other
 team's coordinator, or to a current team speaker when it names one. Every
 route ends at the receiving host's own `agent-teams accept`, which claims
-the message ID in that team's ledger
-before handing it to a local deliverer, so retries and second routes cannot
-deliver twice. Command/flag names, teams.json keys, teams.d paths and
-JSON team fields keep their historical names.
+the message ID in that team's ledger before handing it to a local
+deliverer, so retries and second routes cannot deliver twice. Command and
+flag names, teams.json keys, teams.d paths and JSON team fields keep their
+historical names.
 
-USAGE
-  agent-teams [--teams FILE] [--routes DIR]... <command> ...
+Usage: agent-teams [--teams FILE] [--routes DIR]... [--state-dir DIR]
+                   <command> [args] [--json]
 
-READ-ONLY MODEL
-  show [FLEET] [--json]                 Teams, hosts, routes and freshness.
-  accepts FLEET [--json]                This host's accepts_from rules for FLEET.
-  accepts FLEET add-kind SENDER KIND... Add kinds to one sender (creating it
-                                       with only those kinds if absent); other
-                                       rules and declaration fields are kept.
-  accepts FLEET remove-kind SENDER KIND...
-                                       Remove kinds from one exact sender string only; a bare/scoped sibling may still accept.
-                                       KIND is info|request|hold|resume|reply.
-  check [FLEET[@HOST]]... [--strict] [--json]
-                                       Verify declarations, contacts and routes,
-                                       and flag unhealthy delivery targets
-                                       (pinned, missing, archived, not live,
-                                       child, wrong root) with their fixes.
-  probe [--json]                       What this host's own tools say (for peers).
-  topology check [--dir DIR] [--json]  Merge topology.d fragments, report conflicts.
-  import --coordinators-file FILE --team NAME [--json]
-                                       Convert a per-host coordinators file; prints only.
-  coordinators [--json]                Designated coordinators on this host, plus remote entries.
-  join FLEET --registry R [--accepts-from SENDER]...
-                                       One-step team setup: declaration plus teams.json entry.
-
-MESSAGING
-  init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
-      [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
-      [--accepts-from SENDER]... [--accepts-relay-from HUB]...
-      [--relay ROUTE:CHANNEL:SENDER=FLEET[@HOST][,SENDER=FLEET[@HOST]...]]...
-                                       --accepts-from SENDER (init and join) is
-                                       fleet, fleet@host or service:NAME[@host];
-                                       a bare fleet means that fleet on any host.
-  send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
-      [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
-      [--kind info|request|hold|resume] [--private] [--from-service NAME]
-      [--from-team FLEET] [--to-agent NAME] [--queue-anyway] [--json]
-                                       --to-agent NAME addresses one agent at
-                                       the destination; the receiver delivers
-                                       to that person only when they are a
-                                       current team speaker, and otherwise to
-                                       the coordinator with a warning line.
-                                       Example: agent-teams send sim
-                                       --to-agent lt --text 'Can sim land?'
-                                       The sender team's declaration may allow-list
-                                       destinations (may_send_to: fleet or fleet@host);
-                                       refused destinations name the allowed front door.
-                                       Backpressure exit 77 queues nothing when
-                                       the destination already has 3 unsettled
-                                       outbox messages or one over 15 minutes old;
-                                       --queue-anyway overrides it. A same-key
-                                       retry is answered before this check.
-  reply ID (--file FILE | --text TEXT) [--key KEY] [--to-agent NAME]
-      [--queue-anyway] [--json]
-                                       Answers the sender's team, and the team
-                                       speaker who sent the original when one
-                                       did; --to-agent only overrules that.
-  retract ID [--json]                  Tombstones the recorded recipient queue.
-  status ID [--json]                   One message, from the outbox and receipts;
-                                       delivery_outcome is pending, delivered,
-                                       possibly_submitted or failed.
-  body ID [--team FLEET] [--out FILE] [--force]
-                                       The stored body of ID, byte-exact: printed
-                                       exactly as sent (never the rendered,
-                                       escaped form), verified against the
-                                       stored body_sha256 first. --out writes
-                                       FILE with mode 0600 and refuses to
-                                       overwrite it unless --force is given.
-                                       Refuses by name when no stored body
-                                       remains or its hash does not match.
-  outbox [--json]                      List the outbox.
-  pump [--retry-refused] [--deferred] [--json]
-                                       Retry deferred and ambiguous messages;
-                                       --deferred retries only deferred ones.
-  seen ID                              Has this host's ledger delivered ID?
-  prune [FLEET]                         Drop terminal entries 30 days past not_after.
-  resolve ID (--fence | --mark-delivered)   Human only, on the receiving host.
-  hook [--team FLEET]                   Harness hook for the hook-inbox deliverer.
-
-RECEIVING HOST (run by routes, not by hand)
-  serve --stdio --peer HOST [--peer-auth key|asserted]
-                                       Protocol endpoint. Only the
-                                       forced command `ssh enroll` prints
-                                       passes --peer-auth key, and only an
-                                       authenticated peer may carry the one
-                                       hub hop a relayed envelope claims;
-                                       routes never pass it, so their peer
-                                       stays asserted.
-  accept --protocol 1 [--team T] (--envelope - | --envelope-base64 B)
-  receipt ID [--team T]                Pure read of the ledger.
-  fence ID --team T --not-after TIME   Bar an ID before it arrives.
-  drain-one --queue-dir D --registry R --agent A --id ID --ready-timeout S [--team T]
-                                       Bounded delivery-on-arrival helper.
-
-SSH AND LINKS
-  ssh enroll --peer HOST [--from ADDR] Make a key; print the authorized_keys line.
-  link run ROUTE | up/down ROUTE | status [ROUTE]
-                                       Managed persistent ssh links. Health
-                                       skips a route only while it is
-                                       fresher than twice link.ping_seconds
-                                       (default 30); status names a stale
-                                       record, and a manual down stays down.
-
-CHAT RELAY (provider-neutral; Slack, Discord, or any bridge that reports
-the poster's sender ID and can post into a channel)
-  relay-in --route R --peer-sender ID [--channel C] [--thread T]
-                                       Run by a chat bridge for one admitted
-                                       relay post on stdin. Never typed as a
-                                       prompt; envelopes go to the ledger,
-                                       receipts update the outbox, posts for
-                                       other teams are filtered silently.
-  relay setup [--team T] [--provider slack|discord|generic]
-      [--channel-name NAME] [--channel ID] [--route R] [--sender-id ID]
-      [--peer ID=FLEET[@HOST]]... [--repo-url URL]
-                                       Print owner steps and config snippets.
-                                       Creates no channel; writes nothing.
-  relay status [--json]                Relay routes, channels, candidates.
-  relay possibly [dismiss ID]          List late message parts that may have
-                                       been delivered (kept, never retyped).
-                                       dismiss ID prints their kept texts and
-                                       records them as dismissed; exit 2 when
-                                       ID holds none, or a relay sweep is
-                                       working on ID (run it again).
-  relay announce --route R [--team T] [--sender-id ID] [--repo-url URL]
-      [--print]                        Post (or print) this team's announce.
-  relay teams [--repo ID | --repo-url URL] [--json]
-                                       Teams learned in the channel.
-  relay confirm SENDER [--team T] [--owner-approved] [--json]
-                                       Confirm a candidate mapping, by a
-                                       trusted-route check or owner approval.
-                                       Unconfirmed claims are never admitted.
-  relay trust-key FLEET@HOST [--replace] [--json]
-                                       Trust only that team's signing key,
-                                       read from its host's verified probe
-                                       over a trusted route; maps no sender,
-                                       so it works with a shared relay bot.
-                                       Re-keying needs --replace. Releases
-                                       quarantined posts claiming FLEET@HOST.
-  relay keys [--json]                  List trusted signing keys.
-  relay untrust-key FLEET@HOST          Remove a trusted signing key.
-  relay reset-sig-v2 FLEET@HOST         Clear a trusted key's sticky v2
-                                       record after that peer rolled back
-                                       to a v1 build, so its sig-only
-                                       envelopes are admitted again.
-
-DOCS
-  quickstart | userguide | help [CMD] | --help | --version
-
-GLOBAL OPTIONS
+       agent-teams help <command>   one command's flags, JSON and exits
+",
+    );
+    let groups: &[(Group, &str)] = &[
+        (Group::Message, "Message a team"),
+        (Group::Look, "Look at what's here"),
+        (Group::Setup, "Set up teams and routes"),
+        (Group::Relay, "The chat relay"),
+        (Group::Repair, "Repair a ledger by hand"),
+        (
+            Group::Protocol,
+            "Run by routes, bridges and deliverers, not by hand",
+        ),
+        (Group::Learn, "Learn more"),
+    ];
+    for (group, heading) in groups {
+        out.push_str(&format!("\n{heading}\n"));
+        for cmd in COMMANDS.iter().filter(|c| c.group == *group) {
+            out.push_str(&format!("  {:<14}{}\n", cmd.name, cmd.summary));
+        }
+    }
+    out.push_str(
+        "\
+Global options, which stand before or after the command
   --teams FILE     teams.json (default $AGENT_TEAMS_FILE, else
                    $XDG_CONFIG_HOME/agent-teams/teams.json).
   --routes DIR     Extra routes directory, repeatable (after routes.d and
                    $AGENT_TEAMS_ROUTES_PATH).
   --state-dir DIR  State directory (default $AGENT_TEAMS_STATE_DIR, else
-                   $XDG_STATE_HOME/agent-teams).
-  --json           Machine-readable output where offered.
+                   $XDG_STATE_HOME/agent-teams). Ledgers, outboxes,
+                   declarations, keys and link records live here, per
+                   host; never put it in a tree that syncs between hosts.
+  --json           One JSON document on stdout and nothing else, where
+                   the command has a form for it. A failure is one
+                   agent-teams-error/v1 document, with the same message
+                   still on stderr and the exit code unchanged; documents,
+                   protocol endpoints and a few others refuse the flag by
+                   name before doing anything. `help <command>` says which.
 
-EXIT STATUS (send, pump, status)
-  0 delivered · 75 not settled (accepted, deferred, in-custody) ·
-  76 uncertain (ambiguous, possibly_submitted, lost) ·
-  77 send/reply backpressure (nothing queued; --queue-anyway overrides) ·
-  65 terminal and undelivered (expired, superseded, retracted, refused) ·
-  2 usage or configuration.
+  There is no project to discover and no -C: the configuration is this
+  host's, found the same way from any directory. $AGENT_TEAMS_HOST names
+  this host where its hostname isn't the name the teams file uses,
+  $AGENT_TEAMS_AGENTCTL picks the agentctl binary designation reads shell
+  out to, and $AGENT_TEAMS_SELF_BIN the binary a deliverer spawns.
 
-EXAMPLES
+  --help and --version work in command position only -- agent-teams
+  --help, <command> --help, help <command>, and --help immediately
+  after a known subcommand however the command spells it, so relay
+  quarantine list --help, accepts FLEET add-kind --help and relay
+  --team T status --help all print help. A --help or --version
+  later in the line belongs to the command, as an option's value or an argument it doesn't know. A value is never taken
+  from the line either: --text --json is a message whose text is --json,
+  and everything after init's --argv belongs to the deliverer command.
+
+Exit status, in short
+  Message commands carry the message's state: 0 delivered, 75 not
+  settled, 76 uncertain, 65 terminal and undelivered, and 77 when
+  backpressure queued nothing. Checks and lookups use 1 for \"no\" or
+  \"problems found\", and 2 is usage or configuration everywhere.
+  `help <command>` spells out the codes that command returns, since
+  they aren't the same set twice.
+
+Examples
   agent-teams init tools --registry ~/work/dev-tools/.agentctl --accepts-from sim
   agent-teams send sim --text 'Please hold landing' --kind hold --topic ci-hold
   agent-teams check --strict
-";
+",
+    );
+    out
+}
+
+/// One command's help, with the state exits appended where the command
+/// returns them. The placeholder keeps that paragraph in one place.
+fn command_help(cmd: &Command) -> String {
+    cmd.help.replace("@STATE_EXITS@", STATE_EXITS)
+}
+
+/// `help [CMD [SUBCOMMAND]]`. An unknown topic refuses by name instead
+/// of printing the full help under a name that isn't a command.
+fn cmd_help(_globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    let Some((name, rest)) = args.split_first() else {
+        print!("{}", top_help());
+        return Ok(0);
+    };
+    let Some(cmd) = command(name) else {
+        return Err(err(
+            "usage",
+            format!(
+                "unknown command {name:?}; see agent-teams help ({})",
+                COMMANDS
+                    .iter()
+                    .map(|c| c.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    };
+    if let Some(sub) = rest.first() {
+        if !cmd.subcommands.contains(&sub.as_str()) {
+            return Err(err(
+                "usage",
+                if cmd.subcommands.is_empty() {
+                    format!("{} has no subcommands, so {sub:?} isn't one", cmd.name)
+                } else {
+                    format!(
+                        "unknown {} subcommand {sub:?}; subcommands: {}",
+                        cmd.name,
+                        subcommand_list(cmd.name)
+                    )
+                },
+            ));
+        }
+    }
+    print!("{}", command_help(cmd));
+    Ok(0)
+}
+
+/// Whether the line asks for a command's help: `--help` or `-h`
+/// immediately after the command, or immediately after a known
+/// subcommand in the position that command spells it. The positions
+/// differ and all of them count, because the help itself teaches
+/// them: the subcommand is usually the first word, wherever the
+/// options before it stood (`relay --team T status --help`), it
+/// follows the fleet for `accepts FLEET add-kind --help`, and relay
+/// nests two more verbs under it (`relay quarantine list --help`,
+/// `relay possibly dismiss --help`). Words are read through
+/// `flag_tokens`, so an option's value can't pose as a subcommand,
+/// and a `--help` after an argument rather than a verb -- `relay
+/// confirm s1 --help`, `relay quarantine dismiss ID --help` -- still
+/// belongs to the command. Topology keeps its older, wider rule
+/// inside its own handler.
+fn wants_command_help(cmd: &Command, args: &[String]) -> bool {
+    let is_help = |a: Option<&String>| matches!(a.map(String::as_str), Some("--help" | "-h"));
+    if is_help(args.first()) {
+        return true;
+    }
+    // The words of the line with their places in it: no flags, and no
+    // option values, which belong to the option that took them.
+    let words: Vec<(usize, &str)> = flag_tokens(args)
+        .into_iter()
+        .filter(|(_, token)| !token.starts_with('-'))
+        .map(|(at, token)| (at, token.as_str()))
+        .collect();
+    let help_after = |at: usize| is_help(args.get(at + 1));
+    let Some(&(first_at, first)) = words.first() else {
+        return false;
+    };
+    if cmd.subcommands.contains(&first) && help_after(first_at) {
+        return true;
+    }
+    let Some(&(second_at, second)) = words.get(1) else {
+        return false;
+    };
+    match cmd.name {
+        // accepts FLEET add-kind, the canonical spelling.
+        "accepts" => cmd.subcommands.contains(&second) && help_after(second_at),
+        "relay" => {
+            matches!(
+                (first, second),
+                ("quarantine", "list" | "retry" | "dismiss" | "drop") | ("possibly", "dismiss")
+            ) && help_after(second_at)
+        }
+        _ => false,
+    }
+}
+
+const SEND_HELP: &str = r#"agent-teams send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
+      [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
+      [--kind info|request|hold|resume|reply] [--private]
+      [--from-service NAME] [--from-team FLEET] [--to-agent NAME]
+      [--in-reply-to ID] [--queue-anyway] [--json]
+
+  Send one message to another team and walk its routes now. The
+  outbox entry is written before any route runs, and the receiving
+  host claims the message ID in its ledger before delivering, so
+  re-running the same send is a retry of the same key rather than a
+  second copy. --file - reads stdin, and --text wins when both
+  appear. --expires wins over --ttl. A team missing from teams.json
+  resolves through a live coordinator index entry on this host.
+
+  --to-agent NAME addresses one agent at the destination; the
+  receiver delivers to that person only when they are a current team
+  speaker, and otherwise to the coordinator with a warning line.
+  Example: agent-teams send sim --to-agent lt --text 'Can sim land?'
+  --in-reply-to ID links the message to the one it answers, which is
+  what `reply` sets for you and what an acknowledgement names by
+  hand. The sender team's declaration may allow-list destinations
+  (may_send_to: fleet or fleet@host); refused destinations name the
+  allowed front door. Only a coordinator, a granted team speaker, or
+  a registered service (--from-service NAME, with --from-team naming
+  the team it speaks for where the service entry doesn't) may send.
+
+  --json answers {"id","key","state","tag","steps":[...]}, with
+  "undeliverable" added where a local target pre-flight kept the
+  message deferred. A same-key retry answers JSON too, carrying
+  "retry": true and a detail that says "retry of the same key", so a
+  caller never has to parse text on exactly the path a retry takes.
+  A failure is one agent-teams-error/v1 document with no id or state
+  in it, because a refusal that queued nothing must not read as
+  custody.
+
+EXIT STATUS
+@STATE_EXITS@
+  77 backpressure: nothing was queued, because the destination
+  already has 3 unsettled outbox messages or one over 15 minutes
+  old; --queue-anyway overrides it, and a same-key retry is answered
+  before this check. 65 also covers a key conflict (the same key
+  with a different body) and a repeat of a settled message under a
+  derived key. Sender proof and may_send_to refusals are 2.
+"#;
+
+const REPLY_HELP: &str = r#"agent-teams reply ID (--file FILE | --text TEXT) [--key KEY]
+      [--to-agent NAME] [--from-team FLEET] [--queue-anyway] [--json]
+
+  Answer a message this host's ledgers hold. The reply goes to the
+  sender's team, and to the team speaker who sent the original when
+  one did; --to-agent only overrules that. The key defaults to
+  reply:ID, the kind is reply, and the in-reply-to link is set for
+  you, so flags that belong to a fresh send (--ttl, --topic,
+  --private, --from-service) aren't forwarded. --from-team names the
+  sending team where the ancestry proof needs it.
+
+  Output, JSON and exits are send's, backpressure at 77 included; an
+  ID no ledger here holds is 2.
+
+EXIT STATUS
+@STATE_EXITS@
+  77 backpressure, with nothing queued; --queue-anyway overrides it.
+"#;
+
+const RETRACT_HELP: &str = r#"agent-teams retract ID [--json]
+
+  Tombstone a message whose recorded recipient queue is on this
+  host, so it isn't typed. Protocol 1 has no retract verb, so a
+  message to another host refuses here rather than pretending.
+  --json answers {"schema":"agent-teams-retract/v1","id","outcome",
+  "state"} where the outcome is retracted, too-late or unknown.
+
+EXIT STATUS
+  65 retracted (terminal, and undelivered on purpose) · 1 too late,
+  or the receiving ledger never had it · 2 no outbox entry here, no
+  declaration for the recipient team, or a remote destination.
+"#;
+
+const STATUS_HELP: &str = r#"agent-teams status ID [--json]
+
+  One message, from this host's outbox, its ledgers, and the
+  recipient: a non-terminal outbox entry is queried over the routes
+  when status runs, and the outcome it learns is recorded, so this
+  isn't a pure read however it looks. delivery_outcome is pending,
+  delivered, possibly_submitted, failed, or "expired undelivered
+  (held)" where a receiver-held message is past not_after. A held
+  message shows its since and a bounded, sanitized reason.
+
+  --json answers {"id","outbox","delivery_outcome","recipient_state",
+  "expired_held","ledger"}, with the raw outbox row and ledger entry
+  where they exist and null where they don't.
+
+EXIT STATUS
+@STATE_EXITS@
+  The code follows the recipient state, else the ledger's, else the
+  outbox's. An ID nothing here knows is the one asymmetry worth
+  knowing: text exits 76 (uncertain, which is the honest answer)
+  while --json exits 75, because the JSON path maps the state name
+  "unknown" through the same table and an unrecognized state is not
+  settled. Both are pinned by tests rather than quietly aligned,
+  since a caller may already branch on either.
+"#;
+
+const BODY_HELP: &str = r#"agent-teams body ID [--team FLEET] [--out FILE] [--force] [--raw]
+
+  The stored body of ID, byte-exact: printed exactly as sent, never
+  the rendered and escaped form, and verified against the stored
+  body_sha256 first. The provenance line goes to stderr so stdout is
+  the body and nothing else. --out writes FILE with mode 0600,
+  follows no symlink, and refuses to overwrite unless --force is
+  given. --raw permits control characters on a terminal.
+
+  This is the one strict parser in the tool: an unknown flag, an
+  extra argument, a missing value, or a flag where a value belongs
+  is a usage error, because a command that prints exact bytes
+  shouldn't guess which bytes you meant. There's no --json form for
+  the same reason. It refuses by name when no stored body remains or
+  its hash doesn't match, and prints nothing to stdout then.
+
+EXIT STATUS
+  0 printed or written · 2 usage, an unknown ID, no stored body, a
+  hash mismatch, or a refused --json.
+"#;
+
+const OUTBOX_HELP: &str = r#"agent-teams outbox [--json]
+
+  List this host's outbox, one line per message, with undeliverable
+  and held reasons where they apply. --json answers a bare array of
+  the raw stored rows, sorted by ID -- envelope, body, proof and
+  attempts included -- which is the shape it has always had. Rows
+  that won't parse are skipped rather than failing the listing.
+
+EXIT STATUS
+  0, including for an empty outbox.
+"#;
+
+const PUMP_HELP: &str = r#"agent-teams pump [--retry-refused] [--deferred] [--json]
+
+  Retry deferred and ambiguous messages, one pump per state
+  directory at a time. --deferred retries only deferred ones, which
+  is how the watcher pumps, so an accepted message isn't re-asked
+  about every few minutes. Before walking, the pump replays held
+  relay posts, delivers due assemblies, raises stranger alarms and
+  drains quarantine, all under the same lock. An entry it can't walk
+  is reported with the reason and kept, never skipped silently, and
+  a refused ID is never reopened: --retry-refused names the
+  successor key to send instead.
+
+  --json answers one agent-teams-pump/v1 document: {"ran","entries":
+  [{"id","outcome","state","reason","exit_code"}...],"worst","detail"},
+  where an outcome
+  is walked, skipped or refused. Every row carries every field:
+  "exit_code" is the walked entry's code and null for a skipped or
+  refused one, which contributed no code, "state" is always a
+  string, and "reason" is null where the entry was walked. "ran" is
+  false where another pump held the lock and nothing was done.
+
+EXIT STATUS
+  The numeric maximum of the walked entries' codes, so 76 masks 75
+  masks 65, and 0 where there was nothing to do, everything was
+  skipped, or another pump was running. Per entry:
+@STATE_EXITS@
+"#;
+
+const SEEN_HELP: &str = r#"agent-teams seen ID [--json]
+
+  Has this host's ledger got ID, and in what state? Finished typing
+  is folded into the ledger first, so the answer is the queue's real
+  outcome rather than the hand-over state recorded at accept.
+  --json answers {"schema":"agent-teams-seen/v1","id","known",
+  "team","state","recorded_at"}.
+
+EXIT STATUS
+  0 for any ledger state, delivered or not · 1 not seen here · 2
+  usage. The state itself isn't in the code, which is what status
+  and receipt are for.
+"#;
+
+const SHOW_HELP: &str = r#"agent-teams show [FLEET] [--json]
+
+  Teams, hosts, routes and freshness, with each entry's contacts and
+  effective routes and this host's accepts_from rules. A team nobody
+  has reviewed in over 7 days says stale?. FLEET narrows the text
+  listing to that fleet; in --json it narrows accepts_from only,
+  because the document is the raw teams file plus "route_names",
+  "warnings" and "accepts_from", and reshaping a document callers
+  already read isn't this slice's business. Route warnings print in
+  text and aren't in the JSON warnings.
+
+EXIT STATUS
+  0, including for a fleet the file doesn't name · 2 where the teams
+  or routes files won't load.
+"#;
+
+const COORDINATORS_HELP: &str = r#"agent-teams coordinators [--json]
+
+  Who coordinates what on this host, from the per-host coordinator
+  index, plus the teams file's entries on other hosts with their
+  routes. This is the command to run before guessing a team name:
+  each row names the team, the coordinator, live or stale, the
+  harness directory, and the repository origin where one was found.
+  An unreadable teams or routes file degrades to the local rows
+  rather than failing the question. --json answers
+  {"host","local":[...],"remote":[...]}, with the local rows'
+  team, coordinator, registry, harness directory, repository
+  origins and liveness, and the remote rows' team, coordinator,
+  host and routes.
+
+EXIT STATUS
+  0, including where nobody is known.
+"#;
+
+const CHECK_HELP: &str = r#"agent-teams check [FLEET[@HOST]]... [--strict] [--json]
+
+  Verify declarations, contacts and routes, and flag unhealthy
+  delivery targets (pinned, missing, archived, not live, child,
+  wrong root) with the command that fixes each one. --strict turns
+  warnings into problems, including state sitting under a config
+  tree that might sync between hosts. A target matches a fleet name
+  or anything starting fleet@, so it selects the fleet rather than
+  one entry, and the global checks run whatever you name. The check
+  shells out for liveness and agentctl capability, so it reads more
+  than files.
+
+  --json answers {"ok","problems":[...],"lines":[{"kind","detail",
+  "severity","fix"}...]} at both exit codes, so a caller reads the
+  verdict from the document or the code as it prefers.
+
+EXIT STATUS
+  0 clean · 1 any problem · 2 where the configuration won't load.
+"#;
+
+const ACCEPTS_HELP: &str = r#"agent-teams accepts FLEET [--json]
+agent-teams accepts FLEET add-kind SENDER KIND... [--json]
+agent-teams accepts FLEET remove-kind SENDER KIND... [--json]
+
+  This host's accepts_from rules for FLEET, which is the supported
+  way to read them; never open declaration.json for this.
+  add-kind adds kinds to one exact sender string, creating it with
+  only those kinds where it's absent and keeping every other rule
+  and declaration field. remove-kind edits only that exact string,
+  so a bare or scoped sibling may still accept what you removed, and
+  it refuses to take a sender's last kind away. KIND is
+  info|request|hold|resume|reply.
+
+  An amendment prints the listing it leaves behind, JSON included:
+  --json answers {"team","accepts_from":[...]} on all three forms.
+
+EXIT STATUS
+  0 · 2 for an invalid fleet name, no declaration, an unknown verb
+  or kind, or a refused amendment.
+"#;
+
+const PROBE_HELP: &str = r#"agent-teams probe [--json]
+
+  What this host's own tools say, for peers: declarations, deliverers,
+  accepts_from rules, relay keys and channels, coordinator liveness,
+  and findings. It's JSON with or without the flag, since a peer
+  reading it over a route is the only audience it has ever had, and
+  a declaration that won't load becomes a finding rather than a
+  failure. It never reads another host's panes. The document is
+  {"outcome":"probe","host","boot_id","protocol","teams":[...],
+  "findings":[...],"echo"}, one teams row per local declaration.
+
+EXIT STATUS
+  0.
+"#;
+
+const IMPORT_HELP: &str = r#"agent-teams import --coordinators-file FILE --team NAME [--json]
+
+  Convert a per-host coordinators file into a proposed teams.json
+  and routes file, with notes naming everything that didn't map.
+  JSON with or without the flag -- {"teams.json":{...},
+  "routes.d/imported.json":{...},"notes":[...]} -- and it prints
+  only: review the proposal, then write it yourself.
+
+EXIT STATUS
+  0 · 2 where the file won't load or the team name isn't valid.
+"#;
+
+const INIT_HELP: &str = r#"agent-teams init FLEET (--registry R | --coordinator-self [--coordinator-pid PID])
+      [--deliver agentctl-queue|hook-inbox|command] [--argv CMD...]
+      [--accepts-from SENDER]... [--accepts-relay-from HUB]...
+      [--relay ROUTE:CHANNEL:SENDER=FLEET[@HOST][,SENDER=FLEET[@HOST]...]]...
+      [--json]
+
+  Declare a team on this host. --registry names only the registry and
+  resolves its designated coordinator at send time, which is the form
+  to prefer; --coordinator-self pins the current harness process and
+  says so, because that pin goes stale when the session retires.
+  --registry wins where both appear. --accepts-from SENDER is fleet,
+  fleet@host or service:NAME[@host], and a bare fleet means that
+  fleet on any host.
+
+  Everything after --argv belongs to the command deliverer, exactly
+  as typed, so init's own flags come before it and a deliverer flag
+  spelled --json or --teams stays the deliverer's. Re-running init
+  keeps accepts_from (where you name none), comments, may_send_to and
+  relay channels, and resets limits, the default TTL and
+  accepts_relay_from.
+
+  --json answers one agent-teams-init/v1 document: the team, host,
+  declaration path and deliverer kind, with the warnings the text
+  form prints carried as "warnings" rather than dropped.
+
+EXIT STATUS
+  0 declared · 2 for an invalid name, neither --registry nor
+  --coordinator-self, a dead coordinator pid, or a bad --relay spec.
+"#;
+
+const JOIN_HELP: &str = r#"agent-teams join FLEET --registry R [--accepts-from SENDER]... [--json]
+
+  One-step team setup on this host: the declaration, then this host's
+  entry in teams.json where it isn't there yet. Join forwards its
+  arguments to init, so init's whole surface works here, --argv
+  included. A teams file that won't load falls back to a fresh
+  skeleton before writing, which is worth knowing before you run it
+  against a file you care about.
+
+  --json answers one agent-teams-join/v1 document, with init's
+  document nested under "init" and "added" saying whether the entry
+  was new. A failure after the declaration landed is the one error
+  document, not a half-printed success.
+
+EXIT STATUS
+  0, including where the entry already existed · 2 as init, or where
+  teams.json hasn't got the shape an entry needs.
+"#;
+
+const SSH_HELP: &str = r#"agent-teams ssh enroll --peer HOST [--from ADDR]
+
+  Make this host's key for a peer under the state directory, at mode
+  0700 for the directory, and print the authorized_keys line to
+  install there. The line's forced command is
+  `serve --stdio --peer <this host> --peer-auth key`, and only that
+  line passes --peer-auth key: the key's holder can choose neither
+  flag, which is what makes an authenticated peer mean anything. An
+  existing key is kept. There's no --json form, since the output is
+  a line for another system's file.
+
+EXIT STATUS
+  0 · 2 for another verb, no --peer, or a keygen failure.
+"#;
+
+const LINK_HELP: &str = r#"agent-teams link run ROUTE
+agent-teams link up ROUTE [--json]
+agent-teams link down ROUTE [--json]
+agent-teams link status [ROUTE] [--json]
+
+  Managed persistent ssh links. Health skips a route only while it is
+  fresher than twice link.ping_seconds (default 30); status names a
+  stale record, and a manual down stays down. `up` pings once and
+  records what it found, `run` keeps pinging on the route's own
+  interval until it's stopped, and `down` asks ssh to exit the master
+  and records a manual down without looking the route up first.
+
+  --json answers agent-teams-link-status/v1 for status, with each ssh
+  route's recorded health as an object rather than JSON embedded in a
+  line, plus whether the record is stale and why. up and down answer
+  agent-teams-link/v1. run refuses the flag, since it never returns.
+
+EXIT STATUS
+  status 0, including for a route name nothing defines, which reads
+  as no ssh routes · up 0 where the peer answered and 1 where it
+  didn't · down 0 · 2 for an unknown verb, an undefined or non-ssh
+  route, or a route whose link mode is none.
+"#;
+
+const RELAY_HELP: &str = r#"agent-teams relay <subcommand> ...
+
+  The chat relay, which is provider-neutral: Slack, Discord, or any
+  bridge that reports the poster's sender ID and can post into a
+  channel. Unconfirmed claims are never admitted. The bridge's
+  inbound hand-off is relay-in, a top-level command of its own.
+
+  setup [--team T] [--provider slack|discord|generic]
+        [--channel-name NAME] [--channel ID] [--route R] [--sender-id ID]
+        [--peer ID=FLEET[@HOST]]... [--repo-url URL]
+      Print the owner steps and config snippets. It creates no
+      channel and writes nothing, so there's no --json form of a
+      walkthrough. --repo-url is accepted and not read, because
+      operators copy older help.
+  status [--json]
+      Relay routes, channels, candidates, quarantine and part
+      assemblies. Text and JSON don't carry quite the same facts:
+      open alarms and refused parts are text-only, assembly bytes
+      JSON-only.
+  announce --route R [--team T] [--sender-id ID] [--repo-url URL]
+        [--print | --json]
+      Post this team's announce, or print the post instead. Even
+      --print creates the signing key where it's missing, and --json
+      describes a posted announce, so the two flags refuse each other.
+  teams [--repo ID | --repo-url URL] [--json]
+      Teams learned in the channel, confirmed and candidate. --repo
+      wins where both appear, and --json is a bare array of the raw
+      store rows.
+  confirm SENDER [--team T] [--owner-approved] [--json]
+      Confirm a candidate mapping by a trusted-route check or by owner
+      approval, then drain what quarantine held for it. Where no route
+      confirms the claim, nothing is admitted and the answer names the
+      one line an owner can approve it with.
+  trust-key FLEET@HOST [--replace] [--json]
+      Trust only that team's signing key, read from its host's verified
+      probe over a trusted route. It maps no sender, so it works with
+      a shared relay bot. Re-keying needs --replace, and trusting a key
+      releases quarantined posts claiming FLEET@HOST.
+  keys [--json]                 List trusted signing keys.
+  keygen --team T [--json]
+      Create this team@host's signing key where it's missing and print
+      the public key and its fingerprint. The private seed stays in
+      this host's state at mode 0600 and is never posted, in JSON
+      either.
+  untrust-key FLEET@HOST [--json]   Remove a trusted signing key.
+  reset-sig-v2 FLEET@HOST [--json]
+      Clear a trusted key's sticky v2 record after that peer rolled
+      back to a v1 build, so its sig-only envelopes are admitted again.
+  ban SENDER [--json] / unban SENDER [--json]
+      Stop a sender's alarm and drop its posts, or make it a stranger
+      again until it's confirmed.
+  alarms [--json]
+      Open stranger, integrity and unparseable alarms. This isn't a
+      pure read: it replays held body-hash posts and raises due
+      alarms, which can deliver notices.
+  quarantine [list] [--json]
+      Quarantined posts, with peer fields escaped in text. --json is a
+      bare array of the raw posts, envelope and post text included.
+  quarantine retry [ID] [--json]
+      Retry one quarantined post, or all of them where no ID is named.
+  quarantine dismiss ID [--json]    (alias: drop)
+      Remove a quarantined post without delivering it, and close the
+      alarms that named it.
+  possibly [--json]
+      Late message parts that may have been delivered, kept and never
+      retyped.
+  possibly dismiss ID [--json]
+      Print the kept texts and record them as dismissed. --json
+      carries the texts as strings rather than escaped blocks. Any
+      other word after possibly isn't a verb it has, so it lists
+      what's held, the way extra positionals are ignored elsewhere.
+
+  Each --json form above is one document at every exit code the
+  subcommand returns, including the refusals trust-key and confirm
+  used to print as prose, and including a re-key, whose old key
+  travels in the document instead of before it.
+
+EXIT STATUS
+  0 for most of it · 1 where confirm couldn't confirm, trust-key
+  found no key or refused a re-key, untrust-key or reset-sig-v2 had
+  nothing recorded, or a quarantine ID isn't there · 2 for usage, an
+  unknown sender, route or target, a remap conflict, and possibly
+  dismiss where nothing is held or a relay sweep is working on the ID
+  (run it again). quarantine retry is 0 even where nothing matched.
+"#;
+
+const PRUNE_HELP: &str = r#"agent-teams prune [FLEET] [--json]
+
+  Drop terminal entries 30 days past their own not_after. A named
+  fleet prunes only that ledger and skips the outbox; unnamed prunes
+  every ledger plus the outbox. --json answers one
+  agent-teams-prune/v1 document with the count per store and the
+  total, stores that lost nothing included.
+
+EXIT STATUS
+  0 · 2 where a store won't load or write.
+"#;
+
+const RESOLVE_HELP: &str = r#"agent-teams resolve ID (--fence | --mark-delivered) [--team FLEET] [--json]
+
+  Settle one ledger entry by hand, on the receiving host, where the
+  evidence a person has is better than the evidence the ledger has.
+  Nothing checks that a human is running it, so the restraint is
+  yours: marking an uncertain message delivered is a claim other
+  commands will believe. --mark-delivered wins where both flags
+  appear, and --team picks the ledger where several could hold the
+  ID. --json answers one agent-teams-resolve/v1 document.
+
+EXIT STATUS
+  0 settled · 2 where no entry holds the ID, or neither flag is given.
+"#;
+
+const SERVE_HELP: &str = r#"agent-teams serve --stdio --peer HOST [--peer-auth key|asserted]
+
+  The protocol endpoint every route ends at, run by routes and by
+  enrolled authorized_keys lines rather than by hand. It prints one
+  banner line, reads at most one length-prefixed frame, and answers
+  with one compact JSON line, so stdout is the wire format and takes
+  no --json flag. Verbs are ping, probe, receipt, fence and accept.
+
+  --stdio is a marker every generated and enrolled command carries,
+  and the handler doesn't check it; --peer defaults to unknown where
+  a route doesn't name one. Only the forced command `ssh enroll`
+  prints passes --peer-auth key, and only an authenticated peer may
+  carry the one hub hop a relayed envelope claims. Routes never pass
+  it, so their peer stays asserted.
+
+EXIT STATUS
+  0 for every protocol answer, no frame and a malformed frame
+  included · 2 for a bad --peer-auth or a stdout failure.
+"#;
+
+const ACCEPT_HELP: &str = r#"agent-teams accept --protocol 1 [--team T] (--envelope - | --envelope-base64 B)
+
+  Claim an envelope in the receiving team's ledger and deliver it
+  once. JSON with or without --json. --envelope-base64 wins where
+  it's present and stdin is read otherwise; --team and the value of
+  --envelope aren't read, because the envelope names its own team,
+  and both stay accepted because routes and tests spell them.
+
+EXIT STATUS
+  0 for every protocol answer, a route refusal included · 2 for bad
+  base64, bad JSON, or a ledger error.
+"#;
+
+const RECEIPT_HELP: &str = r#"agent-teams receipt ID [--team T] [--json]
+
+  One ledger entry as JSON, with or without the flag. Queue delivery
+  is reconciled first, so a receipt reflects what the queue really
+  did rather than the hand-over state recorded at accept, and that
+  reconciliation can write.
+
+EXIT STATUS
+@STATE_EXITS@
+  An ID nothing knows answers {"known": false, "state": "unknown"}
+  and exits 75, since an unrecognized state is not settled. Text
+  `status` calls the same ID uncertain at 76; both are pinned.
+"#;
+
+const FENCE_HELP: &str = r#"agent-teams fence ID --team T [--not-after TIME] [--json]
+
+  Bar a message ID before it arrives, so a later copy is refused
+  rather than delivered. --not-after defaults to seven days out.
+  JSON with or without the flag, including the error object a fence
+  it couldn't write answers with.
+
+EXIT STATUS
+  0, the error object included · 2 for a missing ID or team, or an
+  I/O failure.
+"#;
+
+const DRAIN_ONE_HELP: &str = r#"agent-teams drain-one --queue-dir D --registry R --agent A --id ID
+      --ready-timeout S [--state-dir DIR] [--team T]
+
+  The bounded delivery-on-arrival helper the deliverer spawns, with
+  stdout discarded. It runs one lock-guarded agentctl drain and logs
+  the outcome, and it prints nothing, so --json has no form here.
+  --state-dir after the command is a spelling the deliverer
+  generates, which is one reason the global options work in that
+  position too.
+
+EXIT STATUS
+  0 whenever the required arguments parse, whatever the drain does ·
+  2 for a missing flag or a non-numeric timeout.
+"#;
+
+const HOOK_HELP: &str = r#"agent-teams hook [--team FLEET]
+
+  The harness hook for the hook-inbox deliverer: it claims queued
+  items by rename, prints sanitized text for the harness to present,
+  and marks what it printed presented. Stdout becomes prompt text,
+  so there's no --json form. An unknown --team is a silent success,
+  since a hook that fails a turn over a team nobody declared helps
+  nobody.
+
+EXIT STATUS
+  0 · 2 where the declarations won't load.
+"#;
+
+const RELAY_IN_HELP: &str = r#"agent-teams relay-in --route R --peer-sender ID [--channel C] [--thread T]
+      [--thread-reply true|false]
+
+  Run by a chat bridge for one admitted relay post on stdin, and
+  never typed as a prompt. Envelopes go to the ledger, receipts
+  update the outbox, and posts for other teams are filtered silently.
+  --thread-reply says whether the post was in a thread, which decides
+  whether a receipt counts as in-thread; only the exact value true
+  counts. It answers one compact JSON line, {"outcome","detail",
+  "receipt_text","receipt_posted"}, with or without --json, because
+  the bridge checks the exit and then reads that line.
+
+EXIT STATUS
+  0 for every handled post · 2 for a missing required flag, a stdin
+  failure, or a relay error.
+"#;
 
 struct Globals {
     teams_path: Option<PathBuf>,
@@ -255,17 +1008,69 @@ pub fn run(args: &[String]) -> i32 {
         Ok(code) => code,
         Err(e) => {
             eprintln!("agent-teams: {e}");
-            match e.code {
-                "usage" => 2,
-                "refused-repeat" | "refused-conflict" => 65,
-                "backpressure" => 77,
-                _ => 2,
-            }
+            error_exit(&e)
         }
     }
 }
 
+/// The exit code an error carries. Message state lives in the codes
+/// handlers return; an error is a settled refusal, backpressure, or
+/// the usage and configuration bucket everything else has always
+/// fallen into.
+fn error_exit(e: &DataError) -> i32 {
+    match e.code {
+        "refused-repeat" | "refused-conflict" => 65,
+        "backpressure" => 77,
+        _ => 2,
+    }
+}
+
+/// One `agent-teams-error/v1` document. It carries no message `id` and
+/// no `state` on purpose: a service caller reads those two fields from
+/// any JSON a send prints, so a backpressure refusal that queued
+/// nothing must not be able to read as custody. The message stays
+/// whole, since callers search it, and the same line still goes to
+/// stderr for the person watching.
+fn print_error_document(command: Option<&str>, e: &DataError) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "schema": "agent-teams-error/v1",
+            "command": command,
+            "code": e.code,
+            "error": e.message,
+            "exit_code": error_exit(e),
+        }))
+        .unwrap_or_default()
+    );
+}
+
+/// Print one JSON document the way every `--json` answer prints it.
+fn print_json(value: &Value) -> Result<(), DataError> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
 fn run_inner(args: &[String]) -> Result<i32, DataError> {
+    // What the line has established so far, so a failure during the
+    // parse itself -- a global with no value, a refused --json -- can
+    // still answer the error document a leading --json asked for.
+    let mut json = false;
+    let mut named: Option<String> = None;
+    match run_parsed(args, &mut json, &mut named) {
+        Err(e) if json => {
+            print_error_document(named.as_deref(), &e);
+            Err(e)
+        }
+        other => other,
+    }
+}
+
+fn run_parsed(
+    args: &[String],
+    json_seen: &mut bool,
+    named: &mut Option<String>,
+) -> Result<i32, DataError> {
     let mut globals = Globals {
         teams_path: None,
         routes_extra: Vec::new(),
@@ -275,8 +1080,34 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
         json: false,
     };
     let mut rest: Vec<String> = Vec::new();
+    // Help or version asked for in command position, answered after
+    // the scan so `--version --json` and `--json --version` mean the
+    // same thing, the way the other globals already did.
+    let mut pending: Option<bool> = None;
     let mut i = 0;
     while i < args.len() {
+        // Everything after init's --argv is the deliverer command,
+        // exactly as typed, and an option's value is a value: the
+        // scan used to take --json, --teams and --version out of both,
+        // so `--text --version` printed a version and a deliverer
+        // couldn't have a flag of its own spelled like one of ours.
+        // The globals themselves still stand on either side of the
+        // command, because the deliverer generates `drain-one ...
+        // --state-dir DIR` and every other caller spells --json last.
+        if matches!(rest.first().map(String::as_str), Some("init" | "join")) && args[i] == "--argv"
+        {
+            rest.extend(args[i..].iter().cloned());
+            break;
+        }
+        if !rest.is_empty() && VALUE_FLAGS.contains(&args[i].as_str()) {
+            rest.push(args[i].clone());
+            if let Some(value) = args.get(i + 1) {
+                rest.push(value.clone());
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "--teams" => {
                 globals.teams_path = Some(PathBuf::from(next(args, &mut i, "--teams")?));
@@ -289,71 +1120,113 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
             "--state-dir" => {
                 globals.state = PathBuf::from(next(args, &mut i, "--state-dir")?);
             }
-            "--json" => globals.json = true,
-            "--help" | "-h" if rest.is_empty() => {
-                print!("{HELP}");
-                return Ok(0);
+            "--json" => {
+                globals.json = true;
+                *json_seen = true;
             }
-            "--version" => {
-                println!(
-                    "agent-teams {}\ncommit {}",
-                    env!("CARGO_PKG_VERSION"),
-                    build_stamp::commit_text(
-                        option_env!("AGENT_TEAMS_BUILD_COMMIT"),
-                        option_env!("AGENT_TEAMS_BUILD_DIRTY")
-                    )
-                );
-                return Ok(0);
+            "--help" | "-h" if rest.is_empty() && pending.is_none() => {
+                pending = Some(false);
             }
-            other => rest.push(other.to_string()),
+            // Command position only, as --help has always been. A
+            // --version after the command belongs to the command,
+            // where it's an argument it doesn't know rather than a
+            // version that swallows a send.
+            "--version" if rest.is_empty() && pending.is_none() => {
+                pending = Some(true);
+            }
+            other => {
+                // The command is part of what the line has established,
+                // so a global with no value later in it still names
+                // the command in its error document.
+                if rest.is_empty() {
+                    *named = Some(other.to_string());
+                }
+                rest.push(other.to_string());
+            }
         }
         i += 1;
     }
-    let (command, cmd_args) = match rest.split_first() {
+    if let Some(version) = pending {
+        if !version {
+            if globals.json {
+                return Err(err(
+                    "usage",
+                    "help has no --json form: it's a document, and prose is the answer",
+                ));
+            }
+            print!("{}", top_help());
+            return Ok(0);
+        }
+        let commit = build_stamp::commit_text(
+            option_env!("AGENT_TEAMS_BUILD_COMMIT"),
+            option_env!("AGENT_TEAMS_BUILD_DIRTY"),
+        );
+        if globals.json {
+            print_json(&json!({
+                "schema": "agent-teams-version/v1",
+                "version": env!("CARGO_PKG_VERSION"),
+                "commit": commit,
+            }))?;
+        } else {
+            println!("agent-teams {}\ncommit {commit}", env!("CARGO_PKG_VERSION"));
+        }
+        return Ok(0);
+    }
+    let (name, cmd_args) = match rest.split_first() {
         Some((c, a)) => (c.as_str(), a),
+        None if globals.json => {
+            return Err(err(
+                "usage",
+                "agent-teams needs a command; see agent-teams help",
+            ));
+        }
         None => {
-            print!("{HELP}");
+            print!("{}", top_help());
             return Ok(2);
         }
     };
-    match command {
-        "quickstart" => Ok(print_text(QUICKSTART)),
-        "userguide" => Ok(print_text(USERGUIDE)),
-        "help" => Ok(print_text(HELP)),
-        "show" => cmd_show(&globals, cmd_args),
-        "accepts" => cmd_accepts(&globals, cmd_args),
-        "coordinators" => cmd_coordinators(&globals, cmd_args),
-        "join" => cmd_join(&globals, cmd_args),
-        "check" => cmd_check(&globals, cmd_args),
-        "probe" => cmd_probe(&globals),
-        "topology" => cmd_topology(&globals, cmd_args),
-        "import" => cmd_import(&globals, cmd_args),
-        "init" => cmd_init(&globals, cmd_args),
-        "send" => cmd_send(&globals, cmd_args),
-        "reply" => cmd_reply(&globals, cmd_args),
-        "retract" => cmd_retract(&globals, cmd_args),
-        "status" => cmd_status(&globals, cmd_args),
-        "body" => cmd_body(&globals, cmd_args),
-        "outbox" => cmd_outbox(&globals),
-        "pump" => cmd_pump(&globals, cmd_args),
-        "seen" => cmd_seen(&globals, cmd_args),
-        "prune" => cmd_prune(&globals, cmd_args),
-        "resolve" => cmd_resolve(&globals, cmd_args),
-        "hook" => cmd_hook(&globals, cmd_args),
-        "serve" => cmd_serve(&globals, cmd_args),
-        "drain-one" => cmd_drain_one(&globals, cmd_args),
-        "accept" => cmd_accept(&globals, cmd_args),
-        "receipt" => cmd_receipt(&globals, cmd_args),
-        "fence" => cmd_fence(&globals, cmd_args),
-        "ssh" => cmd_ssh(&globals, cmd_args),
-        "link" => cmd_link(&globals, cmd_args),
-        "relay-in" => cmd_relay_in(&globals, cmd_args),
-        "relay" => cmd_relay(&globals, cmd_args),
-        other => Err(err(
+    *named = Some(name.to_string());
+    // The table decides which names exist, so a dispatch arm nobody
+    // added a row for isn't reachable at all.
+    let Some(cmd) = command(name).filter(|c| c.name != "--version") else {
+        return Err(err(
             "usage",
-            format!("unknown command {other:?}; see agent-teams help"),
+            format!("unknown command {name:?}; see agent-teams help"),
+        ));
+    };
+    if wants_command_help(cmd, cmd_args) {
+        if globals.json {
+            return Err(err(
+                "usage",
+                "help has no --json form: it's a document, and prose is the answer",
+            ));
+        }
+        print!("{}", command_help(cmd));
+        return Ok(0);
+    }
+    if globals.json {
+        if let Some(why) = json_refusal(cmd, cmd_args) {
+            return Err(err("usage", why));
+        }
+    }
+    // The row carries its handler, so there's no second match to
+    // forget a command in. Only --version has none, and the filter
+    // above already refused it as a command name.
+    match cmd.run {
+        Some(run) => run(&globals, cmd_args),
+        None => Err(err(
+            "usage",
+            format!("unknown command {name:?}; see agent-teams help"),
         )),
     }
+}
+
+fn cmd_quickstart(_globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
+    Ok(print_text(QUICKSTART))
+}
+
+fn cmd_userguide(_globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
+    Ok(print_text(USERGUIDE))
 }
 
 fn print_text(text: &str) -> i32 {
@@ -371,72 +1244,124 @@ fn next(args: &[String], i: &mut usize, flag: &str) -> Result<String, DataError>
         .ok_or_else(|| err("usage", format!("{flag} needs a value")))
 }
 
+/// The tokens a handler may read as flags: every token except the
+/// values of value flags, which belong to the option that took them.
+/// Without this a handler resurrects exactly what the global scan
+/// shielded, and `--text --queue-anyway` would override backpressure
+/// with a message body. A dangling value flag stays, as it always has.
+fn flag_tokens(args: &[String]) -> Vec<(usize, &String)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        out.push((i, &args[i]));
+        i += if VALUE_FLAGS.contains(&args[i].as_str()) && i + 1 < args.len() {
+            2
+        } else {
+            1
+        };
+    }
+    out
+}
+
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    flag_tokens(args)
+        .into_iter()
+        .find(|(_, token)| token.as_str() == flag)
+        .and_then(|(i, _)| args.get(i + 1).cloned())
 }
 
 fn flag_values(args: &[String], flag: &str) -> Vec<String> {
-    args.windows(2)
-        .filter(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    flag_tokens(args)
+        .into_iter()
+        .filter(|(_, token)| token.as_str() == flag)
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
         .collect()
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
+    flag_tokens(args)
+        .iter()
+        .any(|(_, token)| token.as_str() == flag)
 }
 
+/// Split init's `--argv` deliverer command off the line: the head the
+/// command reads, and everything after the flag exactly as typed. The
+/// flag is found through `flag_tokens`, never in the raw slice,
+/// because `--registry --argv` and `--accepts-from --argv` give the
+/// token to the option before it, and a raw search resurrects exactly
+/// the value the global scan shielded, losing the registry on the
+/// way. Both `init` and `join` read the head this returns, so join
+/// can't take its fleet name from inside the deliverer command.
+fn split_argv(args: &[String]) -> (&[String], Vec<String>) {
+    match flag_tokens(args)
+        .into_iter()
+        .find(|(_, token)| token.as_str() == "--argv")
+    {
+        Some((at, _)) => (&args[..at], args[at + 1..].to_vec()),
+        None => (args, Vec::new()),
+    }
+}
+
+/// Flags that take the next token as their value, in one list for the
+/// global scan and for `positional`, since two lists would let the
+/// scan take a value the positional reader then missed. `--wait`,
+/// `--via` and `--jump-to` are read by nothing and stay anyway: they
+/// have always eaten a token, and dropping them would turn that token
+/// into a positional that shifts a command's arguments.
+const VALUE_FLAGS: &[&str] = &[
+    "--file",
+    "--text",
+    "--key",
+    "--topic",
+    "--supersedes",
+    "--ttl",
+    "--expires",
+    "--kind",
+    "--from-service",
+    "--from-team",
+    "--to-agent",
+    "--wait",
+    "--team",
+    "--registry",
+    "--deliver",
+    "--accepts-from",
+    "--accepts-relay-from",
+    "--coordinator-pid",
+    "--coordinators-file",
+    "--peer",
+    "--peer-auth",
+    "--not-after",
+    "--envelope",
+    "--envelope-base64",
+    "--protocol",
+    "--from",
+    "--via",
+    "--peer-sender",
+    "--route",
+    "--in-reply-to",
+    "--jump-to",
+    "--queue-dir",
+    "--ready-timeout",
+    "--id",
+    "--agent",
+    "--channel",
+    "--thread",
+    "--channel-name",
+    "--sender-id",
+    "--repo",
+    "--repo-url",
+    "--provider",
+    "--relay",
+    "--dir",
+    "--out",
+    "--thread-reply",
+];
+
 fn positional(args: &[String]) -> Vec<String> {
-    let value_flags = [
-        "--file",
-        "--text",
-        "--key",
-        "--topic",
-        "--supersedes",
-        "--ttl",
-        "--expires",
-        "--kind",
-        "--from-service",
-        "--from-team",
-        "--to-agent",
-        "--wait",
-        "--team",
-        "--registry",
-        "--deliver",
-        "--accepts-from",
-        "--accepts-relay-from",
-        "--coordinator-pid",
-        "--coordinators-file",
-        "--peer",
-        "--peer-auth",
-        "--not-after",
-        "--envelope",
-        "--envelope-base64",
-        "--protocol",
-        "--argv",
-        "--from",
-        "--via",
-        "--peer-sender",
-        "--route",
-        "--in-reply-to",
-        "--jump-to",
-        "--queue-dir",
-        "--ready-timeout",
-        "--id",
-        "--agent",
-        "--channel",
-        "--thread",
-        "--channel-name",
-        "--sender-id",
-        "--repo",
-        "--repo-url",
-        "--provider",
-        "--relay",
-    ];
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if value_flags.contains(&args[i].as_str()) {
+        if VALUE_FLAGS.contains(&args[i].as_str()) {
             i += 2;
         } else if args[i].starts_with("--") {
             i += 1;
@@ -481,7 +1406,7 @@ fn cmd_show(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let teams = globals.load_teams()?;
     let routes = globals.load_routes()?;
     let wanted = positional(args).into_iter().next();
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         let mut value = teams.raw.clone();
         value["route_names"] = json!(routes.routes.keys().collect::<Vec<_>>());
         value["warnings"] = json!(teams.warnings);
@@ -611,11 +1536,23 @@ EXAMPLE
 
 fn cmd_topology(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     if has_flag(args, "--help") || has_flag(args, "-h") {
+        if globals.json {
+            return Err(err(
+                "usage",
+                "help has no --json form: it's a document, and prose is the answer",
+            ));
+        }
         print!("{TOPOLOGY_HELP}");
         return Ok(0);
     }
     match args.first().map(String::as_str) {
         Some("check") => {}
+        _ if globals.json => {
+            return Err(err(
+                "usage",
+                format!("topology subcommands: {}", subcommand_list("topology")),
+            ));
+        }
         _ => {
             print!("{TOPOLOGY_HELP}");
             return Ok(2);
@@ -629,7 +1566,7 @@ fn cmd_topology(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             None => crate::jsonfile::expand_home("~/.config/agent-utils/topology.d"),
         },
     };
-    let json_out = globals.json || has_flag(rest, "--json");
+    let json_out = globals.json;
     let (fragments, mut problems) = crate::topology::load_fragments(&dir);
     let instance_count;
     match crate::topology::merge(fragments.clone(), None) {
@@ -894,7 +1831,7 @@ fn cmd_check(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             None => lines.push(json!({"kind": "warning", "detail": format!("could not ask agentctl {} for its capabilities; lane support unverified", crate::proof::agentctl_binary().display())})),
         }
     }
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -955,7 +1892,7 @@ fn resolve_mirror_origin(origin: &str) -> String {
     current
 }
 
-fn cmd_coordinators(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+fn cmd_coordinators(globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
     // A missing/unreadable teams file lists nothing remotely; the local
     // index below is the primary source anyway.
     let teams = globals
@@ -998,7 +1935,7 @@ fn cmd_coordinators(globals: &Globals, args: &[String]) -> Result<i32, DataError
             }
         }
     }
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -1058,13 +1995,18 @@ fn cmd_coordinators(globals: &Globals, args: &[String]) -> Result<i32, DataError
 /// declaration `init` writes, plus this host's entry in teams.json when
 /// it is not there yet.
 fn cmd_join(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
-    let team = positional(args)
+    // The fleet comes from the head, before --argv: join --registry R
+    // --argv fleet names no fleet at all, and only declare_team's later
+    // failure kept the deliverer command from naming one.
+    let team = positional(split_argv(args).0)
         .into_iter()
         .next()
         .ok_or_else(|| err("usage", "join needs a FLEET name"))?;
-    let rc = cmd_init(globals, args)?;
-    if rc != 0 {
-        return Ok(rc);
+    let (declared, lines) = declare_team(globals, args)?;
+    if !globals.json {
+        for line in &lines {
+            println!("{line}");
+        }
     }
     // Add the entry to the teams file unless one for this host exists.
     let mut raw = globals
@@ -1089,7 +2031,15 @@ fn cmd_join(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .iter()
         .any(|entry| entry.get("host").and_then(Value::as_str) == Some(globals.host.as_str()))
     {
-        println!("join: team {team} already has an entry on {}", globals.host);
+        if globals.json {
+            print_json(&json!({
+                "schema": "agent-teams-join/v1", "team": team, "host": globals.host,
+                "added": false, "teams_file": globals.teams_file().display().to_string(),
+                "init": declared,
+            }))?;
+        } else {
+            println!("join: team {team} already has an entry on {}", globals.host);
+        }
         return Ok(0);
     }
     let mut entry = json!({"host": globals.host, "contacts": [{"kind": "host"}]});
@@ -1101,11 +2051,18 @@ fn cmd_join(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     list.insert(0, entry);
     let path = globals.teams_file();
     crate::jsonfile::write_json_atomic(&path, &raw)?;
-    println!(
-        "join: added {team}@{} to {} (declaration written by init)",
-        globals.host,
-        path.display()
-    );
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-join/v1", "team": team, "host": globals.host,
+            "added": true, "teams_file": path.display().to_string(), "init": declared,
+        }))?;
+    } else {
+        println!(
+            "join: added {team}@{} to {} (declaration written by init)",
+            globals.host,
+            path.display()
+        );
+    }
     Ok(0)
 }
 
@@ -1272,7 +2229,7 @@ fn cmd_accepts(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .get("accepts_from")
         .cloned()
         .unwrap_or_else(|| json!([]));
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({"team": team, "accepts_from": rules}))?
@@ -1292,7 +2249,7 @@ fn cmd_accepts(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     Ok(0)
 }
 
-fn cmd_probe(globals: &Globals) -> Result<i32, DataError> {
+fn cmd_probe(globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
     let value = probe(&globals.state, &globals.host);
     println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(0)
@@ -1400,6 +2357,26 @@ fn declaration_path(globals: &Globals, team: &str) -> PathBuf {
 }
 
 fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    let (document, lines) = declare_team(globals, args)?;
+    if globals.json {
+        print_json(&document)?;
+    } else {
+        for line in lines {
+            println!("{line}");
+        }
+    }
+    Ok(0)
+}
+
+/// Write a declaration and answer both forms of what happened, so
+/// `join` can nest init's document instead of printing init's lines
+/// and then failing over teams.json with a success already on stdout.
+fn declare_team(globals: &Globals, args: &[String]) -> Result<(Value, Vec<String>), DataError> {
+    // Split the deliverer command off before any other read, so its
+    // flags can't grant a sender, pick a registry, or name a team --
+    // through flag_tokens, so a --argv an option took as its value
+    // stays that value.
+    let (args, argv) = split_argv(args);
     let team = positional(args)
         .into_iter()
         .next()
@@ -1419,9 +2396,13 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         }
     });
     let (coordinator, deliverer) = if let Some(registry) = &registry {
+        let mut deliverer = json!({"kind": deliver, "registry": crate::jsonfile::expand_home(registry).to_string_lossy()});
+        if deliver == "command" {
+            deliverer["argv"] = json!(argv);
+        }
         (
             json!({"designation": "registry", "comment": "the registry's own coordinator designation; agentctl keeps it current"}),
-            json!({"kind": deliver, "registry": crate::jsonfile::expand_home(registry).to_string_lossy()}),
+            deliverer,
         )
     } else if has_flag(args, "--coordinator-self") {
         let pid: u64 = match flag_value(args, "--coordinator-pid") {
@@ -1437,12 +2418,6 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             identity_of(pid).ok_or_else(|| err("usage", format!("process {pid} is not live")))?;
         let mut deliverer = json!({"kind": deliver});
         if deliver == "command" {
-            let argv: Vec<String> = args
-                .iter()
-                .skip_while(|a| *a != "--argv")
-                .skip(1)
-                .cloned()
-                .collect();
             deliverer["argv"] = json!(argv);
         }
         (
@@ -1525,31 +2500,46 @@ fn cmd_init(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         }
     }
     write_json_atomic(&path, &declaration)?;
-    println!(
+    let mut lines = vec![format!(
         "declared team {team} on {} ({})",
         globals.host,
         path.display()
-    );
+    )];
+    let mut warnings: Vec<String> = Vec::new();
     if has_flag(args, "--coordinator-self") {
-        println!(
-            "warning: this declaration pins the current harness process; when that session is retired the pin goes stale and deliveries can be lost - prefer `agent-teams init {team} --registry <registry>`, which names only the registry and resolves its designated coordinator at send time (#721)"
-        );
+        warnings.push(format!(
+            "this declaration pins the current harness process; when that session is retired the pin goes stale and deliveries can be lost - prefer `agent-teams init {team} --registry <registry>`, which names only the registry and resolves its designated coordinator at send time (#721)"
+        ));
     }
     if declaration["deliverer"]
         .get("agent")
         .and_then(Value::as_str)
         .is_some()
     {
-        println!(
-            "warning: this declaration pins deliverer agent {:?}; a pinned name goes stale when that agent is retired - name the registry instead (#721)",
+        warnings.push(format!(
+            "this declaration pins deliverer agent {:?}; a pinned name goes stale when that agent is retired - name the registry instead (#721)",
             declaration["deliverer"]["agent"].as_str().unwrap_or_default()
-        );
+        ));
     }
-    if deliver == "hook-inbox" {
-        println!("hook-inbox never wakes an idle agent. Add this harness hook:");
-        println!("  command: agent-teams hook --team {team}   (UserPromptSubmit or Stop)");
+    for warning in &warnings {
+        lines.push(format!("warning: {warning}"));
     }
-    Ok(0)
+    let hook = (deliver == "hook-inbox").then(|| {
+        lines.push("hook-inbox never wakes an idle agent. Add this harness hook:".to_string());
+        lines.push(format!(
+            "  command: agent-teams hook --team {team}   (UserPromptSubmit or Stop)"
+        ));
+        format!("agent-teams hook --team {team}")
+    });
+    Ok((
+        json!({
+            "schema": "agent-teams-init/v1", "team": team, "host": globals.host,
+            "declaration": path.display().to_string(),
+            "deliverer": declaration.get("deliverer").and_then(|d| d.get("kind")),
+            "warnings": warnings, "hook_command": hook,
+        }),
+        lines,
+    ))
 }
 
 /// Which team a `--from-service` sender speaks for (#861): the service
@@ -2211,7 +3201,20 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 format!("refused: repeat (already {state} as {id}; pass --key or --again to send it again)"),
             ));
         }
-        println!("{id} {state} (retry of the same key)");
+        // JSON on the retry path too (#3358): a service caller had to
+        // regex this text line, because it was the one answer a send
+        // under --json didn't give as a document. The phrase travels
+        // in the document, since that caller also reads it to tell a
+        // 65 after a 76 from a fresh refusal.
+        if globals.json {
+            print_json(&json!({
+                "id": id, "key": key, "state": state,
+                "tag": team_tag(&existing["envelope"]),
+                "retry": true, "detail": "retry of the same key", "steps": [],
+            }))?;
+        } else {
+            println!("{id} {state} (retry of the same key)");
+        }
         return Ok(exit_code_for(&state));
     }
     let now_ms = now_unix_ms();
@@ -2330,7 +3333,7 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                         &crate::sender::outbox_path(&globals.state, &id),
                         &outbox_entry,
                     )?;
-                    if globals.json || has_flag(args, "--json") {
+                    if globals.json {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&json!({
@@ -2370,7 +3373,7 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             "to": addressed_to, "state": result.state, "tag": team_tag(&envelope),
         }),
     );
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -2473,9 +3476,6 @@ fn cmd_reply(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     if let Some(from_team) = flag_value(args, "--from-team") {
         send_args.extend(["--from-team".into(), from_team]);
     }
-    if has_flag(args, "--json") {
-        send_args.push("--json".into());
-    }
     if has_flag(args, "--queue-anyway") {
         send_args.push("--queue-anyway".into());
     }
@@ -2513,7 +3513,14 @@ fn cmd_retract(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             envelope,
         )?;
         let answer = retract(&globals.state, to_team, &id, deliverer.as_ref())?;
-        println!("{id}: {}", answer["outcome"].as_str().unwrap_or("?"));
+        if globals.json {
+            print_json(&json!({
+                "schema": "agent-teams-retract/v1", "id": id,
+                "outcome": answer["outcome"], "state": answer.get("state"),
+            }))?;
+        } else {
+            println!("{id}: {}", answer["outcome"].as_str().unwrap_or("?"));
+        }
         return Ok(if answer["outcome"] == "retracted" {
             65
         } else {
@@ -2700,7 +3707,7 @@ fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     } else {
         outcome
     };
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -2914,7 +3921,7 @@ fn write_body_out(out_path: &str, body: &str, force: bool) -> Result<(), DataErr
     Ok(())
 }
 
-fn cmd_outbox(globals: &Globals) -> Result<i32, DataError> {
+fn cmd_outbox(globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
     let dir = crate::sender::outbox_dir(&globals.state);
     let mut rows = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -2983,7 +3990,14 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .truncate(false)
         .open(globals.state.join("pump.lock"))?;
     if fs2::FileExt::try_lock_exclusive(&lock_file).is_err() {
-        println!("pump: another pump is running on this state directory; nothing done");
+        if globals.json {
+            print_json(&json!({
+                "schema": "agent-teams-pump/v1", "ran": false, "entries": [], "worst": 0,
+                "detail": "another pump is running on this state directory; nothing done",
+            }))?;
+        } else {
+            println!("pump: another pump is running on this state directory; nothing done");
+        }
         return Ok(0);
     }
     // Unlocked explicitly when the pump returns, not only closed (#1032).
@@ -3001,6 +4015,10 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let dir = crate::sender::outbox_dir(&globals.state);
     let mut worst = 0;
     let mut count = 0;
+    // One row per entry the pump reported on, so --json carries the
+    // skips and the refused hint beside the walks instead of a summary
+    // a caller can't act on.
+    let mut rows: Vec<Value> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for file in entries.flatten() {
             if !crate::ledger::is_entry_file_name(&file.file_name().to_string_lossy()) {
@@ -3046,10 +4064,17 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             }
             if retry_refused && state == "refused" {
                 // A successor under a new key, never the refused ID (9.4).
-                println!(
-                    "{}: refused; send a successor with --key <key>~2 (pump never reopens a refused ID)",
-                    entry["id"].as_str().unwrap_or("?")
-                );
+                let id = entry["id"].as_str().unwrap_or("?").to_string();
+                rows.push(json!({
+                    "id": id, "outcome": "refused", "state": "refused",
+                    "reason": "send a successor with --key <key>~2 (pump never reopens a refused ID)",
+                    "exit_code": null,
+                }));
+                if !globals.json {
+                    println!(
+                        "{id}: refused; send a successor with --key <key>~2 (pump never reopens a refused ID)"
+                    );
+                }
                 continue;
             }
             let (to_team, to_host_arg) =
@@ -3061,14 +4086,14 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             {
                 Ok(team_entry) => team_entry.clone(),
                 Err(error) => {
-                    report_pump_skip(globals, &mut entry, &error.to_string());
+                    report_pump_skip(globals, &mut entry, &error.to_string(), &mut rows);
                     count += 1;
                     continue;
                 }
             };
             let Some(host_obj) = teams.hosts.get(&team_entry.host).cloned() else {
                 let reason = format!("no host {:?} in teams.json", team_entry.host);
-                report_pump_skip(globals, &mut entry, &reason);
+                report_pump_skip(globals, &mut entry, &reason, &mut rows);
                 count += 1;
                 continue;
             };
@@ -3089,7 +4114,7 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             ) {
                 Ok(route_objs) => route_objs,
                 Err(error) => {
-                    report_pump_skip(globals, &mut entry, &error.to_string());
+                    report_pump_skip(globals, &mut entry, &error.to_string(), &mut rows);
                     count += 1;
                     continue;
                 }
@@ -3112,17 +4137,30 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             ) {
                 Ok(result) => result,
                 Err(error) => {
-                    report_pump_skip(globals, &mut entry, &error.to_string());
+                    report_pump_skip(globals, &mut entry, &error.to_string(), &mut rows);
                     count += 1;
                     continue;
                 }
             };
-            println!("{}: {}", entry["id"].as_str().unwrap_or("?"), result.state);
+            let id = entry["id"].as_str().unwrap_or("?").to_string();
+            rows.push(json!({
+                "id": id, "outcome": "walked", "state": result.state,
+                "exit_code": result.exit_code, "reason": null,
+            }));
+            if !globals.json {
+                println!("{id}: {}", result.state);
+            }
             worst = worst.max(result.exit_code);
             count += 1;
         }
     }
-    if count == 0 {
+    if globals.json {
+        // Entries keep the directory's order, as the text lines did.
+        print_json(&json!({
+            "schema": "agent-teams-pump/v1", "ran": true, "entries": rows,
+            "worst": worst, "detail": null,
+        }))?;
+    } else if count == 0 {
         println!("pump: nothing to do");
     }
     Ok(worst)
@@ -3131,9 +4169,19 @@ fn cmd_pump(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
 /// Report an outbox entry `pump` could not walk this run (#2420): printed with the reason,
 /// logged, and kept on the entry as `pump_skipped` {reason, at}, so `status` and `outbox` show
 /// it. The entry stays in the outbox and is tried again on the next pump.
-fn report_pump_skip(globals: &Globals, entry: &mut Value, reason: &str) {
+fn report_pump_skip(globals: &Globals, entry: &mut Value, reason: &str, rows: &mut Vec<Value>) {
     let id = entry["id"].as_str().unwrap_or("?").to_string();
-    println!("{id}: skipped: {reason}");
+    rows.push(json!({
+        "id": id, "outcome": "skipped",
+        // The same default cmd_pump judged it by, so the row's state
+        // is a string like every other row's, and no code, since
+        // nothing was walked.
+        "state": entry["state"].as_str().unwrap_or("deferred"),
+        "reason": reason, "exit_code": null,
+    }));
+    if !globals.json {
+        println!("{id}: skipped: {reason}");
+    }
     crate::sender::log_event(
         &globals.state,
         &json!({"event": "pump", "outcome": "skipped", "id": id, "reason": reason}),
@@ -3161,20 +4209,33 @@ fn cmd_prune(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         )],
         None => crate::ledger::prune_all(&globals.state, now_ms)?,
     };
+    let mut stores: Vec<Value> = Vec::new();
     for (team, removed) in &teams {
+        stores.push(json!({"store": "ledger", "team": team, "removed": removed}));
         if *removed > 0 {
-            println!("pruned {removed} ledger entries in team {team}");
+            if !globals.json {
+                println!("pruned {removed} ledger entries in team {team}");
+            }
             total += removed;
         }
     }
     if wanted.is_none() {
         let removed = crate::ledger::prune_outbox(&globals.state, now_ms)?;
+        stores.push(json!({"store": "outbox", "team": null, "removed": removed}));
         if removed > 0 {
-            println!("pruned {removed} outbox entries");
+            if !globals.json {
+                println!("pruned {removed} outbox entries");
+            }
             total += removed;
         }
     }
-    println!("prune: {total} entries removed");
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-prune/v1", "stores": stores, "removed": total,
+        }))?;
+    } else {
+        println!("prune: {total} entries removed");
+    }
     Ok(0)
 }
 
@@ -3189,19 +4250,34 @@ fn cmd_seen(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     }
     match find_ledger_entry_any_team(globals, &id) {
         Some((team, entry)) => {
-            println!(
-                "{id}: {} in team {team}'s ledger{}",
-                entry["state"].as_str().unwrap_or("?"),
-                entry
-                    .get("recorded_at")
-                    .and_then(Value::as_str)
-                    .map(|at| format!(" since {at}"))
-                    .unwrap_or_default()
-            );
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-seen/v1", "id": id, "known": true,
+                    "team": team, "state": entry.get("state"),
+                    "recorded_at": entry.get("recorded_at"),
+                }))?;
+            } else {
+                println!(
+                    "{id}: {} in team {team}'s ledger{}",
+                    entry["state"].as_str().unwrap_or("?"),
+                    entry
+                        .get("recorded_at")
+                        .and_then(Value::as_str)
+                        .map(|at| format!(" since {at}"))
+                        .unwrap_or_default()
+                );
+            }
             Ok(0)
         }
         None => {
-            println!("{id}: not seen here");
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-seen/v1", "id": id, "known": false,
+                    "team": null, "state": null, "recorded_at": null,
+                }))?;
+            } else {
+                println!("{id}: not seen here");
+            }
             Ok(1)
         }
     }
@@ -3236,7 +4312,14 @@ fn cmd_resolve(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         &crate::ledger::entry_path(&globals.state, &team, &id),
         &entry,
     )?;
-    println!("{id}: {}", entry["state"].as_str().unwrap_or("?"));
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-resolve/v1", "id": id, "team": team,
+            "state": entry.get("state"), "detail": entry.get("detail"),
+        }))?;
+    } else {
+        println!("{id}: {}", entry["state"].as_str().unwrap_or("?"));
+    }
     Ok(0)
 }
 
@@ -3729,7 +4812,7 @@ fn cmd_relay(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         Some("possibly") => cmd_relay_possibly(globals, args),
         _ => Err(err(
             "usage",
-            "relay subcommands: setup, status, announce, teams, confirm, trust-key, keys, untrust-key, reset-sig-v2, ban, unban, alarms, keygen, quarantine, possibly",
+            format!("relay subcommands: {}", subcommand_list("relay")),
         )),
     }
 }
@@ -3764,6 +4847,13 @@ fn cmd_relay_quarantine(globals: &Globals, args: &[String]) -> Result<i32, DataE
         }
         Some("retry") => {
             let results = crate::relay::retry_quarantine(&globals.state, &globals.host, target)?;
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-relay-quarantine-retry/v1",
+                    "results": results.iter().map(|(id, outcome)| json!({"id": id, "outcome": outcome})).collect::<Vec<_>>(),
+                }))?;
+                return Ok(0);
+            }
             if results.is_empty() {
                 println!("no quarantined post matched");
             }
@@ -3779,7 +4869,13 @@ fn cmd_relay_quarantine(globals: &Globals, args: &[String]) -> Result<i32, DataE
                     "relay quarantine dismiss needs a quarantine ID",
                 ));
             };
-            if crate::relay::drop_quarantined(&globals.state, id)? {
+            let removed = crate::relay::drop_quarantined(&globals.state, id)?;
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-relay-quarantine-dismiss/v1",
+                    "id": id, "removed": removed, "delivered": false,
+                }))?;
+            } else if removed {
                 println!(
                     "{} quarantined post {id} (not delivered)",
                     if verb == "drop" {
@@ -3788,11 +4884,10 @@ fn cmd_relay_quarantine(globals: &Globals, args: &[String]) -> Result<i32, DataE
                         "dismissed"
                     }
                 );
-                Ok(0)
             } else {
                 println!("no quarantined post with ID {id}");
-                Ok(1)
             }
+            Ok(if removed { 0 } else { 1 })
         }
         _ => Err(err(
             "usage",
@@ -3809,11 +4904,17 @@ fn cmd_relay_keygen(globals: &Globals, args: &[String]) -> Result<i32, DataError
         )
     })?;
     let (_, public) = crate::relay::ensure_signing_key(&globals.state, &team, &globals.host)?;
+    let fingerprint = crate::envelope::sha256_hex(public.as_bytes())[..16].to_string();
+    if globals.json {
+        // The public key only, as in text: the seed has no form here.
+        print_json(&json!({
+            "schema": "agent-teams-relay-keygen/v1", "team": team,
+            "host": globals.host, "pubkey": public, "fingerprint": fingerprint,
+        }))?;
+        return Ok(0);
+    }
     println!("{team}@{} public key: {public}", globals.host);
-    println!(
-        "fingerprint: {}",
-        &crate::envelope::sha256_hex(public.as_bytes())[..16]
-    );
+    println!("fingerprint: {fingerprint}");
     println!(
         "the private seed stays in this host's agent-teams state (mode 0600) and is never posted"
     );
@@ -3967,7 +5068,7 @@ fn quarantine_summary(globals: &Globals) -> Value {
     })
 }
 
-fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+fn cmd_relay_status(globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
     let defs = relay_route_defs(globals)?;
     let declarations = load_declarations(&globals.state).unwrap_or_default();
     let store = crate::relay::load_store(&globals.state);
@@ -3995,7 +5096,7 @@ fn cmd_relay_status(globals: &Globals, args: &[String]) -> Result<i32, DataError
             "Candidates are never admitted. Only declaration/bridge peer mappings and confirmed peers speak for a team.",
         ],
     });
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(0);
     }
@@ -4114,6 +5215,16 @@ fn cmd_relay_possibly(globals: &Globals, args: &[String]) -> Result<i32, DataErr
             .get(2)
             .ok_or_else(|| err("usage", "relay possibly dismiss needs an ID"))?;
         return match crate::relay::dismiss_possibly(&globals.state, id)? {
+            crate::relay::DismissOutcome::Dismissed(texts) if globals.json => {
+                print_json(&json!({
+                    "schema": "agent-teams-relay-possibly/v1", "id": id,
+                    "dismissed": true,
+                    "parts": texts.iter().map(|(index, text)| json!({
+                        "index": index, "bytes": text.len(), "text": text,
+                    })).collect::<Vec<_>>(),
+                }))?;
+                Ok(0)
+            }
             crate::relay::DismissOutcome::Dismissed(texts) => {
                 // Each kept text as its own block (#2566 review round
                 // 13): lines that could pass for a header are indented
@@ -4159,6 +5270,13 @@ fn cmd_relay_possibly(globals: &Globals, args: &[String]) -> Result<i32, DataErr
         };
     }
     let rows = crate::relay::possibly_parts_summary(&globals.state);
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-possibly/v1",
+            "held": rows.iter().map(|(id, parts)| json!({"id": id, "parts": parts})).collect::<Vec<_>>(),
+        }))?;
+        return Ok(0);
+    }
     if rows.is_empty() {
         println!("no possibly-delivered parts held");
     }
@@ -4174,6 +5292,12 @@ fn cmd_relay_possibly(globals: &Globals, args: &[String]) -> Result<i32, DataErr
 }
 
 fn cmd_relay_announce(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    if globals.json && has_flag(args, "--print") {
+        return Err(err(
+            "usage",
+            "relay announce --print prints the post itself, so it has no --json form; --json describes a posted announce",
+        ));
+    }
     let route_name = flag_value(args, "--route")
         .ok_or_else(|| err("usage", "relay announce needs --route R"))?;
     let routes = globals.load_routes()?;
@@ -4238,10 +5362,17 @@ fn cmd_relay_announce(globals: &Globals, args: &[String]) -> Result<i32, DataErr
     route
         .post_text(&text)
         .map_err(|reason| err("relay-post", reason))?;
-    println!(
-        "announced {team}@{} as {sender_id} in channel {}",
-        globals.host, route.channel
-    );
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-announce/v1", "team": team,
+            "host": globals.host, "sender_id": sender_id, "channel": route.channel,
+        }))?;
+    } else {
+        println!(
+            "announced {team}@{} as {sender_id} in channel {}",
+            globals.host, route.channel
+        );
+    }
     Ok(0)
 }
 
@@ -4252,7 +5383,7 @@ fn cmd_relay_teams(globals: &Globals, args: &[String]) -> Result<i32, DataError>
         (None, None) => None,
     };
     let rows = crate::relay::known_teams(&globals.state, repo_filter.as_deref());
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!("{}", serde_json::to_string_pretty(&json!(rows))?);
         return Ok(0);
     }
@@ -4278,6 +5409,49 @@ fn cmd_relay_teams(globals: &Globals, args: &[String]) -> Result<i32, DataError>
         );
     }
     Ok(0)
+}
+
+/// One confirmed mapping in either form, so the trusted-route and
+/// owner-approval branches can't describe the same drain differently.
+fn print_confirmed(
+    globals: &Globals,
+    sender: &str,
+    team: &str,
+    host: &str,
+    source: &str,
+    words: &str,
+    delivered: &crate::relay::DrainOutcome,
+) -> Result<(), DataError> {
+    if globals.json {
+        return print_json(&json!({
+            "schema": "agent-teams-relay-confirm/v1", "confirmed": true,
+            "sender": sender, "team": team, "host": host, "source": source,
+            "delivered": delivered.delivered,
+            "kept_quarantined": delivered.dropped.iter()
+                .map(|(id, state)| json!({"id": id, "state": state}))
+                .collect::<Vec<_>>(),
+            "detail": null, "fix": null,
+        }));
+    }
+    println!(
+        "confirmed {sender} -> {team}@{host} ({words}); delivered {} quarantined post(s): {}{}",
+        delivered.delivered.len(),
+        delivered.delivered.join(", "),
+        if delivered.dropped.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; refused by the ledger and kept quarantined: {}",
+                delivered
+                    .dropped
+                    .iter()
+                    .map(|(id, state)| format!("{id} ({state})"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    );
+    Ok(())
 }
 
 fn cmd_relay_confirm(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
@@ -4415,16 +5589,15 @@ fn cmd_relay_confirm(globals: &Globals, args: &[String]) -> Result<i32, DataErro
         }
         crate::relay::close_alarm(&globals.state, &sender)?;
         let delivered = crate::relay::drain_quarantine(&globals.state, &globals.host)?;
-        println!(
-            "confirmed {sender} -> {team}@{host} (verified over a trusted route); delivered {} quarantined post(s): {}{}",
-            delivered.delivered.len(),
-            delivered.delivered.join(", "),
-            if delivered.dropped.is_empty() {
-                String::new()
-            } else {
-                format!("; refused by the ledger and kept quarantined: {}", delivered.dropped.iter().map(|(id, state)| format!("{id} ({state})")).collect::<Vec<_>>().join(", "))
-            }
-        );
+        print_confirmed(
+            globals,
+            &sender,
+            &team,
+            &host,
+            "trusted-route",
+            "verified over a trusted route",
+            &delivered,
+        )?;
         return Ok(0);
     }
     if has_flag(args, "--owner-approved") {
@@ -4444,22 +5617,31 @@ fn cmd_relay_confirm(globals: &Globals, args: &[String]) -> Result<i32, DataErro
         }
         crate::relay::close_alarm(&globals.state, &sender)?;
         let delivered = crate::relay::drain_quarantine(&globals.state, &globals.host)?;
-        println!(
-            "confirmed {sender} -> {team}@{host} (owner approval); delivered {} quarantined post(s): {}{}",
-            delivered.delivered.len(),
-            delivered.delivered.join(", "),
-            if delivered.dropped.is_empty() {
-                String::new()
-            } else {
-                format!("; refused by the ledger and kept quarantined: {}", delivered.dropped.iter().map(|(id, state)| format!("{id} ({state})")).collect::<Vec<_>>().join(", "))
-            }
-        );
+        print_confirmed(
+            globals,
+            &sender,
+            &team,
+            &host,
+            "owner",
+            "owner approval",
+            &delivered,
+        )?;
         return Ok(0);
     }
-    println!("candidate {sender} claims {team}@{host}, but no trusted route confirms it.");
-    println!("Owner: if this mapping is right, approve it with one line:");
-    println!("  agent-teams relay confirm {sender} --owner-approved");
-    println!("Until then it is not admitted anywhere.");
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-confirm/v1", "confirmed": false,
+            "sender": sender, "team": team, "host": host, "source": null,
+            "delivered": [], "kept_quarantined": [],
+            "detail": "no trusted route confirms it; until an owner approves it, it is not admitted anywhere",
+            "fix": format!("agent-teams relay confirm {sender} --owner-approved"),
+        }))?;
+    } else {
+        println!("candidate {sender} claims {team}@{host}, but no trusted route confirms it.");
+        println!("Owner: if this mapping is right, approve it with one line:");
+        println!("  agent-teams relay confirm {sender} --owner-approved");
+        println!("Until then it is not admitted anywhere.");
+    }
     Ok(1)
 }
 
@@ -4520,26 +5702,49 @@ fn cmd_relay_trust_key(globals: &Globals, args: &[String]) -> Result<i32, DataEr
         }
     }
     let Some(pubkey) = probed_key.filter(|key| !key.is_empty()) else {
-        println!(
-            "no trusted route reports a relay signing key for {team}@{host}; nothing trusted. \
-             Have that host run `agent-teams relay keygen --team {team}` and announce, or check \
-             that a direct route to {host} works."
+        let detail = format!(
+            "no trusted route reports a relay signing key for {team}@{host}; nothing trusted. Have that host run `agent-teams relay keygen --team {team}` and announce, or check that a direct route to {host} works."
         );
+        if globals.json {
+            print_json(&json!({
+                "schema": "agent-teams-relay-trust-key/v1", "ok": false,
+                "team": team, "host": host, "detail": detail,
+            }))?;
+        } else {
+            println!("{detail}");
+        }
         return Ok(1);
     };
     // Re-keying is explicit: a different key already trusted refuses
     // without --replace, and the change is printed either way.
     let replace = has_flag(args, "--replace");
+    let mut replaced: Option<String> = None;
     if let Some(old) = crate::relay::trusted_key(&globals.state, &team, &host) {
         if old != pubkey && !replace {
-            println!(
-                "{team}@{host} already trusts a different key:\n  old: {old}\n  new: {pubkey}\n\
-                 Nothing changed. Re-run with --replace to re-key."
-            );
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-relay-trust-key/v1", "ok": false,
+                    "team": team, "host": host, "old_pubkey": old, "pubkey": pubkey,
+                    "detail": "already trusts a different key; nothing changed. Re-run with --replace to re-key.",
+                }))?;
+            } else {
+                println!(
+                    "{team}@{host} already trusts a different key:\n  old: {old}\n  new: {pubkey}\n\
+                     Nothing changed. Re-run with --replace to re-key."
+                );
+            }
             return Ok(1);
         }
         if old != pubkey {
-            println!("replacing the trusted key for {team}@{host}:\n  old: {old}\n  new: {pubkey}");
+            // Under --json the old key travels in the document below.
+            // Printed first, it made a re-key's stdout unparseable
+            // exactly where a caller most wanted the answer.
+            if !globals.json {
+                println!(
+                    "replacing the trusted key for {team}@{host}:\n  old: {old}\n  new: {pubkey}"
+                );
+            }
+            replaced = Some(old);
         }
     }
     crate::relay::trust_key(&globals.state, &team, &host, &pubkey, "trusted-route")?;
@@ -4557,13 +5762,14 @@ fn cmd_relay_trust_key(globals: &Globals, args: &[String]) -> Result<i32, DataEr
         .map(|(id, _)| id.as_str())
         .collect();
     crate::relay::close_alarms_claiming(&globals.state, &team, &host)?;
-    if globals.json || has_flag(args, "--json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(
-                &json!({"team": team, "host": host, "pubkey": pubkey, "source": "trusted-route", "released": released_ids})
-            )?
-        );
+    if globals.json {
+        // The clean success document keeps its exact fields; a re-key
+        // gains the old key it used to print in front of it.
+        let mut document = json!({"team": team, "host": host, "pubkey": pubkey, "source": "trusted-route", "released": released_ids});
+        if let Some(old) = replaced {
+            document["replaced_pubkey"] = json!(old);
+        }
+        print_json(&document)?;
     } else {
         println!(
             "trusted the signing key for {team}@{host} (from its host's probe over a trusted \
@@ -4581,9 +5787,9 @@ fn cmd_relay_trust_key(globals: &Globals, args: &[String]) -> Result<i32, DataEr
     Ok(0)
 }
 
-fn cmd_relay_keys(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+fn cmd_relay_keys(globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
     let keys = crate::relay::trusted_keys(&globals.state);
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!("{}", serde_json::to_string_pretty(&json!({"keys": keys}))?);
         return Ok(0);
     }
@@ -4617,13 +5823,18 @@ fn cmd_relay_untrust_key(globals: &Globals, args: &[String]) -> Result<i32, Data
                 format!("relay untrust-key needs FLEET@HOST, not {target:?}"),
             )
         })?;
-    if crate::relay::untrust_key(&globals.state, team, host)? {
+    let removed = crate::relay::untrust_key(&globals.state, team, host)?;
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-untrust-key/v1",
+            "team": team, "host": host, "removed": removed,
+        }))?;
+    } else if removed {
         println!("removed the trusted signing key for {team}@{host}");
-        Ok(0)
     } else {
         println!("no trusted signing key recorded for {team}@{host}");
-        Ok(1)
     }
+    Ok(if removed { 0 } else { 1 })
 }
 
 fn cmd_relay_reset_sig_v2(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
@@ -4640,15 +5851,20 @@ fn cmd_relay_reset_sig_v2(globals: &Globals, args: &[String]) -> Result<i32, Dat
                 format!("relay reset-sig-v2 needs FLEET@HOST, not {target:?}"),
             )
         })?;
-    if crate::relay::reset_trusted_key_sig_v2(&globals.state, team, host)? {
+    let cleared = crate::relay::reset_trusted_key_sig_v2(&globals.state, team, host)?;
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-reset-sig-v2/v1",
+            "team": team, "host": host, "cleared": cleared,
+        }))?;
+    } else if cleared {
         println!(
             "cleared the sticky envelope-v2 record for {team}@{host}: its sig-only envelopes are admitted again until it next verifies a v2 signature"
         );
-        Ok(0)
     } else {
         println!("no sticky envelope-v2 record for {team}@{host}");
-        Ok(1)
     }
+    Ok(if cleared { 0 } else { 1 })
 }
 
 fn cmd_relay_ban(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
@@ -4657,7 +5873,13 @@ fn cmd_relay_ban(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .nth(1)
         .ok_or_else(|| err("usage", "relay ban needs a SENDER id"))?;
     crate::relay::ban_sender(&globals.state, &sender)?;
-    println!("banned {sender} in the relay: its alarm stops and its posts are dropped");
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-ban/v1", "sender": sender, "banned": true,
+        }))?;
+    } else {
+        println!("banned {sender} in the relay: its alarm stops and its posts are dropped");
+    }
     Ok(0)
 }
 
@@ -4667,11 +5889,17 @@ fn cmd_relay_unban(globals: &Globals, args: &[String]) -> Result<i32, DataError>
         .nth(1)
         .ok_or_else(|| err("usage", "relay unban needs a SENDER id"))?;
     crate::relay::unban_sender(&globals.state, &sender)?;
-    println!("unbanned {sender} in the relay: it is a stranger again until confirmed");
+    if globals.json {
+        print_json(&json!({
+            "schema": "agent-teams-relay-ban/v1", "sender": sender, "banned": false,
+        }))?;
+    } else {
+        println!("unbanned {sender} in the relay: it is a stranger again until confirmed");
+    }
     Ok(0)
 }
 
-fn cmd_relay_alarms(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+fn cmd_relay_alarms(globals: &Globals, _args: &[String]) -> Result<i32, DataError> {
     // #2420: posts a #2160 build held for a body-hash mismatch are delivered now.
     let _ = crate::relay::replay_held_body_hash_posts(&globals.state, &globals.host);
     let raised = crate::relay::raise_due_alarms(&globals.state, now_unix_ms())?;
@@ -4680,7 +5908,7 @@ fn cmd_relay_alarms(globals: &Globals, args: &[String]) -> Result<i32, DataError
         .iter()
         .filter(|alarm| alarm.get("state").and_then(Value::as_str) == Some("open"))
         .collect();
-    if globals.json || has_flag(args, "--json") {
+    if globals.json {
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({"raised_now": raised, "alarms": all}))?
@@ -4739,7 +5967,10 @@ fn cmd_relay_alarms(globals: &Globals, args: &[String]) -> Result<i32, DataError
 fn cmd_ssh(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let verb = positional(args).into_iter().next();
     if verb.as_deref() != Some("enroll") {
-        return Err(err("usage", "ssh subcommand: enroll"));
+        return Err(err(
+            "usage",
+            format!("ssh subcommands: {}", subcommand_list("ssh")),
+        ));
     }
     let peer =
         flag_value(args, "--peer").ok_or_else(|| err("usage", "ssh enroll needs --peer HOST"))?;
@@ -4789,7 +6020,12 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let (verb, route_name) = match parts.as_slice() {
         [v] => (v.as_str(), None),
         [v, r, ..] => (v.as_str(), Some(r.clone())),
-        [] => return Err(err("usage", "link run|up|down|status [ROUTE]")),
+        [] => {
+            return Err(err(
+                "usage",
+                format!("link subcommands: {} [ROUTE]", subcommand_list("link")),
+            ))
+        }
     };
     let teams = globals.load_teams()?;
     let routes = globals.load_routes()?;
@@ -4797,6 +6033,7 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         "status" => {
             let dir = globals.links_dir();
             let mut any = false;
+            let mut rows: Vec<Value> = Vec::new();
             for (name, def) in &routes.routes {
                 if def.driver != "ssh" {
                     continue;
@@ -4823,6 +6060,7 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 let parsed = recorded
                     .as_deref()
                     .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                let health = parsed.clone();
                 let stale = if recorded.is_some() && parsed.is_none() {
                     " (stale: unreadable health record; a sender tries the route)".to_string()
                 } else {
@@ -4848,9 +6086,21 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                         })
                         .unwrap_or_default()
                 };
-                println!("{name}: {}{stale}", state_text.trim());
+                rows.push(json!({
+                    "route": name,
+                    "health": health.unwrap_or_else(|| json!({"state": "unknown"})),
+                    "stale": !stale.is_empty(),
+                    "stale_reason": if stale.is_empty() { Value::Null } else { json!(stale.trim().trim_start_matches('(').trim_end_matches(')')) },
+                }));
+                if !globals.json {
+                    println!("{name}: {}{stale}", state_text.trim());
+                }
             }
-            if !any {
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-link-status/v1", "links": rows,
+                }))?;
+            } else if !any {
                 println!("no ssh routes");
             }
             Ok(0)
@@ -4883,6 +6133,9 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         "down" => {
             let name = route_name.ok_or_else(|| err("usage", "link down needs a ROUTE"))?;
             let socket = crate::route::control_socket(&name);
+            // Discarded, never inherited: under --json stdout is one
+            // document, and whatever ssh or a ProxyCommand prints
+            // isn't part of it.
             let _ = std::process::Command::new("ssh")
                 .args([
                     "-O",
@@ -4891,9 +6144,19 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                     &format!("ControlPath={}", socket.display()),
                     "x",
                 ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
                 .status();
             write_link_state(globals, &name, "down", None, 0, true);
-            println!("{name}: down");
+            if globals.json {
+                print_json(&json!({
+                    "schema": "agent-teams-link/v1", "route": name,
+                    "state": "down", "manual": true, "peer_boot_id": null,
+                }))?;
+            } else {
+                println!("{name}: down");
+            }
             Ok(0)
         }
         other => Err(err("usage", format!("unknown link verb {other:?}"))),
@@ -4981,11 +6244,19 @@ fn link_run(
                     false,
                 );
                 if once {
-                    println!(
-                        "{}: up (peer boot {})",
-                        route.name,
-                        answer["boot_id"].as_str().unwrap_or("?")
-                    );
+                    if globals.json {
+                        print_json(&json!({
+                            "schema": "agent-teams-link/v1", "route": route.name,
+                            "state": "up", "manual": false,
+                            "peer_boot_id": answer.get("boot_id"),
+                        }))?;
+                    } else {
+                        println!(
+                            "{}: up (peer boot {})",
+                            route.name,
+                            answer["boot_id"].as_str().unwrap_or("?")
+                        );
+                    }
                     return Ok(0);
                 }
             }
@@ -4998,7 +6269,14 @@ fn link_run(
                 };
                 write_link_state(globals, &route.name, state, None, failures, false);
                 if once {
-                    println!("{}: {state}", route.name);
+                    if globals.json {
+                        print_json(&json!({
+                            "schema": "agent-teams-link/v1", "route": route.name,
+                            "state": state, "manual": false, "peer_boot_id": null,
+                        }))?;
+                    } else {
+                        println!("{}: {state}", route.name);
+                    }
                     return Ok(1);
                 }
             }
@@ -5638,5 +6916,219 @@ mod held_tests {
         assert!(held_terminal("stranded"));
         assert!(held_terminal("delivered"));
         assert!(!held_terminal("accepted"));
+    }
+}
+
+#[cfg(test)]
+mod cli_table_tests {
+    use super::*;
+
+    #[test]
+    fn the_table_is_the_whole_surface_and_the_help_renders_it() {
+        // The recount at the slice's base (#3358): 32 commands plus
+        // --version, where the inventory that prompted the plan said
+        // about 31 and the old help named 27 of them. There's no
+        // dispatch match beside the table to drift from it: each row
+        // carries its handler, so a row whose arm was never written
+        // doesn't compile, and this test holds --version as the one
+        // row without one. What it can't reach is the verb matches
+        // inside relay, link, accepts and quarantine, which the
+        // end-to-end cases invoke verb by verb instead.
+        assert_eq!(COMMANDS.len(), 33);
+        let mut names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), COMMANDS.len(), "a name appears twice");
+        let handlerless: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.run.is_none())
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(handlerless, ["--version"]);
+
+        let help = top_help();
+        let rows: Vec<&str> = help
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("  ")?;
+                if rest.starts_with(' ') {
+                    return None;
+                }
+                let name = rest.split_whitespace().next()?;
+                COMMANDS.iter().any(|c| c.name == name).then_some(name)
+            })
+            .collect();
+        assert_eq!(
+            rows.len(),
+            COMMANDS.len(),
+            "top help rows aren't the table: {rows:?}"
+        );
+        for heading in [
+            "Message a team",
+            "Look at what's here",
+            "Set up teams and routes",
+            "The chat relay",
+            "Repair a ledger by hand",
+            "Run by routes, bridges and deliverers, not by hand",
+            "Learn more",
+        ] {
+            assert!(help.contains(heading), "missing {heading}");
+        }
+        // Nothing moved under adv in this slice, and the help doesn't
+        // promise a tier that isn't there.
+        assert!(!help.contains("adv "), "{help}");
+    }
+
+    #[test]
+    fn every_help_text_names_its_subcommands_and_its_json_answer() {
+        for cmd in COMMANDS {
+            let help = command_help(cmd);
+            assert!(help.starts_with("agent-teams"), "{}: {help}", cmd.name);
+            assert!(!help.contains("@STATE_EXITS@"), "{}", cmd.name);
+            for sub in cmd.subcommands {
+                assert!(help.contains(sub), "{} help doesn't name {sub}", cmd.name);
+            }
+            if cmd.group != Group::Learn {
+                assert!(
+                    help.contains("--json"),
+                    "{} help is silent on --json",
+                    cmd.name
+                );
+                assert!(
+                    help.contains("EXIT STATUS"),
+                    "{} help has no exits",
+                    cmd.name
+                );
+            }
+        }
+        // The five the old help never mentioned, plus the nested forms.
+        let relay = command_help(command("relay").expect("relay"));
+        for needle in [
+            "ban SENDER",
+            "unban SENDER",
+            "alarms",
+            "keygen --team",
+            "quarantine [list]",
+            "quarantine retry",
+            "quarantine dismiss",
+            "possibly dismiss",
+        ] {
+            assert!(relay.contains(needle), "relay help misses {needle}");
+        }
+        assert_eq!(command("relay").expect("relay").subcommands.len(), 15);
+        assert!(subcommand_list("relay").contains("quarantine"));
+    }
+
+    #[test]
+    fn the_state_codes_appear_where_they_are_returned() {
+        for name in ["send", "reply", "status", "receipt", "pump"] {
+            let help = command_help(command(name).expect(name));
+            for code in ["65", "75", "76"] {
+                assert!(help.contains(code), "{name} help misses {code}");
+            }
+            // The states the old table left out.
+            for state in ["fenced", "stranded", "undeliverable", "in-custody"] {
+                assert!(help.contains(state), "{name} help misses {state}");
+            }
+        }
+        for name in ["send", "reply"] {
+            assert!(command_help(command(name).expect(name)).contains("77 backpressure"));
+        }
+        // The mapping itself didn't move, unknown included.
+        assert_eq!(exit_code_for("delivered"), 0);
+        assert_eq!(exit_code_for("accepted"), 75);
+        assert_eq!(exit_code_for("unknown"), 75);
+        assert_eq!(exit_code_for("ambiguous"), 76);
+        assert_eq!(exit_code_for("fenced"), 65);
+    }
+
+    #[test]
+    fn json_refusals_name_the_reason_and_only_the_named_subcommands() {
+        let relay = command("relay").expect("relay");
+        assert!(json_refusal(relay, &["setup".to_string()]).is_some());
+        assert!(json_refusal(relay, &["status".to_string()]).is_none());
+        let link = command("link").expect("link");
+        assert!(json_refusal(link, &["run".to_string(), "r".to_string()]).is_some());
+        assert!(json_refusal(link, &["status".to_string()]).is_none());
+        for name in ["body", "hook", "serve", "drain-one", "ssh", "quickstart"] {
+            let why = json_refusal(command(name).expect(name), &[]).expect(name);
+            assert!(why.contains("has no --json form:"), "{why}");
+        }
+        // The three that advertised --json and ignored it answer now.
+        for name in ["retract", "pump"] {
+            assert_eq!(command(name).expect(name).json, JsonClass::Answers);
+        }
+    }
+
+    #[test]
+    fn help_stands_in_command_position_only() {
+        let send = command("send").expect("send");
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(wants_command_help(send, &args(&["--help"])));
+        assert!(!wants_command_help(
+            send,
+            &args(&["tools", "--text", "--help"])
+        ));
+        let relay = command("relay").expect("relay");
+        assert!(wants_command_help(relay, &args(&["status", "--help"])));
+        assert!(!wants_command_help(
+            relay,
+            &args(&["confirm", "s1", "--help"])
+        ));
+        // The canonical spellings, in the positions the help teaches:
+        // a fleet before accepts' verb, relay's nested verbs, and an
+        // option before the verb.
+        let accepts = command("accepts").expect("accepts");
+        assert!(wants_command_help(
+            accepts,
+            &args(&["tools", "add-kind", "--help"])
+        ));
+        assert!(!wants_command_help(
+            accepts,
+            &args(&["tools", "add-kind", "sim", "--help"])
+        ));
+        for line in [
+            &["quarantine", "list", "--help"][..],
+            &["quarantine", "dismiss", "--help"][..],
+            &["possibly", "dismiss", "--help"][..],
+            &["--team", "tools", "status", "--help"][..],
+        ] {
+            assert!(wants_command_help(relay, &args(line)), "{line:?}");
+        }
+        for line in [
+            &["quarantine", "dismiss", "q1", "--help"][..],
+            &["possibly", "bogus", "--help"][..],
+            // A value can't pose as a verb, and a verb an option took
+            // isn't one either.
+            &["--team", "status", "--help"][..],
+            &["confirm", "status", "--help"][..],
+        ] {
+            assert!(!wants_command_help(relay, &args(line)), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn an_argv_an_option_took_as_its_value_stays_that_value() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The global scan shielded both of these; a raw search for
+        // --argv in the handler gave the token back and lost the
+        // registry beside it.
+        let line = args(&["solo", "--accepts-from", "--argv", "--registry", "R"]);
+        let (head, argv) = split_argv(&line);
+        assert_eq!(head, &line[..]);
+        assert!(argv.is_empty());
+        assert_eq!(flag_value(head, "--registry").as_deref(), Some("R"));
+        assert_eq!(flag_values(head, "--accepts-from"), ["--argv"]);
+        let line = args(&["solo", "--registry", "--argv"]);
+        let (head, argv) = split_argv(&line);
+        assert_eq!(head, &line[..]);
+        assert!(argv.is_empty());
+        assert_eq!(flag_value(head, "--registry").as_deref(), Some("--argv"));
+        // A real --argv still splits, and everything after it is the
+        // deliverer's, its own --argv included.
+        let line = args(&["--registry", "R", "--argv", "/bin/echo", "--argv", "fleet"]);
+        let (head, argv) = split_argv(&line);
+        assert_eq!(positional(head), Vec::<String>::new());
+        assert_eq!(argv, ["/bin/echo", "--argv", "fleet"]);
     }
 }
