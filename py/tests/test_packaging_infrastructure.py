@@ -968,7 +968,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_remove_refuses_an_image_slot_whose_fence_mounted_another_device_while_the_old_one_holds_it",
         "test_remove_refuses_live_process_using_slot",
         "test_result_recorded_frozen_checkout_classifies_as_terminal_and_stays",
-        "test_result_recorded_frozen_checkout_is_removed_by_batch",
         "test_result_recorded_frozen_checkout_still_refuses_direct_recovery",
         "test_result_recorded_frozen_removal_refuses_each_unproven_gate",
         "test_result_recorded_frozen_removal_resumes_from_its_journal",
@@ -1010,6 +1009,18 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The result-recorded frozen removal needs a root-owned exclusion
+    # guard and nothing else privileged, so it runs as mapped namespace
+    # root rather than reaching real sudo on the host (#2685). It isn't
+    # skipped anywhere; this pin keeps it in the namespace partition.
+    frozen_batch_test = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_result_recorded_frozen_checkout_is_removed_by_batch"
+    )
+    assert frozen_batch_test in mapped
+    assert frozen_batch_test not in ordinary
+    assert frozen_batch_test not in mapped_root
 
     makefile = re.sub(
         r"\s+",

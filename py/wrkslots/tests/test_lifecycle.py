@@ -3423,16 +3423,25 @@ def prepare_result_recorded_frozen_checkout(
     return checkout, record, frozen, target_sha
 
 
-@pytest.mark.ordinary_environment
 def test_result_recorded_frozen_checkout_is_removed_by_batch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
+    # Explicitly a namespace-partition case, not a host one and not a skip:
+    # the censuses and host evidence are stubbed, so the only privilege the
+    # removal needs is the root-owned exclusion guard. Mapped namespace
+    # root provides it through the fixture below, where the host partition
+    # reached real sudo and the #2685 guard rightly refused it. The
+    # partition contract in test_packaging_infrastructure.py pins this.
     project, repository, _remote = make_project(tmp_path)
     checkout, record, frozen, _target_sha = prepare_result_recorded_frozen_checkout(
         project, repository, monkeypatch=monkeypatch
     )
+    # After prepare_*, which points the exclusion roots at /tmp; the
+    # fixture replaces that with its own trusted 01777 root.
+    install_validation_exclusion_fixture(project, monkeypatch, request)
     evidence = {path: path.read_bytes() for path in (record, frozen)}
 
     rc = run_frozen_validation_batch(project, repository, checkout, record)
