@@ -3820,7 +3820,7 @@ fn snippet_of(content: &str, terms: &[String]) -> (String, usize) {
     for term in terms {
         // `#3364`: the snippet centres on a hit the matcher accepted, so a document
         // that matched a proper "fused" doesn't show an earlier "refused".
-        if let Some(&(at, end)) = crate::search_query::term_ranges(&lower, term).first() {
+        if let Some((at, end)) = crate::search_query::term_first_range(&lower, term) {
             if best.is_none_or(|(old, _)| at < old) {
                 best = Some((at, end - at));
             }
