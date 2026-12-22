@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-22T11:18:54+00:00
-updated_at: 2026-12-22T13:42:42+00:00
+updated_at: 2026-12-22T14:20:00+00:00
 ---
 
 # Description
@@ -102,7 +102,14 @@ been using, and one dispatch judges the layout rather than the screen, so
 Ctrl+/ under Settings searches a plain list or a right thread instead of
 asking a screen it hasn't returned to yet. Escape does its own column's
 work all the way down, too: a lit or linked card beside a day is in plain
-sight, and the day's Escape still goes back to the index. One boundary
+sight, and the day's Escape still goes back to the index. Knowing
+the column under Settings isn't the layout's to use, though: the key closing Settings
+after a resize can be the right column's, so deciding the columns
+comes back to the left one first, as choosing a layout always did, and
+the jumps of the lists shown are decided again on return. Search
+leaves Settings and Help standing over sign-in for the same reason it
+refuses covered cards, since closing either screen goes back to
+nothing to search. One boundary
 remains a follow-up rather than a guess here, and #3360
 transcripts-shared-controls owns it: the shared read-mode and search
 controls still stand over Transcripts in every layout, although their
@@ -159,7 +166,12 @@ toggle semantics were rewritten to the popup contract instead.
   last, a heading or a chip claims its column on the focus and on a
   press, Ctrl+/ searches from Settings and Help over a plain list and
   beside a day while refusing covered cards, and Escape in a day leaves
-  a lit or linked card beside it alone.
+  a lit or linked card beside it alone. A window resized across the
+  two-column boundary behind Settings comes back to the layout the
+  left column names in both directions — All narrowed, the cards
+  widened from the list with a deselected thread held — the jumps
+  shown are decided again, and the search chord leaves Settings and
+  Help standing over sign-in.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

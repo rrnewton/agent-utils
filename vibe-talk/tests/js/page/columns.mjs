@@ -11,7 +11,7 @@ import { cycleView, CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeEleme
   builtSince, cardIds, chooseMode, cardOf, cardPart, cardRow, cardsListed, cardsUp, chooseReadMode, cssBlock,
   cssBlockIn, cssBlockOutside, cssRules, cssRulesElsewhere, cssWithoutIn, deliver, doneButton,
   drawnLinks, errorResponse, firstCardInView, focusName, focused, forwardTimeline, freshMessageData,
-  headerCard, inTwoColumns, json, layColumnsOut, listCardSays, litCards, litRows, liveReply,
+  headerCard, inTwoColumns, json, layColumnsOut, listCardSays, litCards, litRows, liveReply, longMessage,
   manyThreadColumns, manyThreads, markupHolds, mediaBodyOf, message, mouseTo, newPage,
   nodeWithinFixture, openerOf, optionLabel, pickThread, pinChip, pollOnce, press, pressHere,
   reReadChannel, readModeSaid, readModeTo, readViewsSince, reloadWith, reopenedChannel, replyHint,
@@ -278,6 +278,104 @@ test("`#229 desktop-two-column`: pressed in a narrow window it waits for a wide 
   assert.equal(page.storage.get(COLUMNS_STORAGE), "one");
   assert.equal(page.el("column-toggle").getAttribute("aria-pressed"), "false");
   assert.equal(page.el("thread-select").value, "flat");
+});
+
+test("`#3359 vibe-talk-mode-popup`: a resize behind Settings rebuilds the layout from the left column, whichever column closed it, and the jumps shown are decided again", async () => {
+  // One dispatch knows the column under Settings too, so the key that closes
+  // Settings can be the right column's. The layout is the page's, though:
+  // `setLayout` already came back to the left column, while `renderColumns`
+  // — the path a window resized behind Settings takes on return — went on
+  // in whichever column the key was for. Narrowing therefore put All into
+  // the hidden right column and left Main standing, and widening from the
+  // list read the right column's held selection as the left one's, which
+  // brought back a thread its X had deselected. Both directions here, in
+  // the real page, with the jumps the return shows.
+  const tallPage = async () => {
+    const page = newPage();
+    const data = threadData();
+    data.messages[1].content = longMessage("first root");
+    data.messages[2].content = longMessage("first answer");
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    await signIn(page);
+    await showDiscord(page, data.messages);
+    await twoColumns(page);
+    await threadBadge(rowWithId(page, "201")).click();
+    await page.settle();
+    assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the thread didn't open on the right");
+    return page;
+  };
+  const scrollUp = async (page, id) => {
+    page.el(id).scrollTop = 0;
+    await page.el(id).dispatch("scroll");
+    await page.settle();
+  };
+  const settingsKey = async (page, target) => {
+    await press(page, target, ",", { ctrlKey: true });
+    await page.settle();
+  };
+
+  // Narrowed behind Settings, the right thread used last: one column is
+  // All, the view last chosen in one, not Main with All hidden on the right.
+  const page = await tallPage();
+  await scrollUp(page, "scroll-area");
+  await scrollUp(page, "side-scroll");
+  assert.equal(page.el("jump-newest").hidden, false, "fixture: Main offers no Newest chip");
+  assert.equal(page.el("side-jump-newest").hidden, false, "fixture: the right thread offers no Newest chip");
+  await page.moveFocus(page.el("side-scroll"));
+  await settingsKey(page, page.el("side-scroll"));
+  assert.equal(page.screen(), "settings", "fixture: Settings didn't open over two columns");
+  assert.deepStrictEqual([page.el("jump-newest").hidden, page.el("side-jump-newest").hidden], [true, true],
+    "a jump stayed standing on the screen Settings took away");
+  await page.setDesk(false);
+  await settingsKey(page, focused(page));
+  assert.equal(page.screen(), "main", "the key in Settings didn't close it");
+  assert.ok(!inTwoColumns(page), "a window narrowed behind Settings kept two columns");
+  assert.equal(page.el("thread-select").value, "flat", "narrowing behind Settings didn't come back to All");
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"],
+    "narrowing behind Settings put All in the hidden right column");
+  assert.equal(page.el("jump-newest").hidden, false, "All, read from up its history, offers no way to its newest");
+
+  // Widened behind Settings again: the held thread comes back as it was put
+  // away, so nothing redraws its rows — and its jump, put away with the
+  // main screen, still has to be decided again for the reader up it.
+  await settingsKey(page, page.el("scroll-area"));
+  assert.equal(page.screen(), "settings", "fixture: Settings didn't open over one column");
+  await page.setDesk(true);
+  await settingsKey(page, focused(page));
+  assert.ok(inTwoColumns(page), "a window widened behind Settings didn't bring two columns back");
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "203"], "the left column isn't Main again");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "widening behind Settings lost the thread selected");
+  assert.equal(page.el("jump-newest").hidden, false, "Main's jump wasn't decided again on return");
+  assert.equal(page.el("side-jump-newest").hidden, false,
+    "the right thread came back with no jump, although the reader is up its history");
+
+  // Widened from the list, the cards used last, with a deselected thread
+  // still held in the right column: the left column is Main and nothing
+  // selected the thread again, so two columns keep the cards.
+  const list = await tallPage();
+  await scrollUp(list, "scroll-area");
+  await list.el("side-close").click();
+  await list.settle();
+  assert.ok(cardsUp(list), "fixture: the X didn't bring the cards back");
+  await press(list, list.el("side-scroll"), "3", { ctrlKey: true });
+  await list.settle();
+  assert.equal(list.el("screen-main").getAttribute("data-columns"), "list", "fixture: Ctrl+3 didn't show the list");
+  await list.setDesk(false);
+  await press(list, list.el("side-scroll"), "4", { ctrlKey: true });
+  await list.settle();
+  assert.equal(list.el("screen-main").getAttribute("data-columns"), "list",
+    "fixture: two columns chosen in a narrow window didn't wait as the list");
+  await list.moveFocus(list.el("side-scroll"));
+  await settingsKey(list, list.el("side-scroll"));
+  assert.equal(list.screen(), "settings", "fixture: Settings didn't open over the list");
+  await list.setDesk(true);
+  await settingsKey(list, focused(list));
+  assert.ok(inTwoColumns(list), "a window widened behind Settings didn't give the list its second column");
+  assert.deepStrictEqual(shownIds(list), ["200", "201", "203"], "the left column isn't Main");
+  assert.ok(cardsUp(list), "widening behind Settings brought back the thread the X had deselected");
+  assert.equal(list.el("jump-newest").hidden, false, "Main's jump wasn't decided again beside the cards");
+  assert.equal(list.el("side-jump-newest").hidden, true, "the cards offer a thread's jump");
 });
 
 test("`#229 desktop-two-column`: a reload on a wide desk opens the channel in two columns, Main on the left", async () => {
