@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.3] - 2026-12-22
+
+### Fixed
+
+- Unregistered audit entries are judged in a sorted order in both editions, because directory order belongs to the filesystem and shouldn't decide which entry an audit refuses first.
+
 ## [0.26.2] - 2026-12-21
 
 ### Fixed

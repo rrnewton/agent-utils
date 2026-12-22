@@ -75560,7 +75560,11 @@ def _unregistered_cache_roots(config: Config, slot: str) -> tuple[Path, ...]:
     slot_path = config.worktrees / slot
     if not slot_path.is_dir() or slot_path.is_symlink():
         raise Refusal(f"unregistered slot is missing or unsafe: {slot_path}")
-    candidates = (slot_path,) if config.layout == "flat" else tuple(slot_path.iterdir())
+    # Sorted, because directory order is the filesystem's and the first
+    # entry refused shouldn't depend on it.
+    candidates = (
+        (slot_path,) if config.layout == "flat" else tuple(sorted(slot_path.iterdir()))
+    )
     roots: list[Path] = []
     vcs = _GitVcs()
     for candidate in candidates:
