@@ -99,7 +99,7 @@ test("`#2927 goto-message`: Ctrl+Cmd+M and Ctrl+Alt+M open the modal with its fi
 
 test("`#2927 goto-message`: '(:1863):', the shape agents produce, jumps to the message — landed in its thread as one history entry — and Back returns to the citing message", async () => {
   const page = await gotoPage();
-  const before = { length: page.history.length, top: rowWithId(page, "300").getBoundingClientRect().top };
+  const before = { index: page.history.index, top: rowWithId(page, "300").getBoundingClientRect().top };
   await openGoto(page);
   await gotoEnter(page, "(:1863):");
   await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
@@ -108,7 +108,7 @@ test("`#2927 goto-message`: '(:1863):', the shape agents produce, jumps to the m
   // tapped :email: reference lands; its thread context is the row's own.
   assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the message was not landed on");
   assert.equal(rowWithId(page, "204").getAttribute("data-linked"), "true", "the landed message carries no linked mark");
-  assert.equal(page.history.length - before.length, 1, "the jump did not push exactly one entry");
+  assert.equal(page.history.index - before.index, 1, "the jump did not push exactly one entry");
   assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the jump is not one level over the channel");
   assert.ok(page.gotoResolveCalls.some((path) => path.includes("kind=message") && path.includes("n=1863")),
     "the number was not resolved by the server route");

@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 import { WEB } from "../../../web/page_sources.mjs";
 
-import { BASE_CSS, CANNED, CONVAI_WRITE, CSS, CSS_CODE, CSS_UNCONDITIONAL, DESKTOP_QUERY, HTML,
+import { chooseMode, focused, cycleView, BASE_CSS, CANNED, CONVAI_WRITE, CSS, CSS_CODE, CSS_UNCONDITIONAL, DESKTOP_QUERY, HTML,
   HTML_CODE, MODULE_CODE, PAGE_CODE, PAGE_ELEMENTS, PAGE_IDS, SCRIPT, SCRIPT_CODE,
   SEAM_DETAIL_MAX_WORDS, SEAM_DETAIL_MIN_WORDS, SEARCH_LANGUAGE, assertMarkupContains, barSlice,
   bigCardData, brokenModule, brokenScript, channelSummaryText, compose, cssBlock, cssBlockIn, cssBlockOutside,
@@ -431,7 +431,7 @@ test("hang up comes before talk in the markup, so talk lands under the right thu
   assert.ok(pane.indexOf('id="clear-view"') < hangUp);
 });
 
-test("the view control is ONE button carrying the word for the view you are in, pressed on the call's", async () => {
+test("the mode control is ONE button carrying the word for the mode you are in, lit on the call's", async () => {
   // What this replaces: two text labels, one outlined and one plain, which read as one item having
   // been disabled rather than as the unselected half of a pair.
   assert.equal(PAGE_IDS.has("tab-voice"), false, "the two-label pseudo-tabs are gone");
@@ -440,47 +440,74 @@ test("the view control is ONE button carrying the word for the view you are in, 
   const page = newPage();
   await signIn(page);
   const label = page.el("view-switch-label");
+  const button = page.el("view-switch");
   // `#1781`: the page opens on the Channel, whose word this is.
-  assert.equal(label.textContent, "Channel", "the switch must name the view you are IN");
-  // `#820 voice-page-action-menu`. A real button; `#845 voice-toggle-colours`, pressed (lit) on the call's view.
-  assert.equal(page.el("view-switch").getAttribute("aria-pressed"), "false", "the channel's view is the darker, unpressed one");
+  assert.equal(label.textContent, "Channel", "the button must name the mode you are IN");
+  assert.equal(button.getAttribute("data-mode"), "discord");
+  assert.equal(button.getAttribute("aria-label"), "Mode: Channel");
+  assert.equal(button.getAttribute("aria-pressed"), null, "a menu button still claims to be a toggle");
 
-  // `documents-view-client`: the switch is three-way — the next press shows Documents.
-  await page.el("view-switch").click();
+  // `#3359 vibe-talk-mode-popup`: a press opens the list and changes nothing at all — no
+  // pane, no word, no request — until a row is chosen. That's the whole point of the change,
+  // so it's held here with the requests counted, not just the pane looked at.
+  const requests = page.requests.length;
+  await button.click();
+  await page.settle();
+  assert.equal(page.el("mode-popup").hidden, false, "the press opened no popup");
+  assert.equal(page.tab(), "discord", "the press changed the pane before a choice");
+  assert.equal(label.textContent, "Channel");
+  assert.equal(page.requests.length, requests, "opening the popup asked the server for something");
+  assert.equal(button.getAttribute("aria-expanded"), "true");
+  const rows = [...page.el("mode-popup").children];
+  assert.deepStrictEqual(rows.map((one) => one.getAttribute("data-view")),
+    ["voice", "discord", "docs", "transcripts", "shell"]);
+  assert.deepStrictEqual(rows.filter((one) => one.getAttribute("aria-checked") === "true")
+    .map((one) => one.getAttribute("data-view")), ["discord"], "exactly the current mode is checked");
+  assert.equal(rows[1].text(), "✓Channel", "the checked row carries no check");
+  assert.equal(focused(page), rows[1], "the popup did not open on the current mode");
+  // Shell has no backend yet (`#2865`): disabled, saying why, and a press on it does nothing.
+  assert.equal(rows[4].getAttribute("aria-disabled"), "true");
+  assert.match(rows[4].text(), /ShellNot available yet/);
+  await rows[4].click();
+  await page.settle();
+  assert.equal(page.tab(), "discord", "the disabled Shell row went somewhere");
+  assert.equal(page.el("mode-popup").hidden, false, "the disabled row dismissed the list");
+
+  await chooseMode(page, "docs");
   await page.settle();
   assert.equal(page.tab(), "docs");
-  assert.equal(label.textContent, "Documents", "the word did not follow the switch to Documents");
-  assert.equal(page.el("view-switch").getAttribute("aria-pressed"), "false", "only the call's view is the pressed, lit one");
+  assert.equal(page.el("mode-popup").hidden, true, "choosing left the popup up");
+  assert.equal(label.textContent, "Documents", "the word did not follow the choice to Documents");
+  assert.equal(button.getAttribute("data-mode"), "docs");
 
-  await page.el("view-switch").click();
+  await chooseMode(page, "voice");
   await page.settle();
   assert.equal(page.tab(), "voice");
-  assert.equal(label.textContent, "Voice", "the word did not follow the switch");
-  assert.equal(page.el("view-switch").getAttribute("aria-pressed"), "true");
+  assert.equal(label.textContent, "Voice");
+  assert.equal(button.getAttribute("data-mode"), "voice", "only Voice is the lit one");
 
-  await page.el("view-switch").click();
+  await chooseMode(page, "discord");
   assert.equal(page.tab(), "discord");
   assert.equal(label.textContent, "Channel");
-  assert.equal(page.el("view-switch").getAttribute("aria-pressed"), "false");
 });
 
-test("the view control is a real button: pressed on the call's view, filled in the accent", () => {
+test("the mode control is a real button: a menu button, filled in the accent on Voice", () => {
   // Two signals for one state — the word and the fill — so it survives being read quickly, at arm's
-  // length, by somebody who is not looking for it. `#820 voice-page-action-menu`, the owner: the
-  // voice/channel toggle becomes "a smaller real button with a pressed visual style", its label the
-  // view on screen. Before it, a switch with a track and a knob, wider than any other member of the bar.
+  // length, by somebody who is not looking for it. `#820 voice-page-action-menu` made it a smaller
+  // real button; `#3359` made its press open a list, so it's a menu button and not a toggle.
   // RE-SLICED by `#58 control-bar`: the switch and the gear both live in the bar now, and the gear
   // comes FIRST, so the old bounds (from the switch to the gear) run backwards and would silently
   // return an empty string — a test that passes by having nothing to look at.
   const html = barSlice(HTML.indexOf('id="view-switch"'));
   assert.match(html, /<button\s[^>]*id="view-switch"|id="view-switch"[^>]*>/);
-  // `#845 voice-toggle-colours`: the page opens on the call's view, which is the pressed, lit one.
-  assert.match(html, /aria-pressed="true"/, "the button does not say whether it is pressed");
-  assert.match(html, /aria-label="Voice view"/);
-  assert.doesNotMatch(html, /role="switch"|switch-track|switch-knob/, "the knob and track are still drawn");
-  assert.match(cssBlock('.switch[aria-pressed="true"]'), /background:\s*var\(--accent\)/, "pressed is not filled in the accent");
-  // The channel's view is the darker one: the quiet page ground, never the accent.
-  assert.match(cssBlock(".switch"), /background:\s*var\(--bg\)/, "unpressed is not the quiet, darker ground");
+  assert.match(html, /aria-haspopup="menu"/, "the button does not say it opens a menu");
+  assert.match(html, /aria-controls="mode-popup"/);
+  assert.match(html, /aria-label="Mode: Voice"/);
+  assert.doesNotMatch(html, /aria-pressed|role="switch"|switch-track|switch-knob/, "the toggle is still drawn");
+  assert.match(HTML_CODE, /id="mode-popup"[^>]*role="menu"/, "the popup is not a menu");
+  assert.match(cssBlock('.switch[data-mode="voice"]'), /background:\s*var\(--accent\)/, "Voice is not filled in the accent");
+  // Every other mode is the darker one: the quiet page ground, never the accent.
+  assert.match(cssBlock(".switch"), /background:\s*var\(--bg\)/, "the quiet modes are not the darker ground");
   assert.doesNotMatch(cssBlock(".switch"), /var\(--accent\)/);
 });
 
@@ -503,7 +530,7 @@ test("`#880 voice-page-menu-placement`: the hamburger is LEFT of the view button
   assert.deepStrictEqual(order().slice(-2), ["action-menu-open", "view-switch"], "the call's bar ends otherwise");
   await showDiscord(page, [message({ content: "hi" })]);
   assert.deepStrictEqual(order().slice(-2), ["action-menu-open", "view-switch"], "the channel's bar ends otherwise");
-  await page.el("view-switch").click();
+  await cycleView(page);
   assert.deepStrictEqual(order().slice(-2), ["docs-fetch", "view-switch"], "the Documents bar does not end Fetch, switch");
   // On the main screen only, as the switch is.
   await page.el("open-settings").click();
@@ -511,7 +538,7 @@ test("`#880 voice-page-menu-placement`: the hamburger is LEFT of the view button
   assert.equal(page.el("action-menu-open").hidden, true, "the hamburger is on Settings");
 });
 
-test("`#1078 bottom-bar-switcher`: the pane stands over the bar, Outline is in the bar, and taps step the tab row", async () => {
+test("`#1078 bottom-bar-switcher`: the pane stands over the bar, Outline is in the bar, and the mode popup stands over the button", async () => {
   // The flip and the moved button, as declarations: one reversed column on a phone, Outline in
   // the bar's markup and out of the reader's toolbar, text-list outline entries.
   assert.match(cssBlock("#dock"), /flex-direction:\s*column-reverse/, "the pane is not drawn over the bar");
@@ -526,40 +553,147 @@ test("`#1078 bottom-bar-switcher`: the pane stands over the bar, Outline is in t
     "outline entries do not underline on hover");
   assert.doesNotMatch(row, /var\(--accent\)/, "outline rows are filled from the accent again");
   assert.match(cssBlock("#doc-outline-pop"), /background:\s*var\(--data-bg\)/, "the outline panel has no stated dark ground");
-  // `#1166 switcher-frame-panel`: the tab row stands in its own framed panel, and its current
-  // cell is a tint with ink text — never the Talk button's solid accent fill with white text.
-  const frame = cssBlock(".view-cards");
-  assert.match(frame, /background:\s*var\(--dock\)/, "the tab row has no opaque panel ground");
-  assert.match(frame, /border:\s*1px solid/, "the tab row has no frame border");
-  assert.match(frame, /box-shadow:/, "the tab row is not lifted off what it floats over");
-  assert.match(frame, /padding:\s*6px/, "the tab row has no padding inside its frame");
-  assert.match(frame, /pointer-events:\s*none/, "the frame itself still takes taps meant for what it floats over");
-  assert.match(cssBlock(".view-card"), /pointer-events:\s*auto/, "the cells no longer take taps");
-  const currentCell = cssBlock(".view-card-current");
-  assert.doesNotMatch(currentCell, /background:\s*var\(--accent/, "the current cell is filled from the accent again");
-  assert.match(currentCell, /background:\s*color-mix\(/, "the current cell is not a tint over its own ground");
-  assert.match(currentCell, /color:\s*var\(--ink/, "the current cell does not keep ink text");
-  assert.match(currentCell, /border-color:\s*var\(--accent/, "the current cell lost its accent border");
-  // Tapping through: the row shows all three views as tabs, the highlight steps right and
-  // wraps, and 600ms after the last tap the row goes and the switch says so.
+  // `#1166 switcher-frame-panel`, kept by `#3359`: the popup stands in its own framed
+  // panel, and its checked row is a tint with ink text — never the Talk button's solid
+  // accent fill with white text. Vertical, above the button, right-aligned with it, and
+  // every row a whole 48px target (R9); the browser walk measures the real boxes.
+  const frame = cssBlock(".mode-popup");
+  assert.match(frame, /background:\s*var\(--dock\)/, "the popup has no opaque panel ground");
+  assert.match(frame, /border:\s*1px solid/, "the popup has no frame border");
+  assert.match(frame, /box-shadow:/, "the popup is not lifted off what it floats over");
+  assert.match(frame, /flex-direction:\s*column/, "the modes are not a vertical list");
+  assert.match(frame, /bottom:\s*calc\(100% \+ 8px\)/, "the popup does not stand above the bar");
+  assert.match(frame, /right:\s*8px/, "the popup is not at the button's edge");
+  // A short window gets the neighbouring popovers' cap, with the rows scrolling
+  // inside it; the browser walk measures a 320px window for real.
+  assert.match(frame, /max-height:\s*60vh/, "a short window would clip the top rows off the popup");
+  assert.match(frame, /overflow-y:\s*auto/, "the capped popup does not scroll its rows");
+  assert.match(cssBlock('#control-bar[data-placement="top"] .mode-popup'), /top:\s*calc\(100% \+ 8px\)/,
+    "with the bar in the header the popup would open off the top of the screen");
+  const option = cssBlock(".mode-option");
+  const tall = Number(/min-height:\s*(\d+)px/.exec(option)[1]);
+  assert.ok(tall >= 44, `a mode row is ${tall}px tall, under the 44px floor`);
+  const currentRow = cssBlock(".mode-option-current");
+  assert.doesNotMatch(currentRow, /background:\s*var\(--accent/, "the checked row is filled from the accent again");
+  assert.match(currentRow, /background:\s*color-mix\(/, "the checked row is not a tint over its own ground");
+  assert.match(currentRow, /color:\s*var\(--ink/, "the checked row does not keep ink text");
+  assert.match(currentRow, /border-color:\s*var\(--accent/, "the checked row lost its accent border");
+  // No timer on it any more: the list stands while the reader decides, and every way of
+  // putting it away leaves the mode alone.
   const page = newPage();
   await signIn(page);
-  const cells = () => [...page.el("view-cards").children];
-  const current = () => cells().find((cell) => cell.getAttribute("aria-current") === "true")?.getAttribute("data-view");
-  // `#1781`: the page opens on the Channel, so the row's first step is off it.
-  assert.equal(current(), "discord", "the row does not open on the view the page is on");
+  const popup = page.el("mode-popup");
+  const open = async () => { await page.el("view-switch").click(); await page.settle(); };
+  await open();
+  assert.equal(popup.hidden, false, "the popup did not show on a press");
+  await passTime(page, 5000);
+  assert.equal(popup.hidden, false, "the popup vanished on a timer while the reader decided");
+  // A second press.
   await page.el("view-switch").click();
-  assert.equal(page.el("view-cards").hidden, false, "the tab row did not show on a press");
-  assert.deepStrictEqual(cells().map((cell) => cell.textContent), ["Voice", "Channel", "Documents"]);
-  assert.equal(current(), "docs", "the first press did not step to Documents");
-  assert.equal(page.el("view-switch").getAttribute("aria-expanded"), "true", "the switch does not say the row is up");
+  assert.equal(popup.hidden, true, "a second press did not put the popup away");
+  assert.equal(page.el("view-switch").getAttribute("aria-expanded"), "false");
+  // A tap outside, which still lands where it was aimed.
+  await open();
+  await page.documentEvent("pointerdown", { target: page.el("scroll-area"), pointerType: "touch" });
+  assert.equal(popup.hidden, true, "a tap outside left the popup up");
+  // Escape, through the page's menu levels, with the focus back on the button.
+  await open();
+  await press(page, focused(page), "Escape");
+  assert.equal(popup.hidden, true, "Escape left the popup up");
+  assert.equal(focused(page), page.el("view-switch"), "Escape did not give the focus back to the button");
+  // The current row itself.
+  await open();
+  await popup.children.find((one) => one.getAttribute("aria-checked") === "true").click();
+  assert.equal(popup.hidden, true, "the current row did not dismiss");
+  assert.equal(page.tab(), "discord", "a dismissal changed the mode");
+  // The menu's own keys: arrows move and wrap past the disabled Shell, Enter chooses.
+  await open();
+  assert.equal(focused(page).getAttribute("data-view"), "discord");
+  await press(page, focused(page), "ArrowDown");
+  assert.equal(focused(page).getAttribute("data-view"), "docs");
+  await press(page, focused(page), "End");
+  assert.equal(focused(page).getAttribute("data-view"), "transcripts", "End landed on the disabled Shell");
+  await press(page, focused(page), "ArrowDown");
+  assert.equal(focused(page).getAttribute("data-view"), "voice", "the arrows did not wrap");
+  await press(page, focused(page), "Enter");
+  await page.settle();
+  assert.equal(page.tab(), "voice", "Enter on a row did not choose it");
+  assert.equal(popup.hidden, true);
+  // Tab leaves the menu: it closes choosing nothing and stands on the button, with
+  // the key left to the browser, whose own Tab moves on from there (the browser
+  // walk watches that move). Space on a row chooses it, as Enter does.
+  await open();
+  const tabbed = await press(page, focused(page), "Tab");
+  assert.equal(popup.hidden, true, "Tab left the popup up");
+  assert.equal(page.tab(), "voice", "Tab changed the mode");
+  assert.equal(focused(page), page.el("view-switch"), "Tab did not stand on the button");
+  assert.equal(tabbed.defaulted, true, "the menu swallowed Tab instead of leaving it to the browser");
+  await open();
+  await press(page, focused(page), "ArrowDown");
+  assert.equal(focused(page).getAttribute("data-view"), "discord");
+  await press(page, focused(page), " ");
+  await page.settle();
+  assert.equal(page.tab(), "discord", "Space on a row did not choose it");
+  assert.equal(popup.hidden, true, "Space left the popup up");
+});
+
+test("`#3359 vibe-talk-mode-popup`: Transcripts is a mode, Shell needs a write scope, and chords still land", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [message({ content: "hi" })]);
+  // Into Transcripts through the popup: its view up, the button saying so, the picker too.
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false, "the popup did not open Transcripts");
+  assert.equal(page.el("view-switch-label").textContent, "Transcripts");
+  assert.equal(page.el("view-switch").getAttribute("data-mode"), "transcripts");
+  // And out again: Channel means the channel, never the overlay left underneath.
+  await chooseMode(page, "discord");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, true, "choosing Channel kept Transcripts up");
+  assert.equal(page.el("view-switch-label").textContent, "Channel");
+  // Ctrl+7 goes there too, from the call's view, and Ctrl+2 leaves it for All as it always
+  // has (`#1886` addendum-1). A chord with the popup open dismisses the list first.
+  await press(page, page.el("scroll-area"), "0", { ctrlKey: true });
+  assert.equal(page.tab(), "voice");
+  await press(page, page.el("scroll-area"), "7", { ctrlKey: true });
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false, "Ctrl+7 did not open Transcripts");
   await page.el("view-switch").click();
-  assert.equal(current(), "voice", "the second press did not step to Voice");
+  assert.equal(page.el("mode-popup").hidden, false);
+  await press(page, focused(page), "2", { ctrlKey: true });
+  await page.settle();
+  assert.equal(page.el("mode-popup").hidden, true, "a chord chose underneath an open popup");
+  assert.equal(page.el("transcripts-view").hidden, true, "Ctrl+2 did not leave Transcripts");
+  // Documents and the call keep their chords, and ?v=docs keeps its deep link (held where
+  // the Documents tests hold it; here the chord's entry work is what could have broken).
+  await press(page, page.el("scroll-area"), "5", { ctrlKey: true });
+  assert.equal(page.tab(), "docs");
+  await press(page, page.el("scroll-area"), "0", { ctrlKey: true });
+  assert.equal(page.tab(), "voice");
+  // A read-scope page never learns a shell exists (`#2865`).
+  const read = newPage();
+  read.tokenScope = "read";
+  await signIn(read);
+  await read.el("view-switch").click();
+  await read.settle();
+  assert.deepStrictEqual([...read.el("mode-popup").children].map((one) => one.getAttribute("data-view")),
+    ["voice", "discord", "docs", "transcripts"], "a read-scope page was offered Shell");
+  // A scope answer landing while the list stands redraws it then, rather than
+  // leaving the rows it opened with: the server rotating the same token's scope
+  // is the reachable case, and signing in again is how this fixture lands an
+  // answer. The reader keeps the row they were on through the redraw.
   await page.el("view-switch").click();
-  assert.equal(current(), "discord", "the highlight did not wrap back to Channel");
-  await passTime(page, 600);
-  assert.equal(page.el("view-cards").hidden, true, "the tab row stayed up after the settle");
-  assert.equal(page.el("view-switch").getAttribute("aria-expanded"), "false", "the switch still says the row is up");
+  await press(page, focused(page), "End");
+  assert.equal(focused(page).getAttribute("data-view"), "transcripts");
+  page.tokenScope = "read";
+  await signIn(page);
+  await page.settle();
+  assert.equal(page.el("mode-popup").hidden, false, "the scope answer closed the popup");
+  assert.deepStrictEqual([...page.el("mode-popup").children].map((one) => one.getAttribute("data-view")),
+    ["voice", "discord", "docs", "transcripts"], "a scope change under an open list kept Shell");
+  assert.equal(focused(page).getAttribute("data-view"), "transcripts",
+    "the scope redraw dropped the focus");
 });
 
 test("`#880 voice-page-menu-placement`: Hide reader takes the channel's row of big buttons away, keeps its keys, and is kept", async () => {
@@ -672,7 +806,7 @@ test("#1545 hamburger-show-hidden-list-only: Show hidden only on the Documents l
   assert.equal(page.el("reader-toggle").hidden, false, "the premise: Hide reader is not offered over the channel");
   assert.equal(page.el("docs-show-hidden").hidden, true, "Show hidden is offered over the channel");
   // Documents list: Show hidden is offered; the Reader box is empty and gone.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "docs", "the premise: the switch did not reach Documents");
   assert.equal(page.el("docs-show-hidden").hidden, false, "Show hidden is not offered on the Documents list");
@@ -1239,7 +1373,7 @@ test("THE BAR FITS ON THE OWNER'S 375px PHONE, ON EVERY VIEW", async () => {
   // The Documents view (`#1078 bottom-bar-switcher`): an empty pack, Fetch, and the switch last.
   // The reader's bar adds Outline beside Fetch; it is priced here as arithmetic on the list's
   // bar rather than by opening a document, which is the browser suite's ground.
-  await page.el("view-switch").click();
+  await cycleView(page);
   const docs = barCostPx(page);
   assert.ok(docs.shown.includes("docs-fetch"), "this is not the Documents view's bar");
   // `#2283`: the pane up and list-or-reader ride on the root with the panes' own `hidden`.
@@ -1381,22 +1515,22 @@ test("the picker is offered where there is a channel to pick, and nowhere else",
   // the channel exactly as it would have without one.
   // `documents-view-client`: the switch rotates through Documents, so reaching the call's
   // view from the channel's takes two presses (Documents between them).
-  await page.el("view-switch").click();
+  await cycleView(page);
   assert.equal(page.tab(), "docs");
   assert.equal(page.el("discord-channel").hidden, true, "a channel picker over the Documents view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   assert.equal(page.tab(), "voice");
   await compose(page, "half a thought");
   assert.equal(page.el("discord-channel").hidden, true, "a channel picker over the call view");
   assert.equal(page.el("view-switch").hidden, false, "a draft took the switch off the bar");
-  await page.el("view-switch").click();
+  await cycleView(page);
   assert.equal(page.tab(), "discord");
   assert.equal(page.el("pane-voice").hidden, true, "the call's box followed the reader off its view");
   assert.equal(page.el("discord-channel").hidden, false, "the picker is missing from its own view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   assert.equal(page.el("compose-text").value, "half a thought", "switching views lost the draft");
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
   assert.equal(page.tab(), "discord");
   assert.equal(page.el("discord-channel").hidden, false);
 
@@ -1406,8 +1540,8 @@ test("the picker is offered where there is a channel to pick, and nowhere else",
   await page.el("close-settings").click();
   assert.equal(page.el("discord-channel").hidden, false, "coming back lost the picker");
 
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
   assert.equal(page.tab(), "voice");
   assert.equal(page.el("discord-channel").hidden, true, "the picker stayed after leaving its view");
 });

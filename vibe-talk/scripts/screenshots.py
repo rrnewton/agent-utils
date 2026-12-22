@@ -544,7 +544,8 @@ def record_capture(path: Path, data: bytes, label: str) -> Verdict:
 #: timeout=...)`) is a deadline for a state the page is to reach, never a measure of how fast it gets
 #: there, so each is stretched by this much: on a host running several validation gates at once a
 #: fresh load took more than the 10 s it was given to show the control pane. A state that is never
-#: reached still fails, only later.
+#: reached still fails, only later. The walks' hang backstop is already the outer bound, so a wait
+#: given it (`_hang_backstop_ms`) isn't stretched past it.
 WAIT_PATIENCE = 3
 
 #: How long a scene's expectations are looked at again, all together, before it is called unreached.
@@ -580,6 +581,18 @@ def _browser_waits() -> "ModuleType":
     return cast("ModuleType", module)
 
 
+def _hang_backstop_ms() -> int:
+    """The browser walks' hang backstop (`#2077`, owner rule 346), for a gating wait.
+
+    A wait the popup's own walk also takes — the settle below is called from a page
+    this harness never wrapped — can't lean on `WAIT_PATIENCE` stretching it, and a
+    state the page is to reach shouldn't be judged by how fast a loaded host gets
+    there. Best-effort waits, whose timeout is the answer rather than a failure,
+    keep their own clocks.
+    """
+    return int(_browser_waits().HANG_BACKSTOP_MS)
+
+
 def _patient_waits(page: Page) -> None:
     """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`, and
     remember the condition of each wait, so a scene that times out can say which wait it was.
@@ -591,6 +604,7 @@ def _patient_waits(page: Page) -> None:
     never observed and the wait times out over a correct page. Interval polling asks
     the condition itself, which is what these waits mean."""
     wait = page.wait_for_function
+    backstop = _hang_backstop_ms()
 
     def patient(
         expression: str,
@@ -600,7 +614,7 @@ def _patient_waits(page: Page) -> None:
         polling: float | Literal["raf"] | None = None,
     ) -> object:
         _LAST_WAIT[id(page)] = " ".join(str(expression).split())[:300]
-        stretched = None if timeout is None else timeout * WAIT_PATIENCE
+        stretched = None if timeout is None else timeout if timeout >= backstop else timeout * WAIT_PATIENCE
         return wait(expression, arg=arg, timeout=stretched, polling=100 if polling is None else polling)
 
     setattr(page, "wait_for_function", patient)
@@ -1604,21 +1618,35 @@ def restore_keyboard(driver: Driver) -> None:
 
 
 def settle_ui(driver: Driver, keep_status: bool = False) -> None:
-    """Put transient UI away before a capture: switcher cards, open menus, transient status.
+    """Put transient UI away before a capture: the mode popup, open menus, transient status.
 
-    Uses the page's own dismissal (any key press puts the view cards away; Escape closes
-    menus), then waits — on conditions, never a fixed sleep — until none of it is on screen.
-    Escape also closes the Discuss panel, so with that panel open the cards are put away
-    with a key that dismisses nothing else. Scenes whose subject IS transient UI set
-    `keep_transient` and skip this. Error banners are deliberately untouched: they are
-    evidence, not clutter.
+    Each popup goes through its own dismissal, then this waits — on conditions, never a
+    fixed sleep — until none of it is on screen. Scenes whose subject IS transient UI
+    set `keep_transient` and skip this. Error banners are deliberately untouched: they
+    are evidence, not clutter.
     """
-    # Only when a popup is actually up: Escape also closes whole screens (Settings), and
+    # The Fetch menu isn't a menu level, so no key closes it — Escape included. Its
+    # button's own click toggles it away, fetching nothing; the button's click rather
+    # than a mouse click, as the Discuss close above, so a panel covering the bar
+    # can't intercept it and the focus doesn't move.
+    if bool(driver.js("window.__visible('docs-fetch-menu')")):
+        driver.page.evaluate("() => document.getElementById('docs-fetch').click()")
+    # Only when the popup is actually up: Escape also closes whole screens (Settings), and
     # dismissing one of those would break the next state's walk, not settle this one.
-    if bool(driver.js("window.__visible('view-cards') || window.__visible('docs-fetch-menu')")):
-        if bool(driver.js("window.__visible('discuss-panel')")):
-            driver.page.keyboard.press("F1")
-        else:
+    # The key is aimed at the popup first. The popup takes the focus onto its current
+    # row when it opens, so the old tab row's "any key puts it away" key landed inside
+    # it and dismissed nothing (`#3359 vibe-talk-mode-popup`); and a key landing inside
+    # the Discuss panel would close Discuss, whose own handler hears it before the
+    # page's. Escape on a row closes `menu:mode` and stops there, Discuss still up.
+    # A few presses at most, each only while the popup still stands: Escape closes a
+    # row menu, the Go to message box or the outline before the mode list, and it must
+    # never be pressed once the list is gone.
+    if bool(driver.js("window.__visible('mode-popup')")):
+        driver.page.evaluate(
+            "() => document.querySelector('#mode-popup [aria-checked=\"true\"]')?.focus()")
+        for _ in range(4):
+            if not bool(driver.js("window.__visible('mode-popup')")):
+                break
             driver.page.keyboard.press("Escape")
     # The transient status pill ("Ready." and its kin) through its own dismiss control —
     # unless the scene is photographing that line, which its expectations then name.
@@ -1633,8 +1661,8 @@ def settle_ui(driver: Driver, keep_status: bool = False) -> None:
         except Exception:
             pass
     driver.page.wait_for_function(
-        "() => !window.__visible('view-cards') && !window.__visible('docs-fetch-menu')",
-        timeout=5_000,
+        "() => !window.__visible('mode-popup') && !window.__visible('docs-fetch-menu')",
+        timeout=_hang_backstop_ms(),
     )
     # The freshness pill ("Live · updated …") leaves on its own clock, like "Ready." does:
     # wait for that condition. A pill still up after it is a warning state the page means
@@ -1663,29 +1691,22 @@ _PANES = ("pane-voice", "pane-discord", "pane-docs")
 
 
 def _ensure_pane(driver: Driver, pane: str) -> None:
-    """Press the view switch until `pane` is the pane on screen.
+    """Choose `pane` from the mode popup, as a reader does (`#3359 vibe-talk-mode-popup`).
 
-    `#1781 vibe-talk-first-run-welcome-channel-default`: a fresh load now lands
-    on the Channel, not the call, so a single switch press no longer names the
-    pane it lands on (from the Channel it reaches Documents). Scenes name the
-    pane they photograph instead of counting presses around the rotation.
+    Scenes name the pane they photograph. They used to count presses around the
+    switch's rotation (`#1781`), and the popup is what that workaround wanted all
+    along: the pane by name, in one choice.
     """
-    for _ in range(len(_PANES)):
-        if bool(driver.js(f"window.__visible('{pane}')")):
-            return
-        before = driver.js(
-            "['pane-voice', 'pane-discord', 'pane-docs']"
-            ".find((id) => window.__visible(id)) || ''"
-        )
-        driver.click("view-switch")
-        driver.page.wait_for_function(
-            "(before) => { const now = ['pane-voice', 'pane-discord', 'pane-docs']"
-            ".find((id) => window.__visible(id)); return !!now && now !== before; }",
-            arg=before,
-            timeout=5_000,
-        )
-    raise Unreachable(pane, "the named pane is on screen after rotating the view switch", "three presses")
-
+    if bool(driver.js(f"window.__visible('{pane}')")):
+        return
+    view = {"pane-voice": "voice", "pane-discord": "discord", "pane-docs": "docs"}[pane]
+    driver.click("view-switch")
+    driver.page.click(f"#mode-popup [data-view='{view}']", timeout=_hang_backstop_ms())
+    driver.page.wait_for_function(
+        "(pane) => window.__visible(pane)",
+        arg=pane,
+        timeout=_hang_backstop_ms(),
+    )
 
 def _act_signed_out(driver: Driver) -> None:
     driver.load(with_token=False)
@@ -2193,6 +2214,27 @@ def _act_open_channel(driver: Driver) -> None:
         "&& !window.__visible('channel-loading')",
         timeout=25_000,
     )
+    driver.settle(300)
+
+
+def _act_mode_popup(driver: Driver) -> None:
+    """`#3359 vibe-talk-mode-popup`: the checked mode list standing over the channel.
+
+    The transient lines leave first, since this scene keeps transient UI for the
+    popup's sake and a status pill would ride along in the picture. Then one press
+    of the lower-right button, which changes nothing until a row is chosen.
+    """
+    _act_open_channel(driver)
+    driver.page.wait_for_function("() => !window.__visible('status-line')", timeout=_hang_backstop_ms())
+    # Best effort, as the settle's own freshness wait is: a pill still up is a
+    # warning state the page means to show, so its clock isn't the backstop.
+    try:
+        driver.page.wait_for_function(
+            "() => !window.__visible('channel-freshness')", timeout=10_000)
+    except Exception:
+        pass
+    driver.click("view-switch")
+    driver.page.wait_for_function("() => window.__visible('mode-popup')", timeout=_hang_backstop_ms())
     driver.settle(300)
 
 
@@ -9153,8 +9195,8 @@ SCENES: tuple[Scene, ...] = (
                 "window.__text('view-switch-label') === 'Channel'",
             ),
             (
-                "the switch is not pressed: pressed is the call's view (#845 voice-toggle-colours)",
-                "document.getElementById('view-switch').getAttribute('aria-pressed') === 'false'",
+                "the button names the channel: lit is the call's view (#845 voice-toggle-colours)",
+                "document.getElementById('view-switch').getAttribute('data-mode') === 'discord'",
             ),
             (
                 "there are several real messages rendered",
@@ -11992,7 +12034,7 @@ SCENES: tuple[Scene, ...] = (
                 "&& !document.getElementById('discuss-panel').textContent.includes('not_found')",
             ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -12097,7 +12139,7 @@ SCENES: tuple[Scene, ...] = (
                 "return ask.top < send.top || (send.bottom <= ask.top + 1 && field.bottom <= ask.top + 1 "
                 "&& draft.bottom <= ask.top + 1); })()",
             ),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -12114,7 +12156,7 @@ SCENES: tuple[Scene, ...] = (
                 "const h = window.visualViewport ? window.visualViewport.height : window.innerHeight; "
                 "return r.top >= -1 && r.bottom <= h + 1; })()",
             ),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -13495,6 +13537,44 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             ("candidate editable", "document.getElementById('glossary-candidate').value.length > 0"),
             ("Define stands", "window.__visible('glossary-popover-define')"),
+        ),
+    ),
+    Scene(
+        name="164-mode-popup",
+        profiles=MATRIX_PROFILES,
+        what="#3359 the lower-right button's checked mode list, open over the channel, Shell disabled",
+        act=_act_mode_popup,
+        # The list is the subject: settle_ui would Escape it away before the shutter.
+        keep_transient=True,
+        expect=(
+            ("the Discord pane is still up, since a press changes nothing",
+             "window.__visible('pane-discord') "
+             "&& document.getElementById('view-switch').getAttribute('data-mode') === 'discord' "
+             "&& document.getElementById('view-switch').getAttribute('aria-expanded') === 'true'"),
+            (
+                "the modes stand in order with exactly the channel checked, and Shell says why it can't be chosen",
+                "(() => { const rows = [...document.getElementById('mode-popup').children]; "
+                "return rows.map((r) => r.getAttribute('data-view')).join(' ') "
+                "=== 'voice discord docs transcripts shell' "
+                "&& rows.filter((r) => r.getAttribute('aria-checked') === 'true')"
+                ".map((r) => r.getAttribute('data-view')).join(' ') === 'discord' "
+                "&& rows[1].textContent.startsWith('✓') "
+                "&& rows[4].getAttribute('aria-disabled') === 'true' "
+                "&& rows[4].textContent.includes('Not available yet'); })()",
+            ),
+            (
+                "the panel stands whole above the button at its edge, its 48px rows stacked inside it",
+                "(() => { const p = document.getElementById('mode-popup'); "
+                "const r = p.getBoundingClientRect(); "
+                "const b = document.getElementById('view-switch').getBoundingClientRect(); "
+                "const rows = [...p.children].map((one) => one.getBoundingClientRect()); "
+                "return window.__visible('mode-popup') && r.bottom <= b.top + 1 "
+                "&& Math.abs(r.right - b.right) <= 16 && r.left >= 0 && r.top >= 0 "
+                "&& r.right <= document.documentElement.clientWidth "
+                "&& rows.every((one) => one.height >= 48 && one.top >= r.top && one.bottom <= r.bottom + 1) "
+                "&& rows.every((one, i) => i === 0 || rows[i - 1].bottom <= one.top + 1); })()",
+            ),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
         ),
     ),
     Scene(
@@ -14970,6 +15050,7 @@ def check_stub_controls() -> list[str]:
 
 SELF_TEST_CHECKS = (
     "a scene that fails names its last wait, the page's state and a failure screenshot (#2655)",
+    "the hang backstop is the outer bound on a gating wait, never stretched past itself (#3359)",
     "the label long press settles the channel's reads before every press and presses again only on a redraw (#2540)",
     "the PNG decoder reconstructs all five row filters correctly",
     "the pop-out's dim check fails a control drawn bright, dimmed twice or moved, and passes one dimmed once",
@@ -15077,6 +15158,23 @@ def check_failure_report_controls(tmp: Path) -> list[str]:
                 problems.append(f"a failed scene's report lacks {needed!r}: {text[:300]}")
     if not (tmp / "failures" / "dark--laptop-1280--82-control.png").exists():
         problems.append("a failed scene left no failure screenshot")
+    # `#3359`: an ordinary deadline is stretched, and the hang backstop isn't —
+    # it's already the outer bound, and the settle the popup's walk calls on a
+    # page this harness never wrapped has to mean the same wait here.
+    seen: list[float | None] = []
+
+    class WaitProbe:
+        def wait_for_function(self, expression: str, *, arg: object = None, timeout: float | None = None,
+                              polling: object = None) -> object:
+            seen.append(timeout)
+            return None
+
+    probe = WaitProbe()
+    _patient_waits(cast("Page", probe))
+    probe.wait_for_function("() => true", timeout=15_000)
+    probe.wait_for_function("() => true", timeout=_hang_backstop_ms())
+    if seen != [15_000 * WAIT_PATIENCE, _hang_backstop_ms()]:
+        problems.append(f"the patient waits stretched {seen}, not an ordinary deadline alone")
     return problems
 
 

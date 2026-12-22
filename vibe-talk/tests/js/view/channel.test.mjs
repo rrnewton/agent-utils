@@ -873,6 +873,26 @@ test("`#2507` guard (a): with nothing drawn below a boxless anchor, the list is 
   assert.equal(area.scrollTop, 500, "a boxless anchor with nothing below it still moved the list");
 });
 
+test("`#3359` review: an anchor gone altogether takes the row drawn below it, at that row's own top", () => {
+  const { area, log, keep, below } = guardList();
+  assert.equal(below.getBoundingClientRect().top, 150);
+  // Deleted, or a reply the view now standing doesn't draw: no node, and
+  // no row put back for its message either. The guard used to return
+  // before its row-below fallback here, so a shared scroller kept
+  // whatever offset the other view had left in it.
+  keep.preservingScroll(() => {
+    log.children[12].parentNode = null;
+    log.children.splice(12, 1);
+  });
+  assert.equal(below.getBoundingClientRect().top, 150,
+    "the row below a missing anchor did not keep its own place");
+  assert.equal(area.scrollTop, 460);
+  // And a mark naming nothing standing says so, for a caller with a
+  // wider place to fall back on.
+  assert.equal(keep.restoreScroll({ pinned: false, anchor: null, anchorId: "gone", top: 0 }), false,
+    "a mark with no row standing claimed the place");
+});
+
 test("`#2422 search-hits-vanish-after-redraw`: a redraw keeps the placed search results in time order, and drops one whose own row it now draws", () => {
   const { patchRows } = CHANNEL_VIEW;
   const list = {
@@ -2738,7 +2758,7 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
     renderOutgoingMessages() {}, outbox: { storageOkay: () => true, values: () => [] },
     openThread() {}, closeThread() {}, jumpToMessageLink: () => Promise.resolve(),
     focusAtEnd() {}, focusList() {}, followFoot() {}, restoreScroll() {}, captureScroll: () => null,
-    atBottom: () => true, shownNode: () => true, sideShowing: () => false, sideColumnUp: () => false,
+    atBottom: () => true, shownNode: () => true, sideShowing: () => false, sideColumnUp: () => false, channelInSight: () => true,
     layoutShown: { columns: () => false }, pinsView: () => ({ only: false }),
     channelContexts: { values: () => [] }, rowMessages: () => [message], idsOf: () => ["m1"],
     rowShown: () => true, paneRowFor: () => null, nodeWithin: () => false, paneColumn: () => null,
@@ -2760,6 +2780,47 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
   session.renderReplyDestination();
   assert.equal(elements["reply-destination"].textContent,
     "Posts in the main channel as a new thread, as a reply to this message.");
+  // `#3359` review: holds nest in the session itself. A nested destination's
+  // ask — and any redraw's — is suppressed while an outer hold stands, the
+  // outermost finally asks whatever happened, and the at-once ask spends the
+  // typing a suppressed layout hand-off left to it. No list here draws the
+  // message, so ready and typing are exactly what the count decides.
+  const wasDocument = globalThis.document;
+  globalThis.document = { activeElement: null };
+  try {
+    session.replyState.pending = { id: "m1", typing: true, ready: true };
+    const landed = session.holdingPendingReply(() => {
+      assert.equal(session.replyState.pending.ready, false, "the outer hold left the reply ready");
+      const inner = session.holdingPendingReply(() => {
+        assert.equal(session.reopenPendingReply({ destinationDrawn: true }), false,
+          "a nested destination asked in a place the arrival was only passing through");
+        assert.equal(session.reopenPendingReply(), false, "a redraw asked under a standing hold");
+        return "inner";
+      });
+      assert.equal(inner, "inner");
+      assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: true, ready: false },
+        "releasing the inner hold made the reply ready, or spent its typing");
+      return "outer";
+    });
+    assert.equal(landed, "outer");
+    assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: false, ready: true },
+      "the outermost hold didn't ask, or a later redraw would take the keys");
+    // A throw still asks and leaves no count behind.
+    session.replyState.pending.typing = true;
+    assert.throws(() => session.holdingPendingReply(() => { throw new Error("on the way"); }), /on the way/);
+    assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: false, ready: true });
+    assert.equal(session.reopenPendingReply(), true, "a throw stranded the hold count");
+    // A reply a layout puts away inside the scope waits under the same count,
+    // and one put down inside it isn't revived by the finally.
+    session.replyState.pending = null;
+    session.holdingPendingReply(() => { session.replyState.pending = { id: "m1", typing: true, ready: false }; });
+    assert.deepStrictEqual(session.replyState.pending, { id: "m1", typing: false, ready: true });
+    session.holdingPendingReply(() => { session.replyState.pending = null; });
+    assert.equal(session.replyState.pending, null, "the finally revived a reply chosen views put down");
+  } finally {
+    session.replyState.pending = null;
+    globalThis.document = wasDocument;
+  }
   element("reply-text").value = "promoted";
   await session.sendReply();
   assert.deepStrictEqual(queued, [{ channel: "C1", threadId: null, postToMain: true, replyTo: "m1",
@@ -3591,15 +3652,23 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   const { createTwoColumns } = CHANNEL_VIEW;
   const log = [];
   const button = { hidden: false, title: "", attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, getClientRects: () => [{}] };
-  const shown = { columns: false, threadList: false, layout: () => "one", noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => false, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
+  let listLayout = false;
+  let transcripts = false;
+  let side = false;
+  let sideUp = false;
+  let major = "discord";
+  let fitNow = true;
+  let layoutNow = "one";
+  let replyDocked = false;
+  const shown = { columns: false, threadList: () => listLayout, layout: () => layoutNow, noteFit: () => false, takeListCards: () => null, takeLeftColumn: () => null, sideUp: () => sideUp, setColumns() {}, setThreadList() {}, askOneColumn() {}, takeOneColumn: () => null, whileRestoring() {}, holdListCards() {}, holdLeftColumn() {}, holdListPlace() {} };
   const choice = { picked: "two", chosen: () => choice.picked, beforeColumns: () => "list", choose: (l) => { choice.picked = l; log.push(`choose:${l}`); }, noteListBefore() {}, listBefore: () => ({ layout: "one" }), restoreBeforeColumns() {} };
   const owner = createTwoColumns({
     el: () => button, leftEl: () => button,
     layoutChoice: choice, layoutShown: shown,
     mainColumn: () => ({ name: "main" }), sideColumn: () => ({ name: "side", mode: "list" }),
-    activeColumn: () => ({ name: "main" }), columnSide: () => false,
+    activeColumn: () => ({ name: "main" }), columnSide: () => side,
     useColumn: () => {}, inColumn: (_c, act) => act(),
-    screen: () => "main", view: () => "discord", threading: () => true,
+    screen: () => "main", view: () => major, transcriptsOpen: () => transcripts, columnsFitNow: () => fitNow, threading: () => true,
     selectedChannelId: () => "C1",
     selection: () => ({ view: "main", threadId: null, thread: null, origin: null }),
     channelCanon: () => ({ channel: "C1", scope: null, threads: [] }),
@@ -3613,12 +3682,12 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
     configApplied: () => true, hydrateChannelScope: () => {}, restoreChannelComposer: () => {},
     selectSideThread: () => {}, showSideList: () => log.push("cards"),
     renderSearchInAll: () => {}, refreshSearchCount: () => {},
-    closeReply: () => {}, replyState: () => ({ docked: false, target: null, pending: null, focusTaken: false }),
+    closeReply: () => {}, replyState: () => ({ docked: replyDocked, target: null, pending: null, focusTaken: false }),
     nodeWithin: () => false, focusLost: () => false,
     endSearchWalk: () => {}, endRepliesWalk: () => {},
     dropReplyArrowTap: () => {}, putRepliesBack: () => {},
     rememberChannelDraft: () => {}, rememberChannelContext: () => {},
-    reopenPendingReply: () => {}, renderMainToggle: () => {}, renderOrderToggle: () => {},
+    reopenPendingReply: () => true, holdingPendingReply: (act) => act(), renderMainToggle: () => {}, renderOrderToggle: () => {},
     placeMainCard: () => {}, renderUnpackToggle: () => {}, renderRepliesSearch: () => {},
     noteLinkedSelection: () => {}, closeOverscroll: () => {}, renderSideFreshness: () => {},
     setTextIfChanged: () => {}, nameSideRegion: () => {},
@@ -3644,6 +3713,78 @@ test("`#624 voice-page-modularity`: the layout button says back to the thread li
   assert.equal(button.title, "Back to the thread list");
   assert.equal(owner.columnsOffered(), true);
   assert.equal(owner.COLUMNS_TOO_NARROW, "Two columns need a wider window; they come back when it is wider.");
+  // `#3359`: the layout and the sight of it part company only under Transcripts, which is
+  // what lets drawing and history keep the list while the keys can't reach it.
+  listLayout = true;
+  assert.deepStrictEqual([owner.threadListOnScreen(), owner.threadListInSight()], [true, true]);
+  transcripts = true;
+  assert.deepStrictEqual([owner.threadListOnScreen(), owner.threadListInSight()], [true, false],
+    "Transcripts took the list's layout away, or left its cards in sight");
+  listLayout = false;
+  assert.deepStrictEqual([owner.threadListOnScreen(), owner.threadListInSight()], [false, false]);
+  // `#3359`: the channel's sight is by column. Transcripts covers the left one and the list
+  // it stands over, while the right column beside it is the reader's; a right column that
+  // isn't drawn, and any other major view, have no channel in sight at all.
+  assert.equal(owner.channelInSight(), false, "the left channel was in sight under Transcripts");
+  side = true;
+  assert.equal(owner.channelInSight(), false, "a right column that isn't drawn was in sight");
+  sideUp = true;
+  assert.equal(owner.channelInSight(), true, "two columns lost the right channel beside Transcripts");
+  listLayout = true;
+  assert.equal(owner.channelInSight(), false, "the covered cards were in sight");
+  transcripts = false;
+  assert.equal(owner.channelInSight(), true, "the thread list in sight had no channel");
+  side = false;
+  assert.equal(owner.channelInSight(), false, "Main behind the thread list was in sight");
+  listLayout = false;
+  assert.equal(owner.channelInSight(), true);
+  major = "voice";
+  assert.equal(owner.channelInSight(), false, "the call's view offered the channel's keys");
+  assert.equal(owner.channelInSightOnReturn(), false);
+  // `#3359`: the return is judged by the window now, not the layout up.
+  // Two columns chosen from the list stand here, with Transcripts over the
+  // left: wide, the right column comes back beside it; narrow, two columns
+  // wait as the covered list and nothing is in sight in either column.
+  major = "discord";
+  transcripts = true;
+  fitNow = true;
+  side = true;
+  assert.equal(owner.channelInSightOnReturn(), true, "a wider window didn't bring the right column back on return");
+  side = false;
+  assert.equal(owner.channelInSightOnReturn(), false, "Transcripts left the left channel in sight on return");
+  fitNow = false;
+  side = true;
+  assert.equal(owner.channelInSightOnReturn(), false, "a narrower window kept a right column it can't draw");
+  transcripts = false;
+  assert.equal(owner.channelInSightOnReturn(), true, "the list two columns wait as wasn't in sight on return");
+  side = false;
+  assert.equal(owner.channelInSightOnReturn(), false, "Main behind that list was in sight on return");
+  // `#3359`: a reply the return still covers, judged by that same
+  // layout and by the one up now. Narrow, two columns wait as the
+  // covered list and a reply already among its cards stays covered;
+  // widened, the cards come back beside Transcripts. Two columns up
+  // now are never the case, however narrow it has become, since
+  // leaving them puts the reply away pending, and no pending reply
+  // reopens while no channel is in sight.
+  transcripts = true;
+  assert.equal(owner.replyCoveredOnReturn(), false, "no reply was covered on return");
+  replyDocked = true;
+  layoutNow = "list";
+  fitNow = false;
+  assert.equal(owner.replyCoveredOnReturn(), true, "a reply among the covered cards wasn't covered on return");
+  fitNow = true;
+  assert.equal(owner.replyCoveredOnReturn(), false, "a wider window didn't bring the covered reply back");
+  fitNow = false;
+  layoutNow = "two";
+  assert.equal(owner.replyCoveredOnReturn(), false,
+    "two columns narrowed beside a day refused the box their hand-off leaves");
+  layoutNow = "one";
+  assert.equal(owner.replyCoveredOnReturn(), true, "a reply the return covers from one column wasn't covered");
+  transcripts = false;
+  assert.equal(owner.replyCoveredOnReturn(), false, "the thread list in sight covered its reply");
+  transcripts = true;
+  major = "docs";
+  assert.equal(owner.replyCoveredOnReturn(), false, "Documents answered for the channel's reply");
 });
 
 test("`#624 voice-page-modularity`: a card says its thread's replies and unread by the tally it is handed, and a fresh pass draws nothing twice", () => {
@@ -4125,8 +4266,14 @@ test("`#624 voice-page-modularity`: a thread's count comes from its summary befo
 
 test("`#1838 vibe-talk-reader-continues-into-thread`: a view switch into or out of a thread carries the read, and only those switches do", async () => {
   const { createChannelViews } = CHANNEL_VIEW;
-  const el = () => ({ hidden: false, children: [], scrollTop: 0, clientHeight: 100,
-    replaceChildren: () => {}, getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) });
+  const nodes = new Map();
+  const el = (id = "") => {
+    if (!nodes.has(id)) nodes.set(id, { hidden: false, children: [], scrollTop: 0, clientHeight: 100, placeholder: "",
+      setAttribute: () => {}, replaceChildren: () => {}, getBoundingClientRect: () => ({ top: 0, bottom: 100, height: 100 }) });
+    return nodes.get(id);
+  };
+  let columnSide = false;
+  let transcripts = false;
   const held = { messages: [], threads: [], selected: null, rows: [], cards: [], seam: [],
     more: false, cursor: null, newest: null, position: null, top: 0, freshness: "fresh",
     freshAt: 0, dismissed: new Set(), readMode: "show" };
@@ -4138,8 +4285,8 @@ test("`#1838 vibe-talk-reader-continues-into-thread`: a view switch into or out 
   const calls = { snapshots: 0, resumed: [], modes: [] };
   let resumeResult = true;
   const owner = createChannelViews({
-    el, leftEl: (id) => (id === "post-confirm" ? { hidden: true, getAttribute: () => null } : el()),
-    columnSide: () => false,
+    el, leftEl: (id) => (id === "post-confirm" ? { hidden: true, getAttribute: () => null } : el(id)),
+    columnSide: () => columnSide, transcriptsOpen: () => transcripts,
     channelCanon: () => canon,
     view: () => "discord",
     threading: () => true,
@@ -4221,6 +4368,20 @@ test("`#1838 vibe-talk-reader-continues-into-thread`: a view switch into or out 
   contexts.set(JSON.stringify(["C1", "flat", null]), held);
   await owner.changeChannelView("flat");
   assert.equal(calls.snapshots, 2, "a Main-to-All switch captured a read it must simply stop");
+
+  // `#3359`: Transcripts stands in for the left column's lists alone. The same
+  // render in the right column — a poll, or reopening its thread — must leave
+  // that column's log up, or the blank thread outlasts the view.
+  selection.view = "thread"; selection.threadId = "t1";
+  transcripts = true;
+  owner.renderChannelNavigation();
+  assert.equal(el("discord-log").hidden, true, "fixture: Transcripts didn't hide its own column's log");
+  columnSide = true;
+  owner.renderChannelNavigation();
+  assert.equal(el("discord-log").hidden, false, "a side render blanked its log under Transcripts on the left");
+  transcripts = false;
+  owner.renderChannelNavigation();
+  assert.equal(el("discord-log").hidden, false);
 });
 
 test("`#624 voice-page-modularity`: reply counts by pointer and the unanswered root, from the module alone", () => {
@@ -4859,12 +5020,19 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
   const cardA = el({ "data-id": "t1", "data-card": "" }, [button]);
   const cardB = el({ "data-id": "t2", "data-card": "" }, []);
   const sideCards = el({}, [cardA, cardB]);
+  const threadCard = el({ "data-id": "root1", "data-context-id": "t1" }, []);
+  const threadList = el({}, [threadCard]);
   let channel = "c1";
   let cycle = false;
   let cardAShown = true;
+  let sideUp = true;
+  let listLayout = false;
+  let transcripts = false;
+  let inSide = true;
+  let selection = "flat";
   const owner = createLitCards({
     cardsCycle: () => cycle, selectedChannelId: () => channel,
-    leftById: (id) => (id === "side-cards" ? sideCards : el({}, [])),
+    leftById: (id) => (id === "side-cards" ? sideCards : id === "thread-list" ? threadList : el({}, [])),
     noteLinkedSelection: () => {}, rowShown: (row) => row !== cardA || cardAShown,
     sidePane: () => ({ scroller: () => ({ scrollTop: 0 }) }), channelPane: () => ({ scroller: () => ({ scrollTop: 0 }) }),
     fitOverscroll: () => {}, bringIntoView: () => {}, noteOverscrollReader: () => {},
@@ -4872,9 +5040,11 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
     sayRowShortcut: () => {}, openThread: () => "open", openThreadFromList: () => "list",
     selectSideThread: () => "side", markSideFromCards: () => {}, threadListShown: () => false,
     sideShowing: () => false, focusList: () => {}, columnLinksShown: () => false,
-    sideMode: () => "list", channelOnScreen: () => true, sideColumnUp: () => true,
-    inMainColumn: (act) => act(), selectionView: () => "flat", pinsOnly: () => false,
-    paneFor: () => null, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
+    sideMode: () => "list", channelOnScreen: () => true, sideColumnUp: () => sideUp,
+    threadListOnScreen: () => listLayout, threadListInSight: () => listLayout && !transcripts,
+    transcriptsOpen: () => transcripts,
+    inMainColumn: (act) => act(), selectionView: () => selection, pinsOnly: () => false,
+    paneFor: () => null, inSide: () => inSide, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
   });
   assert.equal(owner.litCard(), null, "a card started highlighted");
   owner.toggleLitCard("t1", cardA);
@@ -4903,6 +5073,36 @@ test("`#624 voice-page-modularity`: one card highlighted — per channel, toggle
   assert.equal(owner.putOutLitCard(), true, "Esc found no highlighted card to put out");
   assert.equal(owner.litCard(), null, "Esc left the card lit");
   assert.equal(owner.putOutLitCard(), false, "Esc claimed a card where none was lit");
+  // `#3359`: a card the reader can't see takes no Escape. Two columns are the other way
+  // round, since Transcripts is on the left and the cards beside it are still theirs; the
+  // covered list layout and the one-column Threads list it hides are not.
+  owner.toggleLitCard("t1", cardA);
+  transcripts = true;
+  assert.equal(owner.cardsOnScreen(), sideCards, "Transcripts on the left took the right column's cards away");
+  // In sight isn't enough: Escape in the day must go back to the index, not spend
+  // itself on the lit card beside it, and the cards' own Escape still puts it out.
+  inSide = false;
+  assert.equal(owner.putOutLitCard(), false, "a lit card beside a day swallowed the day's Escape");
+  assert.equal(owner.litCard(), "t1");
+  inSide = true;
+  assert.equal(owner.putOutLitCard(), true, "the right column's Escape didn't put its own card out");
+  owner.toggleLitCard("t1", cardA);
+  listLayout = true;
+  assert.equal(owner.cardsOnScreen(), null, "cards under Transcripts still counted as on screen");
+  assert.equal(owner.putOutLitCard(), false, "an invisible lit card swallowed the first Escape");
+  assert.equal(owner.litCard(), "t1", "the covered card lost its highlight for the way back");
+  listLayout = false;
+  sideUp = false;
+  selection = "threads";
+  assert.equal(owner.cardsOnScreen(), null, "the hidden Threads list still counted as on screen");
+  assert.equal(owner.putOutLitCard(), false, "a lit card in a hidden list swallowed Escape");
+  transcripts = false;
+  assert.equal(owner.cardsOnScreen(), threadList);
+  assert.equal(owner.putOutLitCard(), false, "the right column's Escape put out the left list's card");
+  inSide = false;
+  assert.equal(owner.putOutLitCard(), true, "Esc didn't put out the lit card back in sight");
+  sideUp = true;
+  selection = "flat";
   // In the Threads view's cycle nothing highlights.
   cycle = true;
   owner.toggleLitCard("t2", cardB);
@@ -4931,8 +5131,9 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: the binding marker and the open
       selectSideThread: () => {}, markSideFromCards: () => {}, threadListShown: () => false,
       sideShowing: () => false, focusList: () => {}, columnLinksShown: () => false,
       sideMode: () => "list", channelOnScreen: () => true, sideColumnUp: () => true,
+      threadListOnScreen: () => false, threadListInSight: () => false, transcriptsOpen: () => false,
       inMainColumn: (act) => act(), selectionView: () => "flat", pinsOnly: () => false,
-      paneFor: () => null, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
+      paneFor: () => null, inSide: () => false, nodeWithin: () => false, keyRow: () => null, rowInView: () => false,
     });
     const pinned = { agent: "fake-agent", state: "pinned", source: "root", supersededBy: null };
     const marker = owner.bindingMarker("side-card", pinned);
@@ -5044,13 +5245,17 @@ test("`#624 voice-page-modularity`: Main's messages among the cards and their or
     const made = { attrs: new Map(Object.entries(attrs)), children: [], className: "", parentNode: null, hidden: true, title: "",
       hasAttribute: (name) => made.attrs.has(name), getAttribute: (name) => (made.attrs.has(name) ? made.attrs.get(name) : null),
       setAttribute: (name, value) => made.attrs.set(name, String(value)), toggleAttribute: (name, on) => (on ? made.attrs.set(name, "") : made.attrs.delete(name)),
-      append: () => {}, insertBefore: () => {},
+      append: (...kids) => { for (const kid of kids) kid.parentNode = made; },
+      insertBefore: (kid) => { kid.parentNode = made; },
       getBoundingClientRect: () => ({ top: 0, bottom: 10 }) };
     return made;
   };
   const mainButton = el(); const orderButton = el();
+  let transcripts = false;
   const nodes = { "side-main": mainButton, "side-order": orderButton, "side-order-whole": el(), "side-order-short": el(), "side-scroll": el(),
     "channel-composer": el(), "side-list": el(), "pane-discord": el(), "outgoing-log": el(), "column-reply": el() };
+  nodes["channel-composer"].parentNode = nodes["pane-discord"];
+  nodes["outgoing-log"].parentNode = nodes["pane-discord"];
   let mainOn = false;
   const kept = new Map();
   const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
@@ -5063,9 +5268,9 @@ test("`#624 voice-page-modularity`: Main's messages among the cards and their or
     threadsMainKey: "vibe-talk.voice.threads-main",
     storage: () => storage,
     leftById: (id) => nodes[id] || el(),
-    threadListOnScreen: () => true, sideMode: () => "list", threadListShown: () => true,
+    threadListOnScreen: () => true, threadListInSight: () => !transcripts, sideMode: () => "list", threadListShown: () => true,
     forgetCards: () => log.push("forget"), sideColumnUp: () => false,
-    keepingCardPlace: (change) => change(), renderSideColumn: () => log.push("side"),
+    keepingCardPlace: (change) => { log.push("keeping"); change(); }, renderSideColumn: () => log.push("side"),
     setStatus: (text) => log.push(text), selectedCardId: () => null,
     paneRowForId: () => null, rowShown: () => false,
     storeChannel: () => "c1", storeMessages: () => messages, storeRemoved: () => new Set(),
@@ -5083,13 +5288,35 @@ test("`#624 voice-page-modularity`: Main's messages among the cards and their or
   owner.setMainRowsShown(true);
   assert.equal(owner.mainRowsOnScreen(), true);
   assert.equal(mainButton.getAttribute("aria-pressed"), "true");
-  assert.deepStrictEqual(log, [["keep-main", true], "forget"]);
+  assert.deepStrictEqual(log, [["keep-main", true], "forget", "keeping"]);
   // The order: the next after the one chosen, kept in the device's storage by its own key.
   const first = owner.threadOrders.current();
   owner.setThreadOrder(owner.nextThreadOrder());
   assert.notEqual(owner.threadOrders.current(), first, "the order chip did not move the order on");
   assert.equal(typeof kept.get("vibe-talk.voice.thread-order"), "string", "the order was not kept under its own key");
   assert.equal(owner.cardOrderOnScreen(), owner.threadOrders.current());
+  // `#3359`: Transcripts over the cards changes what the keys reach and where the box
+  // stands, not what a redraw draws. Main's rows and the chosen order stay the list's,
+  // a and d do nothing, and the box with its receipts is back in the left column until
+  // the view goes.
+  assert.equal(nodes["channel-composer"].parentNode, nodes["side-list"], "fixture: the box wasn't under the cards");
+  transcripts = true;
+  owner.placeMainCard();
+  assert.deepStrictEqual([nodes["channel-composer"].parentNode, nodes["outgoing-log"].parentNode],
+    [nodes["pane-discord"], nodes["pane-discord"]], "the box stayed under covered cards");
+  assert.deepStrictEqual([owner.mainRowsOnScreen(), owner.cardOrderOnScreen(), owner.mainRowsFromKeyboard(), owner.orderFromKeyboard()],
+    [true, owner.threadOrders.current(), false, false], "a redraw lost Main's rows, or a card key acted unseen");
+  assert.equal(mainOn, true, "a covered a changed the kept Main choice");
+  transcripts = false;
+  owner.placeMainCard();
+  assert.equal(nodes["channel-composer"].parentNode, nodes["side-list"], "the box didn't go back under the cards in sight");
+  // The place is kept only when the box moves, so placing it where it already stands
+  // can't snap cards within the bottom slack to their foot.
+  const keptPlaces = log.filter((entry) => entry === "keeping").length;
+  owner.placeMainCard();
+  owner.placeMainCard();
+  assert.equal(log.filter((entry) => entry === "keeping").length, keptPlaces,
+    "placing the box where it stands kept a card place anyway");
 });
 
 test("`#624 voice-page-modularity`: leaving the thread list and the card place — the held place put back, the cards opened where the reader was — from the module alone", () => {
@@ -5102,6 +5329,7 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
     listBefore: () => ({ layout: "one", columns: null }), columnsFit: () => false,
     restoreBeforeColumns: () => {}, setLayout: () => {}, chooseOneColumn: (place) => log.push(["choose", place]),
     oneColumnBeforeList: () => "back-place", settleFocus: () => log.push("focus"),
+    holdingPendingReply: (act) => { log.push("hold-reply"); try { return act(); } finally { log.push("ask-reply"); } },
     threadSummary: () => null, threadListOnScreen: () => false, cardFlightStart: () => null,
     flyThreadCard: () => {}, leftById: () => ({}),
     postCardShown: () => false, mainFollows: () => false, selectionKey: () => "flat|null",
@@ -5122,9 +5350,13 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
     closeOverextend: () => log.push("close-room"), setSideListMode: () => log.push("mode-list"),
     whileOpeningCards: (act) => act(), renderSideMode: () => log.push("render-side"),
   });
-  // Esc on the list in one column: back to the place it was chosen from, focus settled.
+  // Esc on the list in one column: back to the place it was chosen from, focus settled. A
+  // waiting reply is held before anything redraws and asked in the destination (`#3359`
+  // review), before the focus settles. Whether that ask runs is the session's
+  // count to say — a preliminary return inside an arrival nests there, which
+  // the session's own test and the page's arrival test drive for real.
   owner.threadListBack();
-  assert.deepStrictEqual(log, [["choose", "back-place"], "focus"]);
+  assert.deepStrictEqual(log, ["hold-reply", ["choose", "back-place"], "ask-reply", "focus"]);
   // Leaving with no held place: the list goes, toggles redrawn, no place put back.
   log.length = 0;
   owner.leaveThreadList("one");
@@ -5146,8 +5378,11 @@ test("`#624 voice-page-modularity`: leaving the thread list and the card place �
   owner.keepingCardPlace(() => { kept = "changed"; });
   assert.equal(kept, "changed", "keeping did not run the change through the places owner");
   assert.equal(owner.placeCardAnchor(null), true);
+  log.length = 0;
   owner.openThreadFromList("t9", { id: "t9" });
-  assert.deepStrictEqual(log.at(-1), ["choose", { view: "thread", thread: "t9", summary: { id: "t9" }, origin: "list" }]);
+  assert.deepStrictEqual(log, ["hold-reply",
+    ["choose", { view: "thread", thread: "t9", summary: { id: "t9" }, origin: "list" }], "ask-reply"],
+    "a card's thread didn't hold the reply through its transition and ask in the thread");
 });
 
 test("`#624 voice-page-modularity`: the right column's thread — selected, closed, read behind, and answered for — from the module alone", async () => {
@@ -5166,11 +5401,12 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
     noteDeepLinkReaderMove: () => {}, selectedChannelId: () => "c1", columnsShown: () => true,
     threadSummary: () => null, sideThreads: () => held,
     sideMode: () => mode, setSideMode: (next) => { mode = next; }, setSideFromCards: () => {},
-    replyDockedAway: () => false, replyInSide: () => false, putDockedReplyAway: () => log.push("dock-away"),
+    replyDockedAway: () => false, replyDockedInSide: () => false, putDockedReplyAway: () => log.push("dock-away"),
     renderSideMode: () => log.push("side-mode"), inSideColumn: (act) => act(),
     selectionView: () => view, selectionThreadId: () => "t1",
     rowsMissDone: () => false, renderCachedTimeline: () => {},
     changeChannelView: (...args) => { log.push(["change", ...args]); return "opened"; },
+    holdingPendingReply: (act) => { log.push("hold-reply"); try { return act(); } finally { log.push("ask-reply"); } },
     endSearchWalk: () => log.push("end-search"), dropReplyArrowTap: () => {}, putRepliesBack: () => {},
     rememberChannelDraft: () => {}, rememberChannelContext: () => {}, bumpLoadGeneration: () => log.push("bump"),
     clearGathered: () => {}, forgetUnpackReads: () => {}, stopUnpackWatch: () => {},
@@ -5187,6 +5423,9 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
   assert.equal(mode, "thread");
   assert.deepStrictEqual(held.get("c1"), { id: "t1", summary: null });
   assert.deepStrictEqual(log.filter((entry) => Array.isArray(entry) && entry[0] === "fly"), [["fly", null]]);
+  // The same destination in two columns holds and asks the same way (`#3359` review).
+  assert.equal(log[0], "hold-reply", "selecting a side thread redrew before holding the reply");
+  assert.equal(log.at(-1), "ask-reply");
   // A read since answers for nothing yet; one sent after, in full, answers for a later refresh.
   assert.equal(owner.answeredSince(5, "poll"), false);
   owner.columnReadsSent.set("side-col", { context: "ctx", read: 9, full: true });
@@ -5198,9 +5437,13 @@ test("`#624 voice-page-modularity`: the right column's thread — selected, clos
   assert.deepStrictEqual(log, [["load", { keepPosition: true, reason: "poll", readAs: "side" }]]);
   // Closing forgets the thread and shows the cards again.
   view = "thread";
+  log.length = 0;
   owner.closeSideThread();
   assert.equal(held.has("c1"), false);
   assert.ok(log.includes("open-cards"), "closing did not show the cards");
+  assert.equal(log[0], "hold-reply");
+  assert.equal(log.at(-1), "ask-reply",
+    "closing a side thread didn't ask in the cards that came back");
 });
 
 test("`#624 voice-page-modularity`: the cards filtered, their read runs folded, and the links asked after — from the module alone", () => {
@@ -6055,6 +6298,29 @@ test("`#3322`: a keeper correction deferred through a fling clamps at the end th
   fire("scroll");
   settle();
   assert.equal(top(), 600, "a deferred correction within the list was dropped");
+});
+
+test("`#3359` review: a deliberate restore ends a standing fling before it measures, and nothing queued lands after it", () => {
+  const { keep, area, rows, fire, settle, top } = handKeeper();
+  // The anchor's box moves with the scroll, as a drawn row's does, so a
+  // correction flushed before the restore is measured is one the
+  // restore already accounts for.
+  rows[2].getBoundingClientRect = () => ({ top: 300 - area.scrollTop, bottom: 340 - area.scrollTop });
+  const mark = { ...keep.captureScroll(), inputAt: undefined, composerTop: null };
+  fire("touchstart");
+  fire("touchmove");
+  area.scrollTop = 500;
+  fire("scroll");
+  // A redraw's correction waits for the momentum, as `#3302` has it.
+  keep.holdRowAt(area, rows[2], 100);
+  assert.equal(top(), 500, "fixture: the correction wasn't queued through the fling");
+  // The reader's own way back doesn't wait: whoever asked is about to
+  // read where the reader is, so the queued correction lands first and
+  // this write stands at the mark at once.
+  assert.equal(keep.restoreScroll(mark, { deliberate: true }), true);
+  assert.equal(top(), 300, "the deliberate restore queued behind the fling, or measured before its correction");
+  settle();
+  assert.equal(top(), 300, "a correction queued through the fling landed after the deliberate restore");
 });
 
 /** `#2545`: run `body` against a fresh keeper with no `scrollend` (Safari before 26.2), a frame clock and a held clock. */

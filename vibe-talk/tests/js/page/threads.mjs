@@ -9,12 +9,12 @@ import { join } from "node:path";
 
 import { WEB } from "../../../web/page_sources.mjs";
 
-import { PAGE_CODE, brokenModule, BASE_CSS, BIG, BIG_ROOT, CHANNEL, CHARS_PER_LINE, CSS_CODE, CSS_UNCONDITIONAL,
+import { cycleView, PAGE_CODE, brokenModule, BASE_CSS, BIG, BIG_ROOT, CHANNEL, CHARS_PER_LINE, CSS_CODE, CSS_UNCONDITIONAL,
   DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HOLD_MS, HOVER_QUERY, HTML_CODE, KEYMAP_TABLE, LINE_PX,
   MESSAGE_CACHE_KEY, OTHER_CHANNEL, PRESENT_ROWS, SCRIPT, SCRIPT_CODE, SCROLLBACK_PX,
   SCROLL_VIEWPORT_PX, SETTINGS, SMALL, THREADS_MAIN_STORAGE, TWO_COLUMN_QUERY, UNPACK_STORAGE,
   assertMarkupContains, atBottomOf, bigCardData, bodyOf, brokenScript, cardIds, cardOf, cardPart,
-  cardRow, cardsListed, changeChannelTo, clampedAsShownLikeChromium, cssBlock, cssBlockIn, cssRules,
+  cardRow, cardsListed, chooseMode, changeChannelTo, clampedAsShownLikeChromium, cssBlock, cssBlockIn, cssRules,
   cssRulesElsewhere, deliver, distinctReplies, doneButton, draftMarkerOf, drawnLines, drawnLinks,
   fillTranscript, focusName, focused, forwardTimeline, freshMessageData, freshMessagePage, gate,
   gatherChip, gutterChild, headerCard, heldRow, holdCountsRead, inTwoColumns, inlineAnchors, json,
@@ -756,7 +756,7 @@ test("`#207 scrollback-jump` x `#280 scroll-stability`: BACK FROM SETTINGS the j
   assert.deepStrictEqual(real, { up0back: true, up0esc: true, up40back: true, up40esc: true, up150back: true, up150esc: true });
   // THE CONTROL: the jump decided as the screen is shown, under the header still up. The reader 40px up is
   // offered it, and only they are.
-  const early = await run(await brokenModule([{ file: "src/view/shell/screenshowing.ts", find: "    if (!main) deps.renderJumpNewest();\n", replace: "    deps.renderJumpNewest();\n" }]));
+  const early = await run(await brokenModule([{ file: "src/view/shell/screenshowing.ts", find: "    if (!main) deps.renderJumpsShown();\n", replace: "    deps.renderJumpsShown();\n" }]));
   assert.deepStrictEqual(early, { ...real, up40back: false, up40esc: false });
 });
 
@@ -907,7 +907,7 @@ test("`#396 thread-color-memory`: every thread keeps its colour across a trip to
       return json(answer.status, { ...JSON.parse(await answer.text()), channel });
     };
     await signIn(page);
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
     const before = hueByThread(page);
     await readChannel(page, other.id);
@@ -2670,8 +2670,8 @@ test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are t
     "the control's replies button opened the thread, so this test cannot see it fail to");
   const { page: cards, data: held } = await manyThreadColumns(4, null, await brokenModule([{
     file: "src/view/channel/litcards.ts",
-    find: "    if (deps.sideColumnUp()) return deps.sideMode() === \"list\" ? deps.leftById(\"side-cards\") : null;",
-    replace: "    if (deps.pinsOnly()) return deps.sideMode() === \"list\" ? deps.leftById(\"side-cards\") : null;",
+    find: "    if (deps.sideColumnUp()) {",
+    replace: "    if (deps.pinsOnly()) {",
   }]));
   await press(cards, cards.el("scroll-area"), "3", { ctrlKey: true });
   await cardOf(cards, held.threads[1].id).click();
@@ -2681,7 +2681,7 @@ test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are t
     "the control's Esc took the highlight off, so this test cannot see it go first");
 });
 
-test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply open at the foot of a column put it down as Cancel does, its words kept, and show the view; Ctrl+4 leaves it open; the layout button still hands it to the reply screen, over the thread list too", async () => {
+test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply open at the foot of a column put it down as Cancel does, its words kept, and show the view; Ctrl+4 leaves it open; the layout button leaves it waiting for a list in sight, and two columns give it back", async () => {
   const { page } = await replyColumnsPage();
   const layout = () => page.el("screen-main").getAttribute("data-columns");
   const picker = page.el("thread-select");
@@ -2726,8 +2726,11 @@ test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply ope
   assert.equal(page.el("reply-text").value, "right words", "the words put down by Ctrl+3 were not kept");
   await putReplyDown(page);
 
-  // Two columns chosen from the thread list: their button goes back to it, and hands a reply open in
-  // a column to the reply screen, words and all, over the list; Cancel is the list again.
+  // Two columns chosen from the thread list: their button goes back to it. Main channel is off
+  // here, so the cards in sight don't draw 200 and the reply waits for a list that does
+  // (`#3359`) — it used to reopen in Main behind the list, which `replyInStream` counted as
+  // handed over because `hidden` can't see what the stylesheet covers. Two columns again are
+  // that list, words and all.
   await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
   await press(page, focused(page), "4", { ctrlKey: true });
   assert.equal(page.el("column-toggle").title, "Back to the thread list");
@@ -2735,18 +2738,19 @@ test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply ope
   await page.el("reply-text").setValue("handed over");
   await page.el("column-toggle").click();
   await page.settle();
-  assert.ok(replyInStream(page), "the layout button lost a reply open in a column");
+  assert.equal(layout(), "list", "the layout button did not go back to the thread list");
+  assert.deepStrictEqual(inlineAnchors(page), [], "the layout button reopened the reply in Main behind the thread list");
+  assert.equal(page.el("channel-composer").hidden, false, "a waiting reply hid the channel's box");
+  assert.ok(page.el("side-column").getClientRects().length > 0, "the thread list is not on screen");
+  await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+  await page.settle();
+  assert.ok(inTwoColumns(page), "Ctrl+4 didn't bring two columns back");
+  assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+    "two columns didn't give the waiting reply Main in sight");
   assert.equal(page.el("reply-text").value, "handed over", "the words did not go with the reply");
-  assert.equal(layout(), "list", "the layout button did not go back to the thread list under the reply");
-  // `#846 draft-chip-honest`: Cancel on words asks first; Yes puts the reply down.
-  await page.el("reply-cancel").click();
-  await page.el("reply-discard-yes").click();
-  assert.equal(page.screen(), "main");
-  assert.equal(layout(), "list", "Cancel did not come back to the thread list");
-  assert.ok(page.el("side-column").getClientRects().length > 0, "the thread list is not on screen after Cancel");
 
   // THE CONTROL: the view keys leaving the reply to two columns' going, which hands it to the reply screen.
-  const { page: control } = await replyColumnsPage(await brokenModule([{ file: "src/view/channel/twocolumns.ts", find: "    if (deps.replyState().docked && which !== \"columns\") deps.closeReply();\n", replace: "" }]));
+  const { page: control } = await replyColumnsPage(await brokenModule([{ file: "src/view/channel/twocolumns.ts", find: "      if (deps.replyState().docked) deps.closeReply();\n", replace: "" }]));
   await replyButton(rowWithId(control, "200")).click();
   await control.el("reply-text").setValue("left words");
   await press(control, control.el("reply-text"), "2", { ctrlKey: true });
@@ -4692,4 +4696,43 @@ test("`#3207`: an older-threads event that beats the pending answer is remembere
   land(); await page.settle(); await passTime(page, 1);
   assert.equal(server.older.length, 2, "the early event was dropped");
   assert.equal(cardIds(page).length, 20);
+});
+
+test("`#3359 vibe-talk-mode-popup`: ^ and c over the covered cards do nothing, and a live redraw there takes no focus", async () => {
+  // The review found these guards read right and exercised by nothing. ^ packs by the
+  // highlighted card and c copies the pane in use, so neither goes through the pane the
+  // keys are in, and a redraw of the covered cards is where a lost focus could come back.
+  const { page } = await unpackPage(new Map([[UNPACK_STORAGE, "all"]]));
+  assert.deepStrictEqual(cardSays(page, SUM), [cardSays(page, SUM)[0], true], "fixture: nothing stands unpacked");
+  await press(page, unpackRows(page, SUM)[0], "j");
+  await page.settle();
+  const before = {
+    sum: cardSays(page, SUM), raw: cardSays(page, RAW),
+    selected: page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected"))
+      .map((li) => li.getAttribute("data-id")),
+    scroll: page.el("side-scroll").scrollTop,
+  };
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  assert.equal(page.el("transcripts-view").hidden, false, "fixture: Transcripts didn't cover the cards");
+  page.clipboard = undefined;
+  for (const key of ["^", "c", "a", "d", "u"]) {
+    await press(page, page.el("scroll-area"), key);
+    await page.settle();
+    assert.deepStrictEqual(
+      { sum: cardSays(page, SUM), raw: cardSays(page, RAW),
+        selected: page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected"))
+          .map((li) => li.getAttribute("data-id")),
+        scroll: page.el("side-scroll").scrollTop },
+      before, `${key} acted on the cards Transcripts covers`);
+  }
+  assert.equal(page.clipboard, undefined, "c copied a covered card's message");
+  // A poll redrawing the covered cards leaves a lost focus lost, and the selection alone.
+  await page.loseFocus();
+  await pollOnce(page);
+  await page.settle();
+  assert.equal(focused(page), null, "a redraw of the covered cards took the focus there");
+  assert.deepStrictEqual(
+    page.el("side-cards").children.filter((li) => li.hasAttribute("data-selected")).map((li) => li.getAttribute("data-id")),
+    before.selected, "a redraw of the covered cards moved their selection");
 });

@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { ALICE, CHANNEL, CODER, CSS, FakeElement, HOLD_MS, HTML, HTML_CODE, LINK_ATTRS, PAGE_CODE,
+import { cycleView, ALICE, CHANNEL, CODER, CSS, FakeElement, HOLD_MS, HTML, HTML_CODE, LINK_ATTRS, PAGE_CODE,
   RECORD_EPOCH, SCRIPT, UNPACK_STORAGE, allLeavingOut, assertMarkupContains, assistantSays,
   authorChannel, authorState, backlog, beforeOf, boxesOf, brokenModule, builtSince, cardRow, channelSummaryText,
   chooseAuthor, chooseReadMode, collapsedRows, cssBlock, cssBlockIn, cssRules, deliver, enterVoice, excerptOf, foldButton,
@@ -149,9 +149,9 @@ test("ONE QUERY FILTERS BOTH LISTS, BECAUSE A READER SWITCHES VIEWS WITHOUT SWIT
   // ...and the count now speaks for the list the reader is actually looking at.
   assert.equal(page.el("search-count").textContent, "1 of 2 loaded");
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.el("search-count").textContent, "3 of 4 loaded", "the count stayed behind");
 });

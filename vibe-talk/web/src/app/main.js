@@ -1169,8 +1169,16 @@ const shellNavigation = createPageNavigation({
   // `#2927 goto-message`: read from the element, as the glossary's is; the box is made below.
   gotoOpen: () => !el("goto-message").hidden,
   closeGoto: () => gotoMessage.close(),
+  // `#3359 vibe-talk-mode-popup`. Made below, so read late.
+  modePopupOpen: () => documentsSelector.popupOpen(),
+  closeModePopup: () => documentsSelector.hidePopup(),
+  transcriptsOpen: () => transcriptsViewActive,
+  closeTranscripts: () => closeTranscripts(),
+  transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
+  closeTranscriptDay: () => transcriptsView.closeDay(),
   closeDocument: () => documentsView.showList(),
   threadListBack: () => threadListBack(),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   leaveThread: () => leaveThread(),
   showScreen: (name) => showScreen(name),
   showHelp: (entry) => showHelp(entry),
@@ -1188,7 +1196,7 @@ const shellNavigation = createPageNavigation({
   token: () => token(),
   channels: () => channelDirectory.channels(),
   chooseChannel: (id) => chooseChannel(id),
-  cycleView: () => documentsSelector.cycle(),
+  toggleModePopup: () => documentsSelector.togglePopup(),
   loadDiscord: (options) => timelineView.loadDiscord(options),
   readSideColumn: (reason, since) => readSideColumn(reason, since),
   scheduleDiscordPoll: () => scheduleDiscordPoll(),
@@ -1275,10 +1283,11 @@ const shellNavigation = createPageNavigation({
   noteReadJump: ({ id, ms }) => console.info(`[readjump] click-to-reading-start ${Math.round(ms)}ms message=${id}`),
   nowMs: () => performance.now(),
   cardsCycle: () => cardsCycle(),
+  sideCardsUp: () => sideColumnUp() && columns.side.mode === "list",
+  channelInSight: () => channelInSight(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   visibleList: () => visibleList(),
   rowOnScreen: (row) => rowOnScreen(row),
-  eachColumn: (act) => eachColumn(act),
   openReadRun: (row) => openReadRun(/** @type {any} */ (row)),
   setSearchOpen: (open) => setSearchOpen(open),
   finishPackSlide: () => finishPackSlide(),
@@ -1507,7 +1516,7 @@ const screens = createScreens();
 //
 // The third major view: the documents linked in chat, listed and read in
 // web/src/view/documents. The page's whole share is this mount, the `docs`
-// branch of `showView`, `pressViewSwitch` delegating to the selector, Ctrl+5,
+// branch of `showView`, `pressViewSwitch` delegating to the selector, Ctrl+5 and Ctrl+7,
 // and the `?v=docs` deep link in `reopenSavedView`. No document state lives
 // here; the view owns its list, its reader and its speaking.
 
@@ -1721,16 +1730,27 @@ const refreshDiscussStrikes = (ids) => {
   try { discussView.refreshStrikes(Array.isArray(ids) ? ids : undefined); } catch { /* no panel yet */ }
 };
 
-/** The three-way selector over `#view-switch`; its press is `pressViewSwitch`. */
+/** The mode popup over `#view-switch` (`#3359`); its press is `pressViewSwitch`. */
 const documentsSelector = createViewSelector({
   byId: (id) => el(id),
-  current: () => /** @type {"voice"|"discord"|"docs"} */ (screens.view()),
+  // Transcripts is a mode of its own, standing in the channel pane: the flag its open and
+  // close wrappers below set, read late, as the paints wired before the view read it.
+  current: () => screens.view() === "discord" && transcriptsViewActive
+    ? "transcripts"
+    : /** @type {"voice"|"discord"|"docs"} */ (screens.view()),
   settleUiState: () => uiState.settle(),
   showView: (view) => showView(view),
   readEnteredChannel: (restored) => readEnteredChannel(restored),
   restored: () => viewScroll.restored(),
   stopDiscordPolling: () => stopDiscordPolling(),
   showDocuments: (key) => documentsView.show(key),
+  openTranscripts: () => openTranscripts(),
+  closeTranscripts: (reply) => closeTranscripts(reply),
+  // `#2865`: a read-scope page never learns a shell exists, and neither does one whose
+  // scope the server hasn't said.
+  shellOffered: () => serverFacts.tokenScope() === "write",
+  onPopupChange: () => scheduleBackSync(),
+  settleFocus: () => settleFocus(),
   locationSearch: () => window.location.search,
   documentTarget: () => document,
 });
@@ -1739,7 +1759,7 @@ const { chooseMajorView, documentsQueryValue, documentsDeepLinkKey } = documents
 
 
 
-// The selector's document-level listeners (Ctrl/Cmd+5 and +9, and putting its cards away):
+// The selector's document-level listeners (putting its popup away on any chord):
 // web/src/view/documents/selector.ts (`createViewSelector`), wired here where they stood.
 documentsSelector.mount();
 
@@ -1765,7 +1785,15 @@ const screenShowing = createScreenShowing({
   stopReading: () => readAloudOwner().stopReading(),
   closeDismissedSends: () => dismissedSendsView.close(false),
   renderDismissedSends: () => dismissedSendsView.render(),
-  renderJumpNewest: () => renderJumpNewest(),
+  // `#3359`: the jumps of the lists the layout shows, each in its own column,
+  // whichever column the key showing the screen was for. A held thread that
+  // comes back unchanged redraws nothing, so its jump is this pass's to
+  // decide again; the cards have no jump, and a thread waiting behind the
+  // call's view isn't shown at all. Off the main screen both go with it.
+  renderJumpsShown: () => {
+    inColumn(columns.main, renderJumpNewest);
+    if (screens.view() === "discord" && sideShowing()) inColumn(columns.side, renderJumpNewest);
+  },
   placeChipsOverComposer: () => placeChipsOverComposer(),
   renderControlBar: () => renderControlBar(),
   renderColumns: () => renderColumns(),
@@ -2143,6 +2171,11 @@ const layoutChoice = createLayoutChoice({
   },
 });
 
+// `#1608`: set by the Transcripts view's open/close wrappers below, read
+// by paints wired before the view itself is created — the layout among them
+// now, since it says whether the thread list is in sight (`#3359`).
+let transcriptsViewActive = false;
+
 /** Two columns on a desk are web/src/view/channel's now (`createTwoColumns`, `#624`). */
 const twoColumns = createTwoColumns({
   el: (id) => el(id),
@@ -2157,6 +2190,11 @@ const twoColumns = createTwoColumns({
   inColumn: (column, act) => inColumn(/** @type {any} */ (column), act),
   screen: () => screens.screen(),
   view: () => screens.view(),
+  transcriptsOpen: () => transcriptsViewActive,
+  // `#3359`: the stylesheet's own word for this window's width, which the
+  // hidden layout button can't give off the main screen.
+  columnsFitNow: () => typeof window.getComputedStyle === "function" &&
+    window.getComputedStyle(document.documentElement).getPropertyValue("--two-columns-fit").trim() === "1",
   threading: () => providerFacts.threading(),
   selectedChannelId: () => selectedChannelId(),
   selection: () => selection(),
@@ -2194,7 +2232,8 @@ const twoColumns = createTwoColumns({
   putRepliesBack: () => putRepliesBack(),
   rememberChannelDraft: () => rememberChannelDraft(),
   rememberChannelContext: () => rememberChannelContext(),
-  reopenPendingReply: () => reopenPendingReply(),
+  reopenPendingReply: (options) => reopenPendingReply(options),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   renderMainToggle: () => renderMainToggle(),
   renderOrderToggle: () => renderOrderToggle(),
   placeMainCard: () => placeMainCard(),
@@ -2234,7 +2273,7 @@ const twoColumns = createTwoColumns({
   reopenedViewsIncludes: (view) => REOPENED_VIEWS.includes(view),
   channelOnScreen: () => channelOnScreen(),
 });
-const { sideColumnUp, threadListOnScreen, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
+const { sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, replyCoveredOnReturn, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
 
 /**
  * The separator between the two columns, dragged to change their widths: web/src/view/channel's
@@ -2403,14 +2442,19 @@ const { filterChanges, filterKey, filterState, endFilterWalk, anchorAt, anchorHo
 
 /** Channel views, threads and the channel composer are web/src/view/channel's now
  * (`createChannelViews`, `#624 voice-page-modularity`). */
-// `#1608`: set by the Transcripts view's open/close wrappers below, read
-// by paints wired before the view itself is created.
-let transcriptsViewActive = false;
 // `#2153`: the open transcript day's place, kept in the UI-state record
 // the way the channel's place is, so a reload reopens the day at its chunk.
 /** @type {import("../core/transcripts/index.ts").TranscriptPlace | null} */
 let transcriptPlace = null;
 let transcriptRestored = false;
+// `#3359` review: where the reader was in the left column's list when
+// Transcripts covered it. The view shares #scroll-area with that list,
+// so without a mark of its own the day's offset was simply what the
+// channel came back at. The rows in sight ride beside the mark, since
+// the layout can move under the day and leave a list that doesn't draw
+// the mark's row at all, and the channel names whose place it is.
+/** @type {{channel: string, mark: import("../view/channel/index.ts").ScrollMark, seen: import("../view/channel/index.ts").ReaderPlaceResult} | null} */
+let transcriptsChannelPlace = null;
 const channelViews = createChannelViews({
   // `#2251`: a view put up from held rows is searched again, inside the filter place-keeper.
   refilterSearch: () => {
@@ -2523,7 +2567,7 @@ const channelViews = createChannelViews({
   channelContexts: () => channelContexts,
   listState: () => listState(),
 });
-const { threadHues, channelContextKey, heldThreadRecord, channelRepliesInThread, threadReplyCount, threadReplies, threadForMessageId, withThreadQuery, restoreThreadHues, noteServerThreadHuesIn, seedServerThreadHues, threadHue, threadCount, renderChannelNavigation, renderColumnLists, rememberChannelContext, readerPlace, channelCard, keepReaderPlace, readBehindSwitch, changeChannelView, inheritAllCover, catchUpHeldView, catchUpFromAll } = channelViews;
+const { threadHues, channelContextKey, heldThreadRecord, channelRepliesInThread, threadReplyCount, threadReplies, threadForMessageId, withThreadQuery, restoreThreadHues, noteServerThreadHuesIn, seedServerThreadHues, threadHue, threadCount, renderChannelNavigation, renderColumnLists, rememberChannelContext, readerPlace, shownReaderPlace, channelCard, keepReaderPlace, readBehindSwitch, changeChannelView, inheritAllCover, catchUpHeldView, catchUpFromAll } = channelViews;
 
 
 const columnRepliesOwner = createColumnReplies({
@@ -3320,6 +3364,7 @@ const folding = createFolding({
   renderSendUndo: () => renderSendUndo(),
   renderBookmarkUndo: () => renderBookmarkUndo(),
   channelOnScreen: (...args) => channelOnScreen(...args),
+  channelInSight: () => channelInSight(),
   rowIsRead: (row) => rowIsRead(row),
   markedRow: (pane, mark) => markedRow(/** @type {any} */ (pane), /** @type {any} */ (mark)),
   markOf: (pane) => markOf(/** @type {any} */ (pane)),
@@ -4153,6 +4198,10 @@ const keyboard = createKeyboardComposition({
   threadListShown: () => layoutShown.threadList(),
   sideColumnUp: () => sideColumnUp(),
   threadListOnScreen: () => threadListOnScreen(),
+  threadListInSight: () => threadListInSight(),
+  channelInSight: () => channelInSight(),
+  channelInSightOnReturn: () => channelInSightOnReturn(),
+  replyCoveredOnReturn: () => replyCoveredOnReturn(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   shownRowFor: (row) => shownRowFor(row),
@@ -4243,12 +4292,15 @@ const keyboard = createKeyboardComposition({
   rawTextOf: (message) => rawTextOf(message),
   writeClipboardText: (text) => writeClipboardText(text),
   closeSettings: () => closeSettings(),
-  // The keys show a major view by name (the call's, the channel's or Documents); the button's
-  // press is the three-way rotation (`pressViewSwitch`).
+  // The keys show a major view by name (the call's, the channel's, Documents or
+  // Transcripts); the button's press opens the mode popup (`pressViewSwitch`).
   showMajorView: (view) => chooseMajorView(view),
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
-  closeTranscripts: () => closeTranscripts(),
+  closeTranscripts: (reply) => closeTranscripts(reply),
+  holdingPendingReply: (act) => holdingPendingReply(act),
+  transcriptDayOpen: () => transcriptsViewActive && transcriptsView.dayOpen(),
+  closeTranscriptDay: () => transcriptsView.closeDay(),
   cycleReadMode: () => cycleReadMode(),
   readModeSaid: () => READ_MODE_SAID[readModes.mode()],
   searchOpen: () => searchField.open(),
@@ -4355,7 +4407,7 @@ const {
   paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
   drawSelection, takeRow, noteRow, currentRow, drawnRow, nearRow, rowInView, firstRowInView, selectRow, bringIntoView,
   keepSelection, inputKinds, pointerSelection,
-  drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
+  drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, onColumnFocus, selectLanded, followPageScroll,
   focusList, settleFocus, behindThreadList, inColumnGone, scrollKeys, selectionKeys,
   menuItems, stepFromKeyboard, keyContext, rowForAct, doneKeys, nextUnreadFromKeyboard, doneFromKeyboard,
   readCollapse, readCollapseFromKeyboard, foldKeys, foldForRead, foldOneFromKeyboard, rowKeys,
@@ -5402,28 +5454,161 @@ const transcriptsView = createTranscriptsView({
   intoView: (element, block) => scrollKeeping.intoView(element, block),
   setStatus: (text) => setStatus(text),
   openSentThread: (message) => {
-    closeTranscripts();
-    openThread(String(message.thread.id));
+    // A thread destination, as the picker's is (`#3359` review): one
+    // scope over the close and the thread together, so the waiting
+    // reply stays waiting through the close and only the place drawn
+    // here asks for it. A thread with nothing to draw yet asks again
+    // as its read redraws it.
+    holdingPendingReply(() => {
+      closeTranscripts("keep");
+      openThread(String(message.thread.id));
+    });
   },
-  every: (ms, fn) => {
-    const timer = setInterval(fn, ms);
-    return () => clearInterval(timer);
-  },
+  // The day's follow, as the freeze watch's heartbeat is given below: a shell
+  // with no interval timer gets a day that doesn't follow itself, not a day
+  // that can't open (`#3359`).
+  every: typeof setInterval === "function" && typeof clearInterval === "function"
+    ? (ms, fn) => {
+      const timer = setInterval(fn, ms);
+      return () => clearInterval(timer);
+    }
+    : undefined,
   notePlace: (place) => {
     transcriptPlace = place;
     saveUiState();
   },
+  // `#3359`: a day opening or closing is a history level opening or closing.
+  onLevelChange: () => { scheduleBackSync(); },
 });
 function openTranscripts() {
+  // Before anything hides the lists or moves the box (`#3359` review):
+  // the left column's anchor, in that column wherever the keys were.
+  // The mark is a place to come back to, not a redraw to hold still,
+  // so the stamps that make a restore respect a scroll since the
+  // capture come off it — the reader scrolling a tall day in the
+  // shared scroller is exactly that input, and a plain restore would
+  // compensate it away and leave the day's offset standing. The
+  // composer's top goes too: the place is the list's, not the box's.
+  // A search hit or a second open while the view stands captures
+  // nothing, or the day would become the place it covered. The rows in
+  // sight go with it (`#3359` review): Ctrl+\\ under a day puts Main on
+  // the left, and a mark taken on a thread reply in All then names a
+  // row Main doesn't draw, while a root below it was in sight all along.
+  if (!transcriptsViewActive && screens.view() === "discord") {
+    transcriptsChannelPlace = inColumn(columns.main, () => {
+      const mark = captureScroll();
+      // The list actually shown, Pinned's included (`#3359` review):
+      // `readerPlace` names no rows in the pins, rightly for the layout
+      // switches it serves, and Transcripts covers them all the same.
+      return { channel: String(selectedChannelId()), seen: shownReaderPlace(),
+        mark: { ...mark,
+          anchorId: mark.anchorId ?? (mark.anchor ? mark.anchor.getAttribute("data-id") : null),
+          composerTop: null, inputAt: undefined, actAt: undefined, userCaused: false, cause: undefined } };
+    });
+  }
   transcriptsViewActive = true;
+  // Named on the screen by its one owner (`#2283`): the stylesheet covers the
+  // thread list with this view without a root-anchored `:has()` searching for it.
+  leftEl("screen-main").setAttribute("data-transcripts", "");
+  // Opening the view is the reader moving into the left column, however it was reached
+  // (`#3359`): that column is in use now, so a live redraw beside it lights nothing there
+  // and can't hand it a focus the reader lost in a day. The focus or a press in either
+  // column claims that one afterwards.
+  lastPane.take(channelPane);
+  drawSelection();
+  // `#3359`: the channel's box comes back to the left column while the view covers the cards it
+  // stood under, the reader's place in those cards kept as it goes.
+  placeMainCard();
   void transcriptsView.open();
-  renderChannelNavigation();
+  // A left-column act wherever the keys were: rendered in the right column, the
+  // navigation pass would redraw that column alone and leave the picker stale.
+  inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
+  // `#3359`: the mode button says Transcripts however the view was reached — the popup,
+  // Ctrl+7, the thread picker, or a search hit.
+  documentsSelector.sync();
+  // Transcripts is a history level over the channel's place, so the entries follow it.
+  scheduleBackSync();
 }
-function closeTranscripts() {
+/**
+ * @param {"ask" | "keep" | "down"} [reply] What a waiting reply does on this
+ * close: "ask" where the reader comes back to the channel standing
+ * here, "down" where they chose somewhere else outright, and "keep"
+ * where a destination that may draw it is still on its way — a thread,
+ * two columns — so that destination asks once it has drawn, rather
+ * than this close asking in the layout being left (`#3359` review).
+ */
+function closeTranscripts(reply = "ask") {
   if (!transcriptsViewActive) return;
+  // A reply kept for a destination still on its way isn't ready for
+  // any list this close, or the transition after it, happens to draw
+  // (`#3359` review). The caller owns that scope — the picker, the
+  // view keys and a sent thread each span this close and their
+  // destination together — because a hold taken here alone is one
+  // nothing after it could release.
   transcriptsViewActive = false;
+  leftEl("screen-main").removeAttribute("data-transcripts");
   transcriptsView.close();
-  renderChannelNavigation();
+  // The box back under the cards in sight, their place kept; and the selection lit again, since
+  // the left pane offered the keys no list while the view stood there (`#3359`).
+  placeMainCard();
+  inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
+  drawSelection();
+  // The left column's place back, now its lists are drawn again and
+  // before anything that reads where the reader is (`#3359` review):
+  // a returning reply holds its row from here, and a Settings label's
+  // filter keeps the place this restored. The cards and the right
+  // column have scrollers of their own and never lost theirs.
+  if (transcriptsChannelPlace) {
+    const place = transcriptsChannelPlace;
+    transcriptsChannelPlace = null;
+    // A channel chosen under the day isn't this place's channel, and
+    // what its picker should do there is `#3360`'s decision: neither
+    // the old mark nor its offset belongs in the new channel.
+    if (place.channel === String(selectedChannelId())) {
+      inColumn(columns.main, () => {
+        // The mark first, deliberately (`#3359` review): it alone knows
+        // about the foot, a landed jump, a held filter and the search
+        // walk, and a fling still standing in the day mustn't queue the
+        // return behind the reply or filter below. Only a mark naming
+        // no row standing now falls through — to the first row that was
+        // in sight and this list also draws, as a layout change keeps
+        // it (`keepReaderPlace`, its foot answer left to the mark), and
+        // with no row in common to the offset the reader left, clamped
+        // to the list now standing. Every answer beats the day's offset,
+        // which is what a missing anchor used to leave.
+        if (restoreScroll(place.mark, { deliberate: true })) return;
+        if (keepReaderPlace({ ...place.seen, pinned: false })) return;
+        const area = el("scroll-area");
+        const furthest = Math.max(0, area.scrollHeight - area.clientHeight);
+        scrollKeeping.toPosition(area,
+          Math.min(Math.max(place.mark.scrollTop ?? 0, 0), furthest));
+        renderJumpNewest();
+      });
+    }
+  }
+  // `#3359`: a reply that waited rather than reopen among the covered
+  // cards (`reopenPendingReply`) gets its chance here, where a list now
+  // in sight draws its message. No redraw was owed one — the cards never
+  // changed under the view — so closing the view is the pass that has to
+  // ask, empty column box letting go only where the reply will really
+  // hide it. Only where the reader is coming back to the channel,
+  // though (`#3359` review): Voice, Documents and Ctrl+1 close this
+  // view on their way somewhere else, and asking
+  // whoever called decided the reply by accident — reopened among the
+  // cards and put down again with Main on, left for a poll with it off.
+  // Those destinations put a waiting reply down, as they put a docked
+  // one down. Two columns and a thread neither ask here nor put it
+  // down (`#3359` review): asking in the layout being left docked the
+  // reply among the uncovered cards with Main on, where opening the
+  // thread then put that docked reply away for good, while Main off
+  // left it waiting — the very split the modes lost. They keep it
+  // waiting through the close, and the destination asks once it has
+  // drawn, since `#410` promises the reply again as soon as its
+  // message is drawn.
+  if (reply === "ask") reopenPendingReply({ emptyBoxLetsGo: true });
+  else if (reply === "down") replyState.pending = null;
+  documentsSelector.sync();
+  scheduleBackSync();
 }
 // `#2153`: once per load, after sign-in reopens the channel, put back an
 // open transcript day the record kept, at the chunk the reader was on.
@@ -5441,7 +5626,8 @@ const threadList = createThreadList({
   renderSearchScope: () => renderSearchScope(),
   openTranscripts: () => openTranscripts(),
   transcriptsOpen: () => transcriptsViewActive,
-  closeTranscripts: () => closeTranscripts(),
+  closeTranscripts: (reply) => closeTranscripts(reply),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   byId: el,
   leftById: leftEl,
   inThisColumn,
@@ -5568,6 +5754,7 @@ const threadStripOwner = createThreadStrip({
   threadName,
   knownThreadChoice,
   channelOnScreen,
+  channelInSight,
   layoutThreadList: () => layoutShown.threadList(),
   pinsOnly: () => pinsView().only,
   rowForAct,
@@ -5576,6 +5763,7 @@ const threadStripOwner = createThreadStrip({
   readFilterKeeps,
   renderCachedTimeline: () => renderCachedTimeline(),
   renderChannelRows: () => renderChannelRows(),
+  renderJumpUnread: () => renderJumpUnread(),
   hiddenEmpty: (m) => hiddenEmpty(m),
   drawnIds: () => [...el("discord-log").children].flatMap(idsOf),
   fromGatheredThread,
@@ -6200,6 +6388,7 @@ const readingBookmark = createReadingBookmark({
   seekMessage,
   guardQuietly,
   channelOnScreen,
+  channelInSight,
   keyContext,
   rowForAct,
   drawnBy,
@@ -6289,7 +6478,27 @@ const ownReadSwitch = createKeptSwitch({
 const labelsView = mountLabels({
   lookup: (id) => el(id),
   request: (path, options) => /** @type {any} */ (api(path, options)),
-  openLabel: (label) => { showScreen("main"); filterToLabel(label); },
+  // `#3359 vibe-talk-mode-popup`: the jump the comment above promises,
+  // whole. Showing the main screen alone returned the reader to
+  // whatever view Settings stood over and then filtered behind it —
+  // the channel's hidden bar in Documents, Voice standing under a
+  // channel-label query, Transcripts still covering the filtered
+  // list. A label chosen outright isn't a key to refuse, so the
+  // callback leaves Settings as its Back does, brings the channel up
+  // through `chooseMajorView` — entered with its read from Voice or
+  // Documents, Transcripts simply closed where its pane already
+  // stands, so a tall channel keeps the reader's place — and only
+  // then filters. Where Settings would return
+  // somewhere other than the main screen — sign-in, with a labels
+  // list an earlier visit left drawn — there's no channel to jump
+  // to, and the press stays put rather than showing a main screen
+  // nobody signed in to.
+  openLabel: (label) => {
+    if (screens.beforeSettings() !== "main") return;
+    closeSettings();
+    chooseMajorView("discord");
+    filterToLabel(label);
+  },
   guard: (run) => guardQuietly(run),
 });
 
@@ -7351,6 +7560,7 @@ const replySession = createReplySession({
   shownNode: (node) => shownNode(node),
   sideShowing: () => sideShowing(),
   sideColumnUp: () => sideColumnUp(),
+  channelInSight: () => channelInSight(),
   layoutShown: { columns: () => layoutShown.columns() },
   pinsView: () => pinsView(),
   channelContexts,
@@ -7374,7 +7584,7 @@ const {
   noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, cancelQuickReply,
   answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
   cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply, placeRowsInPlaceAgain,
-  fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
+  fitInlineRoom, reopenPendingReply, holdingPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
   markReplying, followReplyStore, anchorUnder, replySight,
 } = replySession;
 /**
@@ -7563,6 +7773,7 @@ const cardPlaceActs = createCardPlaceActs({
   chooseOneColumn: (place) => chooseOneColumn(/** @type {any} */ (place)),
   oneColumnBeforeList: (before) => oneColumnBeforeList(before),
   settleFocus: () => settleFocus(),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   threadSummary: (id) => channelStore.current().threads.find((held) => String(held.id) === String(id)) || null,
   threadListOnScreen: () => threadListOnScreen(),
   cardFlightStart: (id) => cardFlightStart(id),
@@ -7902,6 +8113,7 @@ const mainCards = createMainCards({
   storage: () => deviceStorage(),
   leftById: leftEl,
   threadListOnScreen: () => threadListOnScreen(),
+  threadListInSight: () => threadListInSight(),
   sideMode: () => columns.side.mode,
   threadListShown: () => layoutShown.threadList(),
   forgetCards: () => cardsDrawn.forget(),
@@ -8023,10 +8235,14 @@ const litCardsOwner = createLitCards({
   sideMode: () => columns.side.mode,
   channelOnScreen: () => channelOnScreen(),
   sideColumnUp: () => sideColumnUp(),
+  threadListOnScreen: () => threadListOnScreen(),
+  threadListInSight: () => threadListInSight(),
+  transcriptsOpen: () => transcriptsViewActive,
   inMainColumn: (act) => inColumn(columns.main, act),
   selectionView: () => selection().view,
   pinsOnly: () => pinsView().only,
   paneFor: (target) => paneFor(/** @type {any} */ (target)),
+  inSide: () => columnWork.side(),
   nodeWithin: (root, node) => nodeWithin(root, node),
   keyRow: (target) => keyContext(/** @type {any} */ (target)).row,
   rowInView: (pane, row) => rowInView(/** @type {any} */ (pane), row),
@@ -8181,7 +8397,7 @@ const sideThreadActs = createSideThreadActs({
   setSideMode: (mode) => { columns.side.mode = /** @type {any} */ (mode); },
   setSideFromCards: (on) => { columns.side.fromCards = on; },
   replyDockedAway: () => Boolean(replyState.docked && replyState.column !== columns.side && replyPane() === sidePane),
-  replyInSide: () => replyState.column === columns.side,
+  replyDockedInSide: () => Boolean(replyState.docked && replyState.column === columns.side),
   putDockedReplyAway: () => putDockedReplyAway(),
   renderSideMode: () => renderSideMode(),
   inSideColumn: (act) => inColumn(columns.side, act),
@@ -8190,6 +8406,7 @@ const sideThreadActs = createSideThreadActs({
   rowsMissDone: () => rowsMissDone(),
   renderCachedTimeline: () => renderCachedTimeline(),
   changeChannelView: (view, thread, known) => changeChannelView(/** @type {any} */ (view), thread, /** @type {any} */ (known)),
+  holdingPendingReply: (act) => holdingPendingReply(act),
   endSearchWalk: () => endSearchWalk(columns.side),
   dropReplyArrowTap: () => dropReplyArrowTap(),
   putRepliesBack: () => putRepliesBack(),
@@ -8533,7 +8750,7 @@ const { unpackBlock, unpackNeedsRead, queueUnpackRead, redrawUnpackBlock, unpack
  * @type {import("../view/channel/index.ts").PackControls}
  */
 const packControls = createPackControls({
-  leftEl, selectedChannelId, cardPacking, cardView, cardsCycle,
+  leftEl, selectedChannelId, cardPacking, cardView, cardsCycle, threadListInSight,
   keepingCardPlace, keepSelection, setStatus,
   threadHue, readAloudNow: () => ({ readingMode: readAloudOwner().readingMode }),
   readCardAloud: (row) => readAloudOwner().readCardAloud(row), toggleLitCard, sayRowShortcut,
@@ -9389,6 +9606,7 @@ const { apply: applyClientConfig, applySummarizerWarning, renderPushDelivery } =
   uiState,
   saveUiState: () => saveUiState(),
   keyHints,
+  syncModeSelector: () => documentsSelector.sync(),
 });
 summariesHealthRef = (event) => {
   applySummarizerWarning(event && event.overall !== "ok" ? String(event.headline || "") : "");
@@ -10038,6 +10256,7 @@ application.track(mountKeyListeners({
   keyPanes: () => KEY_PANES,
   noteClickedRow: (pane, node) => noteClickedRow(pane, node),
   onPaneFocus: (pane, event) => onPaneFocus(pane, event),
+  onColumnFocus: (event) => onColumnFocus(event),
   onPointerMove: (event) => onPointerMove(event),
   onPointerDown: (event) => onPointerDown(event),
   mountKeyTooltip: () => mountKeyTooltip(),

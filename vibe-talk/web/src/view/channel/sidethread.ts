@@ -46,7 +46,8 @@ export interface SideThreadActsDependencies {
   setSideMode(mode: string): void;
   setSideFromCards(on: boolean): void;
   replyDockedAway(): boolean;
-  replyInSide(): boolean;
+  /** A reply actually docked in the right column, not one merely waiting from it. */
+  replyDockedInSide(): boolean;
   putDockedReplyAway(): void;
   renderSideMode(): void;
   inSideColumn<T>(act: () => T): T;
@@ -55,6 +56,10 @@ export interface SideThreadActsDependencies {
   rowsMissDone(): boolean;
   renderCachedTimeline(): void;
   changeChannelView(view: string, thread: string, known: unknown): unknown;
+  /** A waiting reply held through the selection (`#3359` review). Holds nest:
+   * the remembered thread two columns restore on an arrival's way somewhere
+   * else doesn't ask there. */
+  holdingPendingReply<T>(act: () => T): T;
   // Closing and forgetting.
   endSearchWalk(): void;
   dropReplyArrowTap(): void;
@@ -153,53 +158,66 @@ export function createSideThreadActs(deps: SideThreadActsDependencies): SideThre
     const thread = String(id);
     const channel = String(deps.selectedChannelId());
     if (!deps.columnsShown() || !channel) return undefined;
-    // Entered from its card, `enterCard` says so once this returns. `#277 thread-card-focus`.
-    deps.setSideFromCards(false);
-    const known = summary || deps.threadSummary(thread) || null;
-    deps.sideThreads().set(channel, { id: thread, summary: known });
-    const was = deps.sideMode();
-    // `#298 thread-card-header`. Where its card is, while the cards show it, for the card at the top to
-    // move up from.
-    const from = was === "list" ? cardFlightStart(thread) : null;
-    // The card's place is remembered by the card-place acts, through the page's act as it was called.
-    if (was === "list") deps.rememberCardPlace();
-    // `#410 inline-reply-editor`. A reply open under a row unpacked among the cards goes with them, its
-    // words kept as a draft: it is the left column's reply (`openReply`), drawn in a list now hidden.
-    if (deps.replyDockedAway()) deps.putDockedReplyAway();
-    deps.setSideMode("thread");
-    deps.renderSideMode();
-    const opened = deps.inSideColumn(() => {
-      if (was === "thread" && deps.selectionView() === "thread" && String(deps.selectionThreadId()) === thread) {
-        // Shown again as it was put away, two columns coming back to it: drawn again where a Done or an
-        // Undo made meanwhile in one column left its rows behind its copy. `#306 done-stale-across-views`.
-        if (deps.rowsMissDone()) deps.renderCachedTimeline();
-        return undefined;
-      }
-      return deps.changeChannelView("thread", thread, known);
+    // A card in two columns is the same destination as one in the list
+    // (`#3359` review), so no redraw on the way — the cards going, a
+    // filter clearing — may dock a waiting reply first.
+    return deps.holdingPendingReply(() => {
+      // Entered from its card, `enterCard` says so once this returns. `#277 thread-card-focus`.
+      deps.setSideFromCards(false);
+      const known = summary || deps.threadSummary(thread) || null;
+      deps.sideThreads().set(channel, { id: thread, summary: known });
+      const was = deps.sideMode();
+      // `#298 thread-card-header`. Where its card is, while the cards show it, for the card at the top to
+      // move up from.
+      const from = was === "list" ? cardFlightStart(thread) : null;
+      // The card's place is remembered by the card-place acts, through the page's act as it was called.
+      if (was === "list") deps.rememberCardPlace();
+      // `#410 inline-reply-editor`. A reply open under a row unpacked among the cards goes with them, its
+      // words kept as a draft: it is the left column's reply (`openReply`), drawn in a list now hidden.
+      if (deps.replyDockedAway()) deps.putDockedReplyAway();
+      deps.setSideMode("thread");
+      deps.renderSideMode();
+      const opened = deps.inSideColumn(() => {
+        if (was === "thread" && deps.selectionView() === "thread" && String(deps.selectionThreadId()) === thread) {
+          // Shown again as it was put away, two columns coming back to it: drawn again where a Done or an
+          // Undo made meanwhile in one column left its rows behind its copy. `#306 done-stale-across-views`.
+          if (deps.rowsMissDone()) deps.renderCachedTimeline();
+          return undefined;
+        }
+        return deps.changeChannelView("thread", thread, known);
+      });
+      flight.flyThreadCard(deps.leftById("side-thread-card"), from, deps.leftById("side-pane"));
+      return opened;
     });
-    flight.flyThreadCard(deps.leftById("side-thread-card"), from, deps.leftById("side-pane"));
-    return opened;
   }
 
   /** The X: the thread goes, and the cards come back. Its rows are held, so selecting it again is instant. */
   function closeSideThread(): void {
     // `#277 reply-in-column`. A reply open under the thread goes with it, its words kept as a draft.
-    if (deps.replyInSide()) deps.putDockedReplyAway();
-    // `#262 search-load-older`. The thread's walk for the search goes with it: nothing else it asks
-    // about changes when the cards come back.
-    deps.endSearchWalk();
-    const channel = String(deps.selectedChannelId());
-    deps.sideThreads().delete(channel);
-    if (deps.sideMode() === "thread") {
-      deps.inSideColumn(() => {
-        deps.dropReplyArrowTap();
-        deps.putRepliesBack();
-        deps.rememberChannelDraft();
-        deps.rememberChannelContext();
-        deps.bumpLoadGeneration();
-      });
-    }
-    showSideList();
+    // Docked is the test, as it is for a view change (`#3359` review): a
+    // waiting reply still names the column it was put away from, so the
+    // column alone let the cards an arrival was going to clear a reply
+    // no step on the way had docked.
+    if (deps.replyDockedInSide()) deps.putDockedReplyAway();
+    // One still waiting asks in the cards that come back, not in a
+    // redraw on the way (`#3359` review).
+    deps.holdingPendingReply(() => {
+      // `#262 search-load-older`. The thread's walk for the search goes with it: nothing else it asks
+      // about changes when the cards come back.
+      deps.endSearchWalk();
+      const channel = String(deps.selectedChannelId());
+      deps.sideThreads().delete(channel);
+      if (deps.sideMode() === "thread") {
+        deps.inSideColumn(() => {
+          deps.dropReplyArrowTap();
+          deps.putRepliesBack();
+          deps.rememberChannelDraft();
+          deps.rememberChannelContext();
+          deps.bumpLoadGeneration();
+        });
+      }
+      showSideList();
+    });
   }
 
   /**

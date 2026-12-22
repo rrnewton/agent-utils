@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { ALICE, BASE_CSS, CHANNEL, CODER, CSS, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS,
+import { cycleView, ALICE, BASE_CSS, CHANNEL, CODER, CSS, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS,
   FakeElement, GATHERED, HOLD_MS, HTML_CODE, LINE_PX, MESSAGE_CACHE_KEY, MESSAGE_DAY, OWN, OWNER,
   PAGE_CODE, PULL_WAIT_MS, REPLY_DOUBLE_TAP_MS, REPLY_JUMP_PAGES, RETRY_FIRST_MS, RUN_TAIL, SCATTERED, SCRIPT,
   SCRIPT_CODE, SEND_UNDO_MS, SLOW_SEND, arrowStyle, assertMarkupContains, atBottomOf, backlog,
@@ -5025,7 +5025,7 @@ test("`#410 inline-reply-editor`: two columns going while a reply is open keep i
   // ...and the call's view, which has no columns, does too.
   await replyButton(rowWithId(page, "200")).click();
   assert.equal(replyBoxAt(page), "left");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(replyBoxAt(page), "closed", "the call's view kept a reply open in a column");
 });

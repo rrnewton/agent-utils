@@ -363,8 +363,8 @@ def main() -> int:
                 # (Documents -> Voice -> Channel), where the seeded long
                 # message folds — the grip stands on the column again and
                 # the menu offers "Expand all" again.
-                dpage.click("#view-switch")
-                dpage.click("#view-switch")
+                browser_waits.cycle_view(dpage)
+                browser_waits.cycle_view(dpage)
                 dpage.wait_for_function(
                     "() => !document.getElementById('pane-discord').hidden", timeout=20_000)
                 dpage.wait_for_function(

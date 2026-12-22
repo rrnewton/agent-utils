@@ -15,7 +15,7 @@ export interface KeyPlace<Pane> {
 
 export interface ScreenKeysDependencies<Pane> {
   /** Which screen is up, the screen Help returns to, and setting where it returns. */
-  readonly screens: Pick<Screens, "screen" | "helpReturn" | "setHelpReturn">;
+  readonly screens: Pick<Screens, "screen" | "beforeSettings" | "helpReturn" | "setHelpReturn" | "view">;
   /** Show the screen `name`. */
   showScreen(name: string): void;
   /** Leave Settings or Help, as their Back button does. */
@@ -40,6 +40,8 @@ export interface ScreenKeysDependencies<Pane> {
   replyDocked(): boolean;
   /** Whether the keys are in the column the reply is open in. */
   replyKeysHere(): boolean;
+  /** Whether the keys are in the right column (`#277`): Escape acts there, not on the left. */
+  inSide(): boolean;
   /** Put the reply down. */
   closeReply(): void;
   /** Whether the thread list covers the left column. */
@@ -48,12 +50,29 @@ export interface ScreenKeysDependencies<Pane> {
   threadListBack(): void;
   /** Whether the channel's view is on screen. */
   channelOnScreen(): boolean;
+  /**
+   * Whether a list the one search bar filters is in sight for the keys, by the layout
+   * (`#3359`): on the main screen the channel in the column dispatch put the key in,
+   * and off it — where the reader stands in no column — any list that will be in
+   * sight when Settings or Help closes. Asking the thread list whether it was on a
+   * screen Settings hadn't returned to yet covered neither.
+   */
+  searchInSight(): boolean;
   /** The view the channel's list shows ("thread" in a thread). */
   selectionView(): string;
   /** Whether the code works in the right column and that column shows the thread cards. */
   sideShowsCards(): boolean;
   /** Leave the thread on screen. */
   leaveThread(): void;
+  /**
+   * Whether Transcripts stands over the channel, and leaving it (`#3359`): Escape
+   * takes the same top level Back does. Unwired, there is no Transcripts view.
+   */
+  transcriptsOpen?(): boolean;
+  closeTranscripts?(): void;
+  /** Whether a transcript day is open over the index, and its way back there (`#3359`). */
+  transcriptDayOpen?(): boolean;
+  closeTranscriptDay?(): void;
   /** The pane and row the keys act on from `target`. */
   keyContext(target: HTMLElement): KeyPlace<Pane>;
   /** Select `row` of `pane`; `bring` false leaves the scroll where it is. */
@@ -82,8 +101,10 @@ export interface ScreenKeys {
    * "/": the search, with its field ready to type in. It was Ctrl+S (Cmd+S) as well until `#248
    * composer-key` gave that chord to the message box; the glass over the list is the other way in, and
    * Ctrl+/ (Cmd+/) the way in from anywhere (`searchFromAnywhere`). Settings and Help are left
-   * first, as their Back button leaves them: the search is over the list they cover. Anywhere else off
-   * the main screen there is nothing to search, and nothing happens. Pressed again while the search is
+   * first, as their Back button leaves them, where the main screen waits behind them: the search is
+   * over the list they cover. On Welcome and sign-in themselves, in Documents — where the stylesheet
+   * hides the channel's bar — and over a list that isn't in sight, there is nothing this bar may
+   * search, and nothing happens (`#3359`). Pressed again while the search is
    * open, the field takes the focus back with its text selected, ready to be typed over.
    */
   searchFromKeyboard(): boolean;
@@ -95,7 +116,11 @@ export interface ScreenKeys {
    * it searched nothing. The chord has none of those exceptions.
    *
    * An open ⋯ menu, the pace popover or the prompts tray closes first, as the back gesture closes them, so
-   * the back stack stays in step (`#304 back-gesture-in-app`). A reply open in a list stays open: the
+   * the back stack stays in step (`#304 back-gesture-in-app`) — once the guards have let it through, since a
+   * press the guards refuse shouldn't put Recently dismissed's pop-out down on its way to nothing
+   * (`#3359`). The mode popup is the one menu a refused chord still loses, and it isn't the search's
+   * doing: the selector's own listener dismisses its list on any Ctrl or Cmd chord, so no chord
+   * leaves it standing. A reply open in a list stays open: the
    * search is over the list it is in. So does a message's details sheet, which is part of its row, not
    * something over the list. Then it is "/" (`searchFromKeyboard`). True wherever it is pressed, on sign-in
    * too, where there is nothing to search: the chord is never the browser's.
@@ -103,11 +128,14 @@ export interface ScreenKeys {
   searchFromAnywhere(): boolean;
   /**
    * Ctrl+Cmd+M (Ctrl+Alt+M off a Mac): the Go to message box, from anywhere
-   * (`#2927 goto-message`). As the search's chord: open menus close first,
-   * Settings and Help are left as their Back leaves them, and the chord is
-   * taken wherever it is pressed, on sign-in too, where there is nothing to
-   * jump to. A reply open in a list stays open; the box is over the list it
-   * is in, and the jump keeps its Back level.
+   * (`#2927 goto-message`). As the search's chord: open menus close first
+   * once the screen has let it through, Settings and Help are left as their
+   * Back leaves them, and the chord is taken wherever it is pressed, on
+   * Welcome and sign-in too, where there is nothing to jump to and this
+   * chord closes no menu for it (`#3359`). Documents keeps the box, which shows there
+   * where the channel's search bar doesn't. A reply open in a list stays
+   * open; the box is over the list it is in, and the jump keeps its Back
+   * level.
    */
   gotoMessageFromKeyboard(): boolean;
   /**
@@ -144,9 +172,10 @@ export interface ScreenKeys {
    * popover, the prompts tray, or a details sheet closes; then the search; then a message box with text
    * in it is left, the draft kept and the focus back on the list (question 4), while an empty one goes
    * Back at once, there being nothing to keep; a picker on the bar is left for the list, whatever it
-   * holds (`isBarPicker`); then a highlighted thread card on screen is put out (`#277
-   * thread-card-focus`); then a thread selected in All by its strip is let go (`#299 all-thread-strip`);
-   * then the linked message's mark on screen is put out (`#890 voice-page-linked-highlight`); then Back: out of Settings, Help or Reply, out of the thread list to what it
+   * holds (`isBarPicker`); then a highlighted thread card of the keys' own column is put out (`#277
+   * thread-card-focus`); then a thread selected in All by its strip is let go, in All's column (`#299
+   * all-thread-strip`); then the linked message's mark in that column is put out (`#890
+   * voice-page-linked-highlight`); then Back: out of Settings, Help or Reply, out of the thread list to what it
    * was chosen from, or out of a thread — to the thread list, for one opened from it (`#281 view-keys`).
    * With none of those it does nothing: in particular it marks nothing read, which is the proposal's
    * answer to the clients whose Escape does.
@@ -157,14 +186,67 @@ export interface ScreenKeys {
 export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): ScreenKeys {
   const screens = deps.screens;
 
-  function searchFromKeyboard(): boolean {
-    if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
-    if (screens.screen() !== "main") return false;
+  /** Whether Settings or Help covers whatever the reader was on. */
+  function covering(): boolean {
+    return screens.screen() === "settings" || screens.screen() === "help";
+  }
+
+  /**
+   * Whether the main screen is up, or waits behind Settings or Help — the
+   * whole screen predicate the view chords carry (`#3359`). The covering
+   * half alone wasn't it: Welcome and sign-in themselves passed, so a chord
+   * there closed the menus that had survived inside the main screen and
+   * only then found no main screen to act on.
+   */
+  function mainReachable(): boolean {
+    return screens.screen() === "main" || (covering() && screens.beforeSettings() === "main");
+  }
+
+  /**
+   * Whether any guard refuses the search, decided before anything closes
+   * (`#3359`). Ctrl+/ used to put every menu down and only then ask, so a
+   * refused press still took Recently dismissed's pop-out with it — over
+   * sign-in, and over a covered list or Transcripts alone just the same.
+   * This holds all four answers now: the screen, the return behind a
+   * covering one, the view, and the sight of a list. The chord asks once
+   * and doesn't ask again after the menus close, since giving the focus
+   * back to a menu's button isn't a new layout for it to judge.
+   */
+  function searchRefused(): boolean {
+    // Settings or Help over sign-in goes back to sign-in, whatever list the
+    // layout names behind it, and Welcome and sign-in have no main screen
+    // under them to return to at all.
+    if (!mainReachable()) return true;
+    // Documents is the third view, and the stylesheet hides the floating
+    // bar there because the glass is the channel's. Ctrl+/ in the reader
+    // therefore lost the outline to a search nobody could see, and a bare
+    // / opened that hidden bar without the menus. Settings and Help over
+    // Documents belong here too, since the view doesn't change under them.
+    // Refusing the channel's bar is only the floor: where the chord ought
+    // to go in a view with a search field of its own is #3362
+    // documents-search-chord's decision.
+    if (screens.view() === "docs") return true;
+    // One bar filters both columns, so / from the right thread beside Transcripts
+    // searches what the reader can see there, while / from Transcripts itself does nothing.
+    // Asked before Settings is left, since a chord that finds no visible list shouldn't close
+    // Settings on its way to nothing — and off the main screen any list that will be in
+    // sight on return counts, so a plain list and a right thread both answer. The call's
+    // view keeps its own search, as before.
+    return screens.view() === "discord" && !deps.searchInSight();
+  }
+
+  /** The search itself, for a press `searchRefused` has already let through. */
+  function openSearch(): boolean {
+    if (covering()) deps.closeSettings();
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     const field = deps.byId("search-field") as HTMLInputElement;
     field.focus();
     if (typeof field.select === "function") field.select();
     return true;
+  }
+
+  function searchFromKeyboard(): boolean {
+    return !searchRefused() && openSearch();
   }
 
   function closeHelp(): void {
@@ -178,7 +260,21 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
   function goBack(): boolean {
     if (screens.screen() === "settings") deps.closeSettings();
     else if (screens.screen() === "help") closeHelp();
-    else if (replyOnScreen() && deps.replyKeysHere()) deps.closeReply();
+    // `#3359`: Transcripts stands over the channel's thread, list and reply alike,
+    // so in the left column it goes first — Escape must never close a thread the
+    // reader can't see — and an open day goes back to the index before the view
+    // itself goes. It lives in the left pane, though, so while two columns are
+    // up Escape in the right one keeps doing that column's Back (`#277`). The
+    // thread list is the other way round: Transcripts covers it whole, so the
+    // view on screen is the one Escape takes, whichever column held the keys.
+    // The browser's Back, which has no column, takes Transcripts from anywhere
+    // (`navigation.ts`).
+    else if (screens.screen() === "main" && deps.transcriptsOpen?.()
+      && (!deps.inSide() || deps.threadListOnScreen())) {
+      if (deps.transcriptDayOpen?.()) deps.closeTranscriptDay?.();
+      else deps.closeTranscripts?.();
+      deps.settleFocus();
+    } else if (replyOnScreen() && deps.replyKeysHere()) deps.closeReply();
     else if (deps.threadListOnScreen()) deps.threadListBack();
     // Not over the right column's cards, whose column still holds the thread it showed last: that Back
     // was the X with nothing to close, and put the cards back at their foot. `#277 thread-card-focus`.
@@ -210,18 +306,30 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
   return {
     searchFromKeyboard,
     searchFromAnywhere() {
+      // The guards first (`#3359`): this code closes no menu for a chord
+      // that won't search, and the chord is still taken, so the browser
+      // never gets it. The mode popup goes anyway, because the selector
+      // dismisses its own list on any Ctrl or Cmd chord — its rule, and a
+      // chord must never leave an open list standing over what it did.
+      if (searchRefused()) return true;
       for (const name of deps.openMenus()) deps.closeOpenMenu(name);
-      searchFromKeyboard();
+      openSearch();
       return true;
     },
     gotoMessageFromKeyboard() {
       // Every menu but the box itself: pressed again while it is open, the
       // box keeps its text and takes the focus back, as the search does.
       // `#2884`: over the Drafts list, the jump's Back reopens it.
+      // The search's screen check (`#3359`), before any menu closes, but
+      // not its view one: Settings or Help over sign-in stays standing,
+      // Welcome and sign-in keep the menus that survived inside the main
+      // screen, and Documents still gets the box, which shows there.
+      if (!mainReachable()) return true;
+      const covers = covering();
       const drafts = [...deps.openMenus()].includes("menu:drafts");
       for (const name of deps.openMenus()) if (name !== "menu:goto") deps.closeOpenMenu(name);
-      if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
-      if (screens.screen() === "main") deps.openGotoMessage(drafts);
+      if (covers) deps.closeSettings();
+      deps.openGotoMessage(drafts);
       return true;
     },
     settingsFromKeyboard() {
@@ -252,6 +360,8 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
       if (deps.closeOpenMenu("menu:goto")) return true;
       // `#1038 documents-outline-popup`. The document outline, before the rest.
       if (deps.closeOpenMenu("menu:outline")) return true;
+      // `#3359 vibe-talk-mode-popup`. The mode list, choosing nothing.
+      if (deps.closeOpenMenu("menu:mode")) return true;
       // The pace popover and the prompts tray, as the back gesture closes them (`#304 back-gesture-in-app`).
       if (deps.closeOpenMenu("menu:pace") || deps.closeOpenMenu("menu:prompts") || deps.closeOpenMenu("menu:actions")) return true;
       // `#348 settings-dynamic-lists`. The pop-out over Recently dismissed, before Settings itself.

@@ -192,7 +192,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace) -> str:
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"{origin}/", wait_until="load")
             browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
-            page.click("#view-switch")
+            browser_waits.cycle_view(page)
             total = REMEMBERED + NEW
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline and len(roots_drawn(page.evaluate(BADGES_JS))) < total:

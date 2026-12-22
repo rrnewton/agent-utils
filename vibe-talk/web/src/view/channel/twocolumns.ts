@@ -104,6 +104,10 @@ export interface TwoColumnsDependencies {
   inColumn<T>(column: unknown, act: () => T): T;
   screen(): string;
   view(): string;
+  /** Whether Transcripts stands over the channel (`#3359`), covering the thread list whole where that is the layout. */
+  transcriptsOpen(): boolean;
+  /** Whether this window draws two columns now, whatever screen is up (`--two-columns-fit`, `#3359`). */
+  columnsFitNow(): boolean;
   threading(): boolean;
   selectedChannelId(): unknown;
   selection(): { view: string; threadId: string | null; thread: unknown; origin: string | null };
@@ -143,7 +147,10 @@ export interface TwoColumnsDependencies {
   putRepliesBack(): void;
   rememberChannelDraft(): void;
   rememberChannelContext(): void;
-  reopenPendingReply(): void;
+  /** False where a standing hold suppressed the ask (`#3359` review). */
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean; destinationDrawn?: boolean }): boolean;
+  /** Two columns held through their whole entry, remembered thread included. */
+  holdingPendingReply<T>(act: () => T): T;
   renderMainToggle(): void;
   renderOrderToggle(): void;
   placeMainCard(): void;
@@ -190,6 +197,14 @@ export interface TwoColumns {
   readonly layoutShown: LayoutShownLike;
   readonly sideColumnUp: () => boolean;
   threadListOnScreen(): boolean;
+  /** Whether the reader can see the thread list: on screen, and Transcripts not covering it (`#3359`). */
+  threadListInSight(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
+  /** Whether the channel will be in sight in that column once the main screen returns (`#3359`). */
+  channelInSightOnReturn(): boolean;
+  /** Whether an open reply will still stand among cards Transcripts covers once the main screen returns (`#3359`). */
+  replyCoveredOnReturn(): boolean;
   readonly sideThreads: Map<string, { id: string; summary: unknown }>;
   sideShowing(): boolean;
   readonly COLUMNS_TOO_NARROW: string;
@@ -310,6 +325,80 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * pane, its box included, is not covered there.
    */
   const threadListOnScreen = () => layoutShown.threadList() && deps.screen() === "main" && deps.view() === "discord";
+
+  /**
+   * Whether the reader can SEE the thread list (`#3359 vibe-talk-mode-popup`). Transcripts is a level
+   * over it and covers it whole, the cards staying laid out behind the view, so the list is still
+   * there — its history level, Escape's way back to it, and every pass that draws its cards keep
+   * `threadListOnScreen`, or a live redraw would draw them as two columns' cards and closing the
+   * view would find them wrong. What the reader reaches is another question: the panes the keys move
+   * through, the focus, the scroll keys, the message box and the cards' own keys all ask this, so
+   * none of them can act on cards nobody can see. On screen and not in sight is the covered list.
+   */
+  const threadListInSight = () => threadListOnScreen() && !deps.transcriptsOpen();
+
+  /**
+   * Whether the reader can SEE the channel in the column being worked on (`#3359`), which is what
+   * a key no pane owns must ask about the column its act changes. The row keys funnel through a
+   * pane, so a hidden list left them nothing; ←, the thread strip, the bookmark, the fold steps,
+   * the read mode, the filters and the search ask the channel directly, and each went on acting
+   * on rows Transcripts had hidden — ← even left a hidden thread and moved its history. The
+   * column is the whole point, since a blanket Transcripts check would take the right thread's
+   * keys away beside the view: the left channel is out of sight under Transcripts or behind the
+   * thread list, while the right one is in sight whenever it's drawn and the list isn't covered.
+   * The screen isn't asked here, as the callers that care already ask it, and the search chord
+   * has to judge the channel under Settings before it leaves Settings for it.
+   */
+  const channelInSight = (): boolean => {
+    if (deps.view() !== "discord") return false;
+    if (deps.columnSide()) return sideColumnUp() && !(layoutShown.threadList() && deps.transcriptsOpen());
+    return !deps.transcriptsOpen() && !layoutShown.threadList();
+  };
+
+  /**
+   * Whether the channel will be in sight in this column once the main screen
+   * returns (`#3359`). Nothing decides a layout off that screen, so a window
+   * resized behind Settings leaves `channelInSight` answering for the layout
+   * the visit began with: narrowed, it still named a right thread beside a
+   * transcript day that closing Settings wouldn't show, and the search chord
+   * closed the screen and searched Transcripts standing alone; widened from
+   * the covered list with two columns waiting, it refused cards that were
+   * about to come back. The layout asked here is `renderColumns`' own choice
+   * (`layoutWanted`), at the window's width now — the stylesheet says that
+   * width on the root, since the button and the column it usually answers
+   * through are hidden with the screen. Only a key judging a return asks
+   * this; everything on the main screen keeps the layout that's up.
+   */
+  const layoutOnReturn = (): LayoutName => layoutWanted(deps.columnsFitNow(), threadListOffered()) || "one";
+  const channelInSightOnReturn = (): boolean => {
+    if (deps.view() !== "discord") return false;
+    const layout = layoutOnReturn();
+    if (deps.columnSide()) return layout === "two" || (layout === "list" && !deps.transcriptsOpen());
+    return !deps.transcriptsOpen() && layout !== "list";
+  };
+
+  /**
+   * Whether the reply open now will leave writing with nowhere in sight to
+   * go once the main screen returns (`#3359`). A reply among cards the
+   * return still covers is the one box drawn, both columns' own hidden
+   * while it stands, so Ctrl+S in Settings or Help over it used to close
+   * the screen and only then find that out. The layout the return decides
+   * is the one asked, as the search asks it: widened from the covered
+   * list with two columns waiting, the cards — the reply among them —
+   * come back beside Transcripts and the chord writes there.
+   *
+   * Two columns up now are the other direction, and they aren't this
+   * case however narrow the window has become. Closing the screen moves
+   * the layout, and leaving two columns puts a docked reply away as a
+   * pending one (`leaveColumns`); no pending reply reopens while no
+   * channel is in sight (`reopenPendingReply`), so it waits rather than standing
+   * among the covered cards, and the channel's box at Transcripts' foot
+   * is there to write in. Refusing on the return's layout alone would
+   * have taken that box away from a reader who narrowed beside a day.
+   */
+  const replyCoveredOnReturn = (): boolean =>
+    deps.view() === "discord" && deps.transcriptsOpen() && deps.replyState().docked
+    && layoutShown.layout() !== "two" && layoutOnReturn() === "list";
 
   /**
    * By channel, the thread the right column shows, as `{id, summary}`, for this session: two columns
@@ -447,6 +536,22 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
   }
 
   /**
+   * The layout this window gets, or null for one column: the choice, where
+   * the channel offers threads (`offered`), with two columns in a window too
+   * narrow for them waiting as the layout they were chosen from — the thread
+   * list, or one column — until it is wide enough, the choice kept for then
+   * (`#281 view-keys`). `renderColumns` draws it, and a key under Settings
+   * judges the return by it (`channelInSightOnReturn`, `#3359`), so the two
+   * can't disagree about what closing a screen will show.
+   */
+  function layoutWanted(fit: boolean, offered: boolean): Exclude<LayoutName, "one"> | null {
+    const chosen = layoutChoice.chosen();
+    let want = offered && chosen !== "one" ? chosen : null;
+    if (want === "two" && !fit) want = layoutChoice.beforeColumns() === "list" ? "list" : null;
+    return want;
+  }
+
+  /**
    * Decide again what is on screen — one column, the thread list, or two columns — and go into it or
    * out of what was. Asked on the changes that can move the answer — the layout chosen, the window
    * resized, the view, the channel, the screen — and never per scroll: asking whether the right column
@@ -454,15 +559,21 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * Reply comes back to the layout as it was.
    */
   function renderColumns(): void {
+    // From the left column, whichever column asked, as `setLayout` does
+    // (`#3359 vibe-talk-mode-popup`). Everything under here reads the left
+    // column's selection and changes its view — `moveLayout`, entering and
+    // leaving each layout — and a key under Settings now knows its column,
+    // so the key closing Settings after a resize can be the right one's.
+    // In that column narrowing put All into the hidden right list and left
+    // Main standing, while widening from the list read the thread held on
+    // the right as the left column's and selected it again.
+    if (deps.columnSide()) return deps.inColumn(deps.mainColumn(), () => renderColumns());
     if (deps.screen() !== "main") return;
     renderColumnToggle();
     const screen = deps.leftEl("screen-main");
     const fit = toggleHasBox();
     const fitChanged = layoutShown.noteFit(fit);
-    let want = columnsOffered() && layoutChoice.chosen() !== "one" ? layoutChoice.chosen() : null;
-    // Two columns in a window too narrow for them: the layout they were chosen from — the thread list, or
-    // one column — until it is wide enough, the choice kept for then. `#281 view-keys`.
-    if (want === "two" && !fit) want = layoutChoice.beforeColumns() === "list" ? "list" : null;
+    const want = layoutWanted(fit, columnsOffered());
     // `#280 scroll-stability`. Where the reader is in the cards, read before the layout changes the width
     // they are drawn at: between the thread list and two columns they are kept, and put back there.
     const cards = deps.view() === "discord" && screen.getAttribute("data-columns") !== want ? deps.cardAnchor() : null;
@@ -561,6 +672,15 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
       if (placed) layoutShown.holdLeftColumn({ left, placed, from: now });
     }
     if (handOff) handOff();
+    // `#3359` review: every other move asks too, once the layout has settled. Only two
+    // columns going away ran a hand-off, so Escape from the Main-off list to a Main
+    // drawing the message left the reply for a poll to revive unasked, and a window
+    // widened back did the same where no redraw happened to ask. This is a transition
+    // the reader made, so an empty channel or side box the reply will hide lets go of
+    // the keys, as it does when Transcripts closes; a poll still takes no box from
+    // under their hands. Explicit views clear the waiting reply before they get here
+    // (`chooseView`), so this never revives one the reader put down.
+    else deps.reopenPendingReply({ emptyBoxLetsGo: true });
   }
 
   /**
@@ -729,6 +849,21 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * @param {"main" | "flat" | "threads" | "columns"} which
    */
   function chooseView(which: string): void {
+    // Two columns ask for a waiting reply only once the layout stands
+    // (`#3359` review): no redraw on the way may dock it in a list being
+    // left, and entering them restores the remembered side thread, whose
+    // own hold nests here — where this choice is itself only a step in an
+    // arrival to another thread or the cards, neither asks there. The
+    // scope's finally covers the refusals and the narrow window too.
+    // Every other view puts the reply down, so it isn't scoped.
+    if (which === "columns") {
+      deps.holdingPendingReply(() => chooseViewWithin(which));
+      return;
+    }
+    chooseViewWithin(which);
+  }
+
+  function chooseViewWithin(which: string): void {
     deps.noteDeepLinkReaderMove();
     if (which !== "main" && !deps.threading()) {
       deps.setStatus("No threads here: Main is all of it.");
@@ -744,13 +879,25 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // kept as a draft, by any view but two columns, which keep the column it is in: the others take that
     // column away, or show the right one's cards. Not opened again by itself, as two columns going by the
     // layout button or a narrowed window open it (`leaveColumns`): the reader chose a view to read.
-    if (deps.replyState().docked && which !== "columns") deps.closeReply();
+    if (which !== "columns") {
+      // `#3359` review: a waiting reply is put down with the docked one. Ctrl+1 and
+      // Ctrl+2 from the Main-off list used to leave it pending in a view drawing its
+      // message, and the next poll reopened a reply this very rule says a chosen
+      // view doesn't open by itself.
+      deps.replyState().pending = null;
+      if (deps.replyState().docked) deps.closeReply();
+    }
     if (which === "threads") {
       setLayout("list");
       return;
     }
     if (which === "columns") {
       setLayout("two");
+      // The scope ending is what asks for a waiting reply (`#3359`
+      // review): `moveLayout`'s own ask is suppressed inside it, and a
+      // window too narrow for two columns never moves the layout at
+      // all, so a reply kept waiting through Transcripts' close would
+      // otherwise wait for a poll in a list already drawing its message.
       if (!layoutShown.columns()) deps.setStatus(COLUMNS_TOO_NARROW);
       return;
     }
@@ -879,8 +1026,8 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
   function leaveColumns(next: LayoutName = "one", left: LeftColumnPlace | null = null): (() => void) | null {
     // `#410 inline-reply-editor`. A reply open in the stream is put away, as a draft, before the views
     // change under it, and opened again in the stream once the layout that follows is drawn, where its
-    // message is drawn (`reopenPendingReply`): what this returns, which `moveLayout` runs then — over one
-    // column, or over the thread list (`#281 view-keys`). Where its message is not drawn, it waits for it.
+    // message is drawn in sight (`reopenPendingReply`): what this returns, which `moveLayout` runs then.
+    // Where no list in sight draws it — Main channel off behind the cards, say — it waits for one.
     const replying = deps.replyState().docked;
     // `#314 reply-focus-flake`. Or had it until the browser took it, the column no longer drawn.
     const typing = replying && (deps.nodeWithin(deps.el("reply-compose"), document.activeElement) || (deps.replyState().focusTaken && deps.focusLost()));
@@ -907,9 +1054,11 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // All is offered at once, not at the next keystroke. Back to Main, nothing above searched it again.
     deps.renderSearchInAll();
     return replying ? () => {
-      const pending = deps.replyState().pending;
-      if (pending) pending.ready = true;
-      deps.reopenPendingReply();
+      // Inside a destination's hold this layout isn't the place the
+      // reader is going to (`#3359` review), so the ask is suppressed
+      // and the outermost scope makes it — typing intact, since that
+      // ask still follows at once.
+      if (!deps.reopenPendingReply({ destinationDrawn: true })) return;
       // Still waiting: when it opens later, the keys stay where the reader has them by then.
       const still = deps.replyState().pending;
       if (still) still.typing = false;
@@ -1045,7 +1194,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
 
 
   return {
-    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, sideThreads, sideShowing,
+    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, channelInSight, channelInSightOnReturn, replyCoveredOnReturn, sideThreads, sideShowing,
     COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn,
     threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns,
     moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore,

@@ -82,6 +82,35 @@ def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTO
             page.wait_for_timeout(int(_POLL_S * 1000))
 
 
+def choose_mode(page: Page, view: str, *, touch: bool = False) -> None:
+    """Choose a mode through the popup (`#3359 vibe-talk-mode-popup`): press the lower-right
+    button where the list isn't up, then press the mode's row. The press itself changes
+    nothing, which the popup's own walk holds; this is the reader's whole choice."""
+    if page.evaluate("() => document.getElementById('mode-popup').hidden"):
+        if touch:
+            page.tap("#view-switch")
+        else:
+            click_when_clear(page, "#view-switch")
+    page.wait_for_selector("#mode-popup", state="visible", timeout=HANG_BACKSTOP_MS)
+    row = f"#mode-popup [data-view='{view}']"
+    if touch:
+        page.tap(row)
+    else:
+        click_when_clear(page, row)
+
+
+def cycle_view(page: Page, *, touch: bool = False) -> None:
+    """One step of the rotation the switch used to make on a press — Voice, Channel,
+    Documents, Voice — chosen through the popup instead. Walks written against the cycle
+    kept their presses' intent exactly when `#3359` landed, entry reads and polling
+    included, rather than each being rewritten to name a destination it didn't care about.
+    Transcripts stands in the channel pane, so a step from there goes to Documents, as the
+    cycle did."""
+    pane = page.evaluate(
+        "() => !document.getElementById('pane-docs').hidden ? 'docs'"
+        " : document.getElementById('pane-discord').hidden ? 'voice' : 'discord'")
+    choose_mode(page, {"voice": "discord", "discord": "docs", "docs": "voice"}[str(pane)], touch=touch)
+
 # --- the channel reads a page has out (`#2540 screenshots-label-longpress-detached`) ----------------------------------
 
 CHANNEL_READS_JS = r"""(() => {

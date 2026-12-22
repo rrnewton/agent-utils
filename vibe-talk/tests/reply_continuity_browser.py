@@ -1428,7 +1428,7 @@ def drafts_walk(walk: Walk) -> None:
     def open_channel() -> None:
         page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
         if page.evaluate("() => document.getElementById('discord-log').closest('[hidden]') !== null"):
-            page.click("#view-switch")
+            browser_waits.cycle_view(page)
         walk.wait_for(f"() => document.querySelectorAll('#discord-log > li[data-id]').length === {COUNT}",
                       "drafts: the channel did not open")
         walk.settled()

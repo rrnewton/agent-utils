@@ -42,10 +42,17 @@ export interface LitCardsDependencies {
   sideMode(): string;
   channelOnScreen(): boolean;
   sideColumnUp(): boolean;
+  /** Whether the thread list is the layout, and whether the reader can see it (Transcripts covers it, `#3359`). */
+  threadListOnScreen(): boolean;
+  threadListInSight(): boolean;
+  /** Whether Transcripts stands in the left column, hiding that column's lists (`#3359`). */
+  transcriptsOpen(): boolean;
   inMainColumn<T>(act: () => T): T;
   selectionView(): string;
   pinsOnly(): boolean;
   paneFor(target: unknown): LitCardPane | null;
+  /** Whether the keys are in the right column: Escape is that column's, as Back is (`#277`, `#3359`). */
+  inSide(): boolean;
   nodeWithin(root: unknown, node: unknown): boolean;
   keyRow(target: unknown): HTMLElement | null;
   rowInView(pane: LitCardPane, row: HTMLElement): boolean;
@@ -301,13 +308,23 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
   }
 
   /**
-   * The thread cards on screen: the right column's while two columns show them, or the thread list does
-   * (`#281 view-keys`: the same cards, across the window), or the Threads list in one column. Null
-   * otherwise.
+   * The thread cards the reader can see: the right column's while two columns show them, or the
+   * thread list does (`#281 view-keys`: the same cards, across the window), or the Threads list in
+   * one column. Null otherwise.
+   *
+   * `#3359`: Transcripts covers the list layout whole and hides the left column's lists in one
+   * column, so neither set of cards is in sight while it stands there. Two columns are the other
+   * way round, since the view is on the left and the cards beside it are still the reader's.
+   * Without the distinction an invisible lit card took the first Escape, and the cards' search
+   * and receipts were offered for a list nobody was looking at.
    */
   function cardsOnScreen(): HTMLElement | null {
     if (!deps.channelOnScreen()) return null;
-    if (deps.sideColumnUp()) return deps.sideMode() === "list" ? deps.leftById("side-cards") : null;
+    if (deps.sideColumnUp()) {
+      if (deps.threadListOnScreen() && !deps.threadListInSight()) return null;
+      return deps.sideMode() === "list" ? deps.leftById("side-cards") : null;
+    }
+    if (deps.transcriptsOpen()) return null;
     return deps.inMainColumn(() => (deps.selectionView() === "threads" && !deps.pinsOnly() ? deps.leftById("thread-list") : null));
   }
 
@@ -338,9 +355,19 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
     return row && row.hasAttribute("data-card") && deps.rowInView(deps.sidePane(), row) ? row : null;
   }
 
-  /** Esc: the highlighted card on screen put out. Whether there was one. */
+  /**
+   * Esc: the highlighted card of the column the keys are in, put out. Whether there
+   * was one. In sight isn't enough (`#3359`): a lit card beside a transcript day is
+   * plainly visible, and Escape in the day spent itself putting that card out instead
+   * of going back to the index. Escape does its own column's work all the way down —
+   * the reply, these cards, All's strip, the linked mark and then Back (`#277`) — so
+   * the right column's cards answer only the right column's Escape, and the Threads
+   * list in one column only the left's. The plain thread list dispatches in the right
+   * column, since its cards are the only column the keys can reach, and keeps its Esc.
+   */
   function putOutLitCard(): boolean {
     const list = cardsOnScreen();
+    if (list && (list === deps.leftById("side-cards")) !== deps.inSide()) return false;
     const lit = litCard();
     const row = list && lit !== null
       ? ([...list.children] as HTMLElement[]).find((one) => cardThread(one) === lit && deps.rowShown(one)) : undefined;

@@ -136,7 +136,7 @@ def walk(page: Page, base: str, width: int, height: int, scheme: Literal["dark",
     for _ in range(3):
         if not page.locator("#discord-channel").is_hidden():
             break
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         try:
             page.wait_for_selector("#discord-channel", state="visible", timeout=5_000)
             break

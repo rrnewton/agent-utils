@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { ALICE, BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, COUNTS_ALL_READ_MS, CSS_CODE,
+import { cycleView, ALICE, BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, COUNTS_ALL_READ_MS, CSS_CODE,
   DISCORD_POLL_MS, FakeElement, HELP_SLUGS, HTML, HTML_CODE, MESSAGE_CACHE_KEY, OTHER_CHANNEL,
   OWNERS_MESSAGE, PAGE_CODE, PAGE_ELEMENTS, PAGE_IDS, PAGE_READ_REASONS, PULL_ARM_PX,
   RETRY_FIRST_MS, RUN_THREAD, SCRIPT, SLOW_SEND, TIMELINE_RECONCILE_MS, TOKEN_STORAGE_KEY,
@@ -52,13 +52,13 @@ test("returning to the channel RE-READS it, instead of showing what was true the
   await enterChannel(page); // into the channel (the page opens there since #1781)
   assert.equal(page.reads, 1);
 
-  await page.el("view-switch").click(); // back toward voice, through Documents
+  await cycleView(page); // back toward voice, through Documents
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
 
   page.messages = [message({ id: "1", content: "old" }), message({ id: "2", content: "posted while you were away" })];
-  await page.el("view-switch").click(); // and back into the channel
+  await cycleView(page); // and back into the channel
   await page.settle();
 
   assert.equal(page.reads, 2, "the channel was not re-read on re-entry — this is the staleness bug");
@@ -92,7 +92,7 @@ test("polling stops when the channel is no longer the view you are on", async ()
   countingChannel(page, [message({ id: "1", content: "one" })]);
 
   await enterChannel(page);
-  await page.el("view-switch").click(); // away from the channel
+  await cycleView(page); // away from the channel
   await page.settle();
 
   const before = page.reads;
@@ -164,7 +164,7 @@ test("a Discord read that fails reports itself and does NOT hang up on you", asy
   await startTalking(page);
   page.channelPage = async () => json(502, { error: "discord_error", detail: "rate limited" });
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
 
   assert.match(page.el("error").textContent, /rate limited/);
@@ -587,8 +587,8 @@ test("a refresh the SERVER fails is reported as a failure, not as being offline"
   assert.equal(freshness(page).getAttribute("data-state"), "failed");
   // ...and it gives way to the pull-to-refresh pill, which sits in exactly the same place.
   page.el("pull-refresh").hidden = false;
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
   assert.equal(freshness(page).hidden, true, "two pills stacked in one place");
 });
 
@@ -617,8 +617,8 @@ test("the channel pane reserves no room for the freshness pill, whatever it has 
   await reReadChannel(page);
   assert.equal(reserved(), false);
   page.el("pull-refresh").hidden = false;
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
   assert.equal(freshness(page).hidden, true);
   assert.equal(reserved(), false, "giving way to the pull reserved a band at the list's head");
 });
@@ -1254,7 +1254,7 @@ test("read state and live arrivals are saved as they happen", async () => {
   page.dealtWith.add("1702");
   page.messages = [message({ id: "1701", content: "open" }), message({ id: "1702", content: "done already" })];
   await signIn(page);
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.deepStrictEqual(savedScopes(page)[scopeKey(CHANNEL.id)].dismissed, ["1702"]);
 
@@ -1345,7 +1345,7 @@ async function warmThreadReload(arrange) {
   await signIn(first);
   await showDiscord(first, data.messages);
   await pickThread(first, "main");
-  await first.el("view-switch").click();
+  await cycleView(first);
   const page = reloadPage(first.storage, (p) => {
     p.threadingSupported = true;
     p.threads = data.threads;
@@ -1373,7 +1373,7 @@ test("a replay of messages the page already holds adds no read, on either pane",
     timeline = gate(p.timeline);
     p.timeline = timeline.respond;
   });
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "entering the channel did not read it");
   await deliver(page, page.stream(), replayedFrames(held));
@@ -1397,7 +1397,7 @@ test("a replayed message the page does not hold is merged by ONE read, in its ow
   await page.settle();
   assert.equal(page.timelineCalls.length, 0, "a replay read the channel on the voice pane");
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "entering the channel did not read once for the burst");
@@ -1414,7 +1414,7 @@ test("a live frame during a read still gets the follow-up read that read cannot 
     timeline = gate(p.timeline);
     p.timeline = timeline.respond;
   });
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "entering the channel did not read it");
   const arriving = message({ id: "220", content: "said just now" });
@@ -1431,7 +1431,7 @@ test("a catch-up message the adapter sends after the entry read still gets its r
   // The server marks the adapter's catch-up `replayed` too, so it may arrive after every read the
   // page has made — a replay is not proof that a read already saw it.
   const { page, data } = await warmThreadReload();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "entering the channel did not read it");
   const reply = message({ id: "230", content: "caught up after the adapter resumed",
@@ -1459,7 +1459,7 @@ test("a replayed copy never replaces the newer copy a read gave the store", asyn
     p.timeline = gate(p.timeline).respond;
   });
   await again.settle();
-  await again.el("view-switch").click();
+  await cycleView(again);
   await again.settle();
   assert.equal(threadButton(rowShowing(again, "first thread root")).textContent, "1 reply",
     "the replayed copy's stale count was saved over the read's");
@@ -1525,7 +1525,7 @@ test("a replayed message the landed read lacks gets exactly one more read", asyn
 
 test("a reconnect's replay reads nothing for what the page holds, and once for what it lacks", async () => {
   const { page, data } = await warmThreadReload();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await deliver(page, page.stream(), sseMessage(data.messages[3]));
   await page.settle();
@@ -1557,7 +1557,7 @@ test("a replay arriving after a read that began after the attach reads nothing, 
     thread: { ...data.messages[1].thread, is_root: false } });
   page.messages.push(reply);
   page.messages[1] = withReplies(page.messages[1], 2);
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "entering the channel did not read it");
   await deliver(page, page.stream(), replayedFrames([data.messages[0], reply]));
@@ -1592,14 +1592,14 @@ test("an edit or removal out of the tail costs no read once a read has begun aft
   await voice.settle();
   await voice.settle();
   assert.equal(voice.timelineCalls.length, 0, "a tail edit read the channel on the voice pane");
-  await voice.el("view-switch").click();
+  await cycleView(voice);
   await voice.settle();
   await voice.settle();
   assert.equal(voice.timelineCalls.length, 1, "entering the channel did not read it once");
   assert.ok(rowShowing(voice, "edited while away"), "the entry read did not bring the edit");
 
   const { page, data } = await warmThreadReload();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "entering the channel did not read it");
   const edited = { ...data.messages[0], content: "edited before the reload" };
@@ -1625,7 +1625,7 @@ test("a read that failed answers for no replay, and the next read does", async (
     timeline = gate(async () => errorResponse(502, "chat_error", "the provider returned HTTP 502"));
     p.timeline = timeline.respond;
   });
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   // The entry read began after the attach, but it failed, so it saw nothing of the tail.
   timeline.open();
@@ -1659,7 +1659,7 @@ test("a read that fails while replays wait on it is not retried for them", async
     timeline = gate(async () => errorResponse(502, "chat_error", "the provider returned HTTP 502"));
     p.timeline = timeline.respond;
   });
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   page.messages[0] = { ...data.messages[0], content: "edited while away" };
   await deliver(page, page.stream(), sseUpdate("u0", page.messages[0], { replayed: true, from_tail: true }));
@@ -1694,7 +1694,7 @@ test("the voice pane queues no read for a replay a read in flight may predate", 
   await page.settle();
   await page.settle();
   assert.equal(page.timelineCalls.length, 1, "a catch-up queued a hidden read behind the live one");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await page.settle();
   assert.equal(page.timelineCalls.length, 2, "entering the channel did not read it");
@@ -2872,7 +2872,7 @@ test("...BUT A CALL KEEPS ITS STREAM, and hears what arrives while the page is h
   const page = newPage();
   await startTalking(page);
   page.messages = [];
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   const stream = page.stream();
   await setReadNew(page, "gist");
@@ -3221,13 +3221,13 @@ test("`remote-ops-audit` W7: coming back to the channel view inside the wait rea
       area.scrollTop = 0;
       assert.ok(!atBottomOf(area), "fixture: the channel does not scroll, so the reader cannot leave it off its newest line");
     }
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
     assert.notEqual(page.tab(), "discord", "fixture: the switch did not leave the channel view");
     // `documents-view-client`: coming back is the rest of the rotation (Voice, then Channel).
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
     await page.settle();
     assert.equal(page.tab(), "discord");
@@ -5429,6 +5429,16 @@ test("`#277 reply-in-column` with `#269 approval-card-inline` and `#467 inline-s
   assert.ok(held && outgoingRetry(held), "the reply that did not go is not where it was written");
   assert.equal(label.textContent, "Draft to send", "a reply drawn where the reader is took the jump from the draft below");
   assert.equal(page.el("jump-newest").getAttribute("aria-label"), "Jump to the draft waiting to be sent");
+  // `#3359`: the card is the left column's, so the right thread's jump
+  // doesn't name it. Up that thread, its own jump keeps its count instead.
+  const side = page.el("side-scroll");
+  side.scrollTop = 0;
+  await side.dispatch("scroll");
+  await page.settle();
+  assert.equal(page.el("side-jump-newest").hidden, false, "fixture: the right thread offers no jump");
+  assert.match(page.el("side-jump-newest-label").textContent, /^Newest \(\d+\)$/,
+    "the right thread's jump named a draft standing in the left column, or lost its count to it");
+  assert.equal(label.textContent, "Draft to send", "the side pass took Main's draft jump away");
 });
 
 // `#269 approval-card-inline` x `#280 scroll-stability`. On the channel the card is the list's tentative
@@ -6460,9 +6470,9 @@ test("`#269 approval-card-inline` x `#280 scroll-stability`: A READER WHO SEES O
     const toView = async (view) => {
       if (view === "call") {
         // `documents-view-client`: the rotation may pass Documents; press until the call is up.
-        for (let n = 0; n < 3 && !onCall(); n += 1) await page.el("view-switch").click();
+        for (let n = 0; n < 3 && !onCall(); n += 1) await cycleView(page);
       } else {
-        if (onCall()) await page.el("view-switch").click();
+        if (onCall()) await cycleView(page);
         if (picker.value !== (view === "1" ? "main" : "flat")) await press(page, focused(page) || main, view, { metaKey: true });
       }
       await settled();
@@ -6888,7 +6898,7 @@ test("`#269 approval-card-inline` x `#280 scroll-stability`: BACK FROM SETTINGS,
     }
     // The call's view: the card is the transcript's next message, and its reader at the foot is at it again.
     // `documents-view-client`: rotate through Documents to reach it.
-    for (let k = 0; k < 3 && page.tab() !== "voice"; k += 1) await page.el("view-switch").click();
+    for (let k = 0; k < 3 && page.tab() !== "voice"; k += 1) await cycleView(page);
     fillTranscript(page, 4);
     await settled();
     for (const [route, how] of Object.entries(routes)) {
@@ -7041,7 +7051,7 @@ test("`#269 approval-card-inline` x `#280 scroll-stability`: BACK FROM HELP OPEN
     };
     const toView = async (view) => {
       // `documents-view-client`: rotate until the wanted side of the switch is up.
-      for (let k = 0; k < 3 && (view === "Call") !== onCall(); k += 1) await page.el("view-switch").click();
+      for (let k = 0; k < 3 && (view === "Call") !== onCall(); k += 1) await cycleView(page);
       await settled();
       if (view !== "Call" && picker.value !== (view === "Main" ? "main" : "flat")) {
         await press(page, focused(page) || main, view === "Main" ? "1" : "2", { metaKey: true });

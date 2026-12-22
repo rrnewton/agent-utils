@@ -139,6 +139,8 @@ export interface ClientConfigDependencies {
   uiState: { chosenViewsNow(): { channel: string }[]; forgetChosen(drop: (channel: string) => boolean): void };
   saveUiState(): void;
   keyHints: { render(): void };
+  /** Redraw the mode selector after the scope lands (`#3359`): its Shell row is the scope's. */
+  syncModeSelector?(): void;
 }
 
 /** What applying client-config is, to the page. */
@@ -352,6 +354,10 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // where one channel can take Clear unread (`#351 settings-polish`). So both before the pickers.
     deps.channelDirectory.setCapability("upstreamClear", config.upstream_clear_supported === true);
     deps.serverFacts.setTokenScope(config.token_scope);
+    // `#3359 vibe-talk-mode-popup`. The Shell row exists on a write scope alone, so an
+    // answer landing while the list stands redraws it then, rather than leaving the
+    // rows it opened with until the next press. The selector keeps the focus where it was.
+    deps.syncModeSelector?.();
     // `#2869` leg A: which server process this page is talking to, recorded at each send attempt's start.
     deps.serverFacts.setBootId(config.boot_id);
     // `#457 settings-server-side`. Only a server that says it keeps settings is asked for

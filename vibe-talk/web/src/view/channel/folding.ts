@@ -132,6 +132,8 @@ export interface FoldingDependencies {
   renderSendUndo(): void;
   renderBookmarkUndo(): void;
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   rowIsRead(li: Element): boolean;
   markedRow(pane: unknown, mark: unknown): HTMLElement | null;
   markOf(pane: unknown): unknown;
@@ -588,7 +590,10 @@ export function createFolding(deps: FoldingDependencies): Folding {
     const count = typeof arrived === "number" && arrived > 0 ? arrived : 0;
     const many = count > JUMP_COUNT_MAX ? `${JUMP_COUNT_MAX}+` : String(count);
     const failed = unsent !== null && unsent.state === "failed";
-    const draft = unsent === null && shown && deps.draftBelowView();
+    // `#3359`: the draft's card stands in the left column, so only that
+    // column's jump can name it; the right thread's jump said "Draft to
+    // send" for a card it doesn't hold, and lost its count to it too.
+    const draft = unsent === null && shown && !deps.side() && deps.draftBelowView();
     // `#1057 newest-count-chip`. The offer to go to the newest says how much stands below the
     // reader — "Newest (11)", arrivals first where there are any ("3 new (9)") — on the one
     // control, after the words it already said. An arrival the page could not count (`arrived`
@@ -705,6 +710,14 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function renderJumpUnread(): void {
+    // `#3359`: one chip, over Main. A side
+    // pass asked the working column whether its list was emptied, so an
+    // empty right thread hid an Unread chip Main had just offered — on a
+    // side scroll before, and on every return from Settings now that the
+    // jumps shown are decided in each column. What the right thread does
+    // change of Main's reaches this through `syncUnreadReplies`, which
+    // redraws the roots' counts and then decides the chip in Main's column.
+    if (deps.side()) return;
     const chip = el("jump-unread");
     const shown = unreadAboveTarget() !== null;
     if (chip.hidden === shown) chip.hidden = !shown;
@@ -735,6 +748,11 @@ export function createFolding(deps: FoldingDependencies): Folding {
 
   function visibleFolds(): FoldEntry[] {
     if (deps.searchLinks()) return [];
+    // `#3359`: the channel's folds are only the ones in sight. `visibleList` happily returns
+    // Transcripts' hidden log, and over the covered list the dispatch runs in the main column,
+    // so ; changed its target from the covered cards to Main behind them. The call's transcript
+    // isn't the channel and keeps its folds, which is why this asks the view first.
+    if (deps.view() === "discord" && !deps.channelInSight()) return [];
     const list = deps.side() && deps.sideMode() !== "thread" ? leftEl("side-cards") : deps.visibleList();
     return foldsOf(list).filter((entry) => !entry.li.hasAttribute("data-read-run"));
   }
@@ -815,6 +833,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function setAllFolded(folded: boolean): void {
+    if (deps.view() === "discord" && !deps.channelInSight()) return;
     deps.readerActed();
     if (deps.beginUserChange) deps.beginUserChange();
     foldBuildStep = folded ? "collapse" : "expand";
@@ -903,7 +922,7 @@ export function createFolding(deps: FoldingDependencies): Folding {
   }
 
   function foldStepFromKeyboard(way: number, event?: { repeat?: boolean }, target: EventTarget | null = null): boolean {
-    if (!deps.channelOnScreen()) return false;
+    if (!deps.channelOnScreen() || !deps.channelInSight()) return false;
     if (event && event.repeat) return deps.modHeld(event);
     const folds = visibleFolds();
     if (folds.length === 0) {

@@ -213,7 +213,7 @@ def main() -> int:
         after a switch, so on a loaded host the render can take far
         longer than ten seconds while nothing is wrong. Poll: if the
         call view is the one showing, press the switch once (its
-        aria-pressed says which view is up), then wait for the button
+        data-mode says which view is up), then wait for the button
         itself behind a generous hang backstop.
         """
         button = page.locator(f'#discord-log li[data-id="{reply}"] .reply-button').first
@@ -223,9 +223,9 @@ def main() -> int:
                   "the Reply button never became visible after its row rendered")
             if page.evaluate(
                 "() => document.getElementById('view-switch')"
-                "?.getAttribute('aria-pressed')"
-            ) == "true":
-                page.click("#view-switch")
+                "?.getAttribute('data-mode')"
+            ) == "voice":
+                browser_waits.cycle_view(page)
             page.wait_for_timeout(200)
         button.click()
         page.locator("#column-reply").wait_for(state="visible", timeout=120_000)

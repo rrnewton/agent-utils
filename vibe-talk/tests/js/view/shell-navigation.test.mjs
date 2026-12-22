@@ -45,7 +45,8 @@ function makeNavigation(state) {
     }),
     root: () => el("root"),
     el, leftEl: el,
-    inSide: () => false, mainColumn: () => "main", inColumn: (_c, act) => act(), sideColumn: () => "side",
+    inSide: () => state.column === "side", mainColumn: () => "main", sideColumn: () => "side",
+    inColumn: (column, act) => { const held = state.column; state.column = column; try { return act(); } finally { state.column = held; } },
     sideMode: () => state.sideMode, sideThreadId: () => state.sideThread,
     selectedChannelId: () => state.channel, selection: () => state.selection,
     layoutColumns: () => state.layout === "two", layoutThreadList: () => state.layout === "list",
@@ -56,7 +57,12 @@ function makeNavigation(state) {
     setPromptsOpen: () => {}, setActionMenuOpen: () => {},
     closeDismissedPopout: () => false, focusList: () => {}, sidePane: () => "side", focusLost: () => false,
     closeSideThread: () => {}, closeHelp: () => calls.push("closeHelp"), closeSettings: () => calls.push("closeSettings"),
-    closeReply: () => calls.push("closeReply"), threadListBack: () => calls.push("listBack"),
+    closeReply: () => calls.push("closeReply"),
+    threadListBack: () => { calls.push("listBack"); if (state.onListBack) state.onListBack(); },
+    // The session's scope as far as order goes; the count itself is driven
+    // for real in the channel session's test and the page's arrival test,
+    // since this fake's destinations restore no remembered thread.
+    holdingPendingReply: (act) => { calls.push("holdReply"); try { return act(); } finally { calls.push("askReply"); } },
     // The Documents view as the page wires it (`#1082 documents-back-chain`): an
     // open chain `state.docs` (keys, current last); opening over one pushes,
     // closing pops one step. `documentDepth` omitted where a test says unwired.
@@ -68,8 +74,10 @@ function makeNavigation(state) {
     openDocument: (key) => { calls.push(["openDocument", key]); state.view = "docs"; state.docs.push(key); },
     leaveThread: () => calls.push("leaveThread"), showScreen: () => {}, showHelp: () => {},
     helpEntries: () => [], threadListOffered: () => true, threadStillKnown: () => true, threading: () => true,
-    chooseView: (which) => calls.push(["chooseView", which]), selectSideThread: () => {},
-    openThreadFromList: () => {}, chooseOneColumn: (choice) => calls.push(["oneColumn", choice.view]),
+    chooseView: (which) => { calls.push(["chooseView", which]); if (state.onChooseView) state.onChooseView(which); },
+    selectSideThread: (id) => calls.push(["sideThread", id]),
+    openThreadFromList: (id) => calls.push(["threadFromList", id]),
+    chooseOneColumn: (choice) => calls.push(["oneColumn", choice.view]),
     defaultChannelView: () => "main", threadsOfChannel: () => [], threadIdOf: (thread) => thread.id,
     token: () => "tok", channels: () => [{ id: "C1" }], chooseChannel: () => {},
     viewKey: () => "main", viewsHas: () => true, readsBusy: () => false, readsStarted: () => 1,
@@ -89,8 +97,12 @@ function makeNavigation(state) {
       linkedMark: () => state.mark,
       putOutLinkedMark: () => { state.mark = null; calls.push(["markOut"]); },
     } : {}),
-    cardsCycle: () => false, rowShown: () => true, visibleList: () => ({ children: state.listRows ?? [] }),
-    rowOnScreen: () => true, eachColumn: (act) => act(), openReadRun: () => {}, setSearchOpen: () => {},
+    cardsCycle: () => state.cardsCycle === true,
+    sideCardsUp: () => state.sideCards === true,
+    channelInSight: () => state.column === "side" ? state.sideInSight !== false : state.transcripts !== true && state.layout !== "list",
+    rowShown: () => true, visibleList: () => state.visibleList ?? { children: state.listRows ?? [] },
+    rowOnScreen: () => true,
+    openReadRun: () => {}, setSearchOpen: () => {},
     finishPackSlide: () => {}, headOfList: () => 0, renderScrollTools: () => {},
     revealRow: (_row, center) => { (state.reveals ??= []).push(center); },
     toPosition: (area, top) => { area.scrollTop = top; },
@@ -102,7 +114,13 @@ function makeNavigation(state) {
     // `#2261`: wired only where a test asks, as a host may leave it unwired.
     ...(state.leaveLanding ? { leaveLanding: () => calls.push("leaveLanding") } : {}),
     viewRestored: () => false, stopDiscordPolling: () => {}, storedOpenInView: () => "flat",
-    cycleView: () => calls.push("cycleView"),
+    toggleModePopup: () => calls.push("toggleModePopup"),
+    modePopupOpen: () => state.modePopup === true,
+    closeModePopup: () => { state.modePopup = false; calls.push("closeModePopup"); },
+    transcriptsOpen: () => state.transcripts === true,
+    closeTranscripts: () => { state.transcripts = false; calls.push("closeTranscripts"); },
+    transcriptDayOpen: () => state.transcriptDay === true,
+    closeTranscriptDay: () => { state.transcriptDay = false; calls.push("closeTranscriptDay"); },
     loadDiscord: async (options) => calls.push(["loadDiscord", options]),
     readSideColumn: async (reason, since) => calls.push(["readSide", reason, since]),
     scheduleDiscordPoll: () => calls.push("schedulePoll"),
@@ -117,7 +135,7 @@ function makeNavigation(state) {
     resetSideColumn: () => {}, renderColumns: () => {}, startChannelStream: () => {},
     viewScroll: () => ({ leave: () => {}, enter: () => state.viewTop }), atBottom: () => false,
     viewMark: () => state.viewMark, setViewMark: () => {}, holdChannelPlace: () => {},
-    placePostCard: () => {}, syncDocumentsSelector: () => {}, syncDiscussView: () => {},
+    placePostCard: () => {}, syncDocumentsSelector: () => calls.push("syncModeSelector"), syncDiscussView: () => {},
     forgetJumpNewest: () => {}, dismissStatus: () => {},
     readAloudOwner: () => ({ nowPlaying: null, pendingRead: null, readingMode: false, stopReading: () => calls.push("stopReading") }),
     renderCallControls: () => {}, renderControlBar: () => {}, renderChannelNavigation: () => {},
@@ -195,6 +213,59 @@ test("`#1038 documents-outline-popup`: the open outline is a menu level on top, 
   assert.equal(state.outline, false, "the outline stayed open after Back");
 });
 
+test("`#3359 vibe-talk-mode-popup`: the open mode list is a menu level, and Back closes it alone", () => {
+  const state = freshState();
+  state.selection = { view: "thread", threadId: "T1", origin: "main" };
+  state.modePopup = true;
+  const { nav, calls } = makeNavigation(state);
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "menu:mode"],
+    "the mode popup is not a level on top of the thread under it");
+  assert.equal(nav.closeOpenMenu("menu:mode"), true);
+  assert.equal(state.modePopup, false);
+  assert.equal(state.view, "discord", "closing the popup changed the mode");
+  assert.ok(calls.some((call) => Array.isArray(call) && call[0] === "focus" && call[1] === "view-switch"),
+    "closing the popup did not give the focus back to its button");
+  assert.equal(nav.closeOpenMenu("menu:mode"), false, "a closed popup still takes an Escape");
+  // Transcripts is a level over the thread it opened over, the popup above that: one
+  // Back leaves Transcripts and finds the thread still there, and the place key
+  // takes the same top level rather than walking the channel underneath.
+  state.transcripts = true;
+  state.replyDocked = true;
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply", "transcripts"],
+    "Transcripts is not the top channel level");
+  state.modePopup = true;
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply", "transcripts", "menu:mode"],
+    "a menu is not above Transcripts");
+  nav.closeBackLevel("menu:mode");
+  assert.equal(state.transcripts, true, "closing the popup left Transcripts too");
+  assert.equal(nav.placeFromKeyboard(1), true);
+  assert.equal(state.transcripts, true, "forward walked the channel under Transcripts");
+  assert.ok(calls.some((call) => Array.isArray(call) && call[1] === "Nothing to go forward to."),
+    "forward over Transcripts said nothing");
+  assert.equal(nav.placeFromKeyboard(-1), true);
+  assert.equal(state.transcripts, false, "the place key didn't leave Transcripts first");
+  assert.equal(state.replyDocked, true, "leaving Transcripts closed the reply under it");
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply"]);
+  // An open day is one level more, as each open document is: the place key and
+  // Back find the index first, and only the next one leaves Transcripts.
+  state.transcripts = true;
+  state.transcriptDay = true;
+  assert.deepStrictEqual(nav.backLevels(), ["thread", "reply", "transcripts", "transcript-day"],
+    "an open day is not a level over the index");
+  assert.equal(nav.placeFromKeyboard(-1), true);
+  assert.equal(state.transcriptDay, false, "the place key skipped the index");
+  assert.equal(state.transcripts, true, "closing the day left Transcripts too");
+  state.transcriptDay = true;
+  nav.closeBackLevel("transcript-day");
+  assert.equal(state.transcriptDay, false);
+  assert.equal(state.transcripts, true, "Back from a day left Transcripts");
+  nav.closeBackLevel("transcripts");
+  assert.equal(state.transcripts, false);
+  assert.deepStrictEqual(calls.filter((call) => call === "leaveThread"), [],
+    "a Back from Transcripts closed the thread underneath");
+  assert.ok(calls.includes("settleFocus"), "leaving Transcripts left the focus on a hidden view");
+});
+
 test("`#1082 documents-back-chain`: channel -> document is a jump, a second document stacks over it, and Back walks both steps home", async () => {
   const state = freshState();
   const { nav, calls } = makeNavigation(state);
@@ -262,7 +333,7 @@ test("`#624` shell navigation: changing channel clears the old channel's records
     "schedulePoll",
   ]);
   nav.pressViewSwitch();
-  assert.equal(calls.at(-1), "cycleView");
+  assert.equal(calls.at(-1), "toggleModePopup", "a press did something other than open the popup");
 });
 
 test("`#624` shell navigation: showView swaps the panes and names the view now up", () => {
@@ -277,8 +348,8 @@ test("`#624` shell navigation: showView swaps the panes and names the view now u
     [["showView", "discord"]]);
   assert.equal(elements.get("pane-discord").hidden, false, "the channel pane did not come up");
   assert.equal(elements.get("pane-voice").hidden, true, "the call pane stayed up");
-  assert.equal(elements.get("view-switch-label").textContent, "Channel");
-  assert.equal(elements.get("view-switch").attrs["aria-pressed"], "false");
+  // `#3359`: the selector names the mode on the button, so showView only has to ask it.
+  assert.ok(calls.includes("syncModeSelector"), "showView did not sync the mode button");
   // A return restores the captured mark whole, anchorId included, so a redrawn
   // row can be re-found by its message id.
   const anchor = { id: "row" };
@@ -687,4 +758,95 @@ test("`#2080`: a jump short of loaded history offers Load older as its next step
   assert.ok(calls.some((call) => Array.isArray(call) && call[0] === "error" &&
     call[1] === "That message is further back than what's loaded."),
     "a further-back jump did not name its reason");
+});
+
+test("`#3359 shell navigation`: a linked row answers only its own column's Escape, covered cards don't take it, and cards beside Transcripts do", () => {
+  const state = freshState();
+  state.transcripts = true;
+  state.sideCards = true;
+  const { nav, elements } = makeNavigation(state);
+  // The factory asks for these by id, so the test holds the same elements it does.
+  nav.linkedRowShown({ parentNode: null });
+  const cards = elements.get("side-cards");
+  assert.ok(cards, "fixture: the navigation never asked for the cards");
+  elements.set("side-scroll", { getBoundingClientRect: () => ({ top: 0, bottom: 600 }) });
+  const card = { parentNode: cards, getBoundingClientRect: () => ({ top: 40, bottom: 120 }) };
+  // Two columns: no thread list is laid out and the cards don't cycle, and the cards
+  // are the reader's all the same — but only from their own column, since Escape in
+  // the day beside them has the index to go back to.
+  state.layout = "two";
+  state.sideInSight = true;
+  state.column = "side";
+  assert.equal(nav.linkedRowShown(card), true, "a linked card beside Transcripts wasn't in sight");
+  state.column = "main";
+  assert.equal(nav.linkedRowShown(card), false, "a linked card beside a day swallowed the day's Escape");
+  // The list layout covered whole: the same box measures, and nobody can see it.
+  state.layout = "list";
+  state.sideInSight = false;
+  state.column = "side";
+  assert.equal(nav.linkedRowShown(card), false, "a linked card behind Transcripts took Escape");
+  // A plain row is its column's list, and no other: under Transcripts it answers
+  // nobody, in sight it answers the left column, and the right thread's Escape
+  // doesn't reach back into it.
+  state.layout = "one";
+  state.visibleList = { children: [] };
+  const row = { parentNode: state.visibleList };
+  state.column = "main";
+  assert.equal(nav.linkedRowShown(row), false, "a linked row under Transcripts took Escape");
+  state.transcripts = false;
+  assert.equal(nav.linkedRowShown(row), true, "the linked row wasn't in sight once the view went");
+  state.layout = "two";
+  state.column = "side";
+  state.visibleList = { children: [] };
+  assert.equal(nav.linkedRowShown(row), false, "the right column's Escape put out the left column's mark");
+});
+
+test("`#3359 vibe-talk-mode-popup`: an arrival holds a waiting reply before its preliminary way back, and asks once its place stands", () => {
+  // Back or Forward from the list first goes to whatever Escape would
+  // show, and that preliminary layout is settled enough to dock a
+  // waiting reply where clearing Pinned redraws Main in sight. The
+  // page test drives the composition for real, remembered thread and
+  // all; here the order itself is held, for a thread, for columns with
+  // a side thread still to come, and for an arrival that lands exactly
+  // where its preliminary step put it, which mustn't strand the reply
+  // unready. No "keep" travels with any step: the session's count is
+  // what keeps a nested destination from asking.
+  const ask = "askReply";
+  const place = (over) => ({ screen: "main", channel: "C1", layout: "one", view: null,
+    thread: null, origin: null, side: null, ...over });
+  const fromList = () => {
+    const state = freshState();
+    state.layout = "list";
+    state.onListBack = () => { state.layout = "one"; state.selection = { view: "flat", threadId: null, origin: null }; };
+    return { state, ...makeNavigation(state) };
+  };
+
+  {
+    const { nav, calls } = fromList();
+    nav.showChannelPlace(place({ view: "thread", thread: "T1", origin: "main" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ["oneColumn", "thread"], ask],
+      "a thread arrival asked in the layout it was only passing through");
+  }
+  {
+    const { state, nav, calls } = fromList();
+    state.onChooseView = () => { state.layout = "two"; };
+    nav.showChannelPlace(place({ layout: "two", side: "T1" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack",
+      ["chooseView", "columns"], ["sideThread", "T1"], ask],
+      "columns asked before their side thread stood");
+  }
+  {
+    // The preliminary step was the destination: the early return still asks.
+    const { nav, calls } = fromList();
+    nav.showChannelPlace(place({ view: "flat" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ask],
+      "an arrival landing on its preliminary step stranded the reply unready");
+  }
+  {
+    // A thread from the list itself is the shared destination, held
+    // through the preliminary return all the same.
+    const { nav, calls } = fromList();
+    nav.showChannelPlace(place({ view: "thread", thread: "T1", origin: "list" }));
+    assert.deepStrictEqual(calls, ["holdReply", "listBack", ["threadFromList", "T1"], ask]);
+  }
 });

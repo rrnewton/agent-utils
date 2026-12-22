@@ -512,9 +512,9 @@ def main() -> int:
             mac_page.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             # `#1781`: the page now opens on the Channel; press only until it is showing.
             for _press in range(3):
-                if mac_page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") == "false":
+                if mac_page.evaluate("() => document.getElementById('view-switch').getAttribute('data-mode')") != "voice":
                     break
-                mac_page.click("#view-switch")
+                browser_waits.cycle_view(mac_page)
             mac_page.wait_for_selector(FIRST_ROW, state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             check(mac_page.evaluate("() => navigator.platform") == "MacIntel", "the Mac's platform was not emulated")
             mac_page.evaluate(kb.RECORD_KEYS_JS)

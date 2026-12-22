@@ -126,6 +126,14 @@ export interface KeyboardCompositionDependencies<
   threadListShown(): boolean;
   sideColumnUp(): boolean;
   threadListOnScreen(): boolean;
+  /** Whether the reader can see the thread list: Transcripts covers it whole (`#3359`). */
+  threadListInSight(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
+  /** Whether it will be, once a resized window's layout is decided on return (`#3359`). */
+  channelInSightOnReturn(): boolean;
+  /** Whether an open reply will still stand among covered cards on that return (`#3359`). */
+  replyCoveredOnReturn(): boolean;
   // Selection and rows.
   rowShown(row: HTMLElement): boolean;
   idsOf(row: HTMLElement): string[];
@@ -215,12 +223,15 @@ export interface KeyboardCompositionDependencies<
   writeClipboardText(text: string): Promise<boolean>;
   // Views, filters and channels.
   closeSettings(): void;
-  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
-  showMajorView(view: "voice" | "discord" | "docs"): void;
+  /** Show the major view `view` — the call's, the channel's, Documents or Transcripts (`chooseMajorView`). */
+  showMajorView(view: "voice" | "discord" | "docs" | "transcripts"): void;
   chooseView(which: "main" | "flat" | "threads" | "columns"): void;
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
-  closeTranscripts?(): void;
+  closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
+  holdingPendingReply?<T>(act: () => T): T;
+  transcriptDayOpen?(): boolean;
+  closeTranscriptDay?(): void;
   cycleReadMode(): void;
   readModeSaid(): string;
   searchOpen(): boolean;
@@ -300,6 +311,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   paneColumn(pane: KeyPane): Column;
   readonly lastPane: LastPane<KeyPane>;
   readonly keySelection: KeySelectionModel<KeyPane>;
+  readonly paneOf: KeySelectionModel<KeyPane>["paneOf"];
   readonly paneFor: KeySelectionModel<KeyPane>["paneFor"];
   readonly visibleScroller: KeySelectionModel<KeyPane>["visibleScroller"];
   readonly paneRows: KeySelectionModel<KeyPane>["paneRows"];
@@ -329,6 +341,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly onPointerDown: PointerSelection<KeyPane>["onPointerDown"];
   readonly noteClickedRow: PointerSelection<KeyPane>["noteClickedRow"];
   readonly onPaneFocus: PointerSelection<KeyPane>["onPaneFocus"];
+  readonly onColumnFocus: PointerSelection<KeyPane>["onColumnFocus"];
   readonly selectLanded: PointerSelection<KeyPane>["selectLanded"];
   readonly followPageScroll: PointerSelection<KeyPane>["followPageScroll"];
   readonly focusList: PointerSelection<KeyPane>["focusList"];
@@ -371,6 +384,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly voiceFromKeyboard: ViewKeys["voiceFromKeyboard"];
   readonly viewFromKeyboard: ViewKeys["viewFromKeyboard"];
   readonly docsFromKeyboard: ViewKeys["docsFromKeyboard"];
+  readonly transcriptsFromKeyboard: ViewKeys["transcriptsFromKeyboard"];
   readonly readModeFromKeyboard: ViewKeys["readModeFromKeyboard"];
   readonly filterFromKeyboard: ViewKeys["filterFromKeyboard"];
   readonly undoFromKeyboard: ViewKeys["undoFromKeyboard"];
@@ -413,8 +427,14 @@ export function createKeyboardComposition<
   const channelPane: KeyPane = {
     name: "channel",
     scroller: () => deps.leftEl("scroll-area"),
+    // `#3359`: while Transcripts stands in this column its lists are hidden, so the pane offers
+    // the keys no list at all. Offered one, settling the focus after a day closed picked the
+    // drawn row of a hidden log, focusing it did nothing, and the focus stayed on the body; the
+    // row keys acted on those rows unseen as well. The scroller is still the column's, which is
+    // where the scroll keys and the focus go, and the selection is kept by id for the way back.
     list: () => deps.inColumn(deps.mainColumn(), () =>
       (deps.screens.screen() === "main" && deps.screens.view() === "discord" && !deps.threadListShown() &&
+        !(deps.transcriptsOpen && deps.transcriptsOpen()) &&
         (deps.pinsOnly() || deps.selectionView() !== "threads") ? deps.shownChannelList() : null)),
     head: () => deps.floatingClearance(deps.leftEl("scroll-area")),
     foot: () => {
@@ -459,8 +479,10 @@ export function createKeyboardComposition<
     sidePane: () => sidePane,
     lastPane: () => lastPane.current(),
     takeLastPane: (pane) => lastPane.take(pane),
-    threadListOnScreen: () => deps.threadListOnScreen(),
+    threadListLayout: () => deps.threadListShown(),
     sideColumnUp: () => deps.sideColumnUp(),
+    view: () => deps.screens.view(),
+    transcriptsOpen: () => Boolean(deps.transcriptsOpen && deps.transcriptsOpen()),
     replyDocked: () => deps.replyDocked(),
     replyPane: () => deps.replyPane(),
     screen: () => deps.screens.screen(),
@@ -479,7 +501,7 @@ export function createKeyboardComposition<
     landingGap: () => deps.replyLandingGapPx(),
   });
   const {
-    paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
+    paneOf, paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
     drawSelection, takeRow, noteRow, currentRow, drawnRow, nearRow, rowInView, firstRowInView, selectRow, bringIntoView,
     keepSelection,
   } = keySelection;
@@ -493,6 +515,7 @@ export function createKeyboardComposition<
     focusLost: () => deps.focusLost(),
     keyPanes: () => KEY_PANES,
     paneFor: (node) => paneFor(node),
+    paneOf: (node) => paneOf(node),
     channelPane: () => channelPane,
     sidePane: () => sidePane,
     lastPane: () => lastPane.current(),
@@ -521,10 +544,12 @@ export function createKeyboardComposition<
     rowTimeTabStop: (row, on) => deps.rowTimeTabStop(row, on),
     visibleScroller: () => visibleScroller(),
     threadListOnScreen: () => deps.threadListOnScreen(),
+    threadListInSight: () => deps.threadListInSight(),
     sideColumnUp: () => deps.sideColumnUp(),
+    transcriptsOpen: () => Boolean(deps.transcriptsOpen && deps.transcriptsOpen()),
   });
   const {
-    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
+    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, onColumnFocus, selectLanded, followPageScroll,
     focusList, settleFocus, behindThreadList, inColumnGone,
   } = pointerSelection;
 
@@ -665,6 +690,7 @@ export function createKeyboardComposition<
     threadListOnScreen: () => deps.threadListOnScreen(),
     selectionView: () => deps.selectionView(),
     channelOnScreen: () => channelOnScreen(),
+    channelInSight: () => deps.channelInSight(),
     replyOnScreen: () => replyOnScreen(),
     byId: (id) => deps.el(id),
     menuItems: () => menuItems(),
@@ -689,7 +715,9 @@ export function createKeyboardComposition<
   const highlightCopy = createHighlightCopy<Message>({
     isTextField: (node) => deps.isTextField(node as HTMLElement),
     selectedText: () => selectedText(),
-    activePane: () => activePane(),
+    // The selection the keys can reach: the covered cards keep theirs for the way back, and a
+    // copy key must not copy a message nobody can see (`#3359`). Drawing keeps `activePane`.
+    activePane: () => (deps.threadListOnScreen() && !deps.threadListInSight() ? null : activePane()),
     rowShown: (row) => deps.rowShown(row),
     rowMessages: (row) => deps.rowMessages(row),
     combinedContent: (messages) => deps.combinedContent(messages),
@@ -713,9 +741,11 @@ export function createKeyboardComposition<
     showMajorView: (view) => deps.showMajorView(view),
     selectedChannelId: () => deps.selectedChannelId(),
     channelOnScreen: () => channelOnScreen(),
+    channelInSight: () => deps.channelInSight(),
     chooseView: (which) => deps.chooseView(which),
     transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
-    closeTranscripts: () => { if (deps.closeTranscripts) deps.closeTranscripts(); },
+    closeTranscripts: (reply) => { if (deps.closeTranscripts) deps.closeTranscripts(reply); },
+    holdingPendingReply: (act) => (deps.holdingPendingReply ? deps.holdingPendingReply(act) : act()),
     settleFocus: () => settleFocus(),
     readModeHidden: () => deps.el("todo-filter").hidden,
     cycleReadMode: () => deps.cycleReadMode(),
@@ -739,17 +769,20 @@ export function createKeyboardComposition<
     currentChannelId: () => deps.currentChannelId(),
     undoBookmarkRemoval: () => deps.undoBookmarkRemoval(),
   });
-  const { voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
+  const { voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, transcriptsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
 
   const writeKeys = createWriteKeys<KeyPane, Column>({
     byId: (id) => deps.el(id),
     leftById: (id) => deps.leftEl(id),
     screen: () => deps.screens.screen(),
+    beforeSettings: () => deps.screens.beforeSettings(),
     view: () => deps.screens.view(),
     closeSettings: () => deps.closeSettings(),
     replyOnScreen: () => replyOnScreen(),
+    replyCoveredOnReturn: () => deps.replyCoveredOnReturn(),
     channelOnScreen: () => channelOnScreen(),
     threadListOnScreen: () => deps.threadListOnScreen(),
+    threadListInSight: () => deps.threadListInSight(),
     threadListBack: () => deps.threadListBack(),
     mainRowsOnScreen: () => deps.mainRowsOnScreen(),
     behindThreadList: (node) => behindThreadList(node),
@@ -793,13 +826,27 @@ export function createKeyboardComposition<
     closeRowMenuOnEscape: (event) => deps.closeRowMenuOnEscape(event),
     replyDocked: () => deps.replyDocked(),
     replyKeysHere: () => deps.replyKeysHere(),
+    inSide: () => deps.inSide(),
     closeReply: () => deps.closeReply(),
     threadListOnScreen: () => deps.threadListOnScreen(),
     threadListBack: () => deps.threadListBack(),
     channelOnScreen: () => channelOnScreen(),
+    // `#3359`: on the main screen the key's own column, which dispatch has already
+    // chosen. Off it there's no column the reader is standing in — Settings covers both
+    // — so the chord asks whether any list the bar filters will be in sight on return:
+    // a plain list's cards, or a right thread beside Transcripts the reader last left
+    // from the day. A covered list and Transcripts alone still answer no, and the chord
+    // leaves Settings standing there. The return's own layout is the one asked, since
+    // a resize behind the screen decides nothing until it closes (`channelInSightOnReturn`).
+    searchInSight: () => deps.screens.screen() === "main" ? deps.channelInSight()
+      : [deps.mainColumn(), deps.sideColumn()].some((column) => deps.inColumn(column, () => deps.channelInSightOnReturn())),
     selectionView: () => deps.selectionView(),
     sideShowsCards: () => deps.inSide() && deps.sideColumn().mode === "list",
     leaveThread: () => leaveThread(),
+    transcriptsOpen: () => (deps.transcriptsOpen ? deps.transcriptsOpen() : false),
+    closeTranscripts: () => { if (deps.closeTranscripts) deps.closeTranscripts(); },
+    transcriptDayOpen: () => (deps.transcriptDayOpen ? deps.transcriptDayOpen() : false),
+    closeTranscriptDay: () => { if (deps.closeTranscriptDay) deps.closeTranscriptDay(); },
     keyContext: (target) => keyContext(target),
     selectRow: (pane, row, bring) => selectRow(pane, row, bring),
     settleFocus: () => settleFocus(),
@@ -866,6 +913,7 @@ export function createKeyboardComposition<
     viewFromKeyboard: (view, repeat) => viewFromKeyboard(view, repeat ?? false),
     voiceFromKeyboard: (repeat) => voiceFromKeyboard(repeat ?? false),
     docsFromKeyboard: (repeat) => docsFromKeyboard(repeat ?? false),
+    transcriptsFromKeyboard: (repeat) => transcriptsFromKeyboard(repeat ?? false),
     readModeFromKeyboard: () => readModeFromKeyboard(),
     filterFromKeyboard: (name) => filterFromKeyboard(name),
     undoFromKeyboard: () => undoFromKeyboard(),
@@ -893,7 +941,6 @@ export function createKeyboardComposition<
     keysInUse: () => keysInUse(),
     modKeyName: () => deps.modKeyName(),
     activeElement: () => document.activeElement as HTMLElement,
-    onMain: () => deps.screens.screen() === "main",
     paneFor: (target) => paneFor(target),
     paneColumn: (pane) => paneColumn(pane),
     mainColumn: () => deps.mainColumn(),
@@ -953,17 +1000,17 @@ export function createKeyboardComposition<
 
   return {
     channelPane, sidePane, KEY_PANES, paneColumn, lastPane, keySelection,
-    paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
+    paneOf, paneFor, visibleScroller, paneRows, rowOf, paneRowFor, markOf, markedRow, markNames, releaseRow, activePane,
     drawSelection, takeRow, noteRow, currentRow, drawnRow, nearRow, rowInView, firstRowInView, selectRow, bringIntoView,
     keepSelection, inputKinds, pointerSelection,
-    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, selectLanded, followPageScroll,
+    drawnBy, keysInUse, onPointerMove, onPointerDown, noteClickedRow, onPaneFocus, onColumnFocus, selectLanded, followPageScroll,
     focusList, settleFocus, behindThreadList, inColumnGone, scrollKeys, selectionKeys,
     menuItems, stepFromKeyboard, keyContext, rowForAct, doneKeys, nextUnreadFromKeyboard, stepUnreadFromKeyboard, doneFromKeyboard,
     readCollapse, readCollapseFromKeyboard, foldKeys, foldForRead, foldOneFromKeyboard, rowKeys,
     openFromKeyboard, pressRowButton, threadFromKeyboard, leaveThread, threadOutFromKeyboard, columnFromKeyboard,
     replyFromKeyboard, menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard,
     highlightCopy, COPY_REFUSED, selectedText, channelOnScreen, viewKeys,
-    voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
+    voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, transcriptsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
     writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
     screenKeys, searchFromKeyboard, searchFromAnywhere, gotoMessageFromKeyboard, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
     KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,

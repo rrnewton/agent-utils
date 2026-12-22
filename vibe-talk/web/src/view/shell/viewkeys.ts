@@ -25,17 +25,22 @@ export interface ViewKeysDependencies<Column> {
   inColumn<T>(column: Column, act: () => T): T;
   /** Leave Settings or Help, as their Back button does. */
   closeSettings(): void;
-  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
-  showMajorView(view: "voice" | "discord" | "docs"): void;
+  /** Show the major view `view` — the call's, the channel's, Documents or Transcripts (`chooseMajorView`). */
+  showMajorView(view: "voice" | "discord" | "docs" | "transcripts"): void;
   /** The channel chosen, or a value that is not one. */
   selectedChannelId(): unknown;
   /** Whether the list of the channel is the one on screen. */
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   /** Choose the view `which` (`chooseView`). */
   chooseView(which: ViewChoice): void;
   /** Whether the Transcripts overlay is the view on screen, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
-  closeTranscripts?(): void;
+  closeTranscripts?(reply?: "ask" | "keep" | "down"): void;
+  /** Two columns held over Transcripts' close and their own entry together
+   * (`#3359` review); optional for doubles. */
+  holdingPendingReply?<T>(act: () => T): T;
   /** Settle the focus after the view changes. */
   settleFocus(): void;
   /** Whether the read toggle button is hidden. */
@@ -123,6 +128,15 @@ export interface ViewKeys {
    */
   docsFromKeyboard(repeat: boolean): boolean;
   /**
+   * Ctrl+7 (Cmd+7 on an Apple keyboard): Transcripts, as the mode popup goes there (`#3359
+   * vibe-talk-mode-popup`). Ctrl+6 stays reserved for Shell (`#2865`) and Ctrl+8 is Discuss,
+   * so 7 is the digit the top-level modes had left. The rules of Ctrl+0, mirrored, with one
+   * more: no channel need be chosen, since the Transcripts index is cross-channel, but the
+   * channel pane it stands in wants a channel to read behind it all the same. Already
+   * there, it is taken and stays.
+   */
+  transcriptsFromKeyboard(repeat: boolean): boolean;
+  /**
    * h: the cycle of the read toggle: Show read and Fold read in turn (`#1168 read-toggle-two-way`). The button's own act
    * (`cycleReadMode`), so the key, the button's words and the list are one state; and said on the status
    * line, as the button is not where the reader's eyes are. `#432 read-mode-unify`.
@@ -171,6 +185,22 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     return true;
   }
 
+  function transcriptsFromKeyboard(repeat: boolean): boolean {
+    if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => transcriptsFromKeyboard(repeat));
+    const covering = screens.screen() === "settings" || screens.screen() === "help";
+    if (!(screens.screen() === "main" || (covering && screens.beforeSettings() === "main"))) {
+      return false;
+    }
+    if (repeat) return true;
+    if (covering) deps.closeSettings();
+    if (screens.view() !== "discord" || !(deps.transcriptsOpen && deps.transcriptsOpen())) {
+      deps.showMajorView("transcripts");
+      // The pane may not have changed, so `showView` may not have settled the focus.
+      deps.settleFocus();
+    }
+    return true;
+  }
+
   function viewFromKeyboard(which: ViewChoice, repeat: boolean): boolean {
     // A view is the page's, whichever column the keys are in.
     if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => viewFromKeyboard(which, repeat));
@@ -192,10 +222,20 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     // first - as picking the view in the picker does. Without this the
     // chord chose the view underneath and the overlay stayed up, so
     // Cmd-2 in particular appeared to do nothing there.
-    if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
-      deps.closeTranscripts();
-    }
-    deps.chooseView(which);
+    const choose = (): void => {
+      if (deps.transcriptsOpen && deps.transcriptsOpen() && deps.closeTranscripts) {
+        // Two columns keep the reply waiting through the close, and the
+        // scope asks once the layout stands — narrow, where it never
+        // moves, included. Every other view the reader chose puts a
+        // waiting reply down (`#3359` review).
+        deps.closeTranscripts(which === "columns" ? "keep" : "down");
+      }
+      deps.chooseView(which);
+    };
+    // One scope over the close and the columns together, as the picker's
+    // is: the close alone held nothing the destination could release.
+    if (which === "columns" && deps.holdingPendingReply) deps.holdingPendingReply(choose);
+    else choose();
     deps.settleFocus();
     return true;
   }
@@ -203,8 +243,12 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
   function filterFromKeyboard(which: string): boolean {
     // The bar and its Pinned filter are the left column's, whichever column the keys are in. `#229`.
     if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => filterFromKeyboard(which));
-    // Over the thread list on its own they would filter the column behind it. `#281 view-keys`.
-    if (!deps.channelOnScreen() || deps.threadListOnScreen()) return false;
+    // Over the thread list on its own they would filter the column behind it (`#281 view-keys`),
+    // so that gate keeps the layout rather than the sight of it. The other asks this column's
+    // sight, now that a key from the right has come back to the left (`#3359`): the filters are
+    // the left bar's, so Transcripts there refuses them whichever side pressed them, where h
+    // below shares both columns and only asks the column the key is in.
+    if (!deps.channelOnScreen() || !deps.channelInSight() || deps.threadListOnScreen()) return false;
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     if (which === "pinned") deps.setPinnedOnly(!deps.pinnedOnly());
     else if (which === "author") deps.cycleAuthorFilter();
@@ -246,8 +290,9 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     voiceFromKeyboard,
     viewFromKeyboard,
     docsFromKeyboard,
+    transcriptsFromKeyboard,
     readModeFromKeyboard() {
-      if (!deps.channelOnScreen() || deps.readModeHidden()) return false;
+      if (!deps.channelOnScreen() || !deps.channelInSight() || deps.readModeHidden()) return false;
       deps.cycleReadMode();
       deps.setStatus(deps.readModeSaid());
       return true;

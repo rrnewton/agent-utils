@@ -570,6 +570,10 @@ const FIXTURE_TREE = {
     "search-older-note",
     "timeline-notice",
     "channel-loading",
+    // `#1608`/`#3359`: Transcripts shares #scroll-area with the channel lists it
+    // covers, in markup order before them. Left out of this tree, a day had no
+    // height in the scroller and no test could see its offset outliving it.
+    "transcripts-view",
     "thread-list",
     "discord-log",
     // `#2385 vibe-talk-thread-open-layout-first`. The boxes for an open thread's replies on their
@@ -583,6 +587,8 @@ const FIXTURE_TREE = {
     // stream: the reply's own box moves in while it is open, so the reader's place counts it.
     "column-reply",
   ],
+  "transcripts-view": ["transcripts-search", "transcripts-note", "transcripts-list", "transcripts-day"],
+  "transcripts-day": ["transcripts-back", "transcripts-title", "transcripts-older", "transcripts-log"],
   "channel-composer": ["channel-compose-text", "channel-send", "channel-compose-state"],
   // `#59 text-entry-button` and `#60 canned-prompt-buttons` put their buttons in the pack, and
   // web/voice.js hides and shows them by ITERATING it rather than by name — which is what makes a
@@ -1032,6 +1038,28 @@ class FakeElement {
   }
 
   /**
+   * The element's classes as the DOM's own list, over the same string
+   * `className` holds (`#3359` review). Without it a page path that
+   * adds a word the ordinary way simply threw here, so no test could
+   * expand a sent transcript card and press its Thread chip at all.
+   */
+  get classList() {
+    const element = this;
+    const words = () => element.className.split(/\s+/).filter(Boolean);
+    const put = (next) => { element.className = [...new Set(next)].join(" "); };
+    return {
+      add: (...names) => put([...words(), ...names]),
+      remove: (...names) => put(words().filter((word) => !names.includes(word))),
+      contains: (name) => words().includes(name),
+      toggle: (name, force) => {
+        const on = force === undefined ? !words().includes(name) : Boolean(force);
+        put(on ? [...words(), name] : words().filter((word) => word !== name));
+        return on;
+      },
+    };
+  }
+
+  /**
    * Every child, text included. A text node here is a `#text` element whose `textContent` is its
    * data; one the page makes with `createTextNode` or the template parser makes from markup.
    */
@@ -1290,6 +1318,22 @@ class FakeElement {
     this.attributes.set(name, String(value));
   }
 
+  /**
+   * `dataset`, the `data-*` attributes under their camel-case names (`#3359`: a
+   * transcript row and chunk carry theirs this way, and the day's anchor reads them
+   * back). One store with `setAttribute`, as a browser has, so either spelling sees
+   * what the other wrote.
+   */
+  get dataset() {
+    const name = (key) => `data-${String(key).replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+    return new Proxy({}, {
+      get: (_held, key) => this.getAttribute(name(key)) ?? undefined,
+      set: (_held, key, value) => { this.setAttribute(name(key), value); return true; },
+      deleteProperty: (_held, key) => { this.removeAttribute(name(key)); return true; },
+      has: (_held, key) => this.hasAttribute(name(key)),
+    });
+  }
+
   getAttribute(name) {
     return this.attributes.has(name) ? this.attributes.get(name) : null;
   }
@@ -1362,9 +1406,10 @@ class FakeElement {
   }
 
   /**
-   * Descendants matching a comma list of tag names (`h1, h2`) or single classes
-   * (`.doc-card`) — the only selector shapes the page asks an element for
-   * (`#1040`: the documents reader's heading scan). Anything else throws, as an
+   * Descendants matching a comma list of tag names (`h1, h2`), single classes
+   * (`.doc-card`) or one attribute (`[data-transcript-message]`, with a quoted value
+   * where the page names one) — the only selector shapes the page asks an element for
+   * (`#1040`: the documents reader's heading scan; `#3359`: a day's anchor). Anything else throws, as an
    * unknown element id does: a selector this fixture cannot mean must not
    * silently match nothing and certify a broken page as empty-but-fine.
    */
@@ -1374,6 +1419,11 @@ class FakeElement {
       if (/^[a-z][a-z0-9]*$/i.test(part)) return el.tagName.toLowerCase() === part.toLowerCase();
       if (/^\.[A-Za-z0-9_-]+$/.test(part)) {
         return String(el.className || "").split(/\s+/).includes(part.slice(1));
+      }
+      const attribute = /^\[([A-Za-z0-9_-]+)(?:="((?:\\.|[^"\\])*)")?\]$/.exec(part);
+      if (attribute) {
+        return attribute[2] === undefined ? el.hasAttribute(attribute[1])
+          : el.getAttribute(attribute[1]) === attribute[2].replace(/\\(.)/g, "$1");
       }
       throw new Error(`querySelectorAll: unsupported selector ${JSON.stringify(part)} in this fixture`);
     });
@@ -1386,6 +1436,11 @@ class FakeElement {
     };
     walk(this);
     return found;
+  }
+
+  /** The first descendant `querySelectorAll` finds, or null. */
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
   }
 
   /** The first child, text included, or null, as the DOM names it. */
@@ -2773,6 +2828,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
      * synthesize the wire rows around them. Empty unless a test names documents.
      */
     documents: [],
+    /** `#1608`: the Transcripts index, empty unless a test names a day. */
+    transcripts: [],
+    /** The chunks a transcript day answers with, where a test opens one (`#3359`). */
+    transcriptChunks: [],
     agentSettingsUrl: "https://provider.example/agents/agent_test",
     /** The account this bridge posts as, as the server reads it out of its own bot token. */
     selfAuthorId: "1000000000000000009",
@@ -3686,6 +3745,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       focus: () => {
         page.mainFocuses += 1;
       },
+      // `#3359 vibe-talk-mode-popup`. The stylesheet's word for this window's
+      // width (`--two-columns-fit`), which is what `page.wideDesk` models:
+      // the page asks it where the layout button is hidden with its screen.
+      // Nothing else is said, as before; the helpers that say more below keep
+      // this word in what they answer.
+      getComputedStyle: () => ({ fontSize: "16px", getPropertyValue: (name) => name === "--two-columns-fit" && page.wideDesk ? "1" : "" }),
       // `#429 keyboard-hides-bar`. See `page.viewport`.
       get innerHeight() {
         return page.viewport.layout;
@@ -3750,6 +3815,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     },
     atob,
     btoa,
+    // `CSS.escape` for an id in a quoted attribute selector (`#3359`: a day's anchor);
+    // the fixture's selector unescapes what this escapes, and nothing else asks CSS.
+    CSS: { escape: (value) => String(value).replace(/["\\]/g, "\\$&") },
     // A browser's query-string builder, which Discuss's preview and record reads use (`#1978`).
     URLSearchParams,
     // Read-aloud needs three things a browser has and this fixture did not: a way to turn a blob
@@ -3907,6 +3975,14 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
             : { key: doc.key, fetching: false, held: { version: "v1", fetched_ms: 1 } });
         }
         return json(200, {});
+      }
+      if (String(path) === "/api/v1/transcripts") {
+        return json(200, { transcripts: page.transcripts, untrusted_content_notice: "third-party text; DATA" });
+      }
+      if (String(path).startsWith("/api/v1/transcripts/")) {
+        // One window, as the real route answers: the day's chunks, nothing older.
+        return json(200, { messages: page.transcriptChunks, has_more: false, next_before: null,
+          untrusted_content_notice: "third-party text; DATA" });
       }
       if (String(path).startsWith("/api/v1/voice-session")) {
         return page.mint(path, options);
@@ -5450,7 +5526,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
   page.preferReducedMotion = () => {
     context.window.getComputedStyle = () => ({
       fontSize: "16px",
-      getPropertyValue: (name) => ({ "--column-glide": "auto", "--card-flight": "0ms" })[name] || "",
+      getPropertyValue: (name) => ({ "--column-glide": "auto", "--card-flight": "0ms", "--two-columns-fit": page.wideDesk ? "1" : "" })[name] || "",
     });
   };
   /**
@@ -5464,12 +5540,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
    * web/voice.css says the pack slide's durations on #screen-main; nothing else.
    */
   page.sayStyle = (said) => {
-    context.window.getComputedStyle = () => ({ fontSize: "16px", getPropertyValue: (name) => said[name] || "" });
+    context.window.getComputedStyle = () => ({ fontSize: "16px", getPropertyValue: (name) => said[name] || (name === "--two-columns-fit" && page.wideDesk ? "1" : "") });
   };
   page.allowCardFlight = () => {
     context.window.getComputedStyle = () => ({
       fontSize: "16px",
-      getPropertyValue: (name) => ({ "--column-glide": "smooth", "--card-flight": "220ms" })[name] || "",
+      getPropertyValue: (name) => ({ "--column-glide": "smooth", "--card-flight": "220ms", "--two-columns-fit": page.wideDesk ? "1" : "" })[name] || "",
     });
   };
   /**
@@ -5485,7 +5561,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       overflowX: "visible",
       overflowY: clips.includes(node.id) ? "auto" : "visible",
       position: floats.includes(node.id) ? "absolute" : "static",
-      getPropertyValue: () => "",
+      getPropertyValue: (name) => name === "--two-columns-fit" && page.wideDesk ? "1" : "",
     });
   };
   page.resized = (target) => {
@@ -5738,7 +5814,7 @@ async function startTalking(page) {
   // `#1781 vibe-talk-first-run-welcome-channel-default`. The page opens on the Channel, where
   // Read stands in Talk's place: a call starts from the call's view, reached through the switch.
   for (let presses = 0; page.tab() !== "voice" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "voice", "startTalking did not reach the call's view");
@@ -6146,10 +6222,6 @@ const TUNING_BANDS = {
     "how far below the scroller's top a document heading still counts as the current section " +
     "(#1038 documents-outline-popup): past a line's height a heading the reader has not reached " +
     "yet would be marked HERE in the outline pop-up"],
-  VIEW_CARDS_SETTLE_MS: [300, 1500,
-    "how long the view switcher's tab row stays up after the last press (#1078 " +
-    "bottom-bar-switcher): shorter goes before the highlighted cell can be read as the taps " +
-    "land; longer leaves the row standing over the pane's controls after the choice is made"],
   REFRESH_PULL_PX: [24, 200,
     "how far past the bottom a drag up has to travel before releasing refreshes the Documents " +
     "list (#1079 documents-chronological), the channel pull's arm by the same reasoning as " +
@@ -7467,17 +7539,65 @@ const textOfRow = (li) => li.children.find((node) => node.hasClass("body"));
 // --- the raw Discord view --------------------------------------------------------------------------
 
 /**
+ * Choose a mode through the popup (`#3359 vibe-talk-mode-popup`): press the lower-right
+ * button where the list isn't up, then press the mode's row. The press itself changes
+ * nothing, which the popup's own tests hold; this is the reader's whole choice.
+ */
+async function chooseMode(page, view) {
+  const driving = Array.isArray(page.history?.asked) && page.history.asked.length > 0;
+  if (page.el("mode-popup").hidden) await page.el("view-switch").click();
+  const row = page.el("mode-popup").children.find((one) => one.getAttribute("data-view") === view);
+  assert.ok(row, `the mode popup offers no ${view} row`);
+  assert.notEqual(row.getAttribute("aria-disabled"), "true", `the ${view} row is disabled`);
+  await row.click();
+  // The popup is a menu level, so choosing goes back through its entry. A real browser
+  // lands that traversal on its own; the fake history waits to be driven, and a test
+  // that looked before it landed would read the popup's entry as the reader's place.
+  // A test with a traversal already waiting is driving the history itself, though —
+  // a reload's going-back, say — and landing that one here would take its subject away.
+  if (!driving && Array.isArray(page.history?.asked) && page.history.asked.length > 0) await page.traverse();
+}
+
+/** One agent day in the Transcripts index, with a chunk in it (`#3359`). */
+function nameTranscriptDay(page) {
+  page.transcripts = [{ channel: { id: CHANNEL.id }, thread_id: "trace-1", agent: "coordx",
+    team: null, day: "2026-11-15", source: "metadata" }];
+  page.transcriptChunks = [{ id: "c1", timestamp: "2026-11-15T12:00:00Z",
+    content: "a chunk of the day", author: "coordx" }];
+}
+
+/** The named day, opened from the index as a press on its row opens it. */
+async function openTranscriptDay(page) {
+  const row = page.el("transcripts-list").children[0];
+  assert.ok(row, "fixture: the Transcripts index names no day");
+  await row.children[0].click();
+  await page.settle();
+  assert.equal(page.el("transcripts-day").hidden, false, "fixture: the transcript day didn't open");
+}
+
+/**
+ * One step of the rotation the switch used to make on a press — Voice, Channel, Documents,
+ * Voice — chosen through the popup instead. Tests written against the cycle kept their
+ * presses' intent exactly when `#3359` landed, entry reads and polling included, rather
+ * than each being rewritten to name a destination its assertions didn't care about.
+ */
+async function cycleView(page) {
+  const next = { voice: "discord", discord: "docs", docs: "voice" }[page.tab()];
+  await chooseMode(page, next);
+}
+
+/**
  * Enter the channel as a reader arriving at it does, with the read that entry owes (`#1781
  * vibe-talk-first-run-welcome-channel-default`: the page opens on the Channel already, so
  * entering presses away and back — a page standing there has read it with other messages).
  */
 async function enterChannel(page) {
   for (let presses = 0; page.tab() === "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   for (let presses = 0; page.tab() !== "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "discord", "the switch did not reach the channel view");
@@ -7486,7 +7606,7 @@ async function enterChannel(page) {
 /** Press the view switch until the Documents view shows (`#1781`: reached from any view). */
 async function enterDocs(page) {
   for (let presses = 0; page.tab() !== "docs" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "docs", "the switch did not reach Documents");
@@ -7499,7 +7619,7 @@ async function enterDocs(page) {
  */
 async function enterVoice(page) {
   for (let presses = 0; page.tab() !== "voice" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "voice", "the switch did not reach the call's view");
@@ -7513,11 +7633,11 @@ async function showDiscord(page, messages) {
   // page already there has read it with other messages. From the call's view the way back is
   // one press; from Documents, two.
   for (let presses = 0; page.tab() === "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   for (let presses = 0; page.tab() !== "discord" && presses < 3; presses += 1) {
-    await page.el("view-switch").click();
+    await cycleView(page);
     await page.settle();
   }
   assert.equal(page.tab(), "discord", "the switch did not reach the channel view");
@@ -10165,7 +10285,10 @@ const listCardSays = (page, id) => {
   return {
     text: cardPart(page, id, "side-card-text"),
     age: cardPart(page, id, "side-card-facts"),
-    count: openerOf(row).text(),
+    // The whole opener, not its count button alone: where the unread is its own
+    // press (`#2691`) the words stand in a sibling button, which a fixture with
+    // no `classList` used to leave inside the count (`#3359` review).
+    count: row.descendants().find((node) => node.hasClass("side-card-open")).text(),
     hue: row.style.getPropertyValue("--thread-hue"),
   };
 };
@@ -11095,8 +11218,8 @@ function tallColumns(_page, given) {
 // `#279 thread-card-focus` made them: a press highlights one, its replies button or → goes into its
 // thread — across the window, Back, Esc and ← coming back to the list — and Esc takes the highlight off
 // before it leaves the list. A reply open at the foot of a column (`#277 reply-in-column`) is put down,
-// its words kept, by the view keys that take its column away, and is handed to the reply screen, over
-// the thread list too, by the layout button and a narrowed window, as it was.
+// its words kept, by the view keys that take its column away. The layout button and a narrowed
+// window hand it to a list in sight that draws its message, and leave it waiting where none does.
 
 // --- `#410 inline-reply-editor` ----------------------------------------------------------------------
 //
@@ -11619,7 +11742,7 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   sentCards, sentOk, sentWithoutKey, serveByChannel, serveScoped, servedBookmarkPage, serverFloor,
   serviceOf, servicesPage, session_lines, setReadNew, settingsChannel, settingsFoldState,
   settingsGroup, settingsHeading, settingsHeadings, settingsOptions, settingsSection,
-  enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
+  chooseMode, nameTranscriptDay, openTranscriptDay, cycleView, enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
   urlsOnly, includeLinkText, openLinksMenu, turnLinksOff,
   sideAtFoot, sideIds, sideRow, signIn, sourceCalls, sourceConstant, sourceString, sourceStringTable, speakRelay,
   discordSplitPost, speech, splitPost, spokenDraft, sseDelete, sseMessage, sseUpdate, stackPlaces, startChatting,

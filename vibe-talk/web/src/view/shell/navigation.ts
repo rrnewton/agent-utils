@@ -309,9 +309,37 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
    */
   gotoOpen?(): boolean;
   closeGoto?(): boolean;
+  /**
+   * Whether the mode popup is up, and its close (`#3359 vibe-talk-mode-popup`): its
+   * `menu:mode` level, so one Back or Escape closes the list alone and changes no mode.
+   * Unwired, there is no popup.
+   */
+  modePopupOpen?(): boolean;
+  closeModePopup?(): void;
+  /**
+   * Whether Transcripts stands over the channel, and its close (`#3359
+   * vibe-talk-mode-popup`): a level of its own above the channel's, so one Back
+   * leaves Transcripts for the thread or list it opened over, rather than closing
+   * that thread underneath while the button still says Transcripts. Unwired,
+   * there is no Transcripts view.
+   */
+  transcriptsOpen?(): boolean;
+  closeTranscripts?(): void;
+  /**
+   * Whether a day is open over the Transcripts index, and its way back there
+   * (`#3359`): a level over the view's own, as each open document is, so Back
+   * from a day finds the index and the next Back leaves Transcripts.
+   */
+  transcriptDayOpen?(): boolean;
+  closeTranscriptDay?(): void;
   /** Close the open document one step: the previous one, or its list. */
   closeDocument(): void;
   threadListBack(): void;
+  /** A waiting reply held through a whole arrival (`#3359` review): the
+   * preliminary way back is itself a settled layout, and entering two
+   * columns restores the remembered side thread. Every destination on the
+   * way nests its hold in this one, so only the arrival asks. */
+  holdingPendingReply<T>(act: () => T): T;
   leaveThread(): void;
   showScreen(name: string): void;
   showHelp(entry: string | null): void;
@@ -331,7 +359,7 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   token(): string;
   channels(): readonly { id: unknown }[];
   chooseChannel(id: string): void;
-  cycleView(): void;
+  toggleModePopup(): void;
   loadDiscord(options: NavReadOptions): Promise<void>;
   readSideColumn(reason: string, since: number): Promise<void>;
   scheduleDiscordPoll(): void;
@@ -407,10 +435,13 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   /** `#2270`: put the linked mark out, as Back restoring a spot that had none does (not the reader's dismissal). Optional for doubles. */
   putOutLinkedMark?(): void;
   cardsCycle(): boolean;
+  /** Whether the right column stands with its cards up, beside Main or on its own (`#3359`). */
+  sideCardsUp(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   rowShown(row: HTMLElement): boolean;
   visibleList(): HTMLElement;
   rowOnScreen(row: HTMLElement): boolean;
-  eachColumn(act: () => void): void;
   openReadRun(row: HTMLElement): void;
   setSearchOpen(open: boolean): void;
   finishPackSlide(): void;
@@ -662,6 +693,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (deps.draftsListOpen?.()) open.push("menu:drafts");
     // `#2927 goto-message`. The Go to message box covers what it opened over.
     if (deps.gotoOpen?.()) open.push("menu:goto");
+    // `#3359 vibe-talk-mode-popup`. The mode list, over the bar it opened from.
+    if (deps.modePopupOpen?.()) open.push("menu:mode");
     return open;
   }
 
@@ -698,6 +731,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (name === "menu:glossary") return deps.glossaryOpen?.() ? Boolean(deps.closeGlossary?.()) : false;
     if (name === "menu:drafts") return deps.draftsListOpen?.() ? Boolean(deps.closeDraftsList?.()) : false;
     if (name === "menu:goto") return deps.gotoOpen?.() ? Boolean(deps.closeGoto?.()) : false;
+    if (name === "menu:mode" && deps.modePopupOpen?.()) {
+      deps.closeModePopup?.();
+      el("view-switch").focus({ preventScroll: true });
+      return true;
+    }
     if (name === "menu:outline") {
       if (deps.closeDocumentOutline) return deps.closeDocumentOutline();
       const toggle = el("doc-outline-open");
@@ -748,7 +786,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   /**
    * What is open over the channel's own view: the right column's thread in two columns; the thread list,
    * over what Esc on it goes back to; a thread in one column, over the thread list it was opened from;
-   * and a reply open in a list. Nothing on the call's view, which waits in front of them.
+   * a reply open in a list, and Transcripts over all of it (`#3359`). Nothing on the
+   * call's view, which waits in front of them.
    */
   function channelLevels(): string[] {
     // Each document open in the Documents view's chain is a level of its own
@@ -772,6 +811,13 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       levels.push("thread");
     }
     if (deps.replyDocked()) levels.push("reply");
+    // `#3359`: the view the reader is looking at is the top level, whatever channel
+    // place stands under it, and a day open over its index is one level more.
+    // Menus still go above them, in `screenLevelsNow`.
+    if (deps.transcriptsOpen?.()) {
+      levels.push("transcripts");
+      if (deps.transcriptDayOpen?.()) levels.push("transcript-day");
+    }
     return levels;
   }
 
@@ -805,6 +851,14 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     else if (tag === "list") deps.threadListBack();
     else if (tag === "thread") deps.leaveThread();
     else if (tag === "document") deps.closeDocument();
+    else if (tag === "transcript-day") {
+      deps.closeTranscriptDay?.();
+      deps.settleFocus();
+    }
+    else if (tag === "transcripts") {
+      deps.closeTranscripts?.();
+      deps.settleFocus();
+    }
     else if (tag === "jump") returnFromLinkJump();
   }
 
@@ -940,28 +994,43 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   /** `showChannelPlace`, with `#462 webapp-deep-links`'s arriving-not-choosing already noted. */
   function showChannelPlaceWithin(place: NavChannelPlace): void {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return;
-    const now = channelPlace();
-    if (now && now.layout === "one" && now.view === "thread" && now.origin === "list" && place.layout === "list") deps.leaveThread();
-    else if (now && now.layout === "list" && place.layout !== "list") deps.threadListBack();
-    else if (now && now.layout === "two" && now.side && place.layout === "two" && !place.side) closeSideByX();
-    if (deps.visitKey(channelPlace()) === deps.visitKey(place)) return;
-    if (place.layout === "list") {
-      deps.chooseView("threads");
-    } else if (place.layout === "two") {
-      if (!deps.layoutColumns()) deps.chooseView("columns");
-      const shown = deps.sideMode() === "thread" ? deps.sideThreadId(place.channel) : null;
-      if (place.side && (!shown || String(shown) !== place.side)) deps.selectSideThread(place.side);
-      else if (!place.side && deps.sideMode() === "thread") closeSideByX();
-    } else if (place.view === "thread") {
-      const id = String(place.thread);
-      if (place.origin === "list" && deps.threadListOffered()) deps.openThreadFromList(id);
-      else {
-        const summary = deps.threadsOfChannel().find((held) => String(deps.threadIdOf(held)) === id) || null;
-        deps.chooseOneColumn({ view: "thread", thread: id, summary, origin: place.origin || deps.defaultChannelView() });
+    // Held before the preliminary way back, which is itself a settled
+    // layout (`#3359` review): Back or Forward from the list first went
+    // to whatever Escape would show, where clearing Pinned docked a
+    // waiting reply in Main or All, and only then opened the thread or
+    // the columns that put that docked reply down. The count is what
+    // makes the whole arrival one destination: the way back, two
+    // columns and the remembered side thread they restore each nest a
+    // hold here and release it without asking, so a thread-only reply
+    // in that remembered thread isn't docked there for another thread
+    // or the cards to put away. The scope's finally asks whatever
+    // happened, an arrival landing on its preliminary step included,
+    // while Main, All and the list chosen outright have already put
+    // the reply down.
+    deps.holdingPendingReply(() => {
+      const now = channelPlace();
+      if (now && now.layout === "one" && now.view === "thread" && now.origin === "list" && place.layout === "list") deps.leaveThread();
+      else if (now && now.layout === "list" && place.layout !== "list") deps.threadListBack();
+      else if (now && now.layout === "two" && now.side && place.layout === "two" && !place.side) closeSideByX();
+      if (deps.visitKey(channelPlace()) === deps.visitKey(place)) return;
+      if (place.layout === "list") {
+        deps.chooseView("threads");
+      } else if (place.layout === "two") {
+        if (!deps.layoutColumns()) deps.chooseView("columns");
+        const shown = deps.sideMode() === "thread" ? deps.sideThreadId(place.channel) : null;
+        if (place.side && (!shown || String(shown) !== place.side)) deps.selectSideThread(place.side);
+        else if (!place.side && deps.sideMode() === "thread") closeSideByX();
+      } else if (place.view === "thread") {
+        const id = String(place.thread);
+        if (place.origin === "list" && deps.threadListOffered()) deps.openThreadFromList(id);
+        else {
+          const summary = deps.threadsOfChannel().find((held) => String(deps.threadIdOf(held)) === id) || null;
+          deps.chooseOneColumn({ view: "thread", thread: id, summary, origin: place.origin || deps.defaultChannelView() });
+        }
+      } else {
+        deps.chooseView(place.view as "main" | "flat");
       }
-    } else {
-      deps.chooseView(place.view as "main" | "flat");
-    }
+    });
   }
 
   /** Go to place `place`: off the screens over the channel, the channel on the place under, and on to its screen. */
@@ -993,6 +1062,19 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     if (deps.screens().screen() === "main" && deps.screens().view() !== "discord") {
       deps.setStatus("Back and Forward go through the channel's views; the call has none.");
+      return true;
+    }
+    // `#3359`: Transcripts is a level over the channel's places, not one of them, so
+    // the place keys never move the channel underneath it. Back takes the top of
+    // it as the gesture does — an open day to its index, then the view itself;
+    // forward has nowhere to go until it's left.
+    if (deps.screens().screen() === "main" && deps.transcriptsOpen?.()) {
+      if (step < 0) {
+        closeBackLevel(deps.transcriptDayOpen?.() ? "transcript-day" : "transcripts");
+        scheduleBackSync();
+      } else {
+        deps.setStatus("Nothing to go forward to.");
+      }
       return true;
     }
     if (step < 0 && deps.replyOnScreen()) {
@@ -1052,23 +1134,28 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   });
 
   /**
-   * Whether any of `row` shows in a list on screen: the cards where they cycle, else the list a column
-   * shows, between what floats over its head and its foot. A mark scrolled out of sight is not what
-   * Esc is asked about. (The linked mark itself stays in the legacy script; see NOTES.md.)
+   * Whether any of `row` shows in the column the keys are in: that column's cards, or
+   * the list it shows, between what floats over its head and its foot. A mark scrolled
+   * out of sight is not what Esc is asked about, and neither is one in the other
+   * column (`#3359`): a linked row or card beside a transcript day is plainly visible,
+   * and Escape in the day spent itself on that mark instead of going back to the
+   * index, while the mark's own column kept no way to say the key was its. A message
+   * marked in both columns still answers either, since each column holds a drawing of
+   * it. (The linked mark itself stays in the legacy script; see NOTES.md.)
    */
   function linkedRowShown(row: HTMLElement): boolean {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord" || !deps.rowShown(row)) return false;
     if (row.parentNode === deps.leftEl("side-cards")) {
-      if (!deps.cardsCycle()) return false;
+      // The cards wherever they stand with the right column up — beside Transcripts in
+      // two columns as much as across the window, which `cardsCycle` (the list layout
+      // alone) said nobody could see. Laid out behind Transcripts is not in sight,
+      // however its box measures, and the cards' own column is the one asked.
+      if (!deps.inSide() || !deps.sideCardsUp() || !deps.channelInSight()) return false;
       const box = row.getBoundingClientRect();
       const area = deps.leftEl("side-scroll").getBoundingClientRect();
       return box.bottom > area.top && box.top < area.bottom;
     }
-    let shown = false;
-    deps.eachColumn(() => {
-      if (row.parentNode === deps.visibleList() && deps.rowOnScreen(row)) shown = true;
-    });
-    return shown;
+    return deps.channelInSight() && row.parentNode === deps.visibleList() && deps.rowOnScreen(row);
   }
 
   /**
@@ -1280,7 +1367,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         showChannelPlace(place);
       } else if (!standing && place && place.view === "thread" && place.thread) {
         // Not yet known is not gone: a thread named before its channel was read opens by id.
-        deps.chooseOneColumn({ view: "thread", thread: place.thread, summary: null, origin: "main" });
+        deps.holdingPendingReply(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: "main" }));
       } else if (!standing && place) {
         deps.setStatus("That link's view cannot be shown here; showing the channel instead.");
       }
@@ -1695,7 +1782,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       showChannelPlace(place);
     } else if (place.view === "thread" && place.thread) {
       // Not yet known is not gone: opened by id, as a link's thread is, and named by the read after.
-      deepLinks.arrive(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: place.origin || "main" }));
+      deepLinks.arrive(() => deps.holdingPendingReply(() => deps.chooseOneColumn({ view: "thread", thread: place.thread as string, summary: null, origin: place.origin || "main" })));
     }
   }
 
@@ -2122,12 +2209,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
 
   // --- entering a channel, and changing it -----------------------------------------------------
 
-  /** The view switch, pressed: rotate Voice -> Channel -> Documents -> Voice (`documents-view-client`). */
+  /** The mode button, pressed: open or close its popup, changing no mode (`#3359`). */
   function pressViewSwitch(): void {
-    // The selector owns the rotation and, through `chooseMajorView`, each view's
-    // entry work: entering the channel re-reads it (keeping the position on a
-    // return, as the two-way switch did), and any other view stops its polling.
-    deps.cycleView();
+    // The selector owns the popup and, through `chooseMajorView`, each mode's entry
+    // work once a row is chosen: entering the channel re-reads it (keeping the
+    // position on a return), and any other pane stops its polling.
+    deps.toggleModePopup();
   }
 
   /** Read the channel just entered, and keep reading it while it stays on screen. */
@@ -2257,14 +2344,9 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     // there BEFORE the place in that list is restored, which counts it.
     deps.placePostCard();
     const discord = name === "discord";
-    // `#845 voice-toggle-colours`. Pressed, lit in the accent, is the call's view; the channel's is the darker one.
-    el("view-switch").setAttribute("aria-pressed", name === "voice" ? "true" : "false");
-    el("view-switch-label").textContent = discord ? "Channel" : name === "docs" ? "Documents" : "Voice";
-    el("view-switch").title = discord
-      ? "Showing the channel. Press to show the documents."
-      : name === "docs"
-        ? "Showing the documents. Press to show the call."
-        : "Showing the call. Press to show the channel.";
+    // The selector says the mode on the button (`#3359`), Transcripts included where its
+    // view stands in the channel pane; the stylesheet lights Voice from `data-mode`
+    // (`#845 voice-toggle-colours`).
     deps.syncDocumentsSelector();
     deps.syncDiscussView();
     // Both panes share ONE scroll container, so a switch swaps the content out from under a

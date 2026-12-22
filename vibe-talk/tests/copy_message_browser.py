@@ -417,8 +417,8 @@ def mac_walk(reader: Reader, context: BrowserContext, origin: str, errors: list[
     cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
     mac.goto(f"{origin}/", wait_until="load")
     mac.wait_for_selector("#view-switch", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-    if mac.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
-        mac.click("#view-switch")
+    if mac.evaluate("() => document.getElementById('view-switch').getAttribute('data-mode')") == "voice":
+        browser_waits.cycle_view(mac)
     other = Reader(Desk(mac, reader.desk.screenshots, f"{reader.desk.label}-mac", reader.desk.width, reader.desk.height),
                    cdp, reader.api)
     other.desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length === 24",

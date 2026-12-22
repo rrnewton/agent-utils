@@ -28,6 +28,8 @@ export interface ThreadStripDependencies {
   threadName(choice: unknown): string;
   knownThreadChoice(id: string, summary: unknown): unknown;
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column being worked on (`#3359`). */
+  channelInSight(): boolean;
   layoutThreadList(): boolean;
   pinsOnly(): boolean;
   rowForAct(target: unknown): { row: HTMLElement | null; took: boolean };
@@ -36,6 +38,8 @@ export interface ThreadStripDependencies {
   readFilterKeeps(): (message: Message) => boolean;
   renderCachedTimeline(): void;
   renderChannelRows(): void;
+  /** Decide Main's Unread chip again, in the column it stands over (`#3359`). */
+  renderJumpUnread(): void;
   hiddenEmpty(message: Message): boolean;
   drawnIds(): string[];
   fromGatheredThread(row: Element): boolean;
@@ -159,7 +163,7 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
     // `#2920` (liaison 2219): while the mark is up the list keeps a lane at its foot for the chips row, so
     // at rest the mark covers no row's words or controls anywhere in the list (the rule in the `#299` block).
     const screen = el("screen-main");
-    if (id === null || !deps.channelOnScreen() || deps.layoutThreadList() || deps.pinsOnly()) {
+    if (id === null || !deps.channelOnScreen() || !deps.channelInSight() || deps.layoutThreadList() || deps.pinsOnly()) {
       if (!mark.hidden) mark.hidden = true;
       if (screen.hasAttribute("data-thread-mark")) screen.removeAttribute("data-thread-mark");
       return;
@@ -206,8 +210,13 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
   }
 
   function clearAllThreadFocus(): boolean {
+    // All stands in the left column, so only that column's Escape lets its thread go
+    // (`#3359`): coming back to Main to judge it, as the sight check must, would
+    // otherwise spend the right column's Escape on a strip beside it. The mark's own
+    // × runs in the left column, where the mark stands, and keeps working.
+    if (deps.side()) return false;
     return deps.inColumn(deps.mainColumn(), () => {
-      if (!deps.channelOnScreen() || deps.layoutThreadList() || deps.pinsOnly() || deps.selection().view !== "flat") return false;
+      if (!deps.channelOnScreen() || !deps.channelInSight() || deps.layoutThreadList() || deps.pinsOnly() || deps.selection().view !== "flat") return false;
       const channel = String(deps.selectedChannelId());
       if (!allThreadFocus.has(channel)) return false;
       allThreadFocus.delete(channel);
@@ -251,6 +260,16 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
       }
     }
     deps.renderChannelRows();
+    // `#3359`: and the chip those counts are offered through. This pass is
+    // the one that brings Main's roots up to date, often when nothing else
+    // of Main's is drawn — a reply marked Done or put back in the thread
+    // beside it, a reply that arrived — so it's the one that has to decide
+    // the chip, here in Main's own column. The side column's jump pass
+    // can't, since an empty right thread would decide it instead, and a
+    // side scroll shouldn't walk every one of Main's rows for the measure
+    // either. A count that changed the rows themselves went through
+    // `renderCachedTimeline` above, whose tools already decided it.
+    deps.inColumn(deps.mainColumn(), () => deps.renderJumpUnread());
     // The picker's rows carry the same threads' unread badges; keep them current too.
     if (deps.renderThreadSelect) deps.renderThreadSelect();
   }
