@@ -3041,15 +3041,52 @@ def test_probe_self_test_passes_on_this_kernel_and_is_kept_per_boot(monkeypatch:
     assert cli._socket_probe_self_test() == (passed, detail)
 
 
-@pytest.mark.parametrize("ending", ["pass", "rigged-failure", "holder-never-starts", "holder-dies"])
+@pytest.mark.parametrize(
+    "ending",
+    ["pass", "rigged-failure", "same-namespace", "holder-never-starts", "holder-dies"],
+)
 def test_probe_self_test_directory_is_0700_and_removed_on_every_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, ending: str,
 ) -> None:
     # A short parent, as /run/user/<uid> is: a socket path is limited to 108 bytes.
     parent = Path(tempfile.mkdtemp(prefix="wst-", dir="/tmp"))
     request.addfinalizer(lambda: shutil.rmtree(parent, ignore_errors=True))
-    if ending == "rigged-failure":
-        monkeypatch.setattr(cli, "_socket_connect_errno", lambda *_a: 0)
+    argv_file = tmp_path / "unshare-argv.json"
+    connects: list[tuple[str, int, bool]] = []
+    if ending in ("rigged-failure", "same-namespace"):
+        # Neither ending is about the namespace itself, and a hosted runner
+        # refuses the id map, so asking the real unshare for one made the
+        # rigged case fail before its first connect().  The stand-in records
+        # what production asked unshare for and then runs the holder here,
+        # where it really binds, reports, closes, and waits.  The pass cases
+        # still prove a real namespace wherever the host grants one.
+        stand_in = tmp_path / "unshare"
+        stand_in.write_text(
+            "\n".join(
+                [
+                    f"#!{sys.executable}",
+                    "import json, os, sys",
+                    f"open({str(argv_file)!r}, 'w').write(json.dumps(sys.argv[1:]))",
+                    "command = sys.argv[sys.argv.index('--') + 1:]",
+                    "os.execv(command[0], command)",
+                    "",
+                ]
+            )
+        )
+        stand_in.chmod(0o755)
+        monkeypatch.setattr(shutil, "which", lambda _name: str(stand_in))
+        if ending == "rigged-failure":
+            # The holder reports this namespace, so move only the caller's
+            # side of the inequality; same-namespace leaves both real and
+            # pins the refusal that patch would otherwise hide.
+            own = sockdiag.own_netns()
+            monkeypatch.setattr(sockdiag, "own_netns", lambda: own + 1)
+
+            def connect(address: str, kind: int) -> int:
+                connects.append((address, kind, os.path.exists(address)))
+                return 0
+
+            monkeypatch.setattr(cli, "_socket_connect_errno", connect)
     elif ending == "holder-never-starts":
         monkeypatch.setattr(shutil, "which", lambda _name: str(tmp_path / "no-such-unshare"))
     elif ending == "holder-dies":
@@ -3067,6 +3104,21 @@ def test_probe_self_test_directory_is_0700_and_removed_on_every_path(
     assert list(parent.iterdir()) == [], detail
     assert len(made) == 1 and made[0][1] == 0o700
     assert cli._SOCKET_SELF_TEST_RE.fullmatch(made[0][0])
+    if ending in ("rigged-failure", "same-namespace"):
+        asked = json.loads(argv_file.read_text())
+        assert asked[:7] == [
+            "--user", "--map-root-user", "--net", "--", sys.executable, "-I", "-c",
+        ], asked
+        assert len(asked) == 9 and Path(asked[8]).parent.parent == parent, asked
+        assert Path(asked[8]).name == "s", asked
+    if ending == "rigged-failure":
+        node = str(parent / made[0][0] / "s")
+        assert connects == [
+            (node, socket.SOCK_STREAM, True),
+            (node, socket.SOCK_SEQPACKET, True),
+            (node, socket.SOCK_STREAM, True),
+            (node, socket.SOCK_SEQPACKET, True),
+        ]
     if ending == "pass":
         if not passed and "could not be made" in detail:
             pytest.skip(f"no user and network namespace: {detail}")
@@ -3074,10 +3126,14 @@ def test_probe_self_test_directory_is_0700_and_removed_on_every_path(
     else:
         assert not passed
         assert {
-            "rigged-failure": "bound in another namespace: stream connected",
+            "rigged-failure": (
+                "bound in another namespace: stream connected/seqpacket connected; "
+                "released: stream connected/seqpacket connected"
+            ),
+            "same-namespace": "did not get its own network namespace",
             "holder-never-starts": "could not be started",
             "holder-dies": "could not be made",
-        }[ending] in detail
+        }[ending] in detail, detail
 
 
 def test_probe_self_test_ignores_tmpdir_and_never_runs_inside_a_target(
