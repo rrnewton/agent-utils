@@ -397,6 +397,11 @@ def check_phone(page: Page, mention_id: str) -> None:
     page.tap("#doc-outline-open")
     browser_waits.wait_until(page, "() => document.getElementById('doc-outline-pop').hidden",
                              "the outline popup to close")
+    for shown in (False, True):
+        page.tap("#action-menu-open")
+        page.wait_for_selector("#reader-toggle", state="visible", timeout=20_000)
+        page.tap("#reader-toggle")
+        browser_waits.wait_until(page, f"() => getComputedStyle(document.getElementById('control-pane')).display {'!=' if shown else '=='} 'none'", "Docs reader hide/show")
     page.tap("#doc-jump-mention")
     browser_waits.wait_until(page, f"() => ({LANDED_JS})({json.dumps(mention_id)})",
                              "a tap on Mention to land on the mentioning message")

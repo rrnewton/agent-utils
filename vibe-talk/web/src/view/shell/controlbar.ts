@@ -122,12 +122,14 @@ export function createControlBar(deps: ControlBarDependencies): ControlBar {
     // the channel, and Summaries and Hide reader on the channel. Beside the switch, on the main screen as it is
     // (`#880 voice-page-menu-placement`).
     deps.el("action-menu-open").hidden = !main;
-    deps.el("reader-toggle").hidden = deps.view() !== "discord";
+    let docsReaderUp = false;
+    try { docsReaderUp = deps.view() === "docs" && !deps.el("docs-reader").hidden; } catch {}
+    deps.el("reader-toggle").hidden = deps.view() !== "discord" && !docsReaderUp;
     deps.el("autoplay-toggle").hidden = deps.view() !== "discord";
     // `#1545 hamburger-show-hidden-list-only`. The Reader box holds only those
     // two toggles; off the channel it would stand in the menu empty.
     try {
-      deps.el("reader-box").hidden = deps.view() !== "discord";
+      deps.el("reader-box").hidden = deps.view() !== "discord" && !docsReaderUp;
     } catch {
       // A host without the box keeps the toggles' own drawing.
     }
@@ -137,12 +139,6 @@ export function createControlBar(deps: ControlBarDependencies): ControlBar {
     deps.el("discuss-menu-open").hidden = deps.view() !== "discord" && deps.view() !== "docs";
     // `#1265 documents-star-hide`; `#1545`: Show hidden, on the Documents
     // LIST only — the reader (docs-reader up) has no list to unhide into.
-    let docsReaderUp = false;
-    try {
-      docsReaderUp = !deps.el("docs-reader").hidden;
-    } catch {
-      // A host without the reader keeps the view's own drawing.
-    }
     deps.el("docs-show-hidden").hidden = deps.view() !== "docs" || docsReaderUp;
     if (deps.actionMenuOpen()) deps.renderActionMenu();
     // `#1355 phone-bar-discuss-slot`: the audio toggle in the reader row on the channel,

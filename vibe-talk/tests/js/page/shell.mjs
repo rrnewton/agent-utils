@@ -598,6 +598,7 @@ test("`#880 voice-page-menu-placement`: Hide reader takes the channel's row of b
   // The stylesheet takes the row away on the channel's view and leaves no band: the bar keeps the inset. But
   // a way out of sound stays: while a call can be hung up or a read is on, the row is drawn whatever the choice.
   const P = ':root[data-reader="hidden"][data-pane="discord"]';
+  const D = ':root[data-reader="hidden"][data-pane="docs"][data-docs="reader"]';
   const OUT = ':not([data-call]):not([data-read-active]):not([data-read-stop])';
   assert.match(cssBlock(`${P}${OUT} #dock #control-pane`), /display:\s*none/,
     "the row is still drawn, or is hidden over Hang up, a lit Read or Stop");
@@ -605,6 +606,7 @@ test("`#880 voice-page-menu-placement`: Hide reader takes the channel's row of b
     "the bar at the foot loses the home indicator's inset");
   assert.match(cssBlock(`${P}[data-bar-placement="top"]${OUT} #dock`), /display:\s*none/, "an empty dock stays as a band");
   assert.equal(cssRules(CSS, `${P} #control-pane`).length, 0, "the row is hidden with no way out of sound kept");
+  assert.match(cssBlock(`${D}${OUT} #dock #control-pane`), /display:\s*none/);
   // The keys act through the row's buttons, whose own `hidden` it left alone: h cycles, s reads.
   assert.equal(page.el("todo-filter").hidden, false, "hiding the row hid its buttons, which the keys read");
   const mode = page.el("todo-filter").getAttribute("data-read-mode");
@@ -650,13 +652,14 @@ test("`#1399 toggle-labels-active-style`: the reader toggles are boxed, fixed-la
     "the menu's rows are not right-justified");
   const desk = "(min-width: 900px) and (pointer: fine)";
   assert.match(cssBlockIn(desk, "#reader-toggle"), /display:\s*none/, "a desk still draws Hide reader");
+  assert.match(cssBlockIn(desk, ':root[data-pane="docs"] #reader-box'), /display:\s*none/);
   const active = cssBlock("#action-menu .tray-button[aria-pressed=\"true\"]");
   assert.match(active, /border-color:\s*var\(--accent\)/, "an active toggle is not outlined in blue");
   assert.match(active, /color:\s*var\(--accent\)/, "an active toggle's words are not blue");
 });
 
 test("#1545 hamburger-show-hidden-list-only: Show hidden only on the Documents list; no empty Reader box in any view's menu", async () => {
-  const page = newPage();
+  const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory());
   page.documents = [{
     key: "field-notes", title: "Field notes",
     content: "# Field notes\n\nAlpha.\n", outline: [],
@@ -688,7 +691,13 @@ test("#1545 hamburger-show-hidden-list-only: Show hidden only on the Documents l
   await page.settle();
   assert.equal(page.el("docs-reader").hidden, false, "the premise: the reader did not open");
   assert.equal(page.el("docs-show-hidden").hidden, true, "Show hidden is offered in the Documents reader");
-  assert.equal(page.el("reader-box").hidden, true, "the empty Reader box is drawn in the Documents reader");
+  assert.equal(page.el("reader-box").hidden, false, "Reader box missing with document open");
+  assert.equal(page.el("reader-toggle").hidden, false, "Hide reader missing with document open");
+  assert.equal(page.el("autoplay-toggle").hidden, true, "Autoplay escaped channel");
+  await page.gestureBack();
+  await page.settle();
+  assert.equal(page.el("reader-box").hidden, true, "Reader box left behind in list");
+  assert.equal(page.el("reader-toggle").hidden, true, "Hide reader left behind in list");
 });
 
 test("settings is a gear, not the word Settings", () => {
