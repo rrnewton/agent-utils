@@ -2670,8 +2670,8 @@ test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are t
     "the control's replies button opened the thread, so this test cannot see it fail to");
   const { page: cards, data: held } = await manyThreadColumns(4, null, await brokenModule([{
     file: "src/view/channel/litcards.ts",
-    find: "    if (deps.sideColumnUp()) return deps.sideMode() === \"list\" ? deps.leftById(\"side-cards\") : null;",
-    replace: "    if (deps.pinsOnly()) return deps.sideMode() === \"list\" ? deps.leftById(\"side-cards\") : null;",
+    find: "    if (deps.sideColumnUp()) {",
+    replace: "    if (deps.pinsOnly()) {",
   }]));
   await press(cards, cards.el("scroll-area"), "3", { ctrlKey: true });
   await cardOf(cards, held.threads[1].id).click();

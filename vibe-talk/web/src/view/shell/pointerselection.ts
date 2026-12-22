@@ -103,8 +103,9 @@ export interface PointerSelectionDependencies<Pane extends PointedPane, Column, 
   rowTimeTabStop(row: HTMLElement, on: boolean): void;
   /** The list on screen the focus would scroll, or null. */
   visibleScroller(): HTMLElement | null;
-  /** Whether the thread list covers the left column, and whether the right column is drawn. */
+  /** Whether the thread list is the layout, whether the reader can see it (Transcripts covers it, `#3359`), and whether the right column is drawn. */
   threadListOnScreen(): boolean;
+  threadListInSight(): boolean;
   sideColumnUp(): boolean;
 }
 
@@ -179,8 +180,9 @@ export interface PointerSelection<Pane> {
   /** `focusList`, unless the reader is typing in a field still on screen, which is never taken from them. */
   settleFocus(): void;
   /**
-   * Whether `node` is in the left column while the thread list covers it (`#281 view-keys`): drawn, as
-   * far as its `hidden` says, but out of sight, so neither the focus nor the keys are left there.
+   * Whether `node` is in the left column while the thread list in sight covers it (`#281 view-keys`):
+   * drawn, as far as its `hidden` says, but out of sight, so neither the focus nor the keys are left
+   * there. Transcripts over the list brings that column back (`#3359`), so nothing is behind it then.
    */
   behindThreadList(node: unknown): boolean;
   /**
@@ -256,7 +258,11 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
     if (first && first !== row) deps.selectRow(pane, first, false);
   }
 
-  function focusList(pane: Pane | null | undefined): void {
+  function focusList(asked: Pane | null | undefined): void {
+    // Cards Transcripts covers take no focus, whichever act named their pane — settling after a
+    // dismissal reaches here through `paneFor`, which already passes them over, while a send card
+    // going names the right column outright (`#3359`). The list in sight takes it instead.
+    const pane = asked === deps.sidePane() && deps.threadListOnScreen() && !deps.threadListInSight() ? null : asked;
     const row = pane ? deps.drawnRow(pane) : null;
     if (row && pane) {
       deps.releaseRow(pane, row);
@@ -276,7 +282,9 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
   }
 
   function behindThreadList(node: unknown): boolean {
-    return deps.threadListOnScreen() && nodeWithin(deps.leftById("scroll-area"), node);
+    // In sight, not merely the layout: Transcripts over the list brings the left column back, and
+    // the box and search in it are the ones the reader is using (`#3359`).
+    return deps.threadListInSight() && nodeWithin(deps.leftById("scroll-area"), node);
   }
 
   function inColumnGone(node: unknown): boolean {

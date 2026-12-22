@@ -1282,6 +1282,7 @@ const shellNavigation = createPageNavigation({
   noteReadJump: ({ id, ms }) => console.info(`[readjump] click-to-reading-start ${Math.round(ms)}ms message=${id}`),
   nowMs: () => performance.now(),
   cardsCycle: () => cardsCycle(),
+  threadListInSight: () => threadListInSight(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   visibleList: () => visibleList(),
   rowOnScreen: (row) => rowOnScreen(row),
@@ -2161,6 +2162,11 @@ const layoutChoice = createLayoutChoice({
   },
 });
 
+// `#1608`: set by the Transcripts view's open/close wrappers below, read
+// by paints wired before the view itself is created — the layout among them
+// now, since it says whether the thread list is in sight (`#3359`).
+let transcriptsViewActive = false;
+
 /** Two columns on a desk are web/src/view/channel's now (`createTwoColumns`, `#624`). */
 const twoColumns = createTwoColumns({
   el: (id) => el(id),
@@ -2175,6 +2181,7 @@ const twoColumns = createTwoColumns({
   inColumn: (column, act) => inColumn(/** @type {any} */ (column), act),
   screen: () => screens.screen(),
   view: () => screens.view(),
+  transcriptsOpen: () => transcriptsViewActive,
   threading: () => providerFacts.threading(),
   selectedChannelId: () => selectedChannelId(),
   selection: () => selection(),
@@ -2252,7 +2259,7 @@ const twoColumns = createTwoColumns({
   reopenedViewsIncludes: (view) => REOPENED_VIEWS.includes(view),
   channelOnScreen: () => channelOnScreen(),
 });
-const { sideColumnUp, threadListOnScreen, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
+const { sideColumnUp, threadListOnScreen, threadListInSight, sideThreads, sideShowing, COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn, threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns, moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore, oneColumnBeforeList, columnsFromKeyboard, toggleColumns, chooseView, chooseOneColumn, showOneColumnView, recordViewChoice, leftColumnToMain, enterColumns, leaveColumns, showOneColumnLeft, enterThreadList, renderSideMode, renderSideColumn, sideThreadChoice } = twoColumns;
 
 /**
  * The separator between the two columns, dragged to change their widths: web/src/view/channel's
@@ -2421,9 +2428,6 @@ const { filterChanges, filterKey, filterState, endFilterWalk, anchorAt, anchorHo
 
 /** Channel views, threads and the channel composer are web/src/view/channel's now
  * (`createChannelViews`, `#624 voice-page-modularity`). */
-// `#1608`: set by the Transcripts view's open/close wrappers below, read
-// by paints wired before the view itself is created.
-let transcriptsViewActive = false;
 // `#2153`: the open transcript day's place, kept in the UI-state record
 // the way the channel's place is, so a reload reopens the day at its chunk.
 /** @type {import("../core/transcripts/index.ts").TranscriptPlace | null} */
@@ -4171,6 +4175,7 @@ const keyboard = createKeyboardComposition({
   threadListShown: () => layoutShown.threadList(),
   sideColumnUp: () => sideColumnUp(),
   threadListOnScreen: () => threadListOnScreen(),
+  threadListInSight: () => threadListInSight(),
   rowShown: (row) => rowShown(/** @type {any} */ (row)),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
   shownRowFor: (row) => shownRowFor(row),
@@ -5441,6 +5446,9 @@ function openTranscripts() {
   // Named on the screen by its one owner (`#2283`): the stylesheet covers the
   // thread list with this view without a root-anchored `:has()` searching for it.
   leftEl("screen-main").setAttribute("data-transcripts", "");
+  // `#3359`: the channel's box comes back to the left column while the view covers the cards it
+  // stood under, the reader's place in those cards kept as it goes.
+  keepingCardPlace(() => placeMainCard());
   void transcriptsView.open();
   // A left-column act wherever the keys were: rendered in the right column, the
   // navigation pass would redraw that column alone and leave the picker stale.
@@ -5456,7 +5464,11 @@ function closeTranscripts() {
   transcriptsViewActive = false;
   leftEl("screen-main").removeAttribute("data-transcripts");
   transcriptsView.close();
+  // The box back under the cards in sight, their place kept; and the selection lit again, since
+  // the left pane offered the keys no list while the view stood there (`#3359`).
+  keepingCardPlace(() => placeMainCard());
   inColumn(columns.main, () => renderChannelNavigation());
+  drawSelection();
   documentsSelector.sync();
   scheduleBackSync();
 }
@@ -7937,6 +7949,7 @@ const mainCards = createMainCards({
   storage: () => deviceStorage(),
   leftById: leftEl,
   threadListOnScreen: () => threadListOnScreen(),
+  threadListInSight: () => threadListInSight(),
   sideMode: () => columns.side.mode,
   threadListShown: () => layoutShown.threadList(),
   forgetCards: () => cardsDrawn.forget(),
@@ -8058,6 +8071,9 @@ const litCardsOwner = createLitCards({
   sideMode: () => columns.side.mode,
   channelOnScreen: () => channelOnScreen(),
   sideColumnUp: () => sideColumnUp(),
+  threadListOnScreen: () => threadListOnScreen(),
+  threadListInSight: () => threadListInSight(),
+  transcriptsOpen: () => transcriptsViewActive,
   inMainColumn: (act) => inColumn(columns.main, act),
   selectionView: () => selection().view,
   pinsOnly: () => pinsView().only,
@@ -8568,7 +8584,7 @@ const { unpackBlock, unpackNeedsRead, queueUnpackRead, redrawUnpackBlock, unpack
  * @type {import("../view/channel/index.ts").PackControls}
  */
 const packControls = createPackControls({
-  leftEl, selectedChannelId, cardPacking, cardView, cardsCycle,
+  leftEl, selectedChannelId, cardPacking, cardView, cardsCycle, threadListInSight,
   keepingCardPlace, keepSelection, setStatus,
   threadHue, readAloudNow: () => ({ readingMode: readAloudOwner().readingMode }),
   readCardAloud: (row) => readAloudOwner().readCardAloud(row), toggleLitCard, sayRowShortcut,

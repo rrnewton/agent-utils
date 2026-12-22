@@ -21,8 +21,9 @@ export interface WriteKeysDependencies<Pane, Column> {
   replyOnScreen(): boolean;
   /** Whether the list of the channel is the one on screen. */
   channelOnScreen(): boolean;
-  /** Whether the thread list covers the left column. */
+  /** Whether the thread list is the layout, and whether the reader can see it (Transcripts covers it, `#3359`). */
   threadListOnScreen(): boolean;
+  threadListInSight(): boolean;
   /** Back out of the thread list, to what it was chosen from. */
   threadListBack(): void;
   /** Whether Main channel puts the main channel's box at the foot of the thread list's cards (`#419`). */
@@ -97,6 +98,13 @@ export interface WriteKeys {
    * a thread and two columns always have one. The thread list has one while Main channel puts the main
    * channel's box at the foot of its cards (`#419`), or while a reply is open among them (`#410`): it is
    * left only where it has neither. Settings and Help are screens over the view, not views, and are left.
+   *
+   * `#3359 vibe-talk-mode-popup`. Transcripts over the list is the view on screen, and it has the
+   * channel's box at its foot whether Main channel is on or not (`placeMainCard` puts it back in
+   * the left column while the cards are covered), so the chord writes there and leaves both levels
+   * standing. It used to take the list down underneath the view where Main was off, and to send the
+   * focus to the covered box at the cards' foot where Main was on. A reply among the covered cards
+   * is the one box with nowhere in sight to write, so the key does nothing until Transcripts goes.
    */
   writeFromKeyboard(): boolean;
   /** ↑ in the box of the channel while it is empty: the newest message selected, as a preference of Slack has it. */
@@ -104,9 +112,14 @@ export interface WriteKeys {
 }
 
 export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, Column>): WriteKeys {
+  /** The thread list standing under Transcripts (`#3359`): there, and out of sight. */
+  const listCovered = (): boolean => deps.threadListOnScreen() && !deps.threadListInSight();
+
   function composeFromKeyboard(): boolean {
     // `#410 inline-reply-editor`. A reply open anywhere is the one box drawn: it is where writing goes,
-    // from either column.
+    // from either column. Among cards Transcripts covers it is drawn nowhere the reader can see, and
+    // the columns' own boxes are hidden while it stands, so writing has nowhere to go (`#3359`).
+    if (deps.replyOnScreen() && listCovered()) return false;
     if (deps.replyOnScreen()) {
       deps.leftById("reply-text").focus();
       return true;
@@ -131,21 +144,23 @@ export function createWriteKeys<Pane, Column>(deps: WriteKeysDependencies<Pane, 
    * channel's at the foot of the cards while Main channel is on (`placeMainCard`), or a reply open among them.
    */
   function threadListHasBox(): boolean {
-    return deps.threadListOnScreen() && (deps.replyOnScreen() || deps.mainRowsOnScreen());
+    return deps.threadListInSight() && (deps.replyOnScreen() || deps.mainRowsOnScreen());
   }
 
   return {
     composeFromKeyboard,
     writeFromKeyboard() {
       if (deps.screen() === "settings" || deps.screen() === "help") deps.closeSettings();
-      if (deps.threadListOnScreen() && !threadListHasBox()) deps.threadListBack();
+      // In sight, not merely the layout: a list under Transcripts keeps its level (`#3359`).
+      if (deps.threadListInSight() && !threadListHasBox()) deps.threadListBack();
       const held = document.activeElement;
       // Already in a message box on screen: it stays there, even beside a reply open in its column.
       if (deps.isComposer(held) && shownNode(held) && !deps.behindThreadList(held) && !deps.inColumnGone(held)) return true;
       let pane: Pane | null = null;
       if (deps.screen() === "main") {
-        // The chips over a column's foot are outside its scroller and still that column's.
-        if (held && nodeWithin(deps.leftById("side-tools"), held)) pane = deps.sidePane();
+        // The chips over a column's foot are outside its scroller and still that column's — not
+        // the right column's while Transcripts covers them, though (`#3359`).
+        if (held && !listCovered() && nodeWithin(deps.leftById("side-tools"), held)) pane = deps.sidePane();
         else if (held && nodeWithin(deps.leftById("scroll-tools"), held)) pane = deps.channelPane();
         else pane = deps.paneFor(held);
       }

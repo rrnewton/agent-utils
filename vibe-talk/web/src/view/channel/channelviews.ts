@@ -400,7 +400,11 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     // All comes back to the thread selected in it, and any other view to none.
     deps.paintAllThreadFocus();
     // `#206 pin-message`. The Pinned filter's list stands in for whichever of these is up.
-    const transcriptsUp = deps.transcriptsOpen ? deps.transcriptsOpen() : false;
+    // `#3359`: Transcripts lives in the left column, so it stands in for that column's lists
+    // alone. Read globally, a poll or a reopen rendering the right column hid `side-log`
+    // through the column-scoped `el()`, and nothing unhid it — closing Transcripts renders
+    // the left column, so the blank thread outlasted the view that caused it.
+    const transcriptsUp = !deps.columnSide() && (deps.transcriptsOpen ? deps.transcriptsOpen() : false);
     deps.el("thread-list").hidden = transcriptsUp || deps.selection().view !== "threads" || deps.pinsView().only;
     deps.el("discord-log").hidden = transcriptsUp || deps.selection().view === "threads" || deps.pinsView().only;
     deps.el("pinned-log").hidden = transcriptsUp || !deps.pinsView().only;
