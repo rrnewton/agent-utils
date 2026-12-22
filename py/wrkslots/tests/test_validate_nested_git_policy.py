@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -361,7 +362,7 @@ def test_validation_judgment_does_not_judge_contents(tmp_path: Path, content: st
     assert judged.contents_judged is False
     assert judged.remote_ref is None
     metadata = os.lstat(dotgit)
-    assert judged.identity == (metadata.st_dev, metadata.st_ino)
+    assert judged.identity == (metadata.st_dev, metadata.st_ino, stat.S_IFDIR)
     assert judged.head == git(repository, "rev-parse", "HEAD").stdout.strip()
 
 
@@ -479,6 +480,8 @@ def test_self_contained_repository_with_submodule_is_disposable(tmp_path: Path) 
     assert submodule_gitfile.is_file()
     judged_file = _judge(submodule_gitfile, validation_complete=True)
     assert judged_file.contents_judged is False
+    file_metadata = os.lstat(submodule_gitfile)
+    assert judged_file.identity == (file_metadata.st_dev, file_metadata.st_ino, stat.S_IFREG)
 
 
 def test_submodule_gitdir_outside_the_cache_refuses(tmp_path: Path) -> None:
