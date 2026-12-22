@@ -47,13 +47,23 @@ the grace hour with its receipts, bundle and diff preserved.
 ``--controls expected`` stamps ``KEEP-TREE`` with
 ``CONTROLS-EXPECTED`` for controls that may arrive after that hour;
 the controls wrapper removes the pair when it finishes, and its own
-trap then arms the reaper the first ``KEEP-TREE`` turned away. A bare
-``KEEP-TREE`` is an operator's, and no wrapper removes it;
-``FARM_KEEP_TREE=1`` makes the keep bare even when controls were
-expected, for the same reason. A rerun clears the last run's
-``DONE`` and failure markers at start and writes ``DONE`` itself at
-the end, so an in-flight reaper never judges a run by stale
-markers and a body can't claim a code it didn't exit with.
+trap then arms the reaper the first ``KEEP-TREE`` turned away. That
+rearm can't fail silently. Controls need ``DONE`` before their body
+runs, because a folder without it is staged, live, or crashed, and
+the wrapper restores ``DONE`` if the body moves it, rechecks the
+shipped files it checked at preflight, and leaves a named keep
+rather than a folder nobody will reap. The reaper's ``--detach``
+answers the remaining case itself: a reap unit that's still loaded
+may be a waiter on its way out or one that's still polling, so it
+retries, then asks systemd which one it has, and writes
+``REAPER-FAILED`` into the folder when neither answer arms anybody.
+A bare ``KEEP-TREE`` is an operator's, and no wrapper removes it;
+``FARM_KEEP_TREE=1`` makes the keep bare on either wrapper, even
+when controls were expected, for the same reason. A rerun clears
+the last run's ``DONE`` and failure markers at start and writes
+``DONE`` itself at the end, so an in-flight reaper never judges a
+run by stale markers and a body can't claim a code it didn't exit
+with.
 
 A tree that doesn't hold the stamped commit gets ``UNIDENTIFIED`` and
 ``KEEP-TREE`` before the wrapper exits, so the trap's reaper turns
@@ -192,6 +202,26 @@ done
 {tree}'''
 
 
+def _terminal_guard_bash() -> str:
+    """Recheck at the end what the preflight checked at the start.
+
+    A body can delete the reaper as easily as a copy-forward stage
+    could leave it out, and the trap's ``|| true`` would hide either
+    one. A missing shipped file therefore gets the unidentified keep
+    here, while the wrapper can still write a summary that says why.
+    """
+    return f'''
+SHIPPED_OK=1
+for f in farm_reaper.py stage_template.py harvest.py {IDENTITY}; do
+  if [ ! -f "$B/$f" ]; then
+    say "UNIDENTIFIED at terminal: $f is missing, so the trap can't be trusted to arm a reaper and KEEP-TREE stays"
+    echo "missing $f at terminal" > "$B/UNIDENTIFIED"; touch "$B/KEEP-TREE"; SHIPPED_OK=0
+  fi
+done
+if [ "$SHIPPED_OK" = 1 ]; then python3 "$B/stage_template.py" check-identity --folder "$B" >>"$S" 2>&1 || true; fi
+'''
+
+
 def runner_bash(run: Path) -> str:
     # A rerun starts un-terminal: a stale DONE would let an in-flight
     # reaper judge this run by the last one's markers, and STARTED is
@@ -202,7 +232,7 @@ def runner_bash(run: Path) -> str:
 case "${FARM_KEEP_TREE:-}" in ""|0) ;; *) touch "$B/KEEP-TREE"; rm -f "$B/CONTROLS-EXPECTED"; say "FARM_KEEP_TREE set; bare KEEP-TREE stamped for the operator, and controls won't remove it";; esac
 ''' + _run_body_bash("farm-body.sh") + '''
 if [ "$rc" != 0 ]; then echo "rc=$rc at=$(date -Is) body=farm-body.sh" > "$B/FAILED"; fi
-python3 "$B/stage_template.py" check-identity --folder "$B" >>"$S" 2>&1 || true
+''' + _terminal_guard_bash() + '''
 echo "$rc" > "$B/.DONE.tmp.$$" && mv "$B/.DONE.tmp.$$" "$B/DONE"
 say "terminal rc=$rc done=$(cat "$B/DONE")"
 exit "$rc"
@@ -211,6 +241,15 @@ exit "$rc"
 
 def controls_bash(run: Path) -> str:
     return _prologue(run, need_tree=True) + '''
+# Controls reuse a finished tree. Without DONE the folder is staged,
+# live, or crashed, and finishing here would remove its keep while
+# the trap armed no reaper at all.
+if [ ! -f "$B/DONE" ]; then
+  say "controls refused: $B has no DONE, so the run hasn't finished (staged, live, or crashed); classify it or run a fresh farm, because controls can't rearm a reaper for a folder that isn't terminal"
+  exit 2
+fi
+cp "$B/DONE" "$A/DONE.controls.$$"
+case "${FARM_KEEP_TREE:-}" in ""|0) ;; *) touch "$B/KEEP-TREE"; rm -f "$B/CONTROLS-EXPECTED"; say "FARM_KEEP_TREE set; bare KEEP-TREE stamped for the operator, so these controls won't remove it or leave the folder without a marker";; esac
 # A control protects itself even when nobody planned it; a bare
 # KEEP-TREE without CONTROLS-EXPECTED is an operator's and stays.
 if [ ! -e "$B/KEEP-TREE" ]; then touch "$B/KEEP-TREE" "$B/CONTROLS-EXPECTED"; fi
@@ -218,7 +257,11 @@ rm -f "$B/CONTROLS-DONE" "$B/FAILED-CONTROLS"
 ''' + _run_body_bash("controls-body.sh") + '''
 if [ "$rc" != 0 ]; then echo "rc=$rc at=$(date -Is) body=controls-body.sh" > "$B/FAILED-CONTROLS"; fi
 echo "$rc" > "$B/.CONTROLS-DONE.tmp.$$" && mv "$B/.CONTROLS-DONE.tmp.$$" "$B/CONTROLS-DONE"
-python3 "$B/stage_template.py" check-identity --folder "$B" >>"$S" 2>&1 || true
+# The wrapper owns DONE through the body: a body that deletes or
+# rewrites it can't turn the trap off or restate the run's code.
+if ! cmp -s "$A/DONE.controls.$$" "$B/DONE"; then cp "$A/DONE.controls.$$" "$B/DONE"; say "DONE restored: the controls body moved it, and the wrapper owns the terminal marker"; fi
+rm -f "$A/DONE.controls.$$"
+''' + _terminal_guard_bash() + '''
 if [ -e "$B/CONTROLS-EXPECTED" ] && [ ! -e "$B/UNIDENTIFIED" ]; then rm -f "$B/CONTROLS-EXPECTED" "$B/KEEP-TREE"; fi
 say "controls terminal rc=$rc"
 exit "$rc"
@@ -230,6 +273,28 @@ def _write(path: Path, text: str) -> None:
     path.chmod(0o755)
 
 
+def _carries_reaper_detach(text: str) -> bool:
+    """Does a command arm the reaper itself, rather than merely name it?
+
+    ``--detach`` alone isn't the terminal path: farm bodies make their
+    base controls with ``git worktree add --detach`` and move a tree
+    with ``git checkout --detach``, so banning the flag refused the
+    ordinary body. Line continuations join first, comment lines don't
+    count, and each command on a line is judged on its own. This is a
+    cooperative rail against a copied trap, not a sandbox, so a body
+    that hides the script behind a variable isn't what it pretends to
+    catch.
+    """
+    for line in text.replace("\\\n", " ").splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for command in re.split(r";|&&|\|\||\|", line):
+            _before, found, rest = command.partition("farm_reaper.py")
+            if found and re.search(r"--detach(?:\s|=|$)", rest):
+                return True
+    return False
+
+
 def _body(source: Path) -> str:
     text = source.read_text()
     if REASSIGNS_B.search(text):
@@ -237,11 +302,13 @@ def _body(source: Path) -> str:
             f"{source} assigns B= itself; the wrapper exports B, A and S, "
             "and a body that repoints them can walk away from the folder "
             "the trap will judge at exit. Delete that line and stamp again.")
-    if re.search(r"(?m)^\s*trap .*EXIT", text) or "--detach" in text:
+    if re.search(r"(?m)^\s*trap .*EXIT", text) \
+            or _carries_reaper_detach(text):
         raise SystemExit(
             f"{source} carries its own exit trap or reaper detach; the "
             "wrapper owns the terminal path now, and two owners are how "
-            "one of them gets edited away.")
+            "one of them gets edited away. A git --detach is work and "
+            "stays welcome; only farm_reaper.py --detach is refused.")
     return text
 
 

@@ -88,8 +88,16 @@ or setting ``FARM_KEEP_TREE=1`` for the runner, keeps a tree whole for a
 planned control or an inspection. A crash before ``DONE`` also keeps
 everything, since that folder is the diagnosis. The detached reaper
 gives up after a bounded wait and says so in its journal, and the next
-manual sweep finds the folder again. Nothing here touches the standing
-farmd worker, whose own retention already prunes its finished attempts.
+manual sweep finds the folder again. Arming can't fail silently
+either, even though the trap ends in ``|| true``. A reap unit that's
+still loaded may be a waiter that saw ``KEEP-TREE`` and is on its way
+out, or one that's still polling because short controls came and went
+between polls, so ``--detach`` retries while a collected unit clears
+and then asks systemd whether a live waiter for this folder remains.
+When neither answer arms anybody, ``REAPER-FAILED`` in the folder
+names the reason, because a journal nobody can read isn't a record.
+Nothing here touches the standing farmd worker, whose own retention
+already prunes its finished attempts.
 
 Dry run by default. ``--apply`` deletes, ``--only NAME ...`` restricts
 the run to named folders and exits 2 when any of them is kept, while a
@@ -119,7 +127,7 @@ DISPOSABLE = ("tree", "tree.tar.gz")
 # What the reaper itself writes. Its own output can't make a harvest look
 # stale, and writing it can't count as the folder moving under the reap.
 GENERATED = {"PRESERVED.sha256", "RETENTION.txt", "reap-tree-dirty.diff",
-             "reap-head.bundle", "reap-submodule-bundles"}
+             "reap-head.bundle", "reap-submodule-bundles", "REAPER-FAILED"}
 RUNNING = {"running", "activating", "deactivating", "reloading",
            "start-pre", "start-post", "mounted"}
 NAME = re.compile(r"farm-[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -902,6 +910,51 @@ def wait_terminal(d: Path, grace: float, bound: float,
         time.sleep(min(poll, max(0.05, bound - (time.monotonic() - start))))
 
 
+def _unit_is_waiter(unit: str, name: str) -> bool:
+    """Is this loaded unit a live waiter for this folder?
+
+    A name alone doesn't prove it. The unit has to be up, and its
+    command has to be this script waiting on this folder, before a
+    collision counts as a reaper already armed.
+    """
+    r = run("systemctl", "--user", "show", unit,
+            "--property=LoadState,ActiveState,SubState,ExecStart")
+    if r.returncode != 0:
+        return False
+    props: dict[str, str] = {}
+    for line in r.stdout.splitlines():
+        key, found, value = line.partition("=")
+        if found:
+            props[key] = value
+    start = props.get("ExecStart", "")
+    return props.get("ActiveState") in ("active", "activating",
+                                        "reloading") \
+        and "farm_reaper.py" in start \
+        and re.search(r"--only " + re.escape(name) +
+                      r"(?![A-Za-z0-9._-])", start) is not None
+
+
+def _arming_failed(name: str, root: Path, why: str) -> None:
+    """Leave the reason in the folder, not only on a swallowed stderr."""
+    text = (f"no reaper is armed for {name} at "
+            f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')}: {why}\n"
+            "the tree stays whole until a manual sweep or another "
+            "script exit arms one\n")
+    try:
+        if (root / name).is_dir():
+            (root / name / "REAPER-FAILED").write_text(text)
+    except OSError as e:
+        text += f"(REAPER-FAILED couldn't be written either: {e})\n"
+    print("farm-reaper: " + text.strip())
+
+
+def _clear_arming_failed(name: str, root: Path) -> None:
+    try:
+        (root / name / "REAPER-FAILED").unlink()
+    except OSError:
+        pass
+
+
 def detach(name: str, root: Path, grace: float) -> int:
     if os.environ.get("FARM_KEEP_TREE", "") not in ("", "0"):
         print(f"farm-reaper: FARM_KEEP_TREE set; not arming a reaper for {name}")
@@ -911,9 +964,38 @@ def detach(name: str, root: Path, grace: float) -> int:
            str(Path(__file__).resolve()), "--apply", "--root", str(root),
            "--grace-seconds", str(grace),
            "--wait-terminal", str(grace + 6 * 3600), "--only", name]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    print((r.stdout + r.stderr).strip())
-    return r.returncode
+    # Controls rearm into a unit that's often still loaded, and the
+    # two ways that happens need opposite answers. A waiter that saw
+    # the controls' KEEP-TREE ended its wait and is being collected,
+    # so a plain collision followed by || true left nobody behind.
+    # Short controls that came and went between polls leave the same
+    # waiter still polling, and that waiter will see the fresh
+    # receipts at its next poll. Retrying separates them: a collected
+    # unit clears in well under this window, while a live one is
+    # still there to be asked about afterwards.
+    r = run(*cmd)
+    why = (r.stdout + r.stderr).strip()
+    for delay in (0.1, 0.3, 0.7, 1.5):
+        if r.returncode == 0 or "already" not in why:
+            break
+        time.sleep(delay)
+        r = run(*cmd)
+        why = (r.stdout + r.stderr).strip()
+    if r.returncode == 0:
+        _clear_arming_failed(name, root)
+        if why:
+            print(why)
+        return 0
+    unit = f"reap-{name}.service"
+    if "already" in why and _unit_is_waiter(unit, name):
+        _clear_arming_failed(name, root)
+        print(f"farm-reaper: {unit} is already armed and still "
+              f"waiting on {name}; its next poll sees the fresh "
+              "receipts, so no second waiter is needed")
+        return 0
+    _arming_failed(name, root,
+                   why or f"systemd-run failed rc={r.returncode}")
+    return r.returncode or 2
 
 
 def main(argv: list[str] | None = None) -> int:

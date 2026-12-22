@@ -65,7 +65,10 @@ python3 scripts/disposable-farm/stage_template.py stamp \
 
 The lane's body supplies only the work, with `B`, `A` and `S` exported
 by the wrapper, and the template refuses a body that reassigns `B` or
-carries its own exit trap. Both wrappers carry the proven line
+carries its own exit trap or `farm_reaper.py --detach`. A git
+`--detach` is work rather than a second owner of the terminal path, so
+the base controls a body makes with `git worktree add --detach` stamp
+and run as they are. Both wrappers carry the proven line
 verbatim, immediately after `B=`, `--root "$(dirname "$B")"` and no
 grace override included, and the wrapper refuses to start the body
 when the reaper, the harvest or the identity isn't there, since a
@@ -73,22 +76,29 @@ missing reaper would fail silently into the trap's `|| true`. It also
 owns `DONE`, recording the body's real exit code with the signal
 included, so a failure stays terminal.
 
-The detached reaper waits out a grace hour measured from the newest
-receipt, and a rerun's fresh markers earn another hour.
-`--controls expected` stamps `KEEP-TREE` with `CONTROLS-EXPECTED`,
-which the controls wrapper removes when it finishes, so controls may
-arrive long after the grace hour; their own trap then arms the reaper
-again, and the harvest carries their receipts. A bare `KEEP-TREE`, or
-`FARM_KEEP_TREE=1` on the runner, is an operator's and no wrapper
-removes it. A tree that doesn't hold the stamped commit gets
-`UNIDENTIFIED` and `KEEP-TREE` before the wrapper exits, so the trap
-turns away from it. A crash before `DONE` runs no trap, and nobody
-should pretend otherwise: the runner writes `STARTED` before the body, so
-`stage_template.py classify` writes `CRASHED` once nothing live names
-a folder that did start, while a merely staged folder stays staged,
-and the sweep remains the backstop. A rerun clears the last run's
-`DONE` at start for a related reason, since an in-flight reaper
-shouldn't judge it by stale markers.
+The detached reaper waits out a grace hour measured from the newest receipt,
+and a rerun's fresh markers earn another hour. `--controls expected` stamps
+`KEEP-TREE` with `CONTROLS-EXPECTED`, which the controls wrapper removes
+when it finishes, so controls may arrive long after the grace hour; their
+own trap then arms the reaper again, and the harvest carries their receipts.
+That rearm doesn't get to fail quietly. Controls refuse a folder without
+`DONE`, since it hasn't finished, and the wrapper restores `DONE` if their
+body moves it and rechecks the shipped files before it exits. The first
+waiter may also still be loaded when controls finish, either on its way out
+because `KEEP-TREE` ended its wait or still polling because short controls
+came and went between polls, so `--detach` retries while a collected unit
+clears, asks systemd whether a live waiter remains, and writes
+`REAPER-FAILED` into the folder when neither answer arms anybody. A bare
+`KEEP-TREE`, or `FARM_KEEP_TREE=1` on either wrapper, is an operator's and
+no wrapper removes it. A tree that doesn't hold the stamped commit gets
+`UNIDENTIFIED` and `KEEP-TREE` before the wrapper exits, so the trap turns
+away from it. A crash before `DONE` runs no trap, and nobody should pretend
+otherwise: the runner writes `STARTED` before the body, so
+`stage_template.py classify` writes `CRASHED` once nothing live names a
+folder that did start, while a merely staged folder stays staged, and the
+sweep remains the backstop. A rerun clears the last run's `DONE` at start
+for a related reason, since an in-flight reaper shouldn't judge it by stale
+markers.
 
 Before anything goes, the folder's own harvest runs again — an existing
 tarball may describe an earlier run, so the script has to rewrite it, and

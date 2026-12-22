@@ -973,3 +973,208 @@ def test_the_wrappers_run_the_terminal_path_they_claim(
     assert not (d / "FAILED-CONTROLS").exists()
     assert (d / "KEEP-TREE").exists()
     assert len((d / "armed.log").read_text().splitlines()) == 2
+
+
+def stub_systemd(tmp_path: Path, tag: str) -> tuple[Path, dict[str, str]]:
+    """A recording user bus on PATH, so wrappers arm the real reaper.
+
+    ``systemd-run`` refuses a unit that's already loaded, exactly as
+    systemd does, and ``systemctl show`` answers from the same state.
+    A ``bus-down`` file makes every launch fail, and an ``exiting``
+    file makes the first collision clear the unit, as collecting a
+    waiter that saw ``KEEP-TREE`` and gave up does.
+    """
+    state = tmp_path / f"systemd-{tag}"
+    (state / "bin").mkdir(parents=True)
+    run = state / "bin" / "systemd-run"
+    run.write_text(
+        f"#!{sys.executable}\n"
+        "import json, pathlib, sys\n"
+        "S = pathlib.Path(__file__).parent.parent\n"
+        "args = sys.argv[1:]\n"
+        "with (S / 'calls.log').open('a') as f:\n"
+        "    f.write(json.dumps(args) + '\\n')\n"
+        "if (S / 'bus-down').exists():\n"
+        "    print('Failed to connect to bus: No such file or directory',\n"
+        "          file=sys.stderr); raise SystemExit(1)\n"
+        "unit = next(a.split('=', 1)[1] for a in args\n"
+        "            if a.startswith('--unit='))\n"
+        "f = S / f'{unit}.service'\n"
+        "if f.exists():\n"
+        "    if (S / 'exiting').exists():\n"
+        "        (S / 'exiting').unlink(); f.unlink()\n"
+        "    print(f'Failed to start transient service unit: Unit '\n"
+        "          f'{unit}.service was already loaded.', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "f.write_text(' '.join(args))\n"
+        "print(f'Running as unit: {unit}.service')\n")
+    show = state / "bin" / "systemctl"
+    show.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "S = pathlib.Path(__file__).parent.parent\n"
+        "unit = sys.argv[3] if len(sys.argv) > 3 else ''\n"
+        "f = S / unit\n"
+        "if f.exists():\n"
+        "    print('LoadState=loaded\\nActiveState=active\\n'\n"
+        "          'SubState=running')\n"
+        "    print('ExecStart={ argv[]=' + f.read_text() + ' ; }')\n"
+        "else:\n"
+        "    print('LoadState=not-found\\nActiveState=inactive\\n'\n"
+        "          'SubState=dead\\nExecStart=')\n")
+    run.chmod(0o755)
+    show.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "FARM_KEEP_TREE"}
+    env["PATH"] = f"{state / 'bin'}:{env['PATH']}"
+    return state, env
+
+
+def run_wrapper(d: Path, script: str,
+                env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["bash", str(d / script)], env=env,
+                          capture_output=True, text=True)
+
+
+def test_controls_cannot_lose_done_or_the_reaper_silently(
+        st: ModuleType, tmp_path: Path) -> None:
+    # Controls before DONE aren't late controls: the folder is staged,
+    # live, or crashed, and the trap would arm nothing while the
+    # wrapper removed the keep that protected the tree.
+    d = stamped(st, tmp_path, "farm-n-1", done=None, controls="expected")
+    state, env = stub_systemd(tmp_path, "n")
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert not (d / "logs" / "control.log").exists()  # the body never ran
+    assert (d / "KEEP-TREE").exists()
+    assert (d / "CONTROLS-EXPECTED").exists()
+    assert "DONE" in (d / "summary.txt").read_text()
+    assert not (state / "calls.log").exists()
+
+    # The wrapper owns DONE through the body too. A body that deletes
+    # or rewrites it can't turn the exit trap off, or claim a code
+    # the run didn't finish with.
+    d = stamped(st, tmp_path, "farm-d-2", done="3\n", controls="expected")
+    state, env = stub_systemd(tmp_path, "d")
+    (d / "controls-body.sh").write_text(
+        'rm "$B/DONE"; echo control > "$B/logs/control.log"\n')
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "DONE").read_text() == "3\n"
+    assert not (d / "KEEP-TREE").exists()
+    assert (state / f"reap-{d.name}.service").exists()
+
+    # A body that removes a shipped file gets the same named keep a
+    # missing file gets at preflight, instead of a silent || true.
+    d = stamped(st, tmp_path, "farm-m-3", controls="expected")
+    state, env = stub_systemd(tmp_path, "m")
+    (d / "controls-body.sh").write_text('rm "$B/farm_reaper.py"\n')
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "KEEP-TREE").exists() and (d / "UNIDENTIFIED").exists()
+    assert "farm_reaper.py is missing" in (d / "summary.txt").read_text()
+    assert not (state / f"reap-{d.name}.service").exists()
+
+
+def test_controls_rearm_through_a_loaded_reap_unit(
+        st: ModuleType, tmp_path: Path) -> None:
+    # The first waiter is often still loaded when controls finish.
+    # It may be on its way out, because the controls' KEEP-TREE ended
+    # its wait, or it may still be polling, because short controls
+    # came and went between polls. A collision alone can't tell those
+    # apart, and the trap's || true used to hide either answer.
+    for tag, seed in (("x", "exiting"), ("l", "live")):
+        d = stamped(st, tmp_path, f"farm-{tag}-4", controls="expected")
+        state, env = stub_systemd(tmp_path, tag)
+        unit = state / f"reap-{d.name}.service"
+        old = (f"python3 {d}/farm_reaper.py --apply --root {tmp_path} "
+               f"--only {d.name}")
+        unit.write_text(old)
+        if seed == "exiting":
+            (state / "exiting").touch()
+        r = run_wrapper(d, "run-controls.sh", env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert not (d / "KEEP-TREE").exists()
+        assert not (d / "REAPER-FAILED").exists()
+        calls = (state / "calls.log").read_text().splitlines()
+        if seed == "exiting":
+            # A fresh waiter, not the collected one's leftover record.
+            assert len(calls) >= 2
+            assert "--wait-terminal" in unit.read_text()
+            assert unit.read_text() != old
+        else:
+            # The live waiter still owns the folder, and said so.
+            assert unit.read_text() == old
+            assert "already" in r.stdout
+
+    # An arming that can't happen at all leaves its reason in the
+    # folder, where a sweep or a person finds it, not only in a
+    # journal this host may not let anyone read.
+    d = stamped(st, tmp_path, "farm-b-5", controls="expected")
+    state, env = stub_systemd(tmp_path, "b")
+    (state / "bus-down").touch()
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr  # the body's code
+    failed = (d / "REAPER-FAILED").read_text()
+    assert "no reaper is armed" in failed and "bus" in failed
+    assert (d / "tree").is_dir() and not (d / "KEEP-TREE").exists()
+
+    # FARM_KEEP_TREE on the controls is an operator's keep, as it is
+    # on the runner. It used to remove the pair and then persuade
+    # --detach to arm nobody, leaving neither marker nor reaper.
+    d = stamped(st, tmp_path, "farm-k-6", controls="expected")
+    state, env = stub_systemd(tmp_path, "k")
+    r = run_wrapper(d, "run-controls.sh", {**env, "FARM_KEEP_TREE": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "KEEP-TREE").exists()
+    assert not (d / "CONTROLS-EXPECTED").exists()
+    assert "FARM_KEEP_TREE" in (d / "summary.txt").read_text()
+    assert not (state / f"reap-{d.name}.service").exists()
+
+
+def test_git_detach_is_work_and_not_a_second_reaper(
+        st: ModuleType, tmp_path: Path) -> None:
+    # Farm bodies make base controls with git worktree add --detach,
+    # so banning the flag itself refused the ordinary body. Only the
+    # reaper's own detach is a second owner of the terminal path.
+    body = tmp_path / "forms.sh"
+    for text in ('git worktree add --detach "$B/base-tree" "$BASE"\n',
+                 'git -C "$B/tree" checkout --detach "$BASE"\n',
+                 'git -C "$B/tree" switch --detach HEAD~1\n',
+                 'git -C "$B/tree" worktree add \\\n  --detach x HEAD\n',
+                 '# the wrapper runs farm_reaper.py --detach itself\n',
+                 'podman run --detach image\n'):
+        body.write_text(text)
+        assert st._body(body) == text
+    for text in ('python3 "$B/farm_reaper.py" --detach x\n',
+                 'python3 "$B/farm_reaper.py" --root "$R" \\\n'
+                 '  --detach "$(basename "$B")"\n',
+                 '"$B/farm_reaper.py" --detach=x\n',
+                 'git worktree add --detach x HEAD; '
+                 'python3 farm_reaper.py --detach y\n'):
+        body.write_text(text)
+        with pytest.raises(SystemExit, match="exit trap"):
+            st._body(body)
+
+    # And through the wrappers themselves, because a body that stamps
+    # still has to run and leave a waiter behind.
+    d = folder(tmp_path, "farm-g-7", done=False)
+    head = subprocess.run(["git", "-C", str(d / "tree"), "rev-parse", "HEAD"],
+                          capture_output=True, text=True,
+                          check=True).stdout.strip()
+    main = tmp_path / "git-body.sh"
+    main.write_text('git -C "$B/tree" worktree add --detach '
+                    '"$B/base-tree" HEAD\n')
+    ctl = tmp_path / "git-controls.sh"
+    ctl.write_text('git -C "$B/tree" checkout --detach HEAD\n'
+                   'echo control > "$B/logs/control.log"\n')
+    st.stamp(d, d, head, main, ctl, controls="expected")
+    state, env = stub_systemd(tmp_path, "g")
+    r = run_wrapper(d, "run-farm.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "base-tree" / "big.bin").is_file()
+    (state / f"reap-{d.name}.service").unlink()  # its wait saw KEEP-TREE
+    r = run_wrapper(d, "run-controls.sh", env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (d / "logs" / "control.log").is_file()
+    assert not (d / "KEEP-TREE").exists()
+    assert (state / f"reap-{d.name}.service").exists()
