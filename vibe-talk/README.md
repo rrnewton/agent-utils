@@ -9237,8 +9237,13 @@ come back beside Transcripts and the chord writes in their reply, while narrowed
 at Transcripts' foot, because a pending reply reopens only on a list in sight that draws its message. Escape
 from that empty foot box closes Transcripts and gives the reply the cards back where they draw it; with
 **Main channel** off they don't, so it goes on waiting rather than reopening in Main behind the thread
-list, and turning Main channel on or bringing two columns back is what restores it. Words in the foot box
-keep the box, so a reply behind them waits for a later redraw instead. The chord is
+list, and turning Main channel on or bringing two columns back is what restores it. Only an empty
+channel or side box the reply will really hide lets go of the keys, so a reply with nowhere in sight to go
+doesn't blur a box still in sight, and Discuss's follow-up keeps them either way. Words still holding the
+keys keep their box, while a box the reader already left doesn't: the first Escape leaves it for the list
+and the second returns the reply over its kept draft. Every layout that settles asks once, so Escape to
+Main gives a waiting reply back at once rather than leaving it for a poll, while Voice, Documents and
+Ctrl+1 to Ctrl+3 put it down for good. The chord is
 heard at the window before any element's own listener, as the search's is, so where dispatch hears it no listener on the page
 can keep it from a box that waits or let the browser's Save page open; the glossary and composition stand-down above comes first. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the

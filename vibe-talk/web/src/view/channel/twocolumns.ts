@@ -147,7 +147,7 @@ export interface TwoColumnsDependencies {
   putRepliesBack(): void;
   rememberChannelDraft(): void;
   rememberChannelContext(): void;
-  reopenPendingReply(): void;
+  reopenPendingReply(options?: { emptyBoxLetsGo?: boolean }): void;
   renderMainToggle(): void;
   renderOrderToggle(): void;
   placeMainCard(): void;
@@ -669,6 +669,15 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
       if (placed) layoutShown.holdLeftColumn({ left, placed, from: now });
     }
     if (handOff) handOff();
+    // `#3359` review: every other move asks too, once the layout has settled. Only two
+    // columns going away ran a hand-off, so Escape from the Main-off list to a Main
+    // drawing the message left the reply for a poll to revive unasked, and a window
+    // widened back did the same where no redraw happened to ask. This is a transition
+    // the reader made, so an empty channel or side box the reply will hide lets go of
+    // the keys, as it does when Transcripts closes; a poll still takes no box from
+    // under their hands. Explicit views clear the waiting reply before they get here
+    // (`chooseView`), so this never revives one the reader put down.
+    else deps.reopenPendingReply({ emptyBoxLetsGo: true });
   }
 
   /**
@@ -852,7 +861,14 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
     // kept as a draft, by any view but two columns, which keep the column it is in: the others take that
     // column away, or show the right one's cards. Not opened again by itself, as two columns going by the
     // layout button or a narrowed window open it (`leaveColumns`): the reader chose a view to read.
-    if (deps.replyState().docked && which !== "columns") deps.closeReply();
+    if (which !== "columns") {
+      // `#3359` review: a waiting reply is put down with the docked one. Ctrl+1 and
+      // Ctrl+2 from the Main-off list used to leave it pending in a view drawing its
+      // message, and the next poll reopened a reply this very rule says a chosen
+      // view doesn't open by itself.
+      deps.replyState().pending = null;
+      if (deps.replyState().docked) deps.closeReply();
+    }
     if (which === "threads") {
       setLayout("list");
       return;

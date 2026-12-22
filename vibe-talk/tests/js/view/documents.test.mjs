@@ -99,9 +99,9 @@ function selectorFixture(start = "voice", { shell = true } = {}) {
     stopDiscordPolling: () => entry.push("stop-poll"),
     showDocuments: async (key) => { entry.push(`docs=${key}`); },
     openTranscripts: () => { entry.push("open-transcripts"); current = "transcripts"; },
-    closeTranscripts: () => {
+    closeTranscripts: (askReply = true) => {
       if (current !== "transcripts") return;
-      entry.push("close-transcripts");
+      entry.push(askReply ? "close-transcripts" : "close-transcripts=put-down");
       current = "discord";
     },
     shellOffered: () => shellOffered,
@@ -190,8 +190,8 @@ test("documents selector: Transcripts enters through the channel pane, and every
   assert.deepEqual(fx.entry, ["settle", "open-transcripts"]);
   fx.entry.length = 0;
   selector.chooseMajorView("voice");
-  assert.deepEqual(fx.entry, ["settle", "close-transcripts", "show=voice", "stop-poll"],
-    "leaving for Voice left Transcripts up underneath");
+  assert.deepEqual(fx.entry, ["settle", "close-transcripts=put-down", "show=voice", "stop-poll"],
+    "leaving for Voice left Transcripts up underneath, or asked for a waiting reply on the way");
   selector.unmount();
 });
 

@@ -145,8 +145,29 @@ wasn't enough either, because with Main channel off they don't draw a
 lone Main message and a fallback reopened the reply in covered Main
 just the same. Escape from the empty box at Transcripts' foot closes
 the view in the order that gives the reply those cards where they draw
-it, while words in the box keep the box and Main off leaves the reply
-waiting for Main channel or two columns. A Settings label isn't a key
+it, and only an empty channel or side box the reply will really
+hide lets go of the keys: a reply with nowhere in sight to go doesn't
+blur a box still in sight, and Discuss's follow-up isn't a box it
+hides at all. Words still holding the keys keep the box — Ctrl+[
+from it leaves the reply waiting — while a box the reader already
+left doesn't, since the first Escape leaves it for the list and the
+second is an ordinary close, the words kept as its draft. Main off
+leaves the reply waiting for Main channel or two columns, and the
+reply's whole life answers the same way now. Every layout that
+settles asks once, so Escape from the Main-off list to a Main
+drawing the message gives it back at once rather than leaving it
+for a poll, while an explicit mode or non-columns view — Voice,
+Documents, Ctrl+1 to Ctrl+3, the picker — puts a waiting reply down
+with the docked one, whichever Main setting it waited under. A
+thread still asks, because `#410 inline-reply-editor` promises the
+reply again as soon as its message is drawn. Transcripts also keeps
+the left column's own place now: the view shares `#scroll-area` with
+the lists it covers and captured nothing, so a tall day's offset was
+simply what a label or Channel in the popup came back at. Opening
+captures the left list's anchor before anything hides it, and
+closing restores it once the lists are drawn again, before a
+returning reply or a label's filter reads where the reader is; the
+cards and the right column have scrollers of their own. A Settings label isn't a key
 to refuse at all, and it was a search opener the keyboard census
 couldn't see — the glass over Transcripts, which #3360
 transcripts-shared-controls owns, is another: the callback
@@ -268,12 +289,20 @@ toggle semantics were rewritten to the popup contract instead.
   nobody. Escape from that empty foot box gives the reply the cards
   where they draw it, Main channel off leaves it waiting rather than
   behind the list until Main channel or two columns return, and the
-  layout button's hand-off waits the same way. A Settings label jumps
+  layout button's hand-off waits the same way. A reply with nowhere
+  in sight to go doesn't take the keys out of a box in sight, Discuss's
+  empty follow-up keeps them either way, words holding the keys keep
+  their box while a box already left doesn't, Escape to Main gives a
+  waiting reply back at once, and Voice, Documents and Ctrl+1 to
+  Ctrl+3 put it down for good with Main on and off alike, no poll
+  reviving it. A Settings label jumps
   to the filtered channel from the Documents reader, Voice and
   Transcripts over the list — the cards in sight filtered too — with
   an entry read only where the channel actually enters, a tall channel
   already up keeping the reader's place whether they had left it or
-  not, and it stays in Settings over sign-in.
+  not, and a tall day scrolled in the shared scroller giving the left
+  column's anchor back to the label and to Channel in the popup alike,
+  and it stays in Settings over sign-in.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.
