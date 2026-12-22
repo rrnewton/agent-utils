@@ -74,7 +74,15 @@ standing. An open day is one level more, as each open document is, so Back,
 Escape and the place key find the index before they leave the view. Over
 the thread list the view covers the cards the way the list covers the
 channel, since the list otherwise kept the left column laid out behind it
-out of sight and the button named a view nobody could see. The button
+out of sight and the button named a view nobody could see. That cover
+holds for the keys too, through one check that separates the list's
+layout from the sight of it: drawing, history and Escape's way back keep
+the layout, while the panes, focus, scroll, writing and the cards' own
+keys ask whether the reader can see the list. Transcripts therefore has
+the channel's box at its foot whether Main channel is on or not, a poll
+or reopen on the right doesn't blank that column's thread, closing a day
+leaves the keys on the view in sight, and an invisible lit card takes no
+Escape. The button
 is one box in every mode on a phone too, with
 the bar's spacing paying for the longest word rather than the channel
 name, and a short window caps the popup and scrolls it instead of
@@ -109,7 +117,12 @@ toggle semantics were rewritten to the popup contract instead.
   window scrolls the panel, and Back over a thread closes the popup and
   then Transcripts before the thread. Back over the thread list finds
   the list still there, an open day goes back to its index first, and
-  Escape in the right column of two does that column's Back.
+  Escape in the right column of two does that column's Back. Over the
+  list, PgUp, Home and End move the day in both Main settings, the cards'
+  keys change nothing behind it, and Ctrl+S writes in the box in sight
+  with the day and the list both standing; a day closed by Back, Escape
+  or the place key leaves the focus on Transcripts, and a side poll or
+  reopen keeps `side-log` up.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

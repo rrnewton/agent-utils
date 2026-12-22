@@ -1146,7 +1146,7 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
   const chip = node("chip", { parentNode: nodes["side-tools"] });
   const leftChip = node("left-chip", { parentNode: nodes["scroll-tools"] });
   let gone = false;
-  const state = { screen: "main", view: "discord", reply: false, channel: true, threadList: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
+  const state = { screen: "main", view: "discord", reply: false, channel: true, threadList: false, transcripts: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
   const keys = createWriteKeys({
     byId: (id) => (state.side && id === "channel-compose-text" ? sideBox : nodes[id]),
     leftById: (id) => nodes[id],
@@ -1156,6 +1156,7 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
     replyOnScreen: () => state.reply,
     channelOnScreen: () => state.channel,
     threadListOnScreen: () => state.threadList,
+    threadListInSight: () => state.threadList && !state.transcripts,
     threadListBack: () => { log.push("thread list back"); state.threadList = false; },
     mainRowsOnScreen: () => state.mainRows,
     behindThreadList: () => state.behind,
@@ -1206,7 +1207,24 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
     state.mainRows = false;
     state.reply = true;
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus reply-text"], "the thread list with a reply open among its cards was left");
+    // `#3359`: the same list under Transcripts keeps its level whatever Main channel says, and
+    // the box the left column has back is where writing goes. A reply among the covered cards
+    // has nowhere in sight to write, so the key does nothing until the view goes.
     state.reply = false;
+    state.transcripts = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus channel-compose-text quietly"],
+      "Ctrl+S with Main off took the thread list down underneath Transcripts");
+    state.mainRows = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus channel-compose-text quietly"],
+      "Ctrl+S with Main on didn't write in the box in sight");
+    assert.equal(state.threadList, true, "the covered list lost its layout to a writing key");
+    state.mainRows = false;
+    state.reply = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false, "in main"],
+      "Ctrl+S focused a reply among covered cards, or took their list down");
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()), [false], "m focused the covered reply");
+    state.reply = false;
+    state.transcripts = false;
     state.threadList = false;
     globalThis.document.activeElement = nodes["channel-compose-text"];
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true], "Ctrl+S in a box on screen moved the focus");
@@ -1993,7 +2011,7 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
   const sideColumn = node("side-column", page);
   const ids = { "side-thread-card": header, transcript, "scroll-area": leftArea, "side-column": sideColumn };
   const state = { screen: "main", view: "discord", lost: false, last: channel, menu: false, moved: true, drawn: true, marks: new Map(), side: false,
-    inView: new Set(["1", "2", "s"]), drawnRow: null, visible: null, threadList: false, sideUp: true };
+    inView: new Set(["1", "2", "s"]), drawnRow: null, visible: null, threadList: false, transcripts: false, sideUp: true };
   const selection = createPointerSelection({
     inputKinds: {
       keys: () => log.push("keys"), mouse: () => log.push("mouse"), touch: () => log.push("touch"),
@@ -2032,6 +2050,7 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     rowTimeTabStop: (row, on) => log.push(`time ${row.id} ${on}`),
     visibleScroller: () => state.visible,
     threadListOnScreen: () => state.threadList,
+    threadListInSight: () => state.threadList && !state.transcripts,
     sideColumnUp: () => state.sideUp,
   });
   const run = (act) => { log.length = 0; const result = act(); return result === undefined ? [...log] : [result, ...log]; };
@@ -2153,6 +2172,19 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     state.threadList = true;
     assert.deepStrictEqual([selection.behindThreadList(box), selection.inColumnGone(box)], [true, false]);
     assert.deepStrictEqual(run(() => selection.settleFocus()), ["last channel", "draw", "focus channel-scroll quietly"], "a field behind the thread list kept the focus");
+    // `#3359`: Transcripts over that list brings the left column back, so its search field
+    // keeps the focus when a day closes, and an act naming the covered cards outright — a send
+    // card going — hands the keys to the list in sight instead.
+    state.transcripts = true;
+    globalThis.document.activeElement = box;
+    assert.deepStrictEqual([selection.behindThreadList(box), run(() => selection.settleFocus())], [false, []],
+      "the visible transcripts field lost the focus to covered cards");
+    state.visible = area;
+    state.last = side;
+    assert.deepStrictEqual(run(() => selection.focusList(side)), ["focus channel-scroll quietly"],
+      "covered cards took the focus, or became the pane in use");
+    assert.equal(state.last, side, "the covered pane's selection wasn't kept for the way back");
+    state.transcripts = false;
     state.threadList = false;
     const sideBox = node("side-box", sideColumn, { tagName: "TEXTAREA" });
     state.sideUp = false;
@@ -2203,7 +2235,7 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
   const screenEl = element("screen-settings");
   const [one, two, three, four] = channel.state.list.children;
   const [card, root, other] = side.state.list.children;
-  const state = { last: channel, threadList: false, sideUp: true, docked: false, screen: "main", lost: false };
+  const state = { last: channel, threadList: false, transcripts: false, sideUp: true, docked: false, screen: "main", lost: false };
   const selection = createKeySelection({
     keyPanes: () => [channel, side],
     channelPane: () => channel,
@@ -2211,7 +2243,9 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
     lastPane: () => state.last,
     takeLastPane: (pane) => { state.last = pane; log.push(`last ${pane.name}`); },
     threadListOnScreen: () => state.threadList,
+    threadListInSight: () => state.threadList && !state.transcripts,
     sideColumnUp: () => state.sideUp,
+    transcriptsOpen: () => state.transcripts,
     replyDocked: () => state.docked,
     replyPane: () => reply,
     screen: () => state.screen,
@@ -2239,9 +2273,31 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
     state.threadList = true;
     state.last = side;
     assert.equal(selection.paneFor(inChannel), side, "behind the thread list a key in the left column did not go to the pane used last");
+    // `#3359`: Transcripts over that list turns it round. The left scroller is in sight and
+    // offers the keys no list, while the cards take nothing however a key asks — from a card,
+    // from the body through the pane used last, or from a reply among them — so the scroll
+    // keys land on the view the reader is looking at.
+    state.transcripts = true;
+    const channelList = channel.state.list;
+    channel.state.list = null;
+    state.docked = true;
+    assert.deepStrictEqual(
+      [selection.paneFor(inChannel), selection.paneFor(root), selection.paneFor(page),
+        selection.paneFor(element("box", {}, { parentNode: compose })), selection.visibleScroller(page)],
+      [channel, channel, channel, channel, channel.scroller()],
+      "a key reached cards Transcripts covers, or the scroll keys didn't land on the view in sight");
+    state.docked = false;
+    // Two columns beside a day: the right column keeps a key from itself, while
+    // one from the body — where opening the day leaves the focus — is the day's.
+    state.threadList = false;
+    assert.deepStrictEqual([selection.paneFor(root), selection.paneFor(page)], [side, channel],
+      "PgUp from the body went to the thread beside the day, or the right column lost its own keys");
+    state.threadList = true;
+    channel.state.list = channelList;
+    state.transcripts = false;
     state.threadList = false;
     state.sideUp = false;
-    assert.equal(selection.paneFor(root), side, "with the right column gone, a key there was not handed to the pane used last");
+    assert.equal(selection.paneFor(root), channel, "with the right column gone, its pane took a key through the pane used last");
     side.state.list = null;
     assert.equal(selection.paneFor(root), channel, "with no list on the right, the key did not go to the first pane with one");
     side.state.list = listOf("side-list", [card, root, other], side.scroller());

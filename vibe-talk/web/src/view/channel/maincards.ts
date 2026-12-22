@@ -40,6 +40,8 @@ export interface MainCardsDependencies {
   storage(): MainCardsStorage;
   leftById(id: string): HTMLElement;
   threadListOnScreen(): boolean;
+  /** Whether the reader can see the thread list: Transcripts covers it whole (`#3359`). */
+  threadListInSight(): boolean;
   sideMode(): string;
   threadListShown(): boolean;
   forgetCards(): void;
@@ -102,7 +104,11 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
    */
   const mainRowsChoice = deps.makeMainChoice();
 
-  /** Whether Main's messages belong on screen among the cards: pressed, and the Threads view showing cards. */
+  /**
+   * Whether Main's messages belong among the cards: pressed, and the Threads view showing cards.
+   * The layout, not the sight of it, because this draws the cards: a live redraw while Transcripts
+   * covers them must draw the list the reader comes back to (`#3359`). Their keys ask the sight.
+   */
   const mainRowsOnScreen = (): boolean => mainRowsChoice.on() && deps.threadListOnScreen() && deps.sideMode() === "list";
 
   /** Main channel: offered over the Threads view's cards, as Unpack msgs is, and pressed as the reader left it. */
@@ -124,9 +130,9 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
     placeMainCard();
   }
 
-  /** a, over the Threads view: Main's messages among the cards, or the cards alone again. Elsewhere, nothing. */
+  /** a, over the Threads view in sight: Main's messages among the cards, or the cards alone again. Elsewhere, nothing. */
   function mainRowsFromKeyboard(): boolean {
-    if (!deps.threadListOnScreen() || deps.sideMode() !== "list") return false;
+    if (!deps.threadListInSight() || deps.sideMode() !== "list") return false;
     setMainRowsShown(!mainRowsChoice.on());
     deps.setStatus(mainRowsChoice.on() ? "The main channel's messages among the threads." : "The threads alone.");
     return true;
@@ -184,9 +190,9 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
   /** The next order after the one the cards are in. */
   const nextThreadOrder = (): string => threadOrderAfter(threadOrders.current());
 
-  /** d, over the Threads view: the cards in the next order. Elsewhere, nothing. */
+  /** d, over the Threads view in sight: the cards in the next order. Elsewhere, nothing. */
   function orderFromKeyboard(): boolean {
-    if (!deps.threadListOnScreen() || deps.sideMode() !== "list") return false;
+    if (!deps.threadListInSight() || deps.sideMode() !== "list") return false;
     setThreadOrder(nextThreadOrder());
     deps.setStatus(`Threads in order of ${(THREAD_ORDERS[threadOrders.current()] as { name: string }).name.toLowerCase()}.`);
     return true;
@@ -227,9 +233,16 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
   }
 
   /**
-   * The main channel's box as the last card of the list, while Main's messages are among the cards;
-   * back in its place under the left column's list otherwise. The box's draft and where it posts are the
-   * left column's, which is Main behind the list (`leftColumnToMain`).
+   * The main channel's box as the last card of the list, while Main's messages are among the cards
+   * in sight; back in its place under the left column's list otherwise. The box's draft and where it
+   * posts are the left column's, which is Main behind the list (`leftColumnToMain`).
+   *
+   * `#3359`: Transcripts over the list is the otherwise that matters here. Main's rows stay among
+   * the covered cards, since they're the list the reader comes back to, but the box and its receipts
+   * come back to the left column, so Transcripts has the channel's box at its foot whether Main
+   * channel is on or not and Ctrl+S has somewhere in sight to go. Opening and closing the view run
+   * this through `keepingCardPlace`, so a reader at the cards' foot isn't left above it by the box
+   * going and coming back.
    */
   function placeMainCard(): void {
     const box = deps.leftById("channel-composer");
@@ -237,7 +250,7 @@ export function createMainCards(deps: MainCardsDependencies): MainCards {
     // `#430 threads-main-own-sent`. And the outbox's receipts over it, as in Main: a send still on its
     // way, or one that failed, is shown where it was sent from, not in the list hidden behind the cards.
     const receipts = deps.leftById("outgoing-log");
-    const wanted = mainRowsOnScreen();
+    const wanted = mainRowsChoice.on() && deps.threadListInSight() && deps.sideMode() === "list";
     const there = box.parentNode === list;
     if (wanted && !there) list.append(receipts, box);
     else if (!wanted && there) {

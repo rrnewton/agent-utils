@@ -104,6 +104,8 @@ export interface TwoColumnsDependencies {
   inColumn<T>(column: unknown, act: () => T): T;
   screen(): string;
   view(): string;
+  /** Whether Transcripts stands over the channel (`#3359`), covering the thread list whole where that is the layout. */
+  transcriptsOpen(): boolean;
   threading(): boolean;
   selectedChannelId(): unknown;
   selection(): { view: string; threadId: string | null; thread: unknown; origin: string | null };
@@ -190,6 +192,8 @@ export interface TwoColumns {
   readonly layoutShown: LayoutShownLike;
   readonly sideColumnUp: () => boolean;
   threadListOnScreen(): boolean;
+  /** Whether the reader can see the thread list: on screen, and Transcripts not covering it (`#3359`). */
+  threadListInSight(): boolean;
   readonly sideThreads: Map<string, { id: string; summary: unknown }>;
   sideShowing(): boolean;
   readonly COLUMNS_TOO_NARROW: string;
@@ -310,6 +314,17 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
    * pane, its box included, is not covered there.
    */
   const threadListOnScreen = () => layoutShown.threadList() && deps.screen() === "main" && deps.view() === "discord";
+
+  /**
+   * Whether the reader can SEE the thread list (`#3359 vibe-talk-mode-popup`). Transcripts is a level
+   * over it and covers it whole, the cards staying laid out behind the view, so the list is still
+   * there — its history level, Escape's way back to it, and every pass that draws its cards keep
+   * `threadListOnScreen`, or a live redraw would draw them as two columns' cards and closing the
+   * view would find them wrong. What the reader reaches is another question: the panes the keys move
+   * through, the focus, the scroll keys, the message box and the cards' own keys all ask this, so
+   * none of them can act on cards nobody can see. On screen and not in sight is the covered list.
+   */
+  const threadListInSight = () => threadListOnScreen() && !deps.transcriptsOpen();
 
   /**
    * By channel, the thread the right column shows, as `{id, summary}`, for this session: two columns
@@ -1045,7 +1060,7 @@ export function createTwoColumns(deps: TwoColumnsDependencies): TwoColumns {
 
 
   return {
-    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, sideThreads, sideShowing,
+    layoutChoice, layoutShown, sideColumnUp, threadListOnScreen, threadListInSight, sideThreads, sideShowing,
     COLUMNS_TOO_NARROW, inThisColumn, columnSteps, eachColumn, inOtherColumn, followInOtherColumn,
     threadListOffered, columnsOffered, renderColumnToggle, sideHasBox, toggleHasBox, renderColumns,
     moveLayout, leftColumnPlace, keepLeftColumnPlace, sameLeftPlace, setLayout, noteListBefore,

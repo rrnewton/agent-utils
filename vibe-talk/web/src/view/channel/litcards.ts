@@ -42,6 +42,11 @@ export interface LitCardsDependencies {
   sideMode(): string;
   channelOnScreen(): boolean;
   sideColumnUp(): boolean;
+  /** Whether the thread list is the layout, and whether the reader can see it (Transcripts covers it, `#3359`). */
+  threadListOnScreen(): boolean;
+  threadListInSight(): boolean;
+  /** Whether Transcripts stands in the left column, hiding that column's lists (`#3359`). */
+  transcriptsOpen(): boolean;
   inMainColumn<T>(act: () => T): T;
   selectionView(): string;
   pinsOnly(): boolean;
@@ -301,13 +306,23 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
   }
 
   /**
-   * The thread cards on screen: the right column's while two columns show them, or the thread list does
-   * (`#281 view-keys`: the same cards, across the window), or the Threads list in one column. Null
-   * otherwise.
+   * The thread cards the reader can see: the right column's while two columns show them, or the
+   * thread list does (`#281 view-keys`: the same cards, across the window), or the Threads list in
+   * one column. Null otherwise.
+   *
+   * `#3359`: Transcripts covers the list layout whole and hides the left column's lists in one
+   * column, so neither set of cards is in sight while it stands there. Two columns are the other
+   * way round, since the view is on the left and the cards beside it are still the reader's.
+   * Without the distinction an invisible lit card took the first Escape, and the cards' search
+   * and receipts were offered for a list nobody was looking at.
    */
   function cardsOnScreen(): HTMLElement | null {
     if (!deps.channelOnScreen()) return null;
-    if (deps.sideColumnUp()) return deps.sideMode() === "list" ? deps.leftById("side-cards") : null;
+    if (deps.sideColumnUp()) {
+      if (deps.threadListOnScreen() && !deps.threadListInSight()) return null;
+      return deps.sideMode() === "list" ? deps.leftById("side-cards") : null;
+    }
+    if (deps.transcriptsOpen()) return null;
     return deps.inMainColumn(() => (deps.selectionView() === "threads" && !deps.pinsOnly() ? deps.leftById("thread-list") : null));
   }
 

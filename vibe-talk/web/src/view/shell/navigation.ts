@@ -430,6 +430,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   /** `#2270`: put the linked mark out, as Back restoring a spot that had none does (not the reader's dismissal). Optional for doubles. */
   putOutLinkedMark?(): void;
   cardsCycle(): boolean;
+  /** Whether the reader can see the thread list: Transcripts covers it whole (`#3359`). */
+  threadListInSight(): boolean;
   rowShown(row: HTMLElement): boolean;
   visibleList(): HTMLElement;
   rowOnScreen(row: HTMLElement): boolean;
@@ -1118,7 +1120,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   function linkedRowShown(row: HTMLElement): boolean {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord" || !deps.rowShown(row)) return false;
     if (row.parentNode === deps.leftEl("side-cards")) {
-      if (!deps.cardsCycle()) return false;
+      // Laid out behind Transcripts is not in sight, however its box measures (`#3359`).
+      if (!deps.cardsCycle() || !deps.threadListInSight()) return false;
       const box = row.getBoundingClientRect();
       const area = deps.leftEl("side-scroll").getBoundingClientRect();
       return box.bottom > area.top && box.top < area.bottom;

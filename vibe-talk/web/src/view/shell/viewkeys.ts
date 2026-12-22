@@ -228,7 +228,9 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
   function filterFromKeyboard(which: string): boolean {
     // The bar and its Pinned filter are the left column's, whichever column the keys are in. `#229`.
     if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => filterFromKeyboard(which));
-    // Over the thread list on its own they would filter the column behind it. `#281 view-keys`.
+    // Over the thread list on its own they would filter the column behind it (`#281 view-keys`),
+    // and under Transcripts covering that list they would filter a column nobody can see either,
+    // so this gate keeps the layout rather than the sight of it (`#3359`).
     if (!deps.channelOnScreen() || deps.threadListOnScreen()) return false;
     if (!deps.searchOpen()) deps.setSearchOpen(true);
     if (which === "pinned") deps.setPinnedOnly(!deps.pinnedOnly());
