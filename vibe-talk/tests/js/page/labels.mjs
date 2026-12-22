@@ -7,7 +7,7 @@
 
 import assert from "node:assert/strict";
 
-import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, passTime, press, reReadChannel, rowMoreButton, showDiscord, signIn, test, threadData, unfiltered } from "./fixture.mjs";
+import { CSS_CODE, HTML_CODE, SCRIPT, backlog, channelReads, channelRow, chooseMode, focused, hold, message, nameTranscriptDay, newPage, openTranscriptDay, passTime, press, reReadChannel, rowMoreButton, showDiscord, signIn, test, threadData, unfiltered } from "./fixture.mjs";
 
 const labelItem = (li) => li.descendants().find((node) => node.className === "row-label-button");
 const chipTexts = (li) => li.descendants().filter((node) => node.hasClass && node.hasClass("label-chip")).map((node) => node.textContent);
@@ -360,6 +360,73 @@ test("`#3359 vibe-talk-mode-popup`: a Settings label jumps to the filtered chann
     assert.ok(Math.abs(anchor.getBoundingClientRect().top - anchorTop) <= 2,
       `${what}: the row under the reader's eye moved`);
     assert.equal(enters(), before, `${what}: the label re-read a channel whose poll never stopped`);
+  }
+
+  // A tall day scrolled away from where the channel stood (`#3359`
+  // review). Transcripts shares #scroll-area with the lists it covers,
+  // and closing it used to keep whatever offset the day left there —
+  // the label and Channel in the popup alike preserved the day, not
+  // the reader. The fixture tree nests the view in the scroller now,
+  // as the markup does, so the day really is tall in it. Every message
+  // carries the label, as above, so the filter can't explain a move;
+  // the channel was left and come back to first, so a stale place
+  // exists for a same-pane entry to act on as well.
+  for (const way of ["popup", "label"]) {
+    const what = `a tall day, left by ${way === "popup" ? "Channel in the popup" : "a Settings label"}`;
+    const page = newPage(new Map(), SCRIPT, (p) => p.enableHistory({}));
+    nameTranscriptDay(page);
+    page.transcriptChunks = Array.from({ length: 30 }, (_unused, i) => ({
+      id: `c${i}`, timestamp: "2026-11-15T12:00:00Z",
+      content: `chunk ${i} of a long day, with enough words in it to take a line or two`,
+      author: "coordx" }));
+    await signIn(page);
+    await showDiscord(page, Array.from({ length: 40 }, (_unused, i) =>
+      message({ id: String(i + 1), content: `note ${i}`, labels: ["kvm"] })));
+    const area = page.el("scroll-area");
+    area.scrollTop = 0;
+    await chooseMode(page, "voice");
+    await page.settle();
+    await chooseMode(page, "discord");
+    await page.settle();
+    await page.settle();
+    area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) / 2);
+    await page.settle();
+    const parked = area.scrollTop;
+    const anchor = page.el("discord-log").children.find((li) => li.getBoundingClientRect().bottom > area.getBoundingClientRect().top);
+    const anchorTop = anchor.getBoundingClientRect().top;
+    const enters = () => page.requests.filter((one) => one.includes("reason=enter")).length;
+    const before = enters();
+    await chooseMode(page, "transcripts");
+    await page.settle();
+    await openTranscriptDay(page);
+    assert.ok(area.scrollHeight > area.clientHeight * 2,
+      `${what}: the day does not overflow the scroller, so this proves nothing`);
+    // The day opens at its newest chunk; a page up is the reader's own
+    // scroll in the shared scroller, which is exactly the input a
+    // plain capture/restore mark would refuse to undo.
+    await press(page, area, "PageUp");
+    await page.settle();
+    assert.ok(Math.abs(area.scrollTop - parked) > 100,
+      `${what}: the day stands where the channel did (${area.scrollTop} vs ${parked}), so this proves nothing`);
+    if (way === "popup") {
+      await chooseMode(page, "discord");
+    } else {
+      await openSettings(page);
+      await labelButton(page).click();
+    }
+    await page.settle();
+    await page.settle();
+    if (way === "label") filtered(page, what);
+    else assert.equal(page.el("transcripts-view").hidden, true, `${what}: Transcripts still covers the channel`);
+    assert.ok(Math.abs(area.scrollTop - parked) <= 2,
+      `${what}: the reader came back at ${area.scrollTop}, the day's offset, not ${parked}`);
+    assert.ok(Math.abs(anchor.getBoundingClientRect().top - anchorTop) <= 2,
+      `${what}: the row under the reader's eye moved`);
+    assert.equal(enters(), before, `${what}: the channel was re-read, though its poll never stopped`);
+    // The deferred search pass the label defers holds the same place.
+    await passTime(page, 1000);
+    assert.ok(Math.abs(area.scrollTop - parked) <= 2,
+      `${what}: a later pass moved the reader from ${parked} to ${area.scrollTop}`);
   }
 
   // Transcripts over the thread list, the layout the view covers whole:
