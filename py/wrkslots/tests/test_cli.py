@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Sequence, cast
 
 import pytest
-from wrkslots import cli, imagecmd, sandbox, slotimage
+from wrkslots import cli, imagecmd, privexec, sandbox, slotimage
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -453,6 +453,19 @@ def _fake_systemd_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return log
 
 
+def _sudo_guard_refuses() -> bool:
+    """Whether the test-run guard (#2685 wrkslots-tests-reach-real-sudo) refuses sudo here.
+
+    Asking with ``record=False`` is the compliant probe: it writes no canary
+    entry. Inside an admitted gate, and with the owner's
+    ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in, the guard is off and every test
+    below runs the real probe and exec point against the fake tools, exactly
+    as it did before the guard existed.
+    """
+
+    return privexec.refusal(["sudo", "-n", "true"], "sandbox.check_sudo", record=False) is not None
+
+
 def _calls(log: Path) -> list[str]:
     return log.read_text().splitlines() if log.exists() else []
 
@@ -591,13 +604,25 @@ def test_a_passed_deadline_starts_nothing(tmp_path: Path, monkeypatch: pytest.Mo
         sandbox.place_only(
             _slot_view(tmp_path), _LIMITS, cgroup_file=cgroup, deadline_ns=time.monotonic_ns() - 1
         )
-    with pytest.raises(sandbox.SandboxError, match=r"the deadline passed before `sudo -n true`"):
-        sandbox.check_sudo(deadline_ns=time.monotonic_ns() - 1)
+    if not _sudo_guard_refuses():
+        # The guard asks before the deadline does, so a guarded run refuses
+        # this probe as privileged exec, not as late; test_privexec owns that
+        # refusal and its canary entry.
+        with pytest.raises(sandbox.SandboxError, match=r"the deadline passed before `sudo -n true`"):
+            sandbox.check_sudo(deadline_ns=time.monotonic_ns() - 1)
 
     assert _calls(log) == []
 
 
 def test_check_sudo_deadline_kills_a_hung_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    if _sudo_guard_refuses():
+        # The probe itself is under test here, hung fake sudo and all, so a
+        # recorder would prove nothing. Skip by name while the guard is on;
+        # the case still runs in a gate and with WRKSLOTS_ALLOW_ROOT_TESTS=1.
+        pytest.skip(
+            "the sudo probe itself is under test; the guard (#2685 "
+            "wrkslots-tests-reach-real-sudo) is on in this session"
+        )
     log = _fake_systemd_tools(tmp_path, monkeypatch)
     monkeypatch.setenv("FAKE_SLEEP", "30")
     started = time.monotonic()
@@ -827,6 +852,31 @@ def _in_scope_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
         raise _Execed(list(argv), spec)
 
     monkeypatch.setattr(os, "execvpe", execvpe)
+    if _sudo_guard_refuses():
+        # A fake sudo first on PATH no longer gets an entry past its two sudo
+        # sites, because the guard asks before either runs anything -- which
+        # left every entry that should succeed refusing at the probe instead.
+        # While the guard is on, record the probe in-process (in the same call
+        # log, so order assertions still judge it) and stop the root-helper
+        # exec at the catcher above. The deadline, the state preparation, the
+        # spec rebuild and write, and the helper argv all stay real, and
+        # test_privexec still proves both real sites refuse. A gate run takes
+        # neither stub, so it keeps the fake-sudo probe and the real exec point.
+        def check_sudo(*, deadline_ns: int | None = None) -> None:
+            sandbox._timeout(deadline_ns, "`sudo -n true`")
+            with log.open("a") as stream:
+                stream.write("sudo -n true\n")
+
+        def exec_root_helper(argv: Sequence[str], spec_file: str, environment: dict[str, str]) -> None:
+            descriptor = os.open(spec_file, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.dup2(descriptor, 0)
+            finally:
+                os.close(descriptor)
+            os.execvpe(argv[0], list(argv), dict(environment))
+
+        monkeypatch.setattr(sandbox, "check_sudo", check_sudo)
+        monkeypatch.setattr(sandbox, "_exec_root_helper", exec_root_helper)
     return home, target, cgroup, log
 
 
@@ -1578,14 +1628,16 @@ def test_entry_compares_the_masks_again_from_the_spec_it_writes(
 
     monkeypatch.setattr(sandbox, "path_aliases", aliases)
     # The sudo probe sits between the two mask comparisons, and the
-    # test-run guard (#2685) refuses it even with a fake sudo first on
-    # PATH, so record the probe in-process instead. That leaves the
-    # real state preparation and spec rebuild -- the steps the second
-    # comparison exists to judge -- in play, and runs no sudo at all.
-    probed: list[int | None] = []
+    # test-run guard (#2685 wrkslots-tests-reach-real-sudo) refuses it even
+    # with a fake sudo first on PATH, so record the probe in-process instead.
+    # That leaves the real state preparation and spec rebuild -- the steps the
+    # second comparison exists to judge -- in play, and runs no sudo at all.
+    # The alias count travels with it, because a bare probe count wouldn't
+    # notice the probe moving ahead of the first comparison.
+    probed: list[tuple[int | None, int]] = []
 
     def check_sudo(*, deadline_ns: int | None = None) -> None:
-        probed.append(deadline_ns)
+        probed.append((deadline_ns, len(calls)))
 
     monkeypatch.setattr(sandbox, "check_sudo", check_sudo)
     view = _slot_view(tmp_path)
@@ -1609,9 +1661,10 @@ def test_entry_compares_the_masks_again_from_the_spec_it_writes(
         )
     assert written == []
     assert len(calls) == 3
-    # One probe, after the first comparison passed: the refusal really
-    # came from judging the rebuilt spec, and sudo never ran.
-    assert probed == [None]
+    # One probe, after the print and the first comparison (two alias calls)
+    # and before the rebuild's third: the refusal really came from judging
+    # the rebuilt spec, and sudo never ran.
+    assert probed == [(None, 2)]
     assert not any(line.startswith("sudo") for line in _calls(log))
 
 
