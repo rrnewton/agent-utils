@@ -3291,30 +3291,161 @@ def _act_help_sections(driver: Driver) -> None:
     driver.settle(300)
 
 
+class ReplyRow(TypedDict):
+    id: str
+    height: float
+    top: float
+
+
+class ReplyRows(TypedDict):
+    client: float
+    most: float
+    rows: list[ReplyRow]
+
+
+def _reply_park_scroll(
+    mid: float, client: float, row_top: float, row_height: float, most: float
+) -> int | None:
+    """The scroll nearest the channel's middle that shows a row whole, or None.
+
+    A small margin keeps the row clear of the controls floating over the
+    list's edges where the band can afford it. None where the row is taller
+    than the band itself, since no parking place shows that row whole.
+    """
+    if row_height > client or most <= 0:
+        return None
+    for margin in (16.0, 0.0):
+        # Inside the scrollable range, and off both ends of it: a reader
+        # parked at the head or the foot isn't mid-list, and the round
+        # trip's own expectation says the parked position is past zero.
+        low = max(row_top + row_height + margin - client, 1.0)
+        high = min(row_top - margin, most - 1.0)
+        if low <= high:
+            return int(round(min(max(mid, low), high)))
+    return None
+
+
 def _act_reply_view(driver: Driver) -> None:
     _act_whole_channel(driver)
-    # Park in the middle of the channel, and record it. The round trip below is then a MEASURED
-    # claim about the reader's position rather than a hope: putting a reply in the list down moves
-    # nothing, which only a browser that lays the box out can say.
-    driver.js(
+    # The round trip below is a MEASURED claim about the reader's position
+    # rather than a hope: putting a reply in the list down moves nothing,
+    # which only a browser that lays the box out can say. It needs a row
+    # ALREADY on screen at a parked position, because Playwright scrolls an
+    # element into view before clicking it, so reaching for one further up
+    # would move the reader itself and this state would then be measuring
+    # the harness rather than the page. (It did, the first time.)
+    #
+    # The first row in a frame parked halfway down stopped guaranteeing a
+    # row this state can be a picture of. On a phone a folded row draws no
+    # Reply control, a row with replies gathers them under itself and the
+    # box stands under those instead, and a row too tall for the band the
+    # health marker leaves docks its box at the foot over its tail. That
+    # dock is the page working as drawn, and scene 19's subject rather
+    # than this one's. So the walk takes the plain, open rows shortest
+    # first, parks as near the middle as showing each one whole allows,
+    # and keeps the first whose box really stands in the stream directly
+    # under it, measured on the live page rather than priced here in
+    # pixels. A try that docks is put down empty before the next parking,
+    # so the round trip still starts where its recorded position says.
+    measured = cast(ReplyRows, driver.js(
         "(() => { const a = document.getElementById('scroll-area'); "
-        "a.scrollTop = Math.round((a.scrollHeight - a.clientHeight) * 0.5); "
-        "window.__parkedAt = a.scrollTop; return a.scrollTop; })()"
-    )
-    driver.settle(200)
-    # A row that is ALREADY on screen at the parked position. Playwright scrolls an element into
-    # view before clicking it, so reaching for one further up would move the reader itself and this
-    # state would then be measuring the harness rather than the page. (It did, the first time.)
-    driver.js(
-        "(() => { const a = document.getElementById('scroll-area').getBoundingClientRect(); "
-        "const li = [...document.querySelectorAll('#discord-log > li')].find((n) => { "
-        "const r = n.getBoundingClientRect(); return r.top >= a.top && r.bottom <= a.bottom; }); "
-        "if (!li) throw new Error('no channel row is fully on screen to reply to'); "
-        "li.id = 'reply-probe'; return li.id; })()"
-    )
-    driver.page.click("#reply-probe .reply-button")
-    driver.page.wait_for_function("() => window.__visible('column-reply')", timeout=5_000)
-    driver.settle(200)
+        "const band = a.getBoundingClientRect(); "
+        "const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]"
+        ".filter((n) => { const b = n.querySelector('.reply-button'); "
+        "return n.getAttribute('data-collapsed') !== 'true' && b "
+        "&& (b.textContent || '').trim() === 'Reply' "
+        "&& b.getBoundingClientRect().height > 0; })"
+        ".map((n) => { const r = n.getBoundingClientRect(); "
+        "return { id: n.getAttribute('data-id'), height: r.height, "
+        "top: r.top - band.top + a.scrollTop }; }); "
+        "return { client: a.clientHeight, most: a.scrollHeight - a.clientHeight, rows }; })()"
+    ))
+    rows = measured["rows"]
+    if not rows:
+        raise Unreachable(
+            "18-reply-view",
+            "the channel holds a plain, open row with a Reply control",
+            "no such row was drawn",
+        )
+    client = float(measured["client"])
+    most = float(measured["most"])
+    rows.sort(key=lambda row: (float(row["height"]), abs(float(row["top"]) - most / 2)))
+    standing = False
+    tried = 0
+    for row in rows:
+        parked = _reply_park_scroll(
+            most / 2, client, float(row["top"]), float(row["height"]), most
+        )
+        if parked is None:
+            continue
+        driver.js(
+            "(() => { const a = document.getElementById('scroll-area'); "
+            f"a.scrollTop = {parked}; return a.scrollTop; }})()"
+        )
+        driver.settle(200)
+        # Recorded after the settle, so a correction the page itself makes
+        # while the parked list comes to rest is part of the parked
+        # position rather than a move the reply gets blamed for. The row
+        # is checked again where the list actually came to rest: whole in
+        # the band, its Reply control the thing a press there would hit.
+        ready = driver.js(
+            "(() => { const a = document.getElementById('scroll-area'); "
+            "window.__parkedAt = a.scrollTop; const band = a.getBoundingClientRect(); "
+            "document.querySelectorAll('#reply-probe').forEach((n) => n.removeAttribute('id')); "
+            "const li = [...document.querySelectorAll('#discord-log > li[data-id]')]"
+            f".find((n) => n.getAttribute('data-id') === {json.dumps(str(row['id']))}); "
+            "if (!li) return false; const r = li.getBoundingClientRect(); "
+            "const b = li.querySelector('.reply-button'); "
+            "if (!b || r.top < band.top || r.bottom > band.bottom) return false; "
+            "const br = b.getBoundingClientRect(); "
+            "const hit = document.elementFromPoint((br.left + br.right) / 2, "
+            "(br.top + br.bottom) / 2); "
+            "if (br.width <= 0 || br.height <= 0 || br.top < band.top || br.bottom > band.bottom "
+            "|| !(hit === b || b.contains(hit))) return false; "
+            "li.id = 'reply-probe'; return true; })()"
+        )
+        if not ready:
+            continue
+        tried += 1
+        driver.page.click("#reply-probe .reply-button")
+        driver.page.wait_for_function("() => window.__visible('column-reply')", timeout=5_000)
+        driver.settle(200)
+        standing = bool(
+            driver.js(
+                "(() => { const a = document.getElementById('scroll-area')"
+                ".getBoundingClientRect(); "
+                "const probe = document.getElementById('reply-probe'); "
+                "const row = probe.getBoundingClientRect(); "
+                "const mount = document.getElementById('column-reply'); "
+                "const box = mount.getBoundingClientRect(); "
+                # Cancel and the reopening press have to land where they
+                # aim too: a row lifted to the head of the band can leave
+                # its Reply control under the glass floating there, and
+                # Playwright can't scroll its way out from under that.
+                "const pressable = (n) => { if (!n) return false; "
+                "const r = n.getBoundingClientRect(); "
+                "const hit = document.elementFromPoint((r.left + r.right) / 2, "
+                "(r.top + r.bottom) / 2); return r.width > 0 && r.height > 0 "
+                "&& (hit === n || n.contains(hit)); }; "
+                "return !mount.hasAttribute('data-foot-docked') "
+                "&& box.top - row.bottom >= -1 && box.top - row.bottom <= 9 "
+                "&& box.bottom <= a.bottom + 1 "
+                "&& pressable(document.getElementById('reply-cancel')) "
+                "&& pressable(probe.querySelector('.reply-button')); })()"
+            )
+        )
+        if standing:
+            break
+        driver.js("document.getElementById('reply-cancel')?.click()")
+        driver.page.wait_for_function("() => !window.__visible('column-reply')", timeout=5_000)
+        driver.settle(150)
+    if not standing:
+        raise Unreachable(
+            "18-reply-view",
+            "a row the reader can park on shows the reply box in the stream directly under it",
+            f"none of the {tried} plain rows tried did; every box docked at the foot "
+            "or stood somewhere else",
+        )
     # Where the list stands with the reply open: moved, on a short phone, as far as shows the box.
     driver.js(
         "(() => { window.__openedAt = document.getElementById('scroll-area').scrollTop; "
@@ -14994,6 +15125,7 @@ SELF_TEST_CHECKS = (
     "the suspended state is pinned to the ABSENCE of the failure banner",
     "the failed state is pinned to its presence, so silencing errors cannot pass",
     "the reply state is pinned to the scroll round trip, not to the form being on screen",
+    "the reply state parks a plain row whole near the middle, and refuses one it can't show",
     "the long-target state is pinned to the target really overflowing its own box",
     "the hover state is pinned to the rendered colour, not to the row being hovered",
     "the older-step state is pinned to the anchor holding, not to the list being longer",
@@ -15194,6 +15326,43 @@ def check_keyboard_controls() -> list[str]:
     return problems
 
 
+def check_reply_view_controls() -> list[str]:
+    """Scene 18 parks a plain row it can really answer in the stream.
+
+    The parking arithmetic is pure, so it can go red here: a row already
+    whole at the middle keeps that scroll, a row away from the middle
+    moves only as far as showing it whole takes, and a row taller than
+    the band, or one only whole at an end of the list, has no parking
+    place at all. The act's own conditions are pinned beside it, since
+    taking the first row in the frame again would restore exactly the
+    failure a phone's shorter band produced.
+    """
+    problems: list[str] = []
+    if _reply_park_scroll(1000, 400, 1100, 140, 2000) != 1000:
+        problems.append("a reply row whole at the channel's middle no longer parks there.")
+    if _reply_park_scroll(1000, 400, 1600, 140, 2000) != 1356:
+        problems.append("a reply row below the middle isn't parked as near it as showing it allows.")
+    if _reply_park_scroll(1000, 400, 200, 140, 2000) != 184:
+        problems.append("a reply row above the middle isn't parked as near it as showing it allows.")
+    if _reply_park_scroll(1000, 400, 1000, 401, 2000) is not None:
+        problems.append("a reply row taller than the band gets a parking place it can't be whole at.")
+    if _reply_park_scroll(1000, 400, 0, 140, 2000) is not None:
+        problems.append("a reply row only whole at the head parks a reader who isn't mid-list.")
+    if _reply_park_scroll(1000, 400, 2260, 140, 2000) is not None:
+        problems.append("a reply row only whole at the foot parks a reader who isn't mid-list.")
+    act = inspect.getsource(_act_reply_view)
+    for needed, why in (
+        ("data-collapsed", "it can take a folded row, which draws no Reply control on a phone"),
+        ("=== 'Reply'", "it can take a row whose gathered replies the box would stand under"),
+        ("elementFromPoint", "it can take a Reply control another control is floating over"),
+        ("data-foot-docked", "it no longer tells a box in the stream from one docked at the foot"),
+        ("__parkedAt = a.scrollTop", "the round trip isn't recorded where the list came to rest"),
+    ):
+        if needed not in act:
+            problems.append(f"scene 18 no longer checks {needed!r}, so {why}.")
+    return problems
+
+
 def run_self_test(tmp: Path) -> int:
     print("screenshots self-test — the controls only. No browser, no server, no vendor minutes.")
     print("")
@@ -15216,6 +15385,7 @@ def run_self_test(tmp: Path) -> int:
         + check_keyboard_controls()
         + check_failure_report_controls(tmp)
         + check_label_longpress_controls()
+        + check_reply_view_controls()
     )
     if problems:
         for problem in problems:
