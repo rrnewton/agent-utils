@@ -34,6 +34,14 @@ MSRV_SHARDS = (
                "gh-paced", "agent-usage", "agent-teams", "change-classifier",
                "local-ci-hub", "dirsize", "farmd")),
 )
+# A merge-queue donor refuses to start without the commit it was built
+# from (#3199 head-provenance-stamping), so the validation graph stamps
+# that suite's donor and test binaries between Cargo's build and the
+# first test. The MSRV lane ran bare `cargo test` instead, which left
+# every donor case waiting for a job the queue had already refused to
+# publish (50850395178). The runner stamps one package, so a shard
+# that ever held two of these has to refuse rather than pick one.
+MSRV_STAMP_PACKAGES = ("merge-queue",)
 
 
 def _strings(value: object) -> list[str]:
@@ -77,9 +85,28 @@ def decide(plan: dict[str, object]) -> dict[str, str]:
     known = {c for _, group in MSRV_SHARDS for c in group}
     if crates - known:
         raise SystemExit(f"ci_plan: ungrouped MSRV crates {sorted(crates - known)}")
-    shards = [{"name": name, "crates": " ".join(f"-p {c}" for c in group
-                                                 if full or c in crates)}
-              for name, group in MSRV_SHARDS if full or set(group) & crates]
+    if unknown_stamps := set(MSRV_STAMP_PACKAGES) - known:
+        # The tuple is the sole record of which suites spawn a donor
+        # that needs provenance, so a name no shard holds -- a typo,
+        # or a crate regrouped away -- refuses here rather than
+        # evaporating in the intersection below. decide, not
+        # check_partition, because only main calls the latter.
+        raise SystemExit(
+            f"ci_plan: MSRV stamp packages in no shard {sorted(unknown_stamps)}")
+    shards = []
+    for name, group in MSRV_SHARDS:
+        selected = [c for c in group if full or c in crates]
+        if not selected:
+            continue
+        # Derived from what this shard actually tests, never from its
+        # name, so regrouping a crate carries its stamp with it.
+        stamped = [c for c in selected if c in MSRV_STAMP_PACKAGES]
+        if len(stamped) > 1:
+            raise SystemExit(f"ci_plan: MSRV shard {name} needs stamps for "
+                             f"{sorted(stamped)}, and the runner stamps one package")
+        shards.append({"name": name,
+                       "crates": " ".join(f"-p {c}" for c in selected),
+                       "stamp": stamped[0] if stamped else ""})
     return {
         "browser": str(bool(needs.get("browser"))).lower(),
         # Crates or unnamed cargo work turn the lane on by themselves,

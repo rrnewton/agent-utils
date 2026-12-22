@@ -29,6 +29,18 @@ def _crates(plan: dict[str, str]) -> str:
     return " ".join(x["crates"] for x in json.loads(plan["msrv_shards"]))
 
 
+# The MSRV test step whole, because a substring survives the shapes
+# that matter here: the stamped branch quietly becoming the bare one,
+# a trailing `|| true`, or the bare shards losing --all-targets.
+MSRV_TEST_SCRIPT = (
+    'if [ -n "$STAMP_PACKAGE" ]; then\n'
+    '  python3 scripts/case_timings.py run-cargo --stamp-package "$STAMP_PACKAGE" -- '
+    'cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml\n'
+    'else\n'
+    '  cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml\n'
+    'fi\n')
+
+
 def test_a_step_group_is_not_a_package(monkeypatch: pytest.MonkeyPatch) -> None:
     slack = _decide(["rs/chat-subscription-slack/src/lib.rs"], monkeypatch)
     assert "chat-subscription-slack" in _crates(slack)
@@ -88,10 +100,20 @@ def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
     bad = tmp_path / "Cargo.toml"; bad.write_text(f"[workspace]\nmembers={members!r}\n".replace("'", '"'))
     with pytest.raises(SystemExit): ci_plan.check_partition(bad)
     farm = json.loads(_decide(["rs/farmd/src/lib.rs"], monkeypatch)["msrv_shards"])
-    assert farm == [{"name": "small", "crates": "-p farmd"}]
+    assert farm == [{"name": "small", "crates": "-p farmd", "stamp": ""}]
+    # The suite that spawns donors carries its stamp, alone or in a
+    # full plan, and no other shard does: a bare `cargo test` left
+    # every donor case in 50850395178 waiting for a job the unstamped
+    # queue had already refused to publish.
+    donor = json.loads(_decide(["rs/merge-queue/src/lib.rs"], monkeypatch)["msrv_shards"])
+    assert donor == [{"name": "merge-queue", "crates": "-p merge-queue",
+                      "stamp": "merge-queue"}]
     broad = json.loads(_decide(["rs/Cargo.toml"], monkeypatch)["msrv_shards"])
     assert len(broad) == 6
     assert sum(x["crates"].count("-p ") for x in broad) == 27
+    assert {x["name"]: x["stamp"] for x in broad} == {
+        "agentctl": "", "merge-queue": "merge-queue", "wrkslotsd": "",
+        "viz-planning": "", "dagrun": "", "small": ""}
     plan = {"needs": {"rs_workspace": True, "browser": False}, "phases": {"main": ["x"], "gate_exclusive": []},
             "groups": [], "graph": {"x": {"packages": ["new-crate"]}}}
     with pytest.raises(SystemExit): ci_plan.decide(plan)
@@ -104,13 +126,50 @@ def test_msrv_shards_partition_the_workspace(monkeypatch: pytest.MonkeyPatch,
     assert tests["strategy"]["matrix"]["include"] == "${{ fromJSON(needs.plan.outputs.msrv_shards) }}"
     for job in (check, tests):
         assert any(x.get("uses") == "dtolnay/rust-toolchain@1.85.0" for x in job["steps"])
-    assert any("cargo test --locked --no-fail-fast $CRATES --all-targets" in str(x.get("run","")) for x in tests["steps"])
     [reg] = [x for x in check["steps"] if "check_rust_packages" in str(x.get("run",""))]
     assert reg["if"] == "${{ !cancelled() }}"
     assert not any("check_rust_packages" in str(x.get("run","")) for x in tests["steps"])
     [step] = [x for x in tests["steps"] if "cargo test" in str(x.get("run",""))]
-    assert step["env"]["CRATES"] == "${{ matrix.crates }}"
+    assert step["run"] == MSRV_TEST_SCRIPT
+    assert step["env"] == {"CRATES": "${{ matrix.crates }}",
+                           "STAMP_PACKAGE": "${{ matrix.stamp }}"}
     assert any("cargo check --locked --workspace --all-targets" in str(x.get("run","")) for x in check["steps"])
+
+
+def test_a_shard_needing_two_stamps_refuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The runner stamps one package, so regrouping can't pick one quietly."""
+    monkeypatch.setattr(ci_plan, "MSRV_STAMP_PACKAGES", ("merge-queue", "farmd"))
+    monkeypatch.setattr(ci_plan, "MSRV_SHARDS",
+                        (("both", ("merge-queue", "farmd")),))
+    plan: dict[str, object] = {
+        "needs": {"rs_workspace": False, "browser": False}, "all_contract": True,
+        "phases": {"main": [], "gate_exclusive": []}, "groups": [], "graph": {}}
+    with pytest.raises(SystemExit, match="runner stamps one package"):
+        ci_plan.decide(plan)
+    # Selecting only one of them is still a shard the runner can stamp.
+    plan["all_contract"] = False
+    plan["phases"] = {"main": ["x"], "gate_exclusive": []}
+    plan["graph"] = {"x": {"packages": ["farmd"], "unnamed_crates": False}}
+    assert json.loads(ci_plan.decide(plan)["msrv_shards"]) == [
+        {"name": "both", "crates": "-p farmd", "stamp": "farmd"}]
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_a_stamp_package_in_no_shard_refuses(
+        monkeypatch: pytest.MonkeyPatch, full: bool) -> None:
+    """A typo here mustn't evaporate in the shard intersection.
+
+    The tuple is the sole record of which suites need provenance, and
+    decide has to be the one that refuses: only main calls
+    check_partition, and a scoped plan that selects nothing is still
+    a plan built on a broken record.
+    """
+    monkeypatch.setattr(ci_plan, "MSRV_STAMP_PACKAGES", ("merge-queu", "farmd"))
+    plan: dict[str, object] = {
+        "needs": {"rs_workspace": False, "browser": False}, "all_contract": full,
+        "phases": {"main": [], "gate_exclusive": []}, "groups": [], "graph": {}}
+    with pytest.raises(SystemExit, match=r"stamp packages in no shard \['merge-queu'\]"):
+        ci_plan.decide(plan)
 
 
 def test_no_crates_is_not_the_whole_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -245,7 +304,7 @@ def test_workflow_wiring_cannot_skip_lanes() -> None:
     run = next(s for s in steps if s.get("name") == "run the selected flattened validation graph")
     assert run["env"]["VALIDATE_ARGS"] == "${{ needs.plan.outputs.validate_args }}"
     assert run["run"] == "python3 scripts/validate.py $VALIDATE_ARGS --keep-going"
-    for job, cmd in (("rust-msrv", "cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml"), ("rust-msrv-tests", "cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml")):
+    for job, cmd in (("rust-msrv", "cargo check --locked --workspace --all-targets --manifest-path rs/Cargo.toml"), ("rust-msrv-tests", MSRV_TEST_SCRIPT)):
         [s] = [x for x in jobs[job]["steps"] if x.get("run") == cmd]
         assert "if" not in s and "continue-on-error" not in s
     # Decisions: whole contract, unnamed beside named, named outside allowlist.
@@ -255,7 +314,7 @@ def test_workflow_wiring_cannot_skip_lanes() -> None:
     both = plan({"a": {"packages": ["farmd"], "unnamed_crates": False}, "b": {"packages": [], "unnamed_crates": True}})
     assert len(json.loads(ci_plan.decide(both)["msrv_shards"])) == 6
     named = ci_plan.decide(plan({"x": {"packages": ["farmd"], "unnamed_crates": False}}))
-    assert named["rust"] == "true" and json.loads(named["msrv_shards"]) == [{"name": "small", "crates": "-p farmd"}]
+    assert named["rust"] == "true" and json.loads(named["msrv_shards"]) == [{"name": "small", "crates": "-p farmd", "stamp": ""}]
 
 
 def test_graph_jobs_have_history_and_locked_deps() -> None:

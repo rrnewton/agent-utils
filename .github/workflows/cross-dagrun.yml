@@ -115,7 +115,19 @@ jobs:
       - name: test ${{ matrix.name }} targets on the declared MSRV
         env:
           CRATES: ${{ matrix.crates }}
-        run: cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
+          STAMP_PACKAGE: ${{ matrix.stamp }}
+        # Only a shard whose suite spawns a donor needs the runner,
+        # because only the runner sees both moments: Cargo decides
+        # freshness first, then the snapshot taken before the build
+        # proves the tree didn't move under it (#3199
+        # head-provenance-stamping). Every other shard keeps the bare
+        # command this lane has always measured.
+        run: |
+          if [ -n "$STAMP_PACKAGE" ]; then
+            python3 scripts/case_timings.py run-cargo --stamp-package "$STAMP_PACKAGE" -- cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
+          else
+            cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
+          fi
 
   validate:
     # The same selector and the same flattened graph as `make validate` locally. Compatibility

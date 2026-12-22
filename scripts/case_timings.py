@@ -43,9 +43,12 @@ Who emits, and how:
   stable output carries no per-case durations, so their gates run through
   ``run-cargo`` below: it builds with ``cargo test --no-run``, executes each
   test binary's JSON event stream (timestamped on arrival, so durations are
-  real per-case intervals), inventories each binary with ``--list``, and runs
-  doctests as their own cases. ``--stamp-package`` also stamps that package's
-  donor and test binaries between the build and the first ``--list``, for a
+  real per-case intervals) and inventories each binary with ``--list``.
+  Doctests run as their own cases when the command names no target, or
+  names ``--doc`` itself; another target selector such as ``--all-targets``
+  or ``--lib`` skips them, since Cargo won't mix the two. ``--stamp-package``
+  also stamps that package's donor and test binaries between the build and
+  the first ``--list``, for a
   suite whose binaries must name the commit they were built from.
   ``ingest-libtest-json`` remains for ad-hoc streams.
 
@@ -848,6 +851,29 @@ def _stamp_cargo_executables(
     return len(paths)
 
 
+def _doctest_cargo_args(cargo_args: Sequence[str]) -> list[str] | None:
+    """The Cargo arguments for the doctest phase, or ``None`` to skip it.
+
+    Cargo won't mix ``--doc`` with another target selector, and the
+    selectors don't want doctests anyway: ``--all-targets`` means the
+    library, binaries, tests, benches and examples, while ``--lib`` is
+    a step saying it wants the library's own tests and nothing else.
+    Appending ``--doc`` to either used to end at Cargo's refusal, whose
+    empty listing this runner then read as a crate with no doctests, so
+    the right cases ran for a reason nobody had written down. A command
+    that names no target keeps Cargo's default, which does include
+    doctests, and one that already says ``--doc`` isn't given it twice.
+    """
+    flags = {"--lib", "--bins", "--examples", "--tests", "--benches", "--all-targets"}
+    valued = ("--bin", "--example", "--test", "--bench")
+    if any(arg in flags or arg in valued or arg.startswith(tuple(f"{v}=" for v in valued))
+           for arg in cargo_args):
+        return None
+    if "--doc" in cargo_args:
+        return list(cargo_args)
+    return [*cargo_args, "--doc"]
+
+
 def _run_cargo(
     argv: Sequence[str],
     *,
@@ -982,6 +1008,18 @@ def _run_cargo(
             text=True,
             check=False,
         )
+        if listed.returncode != 0:
+            # The run below still happens, so one binary that can't list
+            # doesn't hide the rest, but a failed listing isn't an empty
+            # inventory and it can't leave the suite green.
+            print(listed.stdout, end="")
+            print(listed.stderr, end="", file=sys.stderr)
+            print(
+                f"case-timings run-cargo: {executable} --list exited "
+                f"{listed.returncode}",
+                file=sys.stderr,
+            )
+            status = 1
         listed_names = [
             line[: -len(": test")]
             for line in listed.stdout.splitlines()
@@ -1068,21 +1106,38 @@ def _run_cargo(
                     CaseRecord("libtest", resolved_gate, f"{prefix}{match.group(1)}", outcome, None)
                 )
 
+    doc_args = _doctest_cargo_args(cargo_args)
     doctest_list = subprocess.run(
-        [argv[0], "test", *cargo_args, "--doc", "--", "--list", *test_args],
+        [argv[0], "test", *(doc_args or []), "--", "--list", *test_args],
         capture_output=True,
         text=True,
         check=False,
-    )
-    doc_names = [
-        line[: -len(": test")]
-        for line in doctest_list.stdout.splitlines()
-        if line.endswith(": test")
-    ]
-    if doc_names:
+    ) if doc_args is not None else None
+    doc_names: list[str] = []
+    if doctest_list is not None and doctest_list.returncode != 0:
+        # A broken rustdoc, or any Cargo error specific to the doc
+        # build, mustn't read as a crate with no doctests: this
+        # listing is the only gate those cases have, so swallowing it
+        # would turn their whole coverage green by absence. Partial
+        # output isn't an inventory either, so the phase doesn't run.
+        print(doctest_list.stdout, end="")
+        print(doctest_list.stderr, end="", file=sys.stderr)
+        print(
+            f"case-timings run-cargo: doctest --list exited "
+            f"{doctest_list.returncode}",
+            file=sys.stderr,
+        )
+        status = 1
+    elif doctest_list is not None:
+        doc_names = [
+            line[: -len(": test")]
+            for line in doctest_list.stdout.splitlines()
+            if line.endswith(": test")
+        ]
+    if doc_names and doc_args is not None:
         inventory.extend(f"doc::{name}" for name in doc_names)
         doctors = subprocess.run(
-            [argv[0], "test", *cargo_args, "--doc", "--", *test_args],
+            [argv[0], "test", *doc_args, "--", *test_args],
             capture_output=True,
             text=True,
             check=False,
