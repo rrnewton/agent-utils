@@ -1407,8 +1407,15 @@ def test_b3_a_same_name_empty_directory_is_never_taken_for_the_recorded_one(
     its policy and the hold stay."""
 
     project, _repository, journal_path, fenced, _sentinel = _post_delete_crash_state(tmp_path)
+    # A stand-in made while the recorded directory still exists, so
+    # the filesystem can't hand it that directory's inode. Removing
+    # first and recreating is exactly how a hosted filesystem reused
+    # the number, and then the identity really did match.
+    stand_in = fenced.with_name(fenced.name + ".stand-in")
+    stand_in.mkdir(mode=0o755)
+    assert stand_in.stat().st_ino != fenced.stat().st_ino
     fenced.rmdir()
-    fenced.mkdir(mode=0o755)  # a stand-in: same name, another inode
+    stand_in.rename(fenced)
     _in_process_recovery_stubs(monkeypatch)
     code = wrkslots.main(
         ["--project-root", str(project), "recover", "--coordinator-authorized",
