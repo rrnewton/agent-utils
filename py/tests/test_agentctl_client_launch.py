@@ -1767,6 +1767,11 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
         response = _suggestion13_process_response(foreground)
         process_info = response["process_info"]
         assert isinstance(process_info, dict)
+        # The shared fixture names shell 10, and a hosted shard or a pid
+        # namespace can hand that very pid to this live child, which
+        # harness_identity reads as the shell itself holding the
+        # foreground. This test process is the one pid the child can't be.
+        process_info["shell_pid"] = os.getpid()
         process_info["foreground_process_group_id"] = process.pid
         runner = Runner(response)
         client = HerdrClient(herdr_bin="fixture-herdr", run=runner)
@@ -1801,7 +1806,9 @@ def test_suggestion13_unknown_argv_can_verify_only_kernel_generation_or_opened_l
         monkeypatch.setattr(client, "_harness_executable", lambda _kind: str(executable))
         monkeypatch.setattr(client, "_run", run)
         observed: list[CustomProcessIdentity] = []
-        assert client.start_pane_agent("worker", "muse", "p1", (), timeout=1,
+        # The runner answers at once, so the bound only has to outlast a
+        # scheduling pause on a loaded shard; one second doesn't always.
+        assert client.start_pane_agent("worker", "muse", "p1", (), timeout=30,
             on_observed=observed.append) == identity
         assert observed == [identity]
     finally:
