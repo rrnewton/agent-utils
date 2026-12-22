@@ -47,7 +47,9 @@ USAGE:
 Reads ONLY the local message cache file (opened read-only): no server, no
 provider calls, no token. A hit is a whole message holding every term (AND);
 --any asks for any term. Terms are case-insensitive substrings of the author
-and text; a quoted phrase must appear contiguously. With no terms and --mine
+and text; a quoted phrase must appear contiguously, and a space at the edge of a term
+(or of the whole quoted query) asks for a word boundary on that side, so ' fused'
+excludes refused. With no terms and --mine
 this is `vibe-talk prompts`: the owner's own messages in the window.
 
 Each hit prints its ET time, channel, author, the whole message (or one line
@@ -214,14 +216,36 @@ fn terms_from(words: &[String]) -> Vec<Term> {
     if words.len() == 1 {
         return split_query(&words[0]);
     }
-    words
+    let mut terms: Vec<Term> = words
         .iter()
         .map(|w| Term {
             text: w.clone(),
             phrase: w.contains(char::is_whitespace),
         })
         .filter(|t| !t.text.trim().is_empty())
-        .collect()
+        .collect();
+    // `#3364`: a blank first or last argument is still an edge space.
+    if words
+        .first()
+        .is_some_and(|w| w.starts_with(crate::search_query::is_space))
+    {
+        if let Some(first) = terms.first_mut() {
+            if !first.text.starts_with(crate::search_query::is_space) {
+                first.text.insert(0, ' ');
+            }
+        }
+    }
+    if words
+        .last()
+        .is_some_and(|w| w.ends_with(crate::search_query::is_space))
+    {
+        if let Some(last) = terms.last_mut() {
+            if !last.text.ends_with(crate::search_query::is_space) {
+                last.text.push(' ');
+            }
+        }
+    }
+    terms
 }
 
 /// Whether a message matches: every term (or any, with `any`) occurs in the

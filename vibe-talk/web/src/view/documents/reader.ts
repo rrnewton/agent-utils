@@ -113,38 +113,65 @@ export interface OpenDocument {
 export function highlightSearchTerms(body: HTMLElement, terms: readonly string[]): HTMLElement | null {
   const wanted = terms.filter((term) => term !== "");
   if (wanted.length === 0) return null;
-  const texts: Text[] = [];
+  // `#3364`: inline markup mustn't invent a boundary, so the matcher reads a
+  // block's text joined across its inline nodes — `re**fused**` is one word,
+  // and a reader that marked it would scroll to the very hit the search
+  // rejected. A block's edge or a line break ends a run, as in the channel.
+  const BLOCKS = new Set(["blockquote", "div", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "table", "td", "th", "tr", "ul"]);
+  const runs: Text[][] = [];
+  let run: Text[] = [];
+  const closeRun = (): void => {
+    if (run.length) runs.push(run);
+    run = [];
+  };
   const walk = (node: Node): void => {
     if (node.nodeType === 3) {
-      texts.push(node as Text);
+      if (node.textContent) run.push(node as Text);
       return;
     }
+    const tag = String((node as Element).tagName ?? "").toLowerCase();
+    if (tag === "br") {
+      closeRun();
+      return;
+    }
+    const block = BLOCKS.has(tag);
+    if (block) closeRun();
     for (const child of Array.from(node.childNodes ?? [])) walk(child as Node);
+    if (block) closeRun();
   };
   walk(body as unknown as Node);
+  closeRun();
   let first: HTMLElement | null = null;
-  for (const node of texts) {
-    const text = node.textContent ?? "";
-    const lower = text.toLowerCase();
-    // `#3364`: the server's terms carry their edge spaces, and this is the
-    // matcher's own test, so the reader never marks a rejected "refused".
-    const ranges: Array<[number, number]> = wanted.flatMap((term) => searchTermRanges(lower, term));
-    if (ranges.length === 0 || node.parentNode === null) continue;
+  for (const nodes of runs) {
+    const texts = nodes.map((node) => node.textContent ?? "");
+    const joined = texts.join("");
+    const ranges = wanted.flatMap((term) => searchTermRanges(joined.toLowerCase(), term));
+    if (ranges.length === 0) continue;
     ranges.sort((a, b) => a[0] - b[0]);
-    const parent = node.parentNode as Node;
-    let cursor = 0;
-    for (const [start, end] of ranges) {
-      if (start < cursor) continue;
-      if (start > cursor) parent.insertBefore(document.createTextNode(text.slice(cursor, start)), node);
-      const mark = document.createElement("mark");
-      mark.className = "search-hit";
-      mark.textContent = text.slice(start, end);
-      parent.insertBefore(mark, node);
-      first ??= mark as unknown as HTMLElement;
-      cursor = end;
-    }
-    if (cursor < text.length) parent.insertBefore(document.createTextNode(text.slice(cursor)), node);
-    parent.removeChild(node);
+    let from = 0;
+    nodes.forEach((node, index) => {
+      const text = texts[index] as string;
+      const to = from + text.length;
+      const own = ranges
+        .filter(([start, end]) => end > from && start < to)
+        .map(([start, end]): [number, number] => [Math.max(start, from) - from, Math.min(end, to) - from]);
+      from = to;
+      if (own.length === 0 || node.parentNode === null) return;
+      const parent = node.parentNode as Node;
+      let cursor = 0;
+      for (const [start, end] of own) {
+        if (start < cursor) continue;
+        if (start > cursor) parent.insertBefore(document.createTextNode(text.slice(cursor, start)), node);
+        const mark = document.createElement("mark");
+        mark.className = "search-hit";
+        mark.textContent = text.slice(start, end);
+        parent.insertBefore(mark, node);
+        first ??= mark as unknown as HTMLElement;
+        cursor = end;
+      }
+      if (cursor < text.length) parent.insertBefore(document.createTextNode(text.slice(cursor)), node);
+      parent.removeChild(node);
+    });
   }
   return first;
 }

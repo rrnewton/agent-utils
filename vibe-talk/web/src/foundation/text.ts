@@ -65,7 +65,8 @@ export function channelsAlphabetical<T extends { id: unknown }>(
  * rejected one must never step over a hit that starts inside it (`aa ` fails at 0 in "aaa"
  * and hits at 1). The test lives here, below both the search language and the views that
  * paint its hits, so the matcher, the typing fast pass, link checks and every marker read
- * the one rule instead of drifting apart; the language itself has no regular expressions.
+ * the one rule instead of drifting apart; a typed term never becomes a regular expression — this only asks whether
+ * one neighbour character is alphanumeric.
  */
 const SEARCH_WORD_CHARACTER = /[\p{Alphabetic}\p{N}]/u;
 
