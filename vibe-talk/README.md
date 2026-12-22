@@ -9017,7 +9017,7 @@ scrolls from the keyboard the way any web page does:
 | Home, End | The top of the list, or its newest message |
 | Ctrl+Home, Ctrl+End (Cmd on a Mac) | The same from anywhere, a message box included |
 | `/` | Open the search with its field ready; pressed again, back to what you typed |
-| Ctrl+/ (Cmd+/ on a Mac) | The search from anywhere, whatever holds the focus: a message box with a draft (no slash is typed), a picker or slider, Settings, Help, Reply (its draft kept), an open menu or the reading-pace popover (closed first); single keys on or off |
+| Ctrl+/ (Cmd+/ on a Mac) | The search wherever the channel's bar can show, whatever holds the focus there: a message box with a draft (no slash is typed), a picker or slider, Settings, Help, Reply (its draft kept), an open menu or the reading-pace popover (closed first); single keys on or off. On sign-in or Welcome, in Documents, or where no list is in sight it does nothing and closes no menu itself; the mode popup still goes, as it does on any chord |
 | Enter, in the search field | Search older messages, a few pages at a time; the button at the head of the list says Stop meanwhile |
 | `,` or Ctrl+, (Cmd+,) | Settings; pressed again, or Esc, back to where you were |
 | Esc | Closes a menu, the search or a sheet; leaves Settings, Help, Reply or a thread (one opened from the thread list goes back to it); leaves the thread list for the view it was chosen from; never marks anything read |
@@ -9226,8 +9226,11 @@ vibe-talk-mode-popup`) — the chord decides that before it closes anything and 
 standing, Ctrl+Enter keeping its browser default without a screen changed for it. A resize behind either
 screen is judged by the layout closing it will show, as the search judges it: widened, the covered cards
 come back beside Transcripts and the chord writes in their reply, while narrowed beside a day it writes
-at Transcripts' foot, because a pending reply reopens nowhere while no channel is in sight and waits for cards it
-can't be seen among yet. The chord is
+at Transcripts' foot, because a pending reply reopens only on a list in sight that draws its message. Escape
+from that empty foot box closes Transcripts and gives the reply the cards back where they draw it; with
+**Main channel** off they don't, so it goes on waiting rather than reopening in Main behind the thread
+list, and turning Main channel on or bringing two columns back is what restores it. Words in the foot box
+keep the box, so a reply behind them waits for a later redraw instead. The chord is
 heard at the window before any element's own listener, as the search's is, so nothing on the page
 can keep it from the box or let the browser's Save page open. `make -C vibe-talk
 composer-key-browser` presses it through CDP in a real Chromium at 1280x800: from a thread card, the

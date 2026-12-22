@@ -1,5 +1,5 @@
 ---
-title: 'transcripts-shared-controls: the channel controls over Transcripts agree with their keys'
+title: 'transcripts-shared-controls: the channel controls and jumps over Transcripts agree with what they cover'
 status: open
 priority: 2
 issue_type: bug
@@ -20,6 +20,22 @@ it cycle, and the search toggle opened the bar the chord had just refused,
 so the same act answers differently depending on whether a finger or a key
 asked for it. That isn't a small inconsistency a reader can learn, because
 nothing on screen says which of the two is telling the truth.
+
+Explicit jumps are the other half of the same question, and #3359
+vibe-talk-mode-popup's last review found them unowned. Ctrl+Alt+M over
+a transcript day passes the screen guard honestly, since its box does
+show, but a resolved reference then takes `jumpToGotoRef`'s channel
+branch into `jumpFromSpot`, which neither closes Transcripts nor asks
+whether the left column is in sight. `rowHolding` reads the hidden
+log's children, so `landOnDeepLink` can mark and reveal a row nobody
+can see and finish with "Here is the linked message", while a thread
+reference changes the place under the day. Pop-out links and Discuss
+summary taps share that path, so this issue owns the class rather than
+one chord. The behaviour predates #3359 vibe-talk-mode-popup. Fixing it
+well isn't a guard either, because a jump that closes the view owes
+its Back the day it took away; refusing the jump, closing the view
+with the day on the jump's stack, and landing beside it in two columns
+are genuinely different answers.
 
 The fold items went the other way in the same change, and quietly.
 `visibleFolds` asks whether the column being worked on is in sight, so
@@ -42,7 +58,12 @@ have to reach the same column. The read-mode control, the search toggle,
 the bookmark and filter chips, Collapse and Expand all, and Summarise are
 the set to walk, with the status line included — `b` over the covered list
 still announces "No bookmarks in thread view" from the layout refusal, so
-"nothing changes" needs to say whether an announcement counts.
+"nothing changes" needs to say whether an announcement counts. Decide
+the jumps in the same layouts: Go to message by message and by thread
+reference, a pop-out link, and a Discuss summary tap, over the index
+and over a day, with what Back restores named for each. The channel
+picker and Alt+arrows under the cross-channel index belong to that
+decision too, rather than being called defects on their own.
 
 The number wants resurveying at assembly, as #3359
 vibe-talk-mode-popup's does: 3360 was absent from every ref's issue files,
@@ -57,3 +78,9 @@ other lanes claim numbers where this one can't see them.
 - Page tests press the controls themselves, not only their keys, over the
   covered list and beside a day in two columns, with the whole channel
   state compared as the key tests compare it.
+- A jump over Transcripts never says it landed a message nobody can
+  see: Go to message, a pop-out link and a Discuss tap each do what the
+  decision says over the index and over a day, in one column and two,
+  and Back restores what the decision names. Page tests drive each
+  jump itself and compare the place, the mark, the status and the
+  history on the return.

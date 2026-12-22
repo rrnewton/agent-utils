@@ -138,18 +138,28 @@ closes anything, and the covered reply is judged by the layout the
 return decides, as the search is — widened, the cards come back beside
 Transcripts and the chord writes in their reply. Narrowed beside a day
 isn't a refusal either, because leaving two columns puts that reply
-away pending, and a pending reply now reopens nowhere while no
-channel is in sight: `hidden` alone had counted Main behind the thread list and the
-covered cards alike, so the hand-off answered from a list nobody could
-see, where the reply now waits and closing Transcripts gives it its
-cards back. A Settings label isn't a key to refuse at all, and it was
-the one search opener the keyboard census couldn't see: the callback
+away pending, and a pending reply now reopens only on a list in sight
+that draws its message: `hidden` alone had counted Main behind the
+thread list and the covered cards alike, and preferring the cards
+wasn't enough either, because with Main channel off they don't draw a
+lone Main message and a fallback reopened the reply in covered Main
+just the same. Escape from the empty box at Transcripts' foot closes
+the view in the order that gives the reply those cards where they draw
+it, while words in the box keep the box and Main off leaves the reply
+waiting for Main channel or two columns. A Settings label isn't a key
+to refuse at all, and it was a search opener the keyboard census
+couldn't see — the glass over Transcripts, which #3360
+transcripts-shared-controls owns, is another: the callback
 showed the main screen and filtered behind whatever view Settings
 stood over, Documents' hidden bar included. The reader chose that
 label outright, so the press jumps whole — Settings left as its Back
-leaves it, the channel entered through `chooseMajorView` with
-Transcripts closed and its entry read made, and only then the filter —
-while a labels list standing over sign-in stays put, there being no
+leaves it, the channel brought up through `chooseMajorView` and only
+then the filter. That choice enters the channel with its read from
+Voice or Documents, and simply closes Transcripts where the channel's
+pane already stands: re-entering the pane standing captures no place
+and acts on an earlier departure's, so the label (and Channel in the
+popup over Transcripts) used to throw a reader part way up a tall
+channel to its newest line or to that stale place, while a labels list standing over sign-in stays put, there being no
 channel to jump to. The in-app key list says all of this in place of
 "from anywhere", which hadn't been true of the search since Documents
 and never was of a box that isn't there. Main's Unread chip
@@ -167,8 +177,13 @@ transcripts-shared-controls owns the third: the shared read-mode and search
 controls still stand over Transcripts in every layout, although their
 keys now refuse a covered column, while the fold and Summarise items
 quietly went the other way and hide over the uncovered list and beside
-the view. Which channel controls the view should offer at all wants its
-own decision. The box at the view's foot also assumes no reply is
+the view. Explicit jumps belong to that decision too, so the keys
+above don't claim them: Go to message over a transcript day can still
+land a message underneath the view and say it found it, pop-out links
+and Discuss summary taps share that path, and fixing it well isn't a
+guard, since the jump's Back would have to restore the day. Which
+channel controls and jumps the view should offer at all wants its own
+decision. The box at the view's foot also assumes no reply is
 open among the covered cards, since an open reply hides both column
 boxes and writing there does nothing until the view goes. The button
 is one box in every mode on a phone too, with
@@ -210,8 +225,9 @@ toggle semantics were rewritten to the popup contract instead.
   keys change nothing behind it, and Ctrl+S writes in the box in sight
   with the day and the list both standing; a day closed by Back, Escape
   or the place key leaves the focus on Transcripts, and a side poll or
-  reopen keeps `side-log` up. The channel-global keys change nothing
-  behind the view in one column, over a thread or over the list, while
+  reopen keeps `side-log` up. The channel-global keys this issue
+  guards change nothing behind the view in one column, over a thread
+  or over the list — explicit jumps are #3360's, as above — while
   the right column in two keeps its own; a live reply there lights
   nothing, copies nothing and takes no lost focus, and a poll keeps the
   selection under the view. A key from the body acts in the column used
@@ -244,10 +260,15 @@ toggle semantics were rewritten to the popup contract instead.
   covered cards, each chord keeping its own default; widened behind
   Settings they write in the reply coming back, and narrowed beside a
   day they write at Transcripts' foot while the reply waits in sight of
-  nobody, closing Transcripts giving it back. A Settings label jumps
+  nobody. Escape from that empty foot box gives the reply the cards
+  where they draw it, Main channel off leaves it waiting rather than
+  behind the list until Main channel or two columns return, and the
+  layout button's hand-off waits the same way. A Settings label jumps
   to the filtered channel from the Documents reader, Voice and
-  Transcripts over the list, entry read included, and stays in
-  Settings over sign-in.
+  Transcripts over the list — the cards in sight filtered too — with
+  an entry read only where the channel actually enters, a tall channel
+  already up keeping the reader's place whether they had left it or
+  not, and it stays in Settings over sign-in.
 - Shell is disabled with no backend behind it, absent on read scope,
   and Ctrl+0 to Ctrl+5, Ctrl+7, Ctrl+9 and the existing deep links
   still land where they should.

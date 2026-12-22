@@ -5497,9 +5497,21 @@ function closeTranscripts() {
   inColumn(columns.main, () => { renderChannelNavigation(); renderScrollTools(); });
   drawSelection();
   // `#3359`: a reply that waited rather than reopen among the covered
-  // cards (`reopenPendingReply`) gets its list back here. No redraw was
-  // owed one — the cards never changed under the view — so closing the
-  // view is the pass that has to ask.
+  // cards (`reopenPendingReply`) gets its chance here, where a list now
+  // in sight draws its message. No redraw was owed one — the cards never
+  // changed under the view — so closing the view is the pass that has to
+  // ask. An empty message box holding the keys lets go first, because
+  // Escape from Transcripts' foot is exactly how a reader gets here and
+  // the reply rightly won't hide a box from under hands that hold it;
+  // asked while they still did, it waited for a redraw nothing owed it.
+  // Words in the box keep it, and the reply goes on waiting: Escape
+  // leaves a box with text before it ever takes this level. Escape and
+  // Back settle the focus on the list from here, as they always did.
+  const held = document.activeElement;
+  if (replyState.pending && isComposer(held) && held !== leftEl("reply-text")
+    && String(/** @type {HTMLTextAreaElement} */ (held).value || "") === "") {
+    /** @type {HTMLElement} */ (held).blur();
+  }
   reopenPendingReply();
   documentsSelector.sync();
   scheduleBackSync();
@@ -6377,9 +6389,11 @@ const labelsView = mountLabels({
   // the channel's hidden bar in Documents, Voice standing under a
   // channel-label query, Transcripts still covering the filtered
   // list. A label chosen outright isn't a key to refuse, so the
-  // callback leaves Settings as its Back does, enters the channel
-  // through `chooseMajorView` (Transcripts closed, the entry read
-  // made) and only then filters. Where Settings would return
+  // callback leaves Settings as its Back does, brings the channel up
+  // through `chooseMajorView` — entered with its read from Voice or
+  // Documents, Transcripts simply closed where its pane already
+  // stands, so a tall channel keeps the reader's place — and only
+  // then filters. Where Settings would return
   // somewhere other than the main screen — sign-in, with a labels
   // list an earlier visit left drawn — there's no channel to jump
   // to, and the press stays put rather than showing a main screen

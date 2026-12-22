@@ -2681,7 +2681,7 @@ test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are t
     "the control's Esc took the highlight off, so this test cannot see it go first");
 });
 
-test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply open at the foot of a column put it down as Cancel does, its words kept, and show the view; Ctrl+4 leaves it open; the layout button still hands it to the reply screen, over the thread list too", async () => {
+test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply open at the foot of a column put it down as Cancel does, its words kept, and show the view; Ctrl+4 leaves it open; the layout button leaves it waiting for a list in sight, and two columns give it back", async () => {
   const { page } = await replyColumnsPage();
   const layout = () => page.el("screen-main").getAttribute("data-columns");
   const picker = page.el("thread-select");
@@ -2726,8 +2726,11 @@ test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply ope
   assert.equal(page.el("reply-text").value, "right words", "the words put down by Ctrl+3 were not kept");
   await putReplyDown(page);
 
-  // Two columns chosen from the thread list: their button goes back to it, and hands a reply open in
-  // a column to the reply screen, words and all, over the list; Cancel is the list again.
+  // Two columns chosen from the thread list: their button goes back to it. Main channel is off
+  // here, so the cards in sight don't draw 200 and the reply waits for a list that does
+  // (`#3359`) — it used to reopen in Main behind the list, which `replyInStream` counted as
+  // handed over because `hidden` can't see what the stylesheet covers. Two columns again are
+  // that list, words and all.
   await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
   await press(page, focused(page), "4", { ctrlKey: true });
   assert.equal(page.el("column-toggle").title, "Back to the thread list");
@@ -2735,15 +2738,16 @@ test("`#281 view-keys` x `#277 reply-in-column`: Ctrl+1 to Ctrl+3 in a reply ope
   await page.el("reply-text").setValue("handed over");
   await page.el("column-toggle").click();
   await page.settle();
-  assert.ok(replyInStream(page), "the layout button lost a reply open in a column");
+  assert.equal(layout(), "list", "the layout button did not go back to the thread list");
+  assert.deepStrictEqual(inlineAnchors(page), [], "the layout button reopened the reply in Main behind the thread list");
+  assert.equal(page.el("channel-composer").hidden, false, "a waiting reply hid the channel's box");
+  assert.ok(page.el("side-column").getClientRects().length > 0, "the thread list is not on screen");
+  await press(page, page.el("side-scroll"), "4", { ctrlKey: true });
+  await page.settle();
+  assert.ok(inTwoColumns(page), "Ctrl+4 didn't bring two columns back");
+  assert.deepStrictEqual(inlineAnchors(page), ["discord-log:200"],
+    "two columns didn't give the waiting reply Main in sight");
   assert.equal(page.el("reply-text").value, "handed over", "the words did not go with the reply");
-  assert.equal(layout(), "list", "the layout button did not go back to the thread list under the reply");
-  // `#846 draft-chip-honest`: Cancel on words asks first; Yes puts the reply down.
-  await page.el("reply-cancel").click();
-  await page.el("reply-discard-yes").click();
-  assert.equal(page.screen(), "main");
-  assert.equal(layout(), "list", "Cancel did not come back to the thread list");
-  assert.ok(page.el("side-column").getClientRects().length > 0, "the thread list is not on screen after Cancel");
 
   // THE CONTROL: the view keys leaving the reply to two columns' going, which hands it to the reply screen.
   const { page: control } = await replyColumnsPage(await brokenModule([{ file: "src/view/channel/twocolumns.ts", find: "    if (deps.replyState().docked && which !== \"columns\") deps.closeReply();\n", replace: "" }]));
