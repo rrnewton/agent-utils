@@ -1874,6 +1874,38 @@ def _gate_in_process(
                                     ledger=None, no_prune=True)
 
 
+def _default_base_repo(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ModuleType, Path, str, str, str]:
+    """A checkout that owns everything the default-base facts read.
+
+    The hosted shard (50850395178) couldn't resolve `origin/main`, a
+    head, or a tree from the ambient working directory, so a case
+    leaning on that checkout measured the runner rather than gate.py.
+    This repository carries its own `scripts/validate.py` and an
+    `origin/main` that diverged from the lane, which also keeps the
+    merge base and the ref from passing by coinciding. gate.py runs
+    in-process with `_repo_root` and the working directory here.
+
+    Returns the gate module, the root, the validate script, the merge
+    base, and the SHA `origin/main` names."""
+    root, _ = _gated_repo(tmp_path)
+    merge_base = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "checkout", "-q", "-b", "upstream")
+    _git(root, "commit", "-q", "--allow-empty", "-m", "upstream moves")
+    origin = _git(root, "rev-parse", "HEAD").strip()
+    _git(root, "update-ref", "refs/remotes/origin/main", origin)
+    _git(root, "checkout", "-q", "main")
+    script = root / "scripts" / "validate.py"
+    script.parent.mkdir()
+    script.write_text("import sys; print('validate: OK')\n", encoding="utf-8")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "validate")
+    gate, _args = _gate_in_process(tmp_path, monkeypatch, root, "true")
+    monkeypatch.chdir(root)
+    return gate, root, str(script), merge_base, origin
+
+
 def test_a_content_preflight_refusal_names_the_tree_it_measured(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """#3142: the refusal carries an admitted run's identity — head, dirty
@@ -1997,14 +2029,16 @@ def test_only_this_checkouts_validate_gains_an_evidence_directory(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """#3147: a fake validate.py never gains a flag it doesn't know, a
     named directory stays, and the spool bounds count their drops."""
-    gate = _gate_module()
+    gate, _root, script, merge_base, origin = _default_base_repo(tmp_path, monkeypatch)
     monkeypatch.setenv("GATE_LOG_ROOT", str(tmp_path / "logs"))
     fake = tmp_path / "validate.py"
     fake.write_text("", encoding="utf-8")
     assert gate._evidence_dir_for([PY, str(fake)], "r1") == ([PY, str(fake)], None, {})
-    real = [PY, str(gate._repo_root() / "scripts" / "validate.py"), "--keep-going"]
+    real = [PY, script, "--keep-going"]
     effective, directory, facts = gate._evidence_dir_for(real, "r1")
-    assert facts["effective_base"] == "origin/main" and facts["effective_base_ref_sha"]
+    assert facts["effective_base"] == "origin/main"
+    assert facts["effective_base_ref_sha"] == origin
+    assert facts["effective_merge_base_sha"] == merge_base != origin
     assert directory == tmp_path / "gate-evidence" / "r1"
     assert effective[-2:] == ["--evidence-dir", str(directory)]
     named = [*real, "--evidence-dir", str(tmp_path / "mine")]
@@ -5125,24 +5159,27 @@ def test_spool_binds_default_base_and_proven_rerun_identity(
 
     import argparse
 
-    gate = _gate_module()
+    gate, root, script, merge_base, origin = _default_base_repo(tmp_path, monkeypatch)
     monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool"))
-    script = str(gate._repo_root() / "scripts" / "validate.py")
-    head, tree = gate._tree_identity(Path.cwd())
+    head, tree = gate._tree_identity(root)
+    assert head and tree and head not in (merge_base, origin)
     row = {"run_id": "gate-1", "kind": "gate", "head_sha": head,
            "tree_at_start": tree, "tree_at_end": tree, "head_sha_at_end": head,
            "base": None, "base_ref_sha": None, "merge_base_sha": None,
            "verdict": "pass", "exit_code": 0, "payload_started": False,
            "passed_steps": [], "failed_steps": [], "incomplete_steps": []}
     facts = gate._validate_facts([PY, script], None)
+    assert facts["effective_base_ref_sha"] == origin
+    assert facts["effective_merge_base_sha"] == merge_base != origin
     gate._spool_run(argparse.Namespace(ledger=None, cls="shared", rescues=None),
                     [PY, script], row, None, facts)
     entry = json.loads((tmp_path / "spool" / "gate-1.json").read_text())
     assert entry["identity"]["base"] == "origin/main"
-    assert entry["identity"]["base_ref_sha"] == facts["effective_base_ref_sha"]
-    assert entry["receipt"]["identity"]["base_ref_sha"] == facts["effective_base_ref_sha"]
-    assert entry["identity"]["merge_base_sha"] == facts["effective_merge_base_sha"]
-    assert entry["receipt"]["identity"]["merge_base_sha"] == facts["effective_merge_base_sha"]
+    assert entry["receipt"] is not None, entry["receipt_unavailable"]
+    assert entry["identity"]["base_ref_sha"] == origin
+    assert entry["receipt"]["identity"]["base_ref_sha"] == origin
+    assert entry["identity"]["merge_base_sha"] == merge_base
+    assert entry["receipt"]["identity"]["merge_base_sha"] == merge_base
     assert entry["ledger_row"]["base_ref_sha"] is None  # the ledger keeps its meaning
 
     # An explicit base stays exactly as recorded.
@@ -5159,7 +5196,8 @@ def test_spool_binds_default_base_and_proven_rerun_identity(
     gate._spool_run(argparse.Namespace(ledger=None, cls="exclusive", rescues="gate-1", rerun=True),
                     ["dagrun", "run", "--selected=a.step"], rerun, None, {})
     entry = json.loads((tmp_path / "spool" / "rerun-1.json").read_text())
-    assert entry["identity"]["base_ref_sha"] == facts["effective_base_ref_sha"]
+    assert entry["identity"]["base_ref_sha"] == origin
+    assert entry["identity"]["merge_base_sha"] == merge_base
     assert entry["spool_facts"]["identity_from_rescued_run"] == "gate-1"
     moved = {**rerun, "run_id": "rerun-2", "tree_at_start": "0" * 40}
     gate._spool_run(argparse.Namespace(ledger=None, cls="exclusive", rescues="gate-1", rerun=True),
