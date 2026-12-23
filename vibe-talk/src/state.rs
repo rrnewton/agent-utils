@@ -153,6 +153,11 @@ pub struct AppState {
     /// sides ensures concurrent requests cannot observe the same channel as absent and then undo
     /// one another's upstream registration during compensation.
     pub channel_registration_lock: Arc<tokio::sync::Mutex<()>>,
+    /// One lock per Discuss scope (`#3233`): every record writer re-reads
+    /// under it before filing, so an unattended daily summary can't erase a
+    /// reader's follow-up, or be erased by one. Model calls stay outside it.
+    pub discuss_record_locks:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// The one post a voice agent has proposed and nobody has confirmed yet. `#34
     /// voice-chat-write-confirm`: over MCP, `post_reply` records a proposal here and posts nothing;
     /// only the commit route, which no tool reaches, can spend it. See [`crate::post_gate`].
@@ -279,6 +284,21 @@ fn added_channel_info(row: &AddedChannel, providers: &ChatRouter) -> ChannelInfo
 }
 
 impl AppState {
+    /// The lock for one Discuss scope, made on first use.
+    pub fn discuss_record_lock(
+        &self,
+        channel_id: &str,
+        thread_key: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = format!("{channel_id}\0{thread_key}");
+        self.discuss_record_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Take back the send log's settled posts the store kept (`#471 replication-c5-post-keys`),
     /// so a repeat of a post that landed before a restart is answered with its answer and posts
     /// nothing. Read once at startup. A record that no longer parses is skipped.

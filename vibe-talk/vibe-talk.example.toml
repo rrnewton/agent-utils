@@ -697,7 +697,7 @@ enabled = true
 #                                  # (catch-up) read covers; not in the summary cache key
 #
 # Daily Discuss summaries (#3233). Off until daily_channels names a channel. Each named
-# channel then gets at most one summary call per 24 hours over the prior day; a failed
+# channel then gets at most four summary chunks plus a merge per 24 hours over the prior day; a failed
 # attempt still uses that day's turn, so nothing retries in a storm. A success becomes
 # the channel's current Discuss summary, with the old one kept in its timeline, and the
 # job never marks anything read. Entries are channel ids or * patterns matched against

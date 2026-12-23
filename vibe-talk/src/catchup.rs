@@ -472,6 +472,54 @@ pub fn chunk_contexts(
         .collect()
 }
 
+/// [`chunk_contexts`] for a daily period: read state doesn't cut a report
+/// first, and every chunk names the same period.
+#[must_use]
+pub fn chunk_daily_contexts(
+    messages: &[Message],
+    read: &HashSet<MessageId>,
+    owner: &Owner,
+    period: &str,
+) -> Vec<BuiltContext> {
+    let mut groups: Vec<Vec<Message>> = Vec::new();
+    let mut current: Vec<Message> = Vec::new();
+    let mut current_chars = 0_usize;
+    for message in messages {
+        if message.noise {
+            continue;
+        }
+        let chars = neutralize(&message.content)
+            .chars()
+            .count()
+            .min(MAX_NEWS_BODY_CHARS);
+        if !current.is_empty() && current_chars + chars > MAX_TOTAL_BODY_CHARS {
+            groups.push(std::mem::take(&mut current));
+            current_chars = 0;
+        }
+        current_chars += chars;
+        current.push(message.clone());
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+        .iter()
+        .map(|group| build_daily_context(group, read, owner, period))
+        .collect()
+}
+
+/// Merge two shaped summaries section by section, where both kept the
+/// product/ops split. An Update then doesn't append a second pair of
+/// headings under the first.
+#[must_use]
+pub fn merge_product_ops(old: &str, delta: &str) -> Option<String> {
+    let (old_product, old_ops) = product_ops_sections(old)?;
+    let (delta_product, delta_ops) = product_ops_sections(delta)?;
+    Some(format!(
+        "{PRODUCT_HEADING}\n\n{old_product}\n\n{delta_product}\n\n{OPS_HEADING}\n\n{old_ops}\n\n{delta_ops}"
+    ))
+}
+
 /// The request that merges ordered chunk summaries into one briefing
 /// (`#1761`): the same system prompt governs it, so the merged answer keeps
 /// the shipped shape, and every citation is copied exactly so the caller's
@@ -479,9 +527,9 @@ pub fn chunk_contexts(
 #[must_use]
 pub fn merge_prompt(chunk_answers: &[String], total: usize) -> String {
     let mut prompt = format!(
-        "Below are summaries of consecutive parts of one thread, in order, \
+        "Below are summaries of consecutive parts of one window, in order, \
          together covering all {total} messages. Combine them into one \
-         briefing for the whole thread, following the same rules: keep exactly \
+         briefing for the whole window, following the same rules: keep exactly \
          the '## Product changes' and '## Ops and infrastructure' sections, in \
          that order, and copy every citation exactly as \
          [m:<full-id>] from the part summaries — never invent, shorten, or \
@@ -1587,6 +1635,28 @@ mod tests {
         ] {
             assert_eq!(product_ops_sections(malformed), None, "{malformed}");
         }
+    }
+
+    #[test]
+    fn a_busy_daily_window_chunks_instead_of_emptying_bodies() {
+        let messages: Vec<Message> = (0..300)
+            .map(|i| {
+                let mut held = message(&format!("{}", 10_000 + i), "Ada", "U_ADA", "x");
+                held.content = format!("report {i} {}", "detail ".repeat(160));
+                held
+            })
+            .collect();
+        let chunks = chunk_daily_contexts(&messages, &HashSet::new(), &owner(), "one day");
+        assert!(chunks.len() > 1);
+        assert!(chunks.iter().all(|chunk| chunk.prompt.contains("detail")));
+        assert_eq!(
+            merge_product_ops(
+                "## Product changes\nOld feature.\n## Ops and infrastructure\nOld disk.",
+                "## Product changes\nNew feature.\n## Ops and infrastructure\nNew gate."
+            )
+            .map(|text| text.matches(PRODUCT_HEADING).count()),
+            Some(1)
+        );
     }
 
     #[test]

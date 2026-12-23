@@ -175,7 +175,7 @@ async fn fill(state: &vibe_talk::state::AppState) {
         after: None,
         limit: 99,
     };
-    let _ = vibe_talk::ops::timeline(state, Scope::Write, WRITE_CHANNEL, &request)
+    let _ = vibe_talk::ops::timeline(state, Scope::Read, WRITE_CHANNEL, &request)
         .await
         .expect("fill read");
     let cache = state.message_cache.cache().expect("installed");
@@ -267,7 +267,13 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
         ),
         "{\"term\": null}".to_owned(),
     ]);
+    let dismissals_before = state.store.dismissals(&channel).await.expect("dismissals");
     let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!(
+        state.store.dismissals(&channel).await.expect("dismissals"),
+        dismissals_before,
+        "the unattended job moved read state"
+    );
     assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
 
     let calls = summarizer.prompt_calls();
@@ -353,6 +359,12 @@ async fn a_day_separates_product_from_churn_and_learns_its_terms() {
     let report = run_pass(&state, until + DAY).await.expect("next day");
     assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
     let calls = summarizer.prompt_calls();
+    let extraction = &calls[calls.len() - 2].1;
+    assert!(
+        extraction.contains("Moonbase is the nightly job"),
+        "{extraction}"
+    );
+    assert!(!extraction.contains("Moonbase ran cleanly"), "{extraction}");
     let summary_prompt = &calls.last().expect("summary call").1;
     assert!(
         summary_prompt.contains("learned-glossary (unreviewed)"),
@@ -439,4 +451,21 @@ fn terse_summaries_keep_churn_distinct_without_moving_their_cache_key() {
         .contains("never make churn sound like product progress"));
     assert!(vibe_talk::summarize::threads::THREAD_STYLE
         .contains("never made to sound like product progress"));
+}
+
+#[tokio::test]
+async fn a_stale_cache_is_a_visible_failure_not_an_empty_day() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    backend.add(vec![message_at(base - DAY, "agent", "old work")]);
+    let (state, summarizer, dir) = cached_state(backend, &daily_config(false)).await;
+    fill(&state).await;
+    let report = run_pass(&state, base + DAY).await.expect("pass");
+    assert_eq!((report.due, report.empty, report.failed), (1, 0, 1));
+    assert!(summarizer.prompt_calls().is_empty());
+    let daily = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    assert!(daily.channels[WRITE_CHANNEL]
+        .failure
+        .as_deref()
+        .is_some_and(|why| why.contains("cold or stale")));
 }

@@ -3923,10 +3923,12 @@ fn summaries_config(
             ),
         });
     }
-    if summaries.daily_ask_coding_agent && summaries.daily_channels.is_empty() {
+    if summaries.daily_ask_coding_agent
+        && (summaries.daily_channels.is_empty() || summaries.daily_glossary_terms == 0)
+    {
         return Err(ConfigError::Invalid {
             field: "summaries.daily_ask_coding_agent".to_owned(),
-            detail: "needs summaries.daily_channels to name at least one channel, or the \
+            detail: "needs named daily channels and a non-zero daily_glossary_terms, or the \
                      switch would look live while no daily run could ever ask anything"
                 .to_owned(),
         });

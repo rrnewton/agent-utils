@@ -95,6 +95,11 @@ pub struct DynamicEntry {
     /// Only the exact case links (`vibe-talk-glossary-case-sensitive`).
     #[serde(default)]
     pub case_sensitive: bool,
+    /// The channel this definition was learned for. `None` is a legacy row:
+    /// it still answers a popover, but it doesn't enter any warm-up, because
+    /// a slug from one project mustn't gloss the same words in another.
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 /// Normalize a term to its identity: trimmed, whitespace-collapsed, case-folded.
@@ -132,22 +137,23 @@ pub fn parse_rows(text: &str) -> Vec<DynamicEntry> {
         .collect()
 }
 
-/// The live entries in `rows`: the latest row per `norm` wins, tombstones
-/// remove, order is first-learned order.
+/// The live entries in `rows`: the latest row per channel and `norm` wins,
+/// tombstones remove, order is first-learned order.
 #[must_use]
 pub fn live_entries(rows: &[DynamicEntry]) -> Vec<DynamicEntry> {
-    let mut order: Vec<String> = Vec::new();
-    let mut latest: std::collections::HashMap<String, DynamicEntry> =
+    let mut order: Vec<(Option<String>, String)> = Vec::new();
+    let mut latest: std::collections::HashMap<(Option<String>, String), DynamicEntry> =
         std::collections::HashMap::new();
     for row in rows {
-        if !latest.contains_key(&row.norm) {
-            order.push(row.norm.clone());
+        let key = (row.channel.clone(), row.norm.clone());
+        if !latest.contains_key(&key) {
+            order.push(key.clone());
         }
-        latest.insert(row.norm.clone(), row.clone());
+        latest.insert(key, row.clone());
     }
     order
         .iter()
-        .filter_map(|norm| latest.get(norm))
+        .filter_map(|key| latest.get(key))
         .filter(|row| !row.deleted && !row.definition.trim().is_empty())
         .cloned()
         .collect()
@@ -238,6 +244,7 @@ mod tests {
             created: "2026-11-23T00:00:00Z".to_owned(),
             deleted: false,
             case_sensitive: false,
+            channel: None,
         }
     }
 
