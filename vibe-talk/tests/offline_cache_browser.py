@@ -4609,11 +4609,26 @@ def links_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
                   " && document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
                   "Escape did not put only the Links menu away")
             anchor = '#discord-log > li[data-id="200"] .row-link[href="https://example.org/diff/7"]'
-            x, y = point(anchor)
-            hit = page.evaluate(f"() => document.elementFromPoint({x}, {y}) === document.querySelector({json.dumps(anchor)})")
-            check(bool(hit), f"{label}: something covers the link to be tapped")
-            with context.expect_page(timeout=10_000) as tab:
-                tap(anchor)
+            # The anchor itself, never a point measured ahead of the press. Closing the menu
+            # takes the --hang-foot margin off the scroll area, and the list settles in later frames: a
+            # farm trace caught this link jumping 73px and back inside about 32ms, uncovered
+            # at its own centre in every frame. The old walk read the rect in one evaluate,
+            # judged that point in a second and pressed coordinates from a third, so a jump
+            # between any pair read as something covering the link, or landed on a row and
+            # opened nothing. Playwright waits for the target to stand stable across frames
+            # and receive the press, and the trial retries; a link something really covers
+            # still fails, at the backstop, naming what stands over it. The new tab gets a
+            # second backstop on top of the press's, not the same one shared: expect_page
+            # starts counting before the press does, and the press checks its deadline only
+            # when a trial times out, so a trial begun near the deadline can land about two
+            # seconds past it. One shared clock could therefore expire before the tab it was
+            # waiting for, and a press that rightly waited out a hot host would leave the
+            # tab's own arrival whatever happened to remain.
+            with context.expect_page(timeout=2 * browser_waits.HANG_BACKSTOP_MS) as tab:
+                if mobile:
+                    browser_waits.tap_when_clear(page, anchor)
+                else:
+                    browser_waits.click_when_clear(page, anchor)
             opened_page = tab.value
             opened_page.wait_for_load_state()
             check(opened_page.url == "https://example.org/diff/7", f"{label}: the tap opened {opened_page.url}")
