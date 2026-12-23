@@ -936,7 +936,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_parser_reads_immutable_initial_snapshot_during_live_restore",
         "test_frozen_parser_refuses_each_module_tampered_before_or_after_inspect",
         "test_frozen_parser_refuses_record_mutation_after_inspect",
-        "test_frozen_validate_batch_closes_operation_owned_fds_before_censuses",
         "test_frozen_validate_batch_accepts_exact_validation_removal_proof",
         "test_frozen_validate_batch_fresh_census_does_not_ignore_current_process",
         "test_frozen_validate_detects_pre_exclusion_same_uid_holder_and_rolls_back",
@@ -1017,6 +1016,17 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert negative not in ordinary
     assert exclusion_root in mapped
     assert exclusion_root not in ordinary
+
+    # The closed-fds case judges this process's own descriptors and needs a
+    # root-owned exclusion guard, so it runs as mapped namespace root rather
+    # than reaching real sudo on the host (#2685).
+    closed_fds_test = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_frozen_validate_batch_closes_operation_owned_fds_before_censuses"
+    )
+    assert closed_fds_test in mapped
+    assert closed_fds_test not in ordinary
+    assert closed_fds_test not in mapped_root
 
     replay_test = (
         "wrkslots/tests/test_lifecycle.py::"
