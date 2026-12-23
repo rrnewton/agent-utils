@@ -1567,6 +1567,38 @@ test("catchup: reopening draws the saved record and asks nothing", async () => {
   } finally { fx.restore(); }
 });
 
+test("catchup: a daily summary names its day, current and in the timeline (#3233)", async () => {
+  const fx = fixture();
+  const record = savedRecord();
+  record.current_summary = {
+    ...record.current_summary,
+    view: "daily",
+    window: { count: 42, unread_count: 3, read_count: 39, truncated: true },
+    covered_ids: ["m1", "m2"], markable_ids: [], text: "today's daily point",
+  };
+  record.timeline[0].summary = {
+    ...record.timeline[0].summary,
+    view: "daily",
+    window: { count: 37, unread_count: 1, read_count: 36 },
+    markable_ids: [],
+  };
+  fx.deps.catchupRecord = () => Promise.resolve(record);
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(
+      fx.els["discuss-current-covers"].textContent,
+      "Daily summary · 42 messages over 24 hours · older messages outside the bound",
+    );
+    const timeline = fx.els["discuss-timeline"].children;
+    assert.match(timeline[0].children[0].textContent, /Daily summary · .* · 37 messages over 24 hours/);
+    assert.ok(String(timeline[0].children[1].className).includes("discuss-daily"));
+    assert.deepEqual(fx.calls.posts, [], "opening a daily summary asked the model");
+  } finally { fx.restore(); }
+});
+
 test("catchup: Update marks the standing terms stale and restores them on failure (#1787)", async () => {
   const fx = fixture();
   const record = savedRecord();

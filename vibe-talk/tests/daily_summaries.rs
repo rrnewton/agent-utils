@@ -1,0 +1,442 @@
+//! Daily Discuss summaries over a real message cache and store, with only
+//! the model and chat provider stubbed. `#3233
+//! vibe-talk-glossary-calibration`.
+//!
+//! The fixture day looks like a coding channel rather than a unit test: a
+//! feature lands, a gate fails on disk and passes again, and the reports use
+//! one term older history defines plus one nobody has defined. The model is
+//! scripted, so this file proves the server's half — the prompt it sends,
+//! the shape it refuses to file without, the timeline, the attempt bound,
+//! and the glossary cycle — not a live model's judgement.
+
+use std::sync::{Arc, Mutex};
+
+use vibe_talk::auth::Scope;
+use vibe_talk::chat::{ChatClient, ChatError, ChatIdentity};
+use vibe_talk::http::daily::{load_state, run_pass, DAILY_INTERVAL_MS};
+use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
+use vibe_talk::store::StateStore as _;
+use vibe_talk::testing::{self, WRITE_CHANNEL};
+use vibe_talk::threads::{TimelinePage, TimelineRequest, TimelineView};
+
+const DAY: i64 = DAILY_INTERVAL_MS;
+
+fn base_ms() -> i64 {
+    vibe_talk::clock::instant_ms("2026-09-20T00:00:00Z").expect("base instant")
+}
+
+fn message_at(ms: i64, author_id: &str, content: &str) -> Message {
+    let numeric = MessageId::at_time_ms(ms).numeric().expect("snowflake");
+    Message {
+        edited_timestamp: None,
+        id: MessageId(numeric.to_string()),
+        channel_id: ChannelId(WRITE_CHANNEL.to_owned()),
+        author: if author_id == "owner" {
+            "Reader".to_owned()
+        } else {
+            "coding agent".to_owned()
+        },
+        author_id: UserId(author_id.to_owned()),
+        author_is_bot: author_id != "owner",
+        timestamp: vibe_talk::clock::iso_from_ms(ms),
+        spoken_time: String::new(),
+        reply_to: None,
+        content: content.to_owned(),
+        spoken_content: String::new(),
+        content_html: String::new(),
+        noise: false,
+        labels: Vec::new(),
+        plain_labels: Vec::new(),
+        manual_labels: Vec::new(),
+        thread: None,
+        reactions: None,
+        heading: None,
+        mentions: Vec::new(),
+        upstream_url: None,
+        upstream_app_url: None,
+        op_key: None,
+        observed_ms: None,
+        sent_refs: Vec::new(),
+        sent_vestigial: false,
+    }
+}
+
+#[derive(Default)]
+struct Backend {
+    messages: Mutex<Vec<Message>>,
+    posts: Mutex<Vec<String>>,
+    next_ms: Mutex<i64>,
+}
+
+impl Backend {
+    fn add(&self, messages: Vec<Message>) {
+        let mut held = self.messages.lock().expect("messages");
+        held.extend(messages);
+        held.sort_by_key(|message| message.created_ms().unwrap_or(0));
+    }
+}
+
+#[async_trait::async_trait]
+impl ChatClient for Backend {
+    fn provider_name(&self) -> &str {
+        "Daily Test"
+    }
+    fn supports_threading(&self) -> bool {
+        true
+    }
+    async fn identity(&self) -> Result<ChatIdentity, ChatError> {
+        Ok(ChatIdentity {
+            id: "bot".to_owned(),
+            username: "Reader bot".to_owned(),
+            workspace: None,
+        })
+    }
+    async fn fetch_page(
+        &self,
+        _channel: &ChannelId,
+        _limit: u16,
+        _before: Option<&MessageId>,
+        _after: Option<&MessageId>,
+    ) -> Result<Vec<Message>, ChatError> {
+        Ok(vec![])
+    }
+    async fn fetch_timeline(
+        &self,
+        _channel: &ChannelId,
+        request: &TimelineRequest,
+    ) -> Result<TimelinePage, ChatError> {
+        let all = self.messages.lock().expect("messages").clone();
+        let limit = usize::from(request.limit.max(1));
+        let end = match &request.before {
+            Some(cursor) => all
+                .iter()
+                .position(|held| held.id.as_str() == cursor)
+                .unwrap_or(all.len()),
+            None => all.len(),
+        };
+        let start = end.saturating_sub(limit);
+        let page = all[start..end].to_vec();
+        Ok(TimelinePage {
+            messages: page.clone(),
+            has_threads: true,
+            has_more: start > 0,
+            next_before: (start > 0)
+                .then(|| page.first().map(|held| held.id.as_str().to_owned()))
+                .flatten(),
+            ..TimelinePage::default()
+        })
+    }
+    async fn post_message(
+        &self,
+        _channel: &ChannelId,
+        content: &str,
+        _reply: Option<&MessageId>,
+    ) -> Result<Message, ChatError> {
+        self.posts.lock().expect("posts").push(content.to_owned());
+        let mut next = self.next_ms.lock().expect("next");
+        *next += 1_000;
+        let posted = message_at(*next, "bot", content);
+        self.messages.lock().expect("messages").push(posted.clone());
+        Ok(posted)
+    }
+}
+
+async fn cached_state(
+    backend: Arc<Backend>,
+    extra: &str,
+) -> (
+    vibe_talk::state::AppState,
+    Arc<vibe_talk::summarize::fake::FakeSummarizer>,
+    testing::TempDir,
+) {
+    let dir = testing::TempDir::new("daily-summaries");
+    let text = format!(
+        "{}\n[owner]\nuser_ids = [\"owner\"]\n[storage]\npath = \"{}\"\n{extra}",
+        testing::config_toml(),
+        dir.path().join("store.db").display()
+    );
+    let (mut state, _discord, _store, summarizer) = testing::state_with_summarizer(&text);
+    state.replace_chat(backend);
+    let clock = testing::ManualClock::at(base_ms() + 2 * DAY);
+    let mut state = testing::with_message_cache(state, dir.path(), clock).await;
+    state.catchup_summarizer = Some(summarizer.clone());
+    state.catchup_model = Some(Arc::from("fake-model"));
+    (state, summarizer, dir)
+}
+
+async fn fill(state: &vibe_talk::state::AppState) {
+    state
+        .refresh_schedule
+        .age(vibe_talk::cache_first::REFRESH_EVERY);
+    let request = TimelineRequest {
+        view: TimelineView::Flat,
+        thread_id: None,
+        before: None,
+        after: None,
+        limit: 99,
+    };
+    let _ = vibe_talk::ops::timeline(state, Scope::Write, WRITE_CHANNEL, &request)
+        .await
+        .expect("fill read");
+    let cache = state.message_cache.cache().expect("installed");
+    assert!(cache.quiesce_blocking(std::time::Duration::from_secs(20)));
+}
+
+fn daily_config(ask: bool) -> String {
+    format!(
+        "[summaries]\ndaily_channels = [\"lead team\"]\ndaily_max_messages = 50\n\
+         daily_glossary_terms = 2\ndaily_ask_coding_agent = {ask}\n"
+    )
+}
+
+#[tokio::test]
+async fn a_day_separates_product_from_churn_and_learns_its_terms() {
+    let base = base_ms();
+    let until = base + DAY;
+    let defining = message_at(
+        base - 3_600_000,
+        "agent",
+        "Quiesce means waiting until the cache writer has filed everything it was handed.",
+    );
+    let product = message_at(
+        base + 3_600_000,
+        "agent",
+        "Discuss bookmarks landed and deployed. A reader can now save a place in a long \
+         summary and return to it after a reload, which closes the last route that lost \
+         their position. The lane used quiesce before calling the cache proof done.",
+    );
+    let ops = message_at(
+        base + 7_200_000,
+        "agent",
+        "The gate host filled its disk, so three checks failed before they started. We \
+         deleted build output, reran the same gate, and it passed. Moonbase still owns \
+         the nightly cache sweep.",
+    );
+    let owner = message_at(
+        base + 10_800_000,
+        "owner",
+        "Bookmarks were the point; I don't need the disk story mixed into that.",
+    );
+    let backend = Arc::new(Backend::default());
+    *backend.next_ms.lock().expect("next") = until;
+    backend.add(vec![defining.clone(), product.clone(), ops.clone(), owner]);
+    let (state, summarizer, dir) = cached_state(backend.clone(), &daily_config(true)).await;
+    fill(&state).await;
+    // A manual summary already stands, so the daily one has a timeline to
+    // push it into.
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    state
+        .store
+        .put_discuss_record(
+            &channel,
+            "",
+            &vibe_talk::contract::DiscussRecord {
+                current_summary: Some(vibe_talk::contract::DiscussSummary {
+                    view: "flat".to_owned(),
+                    text: "An earlier manual summary.".to_owned(),
+                    created_ms: base,
+                    ..Default::default()
+                }),
+                timeline: Vec::new(),
+            },
+        )
+        .await
+        .expect("file the manual summary");
+    // The product report is already read. A daily summary covers the day
+    // anyway, and it mustn't move any other read state.
+    state
+        .store
+        .dismiss(&channel, std::slice::from_ref(&product.id))
+        .await
+        .expect("read the product report");
+
+    summarizer.answer_prompts_with(vec![
+        format!(
+            "## Product changes\n\nDiscuss bookmarks now survive a reload, so a reader can \
+             leave a long summary and come back to the place they saved. That was the last \
+             route known to lose their position [m:{}].\n\n## Ops and infrastructure\n\nA full \
+             disk stopped three gate checks before they started, and deleting build output \
+             was enough for the same gate to pass. Nothing in that detour changed what a \
+             reader can do [m:{}].\n\n## Terms I didn't understand\n- quiesce\n- Moonbase",
+            product.id, ops.id
+        ),
+        format!(
+            "{{\"term\":\"quiesce\",\"definition\":\"waiting until the cache writer has filed \
+             everything it was handed\",\"source_kind\":\"message\",\"source_id\":\"{}\"}}",
+            defining.id
+        ),
+        "{\"term\": null}".to_owned(),
+    ]);
+    let report = run_pass(&state, until).await.expect("daily pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+
+    let calls = summarizer.prompt_calls();
+    assert!(calls[0].0.contains("coding agents' own reports"));
+    assert!(calls[0]
+        .0
+        .contains("never present churn as product progress"));
+    assert!(calls[0].1.contains("[MESSAGE]"), "{}", calls[0].1);
+    assert!(!calls[0].1.contains("[UNREAD]"));
+    assert!(calls[0].1.contains("Discuss bookmarks landed"));
+    let record = state
+        .store
+        .discuss_record(&channel, "")
+        .await
+        .expect("record")
+        .expect("a record stands");
+    let summary = record.current_summary.expect("daily summary is current");
+    assert_eq!(summary.view, "daily");
+    assert_eq!(summary.since_ms, Some(base));
+    assert_eq!(summary.created_ms, until);
+    assert!(summary.markable_ids.is_empty());
+    let (product_text, ops_text) =
+        vibe_talk::catchup::product_ops_sections(&summary.text).expect("both sections stand");
+    assert!(product_text.contains("bookmarks now survive"));
+    assert!(!product_text.contains("full disk"));
+    assert!(ops_text.contains("full disk"));
+    assert_eq!(
+        record.timeline.len(),
+        1,
+        "the manual summary kept its place"
+    );
+
+    // One deeper search learned quiesce. Moonbase had no definition, so the
+    // one batched question names only it.
+    let daily = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &daily.channels[WRITE_CHANNEL];
+    assert_eq!(held.learned_terms, vec!["quiesce".to_owned()]);
+    assert_eq!(
+        held.pending_question
+            .as_ref()
+            .map(|pending| pending.terms.clone()),
+        Some(vec!["Moonbase".to_owned()])
+    );
+    assert_eq!(backend.posts.lock().expect("posts").len(), 1);
+
+    // The same day can't spend again, however often the scheduler looks.
+    let calls_before = summarizer.prompt_calls().len();
+    assert_eq!(
+        run_pass(&state, until + 3_600_000)
+            .await
+            .expect("again")
+            .due,
+        0
+    );
+    assert_eq!(summarizer.prompt_calls().len(), calls_before);
+
+    // The coding agent answers, and the next day also uses quiesce. The
+    // extraction happens before that day's summary, whose warm-up therefore
+    // carries both learned definitions.
+    backend.add(vec![
+        message_at(
+            until + 3_600_000,
+            "agent",
+            "Moonbase is the nightly job that sweeps regenerable caches from idle slots.",
+        ),
+        message_at(
+            until + 7_200_000,
+            "agent",
+            "Search now finds bookmarked passages by their words. Moonbase ran cleanly and \
+             the lane used quiesce before the final cache check.",
+        ),
+    ]);
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        "{\"defined\":true,\"definition\":\"the nightly job that sweeps regenerable caches \
+         from idle slots\"}"
+            .to_owned(),
+        "## Product changes\n\nSearch can now find a bookmarked passage by its words.\n\n\
+         ## Ops and infrastructure\n\nThe nightly cache sweep ran cleanly, and no build or \
+         disk work blocked the feature.\n\n## Terms I didn't understand\n- None"
+            .to_owned(),
+    ]);
+    let report = run_pass(&state, until + DAY).await.expect("next day");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 1, 0));
+    let calls = summarizer.prompt_calls();
+    let summary_prompt = &calls.last().expect("summary call").1;
+    assert!(
+        summary_prompt.contains("learned-glossary (unreviewed)"),
+        "{summary_prompt}"
+    );
+    assert!(summary_prompt.contains("Moonbase"));
+    assert!(summary_prompt.contains("cache writer has filed"));
+    let daily = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    assert!(daily.channels[WRITE_CHANNEL].pending_question.is_none());
+    assert_eq!(
+        daily.channels[WRITE_CHANNEL].learned_terms,
+        vec!["Moonbase".to_owned()]
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_or_failed_day_is_visible_and_doesnt_retry() {
+    let base = base_ms();
+    let backend = Arc::new(Backend::default());
+    backend.add(vec![message_at(
+        base + 3_600_000,
+        "agent",
+        "A feature landed, and a disk filled up.",
+    )]);
+    let (state, summarizer, dir) = cached_state(backend, &daily_config(false)).await;
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![
+        "A feature landed and a disk filled up.\n\n## Terms I didn't understand\n- None".to_owned(),
+    ]);
+    let report = run_pass(&state, base + DAY).await.expect("pass");
+    assert_eq!((report.due, report.summarised, report.failed), (1, 0, 1));
+    let daily = load_state(&dir.path().join("daily-summaries/state.json")).expect("state");
+    let held = &daily.channels[WRITE_CHANNEL];
+    assert_eq!(held.outcome, "failed");
+    assert!(
+        held.failure
+            .as_deref()
+            .is_some_and(|why| why.contains("Product changes")),
+        "{held:?}"
+    );
+    assert!(
+        state
+            .store
+            .discuss_record(&ChannelId(WRITE_CHANNEL.to_owned()), "")
+            .await
+            .expect("record")
+            .is_none(),
+        "nothing malformed reached Discuss"
+    );
+    assert_eq!(
+        run_pass(&state, base + DAY + 900_000)
+            .await
+            .expect("again")
+            .due,
+        0
+    );
+    assert_eq!(summarizer.prompt_calls().len(), 1);
+    let health = vibe_talk::http::daily::health(&state);
+    assert_eq!(health["failed"], serde_json::json!(1));
+    assert!(!health.to_string().contains(WRITE_CHANNEL));
+}
+
+#[tokio::test]
+async fn no_named_channels_means_no_calls_and_no_state() {
+    let backend = Arc::new(Backend::default());
+    backend.add(vec![message_at(
+        base_ms() + 1_000,
+        "agent",
+        "work happened",
+    )]);
+    let (state, summarizer, dir) = cached_state(backend, "").await;
+    fill(&state).await;
+    assert_eq!(
+        run_pass(&state, base_ms() + DAY).await.expect("pass").due,
+        0
+    );
+    assert!(summarizer.prompt_calls().is_empty());
+    assert!(!dir.path().join("daily-summaries/state.json").exists());
+}
+
+#[test]
+fn terse_summaries_keep_churn_distinct_without_moving_their_cache_key() {
+    assert!(vibe_talk::summarize::PRODUCT_OPS_STYLE
+        .contains("never make churn sound like product progress"));
+    assert!(vibe_talk::summarize::threads::THREAD_STYLE
+        .contains("never made to sound like product progress"));
+}

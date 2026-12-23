@@ -60,6 +60,7 @@ pub mod access_layer;
 pub mod api;
 pub mod assets;
 pub mod bearer_layer;
+pub mod daily;
 pub mod json_error_layer;
 pub mod panic_layer;
 pub mod redact_layer;

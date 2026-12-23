@@ -87,7 +87,7 @@ pub const PROMPT_ID: &str = "voice-agent-system";
 
 /// Bump this whenever any of the five prompt files changes, and update every pinned fingerprint
 /// below to match. The test that compares them is what makes the version mean something.
-pub const PROMPT_VERSION: u32 = 15;
+pub const PROMPT_VERSION: u32 = 16;
 
 /// The [`fingerprint`] of [`OWNER_INSTRUCTIONS_HEADING`] at [`PROMPT_VERSION`]. It reaches the
 /// agent only with the owner's instructions, so it is pinned on its own rather than inside a
@@ -95,13 +95,13 @@ pub const PROMPT_VERSION: u32 = 15;
 pub const PINNED_OWNER_HEADING_FINGERPRINT: &str = "fnv1a64:946b5fc6e4828976";
 
 /// The [`fingerprint`] of the read-only prompt at [`PROMPT_VERSION`].
-pub const PINNED_READ_FINGERPRINT: &str = "fnv1a64:3c7aaeb5c64649e4";
+pub const PINNED_READ_FINGERPRINT: &str = "fnv1a64:f8c46d1c263e2771";
 
 /// The [`fingerprint`] of the sending prompt that asks first, at [`PROMPT_VERSION`].
-pub const PINNED_WRITE_CONFIRM_FINGERPRINT: &str = "fnv1a64:d4f7f3a93389d578";
+pub const PINNED_WRITE_CONFIRM_FINGERPRINT: &str = "fnv1a64:03861ab27417dd45";
 
 /// The [`fingerprint`] of the sending prompt that posts at once, at [`PROMPT_VERSION`].
-pub const PINNED_WRITE_DIRECT_FINGERPRINT: &str = "fnv1a64:f3bdcc90bab23977";
+pub const PINNED_WRITE_DIRECT_FINGERPRINT: &str = "fnv1a64:c7e80efe351e9d9a";
 
 /// Which instructions follow the base: what this caller can do, and how the owner wants sends
 /// confirmed.
@@ -699,6 +699,19 @@ mod tests {
     use crate::send_approval::Approval;
 
     const VARIANTS: [Variant; 3] = [Variant::Read, Variant::WriteConfirm, Variant::WriteDirect];
+
+    #[test]
+    fn every_spoken_summary_separates_product_from_churn() {
+        for variant in VARIANTS {
+            let text = prompt(variant).text;
+            assert!(
+                text.contains("Every summary separates product changes"),
+                "{text}"
+            );
+            assert!(text.contains("never weave that"), "{text}");
+            assert!(text.contains("nothing changed for the product"), "{text}");
+        }
+    }
 
     #[test]
     fn prompt_fingerprint_is_pinned_to_its_version() {

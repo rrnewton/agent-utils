@@ -78,6 +78,11 @@ impl ApiError {
     fn bad_request(detail: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", detail)
     }
+
+    /// The code and detail together, for a background job's visible failure record.
+    pub(super) fn summary(&self) -> String {
+        format!("{}: {}", self.code, self.detail)
+    }
 }
 
 /// Why a request answered a 5xx, carried on the response for the access middleware's one
@@ -1163,6 +1168,9 @@ fn health_body(state: &AppState) -> serde_json::Value {
                 && state.summarizer.unavailable_reason().is_none(),
             "discuss_enabled": state.catchup_summarizer.is_some(),
         },
+        // `#3233`: counts and instants only. The state file beside the store
+        // holds the per-channel receipt, behind the deployment's own files.
+        "daily_summaries": super::daily::health(state),
         // `#2723` (liaison 1743 (c)): the posting standing word alone. The
         // public health check names no account: the username and id stay in
         // diagnostics and client-config, behind authentication.
@@ -3851,7 +3859,7 @@ fn glossary_not_available() -> ApiError {
 
 /// Reviewed glossary entries for one channel: the warm-up files the channel
 /// loads, parsed. Unreadable files are left out, as the warm-up leaves them.
-fn reviewed_glossary_entries(
+pub(super) fn reviewed_glossary_entries(
     state: &AppState,
     channel_id: Option<&str>,
 ) -> Vec<crate::glossary::GlossaryEntry> {
@@ -3879,7 +3887,9 @@ fn reviewed_glossary_entries(
 }
 
 /// Dynamic entries for this deployment (empty without a state directory).
-fn dynamic_glossary_entries(state: &AppState) -> Vec<crate::glossary_dynamic::DynamicEntry> {
+pub(super) fn dynamic_glossary_entries(
+    state: &AppState,
+) -> Vec<crate::glossary_dynamic::DynamicEntry> {
     crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
         .map(|dir| crate::glossary_dynamic::load_entries(&dir))
         .unwrap_or_default()
@@ -4472,28 +4482,43 @@ pub async fn glossary_delete(
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
 }
 
-/// `POST .../glossary/extract`: find a reply after the question and extract.
-pub async fn glossary_extract(
-    State(state): State<AppState>,
-    _scope: WriteScope,
-    Path(channel_id): Path<String>,
-    Json(request): Json<GlossaryCandidateRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    let channel = ops::allowed_channel(&state, &channel_id).await?;
-    // `#3364`: an internal term isn't a typed search, so stray edge spaces in it
-    // mustn't suddenly demand word boundaries.
-    let term = request
-        .term
-        .clone()
-        .unwrap_or_else(|| request.selected.clone())
-        .trim()
-        .to_owned();
+/// One definition extracted from a coding agent's reply, with its source link.
+pub(super) struct ExtractedDefinition {
+    /// The one-sentence definition, already filed in the learned glossary.
+    pub definition: String,
+    /// The reply's in-app address.
+    pub href: String,
+}
+
+/// Find a reply after a glossary question and file what it defines.
+///
+/// The page's Ask button and the daily glossary cycle (`#3233`) share this
+/// path, so an unattended question can't learn a definition by weaker rules
+/// than a reader's press would. `Ok(None)` means no reply defines the term
+/// yet. A model failure is an error rather than a miss, because the daily
+/// job has to record it visibly instead of quietly asking again.
+///
+/// # Errors
+///
+/// A sentence naming the search or model failure, with no upstream text the
+/// caller hasn't already decided how to show.
+pub(super) async fn extract_glossary_reply(
+    state: &AppState,
+    caller: Scope,
+    channel_id: &str,
+    term: &str,
+    question_id: Option<&str>,
+    asked_ms: i64,
+) -> Result<Option<ExtractedDefinition>, String> {
+    let channel = ops::allowed_channel(state, channel_id)
+        .await
+        .map_err(|error| error.to_string())?;
     let answer = crate::server_search::search(
-        &state,
-        Scope::Write,
+        state,
+        caller,
         vec![channel],
         &crate::server_search::Ask {
-            q: term.clone(),
+            q: term.to_owned(),
             tz: None,
             below_ms: None,
             limit: Some(50),
@@ -4503,32 +4528,33 @@ pub async fn glossary_extract(
     let hits = answer.map(|a| a.hits).unwrap_or_default();
     let mut candidates: Vec<_> = hits
         .into_iter()
-        .filter(|m| {
-            Some(m.id.as_str()) != request.question_id.as_deref()
-                && m.created_ms().unwrap_or(0) > request.asked_ms.unwrap_or(0)
-        })
+        .filter(|m| Some(m.id.as_str()) != question_id && m.created_ms().unwrap_or(0) > asked_ms)
         .collect();
     candidates.sort_by_key(|m| {
         (
-            m.reply_to.as_ref().map(|id| id.as_str()) == request.question_id.as_deref(),
+            m.reply_to.as_ref().map(|id| id.as_str()) == question_id,
             m.created_ms().unwrap_or(0),
         )
     });
-    let reply = candidates.pop();
-    let Some(reply) = reply else {
-        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+    let Some(reply) = candidates.pop() else {
+        return Ok(None);
     };
     let (Some(summarizer), Some(model)) = (
         state.catchup_summarizer.clone(),
         state.catchup_model.clone(),
     ) else {
-        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+        return Ok(None);
     };
-    let prompt = format!("Extract a one-sentence definition of {term:?} ONLY if this reply explains what it is. Answer ONLY JSON {{\"defined\":true,\"definition\":\"...\"}} or {{\"defined\":false,\"definition\":null}}. Reply: {}", reply.content.chars().take(3000).collect::<String>());
+    let prompt = format!(
+        "Extract a one-sentence definition of {term:?} ONLY if this reply explains what it \
+         is. Answer ONLY JSON {{\"defined\":true,\"definition\":\"...\"}} or \
+         {{\"defined\":false,\"definition\":null}}. Reply: {}",
+        reply.content.chars().take(3000).collect::<String>()
+    );
     let raw = summarizer
         .complete_prompt("You extract glossary definitions.", &prompt)
         .await
-        .unwrap_or_default();
+        .map_err(|error| error.to_string())?;
     let parsed: Option<serde_json::Value> = raw
         .find('{')
         .zip(raw.rfind('}'))
@@ -4539,24 +4565,28 @@ pub async fn glossary_extract(
         .and_then(|v| v["definition"].as_str())
         .map(str::trim)
         .filter(|d| !d.is_empty())
-        .map(ToOwned::to_owned);
+        .map(|d| {
+            d.chars()
+                .take(crate::glossary_dynamic::MAX_DEFINITION_CHARS)
+                .collect::<String>()
+        });
     let Some(definition) = definition else {
-        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+        return Ok(None);
     };
     let provider = state
-        .channel(&channel_id)
+        .channel(channel_id)
         .and_then(|c| c.provider)
         .unwrap_or_else(|| "discord".to_owned());
     let href = crate::catchup::message_link(
         &provider,
-        &channel_id,
+        channel_id,
         "all",
         None,
         &reply.id,
         reply.thread.as_ref().map(|t| t.id.as_str()),
     );
     let source = crate::glossary_dynamic::GlossarySource::Message {
-        channel: channel_id.clone(),
+        channel: channel_id.to_owned(),
         message: reply.id.as_str().to_owned(),
         href: href.clone(),
         label: "agent reply".to_owned(),
@@ -4564,8 +4594,8 @@ pub async fn glossary_extract(
     if let Some(dir) = crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref()) {
         let row = crate::glossary_dynamic::DynamicEntry {
             v: 1,
-            norm: crate::glossary_dynamic::normalize(&term),
-            term: term.clone(),
+            norm: crate::glossary_dynamic::normalize(term),
+            term: term.to_owned(),
             definition: definition.clone(),
             source: Some(source),
             model: model.to_string(),
@@ -4573,14 +4603,48 @@ pub async fn glossary_extract(
             deleted: false,
             case_sensitive: false,
         };
-        let _ = crate::glossary_dynamic::append_row(
+        crate::glossary_dynamic::append_row(
             &crate::glossary_dynamic::glossary_path(&dir),
             &row,
             crate::glossary_dynamic::DEFAULT_MAX_BYTES,
-        );
+        )
+        .map_err(|error| format!("learned glossary append failed: {error}"))?;
     }
+    Ok(Some(ExtractedDefinition { definition, href }))
+}
+
+/// `POST .../glossary/extract`: find a reply after the question and extract.
+pub async fn glossary_extract(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(channel_id): Path<String>,
+    Json(request): Json<GlossaryCandidateRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _ = ops::allowed_channel(&state, &channel_id).await?;
+    // `#3364`: an internal term isn't a typed search, so stray edge spaces in it
+    // mustn't suddenly demand word boundaries.
+    let term = request
+        .term
+        .clone()
+        .unwrap_or_else(|| request.selected.clone())
+        .trim()
+        .to_owned();
+    let found = extract_glossary_reply(
+        &state,
+        Scope::Write,
+        &channel_id,
+        &term,
+        request.question_id.as_deref(),
+        request.asked_ms.unwrap_or(0),
+    )
+    .await
+    .ok()
+    .flatten();
+    let Some(found) = found else {
+        return Ok(Json(serde_json::json!({"state":"unresolved","term":term})));
+    };
     Ok(Json(
-        serde_json::json!({"state":"found","term":term,"definition":definition,"source":{"kind":"message","href":href,"label":"agent reply"}}),
+        serde_json::json!({"state":"found","term":term,"definition":found.definition,"source":{"kind":"message","href":found.href,"label":"agent reply"}}),
     ))
 }
 
@@ -4764,7 +4828,7 @@ fn glossary_not_found(selected: &str, reason: &str) -> crate::contract::Glossary
 
 /// The lookup itself; `record` collects what it did for the log.
 #[allow(clippy::too_many_lines)]
-async fn glossary_lookup_answer(
+pub(super) async fn glossary_lookup_answer(
     state: &AppState,
     channel_id: &str,
     body: &crate::contract::GlossaryLookupRequest,
@@ -5129,6 +5193,94 @@ definition rests on>\"}. When the evidence does not define the words, answer \
     })
 }
 
+/// The warm-up one summary call carries: this channel's reviewed glossary
+/// files, plus learned definitions while daily summaries are enabled.
+///
+/// `#2156` kept learned entries popover-only at first. The daily cycle in
+/// `#3233` exists so the summarizer knows a term next time, though, so
+/// naming a daily channel opens this path too: relevant learned entries
+/// join under their own unreviewed heading, reviewed terms still win, and
+/// the whole warm-up stays inside the configured budget. A third of that
+/// budget is held back for learned terms where any are relevant, or a long
+/// reviewed glossary could starve the very terms the cycle just learned.
+pub(super) fn discuss_warmup(state: &AppState, channel_id: &str, window: &str) -> (String, u64) {
+    let label = state
+        .channel(channel_id)
+        .map(|channel| channel.label)
+        .unwrap_or_default();
+    let files = crate::catchup::select_warmup_files(&state.config.summaries, channel_id, &label);
+    let budget = state.config.summaries.catchup_warmup_max_chars;
+    let include_learned = crate::glossary_dynamic::DYNAMIC_IN_WARMUP
+        || !state.config.summaries.daily_channels.is_empty();
+    let learned: Vec<crate::glossary::GlossaryEntry> = if include_learned {
+        let reviewed = reviewed_glossary_entries(state, Some(channel_id));
+        let window_lower = window.to_lowercase();
+        dynamic_glossary_entries(state)
+            .into_iter()
+            .filter(|row| {
+                window_lower.contains(&row.term.to_lowercase())
+                    && !reviewed
+                        .iter()
+                        .any(|held| held.term.eq_ignore_ascii_case(&row.term))
+            })
+            .map(|row| crate::glossary::GlossaryEntry {
+                term: row.term,
+                definition: row.definition,
+                case_sensitive: row.case_sensitive,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if learned.is_empty() {
+        return crate::catchup::load_warmup_for_window(&files, budget, window);
+    }
+    let reviewed_budget = budget.saturating_mul(2) / 3;
+    let (reviewed, fingerprint) =
+        crate::catchup::load_warmup_for_window(&files, reviewed_budget, window);
+    let mut extra = String::from(
+        "Reference material learned from earlier summaries (unreviewed; background only, \
+         and a reviewed definition above wins where the two disagree):\n\n\
+         ## Reference: learned-glossary (unreviewed)\n",
+    );
+    let room = budget
+        .saturating_sub(reviewed.chars().count())
+        .saturating_sub(usize::from(!reviewed.is_empty()) * 2);
+    for entry in crate::glossary::ranked_entries(&learned, window, &[]) {
+        let line = entry.prompt_line();
+        if extra.chars().count() + line.chars().count() + 1 > room {
+            continue;
+        }
+        extra.push_str(&line);
+        extra.push('\n');
+    }
+    if extra.lines().count() <= 3 {
+        return (reviewed, fingerprint);
+    }
+    let text = if reviewed.is_empty() {
+        extra.trim_end().to_owned()
+    } else {
+        format!("{reviewed}\n\n{}", extra.trim_end())
+    };
+    let fingerprint = crate::glossary::selection_fingerprint(fingerprint, &text);
+    (text, fingerprint)
+}
+
+/// `prompt` with [`discuss_warmup`] in front of it, and the warm-up's fingerprint.
+pub(super) fn with_discuss_warmup(
+    state: &AppState,
+    channel_id: &str,
+    prompt: &str,
+) -> (String, String, u64) {
+    let (warmup, fingerprint) = discuss_warmup(state, channel_id, prompt);
+    let joined = if warmup.is_empty() {
+        prompt.to_owned()
+    } else {
+        format!("{warmup}\n\n{prompt}")
+    };
+    (joined, warmup, fingerprint)
+}
+
 /// Query of `GET …/catchup/preview`: the scope, as the POST body's fields name it.
 #[derive(Debug, Default, Deserialize)]
 pub struct CatchupPreviewQuery {
@@ -5155,6 +5307,10 @@ fn catchup_view(
     match view {
         None | Some("flat") => Ok((TimelineView::Flat, "flat")),
         Some("main") => Ok((TimelineView::Flat, "main")),
+        // A saved daily summary (#3233) covers the channel flat. Update,
+        // New summary and follow-ups over one are ordinary flat reads, and
+        // the summary they save says "flat" again.
+        Some("daily") => Ok((TimelineView::Flat, "flat")),
         Some(other) => Err(ApiError::bad_request(format!(
             "view is \"flat\" (the default) or \"main\", not {other:?}"
         ))),
@@ -5162,7 +5318,7 @@ fn catchup_view(
 }
 
 /// One message's footer-style label, as the catch-up answers carry it.
-fn catchup_label(message: &Message) -> String {
+pub(super) fn catchup_label(message: &Message) -> String {
     format!(
         "{} · {}",
         if message.spoken_time.is_empty() {
@@ -5310,62 +5466,10 @@ pub async fn catchup(
     }
     let owner = crate::owner::Owner::of(&state);
     let mut built = crate::catchup::build_context(&fetched.messages, &fetched.read, &owner);
-    // `vibe-talk-discuss-glossary-per-channel` (#2069): this channel's glossary
-    // files after the default list; with no rules this is the default list.
-    let channel_label = state
-        .channel(&channel_id)
-        .map(|channel| channel.label)
-        .unwrap_or_default();
-    let warmup_files =
-        crate::catchup::select_warmup_files(&state.config.summaries, &channel_id, &channel_label);
-    let (warmup, warmup_fingerprint) = crate::catchup::load_warmup_for_window(
-        &warmup_files,
-        state.config.summaries.catchup_warmup_max_chars,
-        &built.prompt,
-    );
+    let (prompt, warmup, warmup_fingerprint) =
+        with_discuss_warmup(&state, &channel_id, &built.prompt);
     let warmup_chars = warmup.chars().count();
-    if !warmup.is_empty() {
-        built.prompt = format!("{warmup}\n\n{}", built.prompt);
-    }
-    // `#2156 vibe-talk-wtf-glossary-lookup`: learned entries are popover-only
-    // for now (the owner's rule); this path joins them to the warm-up under
-    // their own heading, within the same budget, when the policy opens.
-    if crate::glossary_dynamic::DYNAMIC_IN_WARMUP {
-        if let Some(state_dir) =
-            crate::glossary_dynamic::state_dir_of(state.config.storage.path.as_deref())
-        {
-            let dynamic = crate::glossary_dynamic::load_entries(&state_dir);
-            if !dynamic.is_empty() {
-                let entries: Vec<crate::glossary::GlossaryEntry> = dynamic
-                    .iter()
-                    .map(|row| crate::glossary::GlossaryEntry {
-                        term: row.term.clone(),
-                        definition: row.definition.clone(),
-                        case_sensitive: row.case_sensitive,
-                    })
-                    .collect();
-                let budget = state
-                    .config
-                    .summaries
-                    .catchup_warmup_max_chars
-                    .saturating_sub(warmup_chars);
-                let mut extra = String::from(
-                "Reference material learned from readers (unreviewed; background only):\n\n## Reference: dynamic-glossary (unreviewed)\n",
-            );
-                for entry in crate::glossary::ranked_entries(&entries, &built.prompt, &[]) {
-                    let line = entry.prompt_line();
-                    if extra.chars().count() + line.chars().count() + 1 > budget {
-                        continue;
-                    }
-                    extra.push_str(&line);
-                    extra.push('\n');
-                }
-                if extra.lines().count() > 3 {
-                    built.prompt = format!("{}\n\n{}", extra.trim_end(), built.prompt);
-                }
-            }
-        }
-    }
+    built.prompt = prompt;
     let system = crate::catchup::effective_system_prompt(None);
     let context_ms = u64::try_from(context_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     // Cache-only (`#1348 discuss-cache-only`): a window the cache holds nothing of is
@@ -5899,7 +6003,7 @@ pub async fn catchup_update(
         .cloned()
         .collect();
     let delta_built = crate::catchup::build_context(&delta_messages, &fetched.read, &owner);
-    let mut prompt = delta_built.prompt;
+    let (mut prompt, _, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt);
     prompt.push_str(
         "\n\nThe summary you gave most recently (background: keep it, report only what is new):\n",
     );
@@ -6090,7 +6194,7 @@ pub async fn catchup_update(
         unknown_term_count: delta_terms.len(),
     };
     let merged = crate::contract::DiscussSummary {
-        view: summary.view.clone(),
+        view: view_name.to_owned(),
         since_ms: summary.since_ms,
         window: window.clone(),
         covered_ids: merged_covered,
@@ -6219,7 +6323,7 @@ pub async fn catchup_new_summary(
         .cloned()
         .collect();
     let delta_built = crate::catchup::build_context(&delta_messages, &fetched.read, &owner);
-    let prompt = delta_built.prompt;
+    let (prompt, _, _) = with_discuss_warmup(&state, &channel_id, &delta_built.prompt);
     let system = crate::catchup::effective_system_prompt(None);
     let model_began = std::time::Instant::now();
     let raw = agent
@@ -6389,7 +6493,7 @@ pub async fn catchup_new_summary(
         unknown_term_count: delta_terms.len(),
     };
     let fresh = crate::contract::DiscussSummary {
-        view: summary.view.clone(),
+        view: view_name.to_owned(),
         since_ms: delta_messages
             .iter()
             .filter_map(|held| held.created_ms())

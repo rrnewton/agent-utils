@@ -149,7 +149,12 @@ pub const THREAD_STYLE: &str = "Write line 2 tersely: a fragment is fine. Do not
      line 1 does not carry. For example, for a thread named dashboard-site-refresh, not \"The team \
      is rebuilding the dashboard website and testing performance with production data.\" but \
      \"testing performance with production data, and comparing bottom-up activity summaries with \
-     top-down weekly reports\".";
+     top-down weekly reports\". Keep product changes distinct from ops and \
+     infrastructure churn: a feature or use case that now works, a user-visible fix, an \
+     external deliverable, or a milestone toward the product vision comes first, while \
+     disk, build, test, deploy, cache, quota, or cleanup churn is named separately and \
+     never made to sound like product progress. A thread that's only churn should read \
+     as only churn.";
 
 /// The longest thread name accepted, in characters.
 pub const MAX_SLUG_CHARS: usize = 40;
