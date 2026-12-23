@@ -1,0 +1,47 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-6e86453f05c8eee626acf9fa2097cca8c76c8fc408da44f82ff8ced07eea728c",
+  "op_id": "op-journal2-create",
+  "op_fingerprint": "d9e0fd5cba06d9613cfca13748a6d7f25357ed1f404e525d614533c20c4e271f",
+  "assignment_id": "suite10-journal2",
+  "epoch": 1,
+  "claim_generation": 0,
+  "sequence": 3,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T17:50:46.837609818Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "created",
+    "payload": {
+      "facts": {
+        "task_ref": "agent-utils-3402",
+        "partition": "team-prototype",
+        "role": "worker",
+        "summary": "Portable scratch root, merge sequences, nested unknown fields",
+        "parent": "suite10-round2",
+        "retention": "ephemeral",
+        "standing": false,
+        "fresh_session": "fresh",
+        "deliverables_owned": [
+          "journal2"
+        ],
+        "continued_deliverables": [],
+        "writable_set": {
+          "prefixes": [
+            "ext/minibeads/src",
+            "ext/minibeads/tests",
+            "ext/minibeads/Cargo.toml"
+          ]
+        },
+        "allocations": [],
+        "dependencies": []
+      },
+      "task_ref_present_at_dispatch": true
+    }
+  },
+  "hash": "24dc1dcf508184edf7a2d15388a702f5bfe35474ef440a4844a7237a317cfa50"
+}
