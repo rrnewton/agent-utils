@@ -21,7 +21,7 @@ import pytest
 
 import agentctl.chat as chat_module
 import agentctl.chat_runtime as runtime_module
-from agentctl.agent import AtomicWritePolicy, Target, enqueue
+from agentctl.agent import AtomicWritePolicy, Target, _enqueue_kind, enqueue
 from agentctl.chat import Bridge, Config, _read, _write, submit_reply
 from agentctl.chat_input import InputStreamError
 from agentctl.chat_output import PaneAgentStatus, PaneOutputSnapshot, PaneOutputStream
@@ -1034,7 +1034,7 @@ def test_queue_reservation_survives_failed_enqueue_and_restart_accounts_sidecars
         raise OSError("injected enqueue failure")
 
     with monkeypatch.context() as failed:
-        failed.setattr(chat_module, "enqueue", failed_enqueue)
+        failed.setattr(chat_module, "_enqueue_kind", failed_enqueue)
         for _ in range(2):
             with pytest.raises(OSError, match="injected enqueue failure"):
                 rig.bridge._deliver()
@@ -1689,21 +1689,23 @@ def test_recovery_preserves_prompt_registration_before_worker_enqueue(
     rig: Rig, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     blocked = Gate()
+    original_enqueue = _enqueue_kind
 
-    def delayed_enqueue(root: str, text: str, *, message_id: str,
+    def delayed_enqueue(root: str, text: str, *, send_kind: str, message_id: str,
                         max_artifact_bytes: int | None = None,
                         atomic_policy: AtomicWritePolicy | None = None) -> str:
         blocked.wait()
-        return enqueue(root, text, message_id=message_id,
-                       max_artifact_bytes=max_artifact_bytes, atomic_policy=atomic_policy)
+        return original_enqueue(
+            root, text, send_kind=send_kind, message_id=message_id,
+            max_artifact_bytes=max_artifact_bytes, atomic_policy=atomic_policy)
 
-    monkeypatch.setattr(runtime_module, "enqueue", delayed_enqueue)
+    monkeypatch.setattr(runtime_module, "_enqueue_kind", delayed_enqueue)
     try:
         rig.accept()
         assert blocked.entered.wait(5)
         registered = dict(rig.runtime.delivery_inflight)
         assert len(registered) == 1
-        identifier, prompt = next(iter(registered.items()))
+        identifier, (prompt, _kind) = next(iter(registered.items()))
         assert not (rig.state / "queue" / "inbox" / f"{identifier}.json").exists()
         rig.runtime._reload_records()
         assert rig.bridge._prompt_text_cache is not None
@@ -1799,13 +1801,62 @@ def test_prompt_created_during_drain_cooldown_is_retained_until_worker_accepts_i
     rig.runtime.next_drain = time.monotonic() + 30
 
     rig.runtime._stage(set())
-    assert rig.runtime.delivery_prompts == {identifier: prompt}
+    assert rig.runtime.delivery_prompts == {identifier: (prompt, "bridge-notice")}
     assert ("drain", "queue") not in rig.runtime.jobs
     rig.runtime.next_drain = 0
     rig.runtime._stage(set())
     rig.until(lambda: prompt in rig.harness.prompts and ("drain", "queue") not in rig.runtime.jobs)
     assert rig.harness.prompts.count(prompt) == 1
     assert identifier not in rig.runtime.delivery_prompts
+
+
+def test_one_batch_stamps_owner_requests_and_bridge_feedback_apart(rig: Rig) -> None:
+    # One delivery batch mixes the owner's request with bridge
+    # feedback, so each prompt's kind has to travel with it through
+    # the cooldown rather than being guessed from its id at enqueue.
+    import json as _json
+
+    lookup = rig.harness.lookup = Gate()
+    rig.accept("first", "cursor-first")
+    assert lookup.entered.wait(5)
+    rig.accept()
+    identifier = "feedback-batch"
+    prompt = "Bridge feedback riding in the same batch"
+    rig.runtime.feedback_pending[identifier] = (prompt, False)
+    rig.runtime.feedback_dirty = True
+    rig.runtime._stage(set())
+    kinds = {name: kind for name, (_text, kind) in rig.runtime.delivery_prompts.items()}
+    assert kinds[identifier] == "bridge-notice"
+    assert set(kinds.values()) == {"owner-prompt", "bridge-notice"}
+    lookup.release.set()
+    rig.until(lambda: rig.phase() == "awaiting_reply"
+              and rig.phase("first") == "awaiting_reply"
+              and ("drain", "queue") not in rig.runtime.jobs)
+    stamped = {}
+    for phase in ("inbox", "inflight", "processed", "failed"):
+        for path in (rig.state / "queue" / phase).glob("*.json"):
+            document = _json.loads(path.read_text())
+            stamped[document["id"]] = document["send_kind"]
+    assert {name: stamped[name] for name in kinds} == kinds
+    assert set(stamped.values()) == {"owner-prompt", "bridge-notice"}
+
+
+def test_one_shot_delivery_stamps_owner_and_feedback_apart(rig: Rig) -> None:
+    import json as _json
+
+    rig.bridge._ingest_result({"messages": [_message()]})
+    identity = "a" * 64
+    _write(rig.state / "feedback" / f"{identity}.json", {
+        "queue_id": f"feedback-{identity}", "text": "bridge feedback",
+        "created_at": "2026-01-02T00:00:00Z"})
+    rig.bridge._deliver()
+    stamped = {}
+    for phase in ("inbox", "inflight", "processed", "failed"):
+        for path in (rig.state / "queue" / phase).glob("*.json"):
+            document = _json.loads(path.read_text())
+            stamped[document["id"]] = document["send_kind"]
+    assert stamped[f"feedback-{identity}"] == "bridge-notice"
+    assert set(stamped.values()) == {"owner-prompt", "bridge-notice"}
 
 
 def test_full_worker_lanes_do_not_create_zero_timeout_retry_spin(rig: Rig) -> None:

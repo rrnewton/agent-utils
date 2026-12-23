@@ -2629,7 +2629,9 @@ pub fn deliver_tui_messages_at(
             5000,
         )),
         max_attempts: env_u64("SUBAGENTS_TUI_DELIVERY_MAX_ATTEMPTS", 2),
-        ..crate::agent::DrainOptions::default()
+        // A drain alone, so nothing here stamps a kind; the items
+        // it types carry their own.
+        ..crate::agent::DrainOptions::of_kind(crate::agent::SendKind::Ordinary)
     };
     let root = agent_dir_at(base, &record.name)?;
     let result = crate::agent::drain(&client, &shared_tui_target(record), &root, options).map_err(
@@ -5140,7 +5142,8 @@ fn submit_tui_text_at(
             ready_timeout,
             working_timeout: Duration::from_millis(working_timeout_ms),
             max_attempts: env_u64("SUBAGENTS_TUI_DELIVERY_MAX_ATTEMPTS", 2),
-            ..crate::agent::DrainOptions::default()
+            // Its one caller is the migration health check.
+            ..crate::agent::DrainOptions::of_kind(crate::agent::SendKind::StatusRequest)
         },
     )
     .map_err(|error| ForeignOwnershipError {

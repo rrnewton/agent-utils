@@ -384,6 +384,7 @@ fn manifest_candidate_index_enumerates_muse_for_a_session_less_record() {
     let mut record = manager.load("worker").unwrap();
     record.goal_session_id = Some("11111111-1111-1111-1111-111111111111".to_owned());
     manager.save(&record).unwrap();
+    let before = tree_snapshot(&registry);
     let refused = manager
         .revive_recorded_only("worker", Duration::from_secs(30))
         .unwrap_err()
@@ -391,5 +392,45 @@ fn manifest_candidate_index_enumerates_muse_for_a_session_less_record() {
     assert!(
         refused.contains("recorded-only revive refuses discovery"),
         "{refused}"
+    );
+    assert_eq!(
+        tree_snapshot(&registry),
+        before,
+        "the goal-pin refusal changed the registry"
+    );
+    // A standing revive debt doesn't buy the lane a success
+    // either. The debt shortcut amends under the binding and
+    // designation locks and answers settled, so a gate behind it
+    // would let `team act` read a session-less lane nobody
+    // launched as a completed revive; the debt stands untouched
+    // for a revive that can really run.
+    let debts = registry.join(".revive-debts");
+    agent::create_private_directory(&debts, "revive debt directory", false, false).unwrap();
+    agent::atomic_json(
+        &debts.join(format!("{}.json", record.token)),
+        &json!({
+            "schema": "agentctl-revive-debt/v1",
+            "name": "worker",
+            "journal": "old-generation.json",
+            "published_token": record.token,
+            "archive_identity": "old-generation",
+            "old_tokens": ["old-generation"],
+            "owed_at": 100.0,
+        }),
+    )
+    .unwrap();
+    let before = tree_snapshot(&registry);
+    let refused = manager
+        .revive_recorded_only("worker", Duration::from_secs(30))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("recorded-only revive refuses discovery"),
+        "{refused}"
+    );
+    assert_eq!(
+        tree_snapshot(&registry),
+        before,
+        "the debt refusal changed the registry"
     );
 }

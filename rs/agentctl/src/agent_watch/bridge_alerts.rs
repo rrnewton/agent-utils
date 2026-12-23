@@ -836,20 +836,20 @@ fn judge(
                 status: "deferred",
                 code: Some("lock_busy".to_owned()),
                 ..Judged::default()
-            }
+            };
         }
         BridgeRead::Unchecked => {
             return Judged {
                 status: "unchecked",
                 code: Some("budget".to_owned()),
                 ..Judged::default()
-            }
+            };
         }
         BridgeRead::OptOut => {
             return Judged {
                 status: "opt_out",
                 ..Judged::default()
-            }
+            };
         }
         BridgeRead::Unreadable => {
             return Judged {
@@ -857,7 +857,7 @@ fn judge(
                 kind: Some("could_not_check".to_owned()),
                 code: Some("state_unreadable".to_owned()),
                 ..Judged::default()
-            }
+            };
         }
         BridgeRead::Deregistration {
             code,
@@ -1027,7 +1027,7 @@ fn load_saved(path: Option<&Path>) -> (Option<BridgeSaved>, &'static str) {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Some(BridgeSaved::default()), "absent")
+            return (Some(BridgeSaved::default()), "absent");
         }
         Err(_) => return (None, "unreadable"),
     };
@@ -1671,7 +1671,12 @@ fn send_bridge_notice(
     let mut sent: Option<Sent> = None;
     for candidate in candidates {
         let cloud = candidate.kind == "cloud";
-        match notifier.notify_urgent_identified(&candidate.name, &text(!cloud), &message_id) {
+        match notifier.notify_urgent_identified_with_kind(
+            SendKind::BridgeNotice,
+            &candidate.name,
+            &text(!cloud),
+            &message_id,
+        ) {
             Ok((_, queued_id)) => {
                 attempts.push(json!({"name": candidate.name, "outcome": "sent"}));
                 sent = Some(Sent::Agent {

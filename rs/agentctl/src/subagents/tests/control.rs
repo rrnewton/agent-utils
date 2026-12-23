@@ -40,6 +40,19 @@ fn register(fixture: &Fixture, agent_name: &str, pid: u64) -> String {
         document.as_object_mut().unwrap().remove(key);
     }
     agent_queue::registry::prepare(&registry(fixture)).unwrap();
+    // These fixtures mean real managers, and an assigned edge alone
+    // creates no authority any more.
+    document["manager_role"] = json!({
+        "schema": "agentctl-manager-role/v1", "state": "granted",
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "root": {"name": "coordinator",
+            "registry": fs::canonicalize(registry(fixture)).unwrap().display().to_string(),
+            "token": "coordinator-generation"},
+        "changed_at": 1.0,
+        "proof": {"kind": "designated-coordinator", "agent": "coordinator",
+            "token": "coordinator-generation"},
+        "charter_attempt": 1,
+    });
     let directory = agent_directory(fixture, agent_name);
     DirBuilder::new().mode(0o700).create(&directory).unwrap();
     agent::atomic_json(&directory.join("agent.json"), &document).unwrap();
@@ -594,9 +607,17 @@ fn a_nested_parents_former_tokens_resolve_its_children_and_designation() {
     register(&fixture, "nested-parent", 88);
     register(&fixture, "child", 66);
     let manager = fixture.manager();
+    // The grant rides in the extensions beside the former tokens,
+    // as a real nested row keeps both. Dropping it here would make
+    // the parent nominal, and the child would roll up for a reason
+    // this case doesn't mean to test.
+    let flat = record(&fixture, "nested-parent");
     let nested = nested_v2_record(
-        &record(&fixture, "nested-parent"),
-        json!({"former_tokens": ["nested-parent-old"]}),
+        &flat,
+        json!({
+            "former_tokens": ["nested-parent-old"],
+            "manager_role": flat["manager_role"],
+        }),
     );
     agent::atomic_json(
         &registry(&fixture).join("agents/nested-parent/agent.json"),
@@ -618,6 +639,7 @@ fn a_nested_parents_former_tokens_resolve_its_children_and_designation() {
         Some("nested-parent")
     );
     assert_eq!(facts.counts()["nested-parent"].direct, 1);
+    assert_eq!(manager.counted_direct_reports("nested-parent"), ["child"]);
     let tree = manager.tree().unwrap();
     let roots = tree["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 1, "{tree}");
@@ -773,6 +795,20 @@ fn the_tree_hangs_every_agent_under_its_manager_and_the_rest_under_the_coordinat
     register(&fixture, "lieutenant", 77);
     register(&fixture, "worker", 66);
     register(&fixture, "loner", 55);
+    // Only the lieutenant manages a span here. The fixture grants
+    // everyone, and this case reads the rendered words whole, so
+    // the other rows drop the role the case doesn't mean them to
+    // hold rather than teaching the expectation to call a loner a
+    // granted manager.
+    for name in ["coordinator", "worker", "loner"] {
+        let mut document = record(&fixture, name);
+        document.as_object_mut().unwrap().remove("manager_role");
+        agent::atomic_json(
+            &agent_directory(&fixture, name).join("agent.json"),
+            &document,
+        )
+        .unwrap();
+    }
     let manager = fixture.manager();
     manager.coordinator_set("coordinator").unwrap();
     manager
@@ -817,7 +853,7 @@ fn the_tree_hangs_every_agent_under_its_manager_and_the_rest_under_the_coordinat
     assert_eq!(
         text,
         "owner (principal)\ncoordinator (designated coordinator; running; pinned)\n\
-         ├── lieutenant (running; pinned)\n\
+         ├── lieutenant (running; pinned; granted manager)\n\
          │   └── worker (running)\n\
          └── loner (running; no manager recorded)\n"
     );
@@ -881,7 +917,9 @@ fn relationship_sends_resolve_manager_children_and_skip_level() {
         ("coordinator".to_owned(), false)
     );
 
-    // --to-children from the lieutenant reaches its lanes only.
+    // --to-children reaches proved reports only. The loner hangs
+    // under the coordinator for display, and that placement alone
+    // doesn't put it in the coordinator's broadcast.
     assert_eq!(
         manager.live_children("lieutenant").unwrap(),
         ["lane", "lane-b"]
@@ -891,9 +929,15 @@ fn relationship_sends_resolve_manager_children_and_skip_level() {
         ["lieutenant"]
     );
     assert!(manager.live_children("lane").unwrap().is_empty());
+    assert!(!manager.manages("coordinator", "loner"));
 
-    // list/status scan facts: managed_by rides on each row already.
-    assert_eq!(manager.children_count("coordinator"), 1);
+    // list/status nesting counts the loner where the tree hung
+    // it, while the counted span doesn't.
+    assert_eq!(manager.children_count("coordinator"), 2);
+    assert_eq!(
+        manager.counted_direct_reports("coordinator"),
+        ["lieutenant"]
+    );
     assert_eq!(manager.children_count("lieutenant"), 2);
     assert_eq!(manager.children_count("lane"), 0);
     let status = manager.status("lieutenant").unwrap();
@@ -1692,8 +1736,9 @@ fn tree_children_order_coordinators_before_workers() {
 #[test]
 fn an_invalid_designation_designates_nobody_and_keeps_children_counts() {
     // #2950: a designation whose schema the Rust validation rejects
-    // designates nobody for ordering, and children counts — which
-    // read edges only — stay true instead of zeroing.
+    // designates nobody for ordering, and children counts read a
+    // tree with no root instead of zeroing, since granted reports
+    // don't need one. Both managers here hold grants.
     let fixture = Fixture::new();
     register(&fixture, "lead", 81);
     register(&fixture, "sub", 82);

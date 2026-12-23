@@ -315,10 +315,11 @@ def test_asserted_spec_session_keeps_its_source_at_stop(
 ) -> None:
     manager, _fake = setup(tmp_path, monkeypatch)
     manager.start("worker", cwd=str(tmp_path))
+    # Null the recorded forms on disk and read the lane back, so the
+    # record under test is the sessionless one storage holds rather
+    # than a live object edited beside its own nested storage.
+    _null_recorded_session(manager)
     record = manager.get("worker")
-    record.native_session = None
-    record.session_agent = None
-    record.session_value = None
     spec = dict(record.launch_spec or {})
     spec["native_session"] = {"agent": "codex", "value": "asserted-session", "source": "asserted"}
     record.set_launch_spec(spec)

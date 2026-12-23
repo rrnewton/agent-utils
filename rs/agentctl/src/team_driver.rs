@@ -2188,19 +2188,20 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
                 .send_identified(
                     &lead,
                     &stamped,
-                    crate::agent::DrainOptions::default(),
+                    crate::agent::DrainOptions::of_kind(crate::agent::SendKind::Handoff),
                     Some(message_id),
                     None,
                 )
                 .map_err(|error| fail(error.to_string()))?;
         } else {
             manager
-                .queue_identified(
+                .queue_identified_kind(
                     &lead,
                     &stamped,
                     None,
                     Some("team-handoff"),
                     Some(message_id),
+                    crate::agent::SendKind::Handoff,
                 )
                 .map_err(|error| fail(error.to_string()))?;
         }
@@ -2365,7 +2366,9 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
                     max_items: Some(1),
                     idle_only: true,
                     deliver_while_working: false,
-                    ..crate::agent::DrainOptions::default()
+                    // A drain alone, so nothing here stamps a kind;
+                    // the items it types carry their own.
+                    ..crate::agent::DrainOptions::of_kind(crate::agent::SendKind::Ordinary)
                 };
                 match manager.drain(agent, options) {
                     Ok(result) => Ok(match result.outcome {

@@ -26,7 +26,8 @@ from pathlib import Path
 from herdr_agent_differential import (
     FIXTURE_HERDR, REPO_ROOT, Harness, Outcome, PairCase, Report, _normalize as _normalize_outcome,
     _command_index, _fixture_identity, _signal_cleaned_tempdir,
-    _option_values, _printed_token, _queue_snapshot, _revive_interop, _state, _submitted,
+    _intended_unowned, _option_values, _printed_token, _queue_snapshot, _revive_interop,
+    _state, _submitted,
     SENDER_HEADER,
     _normalize_recovery_text, _record_sha256_shaped, _stop_recovery_arguments,
     guarded_path, host_cli_refusal, init_case_repository, with_case_git, with_case_systemctl,
@@ -212,6 +213,32 @@ def _json(outcome: Outcome) -> object:
         return outcome.stdout
 
 
+def _paired_agree(python: object, rust: object,
+                  same_edition: bool = False) -> bool:
+    """Two raw parsed documents agree: `_normalize`'s root-specific
+    shape, plus the one intended coordination difference
+    `_intended_unowned` asserts. Every paired JSON comparison in
+    this file goes through here, so a marker can't diverge in one
+    group and pass unexamined in another. A harness running one
+    edition on both sides says so, because that pair allows no
+    intended difference at all."""
+    checked = _intended_unowned(python, rust, same_edition)
+    return checked is not None \
+        and _normalize(checked[0]) == _normalize(checked[1])
+
+
+def _parsed(outcome: Outcome) -> object:
+    try:
+        return json.loads(outcome.stdout)
+    except (TypeError, ValueError):
+        return outcome.stdout
+
+
+def _json_agree(python: Outcome, rust: Outcome,
+                same_edition: bool = False) -> bool:
+    return _paired_agree(_parsed(python), _parsed(rust), same_edition)
+
+
 #: The permission-bypass flag each harness's ad-hoc fixture starts carry (#1822).
 _BYPASS = {
     "codex": "--harness-arg=--yolo",
@@ -266,7 +293,7 @@ def _pair(harness: Harness, report: Report, case: PairCase, label: str,
     # file the fixture wrote before the start, so a drift-only difference
     # is a real disagreement and fails on this first comparison (#1834).
     # The shared hang guard still bounds each invoke itself.
-    agree = _json(python) == _json(rust)
+    agree = _json_agree(python, rust, harness.same_edition)
     report.require(label, python.returncode == rust.returncode == expected
                    and agree
                    and (python.stderr == rust.stderr if expected == 0 else True),
@@ -732,12 +759,58 @@ def _adv_orientation(harness: Harness, report: Report) -> None:
             f"the guard let a chat shape through: {refused!r}")
 
 
+def _grant_manager(root: Path, name: str, lead: str = "lead") -> None:
+    """A current explicit manager grant, as the Rust writer stamps
+    it and as the Python tests spell one. The recorded root is
+    provenance, so the grant stays current through a stage that
+    designates nobody, and a nested row keeps the role in its
+    extensions, where its control fields live. Fixtures that mean a
+    real manager need one, since an assigned edge alone creates no
+    authority in either edition any more."""
+    def record(agent: str) -> dict[str, object]:
+        return cast("dict[str, object]", json.loads(
+            (root / "registry/agents" / agent / "agent.json").read_text(encoding="utf-8")))
+
+    path = root / "registry/agents" / name / "agent.json"
+    document = record(name)
+    root_token = record(lead)["token"]
+    role: dict[str, object] = {
+        "schema": "agentctl-manager-role/v1", "state": "granted",
+        "grant_id": hashlib.sha256(name.encode()).hexdigest()[:32],
+        "root": {"name": lead,
+                 "registry": os.path.realpath(root / "registry"),
+                 "token": root_token},
+        "changed_at": 1.0,
+        "proof": {"kind": "designated-coordinator", "agent": lead,
+                  "token": root_token},
+        "charter_attempt": 1,
+    }
+    if str(document.get("schema", "")).startswith("agentctl-session/"):
+        extensions = document.setdefault("extensions", {})
+        cast("dict[str, object]", extensions)["manager_role"] = role
+    else:
+        document["manager_role"] = role
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
 def _ordering(harness: Harness, report: Report) -> None:
     """#2950 agentctl-tab-ordering-policy: both editions list agents in
     the owner order — lead, liaison seat, subcoord by transitive
     count, thread-pinned worker, then workers by name — and an ended
-    binding does not pin. Loose-permission bridge state and an
-    invalid designation schema order nobody in either edition, a
+    binding does not pin. The parents are the role-effective ones, so
+    the fixture grants `sub` and `nested-parent` real manager roles:
+    an assigned edge alone creates no authority, and ungranted they
+    would hold nothing while every leaf rolled up to the lead, which
+    would stop this case pinning the field sources it exists for.
+    Granting them doesn't restore the old counts, because the root
+    fallback hangs every parentless readable agent under the lead,
+    so the lead's `children_count` grows with each free-floating
+    leaf and its transitive count is every other readable agent,
+    which is why it lists ahead of the bridge seat. Loose-permission
+    bridge state marks nobody in either edition, an invalid
+    designation leaves no root at all — the granted subtrees stand
+    and the former lead, whom nobody granted, ranks as a worker — a
     corrupt-token record counts for nobody, and a nested row's
     extensions edge counts as a report in both. Round 3 pins the
     record-kind field source (a flat record's extensions edge and a
@@ -783,8 +856,9 @@ def _ordering(harness: Harness, report: Report) -> None:
                 "session_agent": None,
                 "session_value": None,
             })
-            document.pop("created_by", None)
-            document.pop("managed_by", None)
+            for field in ("created_by", "managed_by", "manager_role",
+                          "parked", "unowned", "finished"):
+                document.pop(field, None)
             directory = registry / "agents" / name
             directory.mkdir(mode=0o700)
             (directory / "agent.json").write_text(
@@ -803,6 +877,11 @@ def _ordering(harness: Harness, report: Report) -> None:
 
         set_manager("sub", "lead")
         set_manager("leaf", "sub")
+        # `sub` means a real sub-coordinator here, and the assigned
+        # edge to it proves nothing on its own. Without this grant
+        # `leaf` rolls up to the lead, `sub` ranks as a worker, and
+        # every count below pins the fallback alone.
+        _grant_manager(root, "sub")
         (registry / "coordinator.json").write_text(json.dumps({
             "schema": "agentctl-coordinator/v1", "name": "lead",
             "token": record(root, "lead")["token"], "set_at": 0,
@@ -844,12 +923,21 @@ def _ordering(harness: Harness, report: Report) -> None:
             ],
         }), encoding="utf-8")
 
+    # The lead lists ahead of the bridge seat, and that isn't the seat
+    # rule working: lead members order by transitive count first, the
+    # fallback gives the lead every other readable agent (6 here), and
+    # no liaison seat can match a count that already contains it.
     want = ["lead", "liaison", "sub", "pinned-one", "aardvark", "ended-one", "leaf"]
     # The record-only rows themselves differ in fields outside this
     # case's subject (the Rust record row carries `capabilities`, the
     # Python one does not), so the shared surface pinned here is the
-    # order and the children counts, edition by edition.
-    counts_want = {"lead": 1, "sub": 1}
+    # order and the children counts, edition by edition. The lead's
+    # count is `sub` plus the four parentless lanes the fallback hung
+    # under it, not the one edge that names it; `children_count` is a
+    # nesting count, so it isn't the lead's cap span either. Every
+    # stage below restates the whole map, because a stage that drops
+    # the designation moves the lead's count too.
+    counts_want = {"lead": 5, "sub": 1}
 
     def check_order(label: str, expected: list[str], *, returncode: int = 0) -> None:
         python, rust = harness.invoke(case, ("list", "--no-probe", *_COMMON))
@@ -881,8 +969,14 @@ def _ordering(harness: Harness, report: Report) -> None:
         os.chmod(root / "registry/bridges/slack", 0o700)
     check_order("bridge-restored", want)
     # A designation with an invalid schema designates nobody in
-    # either edition: the liaison alone holds the lead class and the
-    # former lead ranks as a coordinator by its report count.
+    # either edition, and losing the root loses the fallback with it.
+    # The liaison alone holds the lead class, `sub` keeps `leaf`
+    # because its grant doesn't go stale when the root does, and the
+    # former lead holds nothing at all: nobody granted it, so `sub`'s
+    # assigned edge to it authorizes nothing and `sub` walks off the
+    # end of the chain into no parent. The lead ranks among the
+    # workers by name rather than as a coordinator by a count it no
+    # longer has.
     for root in (case.python_root, case.rust_root):
         designation = root / "registry/coordinator.json"
         designation.write_text(json.dumps({
@@ -890,9 +984,10 @@ def _ordering(harness: Harness, report: Report) -> None:
             "token": record(root, "lead")["token"], "set_at": 0,
         }), encoding="utf-8")
         os.chmod(designation, 0o600)
+    counts_want = {"sub": 1}
     check_order(
         "invalid-designation",
-        ["liaison", "lead", "sub", "pinned-one", "aardvark", "ended-one", "leaf"])
+        ["liaison", "sub", "pinned-one", "aardvark", "ended-one", "lead", "leaf"])
     for root in (case.python_root, case.rust_root):
         designation = root / "registry/coordinator.json"
         designation.write_text(json.dumps({
@@ -900,6 +995,7 @@ def _ordering(harness: Harness, report: Report) -> None:
             "token": record(root, "lead")["token"], "set_at": 0,
         }), encoding="utf-8")
         os.chmod(designation, 0o600)
+    counts_want = {"lead": 5, "sub": 1}
     check_order("designation-restored", want)
     # A corrupt-token leaf reporting to `sub` counts for nobody in
     # either edition (the readable-records filter excludes it), and
@@ -924,15 +1020,19 @@ def _ordering(harness: Harness, report: Report) -> None:
             "managed_by": edge,
         })
         corrupt.pop("created_by", None)
+        corrupt.pop("unowned", None)
         corrupt_directory = registry / "agents" / "corrupt-leaf"
         corrupt_directory.mkdir(mode=0o700)
         (corrupt_directory / "agent.json").write_text(
             json.dumps(corrupt), encoding="utf-8")
         os.chmod(corrupt_directory / "agent.json", 0o600)
-    # The corrupt leaf alone first: `sub` keeps its one true report,
-    # so a build that counts the corrupt record fails here rather
-    # than hiding behind the extensions leaf's count below.
-    counts_want = {"lead": 1, "sub": 1}
+    # The corrupt leaf alone first: `sub` keeps its one true report
+    # and the lead gains nothing, since the readable-records filter
+    # drops the corrupt row before the tree is derived, so a build
+    # that counts it fails here rather than hiding behind the
+    # extensions leaf's count below. The row still lists, as a
+    # worker by name.
+    counts_want = {"lead": 5, "sub": 1}
     check_order(
         "corrupt-alone",
         ["lead", "liaison", "sub", "pinned-one", "aardvark",
@@ -1003,7 +1103,7 @@ def _ordering(harness: Harness, report: Report) -> None:
         (ext_directory / "agent.json").write_text(
             json.dumps(ext_document), encoding="utf-8")
         os.chmod(ext_directory / "agent.json", 0o600)
-    counts_want = {"lead": 1, "sub": 2}
+    counts_want = {"lead": 5, "sub": 2}
     # The corrupt row makes the listing exit 1 in both editions,
     # with the same order and counts on stdout.
     check_order(
@@ -1040,6 +1140,7 @@ def _ordering(harness: Harness, report: Report) -> None:
         })
         document.pop("created_by", None)
         document.pop("managed_by", None)
+        document.pop("unowned", None)
         document.update(extra)
         return document
 
@@ -1104,10 +1205,14 @@ def _ordering(harness: Harness, report: Report) -> None:
         for root in (case.python_root, case.rust_root):
             write_agent(root, name, make(root))
 
-    # A flat leaf whose edge sits only in `extensions` reports to
-    # nobody: `sub` keeps two children in both editions.
+    # A flat leaf whose edge sits only in `extensions` has no edge
+    # either edition reads, so `sub` keeps two children and the
+    # fallback puts the leaf under the lead instead. That second
+    # half is the sharper pin now: a build that read the extensions
+    # edge would move both counts, not one.
     add_agent("flat-ext-leaf", lambda root: flat_document(
         root, "flat-ext-leaf", {"extensions": {"managed_by": sub_edge(root)}}))
+    counts_want = {"lead": 6, "sub": 2}
     workers = ["aardvark", "corrupt-leaf", "ended-one", "ext-leaf",
                "flat-ext-leaf", "leaf"]
     check_order(
@@ -1116,6 +1221,7 @@ def _ordering(harness: Harness, report: Report) -> None:
     # A nested leaf whose edge sits only at the top level likewise.
     add_agent("nested-top-leaf", lambda root: nested_document(
         root, "nested-top-leaf", {}, top={"managed_by": sub_edge(root)}))
+    counts_want = {"lead": 7, "sub": 2}
     workers = [*workers, "nested-top-leaf"]
     check_order(
         "nested-top-edge",
@@ -1125,24 +1231,33 @@ def _ordering(harness: Harness, report: Report) -> None:
     add_agent("nested-shadow-leaf", lambda root: nested_document(
         root, "nested-shadow-leaf", {"managed_by": sub_edge(root)},
         top={"managed_by": "not-an-edge"}))
-    counts_want = {"lead": 1, "sub": 3}
+    counts_want = {"lead": 7, "sub": 3}
     workers = ["aardvark", "corrupt-leaf", "ended-one", "ext-leaf",
                "flat-ext-leaf", "leaf", "nested-shadow-leaf", "nested-top-leaf"]
     check_order(
         "nested-shadowed-edge",
         ["lead", "liaison", "sub", "pinned-one", *workers], returncode=1)
     # A child naming a nested parent's extensions former token
-    # counts as that parent's report in both editions.
+    # counts as that parent's report in both editions. The parent
+    # needs a grant for the same reason `sub` does: ungranted, the
+    # former token would still resolve and the walk would still pass
+    # through it to the lead, so the stage would pin token
+    # resolution nowhere a reader could see. The grant rides in the
+    # extensions beside the former tokens, which pins that field
+    # source a second time. The parent itself has no edge, so the
+    # fallback adds it to the lead.
     add_agent("nested-parent", lambda root: nested_document(
         root, "nested-parent",
         {"former_tokens": ["nested-parent-old-generation"]}))
+    for root in (case.python_root, case.rust_root):
+        _grant_manager(root, "nested-parent")
     add_agent("former-child", lambda root: flat_document(
         root, "former-child", {"managed_by": {
             "agent": "nested-parent",
             "registry": os.path.realpath(root / "registry"),
             "token": "nested-parent-old-generation", "proof": "assigned",
         }}))
-    counts_want = {"lead": 1, "sub": 3, "nested-parent": 1}
+    counts_want = {"lead": 8, "sub": 3, "nested-parent": 1}
     workers = ["aardvark", "corrupt-leaf", "ended-one", "ext-leaf",
                "flat-ext-leaf", "former-child", "leaf",
                "nested-shadow-leaf", "nested-top-leaf"]
@@ -1151,7 +1266,11 @@ def _ordering(harness: Harness, report: Report) -> None:
         ["lead", "liaison", "sub", "nested-parent", "pinned-one", *workers],
         returncode=1)
     # Edge-registry spellings: a `..` spelling and a NUL byte name
-    # no parent in either edition (and crash neither listing).
+    # no parent in either edition (and crash neither listing), so
+    # both leaves land on the lead through the fallback while `sub`
+    # keeps three. The lead ends with ten direct children and a
+    # transitive count of fourteen: every readable agent but itself,
+    # the corrupt row excluded.
     add_agent("dotdot-leaf", lambda root: flat_document(
         root, "dotdot-leaf", {"managed_by": sub_edge(
             root,
@@ -1164,14 +1283,25 @@ def _ordering(harness: Harness, report: Report) -> None:
                "nested-shadow-leaf", "nested-top-leaf", "nul-leaf"]
     final_order = ["lead", "liaison", "sub", "nested-parent",
                    "pinned-one", *workers]
+    counts_want = {"lead": 10, "sub": 3, "nested-parent": 1}
     check_order("edge-registry-spellings", final_order, returncode=1)
     # Designation corners designate nobody in both editions: a
     # reserved name carrying the lead's token, an empty token with
     # an empty former token on the lead's record, and a non-finite
-    # `set_at`. The liaison alone holds the lead class; the former
-    # lead ranks first among coordinators by transitive count.
-    nobody_order = ["liaison", "lead", "sub", "nested-parent",
-                    "pinned-one", *workers]
+    # `set_at`. The liaison alone holds the lead class, the two
+    # granted subtrees stand exactly as they stood under the root,
+    # and everything the fallback was holding — the former lead
+    # included — has no parent and ranks by name. So the worker list
+    # gains `lead` in alphabetical place rather than keeping the
+    # lead at the head of the coordinators, and its count goes to
+    # zero while `sub` and `nested-parent` lose nothing.
+    nobody_workers = ["aardvark", "corrupt-leaf", "dotdot-leaf", "ended-one",
+                      "ext-leaf", "flat-ext-leaf", "former-child", "lead",
+                      "leaf", "nested-shadow-leaf", "nested-top-leaf",
+                      "nul-leaf"]
+    nobody_order = ["liaison", "sub", "nested-parent",
+                    "pinned-one", *nobody_workers]
+    counts_want = {"sub": 3, "nested-parent": 1}
 
     def write_designation_text(text: Callable[[Path], str]) -> None:
         for root in (case.python_root, case.rust_root):
@@ -1184,6 +1314,13 @@ def _ordering(harness: Harness, report: Report) -> None:
         "token": record(root, "lead")["token"], "set_at": 0,
     }))
     check_order("reserved-designation", nobody_order, returncode=1)
+    # `departures` holds one marker per token, so it reserves the
+    # same way in both editions.
+    write_designation_text(lambda root: json.dumps({
+        "schema": "agentctl-coordinator/v1", "name": "departures",
+        "token": record(root, "lead")["token"], "set_at": 0,
+    }))
+    check_order("departures-designation", nobody_order, returncode=1)
     for root in (case.python_root, case.rust_root):
         document = record(root, "lead")
         document["former_tokens"] = [""]
@@ -1209,7 +1346,10 @@ def _ordering(harness: Harness, report: Report) -> None:
         "schema": "agentctl-coordinator/v1", "name": "lead",
         "token": record(root, "lead")["token"], "set_at": 0,
     }))
+    counts_want = {"lead": 10, "sub": 3, "nested-parent": 1}
     check_order("designation-restored-final", final_order, returncode=1)
+    # The status row has to agree whole, `children_count` 10 and the
+    # empty former token included.
     _pair(harness, report, case, "ordering/status-lead", ("status", "lead", *_COMMON))
 
 
@@ -2334,7 +2474,7 @@ def _skill_install(harness: Harness, report: Report) -> None:
     case = harness.case("primary-skill-install")
     first_python, first_rust = harness.invoke(case, ("skill", "install"))
     report.require("primary/skill/install", first_python.returncode == first_rust.returncode == 0
-                   and _json(first_python) == _json(first_rust),
+                   and _json_agree(first_python, first_rust, harness.same_edition),
                    f"skill install diverged: {first_python!r} {first_rust!r}")
     for root in (case.python_root, case.rust_root):
         paths = [
@@ -2351,7 +2491,7 @@ def _skill_install(harness: Harness, report: Report) -> None:
                        "Muse skill did not use its native managed installer exactly once")
     second_python, second_rust = harness.invoke(case, ("skill", "install"))
     report.require("primary/skill/idempotent", second_python.returncode == second_rust.returncode == 0
-                   and _json(second_python) == _json(second_rust)
+                   and _json_agree(second_python, second_rust, harness.same_edition)
                    and _json(second_python) == {"installed": [], "unchanged": ["codex", "claude", "muse"]},
                    f"second install was not idempotent: {second_python!r} {second_rust!r}")
     report.require("primary/skill/muse-idempotent-native", all(
@@ -2369,7 +2509,7 @@ def _skill_install(harness: Harness, report: Report) -> None:
     )
     report.require("primary/skill/explicit-force",
                    forced_python.returncode == forced_rust.returncode == 0
-                   and _json(forced_python) == _json(forced_rust),
+                   and _json_agree(forced_python, forced_rust, harness.same_edition),
                    f"explicit skill replacement diverged: {forced_python!r} {forced_rust!r}")
 
     for root in (case.python_root, case.rust_root):
@@ -2390,7 +2530,7 @@ def _skill_install(harness: Harness, report: Report) -> None:
     )
     report.require("primary/skill/muse-explicit-force",
                    forced_python.returncode == forced_rust.returncode == 0
-                   and _json(forced_python) == _json(forced_rust)
+                   and _json_agree(forced_python, forced_rust, harness.same_edition)
                    and all(
                        len((root / "muse-skill-calls.jsonl").read_text(
                            encoding="utf-8"
@@ -3656,7 +3796,7 @@ def _legacy_adopted_registry_and_queue(harness: Harness, report: Report) -> None
     report.require(
         "primary/legacy-adopted/drain",
         drained[0].returncode == drained[1].returncode == 0
-        and _json(drained[0]) == _json(drained[1])
+        and _json_agree(drained[0], drained[1], harness.same_edition)
         and notices[0] == notices[1],
         f"editions disagree on draining a layout-1 agent: {drained!r}",
     )
@@ -3773,7 +3913,7 @@ def _legacy_adopted_registry_and_queue(harness: Harness, report: Report) -> None
     report.require(
         "primary/legacy-adopted/recovery-parity",
         all(outcome.returncode == 0 and not outcome.stderr for outcome in outcomes)
-        and _normalize(recovery_values[0]) == _normalize(recovery_values[1]),
+        and _paired_agree(recovery_values[0], recovery_values[1], harness.same_edition),
         f"legacy recovery diverged: {outcomes!r}",
     )
     report.require(
@@ -3969,7 +4109,8 @@ def _dead_adopted_retirement(harness: Harness, report: Report) -> None:
         if isinstance(value, dict):
             value["record_sha256"] = "<RAW-RECORD-HASH>"
         values.append(value)
-    report.require("primary/dead-adopted/result-parity", values[0] == values[1],
+    report.require("primary/dead-adopted/result-parity",
+                   _paired_agree(values[0], values[1], harness.same_edition),
                    f"retirement result schema differs: {values!r}")
     report.require("primary/dead-adopted/whole-original-preserved", all(
         not (root / "registry/agents/foreign").exists()
@@ -4228,7 +4369,7 @@ def _managed_dead_recovery(harness: Harness, report: Report) -> None:
     report.require(
         "primary/managed-dead/recovery-parity",
         all(outcome.returncode == 0 for outcome in outcomes)
-        and _json(outcomes[0]) == _json(outcomes[1])
+        and _json_agree(outcomes[0], outcomes[1], harness.same_edition)
         and all(
             _state(root).get("closed_panes") == [_fixture_identity(root)[0]]
             and not (root / "registry/agents/worker").exists()
@@ -4759,9 +4900,9 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
                 for root in (case.python_root, case.rust_root)),
         f"label drift did not keep the message pending: {outcomes!r}")
     outcomes = harness.invoke(case, ("doctor", *common))
-    findings = [_json(outcome) for outcome in outcomes]
     report.require("identity/doctor-drift", all(outcome.returncode == 1 for outcome in outcomes)
-                   and findings[0] == findings[1], f"doctor disagreed on drift: {outcomes!r}")
+                   and _json_agree(outcomes[0], outcomes[1], harness.same_edition),
+                   f"doctor disagreed on drift: {outcomes!r}")
     _pair(harness, report, case, "identity/doctor-repair", ("doctor", "--repair-labels", *common))
     report.require("identity/repaired-label", all(
         _state(root).get("tab_label") == "reviewer" for root in (case.python_root, case.rust_root)),
@@ -5008,7 +5149,7 @@ def _registry_layout_migration(harness: Harness, report: Report) -> None:
     report.require(
         "primary/layout/dry-run",
         all(outcome.returncode == 0 for outcome in dry)
-        and dry_reports[0] == dry_reports[1]
+        and _paired_agree(dry_reports[0], dry_reports[1], harness.same_edition)
         and isinstance(dry_reports[0], dict)
         and dry_reports[0].get("would_move") == ["alpha", "beta"]
         and dry_reports[0].get("would_remove_lock_files") == 5
@@ -5022,7 +5163,7 @@ def _registry_layout_migration(harness: Harness, report: Report) -> None:
     report.require(
         "primary/layout/apply",
         all(outcome.returncode == 0 for outcome in applied)
-        and applied_reports[0] == applied_reports[1]
+        and _paired_agree(applied_reports[0], applied_reports[1], harness.same_edition)
         and isinstance(applied_reports[0], dict)
         and applied_reports[0].get("moved") == ["alpha", "beta"]
         and applied_reports[0].get("removed_lock_files") == 5
@@ -5046,7 +5187,7 @@ def _registry_layout_migration(harness: Harness, report: Report) -> None:
     report.require(
         "primary/layout/idempotent",
         all(outcome.returncode == 0 for outcome in again)
-        and again_reports[0] == again_reports[1]
+        and _paired_agree(again_reports[0], again_reports[1], harness.same_edition)
         and isinstance(again_reports[0], dict)
         and again_reports[0].get("moved") == []
         and again_reports[0].get("removed_lock_files") == 0,
@@ -5073,7 +5214,7 @@ def _registry_layout_migration(harness: Harness, report: Report) -> None:
     report.require(
         "primary/layout/conflict",
         all(outcome.returncode == 1 for outcome in conflicted)
-        and conflict_reports[0] == conflict_reports[1]
+        and _paired_agree(conflict_reports[0], conflict_reports[1], harness.same_edition)
         and isinstance(conflict_reports[0], dict)
         and conflict_reports[0].get("conflicts") == ["alpha"]
         and all((root / "registry/alpha/agent.json").is_file()
@@ -5640,7 +5781,7 @@ def _mcp_stdio(harness: Harness, report: Report) -> None:
         if mode == "exact":
             report.require(
                 f"mcp/stdio/{label}",
-                _normalize(python_reply) == _normalize(rust_reply),
+                _paired_agree(python_reply, rust_reply, harness.same_edition),
                 f"MCP {label} replies diverged: python={python_reply!r} rust={rust_reply!r}",
             )
         elif mode == "error-text":
@@ -5695,7 +5836,7 @@ def _mcp_stdio(harness: Harness, report: Report) -> None:
             text = content[0].get("text") if isinstance(content, list) and content \
                 and isinstance(content[0], dict) else None
             try:
-                live_texts.append(_normalize(json.loads(text)) if isinstance(text, str) else text)
+                live_texts.append(json.loads(text) if isinstance(text, str) else text)
             except ValueError:
                 live_texts.append(text)
         contents.append(live_texts)
@@ -5707,7 +5848,7 @@ def _mcp_stdio(harness: Harness, report: Report) -> None:
         and all(isinstance(reply, dict) and isinstance(reply.get("result"), dict)
                 and reply["result"].get("isError") is False
                 for reply in (*python_replies, *rust_replies))
-        and contents[0] == contents[1]
+        and _paired_agree(contents[0], contents[1], harness.same_edition)
         and isinstance(contents[0][0], list) and len(contents[0][0]) == 1
         and isinstance(contents[0][1], dict) and contents[0][1].get("name") == "worker"
         and all(_submission_count(root, "mcp followup") == 1
@@ -5820,7 +5961,7 @@ def _rename_alias(harness: Harness, report: Report) -> None:
     # note on stderr (compared loosely: each edition's expiry minute is its own).
     python, rust = harness.invoke(case, ("status", "worker", *common))
     report.require("alias/status-by-old", python.returncode == rust.returncode == 0
-                   and _json(python) == _json(rust)
+                   and _json_agree(python, rust, harness.same_edition)
                    and isinstance(_json(python), dict)
                    and cast("dict[str, object]", _json(python)).get("name") == "reviewer"
                    and cast("dict[str, object]", cast("dict[str, object]", _json(python)).get("alias", {})).get("old") == "worker"
@@ -5829,7 +5970,7 @@ def _rename_alias(harness: Harness, report: Report) -> None:
                    f"status by the old name disagreed: python={python!r} rust={rust!r}")
     python, rust = harness.invoke(case, ("send", "worker", "via the old name", *common))
     report.require("alias/send-by-old", python.returncode == rust.returncode == 0
-                   and _json(python) == _json(rust)
+                   and _json_agree(python, rust, harness.same_edition)
                    and all(_submission_count(root, "via the old name") == 1
                            for root in (case.python_root, case.rust_root)),
                    f"send by the old name disagreed: python={python!r} rust={rust!r}")
@@ -5855,12 +5996,15 @@ def _direct_reports(harness: Harness, report: Report) -> None:
     registry is cloned identically per edition (a started lead, its
     designation, and eight live reports cloned from the lead's record,
     each carrying a resolved managed_by edge to the lead (#3103
-    direct-report-unowned: unowned lanes count for nobody), as the
-    ordering group clones its fleet, with no
-    settings file, so the default cap applies), and the refusal core
-    is compared exactly after the harness normalises each root. The
-    one intended difference is stated in the check: Python adds its
-    root-cost sentence, because it records no manager edge. Counting
+    direct-report-unowned: a lane with neither an edge nor a marker
+    counts for nobody), with `sub` granted a real manager role, as
+    the ordering group clones its fleet, with no
+    settings file, so the default cap applies), and each refusal is
+    compared exactly after the harness normalises each root. The
+    intended difference is stated in the check rather than
+    normalised away: both name parking finished reports before the
+    split, and Python adds its root-cost sentence, because it records
+    no manager edge and stamps the unowned marker instead. Counting
     corners, successful starts, and the move itself are edition unit
     tests; this group pins only what must agree across editions.
     """
@@ -5897,6 +6041,7 @@ def _direct_reports(harness: Harness, report: Report) -> None:
                 "session_value": None,
             })
             cloned.pop("created_by", None)
+            cloned.pop("unowned", None)
             cloned["managed_by"] = {
                 "agent": "lead", "registry": os.path.realpath(registry),
                 "token": template["token"], "proof": "assigned",
@@ -5906,6 +6051,13 @@ def _direct_reports(harness: Harness, report: Report) -> None:
             (directory / "agent.json").write_text(
                 json.dumps(cloned), encoding="utf-8")
             os.chmod(directory / "agent.json", 0o600)
+        # The delegate target has to be a real manager already. A
+        # target with no role gets its grant in the same command,
+        # and that needs grant standing this harness process hasn't
+        # got — it isn't a registered caller, and it has no console
+        # — so an ungranted `sub` would turn the dry run below into
+        # a standing refusal instead of the move it exists to pin.
+        _grant_manager(root, "sub")
         (registry / "coordinator.json").write_text(json.dumps({
             "schema": "agentctl-coordinator/v1", "name": "lead",
             "token": record(root, "lead")["token"], "set_at": 0,
@@ -5914,13 +6066,28 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         (root / "delegate-brief.md").write_text(
             "Own the parser lanes and summarise to lead.\n", encoding="utf-8")
 
-    python, rust = harness.invoke(case, (
-        "start", "ninth", "--effort", "medium", "--cwd", "<ROOT>",
-        "--workspace-id", "w1", "--harness", "claude",
-        "--model", "chosen-model", "--resume", "session-ninth",
-        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
-    def split(names: str, spaced: str) -> str:
-        return (
+    def start_ninth() -> tuple[Outcome, Outcome]:
+        return harness.invoke(case, (
+            "start", "ninth", "--effort", "medium", "--cwd", "<ROOT>",
+            "--workspace-id", "w1", "--harness", "claude",
+            "--model", "chosen-model", "--resume", "session-ninth",
+            "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+
+    # The guidance both editions print, spelled from the nodes each
+    # span holds. No lane in the first span is finished, so the park
+    # command keeps its NAME placeholder and no stop command names
+    # a live lane as retireable; the finished and overdue spans
+    # below name real lanes instead. The harness caller is
+    # unproved, which keeps the direct voice on both sides.
+    generic_first = (
+        "park finished reports first ('agentctl --registry "
+        "<ROOT>/registry park NAME --reason "
+        "'finished; awaiting retirement' --review-in 2', swapping in "
+        "the finished names) or retire them, because finished work "
+        "needs no sub-coordinator")
+
+    def split(names: str, spaced: str, first: str = generic_first) -> str:
+        return f"{first}; if live work still fills the span, " + (
             "create a sub-coordinator that takes a subset in one start "
             "('agentctl --registry <ROOT>/registry start SUB --cwd DIR "
             "--profile PROFILE --managed-by lead --file BRIEF_FILE "
@@ -5940,28 +6107,35 @@ def _direct_reports(harness: Harness, report: Report) -> None:
             "use its own internal subagents or dynamic workflows and "
             "report one summary")
 
-    core = (
-        'direct-report cap refused start of "ninth": manager "lead" has 8 '
-        "effective direct reports (lane-a, lane-b, lane-c, lane-d, lane-e, "
-        "lane-f, lane-g, sub); this start would make 9, over "
-        "direct_report_cap 8 in <ROOT>/registry/settings.json. Split the "
-        f"span: {split('lane-a,lane-b', 'lane-a lane-b')}. Retire a report "
-        "that is no longer needed ('agentctl --registry "
-        "<ROOT>/registry stop lane-a', or another name above), or "
-        "deliberately change direct_report_cap in "
-        "<ROOT>/registry/settings.json")
+    def core(guidance: str) -> str:
+        return (
+            'direct-report cap refused start of "ninth": manager "lead" has 8 '
+            "effective direct reports (lane-a, lane-b, lane-c, lane-d, lane-e, "
+            "lane-f, lane-g, sub); this start would make 9, over "
+            "direct_report_cap 8 in <ROOT>/registry/settings.json. Split the "
+            f"span: {guidance}. "
+            "Retire a report "
+            "that is no longer needed ('agentctl --registry "
+            "<ROOT>/registry stop lane-a', or another name above), or "
+            "deliberately change direct_report_cap in "
+            "<ROOT>/registry/settings.json")
+
     python_cost = (
         "Python records no manager edge, so this start counts at the "
         "designated coordinator; a manager is recorded with the Rust "
-        "'agentctl --registry <ROOT>/registry manage ninth --by MANAGER'.")
+        "'agentctl --registry <ROOT>/registry manage ninth --by MANAGER'. "
+        "A lane Python does create carries the deliberate-unowned "
+        "marker, so it keeps counting at the designated coordinator "
+        "until a manager is recorded or it is parked.")
+    python, rust = start_ninth()
     report.require(
         "direct-reports/over-cap-start",
         python.returncode == rust.returncode == 1
         and not python.stdout and not rust.stdout
-        and core in python.stderr and core in rust.stderr
+        and core(split("lane-a,lane-b", "lane-a lane-b")) in python.stderr
+        and core(split("lane-a,lane-b", "lane-a lane-b")) in rust.stderr
         and python_cost in python.stderr and python_cost not in rust.stderr
-        and all("finished" not in outcome.stderr and "idle" not in outcome.stderr
-                for outcome in (python, rust))
+        and all("idle" not in outcome.stderr for outcome in (python, rust))
         and all(not (root / "registry/agents/ninth").exists()
                 for root in (case.python_root, case.rust_root)),
         f"the editions did not refuse the same over-cap start: "
@@ -5980,10 +6154,12 @@ def _direct_reports(harness: Harness, report: Report) -> None:
          "--brief-file", "<ROOT>/delegate-brief.md", "--dry-run", *_COMMON))
     document = _json(rust)
     # The warning before the cap carries the same fitted split,
-    # named from what the source still counts after the move.
+    # parking first, named from what the source still counts after
+    # the move.
     warning = ('direct reports: manager "lead" now has 6 effective direct '
                "reports (direct_report_cap 8); plan a sub-coordinator split "
-               f"before the cap forces one: {split('lane-c,lane-d', 'lane-c lane-d')}")
+               "before the cap forces one: "
+               f"{split('lane-c,lane-d', 'lane-c lane-d')}")
     roster = document.get("roster") if isinstance(document, dict) else None
     report.require(
         "direct-reports/delegate-dry-run/report",
@@ -6010,6 +6186,9 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         and isinstance(document.get("message_id"), str)
         and re.fullmatch(r"delegate-[0-9a-f]{64}",
                          str(document["message_id"])) is not None
+        and document.get("manager_grant") == {
+            "created": False,
+            "grant_id": hashlib.sha256(b"sub").hexdigest()[:32]}
         and document.get("message") is None
         and document.get("warnings") == [warning],
         f"the Rust delegate dry run diverged: {rust!r}")
@@ -6019,9 +6198,82 @@ def _direct_reports(harness: Harness, report: Report) -> None:
             for root in (case.python_root, case.rust_root)),
         "a delegate dry run, or the Python refusal, wrote registry state")
 
+    # The same span with finished lanes standing in it, so both
+    # editions' park-first guidance is compared naming real lanes:
+    # the finished pair leads the park command, one of them carries
+    # the stop command, and the split subset comes only from lanes
+    # that can still move. Python's marker sentence is the one
+    # intended difference, exactly as in the plain span above.
+    def stamp(name: str, **changes: object) -> None:
+        for root in (case.python_root, case.rust_root):
+            path = root / "registry/agents" / name / "agent.json"
+            document = _record_document(path)
+            for key, value in changes.items():
+                if value is None:
+                    document.pop(key, None)
+                else:
+                    document[key] = value
+            path.write_text(json.dumps(document), encoding="utf-8")
+            os.chmod(path, 0o600)
+
+    for name in ("lane-c", "lane-d"):
+        stamp(name, finished={"schema": "agentctl-finished/v1",
+                              "kind": "done", "since": 1.0,
+                              "verdict": f"DONE: {name}"})
+    finished_first = (
+        "park finished reports first (lane-c, lane-d) with 'agentctl "
+        "--registry <ROOT>/registry park lane-c lane-d --reason "
+        "'finished; awaiting retirement' --review-in 2' or retire "
+        "them ('agentctl --registry <ROOT>/registry stop lane-c'), "
+        "because finished work needs no sub-coordinator")
+    python, rust = start_ninth()
+    report.require(
+        "direct-reports/over-cap-finished",
+        python.returncode == rust.returncode == 1
+        and core(split("lane-a,lane-b", "lane-a lane-b", finished_first))
+        in python.stderr
+        and core(split("lane-a,lane-b", "lane-a lane-b", finished_first))
+        in rust.stderr
+        and python_cost in python.stderr and python_cost not in rust.stderr
+        and all("park NAME" not in outcome.stderr
+                for outcome in (python, rust)),
+        f"finished lanes weren't named alike: python={python!r} rust={rust!r}")
+    # A root full of overdue parks gets the re-park that relieves
+    # it, and neither edition prints a subset delegate and
+    # --takes-reports would both refuse by name.
+    every = "lane-a lane-b lane-c lane-d lane-e lane-f lane-g sub"
+    for name in every.split():
+        stamp(name, finished=None, managed_by=None, parked={
+            "schema": "agentctl-parked/v1", "parked_at": 1.0,
+            "review_at": 2.0, "reason": "waiting on a review",
+            "parked_by": {"kind": "owner-console", "user": "owner"}})
+    overdue = (
+        "park the overdue parked lanes again (lane-a, lane-b, lane-c, "
+        "lane-d, lane-e, lane-f, lane-g, sub) with 'agentctl "
+        f"--registry <ROOT>/registry park {every} --reason "
+        "'finished; awaiting retirement' --review-in 2', or retire "
+        "them, because an overdue park counts until somebody looks "
+        "at it and no delegate or split start may take a parked "
+        "lane; no counted report can move yet, so no delegate or "
+        "split start is printed here")
+    python, rust = start_ninth()
+    report.require(
+        "direct-reports/over-cap-overdue-parks",
+        python.returncode == rust.returncode == 1
+        and core(overdue) in python.stderr and core(overdue) in rust.stderr
+        and python_cost in python.stderr and python_cost not in rust.stderr
+        and all("--takes-reports" not in outcome.stderr
+                and "delegate --to" not in outcome.stderr
+                for outcome in (python, rust)),
+        f"overdue parks weren't judged alike: python={python!r} rust={rust!r}")
+
     # #3129: a tree materially wider than the counted span warns in
-    # both editions, spelled the same, and the start still succeeds
-    # because unowned lanes count for nobody. The Rust audit of the
+    # both editions, and the start still succeeds because the lanes
+    # already standing carry neither an edge the tree resolves nor a
+    # deliberate-unowned marker. The counts are the intended
+    # difference: `own` carries Python's marker and counts on one
+    # side, while an unproved Rust caller chose nothing, so its lane
+    # stays free-floating. The Rust audit of the
     # stranded set is pinned through `_rust_only` beside it.
     case = harness.case(
         "direct-reports-tree",
@@ -6058,6 +6310,7 @@ def _direct_reports(harness: Harness, report: Report) -> None:
                 "session_value": None,
             })
             cloned.pop("created_by", None)
+            cloned.pop("unowned", None)
             cloned["managed_by"] = {
                 "agent": "lead", "registry": edge_registry,
                 "token": token, "proof": "assigned",
@@ -6072,16 +6325,25 @@ def _direct_reports(harness: Harness, report: Report) -> None:
             "token": record(root, "lead")["token"], "set_at": 0,
         }), encoding="utf-8")
         os.chmod(registry / "coordinator.json", 0o600)
-    python, rust = _pair(harness, report, case, "direct-reports/tree/start", (
+    # Not `_pair`: the warnings below are meant to differ, so exact
+    # stderr and JSON agreement isn't the claim this start makes.
+    python, rust = harness.invoke(case, _with_effort((
         "start", "own", "--effort", "medium", "--cwd", "<ROOT>",
         "--workspace-id", "w1", "--harness", "claude",
         "--model", "chosen-model", "--resume", "session-own",
-        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON)))
+    report.require(
+        "direct-reports/tree/start",
+        python.returncode == rust.returncode == 0
+        and all(isinstance(_json(outcome), dict)
+                and cast("dict[str, object]", _json(outcome)).get("name") == "own"
+                for outcome in (python, rust)),
+        f"the tree start didn't succeed in both editions: python={python!r} rust={rust!r}")
     tree_warning = (
         'direct reports: manager "lead" has 4 live tree children, but '
-        "the cap counts only 0 recorded direct reports; 4 lanes hang "
+        "the cap counts only 0 direct reports; 4 lanes hang "
         "there in the tree without counting (foreign, lane-a, lane-b, "
-        "own), because unowned, stale-token and other-registry lanes "
+        "own), because free-floating, stale-token, other-registry and unexpired-parked lanes "
         "count for nobody and the cap will not refuse for them. Record "
         "a manager for lanes this team owns ('agentctl --registry "
         "<ROOT>/registry manage NAME --by MANAGER'); 2 of them name "
@@ -6091,10 +6353,57 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         "writing, while 'agentctl --registry <ROOT>/registry "
         "coordinator repair-reports --apply' rewires it to the "
         "designated coordinator")
+    python_tree_warning = tree_warning.replace(
+        "the cap counts only 0 direct reports; 4 lanes hang "
+        "there in the tree without counting (foreign, lane-a, lane-b, "
+        "own)",
+        "the cap counts only 1 direct reports; 3 lanes hang "
+        "there in the tree without counting (foreign, lane-a, lane-b)")
+    assert python_tree_warning != tree_warning
     report.require(
         "direct-reports/tree/warning",
-        all(tree_warning in outcome.stderr for outcome in (python, rust)),
+        python_tree_warning in python.stderr and tree_warning in rust.stderr,
         f"the tree warning diverged: python={python!r} rust={rust!r}")
+    # A departing stranded lane is pinned, so the audit names it in
+    # `skipped` with its warning leading, and only the free lane
+    # would move. Python has no repair shape to mirror — the whole
+    # coordinator command is Rust-only — so `_rust_only` pins its
+    # refusal beside the Rust document.
+    def departing_marker(root: Path) -> Path:
+        departures = root / "registry/departures"
+        departures.mkdir(mode=0o700, exist_ok=True)
+        nonce = "a" * 32
+        path = departures / f"{nonce}.json"
+        path.write_text(json.dumps({
+            "schema": "agentctl-departure/v1", "nonce": nonce,
+            "agent": "lane-b", "token": "lane-b-generation",
+            "began_at": 1.0}), encoding="utf-8")
+        os.chmod(path, 0o600)
+        return path
+
+    marker = departing_marker(case.rust_root)
+    rust = _rust_only(
+        harness, report, case, "direct-reports/repair-audit-pinned",
+        ("coordinator", "repair-reports", *_COMMON))
+    document = _json(rust)
+    pinned_warning = (
+        'direct reports: "lane-b" is departing, so it wasn\'t '
+        "rewritten; a stop route pinned its exact record bytes, and "
+        "the lane can move once the departure settles")
+    report.require(
+        "direct-reports/repair-audit-pinned/report",
+        rust.returncode == 0 and isinstance(document, dict)
+        and document.get("would_rewire") == ["lane-a"]
+        and document.get("skipped") == ["lane-b"]
+        and document.get("failed") == []
+        and document.get("counts") == {
+            "counted_before": 0, "counted_after": 1,
+            "tree_children_before": 4, "tree_children_after": 4,
+        }
+        and isinstance(document.get("warnings"), list)
+        and document["warnings"][:1] == [pinned_warning],
+        f"a pinned stranded lane wasn't skipped by name: {rust!r}")
+    marker.unlink()
     before = {root: snapshot(root)
               for root in (case.python_root, case.rust_root)}
     rust = _rust_only(
@@ -6108,6 +6417,7 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         and document.get("apply") is False
         and document.get("from") == "lead"
         and document.get("would_rewire") == ["lane-a", "lane-b"]
+        and document.get("skipped") == []
         and document.get("would_clear_coordinator_edge") is False
         and "rewired" not in document
         and document.get("failed") == []
@@ -6140,6 +6450,7 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         "direct-reports/repair-failed/report",
         rust.returncode == 1 and isinstance(document, dict)
         and document.get("rewired") == ["lane-a"]
+        and document.get("skipped") == []
         and document.get("coordinator_edge_cleared") is False
         and isinstance(failed, list) and len(failed) == 1
         and isinstance(failed[0], dict) and failed[0].get("name") == "lane-b"
@@ -6153,8 +6464,28 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         "direct-reports/repair-repeat/report",
         rust.returncode == 0 and isinstance(document, dict)
         and document.get("rewired") == ["lane-b"]
+        and document.get("skipped") == []
         and document.get("failed") == [],
         f"repeating the repair did not finish it: {rust!r}")
+    # Coordinator set carries the same pins in
+    # `direct_reports.skipped`: the departing lane keeps its old
+    # edge while the free report rewires to the new root, and the
+    # pin warning leads the set's warnings.
+    departing_marker(case.rust_root)
+    rust = _rust_only(
+        harness, report, case, "direct-reports/coordinator-set-pinned",
+        ("coordinator", "set", "own", *_COMMON))
+    document = _json(rust)
+    report.require(
+        "direct-reports/coordinator-set-pinned/report",
+        rust.returncode == 0 and isinstance(document, dict)
+        and document.get("direct_reports") == {
+            "previous": "lead", "rewired": ["lane-a"],
+            "skipped": ["lane-b"], "coordinator_edge_cleared": False,
+        }
+        and isinstance(document.get("direct_report_warnings"), list)
+        and document["direct_report_warnings"][:1] == [pinned_warning],
+        f"coordinator set didn't skip the pinned lane by name: {rust!r}")
 
 
 def _org(harness: Harness, report: Report) -> None:
@@ -6164,8 +6495,11 @@ def _org(harness: Harness, report: Report) -> None:
     `_rust_only` and proves neither side wrote: the Python refusal
     happens before parsing, and the dry run takes no locks. The
     synthetic registry is cloned per edition as the direct-reports
-    group clones its fleet, with an unmanaged lane the tree only
-    hangs under the lead, because that lane is the whole point. A
+    group clones its fleet, with a granted lieutenant holding a
+    lane and an unmanaged lane the tree only hangs under the lead,
+    because that lane is the whole point: a root move claims
+    nobody it can't prove, so the unmanaged lane displays under
+    whichever root stands and no pin touches its record. A speaker
     grant would write only the Rust root, so unit tests own it.
     """
     case = harness.case(
@@ -6198,6 +6532,7 @@ def _org(harness: Harness, report: Report) -> None:
                 "session_agent": None, "session_value": None,
             })
             cloned.pop("created_by", None)
+            cloned.pop("unowned", None)
             if manager is None:
                 cloned.pop("managed_by", None)
             else:
@@ -6209,6 +6544,10 @@ def _org(harness: Harness, report: Report) -> None:
             directory.mkdir(mode=0o700)
             (directory / "agent.json").write_text(json.dumps(cloned), encoding="utf-8")
             os.chmod(directory / "agent.json", 0o600)
+        # Ungranted, the lieutenant would hold nothing and `lane`
+        # would roll up to the lead on both sides of the move, so
+        # the before tree wouldn't show the span the move keeps.
+        _grant_manager(root, "lieutenant")
         (registry / "coordinator.json").write_text(json.dumps({
             "schema": "agentctl-coordinator/v1", "name": "lead",
             "token": tokens["lead"], "set_at": 0,
@@ -6247,15 +6586,19 @@ def _org(harness: Harness, report: Report) -> None:
             "lieutenant": "lead", "unmanaged": "lead"}
         and part(held, "after").get("parents") == {
             "lane": "lieutenant", "lead": "lieutenant",
-            "lieutenant": None, "unmanaged": "lead"}
+            "lieutenant": None, "unmanaged": "lieutenant"}
         and part(part(held, "designation"), "before").get("name") == "lead"
         and part(part(held, "designation"), "after").get("name") == "lieutenant"
         and isinstance(writes, list)
+        # Detach the root, put the previous coordinator under it with
+        # the grant its designation proved, designate. There's no
+        # pin for `unmanaged`, because looking like the lead's
+        # report never proved it was one.
         and [(row.get("kind"), row.get("agent"), row.get("reason"))
              for row in writes if isinstance(row, dict)] == [
-            ("pin", "unmanaged", "unmanaged"),
             ("subject", "lieutenant", "requested-root"),
             ("subject", "lead", "previous-coordinator"),
+            ("manager-grant", "lead", "previous-coordinator"),
             ("designation", "lieutenant", "requested-root")]
         and part(held, "read_back").get("checked") is False
         and isinstance(warnings, list)
@@ -6293,7 +6636,15 @@ def _groups() -> list[tuple[str, object]]:
     # Imported here: the group's module imports this one's helpers.
     from agentctl_nested_records import nested_records
 
+    # Revive first, on purpose. It's the group a coordination change
+    # breaks soonest — a debt written at the journal unlink, an
+    # edge rejudged after it, a record neither edition wrote alone —
+    # and it used to sit two thirds of the way down this list, so a
+    # slice that never ran the differential learned about it last.
+    # The shards interleave, so first here also means first in the
+    # shard that carries it.
     return [
+        ("revive", _revive_interop),
         ("orientation", _orientation), ("ordering", _ordering), ("lifecycle", _lifecycle),
         ("conversations", _conversations), ("launch-specs", _launch_specs),
         ("profiles", _profiles), ("profile-resume", _profile_resume),
@@ -6309,7 +6660,7 @@ def _groups() -> list[tuple[str, object]]:
         ("ownership", _ownership), ("dead-retirement", _dead_adopted_retirement),
         ("dead-recovery", _managed_dead_recovery),
         ("stop-recovery", _stop_recovery_quoted_globals),
-        ("revive", _revive_interop), ("adoption", _adoption),
+        ("adoption", _adoption),
         ("identity", _identity_and_rename), ("rename-alias", _rename_alias), ("nested-records", nested_records),
         ("invalid-cli", _invalid_cli), ("watch", _watch_services),
         ("model-override", _model_override_edition),

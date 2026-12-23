@@ -1064,6 +1064,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// rebinds the slot to the harness it spawns, exactly as any other relaunch does.
     pub fn handback_headless(&self, agent_name: &str, wait: Duration) -> Result<Value> {
         let record = self.load(agent_name)?;
+        // Writers are signalled and a tab closes before the marker
+        // clears, so a pin refuses before either. The marker change
+        // itself rechecks under the lifecycle lock through the
+        // guarded save, since this read holds no lock.
+        self.refuse_pinned_record("handback", &record)?;
         let marker = takeover_marker(&record)
             .cloned()
             .ok_or_else(|| fail(format!("agent {agent_name:?} is not taken over")))?;

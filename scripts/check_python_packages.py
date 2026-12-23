@@ -577,10 +577,13 @@ def _doc_violations(project: Project, text: str, *, document_name: str | None = 
         value = "`scripts/git-hooks`"
         common_checked_text = common_checked_text.replace(value, " " * len(value))
     for foreign in _FOREIGN_DOC_TERMS.finditer(checked_text):
-        # The unified operator guide deliberately names the distributions whose
-        # supported adapters differ. This does not waive public API/README lint.
+        # The unified operator documents (the guides and the skill, whose
+        # job is comparing the editions) deliberately name the distributions
+        # whose supported adapters differ. This does not waive public
+        # API/README lint.
         if (project.package == "agentctl" and foreign.group(0).lower() == "rust"
-                and document_name in ("USER_GUIDE.md", "AGENT_USER_GUIDE.md", "FOREIGN_USER_GUIDE.md")):
+                and document_name in ("USER_GUIDE.md", "AGENT_USER_GUIDE.md", "FOREIGN_USER_GUIDE.md",
+                                      "AGENTCTL_SKILL.md")):
             continue
         if foreign.group(0).lower() not in project.doc_term_exemptions:
             errors.append(f"foreign-language term {foreign.group(0)!r}")

@@ -2,19 +2,15 @@
 //! tree without losing who reports to whom, and the root-granted
 //! team speaker.
 //!
-//! The trap this command exists for is in
-//! [`super::control::effective_tree`]: the designated coordinator
-//! is forced to no parent, and every other parentless agent hangs
-//! under it. Unmanaged, stale-token, other-registry, malformed,
-//! self-edge, and cycle-cut agents therefore look like the old
-//! coordinator's reports while recording no such thing, so moving
-//! the designation alone drags all of them to the new root. `org
-//! move` instead plans from one complete snapshot, keeps every
-//! effective parent it was not asked to change, and pins the
-//! smallest set of explicit edges that makes that tree real. A pin
-//! is more than the picture, because the direct-report cap and
-//! direct children read explicit edges only; the plan names every
-//! pin with its reason, and the warnings say what now counts.
+//! The tree it moves is the role-effective one. A root move takes
+//! its desired parents from the simulated state, with the previous
+//! coordinator's preservation grant already in it, so parked and
+//! unowned lanes follow the designation, free lanes display under
+//! the new root without being claimed, and only an authorized
+//! recorded edge keeps a lane in the old span. Pins are honest by
+//! construction: never a parked lane, never an edge the tree
+//! already uses, and never an assigned pin to a parent who holds a
+//! lane only by creation.
 //!
 //! A team speaker is an explicit grant on the speaker's own record,
 //! never an ancestry trick. The grant names the root generation
@@ -22,10 +18,13 @@
 //! inheriting somebody else's lieutenant.
 
 use super::control::{
-    control_nodes, designated_record_from, effective_tree, resolve, ControlNode, Designation,
-    EffectiveTree, CREATED_BY, MANAGED_BY,
+    control_nodes_at, current_grant, designated_record_from, effective_tree, resolve, ControlNode,
+    Designation, EffectiveTree, CREATED_BY, MANAGED_BY,
 };
-use super::direct_reports::{assigned_edge, live_reports, names_text};
+use super::coordination::{
+    Departures, ManagerRole, NodeChange, Simulation, TreeContext, TreeState,
+};
+use super::direct_reports::{assigned_edge, increased_over_cap, live_reports, names_text};
 use super::*;
 
 /// Record key holding a team-speaker grant (#3135).
@@ -44,7 +43,7 @@ const ORG_MOVE_SCHEMA: &str = "agentctl-org-move/v1";
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct SpeakerRoot {
     name: String,
-    registry: String,
+    pub(super) registry: String,
     token: String,
     /// Keys a newer agentctl added, kept on write-back (#809).
     #[serde(flatten)]
@@ -193,16 +192,29 @@ enum CanonicalMove {
 /// One complete registry snapshot an org decision reads: every
 /// record, the designation as written, and the coordinator it
 /// resolves to. Incomplete is a refusal, never a smaller tree.
-struct OrgSnapshot {
-    records: Vec<AgentRecord>,
-    designation: Option<Designation>,
-    designated: Option<String>,
-    registry: String,
+pub(super) struct OrgSnapshot {
+    pub(super) records: Vec<AgentRecord>,
+    pub(super) designation: Option<Designation>,
+    pub(super) designated: Option<String>,
+    pub(super) registry: String,
+    pub(super) departures: Departures,
+    pub(super) now: f64,
 }
 
 impl OrgSnapshot {
-    fn record(&self, name: &str) -> Option<&AgentRecord> {
+    pub(super) fn record(&self, name: &str) -> Option<&AgentRecord> {
         self.records.iter().find(|record| record.name == name)
+    }
+    pub(super) fn nodes(&self) -> Vec<ControlNode> {
+        control_nodes_at(&self.records, &self.departures, self.now)
+    }
+    pub(super) fn state(&self) -> TreeState {
+        TreeState {
+            nodes: self.nodes(),
+            designated: self.designated.clone(),
+            registry: self.registry.clone(),
+            now: self.now,
+        }
     }
 }
 
@@ -271,6 +283,11 @@ struct OrgPlan {
     warnings: Vec<String>,
     cap: Option<usize>,
     registry: String,
+    grant: Option<(String, ManagerRole)>,
+    /// The snapshot's departures and time, so the document's trees
+    /// judge parking and departure at the instant the plan did.
+    departures: Departures,
+    now: f64,
 }
 
 impl OrgPlan {
@@ -304,6 +321,15 @@ impl OrgPlan {
                 })
             })
             .collect();
+        if let Some((agent, grant)) = &self.grant {
+            rows.push(json!({
+                "agent": agent, "kind": "manager-grant", "action": "grant-manager-role",
+                "parent": Value::Null, "previous_parent": Value::Null,
+                "reason": "previous-coordinator",
+                "grant_id": grant.grant_id,
+                "detail": format!("grant {agent:?} the manager role its designation already proved, so its span survives the new root"),
+            }));
+        }
         if self.designation_write {
             rows.push(json!({
                 "agent": self.root,
@@ -330,7 +356,7 @@ impl OrgPlan {
 /// designation in that same order before their lifecycle set, and
 /// flocks here do not time out, so no other order is safe. Nothing
 /// inside this set waits for another lock.
-struct OrgLocks {
+pub(super) struct OrgLocks {
     _binding: agent_queue::fsio::HeldLock,
     _designation: File,
     _lifecycle: Vec<LifecycleLock>,
@@ -367,13 +393,13 @@ fn raw_cycle_members(
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// The one complete snapshot an org decision reads, refusing by
-    /// name rather than planning around a hole: a pending rename or
-    /// revive journal, a record that cannot be read, a designation
+    /// name rather than planning around a hole: a pending rename,
+    /// revive, or restart journal, a record that cannot be read, a designation
     /// that cannot be read, or two records answering to any token a
     /// same-registry edge, a team-speaker grant, or the designation
     /// names. A duplicated token nothing names decides nothing, as
     /// the raw-slash snapshot has it.
-    fn org_snapshot(&self, what: &str) -> Result<OrgSnapshot> {
+    pub(super) fn org_snapshot(&self, what: &str) -> Result<OrgSnapshot> {
         let refuse = |text: String| refused(format!("{what} refused: {text}; nothing was changed"));
         let renames = self.rename_journals().map_err(|e| refuse(e.to_string()))?;
         if let Some(journal) = renames.first() {
@@ -390,6 +416,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 journal.name
             )));
         }
+        // The shared journal set catches the restart journals the
+        // two named reads above don't. An org decision reads the
+        // whole registry, so any journal at all refuses it, not
+        // just one on a lane the plan happens to write: a restart
+        // that crashed after the harness exited still owns its
+        // record's exact bytes and the span it meant to keep.
+        let journals = self
+            .pending_journal_names()
+            .map_err(|e| refuse(e.to_string()))?;
+        if let Some(name) = journals.first() {
+            return Err(refuse(format!(
+                "restart of {name:?} is incomplete, so its record is still pinned by its \
+                 journal; finish it first"
+            )));
+        }
+        let departures = self.clean_departures().map_err(|e| refuse(e.to_string()))?;
+        let now = unix_seconds();
         let records = every_record_at(&self.registry).map_err(|e| refuse(e.to_string()))?;
         let designation =
             designated_record_from(&self.registry, &records).map_err(|e| refuse(e.to_string()))?;
@@ -403,6 +446,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 {
                     named.push((edge.token, format!("{key} of {:?}", record.name)));
                 }
+            }
+            if let Some(edge) = record
+                .parked()
+                .and_then(|p| p.previous_managed_by)
+                .filter(|edge| Path::new(&edge.registry) == Path::new(&registry))
+            {
+                named.push((
+                    edge.token,
+                    format!("the remembered edge of {:?}", record.name),
+                ));
+            }
+            if let Some(root) = record
+                .manager_role()
+                .and_then(|r| r.root)
+                .filter(|root| Path::new(&root.registry) == Path::new(&registry))
+            {
+                named.push((
+                    root.token,
+                    format!("the manager grant of {:?}", record.name),
+                ));
             }
             if let Some(grant) = record
                 .team_speaker_grant()
@@ -443,6 +506,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             designation: designation.map(|(designation, _)| designation),
             designated,
             registry,
+            departures,
+            now,
         })
     }
 
@@ -450,7 +515,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// that is both a live alias and a live record refuses by name,
     /// because alias resolution alone would silently pick the alias;
     /// a dry run also refuses an expired alias without pruning it.
-    fn canonical_org_name(&self, requested: &str, what: &str, dry_run: bool) -> Result<String> {
+    pub(super) fn canonical_org_name(
+        &self,
+        requested: &str,
+        what: &str,
+        dry_run: bool,
+    ) -> Result<String> {
         if dry_run {
             self.refuse_expired_alias_readonly(requested, what)
                 .map_err(|e| refused(e.to_string()))?;
@@ -498,7 +568,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// whole set stands. A name set that changed while this waited
     /// refuses with a repeat, because writing against the old set
     /// would leave the new record outside every lock plan made.
-    fn org_locks(&self, what: &str, canonicalise: impl FnOnce() -> Result<()>) -> Result<OrgLocks> {
+    pub(super) fn org_locks(
+        &self,
+        what: &str,
+        canonicalise: impl FnOnce() -> Result<()>,
+    ) -> Result<OrgLocks> {
         let binding = chat_binding_lock(&self.registry)?;
         let designation = self.designation_lock()?;
         canonicalise()?;
@@ -547,7 +621,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     fn plan_org_move(&self, request: &CanonicalMove, snapshot: OrgSnapshot) -> Result<OrgPlan> {
         let refuse =
             |text: String| refused(format!("org move refused: {text}; nothing was changed"));
-        let nodes = control_nodes(&snapshot.records);
+        let nodes = snapshot.nodes();
         let before = effective_tree(
             &nodes,
             Path::new(&snapshot.registry),
@@ -573,6 +647,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ))
         };
         let mut desired = before.parents.clone();
+        let mut preservation: Option<(String, ManagerRole)> = None;
+        let mut early_warnings: Vec<String> = Vec::new();
         // The edges the operator asked for, in write order, as
         // (agent, desired parent, reason).
         let mut mandatory: Vec<(String, Option<String>, &'static str)> = Vec::new();
@@ -590,11 +666,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             .to_owned(),
                     ));
                 };
-                if record.lifecycle == "launch_failed" {
+                if matches!(
+                    record.lifecycle.as_str(),
+                    "launch_failed" | "stopped" | "stopping"
+                ) {
                     return Err(refuse(format!(
-                        "new root {root:?} is not alive (lifecycle launch_failed); start or \
-                         revive it first"
+                        "new root {root:?} is not alive (lifecycle {}); start or revive it first",
+                        record.lifecycle
                     )));
+                }
+                if let Some(node) = nodes.iter().find(|n| &n.name == root) {
+                    self.refuse_unavailable("org move", node, snapshot.designated.as_deref())
+                        .map_err(|e| {
+                            let t = e.to_string();
+                            refuse(
+                                t.strip_prefix("org move refused: ")
+                                    .unwrap_or(&t)
+                                    .to_owned(),
+                            )
+                        })?;
                 }
                 if *root == old {
                     // Already the root: a repeat after a partial
@@ -605,10 +695,93 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     // normalized rather than blessed as a no-op.
                     ("root", Some(root.clone()), None, None, Some(old), false)
                 } else {
-                    desired.insert(root.clone(), None);
-                    desired.insert(old.clone(), Some(root.clone()));
                     mandatory.push((root.clone(), None, "requested-root"));
-                    mandatory.push((old, Some(root.clone()), "previous-coordinator"));
+                    mandatory.push((old.clone(), Some(root.clone()), "previous-coordinator"));
+                    // The one preservation grant in the design, and
+                    // the named exception to the standing rule: the
+                    // designation already proved this span. A declined
+                    // or revoked previous coordinator stays that way.
+                    let old_node = nodes.iter().find(|n| n.name == old).cloned();
+                    if let Some(old_node) = &old_node {
+                        let state = old_node.manager_role.as_ref().map(|r| r.state.as_str());
+                        if matches!(state, Some("declined" | "revoked")) {
+                            early_warnings.push(format!(
+                                "direct reports: the previous coordinator {old:?} {} its manager \
+                                 role, so no preservation grant was made and its reports roll up \
+                                 to the new root",
+                                state.unwrap_or("lost")
+                            ));
+                        } else if old_node.parked.is_some()
+                            || old_node.departing
+                            || old_node.terminal()
+                            || old_node.finished.is_some()
+                        {
+                            early_warnings.push(format!(
+                                "direct reports: the previous coordinator {old:?} can't hold reports \
+                                 now, so its reports roll up to the new root"));
+                        } else if current_grant(&nodes, Path::new(&snapshot.registry), old_node)
+                            .is_none()
+                        {
+                            let grant_id = new_journal_id()?;
+                            preservation = Some((
+                                old.clone(),
+                                ManagerRole {
+                                    schema: super::coordination::MANAGER_ROLE_SCHEMA.to_owned(),
+                                    state: "granted".to_owned(),
+                                    charter_message_id: Some(format!(
+                                        "manager-charter-{grant_id}-1"
+                                    )),
+                                    charter_attempt: Some(1),
+                                    grant_id: Some(grant_id),
+                                    root: Some(super::coordination::RoleRoot {
+                                        name: root.clone(),
+                                        registry: snapshot.registry.clone(),
+                                        token: record.token.clone(),
+                                        unknown: Default::default(),
+                                    }),
+                                    changed_at: snapshot.now,
+                                    proof: json!({"kind": "previous-coordinator", "agent": old,
+                                    "token": old_node.token}),
+                                    brief_sha256: None,
+                                    unknown: Default::default(),
+                                },
+                            ));
+                        }
+                    }
+                    // Desired parents come from the simulated state,
+                    // not the old picture. Parked and unowned lanes
+                    // follow the designation and need no pin, free
+                    // lanes display under the new root without being
+                    // claimed, and only an authorized recorded edge
+                    // keeps a lane in the previous coordinator's span.
+                    let mut changes = BTreeMap::new();
+                    changes.insert(
+                        root.clone(),
+                        NodeChange {
+                            managed_by: Some(None),
+                            unowned: Some(None),
+                            ..Default::default()
+                        },
+                    );
+                    let mut old_change = NodeChange::edge(Some(assigned_edge(
+                        &snapshot.registry,
+                        root,
+                        &record.token,
+                    )));
+                    old_change.unowned = Some(None);
+                    if let Some((_, grant)) = &preservation {
+                        old_change.manager_role = Some(Some(grant.clone()));
+                    }
+                    changes.insert(old.clone(), old_change);
+                    desired = snapshot
+                        .state()
+                        .simulate(&Simulation {
+                            changes,
+                            designated: Some(Some(root.clone())),
+                            ..Default::default()
+                        })
+                        .tree()
+                        .parents;
                     (
                         "root",
                         Some(root.clone()),
@@ -634,6 +807,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                          parent to move; insert a new root above it with `agentctl org move \
                          --root {parent}` instead"
                     )));
+                }
+                if let Some(node) = nodes.iter().find(|n| &n.name == agent) {
+                    self.refuse_parked_subject("org move", node).map_err(|e| {
+                        let t = e.to_string();
+                        refuse(
+                            t.strip_prefix("org move refused: ")
+                                .unwrap_or(&t)
+                                .to_owned(),
+                        )
+                    })?;
+                }
+                if let Some(node) = nodes.iter().find(|n| &n.name == parent).cloned() {
+                    self.require_real_manager(
+                        "org move",
+                        &nodes,
+                        &snapshot.registry,
+                        snapshot.designated.as_deref(),
+                        &node,
+                    )
+                    .map_err(|e| {
+                        let t = e.to_string();
+                        refuse(
+                            t.strip_prefix("org move refused: ")
+                                .unwrap_or(&t)
+                                .to_owned(),
+                        )
+                    })?;
                 }
                 // A descendant at any depth in the effective tree,
                 // cycle-cut chains included: the cut node's raw
@@ -682,23 +882,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // former token included, and clearing needs a field to clear.
         let needs_write = |name: &str, wanted: &Option<String>| -> bool {
             match wanted {
-                Some(parent) => before.raw.get(name).cloned().flatten().as_deref() != Some(parent),
-                None => snapshot
-                    .record(name)
-                    .is_some_and(|record| record.field(MANAGED_BY).is_some()),
+                Some(parent) => {
+                    before.raw.get(name).cloned().flatten().as_deref() != Some(parent)
+                        || snapshot.record(name).is_some_and(|r| r.unowned().is_some())
+                }
+                None => snapshot.record(name).is_some_and(|record| {
+                    record.field(MANAGED_BY).is_some() || record.unowned().is_some()
+                }),
             }
         };
-        let detail_for =
-            |name: &str, kind: &str, wanted: &Option<String>, reason: &str| -> String {
-                let record = snapshot.record(name).expect("snapshot record");
-                let hung = before
-                    .parents
-                    .get(name)
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_else(|| "no one".to_owned());
-                let under = wanted.as_deref().unwrap_or("no one");
-                match (kind, reason) {
+        let detail_for = |name: &str,
+                          kind: &str,
+                          wanted: &Option<String>,
+                          reason: &str|
+         -> String {
+            let record = snapshot.record(name).expect("snapshot record");
+            let hung = before
+                .parents
+                .get(name)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "no one".to_owned());
+            let under = wanted.as_deref().unwrap_or("no one");
+            match (kind, reason) {
                     (_, "requested-root") => format!("detach {name:?} so it can be the root"),
                     (_, "previous-coordinator") => {
                         format!("put the previous coordinator {name:?} under {under:?}")
@@ -710,6 +916,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         "pin {name:?} under {under:?}: no manager was recorded, so the tree only \
                      hung it under {hung:?}"
                     ),
+                    (_, "unclassified") => format!(
+                        "pin {name:?} under {under:?}: its recorded edge was unclassified, so the \
+                         role-effective tree rolled it up and the move would have moved that roll-up"),
                     (_, "malformed-edge") => format!(
                     "pin {name:?} under {under:?}: its managed_by is malformed and reads as absent"
                 ),
@@ -743,7 +952,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ),
                     _ => format!("pin {name:?} under {under:?}"),
                 }
-            };
+        };
         let mut writes: BTreeMap<String, OrgWrite> = BTreeMap::new();
         let mut subject_order: Vec<String> = Vec::new();
         for (name, wanted, reason) in &mandatory {
@@ -762,24 +971,28 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let simulate = |writes: &BTreeMap<String, OrgWrite>| -> (Vec<ControlNode>, EffectiveTree) {
-            let mut simulated = nodes.clone();
-            for node in &mut simulated {
-                if let Some(write) = writes.get(&node.name) {
-                    node.managed_by = write.parent.as_ref().map(|parent| {
+            let mut changes: BTreeMap<String, NodeChange> = writes
+                .iter()
+                .map(|(name, write)| {
+                    let mut change = NodeChange::edge(write.parent.as_ref().map(|parent| {
                         let token = snapshot
                             .record(parent)
-                            .map(|record| record.token.clone())
+                            .map(|r| r.token.clone())
                             .unwrap_or_default();
                         assigned_edge(&snapshot.registry, parent, &token)
-                    });
-                }
+                    }));
+                    change.unowned = Some(None);
+                    (name.clone(), change)
+                })
+                .collect();
+            if let Some((agent, grant)) = &preservation {
+                changes.entry(agent.clone()).or_default().manager_role = Some(Some(grant.clone()));
             }
-            let tree = effective_tree(
-                &simulated,
-                Path::new(&snapshot.registry),
-                designated_after.as_deref(),
-            );
-            (simulated, tree)
+            snapshot.state().simulated_tree(&Simulation {
+                changes,
+                designated: Some(designated_after.clone()),
+                ..Default::default()
+            })
         };
         let pin_reason = |name: &str, cycle_other: bool| -> &'static str {
             let record = snapshot.record(name).expect("snapshot record");
@@ -792,6 +1005,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             if before.notes.get(name).copied() == Some("cycle") {
                 return "cycle-cut";
+            }
+            if before.notes.get(name).copied() == Some("unclassified") {
+                return "unclassified";
             }
             match edge_class(record, &nodes, &snapshot.registry) {
                 EdgeClass::Unmanaged => "unmanaged",
@@ -833,15 +1049,60 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                      this is a bug, and the dry run shows the tree it read",
                 ));
             }
+            // A pin never manufactures the lie again: no parked
+            // lane, no lane whose authorized edge the tree already
+            // uses, and no assigned pin to a parent who holds the
+            // lane only by creation.
+            let pinnable = |name: &str| -> bool {
+                let Some(node) = after_nodes.iter().find(|n| n.name == name) else {
+                    return false;
+                };
+                node.parked.is_none()
+                    && !(after.authorized.get(name).copied().unwrap_or(false)
+                        && after.raw.get(name) == after.parents.get(name))
+            };
+            for name in &divergent {
+                if !pinnable(name) || after.raw.get(name) == desired.get(name) {
+                    continue;
+                }
+                if let Some(parent) = desired.get(name).cloned().flatten() {
+                    let parent_node = after_nodes.iter().find(|n| n.name == parent);
+                    let real = Some(parent.as_str()) == designated_after.as_deref()
+                        || parent_node.is_some_and(|n| {
+                            current_grant(&after_nodes, Path::new(&snapshot.registry), n).is_some()
+                                && n.holds_nothing(designated_after.as_deref()).is_none()
+                        });
+                    if !real {
+                        return Err(refuse(format!(
+                            "preserving {name:?} under {parent:?} would need an assigned pin, \
+                             but {parent:?} holds it only by creation or not at all, and that pin \
+                             would destroy the very proof that authorized the edge; {} '{}'",
+                            // Judged over the tree before the move,
+                            // since that's when the grant would run.
+                            self.grant_verb(
+                                TreeContext::new(
+                                    &nodes,
+                                    &snapshot.registry,
+                                    snapshot.designated.as_deref(),
+                                ),
+                                &before,
+                                &parent,
+                                "grant the role first with",
+                            ),
+                            self.grant_command(&parent)
+                        )));
+                    }
+                }
+            }
             let cycle_pin = |members: &BTreeSet<String>| {
                 members
                     .iter()
-                    .find(|name| after.raw.get(*name) != desired.get(*name))
+                    .find(|name| pinnable(name) && after.raw.get(*name) != desired.get(*name))
                     .cloned()
             };
             let candidate = divergent
                 .iter()
-                .find(|name| after.raw.get(*name) != desired.get(*name))
+                .find(|name| pinnable(name) && after.raw.get(*name) != desired.get(*name))
                 .map(|name| (name.clone(), false))
                 .or_else(|| {
                     // Every divergent node records its desired
@@ -862,9 +1123,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 } else {
                     divergent
                 };
-                return Err(fail(format!(
-                    "org move: no pin can make {} report as planned, so nothing was written; \
-                     this is a bug",
+                return Err(refused(format!(
+                    "org move refused: no honest pin can make {} report as planned, because a \
+                     pin never touches a parked lane or an edge the tree already uses; nothing was changed",
                     names_text(&stuck)
                 )));
             };
@@ -882,6 +1143,37 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             );
         }
         touched.extend(writes.keys().cloned());
+        // A departing lane the plan would write refuses the whole
+        // move, dry run included. The requested names already
+        // refused by name above, but a preservation pin, a cycle
+        // pin, and the previous coordinator's own edge under a new
+        // root can all reach one, and a pin isn't optional: skipping
+        // it would leave a tree the plan didn't promise, while
+        // writing it breaks the exact bytes a stop route pinned.
+        // Journals need no check here, because the snapshot refused
+        // every one before planning began.
+        let departing_writes: Vec<String> = writes
+            .keys()
+            .filter(|name| {
+                nodes
+                    .iter()
+                    .find(|node| &node.name == *name)
+                    .is_some_and(|node| node.departing)
+            })
+            .cloned()
+            .collect();
+        if !departing_writes.is_empty() {
+            return Err(refuse(format!(
+                "the plan would have to rewrite {}, which {} departing and pinned by a stop \
+                 route; let the departure settle, then repeat the move",
+                names_text(&departing_writes),
+                if departing_writes.len() == 1 {
+                    "is"
+                } else {
+                    "are"
+                }
+            )));
+        }
         // A foreign edge is a real manager elsewhere. The operator
         // may move that agent itself, deliberately, but a plan must
         // not pin over the edge to preserve a picture.
@@ -906,39 +1198,50 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 foreign.join(", ")
             )));
         }
-        // The cap. `--under` follows manage: a destination the asked
-        // move would increase past the cap refuses before any write.
-        // Pins are subtracted first, because a pinned report was
-        // already an effective report there and only becomes counted;
-        // pins and `--root` warn, as adopt and restore do, since the
-        // old coordinator's effective team did not grow even though
-        // its counted span jumps.
+        // The cap. `--under` follows manage: a manager the asked
+        // move would increase past the cap refuses before any write,
+        // judged over the whole simulated tree rather than the
+        // destination alone, since breaking a cycle can make an
+        // edge elsewhere real. Pins are subtracted first, per
+        // manager, because a pinned report was already an effective
+        // report there and only becomes counted; pins and `--root`
+        // warn, as adopt and restore do, since the old coordinator's
+        // effective team did not grow even though its counted span
+        // jumps.
         let (cap, setting) = crate::profiles::direct_report_cap(&self.registry);
-        let mut warnings: Vec<String> = setting.into_iter().collect();
+        let mut warnings: Vec<String> = setting.into_iter().chain(early_warnings).collect();
         if let (Some(cap_value), Some(agent_name), Some(destination)) = (cap, &agent, &parent) {
-            let before_reports = live_reports(&nodes, &before, destination);
-            let final_reports = live_reports(&after_nodes, &after, destination);
-            let pin_new: BTreeSet<&str> = writes
-                .values()
-                .filter(|write| {
-                    write.kind == "pin"
-                        && write.parent.as_deref() == Some(destination.as_str())
-                        && final_reports.contains(&write.agent)
-                        && !before_reports.contains(&write.agent)
-                })
-                .map(|write| write.agent.as_str())
-                .collect();
-            let asked: Vec<String> = final_reports
-                .iter()
-                .filter(|name| !pin_new.contains(name.as_str()))
-                .cloned()
-                .collect();
-            if asked.len() > cap_value && asked.len() > before_reports.len() {
+            let mut forgiven: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            for write in writes.values().filter(|write| write.kind == "pin") {
+                let Some(manager) = &write.parent else {
+                    continue;
+                };
+                if live_reports(&after_nodes, &after, manager).contains(&write.agent)
+                    && !live_reports(&nodes, &before, manager).contains(&write.agent)
+                {
+                    forgiven
+                        .entry(manager.clone())
+                        .or_default()
+                        .insert(write.agent.clone());
+                }
+            }
+            if let Some((grown, before_reports, asked)) = increased_over_cap(
+                (&nodes, &before),
+                (&after_nodes, &after),
+                cap_value,
+                Some(destination),
+                &forgiven,
+            ) {
                 let mut text = self
                     .cap_refusal(
+                        TreeContext::new(
+                            &after_nodes,
+                            &snapshot.registry,
+                            designated_after.as_deref(),
+                        ),
                         &format!("org move of {agent_name:?}"),
                         "this org move",
-                        destination,
+                        &grown,
                         &before_reports,
                         asked.len(),
                         &asked,
@@ -968,6 +1271,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 affected.insert(parent.clone());
             }
         }
+        // A manager no write named can still gain or lose counted
+        // reports when the move makes an edge elsewhere real, and
+        // its warning belongs in this document too.
+        for node in &after_nodes {
+            if live_reports(&nodes, &before, &node.name)
+                != live_reports(&after_nodes, &after, &node.name)
+            {
+                affected.insert(node.name.clone());
+            }
+        }
+        let after_view = TreeContext::new(
+            &after_nodes,
+            &snapshot.registry,
+            designated_after.as_deref(),
+        );
         for manager in &affected {
             let reports = live_reports(&after_nodes, &after, manager);
             match cap {
@@ -977,9 +1295,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                      than refusing a span it was not asked to grow, so split the span now: {}",
                     reports.len(),
                     names_text(&reports),
-                    self.split_guidance(manager, &reports, &reports, cap_value, 1)
+                    self.split_guidance(after_view, manager, &reports, &reports, cap_value, 1)
                 )),
-                _ => warnings.extend(self.span_warning(manager, &reports, reports.len(), cap)),
+                _ => warnings.extend(self.span_warning(
+                    after_view,
+                    manager,
+                    &reports,
+                    reports.len(),
+                    cap,
+                )),
             }
             // The wider-tree warning every other success carries
             // (#3129), judged on the tree this move leaves: pins
@@ -1038,7 +1362,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     assigned_edge(&snapshot.registry, parent, &token)
                 });
                 record.set_edge(MANAGED_BY, edge.as_ref());
+                record.set_unowned(None);
             }
+        }
+        if let Some((agent, grant)) = &preservation {
+            if let Some(record) = records_after.iter_mut().find(|r| &r.name == agent) {
+                record.set_manager_role(Some(grant));
+            }
+            warnings.push(format!(
+                "direct reports: {agent:?} gets a previous-coordinator manager grant in this \
+                 same transaction, so the span its designation proved survives; its charter \
+                 queues after the locks drop"
+            ));
         }
         let designation_after = if designation_write {
             root.as_ref()
@@ -1117,6 +1452,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             warnings,
             cap,
             registry: snapshot.registry,
+            grant: preservation,
+            departures: snapshot.departures,
+            now: snapshot.now,
         })
     }
 
@@ -1190,19 +1528,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "coordinator": plan.designated_after,
             "direct_report_cap": plan.cap.unwrap_or(0),
             "before": {
-                "tree": self.tree_document(
+                "tree": self.tree_document_at(
                     &plan.records_before,
                     plan.designation_before.as_ref(),
                     plan.previous_coordinator.as_deref(),
+                    &plan.departures,
+                    plan.now,
                 ),
                 "parents": plan.before.parents,
                 "notes": plan.before.notes,
             },
             "after": {
-                "tree": self.tree_document(
+                "tree": self.tree_document_at(
                     &plan.records_after,
                     plan.designation_after.as_ref(),
                     plan.designated_after.as_deref(),
+                    &plan.departures,
+                    plan.now,
                 ),
                 "parents": plan.desired,
                 "notes": plan.after.notes,
@@ -1272,6 +1614,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let words: Vec<&str> = arguments.iter().map(String::as_str).collect();
         let repeat = self.agentctl_command(&words);
         let mut moved: Vec<String> = Vec::new();
+        if let Some((agent, grant)) = &plan.grant {
+            let mut record = plan
+                .records_before
+                .iter()
+                .find(|r| &r.name == agent)
+                .expect("planned record")
+                .clone();
+            record.set_manager_role(Some(grant));
+            self.save(&record).map_err(|e| fail(format!(
+                "org move stopped at the preservation grant for {agent:?} ({e}); repeat '{repeat}'")))?;
+        }
         for write in &plan.writes {
             let record = plan
                 .records_after
@@ -1341,16 +1694,51 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 mismatches.join("; ")
             )));
         }
-        Ok(self.org_move_document(
-            &plan,
-            false,
-            json!({
-                "checked": true,
-                "ok": true,
-                "detail": "the complete snapshot read back under the locks matches the plan: designation name and token, every record token, every parent, every recorded manager, and every note, with no raw cycle through a requested or written chain",
-            }),
-            designation_report.as_ref(),
-        ))
+        let mut document = self.org_move_document(
+            &plan, false,
+            json!({"checked": true, "ok": true,
+                "detail": "the complete snapshot read back under the locks matches the plan: designation name and token, every record token, every parent, every recorded manager, and every note, with no raw cycle through a requested or written chain"}),
+            designation_report.as_ref());
+        drop(_locks);
+        if let Some((agent, grant)) = &plan.grant {
+            let sender = crate::sender_header::resolve_current(
+                self.caller_edge().map(|e| e.agent),
+                std::env::var("AGENTCTL_AGENT").ok(),
+            );
+            let text = crate::sender_header::stamp(
+                &format!(
+                    "A new coordinator now sits above you, {agent}, and the span your \
+                          designation proved is yours under a manager grant.{}",
+                    self.manager_charter(agent)
+                ),
+                &sender,
+                crate::sender_header::ROUTE,
+            );
+            let id = grant.charter_message_id.clone().unwrap_or_default();
+            let token = plan
+                .records_after
+                .iter()
+                .find(|r| &r.name == agent)
+                .map(|r| r.token.clone())
+                .unwrap_or_default();
+            document["charter"] = match self.queue_coordination_message(agent, &token, &text, &id) {
+                Ok(message) => json!({"agent": agent, "message_id": id, "message": message}),
+                Err(error) => json!({"agent": agent, "message_id": id,
+                    "error": format!("{error}; the role stands, and {} '{}' to queue the charter",
+                        self.grant_verb(
+                            TreeContext::new(
+                                &control_nodes_at(&plan.records_after, &plan.departures, plan.now),
+                                &plan.registry,
+                                plan.designated_after.as_deref(),
+                            ),
+                            &plan.after,
+                            agent,
+                            "run",
+                        ),
+                        self.grant_command(agent))}),
+            };
+        }
+        Ok(document)
     }
 
     /// Compare a fresh complete snapshot with the plan, naming every
@@ -1396,7 +1784,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
-        let nodes = control_nodes(&snapshot.records);
+        let nodes = snapshot.nodes();
         let tree = effective_tree(
             &nodes,
             Path::new(&snapshot.registry),
@@ -1542,12 +1930,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "{name:?} is the designated coordinator and already speaks for the team"
             )));
         }
+        // A current grant returned above without writing. A fresh
+        // one rewrites this record, and the snapshot already refused
+        // every journal, so a departure is the pin left to name.
+        if snapshot.departures.names_current_token(&record.token) {
+            return Err(refuse(format!(
+                "{name:?} is departing, so its record is the one a stop route pinned; let \
+                 the departure settle first"
+            )));
+        }
         if record.lifecycle == "launch_failed" {
             return Err(refuse(format!(
                 "{name:?} is not alive (lifecycle launch_failed); start or revive it first"
             )));
         }
-        let nodes = control_nodes(&snapshot.records);
+        let nodes = snapshot.nodes();
         let tree = effective_tree(&nodes, Path::new(&snapshot.registry), Some(&root_name));
         let reports: Vec<String> = tree
             .parents
@@ -1638,6 +2035,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         );
         let held = record.field(TEAM_SPEAKER).is_some();
         if held {
+            if snapshot.departures.names_current_token(&record.token) {
+                return Err(refused(format!(
+                    "{what} refused: {name:?} is departing, so its record is the one a \
+                     stop route pinned; let the departure settle first; nothing was changed"
+                )));
+            }
             let mut updated = record.clone();
             updated.set_team_speaker_grant(None);
             self.save(&updated)?;
@@ -1709,11 +2112,11 @@ pub fn render_org_move(document: &Value) -> String {
             ));
         } else if dry {
             out.push_str(&format!(
-                "Dry run: would insert {root} above {old}, keeping every report {old} has. Nothing was written.\n"
+                "Dry run: would insert {root} above {old}, keeping the span {old}'s authorized edges prove. Nothing was written.\n"
             ));
         } else {
             out.push_str(&format!(
-                "Inserted {root} above {old}, keeping every report {old} had.\n"
+                "Inserted {root} above {old}, keeping the span {old}'s authorized edges prove.\n"
             ));
         }
     } else {

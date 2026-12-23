@@ -36,6 +36,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let _locks = self.try_record_locks(agent_name, "session follow")?;
         let mut record = self.load(agent_name)?;
+        // The queue rebinds before the record saves, so a restart
+        // journal or a departure the load doesn't know has to stop
+        // the follow here. The watcher reports this lane's error in
+        // its session_follow rows and judges the rest, which is why
+        // a skip travels as an error rather than a quiet `false`.
+        match self.record_write_pin(&record.name, &record.token) {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                return Err(fail(format!("session follow skipped, because {reason}")))
+            }
+            Err(error) => {
+                return Err(fail(format!(
+                    "session follow skipped, because its record pins can't be read: {error}"
+                )))
+            }
+        }
         if record.token != initial.token || record != initial {
             return Err(fail("session follow deferred: record changed"));
         }
@@ -126,7 +142,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             || Ok((new.clone(), ())),
             &agent::GraceRuntime::new(Duration::from_secs(2)),
         )?;
-        self.save(&record)?;
+        if let Some(reason) = self.save_skipping_pinned(&record)? {
+            return Err(fail(format!("session follow skipped, because {reason}")));
+        }
         Ok(true)
     }
 

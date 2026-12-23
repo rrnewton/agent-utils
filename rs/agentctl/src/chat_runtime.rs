@@ -31,7 +31,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use unicode_width::UnicodeWidthStr;
 
-use crate::agent::{self, DrainOptions, QueueMessageState};
+use crate::agent::{self, DrainOptions, QueueMessageState, SendKind};
 use crate::subagents::{ManagedAgents, ManagedApi};
 
 #[cfg(test)]
@@ -7077,6 +7077,7 @@ pub(crate) trait CoordinatorDelivery {
         mut options: DrainOptions,
     ) -> std::result::Result<(), String> {
         options.raw_prompt = true;
+        options.send_kind = SendKind::Raw;
         self.submit(agent_name, text, message_id, options)
     }
     fn drain(&self, agent_name: &str, options: DrainOptions) -> std::result::Result<(), String>;
@@ -10976,6 +10977,7 @@ impl BridgeState {
                                         registry: PathBuf::new(),
                                         host: "this host".to_owned(),
                                         agents: Vec::new(),
+                                        departure_error: None,
                                         facts: crate::tab_order::OrderFacts::default(),
                                     },
                                     bang::snapshot,
@@ -21648,8 +21650,14 @@ fn drive_fence_feedback(
         // chat-requests-unbatched), until it reaches one it cannot type.
         Some(QueueMessageState::Pending) => guard_typing_scoped(state, delivery, scope, None)
             .and_then(|()| delivery.drain(agent_name, options)),
-        None => guard_typing_scoped(state, delivery, scope, None)
-            .and_then(|()| delivery.submit(agent_name, prompt, &message_id, options)),
+        None => guard_typing_scoped(state, delivery, scope, None).and_then(|()| {
+            delivery.submit(
+                agent_name,
+                prompt,
+                &message_id,
+                options.with_send_kind(SendKind::BridgeNotice),
+            )
+        }),
     };
     if operation.is_ok() && initial.is_none() {
         return Ok(CoordinatorDeliveryResult::Delivered);
@@ -22203,7 +22211,12 @@ pub(crate) fn deliver_request_with(
             let command = state.goal_command(&record).unwrap_or_default();
             match guard_typing(state, delivery, agent_name, None) {
                 Ok(()) => delivery
-                    .submit(agent_name, &command, message_id, options)
+                    .submit(
+                        agent_name,
+                        &command,
+                        message_id,
+                        options.with_send_kind(SendKind::Goal),
+                    )
                     .err(),
                 Err(error) => Some(error),
             }
@@ -22217,7 +22230,9 @@ pub(crate) fn deliver_request_with(
                             agent_name,
                             &state.queued_prompt(key, &screen)?,
                             message_id,
-                            options,
+                            // A bridge request is the owner's prompt, as
+                            // the queue's own owner test reads its ID.
+                            options.with_send_kind(SendKind::OwnerPrompt),
                         )
                         .err(),
                     Err(error) => Some(error),
@@ -31396,10 +31411,22 @@ fi"#
             "coordb",
             json!({"name":"coordb","token":"t-coord","lifecycle":"running","harness":"claude","model":"opus"}),
         );
+        // A lieutenant in the record, not only in the name: an
+        // assigned edge to a lane nobody granted is unclassified,
+        // so without the current grant production writes, worker
+        // would roll up to coordb and this test would be asserting
+        // the nominal-manager lie the role exists to end.
         write_agent(
             "lieutenant",
             json!({"name":"lieutenant","token":"t-lt","lifecycle":"running","harness":"claude",
-                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
+                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"},
+                    "manager_role":{"schema":"agentctl-manager-role/v1","state":"granted",
+                        "grant_id":"0123456789abcdef0123456789abcdef",
+                        "charter_message_id":"manager-charter-0123456789abcdef0123456789abcdef-1",
+                        "charter_attempt":1,
+                        "root":{"name":"coordb","registry":registry_text,"token":"t-coord"},
+                        "changed_at":1.0,
+                        "proof":{"kind":"designated-coordinator","agent":"coordb","token":"t-coord"}}}),
         );
         write_agent(
             "worker",
@@ -31410,6 +31437,13 @@ fi"#
             "pinned-one",
             json!({"name":"pinned-one","token":"t-p","lifecycle":"stopped","harness":"codex","pinned":true,
                     "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
+        );
+        write_agent(
+            "finished-one",
+            json!({"name":"finished-one","token":"t-f","lifecycle":"running","harness":"muse",
+                    "managed_by":{"agent":"lieutenant","registry":registry_text,"token":"t-lt","proof":"assigned"},
+                    "finished":{"schema":"agentctl-finished/v1","kind":"done","since":1.0,
+                        "verdict":"DONE: the parser work landed"}}),
         );
         let designation = registry.join("coordinator.json");
         fs::write(
@@ -31426,6 +31460,14 @@ fi"#
         assert!(who.contains("· pinned"), "{who}");
         let one = bang::render_who_one(&snapshot, "worker");
         assert!(one.contains("managed by: lieutenant"), "{one}");
+        // The stamp reaches the chart and the detail from the
+        // registry view, so a span rolled up past a finished lane
+        // isn't the only sign it finished.
+        assert!(who.contains("finished-one"), "{who}");
+        assert!(who.contains("· finished (done)"), "{who}");
+        let done = bang::render_who_one(&snapshot, "finished-one");
+        assert!(done.contains("managed by: lieutenant"), "{done}");
+        assert!(done.contains("- finished: done"), "{done}");
         let missing = bang::render_who_one(&snapshot, "worke");
         assert!(missing.contains("Near matches: worker"), "{missing}");
         fs::remove_dir_all(registry).unwrap();
@@ -31506,20 +31548,39 @@ fi"#
         // and all, with `Details:` folded into the last line.
         let registry = bang_registry("bang-who-current-registry");
         let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
-        let dir = registry.join("agents").join("sub");
-        fs::create_dir_all(&dir).unwrap();
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        let path = dir.join("agent.json");
-        fs::write(
-            &path,
-            json!({"schema":1,"name":"sub","token":"t-sub","lifecycle":"running",
-                   "harness":"muse","model":"watermelon","cwd":"/tmp","created_at":0,
-                   "arguments":[],
-                   "managed_by":{"agent":"worker","registry":registry_text,"token":"t-w","proof":"assigned"}})
-            .to_string(),
-        )
-        .unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        // Worker really holds a span, so worker carries the grant
+        // that says so: an assigned edge to a lane nobody granted
+        // is unclassified, and `sub` would roll up to coordb.
+        // `stray` keeps that case beside it, assigned to the
+        // ungranted `sub`, so the chart still has to roll an
+        // unclassified lane up to the nearest real manager.
+        let worker_path = registry.join("agents/worker/agent.json");
+        let mut worker: Value =
+            serde_json::from_str(&fs::read_to_string(&worker_path).unwrap()).unwrap();
+        worker["manager_role"] = json!({"schema":"agentctl-manager-role/v1","state":"granted",
+            "grant_id":"0123456789abcdef0123456789abcdef",
+            "charter_message_id":"manager-charter-0123456789abcdef0123456789abcdef-1",
+            "charter_attempt":1,
+            "root":{"name":"coordb","registry":registry_text,"token":"t-coord"},
+            "changed_at":1.0,
+            "proof":{"kind":"designated-coordinator","agent":"coordb","token":"t-coord"}});
+        fs::write(&worker_path, worker.to_string()).unwrap();
+        for (name, manager, token) in [("sub", "worker", "t-w"), ("stray", "sub", "t-sub")] {
+            let dir = registry.join("agents").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let path = dir.join("agent.json");
+            fs::write(
+                &path,
+                json!({"schema":1,"name":name,"token":format!("t-{name}"),"lifecycle":"running",
+                       "harness":"muse","model":"watermelon","cwd":"/tmp","created_at":0,
+                       "arguments":[],
+                       "managed_by":{"agent":manager,"registry":registry_text,"token":token,"proof":"assigned"}})
+                .to_string(),
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let root = temporary("bang-who-current");
         let mut configuration = config();
         configuration.agent_name = "worker".to_owned();
@@ -31531,9 +31592,13 @@ fi"#
             .unwrap();
         let body = &who.bang_posts[0].body;
         assert!(body.contains("Sub-team of worker"), "{body}");
-        assert!(body.contains("— 2 agent(s)"), "{body}");
-        assert!(body.contains("- worker (1 report)"), "{body}");
+        assert!(body.contains("— 3 agent(s)"), "{body}");
+        assert!(body.contains("- worker (2 reports)"), "{body}");
         assert!(body.contains("  - sub —"), "{body}");
+        // The unclassified lane hangs off worker, not off the
+        // nominal manager its record names.
+        assert!(body.contains("\n  - stray —"), "{body}");
+        assert!(!body.contains("    - stray"), "{body}");
         assert!(!body.contains("coordb"), "{body}");
         assert!(!body.contains("pinned-one"), "{body}");
         assert!(!body.contains("Legend:"), "{body}");

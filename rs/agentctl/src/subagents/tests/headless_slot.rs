@@ -1016,8 +1016,17 @@ fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
         )
         .unwrap();
     // The manager the explicit launch pinned, which is the one a stop
-    // asks (#3328 review): clean first, then the work a respawn left
-    // behind. This fixture used to put its fake in the team folder,
+    // asks (#3328 review): clean while the wrapper could still
+    // respawn, then the work a respawn left behind. A stop judges
+    // the slot three times now — the wrapper's preflight, before
+    // any span moves, the route's own guards, and the rejudgement
+    // under the wrapper lock — so the fake counts rather than
+    // touching a file, and only the third verdict is dirty. A fake
+    // that went dirty on the second call would refuse in the guards
+    // with the wrapper never asked, which is safe and proves
+    // nothing about rejudgement. It refuses anything that isn't
+    // `slot-blockers` too, so a skipped rejudgement can't spend
+    // the dirty verdict as a successful removal. This fixture used to put its fake in the team folder,
     // and the pinned original correctly won and answered `unknown`,
     // so the rejudgement was never actually exercised. The team copy
     // refuses by name now, which means a stop that resolves the
@@ -1035,8 +1044,9 @@ fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
     write_executable(
         &project.script,
         &format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\nif [ -e {:?} ]; then\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":4,\"removable\":false,\"blockers\":[{{\"kind\":\"dirty-checkout\",\"detail\":\"the respawn left work\"}}]}}'\nelse\n  touch {:?}\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":3,\"removable\":true,\"blockers\":[]}}'\nfi\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\ncase \" $* \" in *\" slot-blockers \"*) ;; *) echo 'unexpected wrkslots call' >&2; exit 3;; esac\nn=0; [ -e {:?} ] && n=$(cat {:?}); n=$((n+1)); printf '%s' \"$n\" > {:?}\nif [ \"$n\" -lt 3 ]; then\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":3,\"removable\":true,\"blockers\":[]}}'\nelse\n  printf '%s' '{{\"slot\":\"lane1\",\"generation\":4,\"removable\":false,\"blockers\":[{{\"kind\":\"dirty-checkout\",\"detail\":\"the respawn left work\"}}]}}'\nfi\n",
             fixture.root.join("stop-calls").display().to_string(),
+            fixture.root.join("judged").display().to_string(),
             fixture.root.join("judged").display().to_string(),
             fixture.root.join("judged").display().to_string(),
         ),
@@ -1051,15 +1061,22 @@ fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
         |request| request,
     )
     .unwrap();
-    std::thread::spawn(move || {
-        for request in receiver {
-            let answer = if request.body["op"] == "status" {
-                json!({"ok": true, "status": "unreachable", "busy": false,
+    let ops: Arc<Mutex<Vec<String>>> = Arc::default();
+    std::thread::spawn({
+        let ops = ops.clone();
+        move || {
+            for request in receiver {
+                ops.lock()
+                    .unwrap()
+                    .push(request.body["op"].as_str().unwrap_or_default().to_owned());
+                let answer = if request.body["op"] == "status" {
+                    json!({"ok": true, "status": "unreachable", "busy": false,
                        "session": session, "wrapper_pid": 111, "harness_pid": null})
-            } else {
-                json!({"ok": true, "stopping": true})
-            };
-            let _ = request.reply.send(answer);
+                } else {
+                    json!({"ok": true, "stopping": true})
+                };
+                let _ = request.reply.send(answer);
+            }
         }
     });
 
@@ -1069,8 +1086,40 @@ fn a_stop_rejudges_a_slot_its_wrapper_could_have_respawned_into() {
     assert!(error.contains("--keep-slot"), "{error}");
     assert_eq!(manager.load("lead").unwrap().lifecycle, "running");
     let calls = fs::read_to_string(fixture.root.join("stop-calls")).unwrap();
-    assert_eq!(calls.matches("slot-blockers").count(), 2, "{calls}");
+    assert_eq!(
+        calls.matches("slot-blockers").count(),
+        3,
+        "preflight, the route's guards, and the rejudgement: {calls}"
+    );
     assert!(!calls.contains(" remove "), "{calls}");
+    // The wrapper really was asked, exactly once, which is what
+    // earns the "has stopped" remedy above. Dirt found any earlier
+    // refuses with the ordinary blockers text instead, because
+    // nothing was asked of the wrapper then.
+    assert_eq!(
+        ops.lock()
+            .unwrap()
+            .iter()
+            .filter(|op| *op == "stop")
+            .count(),
+        1,
+        "{:?}",
+        ops.lock().unwrap()
+    );
+    // An answered ask crosses the point of no return, so settlement
+    // keeps the departure marker and the error names the way out.
+    assert!(error.contains("its departure marker stands"), "{error}");
+    assert!(
+        error.contains("agentctl org departure cancel lead"),
+        "{error}"
+    );
+    assert_eq!(
+        crate::subagents::coordination::read_departures(&manager.registry)
+            .markers
+            .len(),
+        1,
+        "the marker the error names doesn't stand"
+    );
 }
 
 /// A Git root whose `.agentctl/` a profile file may stand in, at the
@@ -1517,6 +1566,69 @@ fn a_wrapper_run_by_hand_in_a_mount_view_writes_and_asks_nothing() {
     });
     assert_eq!(code.unwrap(), 0);
     assert_eq!(spawn_rows(&fixture).len(), 1);
+}
+
+#[test]
+fn a_pinned_lane_still_launches_with_its_record_update_owed() {
+    // A preserved unit tail carrying an old `--effort` used to make
+    // the wrapper exit on the pin of the very operation that
+    // journalled its relaunch. The launch runs with the values it
+    // was given, and the record keeps the bytes its pin judged.
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless("lead", &fixture.root, claude_start(None))
+        .unwrap();
+    let token = manager.load("lead").unwrap().token;
+    crate::subagents::coordination::write_departure(&fixture.root.join("registry"), "lead", &token)
+        .unwrap();
+    let fake = fake_harness(&fixture);
+    let terminate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = terminate.clone();
+    let code = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            manager.run_headless_from_box(
+                "lead",
+                Some(&fake),
+                Some("low"),
+                Some(Vec::new()),
+                None,
+                None,
+                terminate,
+                None,
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while std::time::Instant::now() < deadline && spawn_rows(&fixture).is_empty() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        run.join().unwrap()
+    });
+    assert_eq!(code.unwrap(), 0);
+    let spawns = spawn_rows(&fixture);
+    assert_eq!(spawns.len(), 1, "the harness spawned");
+    // The launch ran with the effort it was given, not the one the
+    // pinned record still carries: dropping the in-memory update
+    // beside the skipped save would spawn `--effort high` here.
+    let argv: Vec<&str> = spawns[0]["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let efforts: Vec<&str> = argv
+        .windows(2)
+        .filter(|pair| pair[0] == "--effort")
+        .map(|pair| pair[1])
+        .collect();
+    assert_eq!(efforts, ["low"], "{argv:?}");
+    let record = manager.read_record("lead").unwrap();
+    assert_eq!(
+        record.reasoning_effort.as_deref(),
+        Some("high"),
+        "the pinned bytes stand, with the update owed"
+    );
 }
 
 #[test]

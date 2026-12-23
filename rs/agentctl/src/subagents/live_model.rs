@@ -160,7 +160,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  footer separator, or truncation character"
             )));
         }
-        self.refuse_pending_revive(&[&record.name])?;
+        // The whole pin, before anything is typed: the load knew
+        // revive and rename journals, and a restart journal or a
+        // departure would otherwise only surface at the save,
+        // after Muse already switched models.
+        self.refuse_pinned_record("live model change", &record)?;
         record.input_allowed()?;
         self.checked_policy(&record, true)?;
         let queue = self.queue(&record.name)?;

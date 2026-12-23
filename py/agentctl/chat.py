@@ -47,7 +47,7 @@ from agentctl.agent import (
     QUEUE_ERROR_SIDECAR_MAX_BYTES, QUEUE_UPDATE_MAX_BYTES,
     Target, _atomic_json, _atomic_policy_directory, _recover_atomic_slot,
     _fsync_dir, _open_existing_private_lock, _open_private_lock,
-    _validate_existing_queue, _validate_private_directory, drain, enqueue, resolve_target,
+    _enqueue_kind, _validate_existing_queue, _validate_private_directory, drain, resolve_target,
     queue_artifact_reservation_bytes,
 )
 from agentctl.client import AgentPaneInfo, CustomProcessIdentity, GuardedInput, HerdrClient, Pane
@@ -4039,9 +4039,11 @@ class Bridge:
                     self._reserve_queue_prompts([(queue_id, prompt)])
                     tentative = self._remember_prompt(queue_id, prompt)
                     try:
-                        enqueue(str(queue), prompt, message_id=queue_id,
-                                max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
-                                atomic_policy=_chat_atomic_policy(self.state))
+                        # A bridge request is the owner's prompt.
+                        _enqueue_kind(str(queue), prompt, send_kind="owner-prompt",
+                                      message_id=queue_id,
+                                      max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
+                                      atomic_policy=_chat_atomic_policy(self.state))
                     except Exception:
                         if tentative:
                             self._forget_tentative_prompt(queue_id)
@@ -4053,9 +4055,11 @@ class Bridge:
             self._reserve_queue_prompts([(identifier, prompt)])
             tentative = self._remember_prompt(identifier, prompt)
             try:
-                enqueue(str(queue), prompt, message_id=identifier,
-                        max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
-                        atomic_policy=_chat_atomic_policy(self.state))
+                # Routing feedback is the bridge speaking, not new work.
+                _enqueue_kind(str(queue), prompt, send_kind="bridge-notice",
+                              message_id=identifier,
+                              max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
+                              atomic_policy=_chat_atomic_policy(self.state))
             except Exception:
                 if tentative:
                     self._forget_tentative_prompt(identifier)

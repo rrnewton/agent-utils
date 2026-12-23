@@ -1685,6 +1685,12 @@ class Harness:
         self.root = root
         self.python = tuple(python)
         self.rust = tuple(rust)
+        # The hermetic tests deliberately run one edition on both
+        # sides, and a comparison must know that: the intended
+        # Python/Rust difference `_intended_unowned` allows is not
+        # a difference one program may have with itself. Exact argv
+        # is the identity, since that is all a caller hands over.
+        self.same_edition = self.python == self.rust
         self.serial = 0
         self.case_roots: list[Path] = []
         shell = os.path.realpath("/bin/bash")
@@ -2064,12 +2070,212 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
     return snapshot
 
 
+
+#: The adapters one paired interactive Python `start` creates, and
+#: so the only paired rows its deliberate-unowned marker may stand
+#: on. Adopt, headless, cloud and turn-runner rows all name
+#: something else, though Python's own turn-runner start stamps
+#: the same marker outside any paired row.
+_START_ADAPTERS = frozenset({"herdr", "herdr-pane", "herdr-relay"})
+
+
+def _row_adapter(row: dict[str, object]) -> object:
+    """One record row's adapter, flat or nested under its launch."""
+    launch = row.get("launch")
+    return row.get("adapter", launch.get("adapter") if isinstance(launch, dict) else None)
+
+def _agent_row(value: object) -> bool:
+    """One record row a start, list, status, or bind prints, flat or
+    nested: the name, generation, creation, and lifecycle a record
+    always carries. A tree annotation or a manage result also names
+    `unowned`, as a boolean, and neither is a record row."""
+    return (isinstance(value, dict)
+            and all(isinstance(value.get(key), str)
+                    for key in ("name", "token", "lifecycle"))
+            and isinstance(value.get("created_at"), (int, float))
+            and not isinstance(value.get("created_at"), bool))
+
+
+def _intended_unowned(python: object, rust: object,
+                      same_edition: bool = False) -> tuple[object, object] | None:
+    """The one coordination difference a paired comparison allows,
+    asserted here rather than normalised away, or `None` when a row
+    carries a marker this harness never arranged.
+
+    Every caller in this harness is unproved — no record pins an
+    ancestor of the CLI it spawns, no fixture seeds an `unowned`
+    marker (the clones pop it), and no start turns edges off on
+    purpose, by flag or by profile. In exactly that case the
+    editions differ on purpose: Python records no manager edge, so
+    its start stamps the deliberate-unowned marker and every later
+    row of that lane carries it, while an unproved Rust caller
+    chose nothing and stamps nothing. So a Python record row may
+    carry that marker and nothing else — the exact schema, an
+    unproved proof, the `no-edges` reason, and a stamp no later
+    than the record's own creation, with no extra keys — beside a
+    Rust row carrying none. Normalising the key away in
+    `_normalize` would also hide a marker Rust shouldn't have
+    written, which is why any Rust marker here diverges, as does a
+    Python one of another shape.
+
+    A same-edition pair (the hermetic tests run Python on both
+    sides) gets no such allowance, because there is no Rust side
+    for a marker to be absent from. Both rows must carry the
+    marker or neither may, each one still has to be exactly the
+    shape and adapter above, and only the stamp is zeroed, so the
+    schema, proof and reason compare exactly like everything else.
+
+    Shape alone wasn't enough, because an adopted lane could carry
+    exactly that shape and Python must never stamp one: adopt
+    recovers a live pane, warns about the cap instead of refusing it, and offers no
+    `--no-edges` to choose. The row itself carries the provenance
+    that tells them apart, so this asks for it rather than for a
+    list of names a group would have to keep current. Only the
+    adapters a Python start creates may carry the marker, in both
+    rows alike — `herdr`, `herdr-pane` and `herdr-relay`, read from
+    the flat field or a nested row's launch — which rules out every
+    adopted lane (`herdr-foreign`, `tmux-foreign`), every headless,
+    cloud and turn-runner row, and a row naming no adapter at all.
+    One laundering stays out of reach here and is worth naming: a
+    marker wrongly stamped at adopt would ride into that lane's
+    revive, whose candidate is owned and says `herdr`, so the
+    adopt row itself is where this catches it. A fixture that wants
+    a seeded or deliberately un-owned lane compared across
+    editions has to state its own difference rather than widen
+    this one."""
+    if isinstance(python, list) and isinstance(rust, list) \
+            and len(python) == len(rust):
+        pairs = [_intended_unowned(left, right, same_edition)
+                 for left, right in zip(python, rust, strict=True)]
+        if any(pair is None for pair in pairs):
+            return None
+        checked = [pair for pair in pairs if pair is not None]
+        return [pair[0] for pair in checked], [pair[1] for pair in checked]
+    if not isinstance(python, dict) or not isinstance(rust, dict):
+        return python, rust
+    if (_agent_row(python) or _agent_row(rust)) \
+            and ("unowned" in python or "unowned" in rust):
+        if not _agent_row(python) or not _agent_row(rust):
+            return None
+        # Across editions a Rust marker always diverges; on one
+        # edition both sides, presence itself has to agree.
+        if ("unowned" in python) != ("unowned" in rust) and same_edition:
+            return None
+        if "unowned" in rust and not same_edition:
+            return None
+        adapter = _row_adapter(python)
+        if adapter not in _START_ADAPTERS or _row_adapter(rust) != adapter:
+            return None
+
+        def start_marker(row: dict[str, object]) -> dict[str, object] | None:
+            marker = row.get("unowned")
+            at = marker.get("unowned_at") if isinstance(marker, dict) else None
+            if not (isinstance(marker, dict)
+                    and set(marker) == {"schema", "unowned_at", "proof", "reason"}
+                    and marker.get("schema") == "agentctl-unowned/v1"
+                    and marker.get("proof") == {"kind": "unproved"}
+                    and marker.get("reason") == "no-edges"
+                    and isinstance(at, (int, float)) and not isinstance(at, bool)
+                    and 0 < at <= cast(float, row["created_at"])):
+                return None
+            return marker
+
+        if same_edition:
+            markers = [start_marker(cast("dict[str, object]", row))
+                       for row in (python, rust)]
+            if any(marker is None for marker in markers):
+                return None
+            python, rust = [
+                {**row, "unowned": {**cast("dict[str, object]", marker),
+                                    "unowned_at": 0}}
+                for row, marker in zip((python, rust), markers, strict=True)]
+        else:
+            if start_marker(cast("dict[str, object]", python)) is None:
+                return None
+            python = {key: value for key, value in python.items()
+                      if key != "unowned"}
+    left, right = dict(python), dict(rust)
+    for key in set(left) & set(right):
+        pair = _intended_unowned(left[key], right[key], same_edition)
+        if pair is None:
+            return None
+        left[key], right[key] = pair
+    return left, right
+
+
 def _revive_document(path: Path) -> dict[str, object]:
     value: object = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict):
         raise AssertionError(f"recovery fixture is not an object: {path.name}")
     return {str(key): item for key, item in value.items()}
 
+
+#: The record fields a Rust revive-debt amendment may change, and no
+#: others. `rejudge_carried` drops a finished stamp and settles the
+#: carried edge, which is `managed_by` and `unowned` and never the
+#: `created_by` provenance beside them; the one record writer then
+#: stamps the launch schema, and a slotted headless lane's wrapper
+#: schema, on the way out. A candidate here is interactive and its
+#: spec already carries the current schema, so those two stamps are
+#: named for the writer's sake rather than because this fixture
+#: expects either to move.
+_AMENDMENT_FIELDS = frozenset({"managed_by", "unowned", "finished"})
+_AMENDMENT_STAMPS = {"launch_spec": "schema", "headless": "schema"}
+
+
+def _amendment_drift(candidate: dict[str, object], final: dict[str, object]) -> list[str]:
+    """Every path where `final` differs from `candidate` outside the
+    fields a revive-debt amendment owns, types included.
+
+    Rust writes its debt at the journal unlink and then amends the
+    published record with an unconditional save, so a Python-made
+    candidate can't survive Rust completion byte for byte, and
+    asking for that rested the whole group on two serializers
+    agreeing about a record neither wrote alone. They mostly would
+    — both sort keys, both skip the same unset fields, and both
+    read floats as the nearest double — but Python escapes
+    non-ASCII where serde writes it, and the two spell exponents
+    differently, so byte identity was never the contract worth
+    pinning. What interop has to prove is narrower and stronger
+    where it counts: the candidate's identity, policy, task and
+    unknown metadata come back exactly as the producer wrote them,
+    and the amendment touches only its own fields. Types are
+    compared as well as values, because `1` and `1.0` are equal in
+    Python and aren't the same record.
+    """
+    drift: list[str] = []
+
+    def compare(path: str, before: object, after: object) -> None:
+        if type(before) is not type(after):
+            drift.append(path)
+        elif isinstance(before, dict) and isinstance(after, dict):
+            for key in sorted(set(before) | set(after), key=str):
+                if key not in before or key not in after:
+                    drift.append(f"{path}.{key}" if path else str(key))
+                else:
+                    compare(f"{path}.{key}" if path else str(key), before[key], after[key])
+        elif isinstance(before, list) and isinstance(after, list):
+            if len(before) != len(after):
+                drift.append(path)
+            else:
+                for index, (left, right) in enumerate(zip(before, after, strict=True)):
+                    compare(f"{path}[{index}]", left, right)
+        elif before != after:
+            drift.append(path)
+
+    for key in sorted(set(candidate) | set(final)):
+        if key in _AMENDMENT_FIELDS:
+            continue
+        if key not in candidate or key not in final:
+            drift.append(key)
+            continue
+        before, after = candidate[key], final[key]
+        stamp = _AMENDMENT_STAMPS.get(key)
+        if stamp is not None and isinstance(before, dict) and isinstance(after, dict):
+            before = {name: value for name, value in before.items() if name != stamp}
+            after = {name: value for name, value in after.items() if name != stamp}
+        compare(key, before, after)
+    return drift
 
 def _revive_tree(path: Path) -> dict[str, tuple[int, int, int, bytes | None]]:
     """Capture all entries, including binding, lock, audit and quarantine artifacts."""
@@ -2381,14 +2587,66 @@ def _revive_interop(harness: Harness, report: Report) -> None:
                     and _revive_document(archive / "output.json").get("text") == "preserved old terminal output\n",
                     "archive omitted or rewrote producer bytes, output, queue, binding or quarantine artifacts",
                 )
+                # The two directions owe different things, and each is
+                # asserted for what it actually is. Python writes no
+                # debt and rewrites no candidate, so a Rust-made
+                # candidate still has to survive it byte for byte.
+                # Rust owes the tree an amendment: it writes the debt
+                # at the unlink, rejudges the carried edge once the
+                # journal is gone, and saves the record whether or
+                # not the judgement moved anything. This lane's
+                # marker is the deliberate-unowned one its Python
+                # start stamped, with no manager and no coordinator
+                # to count under, so the amendment should keep it
+                # word for word and change nothing else at all.
+                final = _revive_document(record_path)
+                if direction == "python-to-rust":
+                    outcome = result.get("revive_debt") if isinstance(result, dict) else None
+                    debt = outcome.get("debt") if isinstance(outcome, dict) else None
+                    amendment = outcome.get("amendment") if isinstance(outcome, dict) else None
+                    debts = root / "registry/.revive-debts"
+                    report.require(
+                        label + "/debt-amended",
+                        isinstance(outcome, dict) and outcome.get("outcome") == "amended"
+                        and outcome.get("name") == "worker"
+                        and isinstance(debt, dict) and debt.get("name") == "worker"
+                        and debt.get("journal") == f"{_printed_token(old_token)}.json"
+                        and debt.get("published_token") == _printed_token(str(candidate.get("token")))
+                        and debt.get("archive_identity") == _printed_token(old_token)
+                        and debt.get("old_tokens") == [_printed_token(old_token)]
+                        and isinstance(debt.get("owed_at"), (int, float))
+                        and not isinstance(debt.get("owed_at"), bool) and debt["owed_at"] > 0
+                        and amendment == {
+                            "designation": "unchanged", "departures_cleared": [],
+                            "edge": {"outcome": "unowned", "manager": None, "warnings": []},
+                        }
+                        and isinstance(result, dict) and "revive_debt_standing" not in result
+                        and debts.is_dir() and not list(debts.glob("*.json")),
+                        f"Rust didn't write and amend exactly the debt it owed: {result!r}",
+                    )
+                    preserved = (
+                        not _amendment_drift(candidate, final)
+                        and final.get("unowned") == candidate.get("unowned")
+                        and isinstance(final.get("unowned"), dict)
+                        and "managed_by" not in final and "finished" not in final
+                        and cast("dict[str, object]", final.get("launch_spec", {})).get("schema")
+                        == cast("dict[str, object]", candidate.get("launch_spec", {})).get("schema")
+                    )
+                    drift = _amendment_drift(candidate, final)
+                else:
+                    preserved = record_path.read_bytes() == ready_bytes
+                    drift = []
                 report.require(
                     label + "/published-byte-and-task-preservation",
-                    record_path.read_bytes() == ready_bytes
+                    preserved
                     and candidate.get("profile") == "recovery" and candidate.get("model") == "recovery-model"
                     and candidate.get("cwd") == str(root) and candidate.get("resume") == "session-1"
                     and candidate.get("goal") == "finish the recorded task" and candidate.get("paused") is True
-                    and candidate.get("revived_from") == old_token,
-                    "published candidate bytes, saved task or policy changed",
+                    and candidate.get("revived_from") == old_token
+                    and final.get("token") == candidate.get("token")
+                    and final.get("recovery_note") == record.get("recovery_note"),
+                    f"the published candidate drifted outside the amendment ({drift!r}), "
+                    f"or its saved task or policy changed: {final!r}",
                 )
                 # The prompt queued before death stays pending with its own id for the
                 # paused record (#1413); the in-flight and already-failed prompts stay
@@ -3097,10 +3355,7 @@ def _invalid_cli(harness: Harness, report: Report) -> None:
 
 def _managed_lifecycle(harness: Harness, report: Report) -> None:
     """Exercise the same named lifecycle and cross-edition durable registry format."""
-    def normalized(outcome: Outcome) -> object:
-        if outcome.returncode != 0:
-            return outcome
-        value: object = json.loads(outcome.stdout)
+    def normalized(value: object) -> object:
         def clean(item: object) -> object:
             if isinstance(item, str):
                 # An unknown status carries dead_native_recovery (#3000):
@@ -3126,6 +3381,22 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
             return item
         return clean(value)
 
+    def agree(python: Outcome, rust: Outcome) -> bool:
+        # The canonical differential's marker rule, for the same
+        # reason and applied before anything cleans a clock reading
+        # away: this CLI starts through the same ManagedAgents, so
+        # a Python start here stamps the deliberate-unowned marker
+        # and every later row of that lane carries it, while an
+        # unproved Rust caller stamps nothing. Comparing the cleaned
+        # documents alone would have diverged on every record row
+        # in this group, and dropping the key would have hidden a
+        # marker either edition shouldn't have written.
+        if python.returncode != 0 or rust.returncode != 0:
+            return python == rust
+        checked = _intended_unowned(json.loads(python.stdout), json.loads(rust.stdout),
+                                    harness.same_edition)
+        return checked is not None and normalized(checked[0]) == normalized(checked[1])
+
     for kind in ("codex", "claude"):
         case = harness.case(f"managed-{kind}")
         common: tuple[str, ...] = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry", "--goal-command-json", '["<HERDR>","goal-rpc"]')
@@ -3133,7 +3404,7 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
                  "--harness", kind, "--model", "selected-model", "--harness-arg=--extra",
                  *(("--resume", "session-1") if kind == "claude" else ()), *common)
         python, rust = harness.invoke(case, start)
-        report.require(f"managed/{kind}/start", python.returncode == rust.returncode == 0 and normalized(python) == normalized(rust),
+        report.require(f"managed/{kind}/start", python.returncode == rust.returncode == 0 and agree(python, rust),
                        f"start diverged: {python!r} {rust!r}")
         if python.returncode or rust.returncode:
             continue
@@ -3141,12 +3412,12 @@ def _managed_lifecycle(harness: Harness, report: Report) -> None:
                         ("goal", "finish the task", "--name", "worker"), ("goal", "--name", "worker"),
                         ("send", "literal\nmessage", "--name", "worker")):
             python, rust = harness.invoke(case, (*command, *common))
-            report.require(f"managed/{kind}/{command[0]}", python.returncode == rust.returncode == 0 and normalized(python) == normalized(rust),
+            report.require(f"managed/{kind}/{command[0]}", python.returncode == rust.returncode == 0 and agree(python, rust),
                            f"managed command diverged: {python!r} {rust!r}")
         python, rust = harness.invoke(case, ("read", "--name", "worker", *common))
         report.exact(f"managed/{kind}/read", python, rust, 0)
         python, rust = harness.invoke(case, ("stop", "worker", *common))
-        report.require(f"managed/{kind}/stop", python.returncode == rust.returncode == 0 and normalized(python) == normalized(rust),
+        report.require(f"managed/{kind}/stop", python.returncode == rust.returncode == 0 and agree(python, rust),
                        f"stop diverged: {python!r} {rust!r}")
         report.require(f"managed/{kind}/literal-launch", _state(case.python_root).get("launch_arguments") == _state(case.rust_root).get("launch_arguments"),
                        "harness arguments differed")

@@ -2270,6 +2270,43 @@ def test_restart_refuses_when_the_record_changes_during_the_idle_proof(
     assert "/exit" not in fake.staged.values()
 
 
+def test_restart_refuses_a_journal_that_lands_during_the_idle_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The entry pin check holds no lock and the wait can run an
+    # hour, while `_load` knows only revive and rename journals. A
+    # Rust switch claiming its journal in that window used to meet
+    # a `/exit` typed beside it, and the revive refused afterwards
+    # with the harness already out. The final proof now holds the
+    # lifecycle lock through the exit, so the journal refuses it.
+    manager, fake, old = _live_model_failure_pane(tmp_path, monkeypatch)
+    screen = fake.read
+    landed = {"value": False}
+
+    def read(pane_id: str, *, source: str, lines: int) -> str:
+        if not landed["value"]:
+            landed["value"] = True
+            directory = manager.registry / ".restarts"
+            directory.mkdir(mode=0o700)
+            path = directory / f"{old.token}.json"
+            path.write_text(json.dumps({
+                "schema": "agentctl-restart/v1", "name": "worker",
+                "old_token": old.token, "session": "session-1",
+                "started_at": 1.0, "phase": "exiting",
+            }), encoding="utf-8")
+            os.chmod(path, 0o600)
+        return screen(pane_id, source=source, lines=lines)
+
+    monkeypatch.setattr(fake, "read", read)
+    with pytest.raises(AgentDeliveryError, match="restart journal"):
+        manager.restart(
+            "worker", when_idle=True, wait_timeout=5,
+            stop_background_tasks=True)
+    assert "/exit" not in fake.submitted
+    assert "/exit" not in fake.staged.values()
+    assert (manager.registry / ".restarts" / f"{old.token}.json").exists()
+
+
 @pytest.mark.parametrize(
     "top_absent", [False, True], ids=["top-present", "top-absent"])
 def test_restart_refuses_a_native_session_disagreement_before_any_input(

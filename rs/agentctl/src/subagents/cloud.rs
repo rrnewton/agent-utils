@@ -897,6 +897,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agentcloud sessions are viewed through a Herdr pane; select Herdr with --term-backend herdr",
             ));
         }
+        // Before a session can be created in agentcloud. The
+        // registration rechecks under the lifecycle lock, and that
+        // recheck is the binding one.
+        self.refuse_reserved_name(agent_name, "cloud start")?;
         let cwd_text = cwd.display().to_string();
         let launch = options.cloud.clone().unwrap_or_default().expand(
             "agentcloud launch",
@@ -1101,7 +1105,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // exactly as an ordinary send does.
             let delivered = self
                 .cloud_workspace_policy(&record)
-                .and_then(|()| self.cloud_send_record(&record, brief, None));
+                .and_then(|()| self.cloud_send_record(&record, brief, None, SendKind::Brief));
             if let Err(error) = delivered {
                 deferred = Some(format!(
                     "session {session} is running and attached, but its /goal brief was not delivered: {error}"
@@ -1147,6 +1151,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ));
         }
         name(agent_name)?;
+        self.refuse_reserved_name(agent_name, "attach-self")?;
         let cwd = fs::canonicalize(cwd)
             .ok()
             .filter(|cwd| cwd.is_dir())
@@ -1296,6 +1301,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         cap_check: bool,
     ) -> Result<(super::LifecycleLock, AgentRecord)> {
         let lock = self.lock(agent_name)?;
+        self.refuse_reserved_name(agent_name, "cloud registration")?;
         // As the headless and interactive starts do (#3015), and for
         // `attach-self` through this same registration: a name a live
         // alias owns is refused before any directory, or the new
@@ -1492,11 +1498,42 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Resolve the endpoint for a mutating command, saving it into a record that lacks one.
     fn persist_endpoint(&self, record: &mut AgentRecord) -> Result<String> {
+        self.persist_endpoint_writing(record, |manager, record| manager.save(record))
+    }
+
+    /// [`Self::persist_endpoint`] for the stop that prepared this
+    /// lane's departure, which owns the marker standing over it.
+    fn persist_endpoint_as_owner(&self, record: &mut AgentRecord) -> Result<String> {
+        self.persist_endpoint_writing(record, |manager, record| manager.save_as_owner(record))
+    }
+
+    /// [`Self::persist_endpoint`] for a send. The endpoint is the
+    /// send's bookkeeping rather than the caller's ask, so a pinned
+    /// lane keeps the bytes its journal or stop judged, the send
+    /// goes to the resolved endpoint anyway, and the skip is a
+    /// warning rather than a prompt nobody delivered.
+    fn persist_endpoint_skipping_pinned(&self, record: &mut AgentRecord) -> Result<String> {
+        self.persist_endpoint_writing(record, |manager, record| {
+            if let Some(reason) = manager.save_skipping_pinned(record)? {
+                eprintln!(
+                    "agentctl: warning: the agentcloud endpoint wasn't recorded for {:?}, because {reason}",
+                    record.name
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn persist_endpoint_writing(
+        &self,
+        record: &mut AgentRecord,
+        write: impl FnOnce(&Self, &AgentRecord) -> Result<()>,
+    ) -> Result<String> {
         let endpoint = self.cloud_endpoint(record)?;
         let cloud = record.agentcloud.as_mut().expect("cloud record");
         if cloud.endpoint.is_none() {
             cloud.endpoint = Some(endpoint.clone());
-            self.save(record)?;
+            write(self, record)?;
         }
         Ok(endpoint)
     }
@@ -1741,6 +1778,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: &AgentRecord,
         text: &str,
         message_id: Option<&str>,
+        kind: SendKind,
     ) -> Result<Value> {
         let session = self.cloud_session_of(record)?;
         if record.paused {
@@ -1779,6 +1817,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 format!("agentctl-{}-{}-{}", record.name, now.as_nanos(), std::process::id())
             }
         };
+        // Whether this input already stands in `cloud-inputs/`, read
+        // under the lifecycle lock every caller holds and before the
+        // attempt is noted. A retry of an unknown attempt is a
+        // duplicate ID, not new work, however the journal answers it.
+        let existed = self
+            .cloud_input_path(&record.name, &key)
+            .is_ok_and(|path| path.exists());
         let caller = self
             .cloud_tools
             .caller_session
@@ -1883,7 +1928,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let arguments = with_endpoint(arguments, &endpoint);
         // Noted before the send, so a send whose outcome is unknown is looked up in the session
         // history later rather than taken as delivered or as never sent (#896).
-        self.note_cloud_input(&record.name, &key, CloudInputState::Attempted, None)?;
+        self.note_cloud_input(
+            &record.name,
+            &key,
+            CloudInputState::Attempted,
+            None,
+            Some(kind),
+        )?;
         let run = run_tool(
             &executable,
             &arguments,
@@ -1904,7 +1955,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // agentcloudctl exits 0 only once the input is durably journaled, and prints its seq:
         // the input is in the session's history, which is the evidence `message_state` asks for.
         let seq = (verb == "send").then(|| durable_seq(&run.stdout)).flatten();
-        self.note_cloud_input(&record.name, &key, CloudInputState::Accepted, seq)?;
+        self.note_cloud_input(
+            &record.name,
+            &key,
+            CloudInputState::Accepted,
+            seq,
+            Some(kind),
+        )?;
+        if !existed {
+            self.clear_finished_for_new_work(record, kind);
+        }
         Ok(json!({
             "name": record.name,
             "session_id": session,
@@ -1935,8 +1995,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         message_id: &str,
         state: CloudInputState,
         seq: Option<u64>,
+        kind: Option<SendKind>,
     ) -> Result<()> {
         let path = self.cloud_input_path(agent_name, message_id)?;
+        // Cloud is a transport, never a kind, and this record is the
+        // only one contact proof can read for a cloud subject. A
+        // later history proof names no kind of its own, so it keeps
+        // the one the send recorded rather than erasing the
+        // difference between an owner prompt and a digest.
+        let kind = kind.or_else(|| {
+            agent::read_private_json(&path).ok().and_then(|noted| {
+                noted
+                    .get("send_kind")
+                    .filter(|value| !value.is_null())
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .and_then(SendKind::parse)
+                            .unwrap_or(SendKind::Unknown)
+                    })
+            })
+        });
         if let Some(parent) = path.parent() {
             use std::os::unix::fs::DirBuilderExt;
             fs::DirBuilder::new()
@@ -1956,6 +2035,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "message_id": message_id,
                 "state": state.as_str(),
                 "seq": seq,
+                "send_kind": kind.map(SendKind::as_str),
                 "at_millis": u64::try_from(at).unwrap_or(u64::MAX),
             }),
         )
@@ -2018,6 +2098,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     message_id,
                     CloudInputState::Accepted,
                     Some(seq),
+                    None,
                 )?;
                 Ok(Some(agent::QueueMessageState::Processed))
             }
@@ -2087,17 +2168,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let failed = agent_queue::queue::QueueDirectories::new(&self.queue(&record.name)?)
             .failed
             .join(format!("{message_id}.json"));
-        let Some(text) = agent_queue::queue::load_message(&failed)
-            .ok()
-            .and_then(|document| {
-                document
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+        let Some(document) = agent_queue::queue::load_message(&failed).ok() else {
+            return Ok(queued);
+        };
+        let Some(text) = document
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
         else {
             return Ok(queued);
         };
+        let kind = Some(agent_queue::schema::map_send_kind(&document));
         let limit = CLOUD_HISTORY_INPUTS.to_string();
         let raw = match self.session_history(
             &view.session,
@@ -2115,6 +2196,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     message_id,
                     CloudInputState::Accepted,
                     Some(seq),
+                    kind,
                 )?;
                 Ok(Some(agent::QueueMessageState::Processed))
             }
@@ -2185,7 +2267,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         text: &str,
         message_id: Option<&str>,
     ) -> Result<Value> {
-        self.send_cloud_core(agent_name, text, message_id, None)
+        self.send_cloud_core(agent_name, text, message_id, None, SendKind::Ordinary)
     }
 
     /// [`Self::send_cloud`] aimed at one generation (#3015): the token
@@ -2198,7 +2280,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         message_id: Option<&str>,
         expected_token: &str,
     ) -> Result<Value> {
-        self.send_cloud_core(agent_name, text, message_id, Some(expected_token))
+        // The delegate roster brief is this path's caller.
+        self.send_cloud_for_generation_kind(
+            agent_name,
+            text,
+            message_id,
+            expected_token,
+            SendKind::Brief,
+        )
+    }
+
+    /// [`Self::send_cloud_for_generation`] for a prompt of `kind`: a
+    /// grant charter is a charter, never a brief.
+    pub(super) fn send_cloud_for_generation_kind(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: &str,
+        kind: SendKind,
+    ) -> Result<Value> {
+        self.send_cloud_core(agent_name, text, message_id, Some(expected_token), kind)
     }
 
     fn send_cloud_core(
@@ -2207,6 +2309,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         text: &str,
         message_id: Option<&str>,
         expected_token: Option<&str>,
+        kind: SendKind,
     ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
@@ -2214,9 +2317,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record.cloud()?;
         self.cloud_workspace_policy(&record)?;
         if record.session_value.is_some() && !record.paused {
-            self.persist_endpoint(&mut record)?;
+            self.persist_endpoint_skipping_pinned(&mut record)?;
         }
-        self.cloud_send_record(&record, text, message_id)
+        self.cloud_send_record(&record, text, message_id, kind)
     }
 
     /// Wait for the session's current or last run to settle through `agentcloudctl wait`.
@@ -2618,7 +2721,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             self.cloud_endpoint(record)?;
             resolve_tool(&self.cloud_tools.agentcloudctl, "--agentcloudctl-bin")?;
         }
-        self.archive_destination(record)?;
+        self.check_archive_destination(record)?;
         Ok(())
     }
 
@@ -2627,6 +2730,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         mut record: AgentRecord,
         options: &StopOptions,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         let agent_name = record.name.clone();
         let (owned, contact) = self.cloud_stop_guards(&record, options)?;
@@ -2641,7 +2745,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .as_ref()
             .is_some_and(|cloud| cloud.attached_self);
         let endpoint = if contact {
-            Some(self.persist_endpoint(&mut record)?)
+            Some(self.persist_endpoint_as_owner(&mut record)?)
         } else {
             None
         };
@@ -2653,6 +2757,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             executable.as_deref(),
             endpoint.as_deref(),
         ) {
+            // The halt is irreversible long before archival, and a
+            // failed or timed-out halt can't prove the session is
+            // still running. A stop that fails after this point keeps
+            // its departure marker, and the repeat converges because
+            // halt is idempotent. A skipped halt, an attach-self
+            // record and a session nobody recorded never reach here,
+            // so those routes report only what they do below.
+            outcome.crossed();
             let run = run_tool(
                 executable,
                 &with_endpoint(
@@ -2678,7 +2790,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(cloud) = record.agentcloud.as_mut() {
                 cloud.halted = true;
             }
-            self.save(&record)?;
+            self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
         }
         let (archive, destination) = self.archive_destination(&record)?;
         // #2731: every recorded form, conflict and duplicate guards
@@ -2705,7 +2817,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             if self.cloud_pane_still_owned(&record, pane, halt_state, &retry)? {
                 record.lifecycle = "stopping".to_owned();
-                self.save(&record)?;
+                self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
+                outcome.crossed();
                 self.client.close_pane(&pane.pane_id)?;
                 pane_closed = true;
             }
@@ -2736,8 +2849,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         record.lifecycle = "stopped".to_owned();
-        self.save(&record)?;
+        self.save_as_owner(&record)?; // the prepared departure is this stop's own pin
+                                      // With no pane and no halt, the stopped write is all this
+                                      // route does before the rename, and a failed rename can't
+                                      // prove it didn't move.
+        outcome.crossed();
         self.move_to_archive(&agent_name, &destination, &archive)?;
+        outcome.published = true;
         let tab_closed = if !pane_closed {
             Some(false)
         } else {
@@ -2780,7 +2898,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// it from the same session id, and keep the record and pane. Refuses
     /// when no session was recorded.
     pub fn restart_cloud(&self, agent_name: &str) -> Result<Value> {
+        // The lifecycle lock this route never took: the session
+        // halts and resumes before the record saves, and without
+        // the lock neither the pin check nor the save could exclude
+        // a journal owner or a departure preparation.
+        let _lock = self.lock(agent_name)?;
         let mut record = self.load(agent_name)?;
+        // No journal of its own, so no standing pin is this
+        // restart's to write beside. It refuses before the halt
+        // and its saves below stay guarded.
+        self.refuse_pinned_record("cloud restart", &record)?;
         // The one census guards this relaunch too (#2731), on #1603's
         // selection rule: disagreeing selectors refuse by field before
         // anything is halted, and a goal pin or wrapper session alone
@@ -6002,5 +6129,43 @@ exit 0
             .unwrap();
         assert_eq!(again["message"]["state"], "delivered", "{again}");
         assert_eq!(sends(&fixture), 1, "{:?}", fixture.verbs());
+    }
+
+    #[test]
+    fn a_send_to_a_departing_lane_skips_the_endpoint_and_still_journals() {
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        let path = fixture.root.join("registry/agents/sub-worker/agent.json");
+        let mut document = fixture.record();
+        document["agentcloud"]["endpoint"] = Value::Null;
+        agent::atomic_json(&path, &document).unwrap();
+        let token = document["token"].as_str().unwrap().to_owned();
+        crate::subagents::coordination::write_departure(
+            &fixture.root.join("registry"),
+            "sub-worker",
+            &token,
+        )
+        .unwrap();
+        let before = fs::read(&path).unwrap();
+        let sent = fixture
+            .manager()
+            .send_cloud("sub-worker", "please look", Some("pinned-1"))
+            .unwrap();
+        assert_eq!(sent["outcome"], "journaled", "{sent}");
+        let call = fixture.calls().pop().unwrap();
+        assert_eq!(call[0], "send");
+        assert!(
+            call.contains(&ENDPOINT.to_owned()),
+            "the send went to the resolved endpoint anyway: {call:?}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(fixture.record()["agentcloud"]["endpoint"].is_null());
+        fs::remove_dir_all(fixture.root.join("registry/departures")).unwrap();
+        fixture
+            .manager()
+            .send_cloud("sub-worker", "again", Some("pinned-2"))
+            .unwrap();
+        assert_eq!(fixture.record()["agentcloud"]["endpoint"], ENDPOINT);
     }
 }

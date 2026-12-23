@@ -10,13 +10,13 @@ use clap::{Args, CommandFactory, FromArgMatches as _, Parser, Subcommand};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::agent::{AgentError, DrainOptions, QueueOutcome};
+use crate::agent::{AgentError, DrainOptions, QueueOutcome, SendKind};
 use crate::client::HerdrClient;
 use crate::sender_header;
 use crate::subagents::{
-    environment_entries, stop_reason, AdoptOptions, CloudLaunch, CloudTools, ManageAction,
-    ManagedAgents, PendingChoice, RecoveryAction, SlotLaunch, StartOptions, StopContext,
-    StopFailure, StopOptions,
+    environment_entries, stop_reason, AdoptOptions, CloudLaunch, CloudTools, EdgesOff,
+    ManageAction, ManagedAgents, PendingChoice, RecoveryAction, SlotLaunch, StartOptions,
+    StopContext, StopFailure, StopOptions,
 };
 
 const MAX_CHAT_PUBLISH_BYTES: usize = 30_000;
@@ -36,6 +36,23 @@ fn parse_exclusion_window(
     raw: &str,
 ) -> std::result::Result<crate::services::turnover::ExclusionWindow, String> {
     crate::services::turnover::ExclusionWindow::parse(raw)
+}
+
+/// Validate a park `--review-in` value at parse time: a review is
+/// due after the park and at most seven days after it, the bound the
+/// parked-field decoder also enforces, so the parser refuses a park
+/// no reader would honour.
+fn parse_review_in_days(raw: &str) -> std::result::Result<f64, String> {
+    let days: f64 = raw
+        .parse()
+        .map_err(|_| format!("--review-in takes a number of days, not {raw:?}"))?;
+    if days.is_finite() && days > 0.0 && days <= 7.0 {
+        Ok(days)
+    } else {
+        Err(format!(
+            "--review-in is {days} days; a park is reviewed after it starts and at most 7 days later"
+        ))
+    }
 }
 
 #[derive(Parser)]
@@ -125,7 +142,7 @@ enum Commands {
     Capabilities(CapabilitiesArgs),
     /// Launch an interactive agent, or an agentcloud session viewed through agentterm, in its own Herdr tab
     #[command(
-        after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl.\n\nDirect reports (#3015): direct_report_cap in REGISTRY/settings.json caps effective direct reports (absent 8, 0 off, an unusable value warns and uses 8; a warning prints at 6 or more). Counted are running or starting records with a resolved in-registry managed_by edge, cycle cuts included; unowned, stale-token and other-registry lanes count for nobody (#3103), though the agent a start creates counts once for its own check; stopped and launch-failed records count nowhere and a corrupt record is named, never guessed. The effective manager is --managed-by, else the ancestry-proved caller when edges are recorded, else the designated coordinator, so --no-edges still counts at the root. A start that would exceed the cap refuses before any pane, record, slot claim, or brief, in interactive, headless, and cloud modes, exit 1, naming the manager and reports and printing the split that fits (#3129): one start that creates a sub-coordinator taking a fitted counted subset (--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing PROFILE and the brief to choose), the same subset delegated to an existing live sub-coordinator with room, then a stop command; where no single start can fit both managers it says so, the warning at 6 carries the same split, and both name widening an existing matching lane instead (set-effort LANE ultra for Muse or Codex, no Claude Code ultracode switch yet, then one bundled brief for its internal subagents or dynamic workflows). A success also warns when live tree children materially exceed the counted span -- at least three lanes hanging under the manager in the tree without counting, named whole, with the stranded set's audit and repair commands where some name this coordinator and registry with a stale token (#3129) -- because the cap will not refuse for that load. There is no per-start bypass. --takes-reports A,B,C is the exit while full: at least two counted reports of the effective manager, both managers inside the cap after the move, --file required (see --takes-reports). Adopt warns only; restore, revive, rename, stop, and attach-self are exempt."
+        after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl.\n\nDirect reports (#3015): direct_report_cap in REGISTRY/settings.json caps effective direct reports (absent 8, 0 off, an unusable value warns and uses 8; a warning prints at 6 or more). Counting reads the role-effective tree: a live lane counts against its effective parent when it carries a resolved in-registry edge, a deliberate-unowned marker, or an expired park, while free-floating, stale-token, other-registry and unexpired-parked lanes count for nobody (#3103), though the agent a start creates counts once for its own check; stopped and launch-failed records count nowhere and a corrupt record is named, never guessed. The effective manager is --managed-by, else the ancestry-proved caller when edges are recorded, else the designated coordinator, so --no-edges still counts at the root. A start that would exceed the cap refuses before any pane, record, slot claim, or brief, in interactive, headless, and cloud modes, exit 1, naming the manager and reports and printing the split that fits (#3129): one start that creates a sub-coordinator taking a fitted counted subset (--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing PROFILE and the brief to choose), the same subset delegated to an existing live sub-coordinator with room, then a stop command; parking and retiring finished reports come first in that guidance, since a span full of finished work doesn't need a sub-coordinator, and where no single start can fit both managers it says so, the warning at 6 carries the same split, and both name widening an existing matching lane instead (set-effort LANE ultra for Muse or Codex, no Claude Code ultracode switch yet, then one bundled brief for its internal subagents or dynamic workflows). A success also warns when live tree children materially exceed the counted span -- at least three lanes hanging under the manager in the tree without counting, named whole, with the stranded set's audit and repair commands where some name this coordinator and registry with a stale token (#3129) -- because the cap will not refuse for that load. There is no per-start bypass. --takes-reports A,B,C is the exit while full: at least two counted reports of the effective manager, both managers inside the cap after the move, --file required (see --takes-reports). Adopt warns only; restore, revive, rename, stop, and attach-self are exempt."
     )]
     Start(Box<Start>),
     /// List safe metadata for ignored private launch profiles
@@ -145,17 +162,32 @@ enum Commands {
     Coordinator(Coordinator),
     /// Change which agent controls a registered agent: the calling agent (proved by process ancestry), a named agent, or none
     #[command(
-        after_help = "Examples:\n  agentctl manage worker-1\n  agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n\nmanaged_by decides who controls an agent: whom watch-agents tells about it, and where it sits in\n`agentctl tree`. start records the calling agent as both created_by (provenance, never changed) and\nmanaged_by; adopt records the adopting agent as managed_by. --pin and --unpin only change the\npinned flag, never managed_by. With no --by, --clear, --pin or --unpin, the calling agent\ntakes over: it must be a registered agent of this registry whose pinned harness is an\nancestor of this process. A manager that would make a cycle is refused. An agent with no manager\nanswers to the designated coordinator. Related: `agentctl send --to-manager` sends to the calling\nagent's manager without naming it, and `agentctl send --to-children` sends to every agent it manages.\n\nDirect reports (#3015): a caller or --by move that would put the destination over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) and increase it refuses, exit 1, before any write; a no-increase or stopped-lane move is allowed, --pin and --unpin are exempt, and a warning prints at 6 or more effective direct reports. Counted are running or starting records with a resolved in-registry edge; unowned lanes count for nobody (#3103), so --clear is never refused by the root, and a success warns when at least three live tree children hang under the destination without counting (#3129). `agentctl delegate` moves a subset with one brief."
+        after_help = "Examples:\n  agentctl manage worker-1\n  agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n\nmanaged_by decides who controls an agent: whom watch-agents tells about it, and where it sits in\n`agentctl tree`. start records the calling agent as both created_by (provenance, never changed) and\nmanaged_by; adopt records the adopting agent as managed_by. --pin and --unpin only change the\npinned flag, never managed_by. With no --by, --clear, --pin or --unpin, the calling agent\ntakes over: it must be a registered agent of this registry whose pinned harness is an\nancestor of this process. A manager that would make a cycle is refused. An agent with no manager\nanswers to the designated coordinator. Related: `agentctl send --to-manager` sends to the calling\nagent's manager without naming it, and `agentctl send --to-children` sends to every agent it manages.\n\nDirect reports (#3015): a caller or --by move that would put the destination over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) and increase it refuses, exit 1, before any write; a no-increase or stopped-lane move is allowed, --pin and --unpin are exempt, and a warning prints at 6 or more effective direct reports. Counting reads the role-effective tree, so a nominal manager relieves nobody's span and a parked lane counts only once its review passes. The destination must be real: the designated coordinator, a manager holding a current grant (`agentctl manager grant`), or, for bare `manage`, the lane's own creator reclaiming it; a parked subject or destination refuses by name and prints the unpark command. --clear on a lane whose edge counted stamps a deliberate-unowned marker, so it counts against the coordinator in every later check and a clear into a full root refuses, naming `agentctl park`; clearing a foreign, stale, or malformed edge is a repair and stamps nothing, and lanes that were already free-floating stay free (#3103). A success warns when at least three live tree children hang under the destination without counting (#3129). `agentctl delegate` moves a subset with one brief."
     )]
     Manage(Manage),
     /// Delegate a subset of reports to an existing live sub-coordinator with one generated-roster brief
     #[command(
-        after_help = "Examples:\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md --dry-run\n\nEvery name is validated before any write: the target is a live, sendable agent of this registry; reports not already under it share one effective parent (a free-floating lane's is the designated coordinator), are not the root or the target, make no cycle, and the target does not increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off; warning at 6 or more effective direct reports). Stopped lanes may move. One bad name refuses the whole command, exit 1, and moves nothing. Edges are written in name order with proof assigned; created_by never changes. A write failure part way reports who moved and who did not, and repeating the command accepts lanes already under the target. One sender-stamped message is queued to the target only: your brief, a generated roster (name, purpose when recorded, lifecycle, slot or directory), and what the sub-coordinator owns (digests, questions, retirement, a summary to its manager). Its message id derives from target, report names, and raw brief, so a retry briefs nobody twice; moved lanes get no prompt. --dry-run prints the validated move, counts, and roster and writes and sends nothing. Output is one JSON document either way. Exit 1 for a cap or bad-subset refusal, 75 for a write or send failure after validation."
+        after_help = "Examples:\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md --dry-run\n\nEvery name is validated before any write: the target is a live, sendable agent of this registry; reports not already under it share one effective parent (a free-floating lane's is the designated coordinator), are not the root or the target, make no cycle, and the target does not increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off; warning at 6 or more effective direct reports). Stopped lanes may move. One bad name refuses the whole command, exit 1, and moves nothing. Edges are written in name order with proof assigned; created_by never changes. A write failure part way reports who moved and who did not, and repeating the command accepts lanes already under the target. One sender-stamped message is queued to the target only: your brief, a generated roster (name, purpose when recorded, lifecycle, slot or directory), and what the sub-coordinator owns (digests, questions, retirement, a summary to its manager). Its message id derives from target, report names, and raw brief, so a retry briefs nobody twice; moved lanes get no prompt. A target that doesn't already hold a manager role gets the grant in this same command, which needs grant standing over the target and over the reports' effective source, because moving reports shouldn't create authority as a side effect of relieving a cap; a delegate to the coordinator or an already-granted manager keeps today's caller model. The generated charter goes last and says it wins over a brief that contradicts it, and a parked, finished, or departing target or report refuses by name. --dry-run prints the validated move, counts, and roster, predicts the same refusals, and writes and sends nothing. Output is one JSON document either way. Exit 1 for a cap, standing, or bad-subset refusal, 75 for a write or send failure after validation."
     )]
     Delegate(Delegate),
-    /// Move the control tree without losing who reports to whom, or name a team speaker: insert a new root above the current coordinator, move one agent to a new parent, and grant or revoke a lieutenant who may speak for the team
+    /// Grant, revoke, decline, or list explicit manager roles: the role that lets an agent hold reports it did not itself create
     #[command(
-        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org speaker grant lieutenant\n  agentctl org speaker list\n  agentctl org speaker revoke lieutenant\n\nThe tree hangs every parentless agent under the designated coordinator, so moving the designation alone would drag unmanaged, stale-token, and cycle-cut reports along. `org move` keeps every effective parent it was not asked to change and pins the explicit edges that make it real; run --dry-run first and read the before and after trees. A team speaker is an explicit grant the root or the owner makes. It is never an ancestry trick, and a new root makes it stale. See `agentctl org move --help` and `agentctl org speaker --help`."
+        after_help = "Examples:\n  agentctl manager grant lieutenant --brief-file brief.md\n  agentctl manager grant lieutenant\n  agentctl manager list\n  agentctl manager decline\n  agentctl manager revoke lieutenant\n\nManagement beyond the helpers an agent created itself is a granted role with a charter, not a side effect of moving an edge. The designated coordinator needs no grant, and a creation edge still authorizes exactly the helper it created; every other recorded edge to a manager nobody granted reads as unclassified, and that lane nests, counts, and routes to the nearest manager who is real. `delegate` to an ungranted target and `start --takes-reports` make the grant in the same command when the caller has standing, so a bare grant is for naming a manager before its span arrives, or for settling an unclassified one the audit found.\n\nStanding: the owner at a console and the designated coordinator may grant or revoke anyone but the coordinator itself, and a manager holding a current grant may do the same inside its own role-effective subtree. A creation-only manager may grant nobody. Decline is the proved caller giving its own role back, so it takes no name. Decline and revoke are states on the record rather than deletions, which is what makes them stick: creation edges authorize nothing while one stands, and only a fresh explicit grant, with a new charter, clears it. A grant does not go stale when the coordinator changes; the recorded root is provenance, and revoke is how a new coordinator ends one it does not want.\n\nA finished worker never holds reports, so a parked, finished, departing, or stopped lane refuses as a grant target, and so does a lane nobody can send to. Every verb prints one JSON document. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a write or charter-send failure after validation, naming the repeat command. See `agentctl park --help` for where finished lanes go, and `agentctl org audit --help` for the unclassified edges a registry already holds."
+    )]
+    Manager(Manager),
+    /// Park finished or idle lanes on the coordinator's own list, with a reason and a date by which somebody looks again
+    #[command(
+        after_help = "Examples:\n  agentctl park lane-a lane-b --reason 'finished; awaiting retirement' --review-in 2 --dry-run\n  agentctl park lane-a lane-b --reason 'finished; awaiting retirement' --review-in 2\n  agentctl park lane-a --reason 'waiting on an upstream fix' --review-in 0.5\n\nParking is a field on the lane, not an edge to a worker. A parked lane reports to the designated coordinator, visibly, and it does not count against the direct-report cap until its review date passes, which is the honest reason parking exists: a span full of finished work needs somewhere true to put it, not a nominal manager. Once the review passes the lane counts against the coordinator again and the routine notices held for the review go out together, marked as the parked review. Parking quiets bookkeeping, never alarms, so a blocked prompt, a blocked verdict, and a dead harness still reach the coordinator in the pass that sees them.\n\nOnly the designated coordinator or the owner at a console parks, because the parked set is one person's list rather than everybody's overflow. The coordinator can't be parked, a lane with live role-effective reports can't be parked until its reports move or park first, and a stopped or launch-failed lane isn't parkable, since it spends no span. Parking clears the manager edge and any deliberate-unowned marker and remembers the edge for unpark; parking an already-parked lane re-parks it with the new reason and review date, keeping the original remembered edge, and the document says that's what happened. A send to a parked lane doesn't unpark it.\n\n--reason and --review-in are both required: the reason is one bounded line, and --review-in is a number of days, more than 0 and at most 7. --dry-run prints the validated parks as one JSON document and writes nothing, lock files included. Output is one agentctl-park/v1 JSON document either way. Exit 0 on success, 1 for a validation refusal (one bad name refuses the whole command), 2 for a usage error, and 75 for a write failure after validation."
+    )]
+    Park(Park),
+    /// Take lanes off the coordinator's parked list, restoring a remembered manager only when that edge is still authorized
+    #[command(
+        after_help = "Examples:\n  agentctl unpark lane-a --dry-run\n  agentctl unpark lane-a lane-b\n\nOnly the designated coordinator or the owner at a console unparks. Unpark restores the edge the park remembered only when it still resolves, is authorized now, and closes no cycle; otherwise the lane gets an assigned edge to the designated coordinator, or the deliberate-unowned marker when no designation resolves, and the document says which. The cap judges the result as a move, so an unpark that would increase a manager past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) refuses and names parking it again or retiring something, because unparking a batch shouldn't quietly overload the span the parks were relieving.\n\n--dry-run prints the validated result as one JSON document and writes nothing, lock files included. Output is one agentctl-unpark/v1 JSON document either way. Exit 0 on success, 1 for a validation or cap refusal (one bad name refuses the whole command), 2 for a usage error, and 75 for a write failure after validation. See `agentctl park --help`."
+    )]
+    Unpark(Unpark),
+    /// Move the control tree while keeping the spans its authorized edges prove, or name a team speaker: insert a new root above the current coordinator, move one agent to a new parent, and grant or revoke a lieutenant who may speak for the team
+    #[command(
+        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org speaker grant lieutenant\n  agentctl org speaker list\n  agentctl org speaker revoke lieutenant\n  agentctl org audit --json\n  agentctl org departure cancel lane-a\n\nThe tree hangs every parentless agent under the designated coordinator, but hanging there isn't reporting there. `org move --root` takes its desired parents from the simulated state, so only an authorized recorded edge keeps a lane in the previous coordinator's span, while parked and unowned lanes follow the designation and free, stale, malformed, self, foreign, and cycle-cut lanes display under the new root with their records untouched; run --dry-run first and read the before and after trees. A team speaker is an explicit grant the root or the owner makes. It is never an ancestry trick, and a new root makes it stale. `org move NAME --under PARENT` keeps every other effective parent it was not asked to change, and a pin there never touches a parked lane, an edge the tree already uses, or a parent who holds a lane only by creation, so a move no honest pin can preserve refuses instead of manufacturing a nominal manager. A root move preserves the previous coordinator's span under a previous-coordinator grant where one is owed. `org audit` lists what a registry really holds, remedies included, and `org departure cancel` settles a departure a stop left standing. See `agentctl org move --help`, `agentctl org speaker --help`, and `agentctl org audit --help`."
     )]
     Org(Org),
     /// Change a registered agent's durable settings: whether it is a standing agent, or which tab views it
@@ -170,7 +202,7 @@ enum Commands {
     Purpose(PurposeArgs),
     /// Print the control tree: the designated coordinator at the root and every agent under the agent that manages it, at any depth
     #[command(
-        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator, while a stopped readable manager keeps its children. The direct-report cap counts only resolved in-registry edges in this tree (#3103; #3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6, and a success warns when at least three live tree children hang under a manager without counting; running or starting records only). `coordinator repair-reports` audits reports stranded on an earlier coordinator generation, and --apply rewires them (#3129). created_by is shown\nwhere it differs from managed_by. A current team speaker (#3135, `agentctl org speaker list`) is marked as one, and a stale grant shows as stale with its reason. --json adds token markers (exact values with --show-tokens), edges, each agent's team_speaker row or null, and each agent's pinned harness process."
+        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nOne role-effective tree decides who owns a lane, and routing, the cap, display, and tab order all read it. An agent hangs under the nearest manager who is real -- the designated coordinator, a manager holding a current grant, or the creator a creation edge proves -- so a recorded edge nobody authorized reads as unclassified and rolls up, a parked lane sits on the coordinator's list, and a finished, departing, parked, declined, or revoked manager holds nothing. The recorded edges stay visible as annotations rather than as the tree's shape, and `agentctl org audit` names every finding with its remedy. One with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator. The direct-report cap counts only resolved in-registry edges in this tree (#3103; #3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6, and a success warns when at least three live tree children hang under a manager without counting; running or starting records only). `coordinator repair-reports` audits reports stranded on an earlier coordinator generation, and --apply rewires them (#3129). created_by is shown\nwhere it differs from managed_by. A current team speaker (#3135, `agentctl org speaker list`) is marked as one, a stale speaker grant shows as stale with its reason, and a manager's line carries its role and finished state rather than nesting reports under a finished worker. --json adds token markers (exact values with --show-tokens), edges, each agent's team_speaker row or null, and each agent's pinned harness process."
     )]
     Tree(Tree),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
@@ -237,7 +269,7 @@ enum Commands {
     Tabs(TabsArgs),
     /// Watch every registered agent and tell its manager, else the coordinator, when one finished its turn with a verdict or needs a human: at a harness approval or permission prompt, idle without a verdict, stalled, blocked or silent while working, inside a long turn with input queued behind it, without progress on a declared metric, looping, or dead. Idle episodes warn the nearest reachable manager at the configured threshold, 4 hours and 12 hours, with a red alert over 24 hours (#2995; standing is the idle exception, pinned is not); other episodes send one notice, queued durably for its recipient; never answers a prompt and types into another agent only to interrupt a stuck turn with input queued behind it (the auto-interrupt policy, --auto-deliver-after); opt-in --auto-recover retries verified transient capacity/rate-limit stops
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --once --check-only\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --approval-minutes 5 --idle-minutes 5 --stall-minutes 30\n\nEach pass lists the registry, reads every running or starting agent except the coordinator (paused, mid-move, and agentcloud\nagents are skipped; an unreadable record is watched as unreachable), and classifies it. A condition that holds past its\nthreshold is reported once, as one message queued through the same durable path as `agentctl send`, so a busy recipient\nloses nothing; it counts as reported only once queued, and a failed send is retried on its own doubling backoff without\nholding up any other notice. The recipient is the nearest reachable agent up the agent's managed_by chain that can act on\nit (not one itself reported at a prompt, dead, or with a stuck turn), else the coordinator (`agentctl tree` shows the\nchain). A blocked agent (an approval or permission prompt, or a guardrail refusal) is reported in the pass\nthat sees it, past --min-notice-interval, and between passes a quick look every --blocked-check-seconds reads only visible\nrows for one. Log lines on standard error open with the UTC time. A verdict is a prose line (not tool output) of the agent's last reply (from its first block after the last user turn\non screen) that starts with one of --done-marker once any reply bullet is stripped (--done-marker replaces the DONE:/BLOCKED:\ndefaults). An idle agent with a verdict is reported as child-done after --child-done-seconds (default 0: the pass that sees it),\nas one line of its recipient's digest (#3014), once per turn and escalation level between a finish and idle\nwithout a verdict, except a BLOCKED: verdict first read after idle was told, which bypasses at once; when the registry's landing queue (`agentctl hold`) has agents waiting on it, that line\nsays who is next, and the hold is released only once the digest is queued. The first routine notice after a\nquiet period goes in that pass; later routine digests (a DONE: finish, idle below red, the stall family,\nturn-queued, looping, over-expected, no-progress, background-wait, untimed-tool, auto-interrupt, and a\nstatus-file request) are at least --min-notice-interval seconds apart per recipient (default 600; 0 batches\nper pass; a unit that pins 300 keeps 300). A blocked agent, a BLOCKED: verdict, a dead agent, and a red alert\nover 24 hours bypass the interval and the routine unconfirmed-batch cap, carry the pending routine lines\nin the same message (a failed batch proved not to have reached the queue included; one already queued\nkeeps its own ID and is not repeated), and reset it;\nBLOCKED: is urgent by its marker only when that exact marker is in the --done-marker set. Safety side\nnotices (a delivery jam, a held queue, owner requests stuck, a failed filing, team health) stay direct.\nWhere watch-agents runs a lane sends no completion message: its verdict, reply, and handoff are the report,\nwith the idle episode as backstop; it still sends for a question or when no watcher runs. Run one watcher,\nnot watch-agents and inbox watch together. An agent that was never sent\nwork, or still has prompts queued, is never reported idle, and a Claude Code view scrolled up (`N new messages (ctrl+End) ↓`\nabove the input box) is never judged stalled, idle, or finished until it is back at the bottom. Episode memory lives in\n--state-dir (default $XDG_STATE_HOME/agentctl/agent-watch); a digest batch, its notices, and its derived\nqueue ID are persisted before the send, so a restart retries that batch under the same ID, even if another\nnotice became due meanwhile, and the queue recognises it instead of delivering it twice; a state that\ncannot be written sends no digest, and one watcher runs per state directory. With\n--once, exit 0 only when the team could be probed, no episode other than child-done is reported or due, and no view is\nscrolled up, 1 otherwise.\n\n\"Working\" is classified too (#570). The harness's turn timer is masked before screens are compared, and the tool\ncommands and gate steps under the agent's pinned harness process are read from /proc each pass: one that used CPU or moved\nbytes is progressing; one that did not for --stall-minutes is tool-blocked, named with what it waits on (a file lock and\nits holder, terminal input, a network socket, a pipe, an idle child); no tool and no output or token movement is\nstream-silent. The harness's own transcript (#574: Claude Code's session JSONL, Codex's rollout, Muse's journal, found\nby the record's session id or the files the harness holds open) adds the last event, the last model output, an open model\nrequest, and the tool call in flight with its command and timeout: a call no process runs for (an MCP tool, a sub-agent)\nis tool-blocked once nothing moves; untimed-tool: a call with no timeout running past --untimed-tool-minutes. The report's\n`activity` lists what each transcript says. turn-queued: inside one turn past --turn-minutes with input queued behind it.\nauto-interrupt: a stuck turn with input queued is interrupted and the input delivered (--auto-deliver-after). no-progress: a metric declared with `agentctl progress` unchanged for its hours while working.\nover-expected: a gate step past the p95 of --step-history. looping: the same command or error --loop-repeats times, or a\nretry banner, for --loop-minutes. background-wait: idle on background shells that are gone or idle.\n\nDelivery is watched too (#720): an owner (chat-bridge) request waiting undelivered in any agent's queue past\n--owner-stuck-minutes is reported with the reason its last attempt recorded, with a backoff until delivered, one live copy\nat a time, and each prompt quarantined as a PROBABLE MISROUTE is reported once with what to do next, however old its filing (an unproven quarantine says to resend under the same id, which rechecks arrival);\nboth are watcher-rank notices. A notice about an agent's own queue or composer (owner requests, a delivery jam, a held\nqueue, a draft, a misroute) is never queued to that agent or to one whose queue is stuck: it goes to the coordinator, else\na --notice-fallback, else it is logged and one owner alarm is posted through --owner-alarm-bridge (#844).\n\nQueues are drained too (#804): each pass types every interactive agent's queued prompts (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), so a `send --queue-only` prompt is delivered here, never parked; one still pending past --queue-stale-minutes is a queue_drains row naming the agent and the oldest prompt's age, and keeps the pass not ok. A queue holding only inflight items is drained as well (#1434), because recovery runs inside the drain: a dead claimant's item is quarantined as possibly submitted and never retyped, a live claim is left to its owner, and an item provably never typed is typed by the same pass, with the row naming what was found, quarantined, reclassified as delivered, and left in flight, its typed and quarantined figures taken from the drain results themselves. The row carries each remaining claim's age, its ten-minute inflight bound, and why the drain left it there; a young live claim is ordinary concurrent delivery and stays ok, while a claim past the bound, or one the pass couldn't judge (a paused or paneless agent, any other drain error), keeps the pass not ok without counting as stale. --check-only reports without typing or changing anything on disk.\nBridge-down (#3059): every full pass also checks this registry's discovered bridges and reports bridge_alerts under agentctl-agent-watch/v1; --bridge-undelivered-minutes, --bridge-check-budget-seconds and --no-bridge-alerts state the predicate, limits, route, settings switches and one-watcher-per-registry rule. Notify only; unit repair still needs watch.\n\nWithout it the watch runs until stopped; see the sample user unit in `agentctl userguide`."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --once --check-only\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --approval-minutes 5 --idle-minutes 5 --stall-minutes 30\n\nEach pass lists the registry, reads every running or starting agent except the coordinator (paused, mid-move, and agentcloud\nagents are skipped; an unreadable record is watched as unreachable), and classifies it. A condition that holds past its\nthreshold is reported once, as one message queued through the same durable path as `agentctl send`, so a busy recipient\nloses nothing; it counts as reported only once queued, and a failed send is retried on its own doubling backoff without\nholding up any other notice. The recipient is the nearest reachable manager up the agent's role-effective parents that can act on\nit (not one itself reported at a prompt, dead, or with a stuck turn, and never a nominal, parked, finished or departing one), else the coordinator (`agentctl tree` shows the\ntree). The designation is read on every pass, so a change under a running watcher takes effect on the next one, and an explicit --coordinator only overrides the sink, with the pass report naming any disagreement. A proved verdict or a due dead episode also stamps the lane finished and rehomes its reports before routing, so a lane that finished this pass doesn't take this pass's notices; --check-only stamps nothing. Routine notices about an unexpired parked lane wait for its review, while a blocked prompt, a blocked verdict and a dead harness never wait. A blocked agent (an approval or permission prompt, or a guardrail refusal) is reported in the pass\nthat sees it, past --min-notice-interval, and between passes a quick look every --blocked-check-seconds reads only visible\nrows for one. Log lines on standard error open with the UTC time. A verdict is a prose line (not tool output) of the agent's last reply (from its first block after the last user turn\non screen) that starts with one of --done-marker once any reply bullet is stripped (--done-marker replaces the DONE:/BLOCKED:\ndefaults). An idle agent with a verdict is reported as child-done after --child-done-seconds (default 0: the pass that sees it),\nas one line of its recipient's digest (#3014), once per turn and escalation level between a finish and idle\nwithout a verdict, except a BLOCKED: verdict first read after idle was told, which bypasses at once; when the registry's landing queue (`agentctl hold`) has agents waiting on it, that line\nsays who is next, and the hold is released only once the digest is queued. The first routine notice after a\nquiet period goes in that pass; later routine digests (a DONE: finish, idle below red, the stall family,\nturn-queued, looping, over-expected, no-progress, background-wait, untimed-tool, auto-interrupt, and a\nstatus-file request) are at least --min-notice-interval seconds apart per recipient (default 600; 0 batches\nper pass; a unit that pins 300 keeps 300). A blocked agent, a BLOCKED: verdict, a dead agent, and a red alert\nover 24 hours bypass the interval and the routine unconfirmed-batch cap, carry the pending routine lines\nin the same message (a failed batch proved not to have reached the queue included; one already queued\nkeeps its own ID and is not repeated), and reset it;\nBLOCKED: is urgent by its marker only when that exact marker is in the --done-marker set. Safety side\nnotices (a delivery jam, a held queue, owner requests stuck, a failed filing, team health) stay direct.\nWhere watch-agents runs a lane sends no completion message: its verdict, reply, and handoff are the report,\nwith the idle episode as backstop; it still sends for a question or when no watcher runs. Run one watcher,\nnot watch-agents and inbox watch together. An agent that was never sent\nwork, or still has prompts queued, is never reported idle, and a Claude Code view scrolled up (`N new messages (ctrl+End) ↓`\nabove the input box) is never judged stalled, idle, or finished until it is back at the bottom. Episode memory lives in\n--state-dir (default $XDG_STATE_HOME/agentctl/agent-watch); a digest batch, its notices, and its derived\nqueue ID are persisted before the send, so a restart retries that batch under the same ID, even if another\nnotice became due meanwhile, and the queue recognises it instead of delivering it twice; a state that\ncannot be written sends no digest, and one watcher runs per state directory. With\n--once, exit 0 only when the team could be probed, no episode other than child-done is reported or due, and no view is\nscrolled up, 1 otherwise.\n\n\"Working\" is classified too (#570). The harness's turn timer is masked before screens are compared, and the tool\ncommands and gate steps under the agent's pinned harness process are read from /proc each pass: one that used CPU or moved\nbytes is progressing; one that did not for --stall-minutes is tool-blocked, named with what it waits on (a file lock and\nits holder, terminal input, a network socket, a pipe, an idle child); no tool and no output or token movement is\nstream-silent. The harness's own transcript (#574: Claude Code's session JSONL, Codex's rollout, Muse's journal, found\nby the record's session id or the files the harness holds open) adds the last event, the last model output, an open model\nrequest, and the tool call in flight with its command and timeout: a call no process runs for (an MCP tool, a sub-agent)\nis tool-blocked once nothing moves; untimed-tool: a call with no timeout running past --untimed-tool-minutes. The report's\n`activity` lists what each transcript says. turn-queued: inside one turn past --turn-minutes with input queued behind it.\nauto-interrupt: a stuck turn with input queued is interrupted and the input delivered (--auto-deliver-after). no-progress: a metric declared with `agentctl progress` unchanged for its hours while working.\nover-expected: a gate step past the p95 of --step-history. looping: the same command or error --loop-repeats times, or a\nretry banner, for --loop-minutes. background-wait: idle on background shells that are gone or idle.\n\nDelivery is watched too (#720): an owner (chat-bridge) request waiting undelivered in any agent's queue past\n--owner-stuck-minutes is reported with the reason its last attempt recorded, with a backoff until delivered, one live copy\nat a time, and each prompt quarantined as a PROBABLE MISROUTE is reported once with what to do next, however old its filing (an unproven quarantine says to resend under the same id, which rechecks arrival);\nboth are watcher-rank notices. A notice about an agent's own queue or composer (owner requests, a delivery jam, a held\nqueue, a draft, a misroute) is never queued to that agent or to one whose queue is stuck: it goes to the coordinator, else\na --notice-fallback, else it is logged and one owner alarm is posted through --owner-alarm-bridge (#844).\n\nQueues are drained too (#804): each pass types every interactive agent's queued prompts (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), so a `send --queue-only` prompt is delivered here, never parked; one still pending past --queue-stale-minutes is a queue_drains row naming the agent and the oldest prompt's age, and keeps the pass not ok. A queue holding only inflight items is drained as well (#1434), because recovery runs inside the drain: a dead claimant's item is quarantined as possibly submitted and never retyped, a live claim is left to its owner, and an item provably never typed is typed by the same pass, with the row naming what was found, quarantined, reclassified as delivered, and left in flight, its typed and quarantined figures taken from the drain results themselves. The row carries each remaining claim's age, its ten-minute inflight bound, and why the drain left it there; a young live claim is ordinary concurrent delivery and stays ok, while a claim past the bound, or one the pass couldn't judge (a paused or paneless agent, any other drain error), keeps the pass not ok without counting as stale. --check-only reports without typing or changing anything on disk.\nBridge-down (#3059): every full pass also checks this registry's discovered bridges and reports bridge_alerts under agentctl-agent-watch/v1; --bridge-undelivered-minutes, --bridge-check-budget-seconds and --no-bridge-alerts state the predicate, limits, route, settings switches and one-watcher-per-registry rule. Notify only; unit repair still needs watch.\n\nWithout it the watch runs until stopped; see the sample user unit in `agentctl userguide`."
     )]
     WatchAgents(WatchAgents),
     /// Check every registered agent once for a health condition and exit: with --blank-working, an agent whose OSC title still reports it working while its terminal grid stays blank. One alert per episode goes to the coordinator; built for a tick or cron caller that runs one pass at a time
@@ -331,7 +363,7 @@ enum Commands {
     Idle(IdleArgs),
     /// Persist and deliver a prompt when the agent is ready
     #[command(
-        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document. A headless send exits by its outcome (#3091): 0 delivered, 75 pending, 76 possibly submitted, 65 cancelled, 1 unknown (the input vanished, or its queue could not be read), as `receipt` does; --queue-only pending stays 0, because a durable enqueue is what it asked for.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex, muse or agy\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
+        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the nearest reachable manager in the role-effective tree, and the header says when that isn't the proved direct parent; with nobody real above the caller it delivers to\nthe designated coordinator as the sink, and with neither it refuses. --to-children delivers one durable copy to each live agent\nsomebody proved the caller manages, fallback and parked lanes excluded, and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document. A headless send exits by its outcome (#3091): 0 delivered, 75 pending, 76 possibly submitted, 65 cancelled, 1 unknown (the input vanished, or its queue could not be read), as `receipt` does; --queue-only pending stays 0, because a durable enqueue is what it asked for.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex, muse or agy\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
     )]
     Send(Send),
     /// Deliver queued prompts that are known not to have been submitted
@@ -686,6 +718,71 @@ struct Delegate {
 }
 
 #[derive(Args)]
+struct Manager {
+    #[command(subcommand)]
+    command: ManagerCommand,
+}
+
+#[derive(Subcommand)]
+enum ManagerCommand {
+    /// Name an agent a manager of reports it did not create, and queue the charter that says what the role owns
+    #[command(
+        after_help = "Examples:\n  agentctl manager grant lieutenant --brief-file brief.md\n  agentctl manager grant lieutenant\n\nThe target must be a live, sendable agent of this registry, and a resolving designation is required, because the grant records the root it was made under. The coordinator itself, a parked lane (unpark it first, on purpose), a finished or departing lane, and a stopped record refuse by name. Standing: the owner console or the designated coordinator for anyone, or a granted manager inside its own role-effective subtree; a creation-only manager grants nobody.\n\nThe charter goes last and says it wins. agentctl queues one message it generates itself: you own your reports, you contact them, you disposition their notices, you send your manager one summary per work cycle, and a brief that tells you otherwise doesn't change the record. Your --brief-file can add scope, area, and cadence; it can't subtract duties, because the duties aren't in the brief. The charter names the decline command, which is the honest exit for a manager who can't do the job. Repeating a grant whose charter is still pending or processed returns the standing grant and sends nothing; a charter the queue proves cancelled or failed gets a fresh attempt, so a role whose charter can never arrive isn't a state you're left in. A declined or revoked role clears only here, with a new grant and a new charter.\n\nPrints one agentctl-manager-grant/v1 JSON document. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 when the role is recorded but the charter couldn't be queued, naming the command to repeat."
+    )]
+    Grant(ManagerGrant),
+    /// Take a manager role away; the whole span, creation reports included, rolls up to the nearest real manager
+    #[command(
+        after_help = "Example: agentctl manager revoke lieutenant\n\nThe owner console and the designated coordinator may revoke anyone but the coordinator itself, and a granted manager may revoke inside its own role-effective subtree. Revoke is a state on the record rather than a deletion, so it sticks through restarts, revives, and helper starts, and only a fresh explicit grant clears it. Nothing is rewritten: the recorded edges stay visible as annotations while routing, the cap, display, and tab order follow the nearest authorized ancestor. Prints one JSON document naming what rolled up. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a write failure."
+    )]
+    Revoke(Named),
+    /// Give your own manager role back; the proved caller is the subject, so this takes no name
+    #[command(
+        after_help = "Example: agentctl manager decline\n\nRun this when a charter asks for management you can't do, rather than refusing in prose nobody's routing can read. The caller must be a registered agent of this registry, proved by process ancestry or relay, and the designated coordinator can't decline while it holds the designation. Decline sticks: your creation edges authorize nothing while it stands, your reports roll up to the nearest real manager in the next derivation, and a helper you start afterwards warns and counts where the walk puts it instead of reviving the role. Only a fresh explicit grant, with a new charter, clears a decline. Prints one JSON document. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a write failure."
+    )]
+    Decline,
+    /// Show who really manages whom: the coordinator, grants, declines and revokes, and creation-only managers
+    #[command(
+        after_help = "Example: agentctl manager list\n\nOne agentctl-managers/v1 JSON document with the registry, the designated coordinator, and a row per manager the role-effective tree knows: granted managers with their grant provenance (a grant made under a previous root shows as exactly that, and it still routes), declined and revoked roles, and creation-only managers, who hold the helpers they created and nothing else. Recorded reports a nominal, declined, parked, or finished manager doesn't hold are named as unclassified rather than nested under it. Each row carries tree_children beside counted_reports, because nesting and the cap span differ at the root. This is a read; it writes nothing. `agentctl org audit` is the wider read, with the remedy for every finding. Exit 0, or 1 when the registry can't be judged."
+    )]
+    List,
+}
+
+#[derive(Args)]
+struct ManagerGrant {
+    #[command(flatten)]
+    agent: Named,
+    /// UTF-8 file holding scope, area, and cadence for this manager, queued ahead of the generated charter (default: no brief, and the charter rides alone); a brief can't subtract the charter's duties
+    #[arg(long, value_name = "PATH")]
+    brief_file: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct Park {
+    /// Lanes to park, by name or kept alias, at least one; the coordinator, a manager with live reports, a stopped lane, and one bad name refuse the whole command
+    #[arg(value_name = "NAME", required = true, num_args = 1..)]
+    names: Vec<String>,
+    /// Why these lanes are parked, as one bounded line (required), shown by the tree, the audit, and the parked review
+    #[arg(long, value_name = "TEXT")]
+    reason: String,
+    /// Days until somebody looks again (required; more than 0, at most 7, fractions allowed): an unexpired park spends no span, and an overdue one counts against the coordinator again
+    #[arg(long, value_name = "DAYS", value_parser = parse_review_in_days)]
+    review_in: f64,
+    /// Print the validated parks as one JSON document; write and send nothing, lock files included (default: park them)
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct Unpark {
+    /// Parked lanes to take off the list, by name or kept alias, at least one; one bad name refuses the whole command
+    #[arg(value_name = "NAME", required = true, num_args = 1..)]
+    names: Vec<String>,
+    /// Print where each lane would land, and what the cap says about it, as one JSON document; write nothing, lock files included (default: unpark them)
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
 struct Org {
     #[command(subcommand)]
     command: OrgCommand,
@@ -693,9 +790,9 @@ struct Org {
 
 #[derive(Subcommand)]
 enum OrgCommand {
-    /// Insert a new root above the current coordinator, or move one agent and its subtree to a new parent, keeping every implicit and explicit report
+    /// Insert a new root above the current coordinator, or move one agent and its subtree to a new parent, keeping the spans authorized edges prove and claiming no free lane
     #[command(
-        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org move lane-a --under lieutenant --json\n\nText is the default: a summary, the Before and After trees, every write with its reason, warnings, and the read-back line. --json prints one schema agentctl-org-move/v1 document instead, with dry_run, operation, the names involved, before and after tree documents plus parent maps, writes, warnings, the designation before and after, and read_back. Token markers follow --show-tokens.\n\n--dry-run takes no locks and writes nothing at all, lock files, alias pruning, layout migration, the host index, team declarations, and tabs included. A real run re-plans in full under the locks, writes pins first and the designation last, and reads the complete registry back before it lets the locks go. Ambiguous cases refuse by name and change nothing: an unreadable record, a pending rename or revive journal, an unresolved designation, two records answering to a named token, a name that is both a live alias and a live record, a launch-failed new root, and any report the plan would pin over a manager in another registry. Moving that agent itself is explicit and allowed. Stale, malformed, self, and cycle-cut reports are pinned and named with their reason. An effective match does not end planning: a raw cycle the tree hides, through the coordinator's ignored manager or under a chain the move reshaped or attached, is pinned too (coordinator-edge or raw-cycle), while a disconnected cycle stays untouched, and the read-back compares recorded managers and rejects a cycle through any requested or written chain.\n\nThe direct-report cap follows manage for --under, so a destination the move would increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) refuses. Pins and --root only warn, because the old coordinator's effective team did not grow even though its counted span jumps once implicit reports become explicit. The warnings are the cap's own ones: the warning at 6 and an over-cap span each print the fitted sub-coordinator split (#3129), and a manager with at least three live tree children the cap does not count is named with those lanes and, where some are stranded on the coordinator the move leaves designated, the repair-reports audit and --apply commands. An org root move never rewires the old coordinator's explicit reports to the new root as a coordinator set does; it pins only what would drift. restore.json, chat bridges, and watcher units are not changed; restore problems are warnings. Handover is a different command, because it stops the old coordinator. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a partial write failure or a read-back mismatch, each naming the repeat command."
+        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org move lane-a --under lieutenant --json\n\nText is the default: a summary, the Before and After trees, every write with its reason, warnings, and the read-back line. --json prints one schema agentctl-org-move/v1 document instead, with dry_run, operation, the names involved, before and after tree documents plus parent maps, writes, warnings, the designation before and after, and read_back. Token markers follow --show-tokens.\n\n--dry-run takes no locks and writes nothing at all, lock files, alias pruning, layout migration, the host index, team declarations, and tabs included. A real run re-plans in full under the locks, writes a preservation grant first where one is owed, then any pins and the asked edges, and the designation last, and it reads the complete registry back before it lets the locks go; a preservation grant's charter queues after the locks drop, with any queue error reported in the document rather than undoing the role. A --root move writes the new root, the previous coordinator, and the designation, and nobody else. It takes its desired parents from the simulated state with the previous coordinator's preservation grant already in it, because the designation already proved that span; a coordinator who holds a current grant keeps it, while one who declined or lost the role, or can't hold reports now, gets no grant and its reports roll up to the new root, with a warning saying so. Only an authorized recorded edge keeps a lane in the old span. Parked and unowned lanes follow the designation, and free, stale, malformed, self, foreign, and cycle-cut lanes display under whichever root stands, records untouched, because hanging under a coordinator was never a report anybody proved. A manager in another registry is a real manager elsewhere, so no plan pins over it; moving that agent itself is explicit and allowed. An --under move is the other shape: it keeps every other effective parent it was not asked to change, pinning a roll-up the move would otherwise carry with it, and each pin is named with its reason. A pin never touches a parked lane or an authorized edge the tree already uses, and it never lands as an assigned edge on a parent who holds the lane only by creation, so a move no honest pin can preserve refuses rather than destroy an edge in use, and a creation-only destination names the grant to make first. Ambiguous cases refuse by name and change nothing: an unreadable record, a pending revive, rename, or restart journal, an unresolved designation, two records answering to a named token, a name that is both a live alias and a live record, a new root that's stopped, parked, finished, departing, or launch-failed, a parked or departing subject, and an --under parent who isn't the coordinator or a granted manager who can hold reports. An effective match does not end planning: a raw cycle the tree hides, through the coordinator's ignored manager or under a chain the move reshaped or attached, is pinned too (coordinator-edge or raw-cycle), while a disconnected cycle stays untouched, and the read-back compares recorded managers and rejects a cycle through any requested or written chain.\n\nThe direct-report cap follows manage for --under, so a destination the move would increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) refuses. A pin doesn't count as the increase the operator asked for, since that lane was already an effective report there, and --root only warns, because refusing it would strand the team on a coordinator it can't replace; free and stranded lanes follow the root in display and still count for nobody. The warnings are the cap's own ones: the warning at 6 and an over-cap span each print the fitted sub-coordinator split (#3129), and a manager with at least three live tree children the cap does not count is named with those lanes and, where some are stranded on the coordinator the move leaves designated, the repair-reports audit and --apply commands. An org root move never rewires the old coordinator's explicit reports to the new root as a coordinator set does, and it doesn't claim the lanes that only looked like its team either. restore.json, chat bridges, and watcher units are not changed; restore problems are warnings. Handover is a different command, because it stops the old coordinator. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a partial write failure or a read-back mismatch, each naming the repeat command."
     )]
     Move(OrgMove),
     /// Grant, revoke, or list the lieutenants the root has named to speak for the team
@@ -703,6 +800,47 @@ enum OrgCommand {
         after_help = "Examples:\n  agentctl org speaker grant lieutenant\n  agentctl org speaker list\n  agentctl org speaker revoke lieutenant\n\nGrant and revoke need the proved designated coordinator or the owner console, and they print JSON. A grant names the root generation that made it, so a new root, or the speaker becoming coordinator, makes it not current; the list says why. Eligibility is judged at grant time only, and a stale grant becomes current again if the granting root generation returns. The gate is not a security boundary against same-user processes, since designation itself takes no caller proof; it guards against accidents and confused lanes. `agentctl tree` shows a current speaker, and a stale grant as stale. Revocation stops new sends and speaker delivery of new arrivals; it does not recall mail already in an outbox."
     )]
     Speaker(OrgSpeaker),
+    /// Audit the tree a registry really holds: unclassified managers, finished managers, overdue parks, and every finding's remedy
+    #[command(
+        after_help = "Examples:\n  agentctl org audit\n  agentctl org audit --json\n\nExisting assigned edges can't all be classified honestly by a program, because a real lieutenant and a slice worker holding finished seats look identical; that's the bug the manager role fixes. So nothing is guessed and nothing is rewritten. A resolved in-registry edge nobody authorized reads as unclassified, and the audit lists every unclassified manager with its recorded reports, their lifecycles and purposes, where each one rolls up to, and the two commands that settle each: grant the role, or park the lanes.\n\nThe audit is partial on purpose, because the registries that need it most are the ones with something wrong in them. Beside the tree it could derive it reports unreadable records by name and error, a designation that doesn't resolve, cycles among authorized edges, foreign and stale edges, malformed role, parked, marker, and finished fields, recorded reports still pointing at a finished, stopped, or archived agent, grants made under a previous root, parked lanes overdue, departures still standing, and managers the roll-up left past the cap. A finding never suppresses the rows around it, every row prints its remedy, and the document says when the tree under the findings is partial. A cloud lane's finish is unproved until somebody stops it, and the audit says that rather than implying coverage the probe doesn't have.\n\nText is the default; --json carries the same rows as one agentctl-org-audit/v1 JSON document. The audit is a read: it writes nothing and creates no lock file, apart from one nonblocking try on a lifecycle lock that already exists, released at once, which is how a standing departure can say no route holds the lane now. Run it, and grant the real lieutenants, before restarting the watcher on a build with manager roles, or one pass routes a whole team's routine notices up to whoever holds the spans now. Exit 0 when the audit could be derived, findings included, and 2 for a usage error."
+    )]
+    Audit(OrgAudit),
+    /// Settle a departure a stop or replace left standing
+    #[command(
+        after_help = "Example: agentctl org departure cancel lane-a\n  agentctl org departure cancel lane-a --token TOKEN\n\nA stop, a retire, and a severing replace rehome the departing lane's reports and write a departure marker before any route takes a lock, so a finished worker never holds reports and nothing lands an edge on a lane that's leaving. An irreversible act or a crash can leave that marker standing, which is what `cancel` is for. `agentctl org audit` names the departures still standing, with their age."
+    )]
+    Departure(OrgDeparture),
+}
+
+#[derive(Args)]
+struct OrgAudit {
+    /// Print the audit as one JSON document instead of text; the rows and remedies are the same
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct OrgDeparture {
+    #[command(subcommand)]
+    command: OrgDepartureCommand,
+}
+
+#[derive(Subcommand)]
+enum OrgDepartureCommand {
+    /// Clear a lane's departure markers, so it can hold reports and take edges again
+    #[command(
+        after_help = "Examples:\n  agentctl org departure cancel lane-a\n  agentctl org departure cancel lane-a --token TOKEN\n\nCancel takes the departing lifecycle lock and the cap leaf and clears every marker for the record's current token. Reports the preparation already rehomed stay where they landed, because there's no undo record that could prove no destination moved since; the document names what it cleared, and `delegate` is how a coordinator rebuilds a span on purpose.\n\nCancel and a stop linearize rather than race. A cancel in the gap before the route makes the stop refuse with a repeat, and a route already running makes the cancel wait for a real outcome: a cancel that waited behind a long slot removal and finds no record reports that the stop already finished, while a cancel with no record and no --token refuses by name, since the name alone may match several markers. Prints one JSON document. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a write failure."
+    )]
+    Cancel(OrgDepartureCancel),
+}
+
+#[derive(Args)]
+struct OrgDepartureCancel {
+    #[command(flatten)]
+    agent: Named,
+    /// Clear markers for this exact record token instead of the record's current one, which is how an older generation's marker is reached once a successor has replaced it (default: the current token)
+    #[arg(long, value_name = "TOKEN")]
+    token: Option<String>,
 }
 
 #[derive(Args)]
@@ -711,10 +849,10 @@ struct OrgMove {
     /// Agent to move, by name or kept alias, with its whole subtree; needs --under, and the designated coordinator itself moves only through --root
     #[arg(value_name = "NAME", conflicts_with = "root", requires = "under")]
     name: Option<String>,
-    /// Insert this registered agent above the current coordinator, which keeps every report it has and then reports to the new root; naming the current coordinator moves no designation, though it still normalizes a raw cycle through that root
+    /// Insert this registered agent above the current coordinator, which keeps the span its authorized edges prove, under a preservation grant where one is owed, and then reports to the new root; naming the current coordinator moves no designation, though it still normalizes a raw cycle through that root
     #[arg(long, value_name = "NAME", conflicts_with = "under")]
     root: Option<String>,
-    /// New parent for NAME; a self-move and a descendant at any depth refuse, because either would make a cycle
+    /// New parent for NAME, the coordinator or a granted manager who can hold reports; a self-move and a descendant at any depth refuse, because either would make a cycle
     #[arg(long, value_name = "PARENT", requires = "name")]
     under: Option<String>,
     /// Print the before and after trees and every write the move would make, taking no locks and writing nothing (default: make the move, then read it back)
@@ -2048,7 +2186,7 @@ fn duty_override(value: &str) -> std::result::Result<String, String> {
 
 #[derive(Args)]
 struct WatchAgents {
-    /// Registered name of the coordinator that receives notices about agents with no reachable manager, and is not itself watched (default: the registry's designated coordinator, else coordinator). A notice about an agent goes to the nearest reachable agent up its managed_by chain instead
+    /// Registered name of the coordinator that receives notices about agents with no reachable manager, and is not itself watched (default: the registry's designated coordinator, else coordinator). A notice about an agent goes to the nearest reachable manager up its role-effective parents instead, and this name only overrides the sink where that walk lands on the designated coordinator
     #[arg(long, value_name = "NAME")]
     coordinator: Option<String>,
     /// Seconds between passes, from 10 to 3600 (default: 60)
@@ -2280,7 +2418,7 @@ struct Restart {
         conflicts_with = "team"
     )]
     name: Option<String>,
-    /// Restart every agent managed by the caller (AGENTCTL_AGENT, else the designated coordinator), workers first, never the caller
+    /// Restart every proved agent under the caller (AGENTCTL_AGENT, else the designated coordinator), workers first, never the caller; fallback and parked lanes aren't the caller's team
     #[arg(long)]
     team: bool,
     /// Wait until the agent finishes its turn and is idle with nothing queued, instead of refusing
@@ -2618,7 +2756,9 @@ impl Delivery {
             working_timeout: Duration::from_secs_f64(self.working_timeout),
             max_attempts: self.max_attempts,
             deliver_while_working: self.deliver_while_working,
-            ..DrainOptions::default()
+            // The CLI is the one place that defaults to ordinary;
+            // goal and start-brief callers below say their own kind.
+            ..DrainOptions::of_kind(SendKind::Ordinary)
         }
     }
 }
@@ -2900,10 +3040,10 @@ struct Send {
     /// Registered agent name (1-32 lowercase letters, digits, and hyphens); with --to-manager or --to-children this positional is the prompt text instead, and no recipient is named
     #[arg(value_name = "NAME")]
     name: Option<String>,
-    /// Send to the calling agent's recorded manager (managed_by), proved by process ancestry as `agentctl manage` proves its caller; with no manager, to the designated coordinator, said so in the delivered header (#1904 agentctl-send-to-manager-and-children)
+    /// Send to the nearest reachable manager in the calling agent's role-effective tree, proved by process ancestry as `agentctl manage` proves its caller; with nobody real above it, to the designated coordinator, said so in the delivered header (#1904 agentctl-send-to-manager-and-children)
     #[arg(long)]
     to_manager: bool,
-    /// Send one copy to each live agent whose managed_by is the proved calling agent; the result summary names who got it (#1904)
+    /// Send one copy to each live agent somebody proved the calling agent manages, fallback and parked lanes excluded; the result summary names who got it (#1904)
     #[arg(long, conflicts_with = "to_manager")]
     to_children: bool,
     #[command(flatten)]
@@ -4257,7 +4397,11 @@ impl ChatOperate {
                     Duration::from_secs_f64(self.ready_timeout)
                         + crate::chat_service::BRIDGE_DELIVERY_DEADLINE,
                 ),
-                ..DrainOptions::default()
+                // The bridge's own traffic is the owner's prompts.
+                // Every producer that queues something else through
+                // these controls says so itself (raw, goal, and the
+                // bridge notices), and a drain ignores the kind.
+                ..DrainOptions::of_kind(SendKind::OwnerPrompt)
             },
             reconciliation_interval: Duration::from_secs_f64(self.reconcile_interval),
             timing: crate::chat_service::DeliveryTiming::default(),
@@ -6788,7 +6932,14 @@ fn writes_registry(command: &Commands) -> bool {
         Commands::Org(value) => match &value.command {
             OrgCommand::Move(value) => !value.dry_run,
             OrgCommand::Speaker(value) => !matches!(value.command, OrgSpeakerCommand::List),
+            // The audit is a read, lock files included; cancel clears
+            // markers under the lifecycle lock.
+            OrgCommand::Audit(_) => false,
+            OrgCommand::Departure(_) => true,
         },
+        Commands::Manager(value) => !matches!(value.command, ManagerCommand::List),
+        Commands::Park(value) => !value.dry_run,
+        Commands::Unpark(value) => !value.dry_run,
         Commands::RetireStaleRegistration(value) => !value.dry_run,
         // prune-index is host-wide, like services prune: preview or apply,
         // it must not auto-migrate the caller's registry as a side effect.
@@ -8982,6 +9133,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 record_edges = true;
             }
             manager.set_start_managed_by(&value.agent.name, value.managed_by.as_deref())?;
+            if !record_edges {
+                // --no-edges or a profile's record_edges: false, with
+                // no --managed-by to win over it: deliberate, so the
+                // new lane stamps the unowned marker and counts.
+                manager.set_start_edges_off(EdgesOff::Deliberate);
+            }
             if let Some(takes) = &value.takes_reports {
                 let names = parse_takes_reports(takes)?;
                 let Some(brief_file) = value.file.clone() else {
@@ -9141,7 +9298,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     brief,
                     purpose: start_purpose,
                     startup_timeout: Duration::from_secs_f64(value.startup_timeout),
-                    delivery: value.delivery.options(),
+                    delivery: value.delivery.options().with_send_kind(SendKind::Brief),
                     cloud,
                     slot,
                     record_edges,
@@ -9184,6 +9341,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             started
         }
         Commands::Adopt(value) => {
+            if value.no_edges {
+                manager.set_start_edges_off(EdgesOff::Deliberate);
+            }
             let mut result = manager.adopt(
                 &value.name,
                 AdoptOptions {
@@ -9383,7 +9543,82 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 }
                 OrgSpeakerCommand::List => manager.org_speaker_list()?,
             },
+            OrgCommand::Audit(value) => {
+                let result = manager.org_audit()?;
+                if value.json {
+                    write_json(&result).map_err(Failure::Output)?;
+                } else {
+                    print!("{}", crate::subagents::render_org_audit(&result));
+                }
+                return Ok(0);
+            }
+            OrgCommand::Departure(value) => match value.command {
+                OrgDepartureCommand::Cancel(value) => {
+                    manager.org_departure_cancel(&value.agent.name, value.token.as_deref())?
+                }
+            },
         },
+        Commands::Manager(value) => match value.command {
+            ManagerCommand::Grant(value) => {
+                let brief = value
+                    .brief_file
+                    .as_ref()
+                    .map(|path| {
+                        fs::read_to_string(path).map_err(|error| {
+                            Failure::Usage(format!(
+                                "cannot read brief file {}: {error}",
+                                path.display()
+                            ))
+                        })
+                    })
+                    .transpose()?;
+                // The sender `send` resolves, so the charter opens
+                // with the mandatory sender header (#609).
+                let sender = crate::relay::proved_sender().unwrap_or_else(|| {
+                    sender_header::resolve_current(
+                        manager.caller_edge().map(|edge| edge.agent),
+                        environment("AGENTCTL_AGENT"),
+                    )
+                });
+                let result = manager.manager_grant(
+                    &value.agent.name,
+                    brief.as_deref(),
+                    value.brief_file.as_deref(),
+                    &sender,
+                    crate::console::authenticate(),
+                )?;
+                print_direct_report_warnings(&result, "warnings");
+                result
+            }
+            ManagerCommand::Revoke(agent) => {
+                let result = manager.manager_revoke(&agent.name, crate::console::authenticate())?;
+                print_direct_report_warnings(&result, "warnings");
+                result
+            }
+            ManagerCommand::Decline => {
+                let result = manager.manager_decline()?;
+                print_direct_report_warnings(&result, "warnings");
+                result
+            }
+            ManagerCommand::List => manager.manager_list()?,
+        },
+        Commands::Park(value) => {
+            let result = manager.park(
+                &value.names,
+                &value.reason,
+                value.review_in,
+                crate::console::authenticate(),
+                value.dry_run,
+            )?;
+            print_direct_report_warnings(&result, "warnings");
+            result
+        }
+        Commands::Unpark(value) => {
+            let result =
+                manager.unpark(&value.names, crate::console::authenticate(), value.dry_run)?;
+            print_direct_report_warnings(&result, "warnings");
+            result
+        }
         Commands::Tree(value) => {
             let tree = manager.tree()?;
             if value.json {
@@ -9969,14 +10204,22 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             // the extra header fields each copy carries. (target, fields,
             // per-target message id, via designated coordinator)
             let mut via_coordinator = false;
+            let mut direct_parent = true;
             let targets: SendTargets = if value.to_manager {
                 let caller = manager.proved_caller()?;
-                let (target, fallback) = manager.manager_target(&caller)?;
-                via_coordinator = fallback;
-                let fields = if fallback {
+                // The nearest reachable manager in the role-effective
+                // tree, with the flag saying it isn't the proved
+                // direct parent: a lane whose manager stopped should
+                // reach somebody reachable, and the header has to say
+                // the answer moved or that nobody proved a parent.
+                let (target, not_direct) = manager.manager_target(&caller)?;
+                direct_parent = !not_direct;
+                via_coordinator = manager.designated_coordinator().ok().flatten().as_deref()
+                    == Some(target.as_str());
+                let fields = if not_direct {
                     vec![(
                         "to-manager".to_owned(),
-                        "none recorded; designated coordinator".to_owned(),
+                        "nearest reachable manager; not the proved direct parent".to_owned(),
                     )]
                 } else {
                     Vec::new()
@@ -10300,6 +10543,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     document["to_manager"] = json!(true);
                     document["recipient"] = json!(target);
                     document["via_coordinator"] = json!(via_coordinator);
+                    document["direct_parent"] = json!(direct_parent);
                 }
                 document
             }
@@ -10547,6 +10791,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             value.prompt.read().map_err(Failure::Usage)?.as_deref(),
             DrainOptions {
                 deadline: value.deadline.map(Duration::from_secs_f64),
+                send_kind: SendKind::Goal,
                 ..value.delivery.options()
             },
             value
@@ -14443,9 +14688,12 @@ mod tests {
             .filter(|tier| tier.name != "chat")
             .flat_map(|tier| tier.verbs.iter().copied())
             .collect();
-        // Fifty commands stayed, `adv` and clap's `help` beside them,
-        // and thirty-seven moved.
-        assert_eq!(grouped.len(), 52, "{grouped:?}");
+        // Fifty-three commands stayed, `adv` and clap's `help` beside
+        // them, and thirty-seven moved. `manager`, `park` and
+        // `unpark` stay at the top beside `delegate` and `org`,
+        // because a coordinator relieving a full span is exactly
+        // the reader who has to find them.
+        assert_eq!(grouped.len(), 55, "{grouped:?}");
         assert_eq!(moved.len(), 37, "{moved:?}");
         let mut top = grouped.clone();
         top.retain(|name| *name != "adv");
@@ -18076,6 +18324,274 @@ fn org_move_and_speaker_parse_write_the_right_things_and_document_themselves() {
             &["agentctl-team-speakers/v1", "no raw token"][..],
         ),
         (&["agentctl", "tree", "--help"][..], &["team speaker"][..]),
+    ] {
+        let help = Cli::try_parse_from(arguments.iter().copied())
+            .err()
+            .unwrap()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+            assert!(
+                flat.contains(needle),
+                "{arguments:?} help lacks {needle}: {flat}"
+            );
+        }
+    }
+}
+
+#[test]
+fn manager_park_and_org_audit_parse_write_the_right_things_and_document_themselves() {
+    // Every verb parses in the form the design names, decline takes
+    // no name because the proved caller is the subject, and a review
+    // past seven days is a usage error rather than a park no reader
+    // would honour.
+    for good in [
+        vec![
+            "agentctl",
+            "manager",
+            "grant",
+            "lieutenant",
+            "--brief-file",
+            "b.md",
+        ],
+        vec!["agentctl", "manager", "grant", "lieutenant"],
+        vec!["agentctl", "manager", "revoke", "lieutenant"],
+        vec!["agentctl", "manager", "decline"],
+        vec!["agentctl", "manager", "list"],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "lane-b",
+            "--reason",
+            "finished",
+            "--review-in",
+            "2",
+            "--dry-run",
+        ],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "--reason",
+            "waiting",
+            "--review-in",
+            "0.5",
+        ],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "--reason",
+            "waiting",
+            "--review-in",
+            "7",
+        ],
+        vec!["agentctl", "unpark", "lane-a", "--dry-run"],
+        vec!["agentctl", "org", "audit"],
+        vec!["agentctl", "org", "audit", "--json"],
+        vec!["agentctl", "org", "departure", "cancel", "lane-a"],
+        vec![
+            "agentctl",
+            "org",
+            "departure",
+            "cancel",
+            "lane-a",
+            "--token",
+            "tok",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(good.clone()).is_ok(), "{good:?}");
+    }
+    for bad in [
+        vec!["agentctl", "manager"],
+        vec!["agentctl", "manager", "decline", "lieutenant"],
+        vec!["agentctl", "manager", "list", "lieutenant"],
+        vec!["agentctl", "manager", "grant"],
+        vec!["agentctl", "park", "lane-a"],
+        vec!["agentctl", "park", "lane-a", "--reason", "finished"],
+        vec!["agentctl", "park", "lane-a", "--review-in", "2"],
+        vec![
+            "agentctl",
+            "park",
+            "--reason",
+            "finished",
+            "--review-in",
+            "2",
+        ],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "--reason",
+            "finished",
+            "--review-in",
+            "7.5",
+        ],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "--reason",
+            "finished",
+            "--review-in",
+            "0",
+        ],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "--reason",
+            "finished",
+            "--review-in",
+            "-1",
+        ],
+        vec![
+            "agentctl",
+            "park",
+            "lane-a",
+            "--reason",
+            "finished",
+            "--review-in",
+            "soon",
+        ],
+        vec!["agentctl", "unpark"],
+        vec!["agentctl", "unpark", "--dry-run"],
+        vec!["agentctl", "org", "audit", "lane-a"],
+        vec!["agentctl", "org", "departure"],
+        vec!["agentctl", "org", "departure", "cancel"],
+    ] {
+        assert!(Cli::try_parse_from(bad.clone()).is_err(), "{bad:?}");
+    }
+    let parked = Cli::try_parse_from([
+        "agentctl",
+        "park",
+        "lane-a",
+        "lane-b",
+        "--reason",
+        "finished",
+        "--review-in",
+        "2",
+        "--dry-run",
+    ])
+    .unwrap();
+    let Some(Commands::Park(value)) = parked.command else {
+        panic!("park");
+    };
+    assert_eq!(value.names, ["lane-a", "lane-b"]);
+    assert_eq!(value.review_in, 2.0);
+    assert!(value.dry_run);
+    // The reads and the dry runs write nothing, layout migration
+    // included; every other verb writes the registry it was pointed
+    // at.
+    fn manager(command: ManagerCommand) -> Commands {
+        Commands::Manager(Manager { command })
+    }
+    assert!(!writes_registry(&manager(ManagerCommand::List)));
+    for command in [
+        ManagerCommand::Grant(ManagerGrant {
+            agent: Named {
+                name: "lieutenant".to_owned(),
+            },
+            brief_file: None,
+        }),
+        ManagerCommand::Revoke(Named {
+            name: "lieutenant".to_owned(),
+        }),
+        ManagerCommand::Decline,
+    ] {
+        assert!(writes_registry(&manager(command)));
+    }
+    for dry_run in [false, true] {
+        assert_eq!(
+            writes_registry(&Commands::Park(Park {
+                names: vec!["lane-a".to_owned()],
+                reason: "finished".to_owned(),
+                review_in: 2.0,
+                dry_run,
+            })),
+            !dry_run
+        );
+        assert_eq!(
+            writes_registry(&Commands::Unpark(Unpark {
+                names: vec!["lane-a".to_owned()],
+                dry_run,
+            })),
+            !dry_run
+        );
+    }
+    assert!(!writes_registry(&Commands::Org(Org {
+        command: OrgCommand::Audit(OrgAudit { json: true }),
+    })));
+    assert!(writes_registry(&Commands::Org(Org {
+        command: OrgCommand::Departure(OrgDeparture {
+            command: OrgDepartureCommand::Cancel(OrgDepartureCancel {
+                agent: Named {
+                    name: "lane-a".to_owned(),
+                },
+                token: None,
+            }),
+        }),
+    })));
+    for (arguments, needles) in [
+        (
+            &["agentctl", "manager", "--help"][..],
+            &[
+                "A finished worker never holds reports",
+                "creation-only manager may grant nobody",
+                "does not go stale when the coordinator changes",
+            ][..],
+        ),
+        (
+            &["agentctl", "manager", "grant", "--help"][..],
+            &[
+                "The charter goes last and says it wins",
+                "unpark it first, on purpose",
+                "75 when the role is recorded",
+            ][..],
+        ),
+        (
+            &["agentctl", "manager", "decline", "--help"][..],
+            &["takes no name", "refusing in prose"][..],
+        ),
+        (
+            &["agentctl", "manager", "list", "--help"][..],
+            &["creation-only managers", "unclassified"][..],
+        ),
+        (
+            &["agentctl", "park", "--help"][..],
+            &[
+                "Parking quiets bookkeeping, never alarms",
+                "at most 7",
+                "--dry-run prints the validated parks",
+                "doesn't unpark it",
+            ][..],
+        ),
+        (
+            &["agentctl", "unpark", "--help"][..],
+            &["authorized now", "direct_report_cap"][..],
+        ),
+        (
+            &["agentctl", "org", "audit", "--help"][..],
+            &[
+                "partial on purpose",
+                "every row prints its remedy",
+                "before restarting the watcher",
+                "creates no lock file",
+            ][..],
+        ),
+        (
+            &["agentctl", "org", "departure", "cancel", "--help"][..],
+            &["linearize", "--token", "already finished"][..],
+        ),
+        (
+            &["agentctl", "tree", "--help"][..],
+            &["role-effective tree", "unclassified"][..],
+        ),
+        (
+            &["agentctl", "manage", "--help"][..],
+            &["deliberate-unowned marker", "agentctl park"][..],
+        ),
     ] {
         let help = Cli::try_parse_from(arguments.iter().copied())
             .err()

@@ -3,6 +3,15 @@
 
 use super::*;
 
+#[path = "revive/coordination.rs"]
+mod coordination;
+use coordination::{
+    debt_recheck, judge_exit, read_revive_debt, remove_revive_debt, replace_severs,
+    rerun_departure, revive_debts, token_place, write_revive_debt, DebtRecheck, ExitFacts,
+    ExitJudgement, JournalActive, NextRound, RerunDeparture, ReviveDebt, RoundForm, RoundLoop,
+    RoundOutcome, TokenPlace,
+};
+
 const SCHEMA: &str = "agentctl-revive/v1";
 
 #[cfg(test)]
@@ -1850,13 +1859,23 @@ pub(super) fn read_record_at(
     name: &str,
 ) -> Result<(PinnedAgentDirectory, AgentRecord, Vec<u8>)> {
     let pinned = pin_directory(path, name)?;
-    let bytes = artifact_bytes(&pinned, "agent.json")?;
-    let record = match nested::decode_bytes(&bytes, &path.join("agent.json")) {
+    let (record, bytes) = read_pinned_record(&pinned)?;
+    Ok((pinned, record, bytes))
+}
+
+/// The record in a directory a caller already pinned, with its
+/// exact bytes. Reading through the pin is what lets a later
+/// transaction rejudge the same directory it judged before,
+/// rather than whatever a path would name by then.
+pub(super) fn read_pinned_record(pinned: &PinnedAgentDirectory) -> Result<(AgentRecord, Vec<u8>)> {
+    let bytes = artifact_bytes(pinned, "agent.json")?;
+    let path = pinned.path.join("agent.json");
+    let record = match nested::decode_bytes(&bytes, &path) {
         Some(record) => record?,
         None => serde_json::from_slice(&bytes).map_err(|_| fail("invalid staged revive record"))?,
     };
-    record.validate_loaded(&path.join("agent.json"), name)?;
-    Ok((pinned, record, bytes))
+    record.validate_loaded(&path, &pinned.name)?;
+    Ok((record, bytes))
 }
 
 fn optional_record_at(
@@ -2704,6 +2723,31 @@ struct ExitNotes {
 /// each named by its queue id and queueing time (#3137).
 type OnPending<'a> = &'a dyn Fn(&[(String, Option<u64>)]) -> Result<()>;
 
+/// A severing replace's departure preparation, threaded through the
+/// exit loop because its seam can't be the before-exit hook: that hook
+/// runs under the lifecycle lock, while preparation wants binding
+/// before any lifecycle lock. The loop therefore judges before it
+/// moves anything, and these are the moments it offers.
+struct ExitPreparation<'a> {
+    /// After the wait, without the lifecycle lock: the pure judgement
+    /// and, when it allows it, the preparation. `false` sends the
+    /// attempt back to the wait before anything is prepared, which is
+    /// what a `FinishFirst` arrival between the wait and the judgement
+    /// means.
+    before_lock: &'a dyn Fn() -> Result<bool>,
+    /// The locked proof found work, with the lifecycle lock still held:
+    /// remove only this attempt's marker before the re-wait, since a
+    /// marker standing through a long wait would refuse delegates for a
+    /// lane that's plainly working.
+    locked_proof_failed: &'a dyn Fn() -> Result<()>,
+    /// The final idle and queue proof stands, under the lock: require
+    /// this attempt's nonce beside its token.
+    final_proof: &'a dyn Fn() -> Result<()>,
+    /// What a timeout names beside the last status: the reports every
+    /// attempt moved, with each nonce kept straight.
+    timeout_note: &'a dyn Fn() -> String,
+}
+
 /// A restart stops the items of Muse's terminals panel — running
 /// shells, watching monitors, live sub-agents, and any unrecognised
 /// non-finished row — and no resume re-arms them
@@ -2850,6 +2894,75 @@ fn prefix_warning(name: &str, harness: &str) -> Option<String> {
     })
 }
 
+// Whether a restart journal is `lane`'s own, by the claim's rule:
+// it names the lane, or it's a handoff whose rename already
+// happened and whose new name the lane now answers to. Nothing
+// earlier may name another lane, so a planned replace targeting
+// this lane as its `new_name` stays a stranger's however closely
+// the caller's flags match the choices it recorded.
+fn restart_journal_names_lane(doc: &Value, lane: &str) -> bool {
+    doc["name"].as_str() == Some(lane)
+        || (doc["phase"] == "handoff" && doc["replace"]["new_name"].as_str() == Some(lane))
+}
+
+// Exactly the restart journal one operation proved its own, byte
+// for byte, which is the only journal a debt amendment may settle
+// beside.
+//
+// A path alone proved nothing here. The loose switch reader also
+// matches another lane's planned replace when this lane is its
+// `new_name`, and the claim doesn't reject that stranger until it
+// has built a target; exempting the path first let the debt
+// amendment rejudge and save the pinned record as owner, and only
+// then did the claim refuse the operation. This carries the bytes
+// the caller judged, and the amendment exempts the path only
+// while those exact bytes still stand there, rechecked under its
+// own locks. A journal that finished, moved on, or was replaced
+// in between therefore wins again as an ordinary standing
+// journal.
+struct OwnRestartJournal {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl OwnRestartJournal {
+    /// The exemption for `bytes` at `path`, when they decode as a
+    /// restart journal in a phase the strict reader knows and that
+    /// journal is `lane`'s own. Anything else earns no exemption,
+    /// so the strict reader in the amendment still gets to refuse
+    /// a malformed journal by name.
+    fn proved(path: &Path, lane: &str, bytes: Vec<u8>) -> Option<Self> {
+        let doc: Value = serde_json::from_slice(&bytes).ok()?;
+        (doc["schema"] == "agentctl-restart/v1"
+            && matches!(
+                doc["phase"].as_str(),
+                Some("planned" | "exiting" | "exited" | "handoff")
+            )
+            && restart_journal_names_lane(&doc, lane))
+        .then(|| Self {
+            path: path.to_owned(),
+            bytes,
+        })
+    }
+
+    /// The journal standing at `own_restart` now, for a caller whose
+    /// claim already proved or wrote it and whose own writes have
+    /// since moved it on. The bytes are still captured here and
+    /// still rechecked under the amendment's locks, so a journal a
+    /// concurrent rerun advanced in between isn't exempted on the
+    /// strength of the earlier claim alone.
+    fn standing(own_restart: Option<&Path>, lane: &str) -> Option<Self> {
+        let path = own_restart?;
+        Self::proved(path, lane, fs::read(path).ok()?)
+    }
+
+    /// The path to exempt, while the proved bytes still stand there.
+    fn standing_path(&self) -> Option<&Path> {
+        (fs::read(&self.path).ok().as_deref() == Some(self.bytes.as_slice()))
+            .then_some(self.path.as_path())
+    }
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     pub(super) fn resolve_recovery_target<D: AgentApi + ?Sized>(
         &self,
@@ -2870,10 +2983,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ),
             None => agent::resolve_target(client, target),
         }
-    }
-
-    pub(super) fn refuse_pending_revive(&self, names: &[&str]) -> Result<()> {
-        self.refuse_pending_revive_with_stop_advice(names, None)
     }
 
     pub(super) fn refuse_pending_revive_with_stop_advice(
@@ -4660,9 +4769,74 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let native = pinned
             .cloned()
             .or_else(|| conversation_from_record(record).ok().flatten());
+        // Every dry shape says what the carried edge would become,
+        // because this document is the one they all share: the live
+        // interactive plan, the headless one, a ready journal from
+        // this build or an older one, an abandonment, a skip and a
+        // block. The shapes where an operator most needs the preview
+        // are exactly the ones a single assignment in the ordinary
+        // branch never reached. A registry nobody can judge — a
+        // malformed departure marker above all — blocks a plan that
+        // would have promised a revive, since the real command
+        // fails closed on the same marker.
+        let carried = self.planned_revive_edge(record);
+        let (action, reason) =
+            if matches!(action, "revive" | "recover") && carried["outcome"] == "unjudged" {
+                (
+                    "blocked",
+                    format!(
+                        "{reason}; the carried edge can't be judged, so a real revive would \
+                     refuse: {}",
+                        carried["error"].as_str().unwrap_or("unjudged")
+                    ),
+                )
+            } else {
+                (action, reason.to_owned())
+            };
         json!({ "name":record.name, "token":record.token, "harness":record.harness,
             "profile":record.profile, "model":record.model, "cwd":record.cwd, "slot":record.slot,
-            "native_session":native, "action":action, "reason":reason })
+            "native_session":native, "action":action, "reason":reason,
+            "carried_edge": carried })
+    }
+
+    /// `plan` with its carried edge judged on the journal's candidate
+    /// where one stands, and blocked when nobody can judge it.
+    ///
+    /// A ready journal pins its candidate by digest, so the candidate
+    /// is the record the debt amendment will rejudge — a candidate an
+    /// older build wrote included, whose edge nobody rejudged before
+    /// the journal. Judging the old record instead would preview an
+    /// edge the candidate may not even carry.
+    fn journal_carried_edge(&self, journal: &Journal, plan: &mut Value) {
+        let stage = operation_directory(&self.registry, journal).join("new");
+        let candidate = self
+            .directory(&journal.name)
+            .ok()
+            .and_then(|active| optional_record_at(&active, &journal.name).ok().flatten())
+            .filter(|(_, record, _)| record.token == journal.new_token)
+            .map(|(_, record, _)| record)
+            .or_else(|| {
+                optional_record_at(&stage, &journal.name)
+                    .ok()
+                    .flatten()
+                    .filter(|(_, record, _)| record.token == journal.new_token)
+                    .map(|(_, record, _)| record)
+            });
+        let Some(candidate) = candidate else {
+            return;
+        };
+        let carried = self.planned_revive_edge(&candidate);
+        if matches!(plan["action"].as_str(), Some("revive" | "recover"))
+            && carried["outcome"] == "unjudged"
+        {
+            plan["reason"] = json!(format!(
+                "{}; the carried edge can't be judged, so a real revive would refuse: {}",
+                plan["reason"].as_str().unwrap_or_default(),
+                carried["error"].as_str().unwrap_or("unjudged")
+            ));
+            plan["action"] = json!("blocked");
+        }
+        plan["carried_edge"] = carried;
     }
 
     /// What a revive of `old` changed because it rebuilt the launch from the
@@ -4938,6 +5112,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ),
             Err(error) => self.revive_plan_document(old, "blocked", &error.to_string(), None),
         };
+        self.journal_carried_edge(journal, &mut result);
         result["transaction_phase"] = json!(journal.phase);
         result
     }
@@ -5204,6 +5379,191 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(())
     }
 
+    /// One dry row with the edge its revive would carry, blocked
+    /// when nobody can judge that edge. The archived rows don't go
+    /// through the plan document, and an archived report of a
+    /// stopped manager is the case an operator most needs previewed.
+    fn carried_edge_plan(&self, record: &AgentRecord, mut plan: Value) -> Value {
+        let carried = self.planned_revive_edge(record);
+        if plan["action"] == "revive" && carried["outcome"] == "unjudged" {
+            plan["action"] = json!("blocked");
+            plan["reason"] = json!(format!(
+                "the carried edge can't be judged, so a real revive would refuse: {}",
+                carried["error"].as_str().unwrap_or("unjudged")
+            ));
+        }
+        plan["carried_edge"] = carried;
+        plan
+    }
+
+    /// The carried edge for a plan that refuses rather than blocks a
+    /// row: a replace or a switch plan promises a launch, so a
+    /// registry nobody can judge is its refusal, not a footnote.
+    fn planned_carried_edge_or_refuse(&self, record: &AgentRecord) -> Result<Value> {
+        let carried = self.planned_revive_edge(record);
+        if carried["outcome"] == "unjudged" {
+            return Err(fail(format!(
+                "the carried edge of {:?} can't be judged, so this plan won't promise a \
+                 launch the real command would refuse: {}",
+                record.name,
+                carried["error"].as_str().unwrap_or("unjudged")
+            )));
+        }
+        Ok(carried)
+    }
+
+    /// The bytes one ordinary save would write for `record`,
+    /// launch stamp included, without choosing where they land.
+    ///
+    /// The archived rename below needs exactly that document in a
+    /// directory no save form names: the live form writes the live
+    /// path, and the staged form writes a revive candidate flat,
+    /// which would flatten a nested archive nobody asked to
+    /// migrate. `stamped_record` is the one place that stamp
+    /// lives, and `document` keeps whichever form the archive was
+    /// decoded from.
+    fn stamped_record_bytes(record: &AgentRecord) -> Result<Vec<u8>> {
+        document_bytes(&Self::stamped_record(record).document()?)
+    }
+
+    /// Write the judged `running` record into its archive, then
+    /// rename that directory back, so a crash on either side of
+    /// the rename leaves a state the next revive recognizes.
+    ///
+    /// The judgement itself runs before this, where the record
+    /// sits, so a malformed departure marker or a snapshot nobody
+    /// can read refuses beside an untouched archive. Saving after
+    /// the rename, as this once did, covered a refused save with a
+    /// rollback but not a process that simply stopped: the live
+    /// `stopped` record stood exactly as the refusal would have
+    /// left it, and `--archived` then saw it first and handed it
+    /// to a live revive that refuses a lifecycle that isn't
+    /// running. Writing first removes that state rather than
+    /// teaching anything to recognize it.
+    ///
+    /// Each crash point retries through the ordinary routes. The
+    /// atomic write itself lands whole or not at all, so a crash
+    /// inside it leaves the original bytes or the judged ones. An
+    /// archive already holding the judged record needs no special
+    /// case on the rerun, because neither branch asks an archive
+    /// to be `stopped`: the rerun reads it fresh under the locks,
+    /// rejudges the carried edge and clears the departure markers
+    /// again as the tree then stands, and writes what that judgement
+    /// settles. Nothing here passes through the exact-bytes repeat
+    /// a stale retirement makes, whose judged bytes an operator
+    /// pinned by digest for a different operation; that repeat
+    /// refusing an archive a crashed revive already marked
+    /// running is its proof working, and the revive rerun is the
+    /// way forward. After the rename the record stands live and
+    /// `running`, so the top of `revive_archived` hands it to the
+    /// live revive, which rejudges it under its own locks before
+    /// anything launches and clears a recorded stop as it goes.
+    ///
+    /// A rename that refuses in ordinary service — a queue a
+    /// delivery recreated at the destination is the reachable one,
+    /// since that directory holds no record and still blocks the
+    /// rename — puts the exact bytes the judgement read back into
+    /// the archive. An operator who mistyped nothing shouldn't
+    /// lose the digest a stale retirement pinned, or find a
+    /// `running` archive, over a failure this process saw and
+    /// could undo. Departure markers the judgement cleared don't
+    /// come back with those bytes; they named a departure this
+    /// revive already judged over, and clearing them again is
+    /// what the rerun does anyway. When the restore won't land
+    /// either, the archive keeps the judged record and the error
+    /// says so, because that state is still one the rerun takes.
+    ///
+    /// This write takes no pin check, and it isn't a save: the
+    /// record isn't live, the caller holds binding and the name's
+    /// lifecycle lock, and each branch settled the journals before
+    /// judging — the headless branch blocks on a pane journal and a
+    /// rename journal in its preflight, and the interactive branch
+    /// asks after the lane's own pane journal under those same
+    /// locks and hands the lane to `revive` before anything
+    /// renames, so no journal pins the bytes this writes.
+    fn rename_archived_back(
+        &self,
+        archived: &Path,
+        destination: &Path,
+        pinned: &PinnedAgentDirectory,
+        judged_bytes: &[u8],
+        record: &AgentRecord,
+    ) -> Result<()> {
+        // The judgement read these bytes under the locks, and the
+        // snapshot it took cleared markers beside the record
+        // rather than in it. Anything else standing here now was
+        // written by somebody who ignored those locks, so this
+        // refuses beside an untouched archive instead of judging
+        // one generation and renaming another.
+        if self.record_bytes(pinned)? != judged_bytes {
+            return Err(fail(format!(
+                "archived agent {:?} changed while its revive was being judged; \
+                 run the revive again, because nothing was renamed",
+                record.name
+            )));
+        }
+        let running = Self::stamped_record_bytes(record)?;
+        atomic_replace_bytes(pinned, "agent.json", &running).map_err(|error| *error.error)?;
+        checkpoint("archive-running")?;
+        if let Err(error) = fs::rename(archived, destination) {
+            return match atomic_replace_bytes(pinned, "agent.json", judged_bytes) {
+                Ok(_) => Err(fail(format!(
+                    "the archive of {:?} couldn't be renamed back ({error}); its record \
+                     stands at {} with the exact bytes this revive judged, so nothing \
+                     changed and the revive can run again once {} is clear",
+                    record.name,
+                    archived.display(),
+                    destination.display()
+                ))),
+                Err(restore) => Err(fail(format!(
+                    "the archive of {:?} couldn't be renamed back ({error}), and its \
+                     original bytes couldn't be restored either ({}); the archive at {} \
+                     holds the judged running record, which a rerun of this revive \
+                     recognizes and judges again",
+                    record.name,
+                    restore.error,
+                    archived.display()
+                ))),
+            };
+        }
+        checkpoint("archive-restored")?;
+        // The rename landed, so a durability failure here isn't a
+        // reason to undo anything: the live running record is the
+        // state a rerun takes either way, and the error names it.
+        for parent in [archived.parent(), destination.parent()]
+            .into_iter()
+            .flatten()
+        {
+            agent::sync_directory(parent).map_err(|error| {
+                fail(format!(
+                    "{:?} stands live and running at {}, but the rename's durability \
+                     is uncertain ({error}); rerun the revive to finish it",
+                    record.name,
+                    destination.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The journals an archived revive doesn't own, refused before
+    /// the rename back creates the name again. A rename or restart
+    /// journal reserving it wins here as it does at start, beside
+    /// the lane's own revive journal as much as without one, and a
+    /// malformed departure marker fails closed beside them; both
+    /// are errors, dry run included, rather than a blocked row.
+    /// The lane's own revive journal deliberately isn't one of
+    /// them, which is why this isn't the creation reservation: the
+    /// headless branch blocks on a pane journal in its preflight,
+    /// dry row included, and an interactive lane goes directly to
+    /// `revive`, which finishes that journal from the exact stopped
+    /// archive it pinned. Refusing it here would make that journal
+    /// unreachable by the rerun its error names.
+    fn refuse_archived_revive_strangers(&self, agent_name: &str) -> Result<()> {
+        super::coordination::read_departures(&self.registry).require_clean()?;
+        self.refuse_stranger_journals("revive", &[agent_name], None, Some(agent_name), None)
+    }
+
     /// Revive a record `stop` archived (#741): restore the newest `archive/<name>-<token>`
     /// directory as the live record, mark it running, then revive it. A live record wins.
     pub fn revive_archived(
@@ -5216,17 +5576,54 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if self.read_record(agent_name).is_ok() {
             return self.revive(agent_name, dry_run, expected_token, startup_timeout);
         }
+        if !self.record_absent(agent_name)? {
+            // A live record nobody can read isn't an absent one, and
+            // renaming an archive over it would destroy the very
+            // generation an operator has to repair.
+            return match self.read_record(agent_name) {
+                Ok(_) => self.revive(agent_name, dry_run, expected_token, startup_timeout),
+                Err(error) => Err(error),
+            };
+        }
         let archive = self.registry.join("archive");
         let archived = newest_archive(&archive, agent_name).ok_or_else(|| {
             fail(format!(
                 "unknown agent {agent_name:?}; no archived record either"
             ))
         })?;
+        let (pinned_archive, stored, stored_bytes) = read_record_at(&archived, agent_name)?;
+        // An interactive lane with its own pane journal isn't an
+        // archived restore at all. That journal pinned the exact
+        // stopped bytes in this archive — a crash after
+        // `finish_revive` archived the old generation and before it
+        // published the candidate leaves just this shape — so the
+        // rename path below, which rejudges the edge, clears the
+        // finished stamp and marks the record running first, would
+        // destroy the artifact the journal judges whenever a stamp
+        // or a stale edge changed the bytes, and its dry run would
+        // promise an ordinary restore instead of the pending
+        // journal's plan. `revive` already finishes a journal with
+        // no live record, dry plan included, so the lane goes
+        // directly there with the caller's token, timeout and dry
+        // flag, before this path judges the archive at all. A
+        // stranger reserving the name still wins first, dry run
+        // included, because the archived route's fence is an error
+        // rather than the blocked row a plain revive's dry plan
+        // returns. A headless lane stays below instead: its branch
+        // blocks on a pane journal, dry row included, since no
+        // wrapper launch wrote one beside it. The interactive
+        // branch asks again under its locks, since this read holds
+        // none.
+        if !stored.is_headless() && self.revive_journal_standing(&[agent_name])? {
+            self.refuse_archived_revive_strangers(agent_name)?;
+            return self.revive(agent_name, dry_run, expected_token, startup_timeout);
+        }
         // Checked where it sits (#1603 agentctl-orphaned-harness), before
         // the dry-run answer and before the rename: a disagreement must
         // not restore the record and mark it running first.
-        let stored = read_record_at(&archived, agent_name)?.1;
         refuse_session_disagreement(&stored, "revive")?;
+        // The locked branches ask again, since this read holds no lock.
+        self.refuse_archived_revive_strangers(agent_name)?;
         // A headless lane is judged whole where it sits (#3328), for the
         // same reason and one more: this path used to rename the record
         // back, mark it running, and only then learn that no revive
@@ -5254,34 +5651,46 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // then land on top of whatever they made. A dry run takes
             // no lock, as the live plan doesn't: it says what the real
             // one would judge, without making anybody wait for it.
+            // Binding comes before the lifecycle lock, in the one
+            // global order, and it stands through the rename. A debt
+            // amendment decides nobody answers to a published token
+            // under binding, and a departure preparation plans its
+            // snapshot under it too, so a rename back that skipped
+            // binding could land a live record in the middle of
+            // either judgement. It drops before the launch, which
+            // needs no tree lock and may send.
+            let mut binding = None;
             let held = if dry_run {
                 None
             } else {
+                binding = Some(chat_binding_lock(&self.registry)?);
                 let lock = self.lock(agent_name)?;
                 if self.read_record(agent_name).is_ok() {
                     // Somebody restored or started this name while the
                     // lock was waited for, so the live record wins, as
                     // it does at the top of this function.
                     drop(lock);
+                    drop(binding);
                     return self.revive(agent_name, dry_run, expected_token, startup_timeout);
                 }
                 self.refuse_live_alias(agent_name)?;
+                self.refuse_archived_revive_strangers(agent_name)?;
                 Some(lock)
             };
             // Read where it sits again under the lock: the copy above
             // only settled which branch this is, and an archive another
             // operation rewrote meanwhile must be judged as it stands.
-            let stored = if held.is_some() {
-                let stored = read_record_at(&archived, agent_name)?.1;
+            let (pinned_archive, stored, stored_bytes) = if held.is_some() {
+                let (pinned_archive, stored, stored_bytes) = read_record_at(&archived, agent_name)?;
                 if !stored.is_headless() {
                     return Err(fail(format!(
                         "archived agent {agent_name:?} changed meanwhile; run the revive again"
                     )));
                 }
                 refuse_session_disagreement(&stored, "revive")?;
-                stored
+                (pinned_archive, stored, stored_bytes)
             } else {
-                stored
+                (pinned_archive, stored, stored_bytes)
             };
             if expected_token.is_some_and(|value| !token_matches(value, &stored.token)) {
                 return Err(fail("agent was replaced before revive"));
@@ -5293,7 +5702,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // and marking it running before it met the refusal.
             let blocked = match self.pane_journal_block(agent_name)? {
                 Some(reason) => Some(reason),
-                None => match self.headless_revive_state(&running, &archived, None, false) {
+                None => match self.headless_revive_state(&running, &archived, None, None) {
                     super::headless::WrapperState::Dead => None,
                     super::headless::WrapperState::Alive(_) => Some(format!(
                         "a wrapper still answers for the archived headless agent {agent_name:?}; \
@@ -5304,65 +5713,140 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             if let Some(reason) = blocked {
                 return if dry_run {
-                    Ok(
+                    Ok(self.carried_edge_plan(
+                        &stored,
                         json!({"name": agent_name, "archived": archived, "action": "blocked",
                               "reason": reason, "slot": stored.slot,
                               "native_session": Self::headless_plan_session(&stored)}),
-                    )
+                    ))
                 } else {
                     Err(fail(reason))
                 };
             }
             if dry_run {
-                return Ok(
+                return Ok(self.carried_edge_plan(
+                    &stored,
                     json!({"name": agent_name, "archived": archived, "action": "revive",
                     "slot": stored.slot,
                     "native_session": Self::headless_plan_session(&stored),
                     "detail": "archived headless record would be restored and its wrapper relaunched in place"}),
-                );
+                ));
             }
+            // The carried edge is rejudged and the finished stamp
+            // dropped where the record sits, under the lifecycle
+            // lock already held and the cap leaf the helper takes,
+            // and only then does anything rename. The snapshot
+            // rebuilds the tree with this record standing in for
+            // whatever it held under the name, so an archived lane
+            // judges exactly as a renamed one would — while a
+            // malformed departure marker, or any other snapshot
+            // refusal, leaves the archive untouched instead of
+            // stranding a live `stopped` record that `--archived`
+            // would then hand to a live revive, which refuses a
+            // lifecycle that isn't running. The park field rides
+            // raw either way.
+            let mut record = stored.clone();
+            let carried = self.rejudge_revive_edge_under_lifecycle(&mut record)?;
+            record.lifecycle = "running".to_owned();
             // The rename, the running mark and the launch all happen
             // under the lock the judgement was made under, and the
             // live revive judges the restored record once more before
             // it launches, so nothing here trusts a stale directory.
             let destination = self.directory(agent_name)?;
-            fs::rename(&archived, &destination).map_err(|e| fail(e.to_string()))?;
-            let mut record = self.read_record(agent_name)?;
-            record.lifecycle = "running".to_owned();
-            self.save(&record)?;
+            self.rename_archived_back(
+                &archived,
+                &destination,
+                &pinned_archive,
+                &stored_bytes,
+                &record,
+            )?;
             // Reviving an archived record is an explicit start: a stop
             // recorded before the retire that archived it must not make
             // the revived wrapper exit at once (#2695).
             crate::headless::control::clear_stop_marker(&destination)
                 .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
-            return self.revive_headless(
-                agent_name,
-                false,
-                expected_token,
-                false,
-                None,
-                false,
-                held,
-            );
+            drop(binding);
+            let mut result =
+                self.revive_headless(agent_name, false, expected_token, false, None, None, held)?;
+            result["carried_edge"] = carried;
+            return Ok(result);
         }
         if dry_run {
-            return Ok(
+            return Ok(self.carried_edge_plan(
+                &stored,
                 json!({"name": agent_name, "archived": archived, "action": "revive",
                 "detail": "archived record would be restored and revived"}),
-            );
+            ));
         }
-        let destination = self.directory(agent_name)?;
-        fs::rename(&archived, &destination).map_err(|e| fail(e.to_string()))?;
-        let mut record = self.read_record(agent_name)?;
+        // The rename back takes binding and then the lifecycle lock,
+        // which this path used to skip entirely: an unlocked rename
+        // could join the tree mid-preparation, land a record in the
+        // middle of a debt amendment's scan, and leave the rejudged
+        // edge with no lock set to stand under. A same-name record
+        // that appeared meanwhile wins, as it does on the headless
+        // branch. Both locks drop before the revive below, which
+        // takes its own in global order.
+        let binding = chat_binding_lock(&self.registry)?;
+        let held = self.lock(agent_name)?;
+        if self.read_record(agent_name).is_ok() {
+            drop(held);
+            drop(binding);
+            return self.revive(agent_name, dry_run, expected_token, startup_timeout);
+        }
+        self.refuse_live_alias(agent_name)?;
+        self.refuse_archived_revive_strangers(agent_name)?;
+        // Judged where it sits again under the locks, as the headless
+        // branch does: the copy above only chose this branch.
+        let (pinned_archive, stored, stored_bytes) = read_record_at(&archived, agent_name)?;
+        // The lane's own pane journal again, under the locks that
+        // exclude the revive that would write one: the stranger fence
+        // above exempts it, so a journal that landed while the locks
+        // were waited for would otherwise meet the rename the check
+        // at the top exists to keep it away from. A record that
+        // turned headless in the same gap blocks on the journal
+        // instead, as its own branch would have.
+        if self.revive_journal_standing(&[agent_name])? {
+            if stored.is_headless() {
+                if let Some(reason) = self.pane_journal_block(agent_name)? {
+                    return Err(fail(reason));
+                }
+            } else {
+                drop(held);
+                drop(binding);
+                return self.revive(agent_name, dry_run, expected_token, startup_timeout);
+            }
+        }
+        refuse_session_disagreement(&stored, "revive")?;
+        if expected_token.is_some_and(|value| !token_matches(value, &stored.token)) {
+            return Err(fail("agent was replaced before revive"));
+        }
+        // The edge judges before the rename here too, for the
+        // headless branch's reason: a refusal after it would leave
+        // a live `stopped` record no revive will take.
+        let mut record = stored.clone();
+        let carried = self.rejudge_revive_edge_under_lifecycle(&mut record)?;
         record.lifecycle = "running".to_owned();
-        self.save(&record)?;
+        let destination = self.directory(agent_name)?;
+        self.rename_archived_back(
+            &archived,
+            &destination,
+            &pinned_archive,
+            &stored_bytes,
+            &record,
+        )?;
         // Reviving an archived record is an explicit start: a stop recorded before the
         // retire that archived it must not make the revived wrapper exit at once (#2695).
         if record.is_headless() {
             crate::headless::control::clear_stop_marker(&destination)
                 .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
         }
-        self.revive(agent_name, dry_run, expected_token, startup_timeout)
+        drop(held);
+        drop(binding);
+        let mut result = self.revive(agent_name, dry_run, expected_token, startup_timeout)?;
+        // The revive below rejudges again before it mints, so this is
+        // what the rename itself settled, markers included.
+        result["archived_carried_edge"] = carried;
+        Ok(result)
     }
 
     /// Plan or recover one dead, owned interactive generation without replaying its queue.
@@ -5384,6 +5868,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         startup_timeout: Duration,
     ) -> Result<Value> {
+        // `team act` needs the lane up, so a standing debt settles
+        // first rather than standing in for the revive. A lane with no
+        // recorded conversation still meets its refusal untouched,
+        // and a journal still wins inside the revive itself.
+        if self
+            .read_record(agent_name)
+            .is_ok_and(|record| record.is_headless() || has_recorded_conversation(&record))
+            && !self.revive_journal_standing(&[agent_name])?
+        {
+            if let Some(settled) = self.settle_revive_debts_for(agent_name)? {
+                if settled["revive_debt_standing"] == true {
+                    return Err(fail(format!(
+                        "a revive debt for {agent_name:?} still stands ({}), so nothing \
+                         was launched beside it",
+                        settled["debt_outcomes"]
+                    )));
+                }
+            }
+        }
         self.revive_with_mode(
             agent_name,
             false,
@@ -5393,6 +5896,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             true,
             None,
             false,
+            None,
         )
     }
 
@@ -5405,6 +5909,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         when_idle: bool,
         wait_timeout: Duration,
     ) -> Result<()> {
+        // The gentle shutdown owns no journal and no marker, so it
+        // fences every one: a handoff journal stands beside a live
+        // harness whose rerun only finishes owed work, and exiting it
+        // would strand the switch, while a departing lane isn't one a
+        // restore should bring back. Once before the wait, so a lane
+        // bound for idleness doesn't burn its timeout, and again in
+        // the hook, where it binds under the exit's lock.
+        let fence = || -> Result<()> {
+            self.refuse_stranger_journals(
+                "the gentle shutdown",
+                &[&record.name],
+                None,
+                None,
+                None,
+            )?;
+            self.refuse_departure_pin("the gentle shutdown", &record.name, &record.token)
+        };
+        fence()?;
         self.exit_to_shell_stopping(
             record,
             when_idle,
@@ -5414,7 +5936,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             false,
             &mut ExitNotes::default(),
             &|_| Ok(()),
-            &|_| Ok(()),
+            &|_| fence(),
+            None,
         )
     }
 
@@ -5444,6 +5967,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // no second, weaker poll stands beside this one. The gentle
         // shutdown persists nothing.
         before_exit: &dyn Fn(&ExitNotes) -> Result<()>,
+        preparation: Option<&ExitPreparation<'_>>,
     ) -> Result<()> {
         let agent_name = record.name.as_str();
         let harness = record.harness.as_str();
@@ -5553,8 +6077,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             while !poll.0 {
                 if std::time::Instant::now() >= deadline {
                     return Err(fail(format!(
-                        "'{agent_name}' did not become idle within {wait_timeout:?} (last status {}); nothing was exited",
-                        poll.1
+                        "'{agent_name}' did not become idle within {wait_timeout:?} (last status {}); nothing was exited{}",
+                        poll.1,
+                        preparation.map(|p| format!("; {}", (p.timeout_note)())).unwrap_or_default()
                     )));
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -5566,6 +6091,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if poll.1 != "dead" {
                 std::thread::sleep(Duration::from_secs(3));
             }
+            // The when-idle wait ran first, with today's mutating
+            // pending policy on its polls, since that policy is what
+            // the wait is for. Each attempt now judges the slot, the
+            // screen, the composer and the queue policy without the
+            // lifecycle lock, prepares with its narrow set, and only
+            // then retakes the lock below. A harness that died during
+            // the wait reaches this same loop, which is where it
+            // belongs.
+            if let Some(preparation) = preparation {
+                if !(preparation.before_lock)()? {
+                    poll = (
+                        false,
+                        "work arrived before the exit could prepare".to_owned(),
+                    );
+                    continue;
+                }
+            }
             // The agent's lifecycle lock covers the final proof
             // through the bare shell (#3090). Every managed send and
             // drain holds it while typing, so no concurrent send can
@@ -5576,7 +6118,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let lock = self.lock(agent_name)?;
             let (stayed, detail) = idle(self)?;
             if stayed {
+                if let Some(preparation) = preparation {
+                    (preparation.final_proof)()?;
+                }
                 break (lock, detail);
+            }
+            // Work arriving during preparation doesn't refuse a
+            // `--when-idle` replace. The `Refuse` policy and an
+            // unreadable queue or pane sit outside that, and `idle`
+            // already answered those: a refusal is an error, and an
+            // unreadable poll didn't stay idle, so it re-waits like
+            // any other busy status rather than exiting on it.
+            if let Some(preparation) = preparation {
+                (preparation.locked_proof_failed)()?;
             }
             if !when_idle {
                 return Err(fail(format!(
@@ -5705,15 +6259,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(())
     }
 
-    fn switch_journal(&self, record: &AgentRecord) -> Option<Value> {
-        self.switch_journal_at(record).map(|(_, doc)| doc)
-    }
-
     /// The standing switch or replace journal for this name, wherever its
     /// token filename stands. A crash between the revive minting a new
     /// token and the journal moving under it must not make the operation
-    /// invisible (#3137 review).
-    fn switch_journal_at(&self, record: &AgentRecord) -> Option<(PathBuf, Value)> {
+    /// invisible (#3137 review). This loose reader only discovers a
+    /// rerun, and the claim then re-reads that journal word for word
+    /// and fences strangers through the strict readers; nothing may
+    /// use it as a fence, since it skips what it can't parse and takes
+    /// the first match it finds. The exact bytes come back beside the
+    /// document, because a debt settles before the claim runs and may
+    /// only settle beside the journal this run actually judged.
+    fn switch_journal_at(&self, record: &AgentRecord) -> Option<(PathBuf, Value, Vec<u8>)> {
         let directory = self.registry.join(".restarts");
         let exact = directory.join(format!("{}.json", record.token));
         let mut paths = vec![exact];
@@ -5721,37 +6277,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             paths.extend(entries.filter_map(|e| e.ok().map(|e| e.path())));
         }
         paths.into_iter().find_map(|path| {
-            let doc: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            let bytes = fs::read(&path).ok()?;
+            let doc: Value = serde_json::from_slice(&bytes).ok()?;
             ((doc["name"] == record.name
                 || doc["replace"]["new_name"].as_str() == Some(record.name.as_str()))
                 && doc.get("harness_switch").is_some())
-            .then_some((path, doc))
+            .then_some((path, doc, bytes))
         })
-    }
-
-    fn refuse_switch_journal(&self, record: &AgentRecord, action: &str) -> Result<()> {
-        if let Some(doc) = self.switch_journal(record) {
-            let target = doc["harness_switch"]["harness"]
-                .as_str()
-                .unwrap_or_default();
-            // A same-harness replace (#3137) leaves the harness name
-            // unchanged, so comparing harnesses can't fence it. Any
-            // standing replace journal refuses, and only the replace
-            // that wrote it may revive through it.
-            if doc.get("replace").is_some_and(Value::is_object) {
-                return Err(fail(format!(
-                    "agent '{}' has an interrupted replace; rerun that replace instead of {action}",
-                    record.name
-                )));
-            }
-            if record.harness != target {
-                return Err(fail(format!(
-                    "agent '{}' has an interrupted harness switch to {target}; rerun that switch instead of {action}",
-                    record.name
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// The pane a fresh session may take over in place, or a refusal
@@ -5840,11 +6372,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {agent_name:?} was replaced since it was read; nothing changed"
             )));
         }
+        // A snapshot, since a plan holds no locks, but it shouldn't
+        // promise a launch the claim would refuse.
+        self.refuse_stranger_journals("the harness switch", &[&record.name], None, None, None)?;
+        self.refuse_departure_pin("the harness switch", &record.name, &record.token)?;
         let pane = self.fresh_pane(&record, "a harness switch")?;
         let profile = self.fresh_profile(&record, profile_name, true)?;
+        let carried = self.planned_carried_edge_or_refuse(&record)?;
         Ok(json!({
             "name": agent_name,
             "action": "harness-switch-plan",
+            "carried_edge": carried,
             "dry_run": true,
             "from": {"harness": record.harness, "profile": record.profile},
             "to": {"harness": profile.harness, "profile": profile_name,
@@ -6200,6 +6738,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// a row other work left behind. A preflight returns the plan it
     /// judged beside wrkslots' answer; `recovered` bounds journal
     /// recovery to one pass.
+    ///
+    /// `pure` is the judgement a severing replace makes before it
+    /// prepares anything, with no lifecycle lock held. That pass may
+    /// read the slot and run wrkslots' own preflight, and it may not
+    /// recover this operation's interrupted recycle: recovery
+    /// finishes a slot recycle, so a replace that ran it there could
+    /// then refuse on a screen check it hadn't made yet, with the
+    /// checkout already gone. It answers `own_recycle_journal`
+    /// instead, which the pure exit judgement reads as "the locked
+    /// pass will settle this", exactly as it reads a draft the locked
+    /// pass may clear. Suppressing the recovery without that answer
+    /// would fall into the standing-journal refusal below.
     fn recycle_slot(
         &self,
         record: &AgentRecord,
@@ -6207,6 +6757,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         preflight: bool,
         plan: Option<&Value>,
         recovered: bool,
+        pure: bool,
     ) -> Result<(Value, Option<Value>)> {
         let slot = record.slot.as_deref().unwrap_or_default();
         let project = record
@@ -6275,9 +6826,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 && plan.is_some_and(|plan| {
                     plan["generation"].as_i64() == Some(generation) || finished
                 });
+            if own_recycle && pure {
+                return Ok((
+                    json!({"slot": slot, "generation": generation,
+                           "own_recycle_journal": true,
+                           "journal": journal["journal"]}),
+                    None,
+                ));
+            }
             if own_recycle && !recovered {
                 Self::recover_recycle_journal(&executable, &project, slot)?;
-                return self.recycle_slot(record, options, preflight, plan, true);
+                return self.recycle_slot(record, options, preflight, plan, true, pure);
             }
             let why = if kind != "recycle" {
                 "it isn't a recycle at all"
@@ -6442,7 +7001,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map_or(true, |journals| !journals.is_empty())
             });
             if journalled {
-                return self.recycle_slot(record, options, false, plan, false);
+                return self.recycle_slot(record, options, false, plan, false, pure);
             }
         }
         if !output.status.success() {
@@ -6486,6 +7045,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {name:?} was replaced since it was read; nothing changed"
             )));
         }
+        let mut claimed = vec![record.name.as_str()];
+        claimed.extend(options.new_name.as_deref());
+        self.refuse_stranger_journals("the replace", &claimed, None, None, None)?;
+        self.refuse_departure_pin("the replace", &record.name, &record.token)?;
         let pane = self.fresh_pane(&record, "replace")?;
         record.input_allowed()?;
         if record.lifecycle != "running" {
@@ -6534,9 +7097,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let environment = profile.as_ref().is_some_and(|p| !p.environment.is_empty())
             || (options.profile.is_none() && !record.environment_names.is_empty());
+        // The lane's own edge, as the revive inside the replace will
+        // rejudge it. Its reports are preparation's to move, and a
+        // dry plan moves none of them.
+        let carried = self.planned_carried_edge_or_refuse(&record)?;
         Ok(json!({
             "name": name,
             "action": "replace-plan",
+            "carried_edge": carried,
             "dry_run": true,
             "from": {"harness": record.harness, "profile": record.profile,
                      "session": record.effective_native_session().map(|n| n.value)
@@ -6639,8 +7207,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Apply a cross-harness switch (#3090). The journal is
-    /// written before exit; bare revive and restart refuse it while the
-    /// record still names the old harness.
+    /// claimed under the lane's locks before exit, and bare revive
+    /// and restart refuse it in every phase, the same-harness
+    /// handoff included.
     #[allow(clippy::too_many_arguments)]
     pub fn harness_switch(
         &self,
@@ -6690,7 +7259,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let pending_revive = journals(&self.registry)?
             .into_iter()
             .find(|j| j.name == name);
-        let record = match &pending_revive {
+        let mut record = match &pending_revive {
             Some(journal) => {
                 let (mut old, _) = stopped_artifact(&self.registry, journal)?;
                 old.lifecycle = "running".into();
@@ -6716,7 +7285,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             },
         };
-        let name = record.name.as_str();
+        // Owned, because settling a standing debt below reloads
+        // the record it amended.
+        let name = record.name.clone();
+        let name = name.as_str();
         let found = self.switch_journal_at(&record);
         // The standing journal proves a rerun is the same operation, even
         // after the revive minted a new token.
@@ -6733,9 +7305,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .join(".restarts")
                     .join(format!("{}.json", record.token))
             },
-            |(path, _)| path.clone(),
+            |(path, _, _)| path.clone(),
         );
-        let prior = found.map(|(_, doc)| doc);
+        let (prior, prior_bytes) = match found {
+            Some((_, doc, bytes)) => (Some(doc), Some(bytes)),
+            None => (None, None),
+        };
         // A rerun finishes the operation its journal names, never a
         // different one the caller may be thinking about now.
         let brief_digest = replace.map(|options| {
@@ -6840,6 +7415,64 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if prior.is_none() && journals(&self.registry)?.iter().any(|j| j.name == name) {
             return Err(fail("a revive is already pending; finish it first"));
         }
+        // The prior journal proves itself this lane's before any
+        // debt settles beside it, by the claim's own rule and byte
+        // for byte. The loose reader also matches another lane's
+        // planned replace when this lane is its `new_name`, so a
+        // caller whose flags and brief happened to match every
+        // choice that stranger recorded could amend and save the
+        // pinned record below, and only then did the claim refuse
+        // the operation. The claim still repeats the check under
+        // its locks, since this read holds none; what changes is
+        // that no write stands ahead of the proof any more. A
+        // journal in a phase or schema the strict reader doesn't
+        // know earns no exemption rather than this refusal, so that
+        // reader still names it as invalid.
+        let own_prior = match (&prior, prior_bytes) {
+            (Some(doc), Some(bytes)) => {
+                if fs::read(&journal_path).ok().as_deref() != Some(bytes.as_slice()) {
+                    return Err(fail(
+                        "the standing journal finished or changed while this run \
+                         judged it; rerun the command",
+                    ));
+                }
+                if !restart_journal_names_lane(doc, name) {
+                    return Err(refused(format!(
+                        "{} refused: another lane's replace reserves {name:?} \
+                         as its new name; finish that replace first; nothing was changed",
+                        if replace.is_some() {
+                            "the replace"
+                        } else {
+                            "the harness switch"
+                        }
+                    )));
+                }
+                OwnRestartJournal::proved(&journal_path, name, bytes)
+            }
+            _ => None,
+        };
+        // A debt an earlier revive left settles here, before a
+        // target is built from the record and long before anything
+        // is typed. This route's own revive fences the shortcut
+        // out — its restart journal has to let it through — so a
+        // standing debt used to surface only after `/exit`, beside
+        // a bare shell, and the target saved by then still carried
+        // the edge the amendment would have rejudged. A pending
+        // revive journal still wins, since finishing it is what
+        // owes and amends the debt.
+        if pending_revive.is_none()
+            && self.settle_debts_before_exit(
+                name,
+                if replace.is_some() {
+                    "the replace"
+                } else {
+                    "the harness switch"
+                },
+                own_prior.as_ref(),
+            )?
+        {
+            record = self.load(name)?;
+        }
         let handoff_pending = prior.as_ref().is_some_and(|doc| doc["phase"] == "handoff");
         let verb = if replace.is_some() {
             "replace"
@@ -6878,11 +7511,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (mut when_idle, mut stop_background, mut discard_queued_input) =
             (when_idle, stop_background, discard_queued_input);
         let mut interrupted_this_run = false;
-        let mut forced = prior
-            .as_ref()
-            .and_then(|doc| doc["replace"]["forced"].as_object().cloned())
-            .map(Value::Object);
-        if forced.is_some() {
+        let forced = std::cell::RefCell::new(
+            prior
+                .as_ref()
+                .and_then(|doc| doc["replace"]["forced"].as_object().cloned())
+                .map(Value::Object),
+        );
+        if forced.borrow().is_some() {
             // The interrupt already happened, and the harness may have
             // started another turn since: a rerun waits for the same
             // idle proof instead of refusing a lane it interrupted.
@@ -6941,6 +7576,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             if let Some(new_name) = &options.new_name {
                 crate::subagents::name(new_name)?;
+                // A name no record holds can still be another
+                // journal's target. Refusing it now is what lets
+                // the handoff rename own this replace's restart
+                // journal later without also claiming a stranger's.
+                self.refuse_reserved_name(new_name, "replace")?;
                 if self.load(new_name).is_ok() {
                     return Err(fail(format!("agent '{new_name}' is already registered")));
                 }
@@ -7152,62 +7792,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // a reused shell can't receive those values (#1139). Everything
         // else stays in the recorded pane, and that stays proved.
         let require_reuse = target.environment_names.is_empty();
-        // Only now, with the profile, model, effort, trust and launch
-        // plan all proved, does anything change (#3137 review).
-        if let (Some(options), None) = (replace, &prior) {
-            // No poll of replace's own stands here. The exit below owns
-            // the one idle-and-empty-queue proof, bound to the record
-            // and the pane, and the slot preflight runs in its
-            // before-exit hook under the lifecycle lock; a weaker poll
-            // beside it read a lane idle with prompts still queued,
-            // preflighted a clean tree, and then let the exit wait
-            // through the queue that dirtied it (#3137 review).
-            if options.pending == ReplacePending::Cancel {
-                for (id, at) in &replace_waiting {
-                    let outcome =
-                        self.cancel_message(name, id, "queued for the task this replace ended")?;
-                    cancelled.borrow_mut().push(json!({
-                        "message_id": id, "queued_at_ms": at,
-                        "outcome": outcome["outcome"].clone(),
-                    }));
-                }
-            }
-            if options.force {
-                stop_background = true;
-                discard_queued_input = true;
-                if !replace_idle {
-                    let report = self.interrupt_turn_discarding(
-                        name,
-                        Duration::from_secs(30),
-                        wait_idle,
-                        &agent::SystemRuntime::default(),
-                    )?;
-                    if report["interrupted"] != true {
-                        // The queue policy already ran, deliberately:
-                        // cancelling after an interrupt would let the
-                        // dispatcher deliver an old prompt into the
-                        // turn the interrupt just ended.
-                        return Err(fail(format!(
-                            "--force didn't interrupt {name}: {}; the session wasn't exited{}",
-                            report["detail"]
-                                .as_str()
-                                .unwrap_or("no running turn was visible"),
-                            if cancelled.borrow().is_empty() {
-                                String::new()
-                            } else {
-                                format!(
-                                    ", though {} queued prompt(s) for the old task were already cancelled",
-                                    cancelled.borrow().len()
-                                )
-                            }
-                        )));
-                    }
-                    forced = Some(report);
-                    interrupted_this_run = true;
-                    when_idle = true;
-                }
-            }
-        }
         let switch = json!({"from": from, "from_session": from_session,
             "harness": target.harness, "profile": profile_name, "session": fresh});
         let brief_id = prior
@@ -7250,6 +7834,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     text
                 })
             });
+        // Preparation runs only when the replace actually severs:
+        // bindings not kept, and the policy `Refuse` or `End`, since
+        // `--keep-bindings` keeps the former tokens whatever the policy
+        // says and `Move` keeps the span with them. `End` prepares in
+        // the exit loop like `Refuse`, rather than before the save that
+        // removes the tokens, since that save doesn't happen at all on
+        // a run whose rename ends up owed.
+        let severing = replace.is_some_and(|o| replace_severs(o.keep_bindings, o.bindings));
+        let departure: std::cell::RefCell<Option<DepartureAttempt>> = std::cell::RefCell::new(None);
         // Built at each write, because the exit's wait can cancel
         // arrivals and its before-exit hook judges the slot plan: the
         // `exiting` journal has to carry both.
@@ -7270,7 +7863,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "slot_plan": *slot_plan.borrow(),
                     "recycled": prior.as_ref().and_then(|doc| doc["replace"].get("recycled").cloned()),
                     "arrivals_cancelled": prior.as_ref().and_then(|doc| doc["replace"].get("arrivals_cancelled").cloned()),
-                    "forced": forced,
+                    "forced": *forced.borrow(),
+                    // The nonce and old token land in the `exiting`
+                    // journal the hook writes under the lock, and in a
+                    // dead branch's `exited`: a crash between the two
+                    // would lose a nonce recorded only in the second. A
+                    // rerun keeps the recorded pair through its
+                    // `planned` write rather than overwriting them.
+                    "departure": departure.borrow().as_ref()
+                        .map(DepartureAttempt::journal_document)
+                        .or_else(|| prior.as_ref().and_then(|doc| doc["replace"].get("departure").cloned())),
                 })
             })
         };
@@ -7290,6 +7892,289 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "old_record": serde_json::to_value(&record).unwrap_or_default(), "started_at": unix_seconds()}),
             )
         };
+        // The claim: this operation owns its names and its journal
+        // before anything is cancelled or interrupted, under the
+        // locks that exclude every other claimant. The entry checks
+        // above hold no lock at all, so the reservation they proved
+        // could change while a target was built and a forced
+        // interrupt waited — a start could take the new name under
+        // its lifecycle lock, a second replace could reserve it too,
+        // and the unlocked `planned` write could land over an
+        // ordinary restart journal that claimed the path first. The
+        // creation routes already settle this the same way, with an
+        // early unlocked check for a cheap refusal and the binding
+        // one under the lock.
+        //
+        // The name set is a union rather than old plus new, because a
+        // crash after the rename leaves the record answering to the
+        // new name while the journal still reserves the original.
+        // Chat-binding comes first, then the designation where a
+        // fresh severing judgement reads it, then the sorted exact
+        // lifecycle locks, which is the global order; identity and
+        // the cap leaf stay out, since the claim names no pane
+        // identity and writes no departure, and holding no leaf means
+        // nothing here waits for binding while holding one.
+        let mut claim_names = BTreeSet::from([name.to_owned()]);
+        if let Some(doc) = &prior {
+            claim_names.extend(doc["name"].as_str().map(str::to_owned));
+            claim_names.extend(doc["replace"]["new_name"].as_str().map(str::to_owned));
+        }
+        claim_names.extend(replace.and_then(|options| options.new_name.clone()));
+        let claim_what = if replace.is_some() {
+            "the replace"
+        } else {
+            "the harness switch"
+        };
+        let empty_notes = ExitNotes {
+            discarded_queued_input: Vec::new(),
+            stopped_background_items: Some(Vec::new()),
+        };
+        {
+            let _binding = chat_binding_lock(&self.registry)?;
+            let _designation = (prior.is_none()
+                && replace.is_some_and(|options| !options.keep_bindings))
+            .then(|| self.designation_lock())
+            .transpose()?;
+            let _lifecycle: Vec<LifecycleLock> = claim_names
+                .iter()
+                .map(|claimed| self.lock_exact(claimed))
+                .collect::<Result<_>>()?;
+            // An exact lock beside a live alias excludes nobody,
+            // because ordinary routes lock the alias's target instead.
+            for claimed in &claim_names {
+                if let Some(alias) = self.read_alias(claimed)? {
+                    if alias.expired(unix_seconds()) {
+                        self.prune_alias(claimed)?;
+                    } else {
+                        return Err(fail(format!(
+                            "'{claimed}' is an alias of '{}' until {}; {claim_what} \
+                             changed nothing",
+                            alias.new,
+                            format_et(alias.expires)
+                        )));
+                    }
+                }
+            }
+            // The journal this run claims still stands, word for word,
+            // and it's really this lane's, by the same rule the entry
+            // already asked before any debt could write anything. The
+            // loose reader also matches a replace's new name, so a
+            // stranger's planned replace targeting this lane reads
+            // as a prior journal today; only a handoff may name
+            // another lane, because only then has the rename already
+            // happened. This is the binding copy, since it stands
+            // under the locks.
+            if let Some(doc) = &prior {
+                let standing: Value = fs::read(&journal_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                    .filter(|standing| standing == doc)
+                    .ok_or_else(|| {
+                        fail(
+                            "the standing journal finished or changed while this run \
+                             built its target; rerun the command",
+                        )
+                    })?;
+                let _ = standing;
+                if !restart_journal_names_lane(doc, name) {
+                    return Err(refused(format!(
+                        "{claim_what} refused: another lane's replace reserves {name:?} \
+                         as its new name; finish that replace first; nothing was changed"
+                    )));
+                }
+            }
+            // Revive ownership, rediscovered by canonical name: the
+            // entry looked the requested name up, so an alias missed
+            // it. This operation's own revive journal stands beside
+            // its journal and its saved target; a bare revive before
+            // any target save is a stranger's.
+            let standing_revive = journals(&self.registry)?
+                .into_iter()
+                .find(|journal| journal.name == name);
+            let own_revive = match (&prior, &standing_revive) {
+                (Some(doc), Some(journal))
+                    if doc["token"].as_str() == Some(journal.old_token.as_str())
+                        && record.extra.contains_key("harness_switch") =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            };
+            let names: Vec<&str> = claim_names.iter().map(String::as_str).collect();
+            self.refuse_stranger_journals(
+                claim_what,
+                &names,
+                prior.as_ref().map(|_| journal_path.as_path()),
+                own_revive,
+                None,
+            )?;
+            // The record whole, not its token alone: the target was
+            // built unlocked, and saving it as owner much later would
+            // lose a same-token write nobody named. A lane
+            // mid-publication under its own revive journal is the
+            // revive's to judge under its locks.
+            match (own_revive, &standing_revive, self.read_record(name)) {
+                (Some(_), Some(journal), Ok(current))
+                    if current.token == journal.old_token || current.token == journal.new_token => {
+                }
+                (Some(_), Some(_), Err(_)) => {}
+                (_, _, Ok(current)) if current == record => {}
+                (_, _, Ok(_)) => {
+                    return Err(fail(
+                        "the record changed while the target was built; nothing \
+                         changed, so rerun the command",
+                    ));
+                }
+                (_, _, Err(error)) => return Err(error),
+            }
+            // A departure is fenced, with one deliberate exception. A
+            // fresh switch or replace, one that keeps its bindings, and
+            // a handoff under the new token all refuse a marker: a stop
+            // already moved that lane's reports, and relaunching it
+            // would say nothing about the span that's gone. A severing
+            // rerun on the same token accepts one instead, because a
+            // compliant stop refuses a standing journal, so the marker
+            // is this operation's own whether or not a crash fell
+            // before the journal recorded its nonce. Malformed markers
+            // fail closed either way.
+            if severing
+                && prior
+                    .as_ref()
+                    .is_some_and(|doc| doc["token"].as_str() == Some(record.token.as_str()))
+            {
+                self.clean_departures()?;
+            } else {
+                self.refuse_departure_pin(claim_what, name, &record.token)?;
+            }
+            if prior.is_none() {
+                // An ordinary planned or stale journal at this path is
+                // invisible to the strict reader, and the write below
+                // would land over it.
+                if journal_path.exists() {
+                    return Err(fail(
+                        "a restart journal already exists; finish that restart first",
+                    ));
+                }
+                if let Some(options) = replace {
+                    if let Some(new_name) = &options.new_name {
+                        match self.read_record(new_name) {
+                            Ok(_) => {
+                                return Err(fail(format!(
+                                    "agent '{new_name}' is already registered"
+                                )));
+                            }
+                            Err(AgentError::UnknownAgent(_)) => {}
+                            // A queue-only directory under the new name
+                            // lands here. It used to pass the entry and
+                            // then owe the rename for ever at the
+                            // handoff, where the rename refuses any
+                            // standing directory.
+                            Err(error) => return Err(error),
+                        }
+                        let scan =
+                            self.scan_chat_bindings(name, &Self::binding_tokens(&record), &[])?;
+                        if !scan.matched.is_empty() && options.bindings == RenameBindings::Refuse {
+                            return Err(refused(rename_bindings_refusal(name, new_name, &scan)));
+                        }
+                    }
+                    if !options.keep_bindings
+                        && self.designated_coordinator()?.as_deref() == Some(name)
+                    {
+                        return Err(fail(format!(
+                            "{name} is this registry's designated coordinator, and a \
+                             replace severs the identity that designation names; hand \
+                             the designation over first, or pass --keep-bindings to keep \
+                             it. Nothing changed"
+                        )));
+                    }
+                }
+                write("planned", &empty_notes)?;
+            }
+        }
+        // Every lock drops here, and the side effects below need that:
+        // the interrupt takes the lifecycle lock with a bound, and the
+        // planned journal is what carries the reservation across the
+        // gap. Two concurrent reruns of one operation can both pass a
+        // brief claim before either advances the journal, though the
+        // whole-document reread catches the common case where one has
+        // already moved on; a claim isn't an operation mutex.
+        // Only now, with the profile, model, effort, trust and launch
+        // plan all proved, does anything change (#3137 review).
+        if let (Some(_), None) = (replace, &prior) {
+            let acted = (|| -> Result<()> {
+                if let (Some(options), None) = (replace, &prior) {
+                    // No poll of replace's own stands here. The exit below owns
+                    // the one idle-and-empty-queue proof, bound to the record
+                    // and the pane, and the slot preflight runs in its
+                    // before-exit hook under the lifecycle lock; a weaker poll
+                    // beside it read a lane idle with prompts still queued,
+                    // preflighted a clean tree, and then let the exit wait
+                    // through the queue that dirtied it (#3137 review).
+                    if options.pending == ReplacePending::Cancel {
+                        for (id, at) in &replace_waiting {
+                            let outcome = self.cancel_message(
+                                name,
+                                id,
+                                "queued for the task this replace ended",
+                            )?;
+                            cancelled.borrow_mut().push(json!({
+                                "message_id": id, "queued_at_ms": at,
+                                "outcome": outcome["outcome"].clone(),
+                            }));
+                        }
+                    }
+                    if options.force {
+                        stop_background = true;
+                        discard_queued_input = true;
+                        if !replace_idle {
+                            let report = self.interrupt_turn_discarding(
+                                name,
+                                Duration::from_secs(30),
+                                wait_idle,
+                                &agent::SystemRuntime::default(),
+                            )?;
+                            if report["interrupted"] != true {
+                                // The queue policy already ran, deliberately:
+                                // cancelling after an interrupt would let the
+                                // dispatcher deliver an old prompt into the
+                                // turn the interrupt just ended.
+                                return Err(fail(format!(
+                                "--force didn't interrupt {name}: {}; the session wasn't exited{}",
+                                report["detail"]
+                                    .as_str()
+                                    .unwrap_or("no running turn was visible"),
+                                if cancelled.borrow().is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        ", though {} queued prompt(s) for the old task were already cancelled",
+                                        cancelled.borrow().len()
+                                    )
+                                }
+                            )));
+                            }
+                            *forced.borrow_mut() = Some(report);
+                            interrupted_this_run = true;
+                            when_idle = true;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = acted {
+                // A refusal before anything is exited leaves no journal
+                // fencing bare revive, exactly as it didn't before the
+                // claim wrote one; the error already names the prompts
+                // the queue policy cancelled.
+                let _ = fs::remove_file(&journal_path);
+                return Err(error);
+            }
+            // The journal now records what the queue policy and the
+            // interrupt actually did. Without this a crash keeps a
+            // planned journal whose rerun skips the whole block and
+            // reports no cancelled prompt. A failure here keeps it.
+            write("planned", &empty_notes)?;
+        }
         // The pending policy, applied to whatever queue a poll finds.
         // The brief itself isn't the old task's, and a prompt already
         // cancelled and recorded isn't judged twice.
@@ -7332,8 +8217,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         };
         // The slot preflight, at the exit's final proof or, for a
-        // harness already dead, right after its queue is judged.
-        let preflight_slot = || -> Result<()> {
+        // harness already dead, right after its queue is judged. A
+        // pure pass answers whether this operation's own recycle
+        // journal stands, and recovers nothing; the locked pass is
+        // the one that settles it.
+        let preflighted = std::cell::Cell::new(false);
+        let own_recycle = std::cell::Cell::new(false);
+        let preflight_slot = |pure: bool| -> Result<bool> {
+            if pure && preflighted.get() {
+                return Ok(own_recycle.get());
+            }
             if let Some(options) =
                 replace.filter(|o| !o.keep_checkout && record.slot.is_some() && recycled.is_none())
             {
@@ -7342,8 +8235,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // the error names the prompts the queue policy already
                 // cancelled, arrivals during the wait included, rather
                 // than leaving them unrecorded (#3137 review).
-                let (_, judged) = self
-                    .recycle_slot(&record, options, true, plan.as_ref(), false)
+                let (answer, judged) = self
+                    .recycle_slot(&record, options, true, plan.as_ref(), false, pure)
                     .map_err(|error| {
                         let cancelled = cancelled.borrow();
                         let named: Vec<&str> = cancelled
@@ -7360,13 +8253,213 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             ))
                         }
                     })?;
-                if plan.is_none() {
-                    // A recognized finish can only stand under a plan,
-                    // so a first preflight always judges one.
+                if judged.is_some() {
+                    // A recognized finish can only stand under a plan
+                    // and judges none, so the recorded plan stands;
+                    // every real preflight replaces it with what it
+                    // just judged, since a checkout that moved
+                    // cleanly during the wait leaves the cached plan
+                    // naming a head the slot no longer holds.
                     *slot_plan.borrow_mut() = judged;
                 }
+                preflighted.set(true);
+                own_recycle.set(answer["own_recycle_journal"] == true);
+                return Ok(own_recycle.get());
             }
+            Ok(false)
+        };
+        // The locked pass always runs, cached pure preflight or
+        // not. The cache only keeps a re-wait from judging the slot
+        // purely again and again; it proves nothing about the tree
+        // by the time the final proof stands, because the lane
+        // plainly worked through that wait and could have dirtied
+        // its slot, moved a checkout or gained a journal there.
+        // Skipping the recheck on a cache hit left every one of
+        // those to surface at the real recycle, after the harness
+        // had already exited. The cached plan still travels in, so
+        // this is the pinned preflight rather than a first one.
+        let locked_slot = || -> Result<()> {
+            // Strangers first, ahead of the preflight that's allowed
+            // to recover this operation's own recycle. The exit holds
+            // only this lane's lifecycle lock and can't take binding
+            // or the new name's lock inside it without reversing the
+            // order, so for the new name this is a snapshot: what
+            // excludes a compliant claimant is the standing planned
+            // journal its own claim reads. No revive journal should
+            // stand at a final proof either, since the revive hasn't
+            // started, and a severing lane's marker is its own.
+            let named = |error: AgentError| {
+                let cancelled = cancelled.borrow();
+                let named: Vec<&str> = cancelled
+                    .iter()
+                    .filter_map(|row| row["message_id"].as_str())
+                    .collect();
+                if named.is_empty() {
+                    error
+                } else {
+                    fail(format!(
+                        "{error}; these prompts for the old task were already cancelled \
+                         and won't be typed: {}",
+                        named.join(", ")
+                    ))
+                }
+            };
+            let names: Vec<&str> = claim_names.iter().map(String::as_str).collect();
+            self.refuse_stranger_journals(claim_what, &names, Some(&journal_path), None, None)
+                .map_err(named)?;
+            if !severing {
+                self.refuse_departure_pin(claim_what, name, &record.token)
+                    .map_err(named)?;
+            }
+            // A debt that appeared during the wait refuses here,
+            // while nothing has been typed. Settling one takes
+            // binding before lifecycle, so the exit's own lock is
+            // no place to amend it; the entry already settled every
+            // debt that stood then.
+            if pending_revive.is_none() {
+                self.refuse_standing_revive_debt(name)?;
+            }
+            let _ = preflight_slot(false)?;
             Ok(())
+        };
+
+        // The pure judgement and the preparation, without the lifecycle
+        // lock. Today's checks aren't all reads, so this variant
+        // cancels no arrivals, clears no draft with keys and extends no
+        // exit notes: the screen checks run against throwaway notes,
+        // and a draft the locked pass may clear, like a queue the
+        // `Cancel` policy would empty, answers "the locked pass will
+        // settle this" rather than refusing an attempt the real checks
+        // would pass. The slot plan the first success caches travels
+        // into that locked pass, so it isn't judged as a first
+        // preflight twice. The common refusals — a dirty slot, a draft
+        // nobody may clear — therefore cost nobody their span.
+        let prepare_attempt =
+            || -> Result<bool> {
+                let Some(options) = replace.filter(|_| severing) else {
+                    return Ok(true);
+                };
+                let waiting = self
+                    .replace_waiting(&record, brief_id.as_deref())
+                    .map_err(|e| {
+                        fail(format!(
+                            "{name}'s queue is unreadable ({e}); nothing was exited"
+                        ))
+                    })?;
+                // The slot first, while a refusal still leaves the span
+                // where it stands, and purely: this pass holds no
+                // lifecycle lock and has prepared nothing, so it mustn't
+                // finish a recycle it might still refuse over a screen.
+                let own_recycle_journal = preflight_slot(true)?;
+                let dead = self.revive_liveness(&record) == ProcessLiveness::Dead;
+                let (mut draft, mut pane_unreadable, mut screen_refusal) = (false, false, false);
+                if !dead {
+                    match self.client.read(&pane, "visible", Some(200)) {
+                        Err(_) => pane_unreadable = true,
+                        Ok(screen) => {
+                            draft = crate::agent_watch::editor_draft(&record.harness, &screen)
+                                .1
+                                .is_some();
+                            let mut thrown = Vec::new();
+                            screen_refusal = check_queued_ui_input(
+                                name,
+                                &record.harness,
+                                &screen,
+                                discard_queued_input,
+                                &mut thrown,
+                            )
+                            .is_err()
+                                || check_background_panel(
+                                    name,
+                                    &record.harness,
+                                    &screen,
+                                    stop_background,
+                                    &mut thrown,
+                                )
+                                .is_err();
+                        }
+                    }
+                }
+                match judge_exit(ExitFacts {
+                    queue_unreadable: false,
+                    pane_unreadable,
+                    waiting: waiting.len(),
+                    pending: Some(options.pending),
+                    draft,
+                    may_clear_draft: interrupted_this_run,
+                    own_recycle_journal,
+                    slot_or_screen_refusal: screen_refusal,
+                }) {
+                    ExitJudgement::WaitAgain => Ok(false),
+                    ExitJudgement::Refuse => {
+                        Err(if !waiting.is_empty() {
+                            self.pending_refusal(name, &waiting)
+                        } else {
+                            fail(format!(
+                        "'{name}' can't exit yet ({}); nothing was exited and no reports moved",
+                        if pane_unreadable { "its pane is unreadable" }
+                        else if draft { "it has an unsubmitted composer draft" }
+                        else { "its screen shows queued input or background items" }
+                    ))
+                        })
+                    }
+                    ExitJudgement::Prepare | ExitJudgement::LockedPassWillSettle => {
+                        let preparation = self.prepare_departure(
+                            name,
+                            &record.token,
+                            unix_seconds(),
+                            Some(&journal_path),
+                            pending_revive.as_ref().map(|_| name),
+                        )?;
+                        // One account across every attempt: a re-wait
+                        // prepares again under a new nonce, and the
+                        // reports the earlier attempts moved stay in
+                        // what a timeout names.
+                        let mut standing = departure.borrow_mut();
+                        match standing.as_mut() {
+                            Some(attempt) => attempt.absorb_attempt(preparation)?,
+                            None => {
+                                *standing = Some(DepartureAttempt::from_preparation(
+                                    name,
+                                    preparation,
+                                    Some(journal_path.clone()),
+                                )?);
+                            }
+                        }
+                        Ok(true)
+                    }
+                }
+            };
+        let preparation = ExitPreparation {
+            before_lock: &prepare_attempt,
+            locked_proof_failed: &|| {
+                // Under the departing lifecycle lock, as a cancel does.
+                // The attempt's moved reports stay recorded for the
+                // timeout, and the next attempt prepares afresh.
+                if let Some(attempt) = departure.borrow().as_ref() {
+                    self.remove_own_departure_under_lifecycle(&attempt.nonce)?;
+                }
+                Ok(())
+            },
+            final_proof: &|| {
+                if let Some(attempt) = departure.borrow().as_ref() {
+                    if !self.departure_stands(&attempt.nonce, &attempt.token)? {
+                        return Err(fail(format!(
+                            "the departure marker for {name} was cancelled during preparation; \
+                             nothing was exited, and a rerun prepares again ({})",
+                            attempt.moved_words()
+                        )));
+                    }
+                }
+                Ok(())
+            },
+            timeout_note: &|| {
+                departure
+                    .borrow()
+                    .as_ref()
+                    .map(|attempt| attempt.moved_words())
+                    .unwrap_or_else(|| "no reports moved".to_owned())
+            },
         };
         if !record.extra.contains_key("harness_switch") {
             let mut notes = ExitNotes {
@@ -7397,15 +8490,38 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         // already passed. Nothing is typed yet, so a
                         // dirty tree refuses with the session still
                         // running, though a forced lane has of course
-                        // already lost its turn and its queue.
-                        preflight_slot()?;
+                        // already lost its turn and its queue. This is
+                        // the locked pass, so it's also the one that
+                        // recovers this operation's own interrupted
+                        // recycle, which the pure judgement before
+                        // preparation only reported.
+                        locked_slot()?;
                         typing.set(true);
                         write("exiting", n)
                     },
+                    severing.then_some(&preparation),
                 );
                 if let Err(error) = exited {
                     if !typing.get() && prior.is_none() {
                         let _ = fs::remove_file(&journal_path);
+                    }
+                    if let Some(attempt) = departure.borrow().as_ref() {
+                        if typing.get() {
+                            // A refusal after `/exit` — a background or
+                            // local-work dialog, a shell that never proves
+                            // bare — keeps the marker for the rerun the
+                            // standing journal already forces, with the
+                            // moved reports named.
+                            return Err(fail(format!("{error}; {}", attempt.moved_words())));
+                        }
+                        // A clean refusal before anything was typed
+                        // removes only its own nonce, which doesn't
+                        // un-move a single report, so the error says
+                        // what preparation already did.
+                        if let Ok(_lock) = self.lock(name) {
+                            let _ = self.remove_own_departure_under_lifecycle(&attempt.nonce);
+                        }
+                        return Err(super::with_departure_note(error, attempt.note()));
                     }
                     return Err(error);
                 }
@@ -7432,7 +8548,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             waiting.len()
                         )));
                     }
-                    preflight_slot()
+                    // Purely, for the same reason the exit loop's
+                    // judgement is pure: nothing is prepared yet and
+                    // no lifecycle lock stands, so an interrupted
+                    // recycle of this operation's own is reported
+                    // here and settled under the lock below.
+                    let _ = preflight_slot(true)?;
+                    Ok(())
                 })();
                 if let Err(error) = judged {
                     if prior.is_none() {
@@ -7440,11 +8562,59 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     }
                     return Err(error);
                 }
+                // A harness that's already dead prepares after its queue
+                // policy and slot preflight, in its own branch. One that
+                // died during the wait took the loop above instead.
+                if severing && departure.borrow().is_none() {
+                    let preparation = self.prepare_departure(
+                        name,
+                        &record.token,
+                        unix_seconds(),
+                        Some(&journal_path),
+                        pending_revive.as_ref().map(|_| name),
+                    )?;
+                    *departure.borrow_mut() = Some(DepartureAttempt::from_preparation(
+                        name,
+                        preparation,
+                        Some(journal_path.clone()),
+                    )?);
+                }
+                // The locked pass, after preparation: this is where
+                // an interrupted recycle of this operation's own
+                // recovers, under the lifecycle lock the exit loop's
+                // final proof holds for a live harness. A refusal
+                // here is a clean one before anything was typed, so
+                // it removes only this attempt's nonce and names the
+                // reports preparation already moved.
+                {
+                    let _lifecycle = self.lock(name)?;
+                    if let Err(error) = locked_slot() {
+                        if prior.is_none() {
+                            let _ = fs::remove_file(&journal_path);
+                        }
+                        if let Some(attempt) = departure.borrow().as_ref() {
+                            let _ = self.remove_own_departure_under_lifecycle(&attempt.nonce);
+                            return Err(super::with_departure_note(error, attempt.note()));
+                        }
+                        return Err(error);
+                    }
+                }
                 write("exited", &notes)?;
                 exit_notes = Some(json!({
                     "discarded_queued_input": notes.discarded_queued_input,
                     "stopped_background_items": notes.stopped_background_items,
                 }));
+            } else {
+                // A dead switch got no locked pass at all, which left it
+                // the one fresh path that never rechecked a stranger, a
+                // departure, or a debt after its claim.
+                let _lifecycle = self.lock_exact(name)?;
+                if let Err(error) = locked_slot() {
+                    if prior.is_none() {
+                        let _ = fs::remove_file(&journal_path);
+                    }
+                    return Err(error);
+                }
             }
             if let Some(id) = if record.anchors_with_harness_identity() {
                 record.harness_anchor().cloned()
@@ -7461,7 +8631,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if !options.keep_checkout && record.slot.is_some() && recycled.is_none() {
                     let plan = slot_plan.borrow().clone();
                     let (done, _) =
-                        self.recycle_slot(&record, options, false, plan.as_ref(), false)?;
+                        self.recycle_slot(&record, options, false, plan.as_ref(), false, false)?;
                     // Durable before anything else can crash: a rerun
                     // must never recycle the new row again, and a
                     // journal this run can't update stops it here
@@ -7490,14 +8660,114 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     )?;
                 }
             }
-            self.save(&target)?;
+            // This operation's own restart journal stands over the
+            // lane, with its departure marker beside it when the
+            // replace severs, so the owner writes the target it
+            // judged.
+            self.save_as_owner(&target)?;
         } else if !handoff_pending {
             // A rerun whose crash fell between the exit and the queue:
             // the same deterministic id queues nothing twice.
             if let (Some(prompt), Some(id)) = (&first_prompt, &brief_id) {
-                let _ = self.queue_identified(name, prompt, None, None, Some(id));
+                let _ = self.queue_identified_kind(
+                    name,
+                    prompt,
+                    None,
+                    None,
+                    Some(id),
+                    agent::SendKind::Brief,
+                );
             }
         }
+        // The reruns need opposite answers rather than one sentence. A
+        // handoff journal stands after the new token minted, so its
+        // rerun clears the old token's markers or finds them gone and
+        // prepares nobody. A ready revive journal's phase is certain
+        // only under the revive's locks, so the loop decides resume
+        // there; here the attempt is restored from the journal, or
+        // prepared when a crash fell before any marker stood.
+        let revive_departure = if !severing {
+            None
+        } else if handoff_pending {
+            // The whole token set the new generation replaced, from
+            // the journal's own old record where it stands: a severed
+            // candidate kept no former tokens to read them from, and
+            // a marker for an older token is stranded either way.
+            let old_token = prior
+                .as_ref()
+                .and_then(|doc| doc["replace"]["departure"]["old_token"].as_str())
+                .unwrap_or(&record.token)
+                .to_owned();
+            let mut tokens = BTreeSet::from([old_token]);
+            if let Some(old) = prior.as_ref().and_then(|doc| {
+                serde_json::from_value::<AgentRecord>(doc["old_record"].clone()).ok()
+            }) {
+                tokens.insert(old.token.clone());
+                tokens.extend(old.former_tokens());
+            }
+            let _lifecycle = self.lock(name)?;
+            let _cap = self.cap_leaf_lock()?;
+            super::coordination::clear_departures_for_tokens(&self.registry, &tokens)?;
+            None
+        } else {
+            if departure.borrow().is_none() {
+                let recorded = prior.as_ref().and_then(|doc| {
+                    DepartureAttempt::from_journal(
+                        name,
+                        &doc["replace"]["departure"],
+                        Some(journal_path.clone()),
+                    )
+                });
+                match recorded {
+                    Some(attempt) if self.departure_stands(&attempt.nonce, &attempt.token)? => {
+                        *departure.borrow_mut() = Some(attempt);
+                    }
+                    _ => {
+                        // No active record mid-publication and a published
+                        // candidate both prepare nobody; the revive entry
+                        // proves that under its locks, and preparing a
+                        // lane with no live record would refuse here.
+                        let active = self.read_record(name).ok();
+                        let journal = journals(&self.registry)?
+                            .into_iter()
+                            .find(|j| j.name == name);
+                        let shape = journal.as_ref().map(|j| match &active {
+                            Some(r) if r.token == j.old_token => JournalActive::OldRecord,
+                            Some(_) => JournalActive::Published,
+                            None => JournalActive::NoRecord,
+                        });
+                        if rerun_departure(prior.as_ref().and_then(|d| d["phase"].as_str()), shape)
+                            != RerunDeparture::PrepareNobody
+                            && active.is_some()
+                        {
+                            let preparation = self.prepare_departure(
+                                name,
+                                &record.token,
+                                unix_seconds(),
+                                Some(&journal_path),
+                                journal.as_ref().map(|_| name),
+                            )?;
+                            *departure.borrow_mut() = Some(DepartureAttempt::from_preparation(
+                                name,
+                                preparation,
+                                Some(journal_path.clone()),
+                            )?);
+                        }
+                    }
+                }
+            }
+            departure.borrow().as_ref().map(|attempt| {
+                std::cell::RefCell::new(DepartureAttempt {
+                    name: attempt.name.clone(),
+                    nonce: attempt.nonce.clone(),
+                    token: attempt.token.clone(),
+                    restart_journal: attempt.restart_journal.clone(),
+                    moved: attempt.moved.clone(),
+                    warnings: attempt.warnings.clone(),
+                    unreadable: attempt.unreadable.clone(),
+                })
+            })
+        };
         if handoff_pending {
             // The harness already runs in the pane; only the slot
             // rebind or handoff is owed, so nothing is revived again.
@@ -7516,7 +8786,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "replace-handoff-retried"
             } else { "harness-switch-handoff-retried" }})
         } else {
-            self.revive_with_mode(
+            self.revive_with_mode_departure(
                 name,
                 false,
                 Some(&record.token),
@@ -7525,9 +8795,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 None,
                 true,
+                Some(&journal_path),
+                revive_departure.as_ref(),
             )?
         };
         let new = self.load(name)?;
+        if severing && new.token != record.token {
+            // Success means the new token is minted, owed rename or
+            // brief notwithstanding, since an owed rename is journal
+            // work that isn't done and the marker protects nothing once
+            // the new generation stands. Every token that generation
+            // replaced clears, under the lane's lifecycle lock and the
+            // cap leaf as a cancel does; the debt amendment already
+            // cleared them in the ordinary case, and this is what
+            // covers a debt that couldn't amend.
+            let _lifecycle = self.lock(name)?;
+            let _cap = self.cap_leaf_lock()?;
+            super::coordination::clear_departures_for_tokens(
+                &self.registry,
+                &std::iter::once(record.token.clone())
+                    .chain(record.former_tokens())
+                    .collect(),
+            )?;
+            if let Some(attempt) = revive_departure.as_ref() {
+                result["departure"] = json!({"moved": attempt.borrow().moved_document(),
+                    "warnings": attempt.borrow().warnings,
+                    "unreadable": attempt.borrow().unreadable});
+            }
+        }
         if require_reuse && new.pane_id.as_deref() != Some(&pane) {
             return Err(fail(
                 "switch revive landed in another pane; journal remains",
@@ -7562,7 +8857,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let mut notes = Vec::new();
         if new.slot.is_some() {
-            if let Err(e) = self.rebind_slot(name) {
+            // This operation's handoff journal still reserves the
+            // name, so the public command would refuse the very
+            // rebind the journal owes.
+            if let Err(e) = self.rebind_slot_as_owner(name) {
                 notes.push(format!("slot rebind owed: {e}"));
             }
         }
@@ -7601,7 +8899,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &brief,
                 DrainOptions {
                     ready_timeout: Duration::from_secs(60),
-                    ..DrainOptions::default()
+                    ..DrainOptions::of_kind(agent::SendKind::Brief)
                 },
                 Some(&format!("harness-switch-{}", &fresh[..8.min(fresh.len())])),
                 None,
@@ -7670,7 +8968,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     if live.native_session.is_some()
                         || live.extra.contains_key(NATIVE_SESSION_UNKNOWN)
                     {
-                        self.save(&live)?;
+                        // The handoff journal still pins this name
+                        // for the operation finishing it here.
+                        self.save_as_owner(&live)?;
                     }
                 }
             }
@@ -7684,7 +8984,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let bindings = replace
                     .map(|o| o.bindings)
                     .unwrap_or(RenameBindings::Refuse);
-                match self.rename_with_bindings(name, &new_name, None, bindings, &[]) {
+                // The replace journal reserves both names for this
+                // move. No lock stands here — the capture block
+                // above dropped its own — so the rename takes
+                // binding, the sorted name locks and identity in
+                // the one global order, carries the bindings this
+                // replace chose, and still refuses a revive
+                // journal or a departure, which this operation
+                // doesn't own.
+                match self.rename_with_bindings_for_replace(
+                    name,
+                    &new_name,
+                    None,
+                    bindings,
+                    &[],
+                    &journal_path,
+                ) {
                     Ok(result) => {
                         renamed = Some(result);
                         effective = new_name;
@@ -7708,7 +9023,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // binding scan can still see them.
             let mut live = self.load(&effective)?;
             if live.extra.remove("former_tokens").is_some() {
-                self.save(&live)?;
+                // `effective` may be the journal's new name rather
+                // than the one it started under, and that journal
+                // reserves both for this same operation.
+                self.save_as_owner(&live)?;
                 cleared.push("chat bindings and former tokens");
             }
         }
@@ -7726,7 +9044,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if notes.is_empty() {
             let mut done = self.load(&effective)?;
             done.extra.remove("harness_switch");
-            self.save(&done)?;
+            // Written before the journal goes, so a crash between
+            // the two reruns a handoff with nothing left to clear.
+            self.save_as_owner(&done)?;
             let _ = fs::remove_file(&journal_path);
         }
         let live = self.load(&effective)?;
@@ -7756,7 +9076,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "handoff": replace.is_some_and(|o| o.handoff.is_some()),
                 "pending_cancelled": *cancelled.borrow(),
                 "arrivals_cancelled": arrivals_cancelled,
-                "forced": forced,
+                "forced": *forced.borrow(),
                 "exit": exit_notes,
                 "renamed": renamed,
                 "recycled": recycled,
@@ -7841,9 +9161,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                .is_some_and(|doc| doc["name"] == agent_name && doc["phase"] == "exited")
+                .is_some_and(|doc| {
+                    doc["name"] == agent_name
+                        && doc["phase"] == "exited"
+                        && doc["old_token"].as_str() == Some(journal.old_token.as_str())
+                        && !doc.get("harness_switch").is_some_and(Value::is_object)
+                })
             });
-        let record = match &resuming_revive {
+        let mut record = match &resuming_revive {
             Some(journal) => {
                 let (mut old, _) = stopped_artifact(&self.registry, journal)?;
                 old.lifecycle = "running".to_owned();
@@ -7851,7 +9176,54 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             None => self.load(agent_name)?,
         };
-        self.refuse_switch_journal(&record, "a plain restart")?;
+        // Restart journal (R1 gap 2): planned -> exiting -> exited ->
+        // removed on success, so an interrupted restart is visible and
+        // resumable. `exiting` is written with the captured notes
+        // before `/exit` is typed (#2838), so no interruption during
+        // the exit can lose what it stopped; an older build knows only
+        // `exited` and redoes a live `exiting` exit from its own
+        // capture. Read before the debt settlement, which has to
+        // know exactly which journal this run already owns, and
+        // before the preflight, which a resumed restart whose own
+        // relaunch left a revive journal must pass. This reader is
+        // already narrow — the lane's own name and token, no switch
+        // object, `exiting` or `exited` — and the exact bytes ride
+        // into the settlement, which exempts the path only while
+        // they still stand there. The amendment changes neither
+        // name nor token, so the recorded phase still names this
+        // lane after it.
+        let journal_path = self
+            .registry
+            .join(".restarts")
+            .join(format!("{}.json", record.token));
+        let prior_bytes = fs::read(&journal_path).ok();
+        let prior_journal = prior_bytes
+            .as_ref()
+            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+            .filter(|doc| {
+                doc["name"] == agent_name
+                    && doc["old_token"].as_str() == Some(record.token.as_str())
+                    && !doc.get("harness_switch").is_some_and(Value::is_object)
+                    && matches!(doc["phase"].as_str(), Some("exiting" | "exited"))
+            });
+        let own_prior = prior_journal
+            .as_ref()
+            .and(prior_bytes)
+            .and_then(|bytes| OwnRestartJournal::proved(&journal_path, agent_name, bytes));
+        let prior_phase = prior_journal
+            .as_ref()
+            .and_then(|doc| doc["phase"].as_str().map(str::to_owned));
+        // A debt an earlier revive left settles before anything exits,
+        // and one that won't settle refuses here. Left standing, the
+        // relaunch below would meet the shortcut after `/exit`,
+        // settle the debt and launch nothing over a bare shell. The
+        // record reloads afterwards, since the amendment may have
+        // rejudged the edge this restart is about to plan from.
+        if resuming_revive.is_none()
+            && self.settle_debts_before_exit(agent_name, "the restart", own_prior.as_ref())?
+        {
+            record = self.load(agent_name)?;
+        }
         if record.agentcloud.is_some() {
             return self.restart_cloud(agent_name);
         }
@@ -7920,28 +9292,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        // Restart journal (R1 gap 2): planned -> exiting -> exited ->
-        // removed on success, so an interrupted restart is visible and
-        // resumable. `exiting` is written with the captured notes
-        // before `/exit` is typed (#2838), so no interruption during
-        // the exit can lose what it stopped; an older build knows only
-        // `exited` and redoes a live `exiting` exit from its own
-        // capture. Read before the preflight, which a resumed restart
-        // whose own relaunch left a revive journal must pass.
-        let journal_path = self
-            .registry
-            .join(".restarts")
-            .join(format!("{}.json", record.token));
-        let prior_journal = fs::read(&journal_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-            .filter(|doc| {
-                doc["name"] == agent_name
-                    && matches!(doc["phase"].as_str(), Some("exiting" | "exited"))
-            });
-        let prior_phase = prior_journal
-            .as_ref()
-            .and_then(|doc| doc["phase"].as_str().map(str::to_owned));
         // Preflight BEFORE exit (R1 gap 1): every refusal revive could
         // raise must surface while the harness is still running, so a
         // refused restart changes nothing. The launch plan checks
@@ -8009,27 +9359,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .client
                 .pane_info(&pane)
                 .is_ok_and(|info| info.agent.as_deref() == Some(&record.harness));
-        // A journal naming this agent under an earlier generation's token is left from a
-        // restart that a revive or a new start finished: it can never resume, so it goes.
-        if let Ok(entries) = fs::read_dir(self.registry.join(".restarts")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path == journal_path {
-                    continue;
-                }
-                let stale = fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                    .is_some_and(|doc| {
-                        doc["schema"] == "agentctl-restart/v1"
-                            && doc["name"] == agent_name
-                            && doc["old_token"] != record.token.as_str()
-                    });
-                if stale {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
         // `exited` means the harness is out. `exiting` with it gone
         // means the interruption landed during or just after the exit:
         // resume on the journalled notes either way. `exiting` with it
@@ -8084,19 +9413,115 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             discarded_queued_input: journalled("discarded_queued_input"),
             stopped_background_items: Some(journalled("stopped_background_items")),
         };
-        if alive && !resumed {
-            if recaptured {
-                // The panel in front of this exit is the one it stops,
-                // under this rerun's own flags; the journal on disk
-                // keeps the old list until the new capture replaces it
-                // at `exiting`.
-                notes = ExitNotes {
-                    discarded_queued_input: Vec::new(),
-                    stopped_background_items: Some(Vec::new()),
-                };
-            } else {
+        if recaptured {
+            // The panel in front of this exit is the one it stops,
+            // under this rerun's own flags; the journal on disk keeps
+            // the old list until the new capture replaces it at
+            // `exiting`.
+            notes = ExitNotes {
+                discarded_queued_input: Vec::new(),
+                stopped_background_items: Some(Vec::new()),
+            };
+        }
+        // One fence for the claim, the before-exit recheck, and both
+        // later writes. It reclassifies the file at this generation's
+        // path every time, which is what stops the path exemption
+        // from covering a switch journal that happens to sit there,
+        // and a journal the strict reader can't pin to anyone — an
+        // ordinary planned one for another name — still refuses,
+        // since writing would land over somebody else's journal. A
+        // departure refuses unconditionally, resumed restarts
+        // included: keeping a live lane alive beside a marker would
+        // relaunch a lane whose span already moved, and a marker
+        // beside an exited journal can only come from an older build,
+        // since a stop refuses a standing journal.
+        let fence_journal = || -> Result<()> {
+            let standing = match fs::read(&journal_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(fail(error.to_string())),
+            };
+            let own = standing
+                .as_ref()
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
+                .is_some_and(|doc| {
+                    doc["schema"] == "agentctl-restart/v1"
+                        && doc["name"] == agent_name
+                        && doc["old_token"].as_str() == Some(record.token.as_str())
+                        && !doc.get("harness_switch").is_some_and(Value::is_object)
+                });
+            self.refuse_stranger_journals(
+                "the restart",
+                &[agent_name, record.name.as_str()],
+                own.then_some(journal_path.as_path()),
+                resuming_revive.as_ref().map(|_| agent_name),
+                None,
+            )?;
+            if standing.is_some() && !own {
+                return Err(fail(
+                    "a restart journal at this generation's path isn't this \
+                     restart's ordinary journal; finish that operation first",
+                ));
+            }
+            self.refuse_departure_pin("the restart", agent_name, &record.token)
+        };
+        // The claim, after the preflight and the liveness probe, so a
+        // preflight refusal still changes nothing. The stale sweep
+        // runs inside the lock and takes ordinary journals alone:
+        // today's condition deleted switch and replace journals
+        // outright, since those name `token` rather than `old_token`
+        // and the comparison read as different every time. Sweeping
+        // precedes the stranger check, because a resumed revive may
+        // have no live record for the strict reader to judge staleness
+        // against. An ordinary planned journal pins nobody by design,
+        // so this claim isn't a reservation across the idle wait; the
+        // before-exit hook under the exit's lock is where the fence
+        // binds again.
+        {
+            let _lock = self.lock(agent_name)?;
+            if resuming_revive.is_none() {
+                let current = self.read_record(agent_name)?;
+                if current.token != record.token || current.pane_id != record.pane_id {
+                    return Err(fail(format!(
+                        "'{agent_name}' was replaced since its restart was planned; \
+                         nothing was exited"
+                    )));
+                }
+            }
+            if let Ok(entries) = fs::read_dir(self.registry.join(".restarts")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path == journal_path {
+                        continue;
+                    }
+                    let stale = fs::read(&path)
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .is_some_and(|doc| {
+                            doc["schema"] == "agentctl-restart/v1"
+                                && !doc.get("harness_switch").is_some_and(Value::is_object)
+                                && doc["name"] == agent_name
+                                && doc["old_token"]
+                                    .as_str()
+                                    .is_some_and(|token| token != record.token)
+                        });
+                    if stale {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+            }
+            fence_journal()?;
+            if alive && !resumed && !recaptured {
                 write_journal("planned", &notes)?;
             }
+            if !alive && !resumed {
+                // Already out, with nothing captured: journal it before
+                // the relaunch anyway, so a relaunch that leaves a
+                // revive journal is still this restart's to finish.
+                write_journal("exited", &notes)?;
+            }
+        }
+        if alive && !resumed {
             self.exit_to_shell_stopping(
                 &record,
                 when_idle,
@@ -8106,15 +9531,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 &mut notes,
                 &|_| Ok(()),
-                &|notes| write_journal("exiting", notes),
+                &|notes| {
+                    // A debt that appeared during the idle wait
+                    // refuses under the exit's lock, before the
+                    // journal says `exiting` and before anything is
+                    // typed; amending one takes binding first, so
+                    // this lock is no place to settle it.
+                    fence_journal()?;
+                    if resuming_revive.is_none() {
+                        self.refuse_standing_revive_debt(agent_name)?;
+                    }
+                    write_journal("exiting", notes)
+                },
+                None,
             )?;
-            write_journal("exited", &notes)?;
-        }
-        if !alive && !resumed {
-            // Already out, with nothing captured: journal it before the
-            // relaunch anyway, so a relaunch that leaves a revive
-            // journal is still this restart's to finish on a rerun.
-            write_journal("exited", &notes)?;
+            {
+                let _lock = self.lock(agent_name)?;
+                fence_journal()?;
+                write_journal("exited", &notes)?;
+            }
         }
         let stopped_background_items = notes.stopped_background_items.take().unwrap_or_default();
         // The pane shows its shell before a Muse runtime has ended, and revive refuses a pinned
@@ -8130,6 +9565,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // The harness is proved gone (#2838): promote before
             // relaunch, so a revive journal that relaunch leaves is
             // still this restart's to finish on a rerun.
+            let _lock = self.lock(agent_name)?;
+            fence_journal()?;
             write_journal(
                 "exited",
                 &ExitNotes {
@@ -8143,9 +9580,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // rather than leaving a bare shell behind a raw revive error (#1023).
         let relaunch = || -> Result<Value> {
             if profile_changes.is_some() {
-                self.refresh_profile(agent_name)?;
+                // This restart journalled `exited` before the
+                // relaunch, so its own journal reserves the name
+                // the refresh has to rewrite.
+                self.refresh_profile_as(agent_name, Some(&journal_path))?;
             }
-            self.revive_with_mode(
+            let result = self.revive_with_mode(
                 agent_name,
                 false,
                 Some(&record.token),
@@ -8154,7 +9594,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 planned.as_deref(),
                 false,
-            )
+                Some(&journal_path),
+            )?;
+            if result["action"] == "revive-debt" {
+                return Err(fail(
+                    "a revive debt appeared during the exit and settled instead of \
+                     launching; rerun the restart",
+                ));
+            }
+            Ok(result)
         };
         let result = relaunch().map_err(|error| {
             fail(format!(
@@ -8181,7 +9629,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             DrainOptions {
                 ready_timeout: Duration::from_secs(60),
                 deliver_while_working: true,
-                ..DrainOptions::default()
+                // A drain types what's queued and stamps nothing.
+                ..DrainOptions::of_kind(agent::SendKind::Ordinary)
             },
         );
         let drain_report = match &drained {
@@ -8251,6 +9700,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let slot = if new_record.slot.is_some() {
+            // The public command is right here, unlike the revive
+            // and handoff rebinds: this restart removed its own
+            // journal above and holds no lifecycle lock, so the
+            // command's lock and pin check judge whatever landed
+            // meanwhile.
             match self.rebind_slot(agent_name) {
                 Ok(_) => json!("transferred"),
                 Err(error) => json!({"owed": error.to_string()}),
@@ -8284,7 +9738,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &notice,
                 DrainOptions {
                     ready_timeout: Duration::from_secs(60),
-                    ..DrainOptions::default()
+                    ..DrainOptions::of_kind(agent::SendKind::RestartNotice)
                 },
                 Some(&format!("restart-{}", &session[..8.min(session.len())])),
                 None,
@@ -8404,8 +9858,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         wait_timeout: Duration,
         startup_timeout: Duration,
     ) -> Result<Value> {
-        let (nodes, _, registry) = self.control_view()?;
-        let team = crate::subagents::control::descendants(&nodes, &registry, caller);
+        let (nodes, designated, registry) = self.control_view()?;
+        let team = crate::subagents::control::descendants(
+            &nodes,
+            &registry,
+            designated.as_deref(),
+            caller,
+        );
         let mut rows = Vec::new();
         for name in &team {
             let record = match self.load(name) {
@@ -8476,6 +9935,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             false,
             None,
             false,
+            None,
         )
     }
 
@@ -8491,9 +9951,43 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         abandon_candidate: bool,
         recorded_only: bool,
         planned: Option<&str>,
-        // The switch or replace that wrote the standing restart journal
-        // may revive through it; a bare revive may not (#3137).
+        // Whether the debt shortcut is fenced out, which only a
+        // switch or replace does: a plain restart owns a journal too
+        // and still needs the shortcut to report a settled debt.
         own_journal: bool,
+        // Exactly the restart journal the caller owns, if any.
+        own_restart: Option<&Path>,
+    ) -> Result<Value> {
+        self.revive_with_mode_departure(
+            agent_name,
+            dry_run,
+            expected_token,
+            startup_timeout,
+            abandon_candidate,
+            recorded_only,
+            planned,
+            own_journal,
+            own_restart,
+            None,
+        )
+    }
+
+    /// [`Self::revive_with_mode`] for a severing replace, whose departure
+    /// nonce, restart journal and evicted-token transaction one bounded
+    /// loop owns together.
+    #[allow(clippy::too_many_arguments)]
+    fn revive_with_mode_departure(
+        &self,
+        agent_name: &str,
+        dry_run: bool,
+        expected_token: Option<&str>,
+        startup_timeout: Duration,
+        abandon_candidate: bool,
+        recorded_only: bool,
+        planned: Option<&str>,
+        own_journal: bool,
+        own_restart: Option<&Path>,
+        departure: Option<&std::cell::RefCell<DepartureAttempt>>,
     ) -> Result<Value> {
         let mut result = self.revive_once(
             agent_name,
@@ -8504,6 +9998,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             recorded_only,
             planned,
             own_journal,
+            own_restart,
+            departure,
         )?;
         if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
             match self.carry_over_queue(agent_name, Path::new(archive)) {
@@ -8524,7 +10020,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                             DrainOptions {
                                 ready_timeout: Duration::from_secs(60),
                                 deliver_while_working: true,
-                                ..DrainOptions::default()
+                                // A drain types what's queued and stamps nothing.
+                                ..DrainOptions::of_kind(agent::SendKind::Ordinary)
                             },
                         ) {
                             Ok(queue) => {
@@ -8584,7 +10081,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         planned: Option<&str>,
-        own_journal: bool,
+        own_restart: Option<&Path>,
     ) -> Result<()> {
         if let Some(refusal) = headless_refusal(&record.harness) {
             return Err(fail(refusal));
@@ -8609,9 +10106,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.name
             )));
         }
-        if !own_journal {
-            self.refuse_switch_journal(record, "a bare revive")?;
-        }
+        // Every journal this revive doesn't own, in one strict
+        // reading: a rename journal pins the exact bytes it's about
+        // to rejudge, and a switch, replace, or ordinary restart
+        // journal in any phase belongs to the route that wrote it.
+        // The archived branch would otherwise rename the directory
+        // back before meeting anything that said so. A departure
+        // isn't fenced, deliberately: bringing a lane back
+        // supersedes its departure, and the rejudgement clears its
+        // current and former tokens under the lock.
+        self.refuse_stranger_journals("revive", &[&record.name], own_restart, None, None)?;
         if record.reasoning_effort.is_none() {
             return Err(fail(format!(
                 "no reasoning effort declared for headless agent {:?}: record one with \
@@ -8732,12 +10236,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: &AgentRecord,
         directory: &Path,
         planned: Option<&str>,
-        own_journal: bool,
+        own_restart: Option<&Path>,
     ) -> super::headless::WrapperState {
         use super::headless::WrapperState;
         match Self::judged_wrapper_state(record, directory) {
             WrapperState::Dead => {
-                match self.preflight_headless_revive(record, planned, own_journal) {
+                match self.preflight_headless_revive(record, planned, own_restart) {
                     Ok(()) => WrapperState::Dead,
                     Err(error) => WrapperState::Blocked(error.to_string()),
                 }
@@ -8776,7 +10280,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         expected_token: Option<&str>,
         abandon_candidate: bool,
         planned: Option<&str>,
-        own_journal: bool,
+        own_restart: Option<&Path>,
         // The lifecycle lock an archived revive already holds across
         // its judgement and rename, when it holds one. A live revive
         // passes `None` and takes the lock at its own judgement.
@@ -8815,7 +10319,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
             return Ok(
-                match self.headless_revive_state(&record, &directory, planned, own_journal) {
+                match self.headless_revive_state(&record, &directory, planned, own_restart) {
                     WrapperState::Alive(answer) => {
                         // The reason stays word for word the pane skip's:
                         // restore's resume proof and the watch pass match
@@ -8874,7 +10378,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if record.lifecycle != "running" {
             return Err(fail("record lifecycle is not running"));
         }
-        match self.headless_revive_state(&record, &directory, planned, own_journal) {
+        // The pane journal question again under the lock, since one
+        // could have landed while it was waited for, and the stranger
+        // fence beside it: the preflight only runs for a dead wrapper,
+        // so an alive or blocked one would otherwise skip both.
+        if let Some(reason) = self.pane_journal_block(agent_name)? {
+            return Err(fail(reason));
+        }
+        self.refuse_stranger_journals("revive", &[agent_name], own_restart, None, None)?;
+        match self.headless_revive_state(&record, &directory, planned, own_restart) {
             WrapperState::Dead => {}
             WrapperState::Alive(answer) => {
                 return Err(fail(format!(
@@ -8888,6 +10400,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let token = record.token.clone();
         let slot = record.slot.clone();
+        // A live headless record drops its finished stamp and has its
+        // edge rejudged as explicit writes under this same lifecycle
+        // lock, before `launch_wrapper` consumes the record. There's
+        // no journal here to owe a debt to.
+        let mut record = record;
+        let carried = self.rejudge_revive_edge_under_lifecycle(&mut record)?;
+        // Every pin this revive doesn't own was fenced above, under
+        // this lock: a pane journal blocks it, the strict fence
+        // refuses a rename journal and every restart journal that
+        // isn't exactly this operation's, and the rejudgement cleared
+        // the lane's departure markers, which a revive deliberately
+        // supersedes.
+        // What can still stand is a journal this revive is meant to
+        // finish through — its own switch or replace, or an
+        // ordinary restart that journalled `exited` before asking
+        // for the relaunch — so the guarded save would refuse the
+        // very work the journal exists to resume.
+        self.save_as_owner(&record)?;
         let launched = self.launch_wrapper(agent_name, lock)?;
         let record = self.read_record(agent_name)?;
         if record.token != token || !record.is_headless() {
@@ -8898,6 +10428,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let mut result = self.status_record(&record)?;
         result["revived"] = json!(true);
+        result["carried_edge"] = carried;
         result["wrapper_launched_pid"] = json!(launched);
         // No archive rides along, so the queue carry above stays out of
         // it: the queue is where the new wrapper already drains it.
@@ -8915,6 +10446,85 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(result)
     }
 
+    /// The cheap revive refusals, in one place so the round and
+    /// the recorded-only gate can't drift: an invalid timeout or
+    /// token wins over anything the registry then says.
+    fn revive_entry_guards(
+        &self,
+        agent_name: &str,
+        expected_token: Option<&str>,
+        startup_timeout: Duration,
+    ) -> Result<()> {
+        name(agent_name)?;
+        if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
+            return Err(fail("startup timeout must be between 0 and 300 seconds"));
+        }
+        if expected_token.is_some_and(|value| !expected_token_valid(value)) {
+            return Err(fail("expected-token is invalid"));
+        }
+        agent::validate_private_directory(&self.registry, "agent registry", false)
+    }
+
+    /// A recorded-only revive's refusal, judged with nothing held
+    /// and nothing written.
+    ///
+    /// This used to stand inside the round, before that round's own
+    /// locks, and the debt shortcut and the evicted-token
+    /// transaction the loop grew in front of it quietly took the
+    /// promise away: a session-less lane met its refusal only after
+    /// the transaction had created the binding and designation
+    /// locks, and one with a standing debt met no refusal at all,
+    /// since the shortcut amended the debt and answered success.
+    /// Lock files are writes here, and a missing lock file isn't a
+    /// free lock, so the answer isn't an existing-only lock; it's
+    /// judging first, which is the shape the replace claim already
+    /// uses. The gate can only refuse, so the race it opens is
+    /// benign both ways — a session bound a moment later costs a
+    /// repeat, and a lane that loses its session after passing
+    /// still meets the refusals under the lifecycle and identity
+    /// locks, which stay exactly where they were. What no ordering
+    /// can promise is "exactly as found" against a concurrent
+    /// writer; the contract is that a lane session-less when the
+    /// command starts isn't touched.
+    ///
+    /// A headless lane passes, since its wrapper session is the
+    /// recorded conversation and that branch refuses an unusable
+    /// one itself. A journal judges by its stopped artifact rather
+    /// than the live record, because mid-publication there is no
+    /// live record and the artifact is what holds the session.
+    fn refuse_recorded_only_discovery(&self, agent_name: &str) -> Result<()> {
+        if self
+            .read_record(agent_name)
+            .is_ok_and(|record| record.is_headless())
+        {
+            return Ok(());
+        }
+        let pending = journals(&self.registry)?
+            .into_iter()
+            .find(|journal| journal.name == agent_name);
+        let has_recorded = match &pending {
+            Some(journal) => stopped_artifact(&self.registry, journal)
+                .is_ok_and(|(old, _)| has_recorded_conversation(&old)),
+            None => self
+                .read_record(agent_name)
+                .is_ok_and(|record| has_recorded_conversation(&record)),
+        };
+        if has_recorded {
+            Ok(())
+        } else {
+            Err(fail(
+                "no recorded native session; recorded-only revive refuses discovery",
+            ))
+        }
+    }
+
+    /// One bounded loop owns the nonce, the journal and the
+    /// evicted-token transaction together, since the transaction runs
+    /// before the locks the second nonce check stands under. The
+    /// internal entry takes the round's form as an explicit input and
+    /// answers resume, abandoned or finished through an internal
+    /// marker rather than recursing itself; a dry run answers before
+    /// any of it, since a dry run takes no locks.
     #[allow(clippy::too_many_arguments)]
     fn revive_once(
         &self,
@@ -8926,15 +10536,219 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         recorded_only: bool,
         planned: Option<&str>,
         own_journal: bool,
+        own_restart: Option<&Path>,
+        departure: Option<&std::cell::RefCell<DepartureAttempt>>,
     ) -> Result<Value> {
+        if dry_run {
+            return self.revive_round(
+                agent_name,
+                true,
+                expected_token,
+                startup_timeout,
+                abandon_candidate,
+                recorded_only,
+                planned,
+                own_journal,
+                own_restart,
+                &RoundAttempt::default(),
+            );
+        }
         name(agent_name)?;
-        if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
-            return Err(fail("startup timeout must be between 0 and 300 seconds"));
+        // Before the debt shortcut and before every round, so a
+        // session-less lane meets its refusal with the registry
+        // exactly as found, lock files included. The entry guards
+        // ride along only here, since an ordinary revive's debt
+        // rerun already answers before them and shouldn't change.
+        if recorded_only {
+            self.revive_entry_guards(agent_name, expected_token, startup_timeout)?;
+            self.refuse_recorded_only_discovery(agent_name)?;
         }
-        if expected_token.is_some_and(|value| !expected_token_valid(value)) {
-            return Err(fail("expected-token is invalid"));
+        // The debt shortcut comes before the rounds too, not only
+        // inside the entry: a rerun carrying the old expected token
+        // is the very rerun the journal's error asked for, and the
+        // evicted transaction would refuse that token before the
+        // entry ever saw the debt. A replace's own journal fences it
+        // out, as it does inside.
+        if !own_journal {
+            if let Some(settled) =
+                self.revive_debt_shortcut_beside(agent_name, false, own_restart)?
+            {
+                return Ok(settled);
+            }
         }
-        agent::validate_private_directory(&self.registry, "agent registry", false)?;
+        let mut rounds = RoundLoop::new(
+            if departure.is_some() {
+                RoundForm::Ordinary
+            } else {
+                RoundForm::Plain
+            },
+            abandon_candidate,
+        );
+        loop {
+            // A mismatch or an abandoned candidate doesn't walk back
+            // into the transaction with a record that changed
+            // meanwhile.
+            if recorded_only {
+                self.refuse_recorded_only_discovery(agent_name)?;
+            }
+            let mut attempt = RoundAttempt {
+                form: Some(rounds.form),
+                ..Default::default()
+            };
+            match rounds.form {
+                RoundForm::Plain => {
+                    // A journal's phase is certain only under the locks,
+                    // so a plain revive judges there first. A standing
+                    // journal abandons or finishes under the entry's own
+                    // locks; no journal drops them, runs the transaction
+                    // with nothing held, and the entry retakes them to
+                    // compare pins.
+                    let journal = {
+                        let _lifecycle = self.lock(agent_name)?;
+                        let _identity = self.identity_lock()?;
+                        self.revive_journal_standing(&[agent_name])?
+                    };
+                    attempt.judged_no_journal = !journal;
+                    if !journal {
+                        attempt.pins =
+                            self.evicted_transaction_if_minting(agent_name, expected_token)?;
+                    }
+                }
+                RoundForm::Ordinary | RoundForm::Resume => {
+                    let cell = departure.expect("a replace round carries its departure");
+                    {
+                        let mut state = cell.borrow_mut();
+                        let standing = self.departure_stands(&state.nonce, &state.token)?;
+                        if !standing || rounds.form == RoundForm::Resume {
+                            // Each round checks or re-prepares with nothing
+                            // held. A resume round rewrites the restart
+                            // journal with the new nonce and old token in
+                            // the round rather than on success, since a
+                            // crash between the marker write and the
+                            // rewrite leaves a journal naming a nonce that
+                            // won't stand again, and the rerun's first
+                            // round is what repairs it.
+                            state.reprepare(self)?;
+                        }
+                        attempt.departure = Some((state.nonce.clone(), state.token.clone()));
+                    }
+                    if rounds.form.runs_evicted_transaction() {
+                        attempt.pins =
+                            self.evicted_transaction_if_minting(agent_name, expected_token)?;
+                    }
+                }
+            }
+            let value = self.revive_round(
+                agent_name,
+                false,
+                expected_token,
+                startup_timeout,
+                rounds.abandon_candidate,
+                recorded_only,
+                planned,
+                own_journal,
+                own_restart,
+                &attempt,
+            )?;
+            let outcome = match value["__revive_round"].as_str() {
+                Some("resume") => RoundOutcome::Resume,
+                Some("abandoned") => RoundOutcome::Abandoned(value["evidence"].clone()),
+                Some("mismatch") => RoundOutcome::Mismatch(
+                    value["reason"]
+                        .as_str()
+                        .unwrap_or("the round's pins changed")
+                        .to_owned(),
+                ),
+                Some("unjudged") => RoundOutcome::Unjudged(
+                    value["reason"]
+                        .as_str()
+                        .unwrap_or("no transaction judged this record")
+                        .to_owned(),
+                ),
+                _ => RoundOutcome::Finished(value),
+            };
+            match rounds.advance(outcome) {
+                NextRound::Run(_) => continue,
+                NextRound::Done(result) => return Ok(result),
+                NextRound::Exhausted { reason, abandoned } => {
+                    // A stale expected token refused inside the entry
+                    // rather than spending rounds, so exhausting them
+                    // always names a repeat, with the abandoned evidence
+                    // when the last round abandoned and no final result
+                    // stands to carry it.
+                    return Err(fail(format!(
+                        "the revive of {agent_name:?} didn't settle in three rounds ({reason}){}; \
+                         rerun `agentctl revive {agent_name}`",
+                        abandoned
+                            .map(|e| format!("; the candidate it abandoned: {e}"))
+                            .unwrap_or_default()
+                    )));
+                }
+            }
+        }
+    }
+
+    /// The evicted-token transaction, only for a revive that will call
+    /// `succeed`: a live interactive record, whatever lifecycle it
+    /// stands in, since the entry below mints from any of them that
+    /// passes its preflight. A pending journal resume never comes
+    /// here, since its candidate already truncated the tokens, and
+    /// the transaction itself only pins when a journal stands.
+    fn evicted_transaction_if_minting(
+        &self,
+        agent_name: &str,
+        expected_token: Option<&str>,
+    ) -> Result<Option<super::coordination::EvictedTokenPins>> {
+        let Ok(record) = self.read_record(agent_name) else {
+            return Ok(None);
+        };
+        if record.is_headless() {
+            return Ok(None);
+        }
+        if expected_token.is_some_and(|value| !token_matches(value, &record.token)) {
+            return Err(fail("agent was replaced before revive"));
+        }
+        self.revive_evicted_token_transaction(agent_name, expected_token)
+    }
+
+    /// The internal revive entry: the real pane revive, with the
+    /// headless branch staying where it is. It takes the locks itself
+    /// and compares the judged pins and nonce under them; the guards a
+    /// replace loop would hand it are the lifecycle and identity locks
+    /// it takes here, because the exit's guards dropped with the exit.
+    #[allow(clippy::too_many_arguments)]
+    fn revive_round(
+        &self,
+        agent_name: &str,
+        dry_run: bool,
+        expected_token: Option<&str>,
+        startup_timeout: Duration,
+        abandon_candidate: bool,
+        recorded_only: bool,
+        planned: Option<&str>,
+        own_journal: bool,
+        own_restart: Option<&Path>,
+        round: &RoundAttempt,
+    ) -> Result<Value> {
+        self.revive_entry_guards(agent_name, expected_token, startup_timeout)?;
+        // The recorded-only refusal is the one thing ahead of the
+        // debt: settling a session-less lane's debt and answering
+        // success is the opposite of leaving it exactly as found.
+        if recorded_only {
+            self.refuse_recorded_only_discovery(agent_name)?;
+        }
+        // A standing debt settles before anything else judges the lane:
+        // the journal's error told the operator to rerun with the old
+        // token, and the harness is alive by then, so the expected-token
+        // and liveness checks would refuse the very rerun that was
+        // asked for. A standing journal still wins inside the shortcut.
+        if !own_journal {
+            if let Some(settled) =
+                self.revive_debt_shortcut_beside(agent_name, dry_run, own_restart)?
+            {
+                return Ok(settled);
+            }
+        }
         // A headless lane branches before the journal and proof
         // machinery (#3328), so the CLI, `revive --all`, an archived
         // revive, restore and the watch pass all judge a wrapper the
@@ -8953,27 +10767,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 expected_token,
                 abandon_candidate,
                 planned,
-                own_journal,
+                own_restart,
                 None,
             );
         }
         let pending = journals(&self.registry)?
             .into_iter()
             .find(|journal| journal.name == agent_name);
-        if recorded_only {
-            let has_recorded = match &pending {
-                Some(journal) => stopped_artifact(&self.registry, journal)
-                    .is_ok_and(|(old, _)| has_recorded_conversation(&old)),
-                None => self
-                    .read_record(agent_name)
-                    .is_ok_and(|record| has_recorded_conversation(&record)),
-            };
-            if !has_recorded {
-                return Err(fail(
-                    "no recorded native session; recorded-only revive refuses discovery",
-                ));
-            }
-        }
         if dry_run {
             if let Some(journal) = pending {
                 if expected_token.is_some_and(|value| !token_matches(value, &journal.old_token)) {
@@ -8981,6 +10781,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 let (mut old, stopped) = stopped_artifact(&self.registry, &journal)?;
                 old.lifecycle = "running".to_owned();
+                // A plan that promises a launch asks the same fence the
+                // real revive binds under its locks, as a snapshot.
+                if let Err(error) = self.refuse_stranger_journals(
+                    "revive",
+                    &[agent_name],
+                    own_restart,
+                    Some(agent_name),
+                    None,
+                ) {
+                    let mut plan =
+                        self.revive_plan_document(&old, "blocked", &error.to_string(), None);
+                    plan["transaction_phase"] = json!(journal.phase);
+                    return Ok(plan);
+                }
                 if let Some(check) = self.abandonable(&journal)? {
                     // Abandonment leaves the old record untouched (#1603
                     // agentctl-orphaned-harness), so its explicit fresh
@@ -9068,6 +10882,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 return Ok(plan);
             }
+            if let Err(error) =
+                self.refuse_stranger_journals("revive", &[agent_name], own_restart, None, None)
+            {
+                return Ok(self.revive_plan_document(&record, "blocked", &error.to_string(), None));
+            }
             return Ok(
                 match self.preflight_revive(&record, startup_timeout, planned) {
                     Ok((launch, _proof)) => {
@@ -9095,10 +10914,61 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let _name = self.lock(agent_name)?;
         let _identity = self.identity_lock()?;
+        // The nonce's second check, under this revive's own locks: the
+        // harness wait, slot recycle and `queue_first` held no lifecycle
+        // lock, and a cancel there could let a delegate land a report
+        // under the old generation.
+        if let Some((nonce, token)) = &round.departure {
+            if !self.departure_stands(nonce, token)? {
+                return Ok(json!({"__revive_round": "mismatch",
+                    "reason": "the departure marker was cancelled between the exit and the revive"}));
+            }
+        }
         let pending = journals(&self.registry)?
             .into_iter()
             .find(|journal| journal.name == agent_name);
+        if pending.is_some() && round.judged_no_journal {
+            // A journal appeared in the transaction gap, so a plain
+            // revive restarts its whole judgement.
+            return Ok(json!({"__revive_round": "mismatch",
+                "reason": "a revive journal appeared during the evicted-token transaction"}));
+        }
+        if pending.is_some() && !abandon_candidate {
+            // The pending branch fenced nothing at all, so a bare
+            // revive finished or abandoned a switch's, replace's, or
+            // restart's revive journal and left the owning operation
+            // to discover a lane it didn't relaunch. This revive owns
+            // its revive journal and exactly the restart journal its
+            // caller named. A departure stays deliberate here too: a
+            // severing replace owns its marker and checked the nonce
+            // above, and a bare revive supersedes one, with the debt
+            // amendment clearing the old set. An explicit
+            // `--abandon-candidate` is the one exception, since it's
+            // the only way past an unproven candidate and the owning
+            // routes pass no such flag: abandoning launches nothing,
+            // and the minting round after it fences the stranger
+            // again, so the operator reruns the owning route.
+            self.refuse_stranger_journals(
+                "revive",
+                &[agent_name],
+                own_restart,
+                Some(agent_name),
+                None,
+            )?;
+        }
         if let Some(mut journal) = pending {
+            // Only under the locks is the phase certain. An active old
+            // record beside a ready journal returns to the loop in its
+            // resume form; no active record mid-publication finishes
+            // without preparing anybody, and a published candidate
+            // still owes its cleanup and debt, so both fall through.
+            if round.form == Some(RoundForm::Ordinary)
+                && self
+                    .read_record(agent_name)
+                    .is_ok_and(|r| r.token == journal.old_token)
+            {
+                return Ok(json!({"__revive_round": "resume"}));
+            }
             if expected_token.is_some_and(|value| !token_matches(value, &journal.old_token)) {
                 return Err(fail("agent was replaced before revive"));
             }
@@ -9169,22 +11039,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 _ => None,
             };
             let Some(abandoned) = abandoned else {
-                return self.finish_revive(&mut journal, &old);
+                let mut result = self.finish_revive(&mut journal, &old)?;
+                // Every guard drops before the amendment, which comes
+                // back in global order. Holding lifecycle while waiting
+                // for designation would deadlock against an org write
+                // queued behind this revive.
+                drop((pane, queue, _identity, _name));
+                self.amend_after_finish(agent_name, &mut result, own_restart);
+                return Ok(result);
             };
-            // The attempt is out of the way: revive again from the start, under fresh locks.
+            // The attempt is out of the way. The outcome carries the
+            // abandoned evidence back to the loop, which clears
+            // `abandon_candidate` and restarts the whole judgement
+            // rather than only rerunning the transaction.
             drop((pane, queue, _identity, _name));
-            let mut result = self.revive_once(
-                agent_name,
-                false,
-                expected_token,
-                startup_timeout,
-                false,
-                recorded_only,
-                planned,
-                own_journal,
-            )?;
-            result["abandoned_candidate"] = abandoned;
-            return Ok(result);
+            return Ok(json!({"__revive_round": "abandoned", "evidence": abandoned}));
         }
         if abandon_candidate {
             return Err(fail(format!(
@@ -9195,14 +11064,41 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if expected_token.is_some_and(|value| !token_matches(value, &record.token)) {
             return Err(fail("agent was replaced before revive"));
         }
+        // A minting round compares pins, always. The transaction
+        // hands them back whether or not anything evicted, so no
+        // pins here means this record wasn't the one it judged — it
+        // appeared in the gap, or a resume round's journal went
+        // away under it. Nothing mints on a judgement made about
+        // somebody else either way, but no pins isn't a mismatch:
+        // the loop judges the record ordinarily in this same round
+        // rather than repeating a resume form that could only meet
+        // the same missing pins again.
+        match &round.pins {
+            Some(pins) if Self::evicted_pins_stand(&record, pins) => {}
+            Some(_) => {
+                return Ok(json!({"__revive_round": "mismatch",
+                    "reason": "the record changed after the evicted-token transaction judged it"}));
+            }
+            None => {
+                return Ok(json!({"__revive_round": "unjudged",
+                    "reason": "no evicted-token transaction judged this record, so this \
+                               round won't mint from it"}));
+            }
+        }
         if recorded_only && !has_recorded_conversation(&record) {
             return Err(fail(
                 "no recorded native session; recorded-only revive refuses discovery",
             ));
         }
-        if !own_journal {
-            self.refuse_switch_journal(&record, "a bare revive")?;
-        }
+        // Every journal this mint doesn't own, under lifecycle and
+        // identity. The loose switch reader this replaces let an
+        // ordinary exiting journal, a same-harness handoff owing slot
+        // and rename work, a malformed document, and a second journal
+        // beside the first all through. A departure isn't fenced:
+        // the candidate carries a new token and the debt amendment
+        // clears the old set, which is what bringing a lane back
+        // means.
+        self.refuse_stranger_journals("revive", &[agent_name], own_restart, None, None)?;
         let (plan, proof) = self.preflight_revive(&record, startup_timeout, planned)?;
         let pinned = self.pinned_agent_directory(agent_name)?;
         let original = self.record_bytes(&pinned)?;
@@ -9215,6 +11111,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if snapshot != record {
             return Err(fail("revive source record changed during preflight"));
         }
+        // The fresh candidate carries its rejudged edge, so the check
+        // runs before the journal exists, in a brief cap-leaf scope
+        // taken before the queue and pane locks rather than under them.
+        // The finished stamp drops with it; the park rides raw.
+        let carrier = self.rejudged_revive_carrier(&record)?;
         let _queue = self.queue_locks(agent_name)?;
         let _pane = self.pane_lock(&proof.pane_id)?;
         if self.record_bytes(&pinned)? != original
@@ -9340,6 +11241,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             candidate.reasoning_effort = refreshed.reasoning_effort.clone();
             candidate.environment_names = refreshed.environment_names.clone();
         }
+        // `succeed` copied the old edges back on, so the carrier the
+        // cap-leaf scope judged lands after it: a pure field copy, with
+        // no lock taken under the queue and pane locks.
+        super::coordination::apply_carried_revive_edge(&mut candidate, &carrier);
         candidate
             .extra
             .insert("revived_from".to_owned(), json!(record.token));
@@ -9378,7 +11283,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 );
             }
         }
-        self.save(&candidate)?;
+        // The candidate sits in this operation's staged directory,
+        // and a switch or restart journal may already reserve the
+        // name when this revive is its relaunch. Every later
+        // candidate write below stands under the revive journal
+        // itself, so they all take the owner form for the same
+        // reason; none of them touches another lane's record.
+        self.save_as_owner(&candidate)?;
         checkpoint("candidate-prepared")?;
         let mut journal = Journal {
             unknown: Default::default(),
@@ -9418,7 +11329,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     launch_failure_class(&error.to_string())
                 )
             });
-            self.save(&candidate)?;
+            self.save_as_owner(&candidate)?;
             return Err(fail(format!("revive launch of {agent_name:?} is incomplete; staged artifacts and journal retained; inspect the candidate before rerunning `agentctl revive {agent_name}`")));
         }
         checkpoint("launched")?;
@@ -9440,7 +11351,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         journal.phase = "ready".to_owned();
         self.write_revive_journal(Some(&before), &mut journal)?;
         checkpoint("ready")?;
-        self.finish_revive(&mut journal, &record)
+        let mut result = self.finish_revive(&mut journal, &record)?;
+        drop((_pane, _queue, _identity, _name));
+        self.amend_after_finish(agent_name, &mut result, own_restart);
+        Ok(result)
     }
 
     /// Carry the archived queue into the new generation (#1413): pending items move with
@@ -9921,7 +11835,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     device: staged.device,
                     inode: staged.inode,
                 });
-                self.save(&candidate)?;
+                self.save_as_owner(&candidate)?;
                 staged_bytes = artifact_bytes(&staged, "agent.json")?;
             }
             // A candidate interrupted before it anchored, whose harness
@@ -9940,7 +11854,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         device: staged.device,
                         inode: staged.inode,
                     });
-                    self.save(&candidate)?;
+                    self.save_as_owner(&candidate)?;
                     staged_bytes = artifact_bytes(&staged, "agent.json")?;
                     self.verify_candidate(&candidate, old, &journal.proof)
                         .map_err(|_| error)?;
@@ -9964,7 +11878,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     device: staged.device,
                     inode: staged.inode,
                 });
-                self.save(&candidate)?;
+                self.save_as_owner(&candidate)?;
                 staged_bytes = artifact_bytes(&staged, "agent.json")?;
             }
             if journal.ready_record_sha256.is_none() {
@@ -10165,6 +12079,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         {
             return Err(fail("revive journal changed before cleanup completion"));
         }
+        // The debt is the last step before the journal unlinks. A ready
+        // journal pins its candidate by digest, ready journals from an
+        // older build included, so the edge and designation amendment
+        // can't happen inside it; a crash between this write and the
+        // unlink yields to the journal, and the rerun writes the same
+        // debt again.
+        self.owe_revive_debt(journal, old)?;
+        checkpoint("revive-debt")?;
         let file_name = CString::new(format!("{}.json", journal.old_token))
             .map_err(|_| fail("invalid revive journal name"))?;
         if unsafe { libc::unlinkat(root.file.as_raw_fd(), file_name.as_ptr(), 0) } != 0 {
@@ -10202,7 +12124,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 current,
                 "reuse",
             );
-            self.save(&candidate)?;
+            // The journal is gone by now, but a restart journal
+            // that asked for this revive still reserves the name
+            // until its own handoff finishes.
+            self.save_as_owner(&candidate)?;
         }
         let mut result = self.status_record(&candidate)?;
         result["revived"] = json!(true);
@@ -10217,7 +12142,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // restore-slot-rebind): a refusal is reported owed, never raised, so
         // the revive still succeeds. Non-slot revives gain no key.
         if candidate.slot.is_some() {
-            result["slot_owner"] = match self.rebind_slot(&journal.name) {
+            // The caller holds the lifecycle and identity locks,
+            // and the ranked lifecycle lock isn't reentrant, so
+            // the public command would wait on itself here. A
+            // restart journal that asked for this revive may also
+            // still reserve the name.
+            result["slot_owner"] = match self.rebind_slot_as_owner(&journal.name) {
                 Ok(_) => json!("transferred"),
                 Err(error) => json!({"owed": error.to_string()}),
             };
@@ -10231,20 +12161,46 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
         }
         let mut generations = BTreeMap::new();
+        let mut unreadable = Vec::new();
         if self.registry.exists() {
             agent::validate_private_directory(&self.registry, "agent registry", false)?;
             for name in self.registered_names()? {
-                if let Some(record) = self.read_record_for_scan(&name)? {
-                    generations.insert(name, record.token);
+                // One corrupt record doesn't lose the whole run, and
+                // it doesn't lose its debt either: the debt rows below
+                // keep it standing with the finding named, and this
+                // lane gets its own blocked row beside them.
+                match self.read_record_for_scan(&name) {
+                    Ok(Some(record)) => {
+                        generations.insert(name, record.token);
+                    }
+                    Ok(None) => {}
+                    Err(error) => unreadable.push(json!({"name": name, "action": "blocked",
+                        "reason": format!("the record couldn't be read: {error}")})),
                 }
             }
         }
         for journal in journals(&self.registry)? {
             generations.insert(journal.name, journal.old_token);
         }
-        let mut agents = Vec::new();
+        unreadable.retain(|row| {
+            row["name"]
+                .as_str()
+                .is_none_or(|name| !generations.contains_key(name))
+        });
+        // Debts run before the name plans, keyed by published token and
+        // independently of any dry plan's error: an archived or renamed
+        // record becomes a blocked row rather than a plan carrying a
+        // debt, and reviving the current name first could mint a second
+        // journal beside the old debt. A standing journal still wins
+        // inside the amendment, and a dry run reports every debt
+        // without touching it.
+        let mut agents = self.settle_revive_debts(dry_run)?;
+        agents.extend(unreadable);
         let mut revived = 0;
-        let mut blocked = 0;
+        let mut blocked = agents
+            .iter()
+            .filter(|row| row["action"] == "blocked")
+            .count();
         for (name, expected) in generations {
             let outcome = (|| -> Result<Value> {
                 let plan = self.revive(&name, true, Some(&expected), startup_timeout)?;
@@ -10604,16 +12560,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// agentctl-restart-profile-refresh). Refused while the harness still runs (restart it
     /// with `--refresh-profile`) or while a revive is unfinished.
     pub fn refresh_profile(&self, agent_name: &str) -> Result<Value> {
+        self.refresh_profile_as(agent_name, None)
+    }
+
+    /// [`Self::refresh_profile`], with `own_restart` naming exactly
+    /// the journal the one caller owns over the lane: a
+    /// restart refreshes between journalling `exited` and asking
+    /// for its relaunch, while the named command owns nothing and
+    /// stays guarded, so a restart or departure standing over a
+    /// lane refuses it by name.
+    fn refresh_profile_as(&self, agent_name: &str, own_restart: Option<&Path>) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
-        if journals(&self.registry)?
-            .iter()
-            .any(|journal| journal.name == agent_name)
-        {
-            return Err(fail(format!(
-                "agent '{agent_name}' has an interrupted revive; run `agentctl revive {agent_name}` to finish it first"
-            )));
-        }
+        self.refuse_stranger_journals(
+            "the profile refresh",
+            &[agent_name],
+            own_restart,
+            None,
+            None,
+        )?;
         let record = self.load(agent_name)?;
+        self.refuse_departure_pin("the profile refresh", agent_name, &record.token)?;
         if self.revive_liveness(&record) == ProcessLiveness::Alive {
             return Err(fail(format!(
                 "agent '{agent_name}' still runs its harness; use `agentctl restart {agent_name} --refresh-profile`"
@@ -10626,7 +12592,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // launched and for read-only drift.
         refuse_session_disagreement(&record, "refresh")?;
         let (refreshed, changed) = self.refreshed_from_profile(&record)?;
-        self.save(&refreshed)?;
+        if own_restart.is_some() {
+            self.save_as_owner(&refreshed)?;
+        } else {
+            self.save(&refreshed)?;
+        }
         Ok(json!({
             "name": agent_name,
             "profile": refreshed.profile,
@@ -11172,8 +13142,1030 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             FRESH_REVIVE.to_owned(),
             json!({"schema": FRESH_REVIVE_SCHEMA, "session": session, "reason": reason}),
         );
+        // Guarded on purpose: the check above names only a revive
+        // journal, and a fresh mark isn't worth breaking the exact
+        // bytes a rename, a restart, or a departure pinned. Restore
+        // turns that refusal into the lane's own row.
         self.save(&record)?;
         Ok(session)
+    }
+}
+
+/// What one round judged before the internal revive entry took its
+/// locks. A dry run carries none of it.
+#[derive(Default)]
+struct RoundAttempt {
+    form: Option<RoundForm>,
+    pins: Option<super::coordination::EvictedTokenPins>,
+    judged_no_journal: bool,
+    departure: Option<(String, String)>,
+}
+
+/// A severing replace's departure, across its exit attempts and its
+/// revive rounds. The nonce changes when a round re-prepares, which is
+/// why the moved reports stay keyed by the nonce that moved them: a
+/// timeout has to name every attempt's reports with each nonce kept
+/// straight.
+struct DepartureAttempt {
+    name: String,
+    nonce: String,
+    token: String,
+    restart_journal: Option<PathBuf>,
+    moved: Vec<(String, Vec<Value>)>,
+    warnings: Vec<String>,
+    unreadable: Vec<String>,
+}
+
+impl DepartureAttempt {
+    fn from_preparation(
+        name: &str,
+        preparation: super::coordination::DeparturePreparation,
+        restart_journal: Option<PathBuf>,
+    ) -> Result<Self> {
+        let nonce = preparation.nonce.clone().ok_or_else(|| {
+            fail("a live departure preparation wrote no marker; refusing to continue unmarked")
+        })?;
+        let mut attempt = Self {
+            name: name.to_owned(),
+            nonce: nonce.clone(),
+            token: preparation.token.clone(),
+            restart_journal,
+            moved: Vec::new(),
+            warnings: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        attempt.absorb(preparation);
+        Ok(attempt)
+    }
+
+    /// Fold one more exit attempt into the account the earlier
+    /// ones left. Each attempt used to replace the whole record,
+    /// so a timeout could only ever name the last attempt's
+    /// reports, however many attempts before it had already moved
+    /// a span that stays moved.
+    fn absorb_attempt(
+        &mut self,
+        preparation: super::coordination::DeparturePreparation,
+    ) -> Result<()> {
+        if preparation.nonce.is_none() {
+            return Err(fail(
+                "a live departure preparation wrote no marker; refusing to continue unmarked",
+            ));
+        }
+        self.absorb(preparation);
+        Ok(())
+    }
+
+    fn absorb(&mut self, preparation: super::coordination::DeparturePreparation) {
+        if let Some(nonce) = preparation.nonce {
+            self.nonce = nonce;
+        }
+        self.token = preparation.token;
+        // The same warning judged again on every re-wait isn't a
+        // new fact, and repeating it would bury the attempts.
+        for warning in preparation.warnings {
+            if !self.warnings.contains(&warning) {
+                self.warnings.push(warning);
+            }
+        }
+        for name in preparation.unreadable {
+            if !self.unreadable.contains(&name) {
+                self.unreadable.push(name);
+            }
+        }
+        self.moved.push((
+            self.nonce.clone(),
+            preparation
+                .reports
+                .iter()
+                .map(|r| json!({"name": r.name, "destination": r.destination}))
+                .collect(),
+        ));
+    }
+
+    /// Prepare again with nothing held, then patch the restart journal
+    /// in place. Rebuilding that journal through the write closure
+    /// would lose the recycle this run finished, so the nonce and old
+    /// token land the way every other mid-operation fact does.
+    fn reprepare<A: ManagedApi + ?Sized>(&mut self, manager: &ManagedAgents<'_, A>) -> Result<()> {
+        // An attempt exists only inside its own replace's revive
+        // loop, which resumes whatever revive journal stands under
+        // the name while a bare revive stays fenced behind the
+        // switch journal. The restart side stays exact, since the
+        // attempt carries its journal's path.
+        let preparation = manager.prepare_departure(
+            &self.name,
+            &self.token,
+            unix_seconds(),
+            self.restart_journal.as_deref(),
+            Some(&self.name),
+        )?;
+        self.absorb(preparation);
+        self.record_in_journal()
+    }
+
+    /// The whole account, for both journal write sites, so they
+    /// can't drift apart and a rerun can restore it.
+    fn journal_document(&self) -> Value {
+        json!({
+            "nonce": self.nonce, "old_token": self.token,
+            "moved": self.moved_document(), "warnings": self.warnings,
+            "unreadable": self.unreadable,
+        })
+    }
+
+    /// An attempt a journal recorded. Missing keys read as empty, so
+    /// a journal an earlier build wrote still resumes.
+    fn from_journal(name: &str, document: &Value, journal: Option<PathBuf>) -> Option<Self> {
+        let strings = |key: &str| {
+            document[key]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Self {
+            name: name.to_owned(),
+            nonce: document["nonce"].as_str()?.to_owned(),
+            token: document["old_token"].as_str()?.to_owned(),
+            restart_journal: journal,
+            moved: document["moved"]
+                .as_array()
+                .map(|attempts| {
+                    attempts
+                        .iter()
+                        .filter_map(|attempt| {
+                            Some((
+                                attempt["nonce"].as_str()?.to_owned(),
+                                attempt["reports"].as_array().cloned().unwrap_or_default(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            warnings: strings("warnings"),
+            unreadable: strings("unreadable"),
+        })
+    }
+
+    fn record_in_journal(&self) -> Result<()> {
+        let Some(path) = &self.restart_journal else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        let document = self.journal_document();
+        ManagedAgents::<HerdrClient>::record_in_replace_journal(
+            path,
+            "the departure marker",
+            |doc| {
+                doc["replace"]["departure"] = document;
+            },
+        )
+    }
+
+    fn moved_document(&self) -> Value {
+        json!(self
+            .moved
+            .iter()
+            .map(|(nonce, reports)| json!({"nonce": nonce, "reports": reports}))
+            .collect::<Vec<_>>())
+    }
+
+    /// What preparation already did, when it did anything worth
+    /// naming. `None` keeps an ordinary refusal's exact wording.
+    fn note(&self) -> Option<String> {
+        let named: Vec<String> = self
+            .moved
+            .iter()
+            .filter(|(_, reports)| !reports.is_empty())
+            .map(|(nonce, reports)| {
+                format!(
+                    "{} moved {}",
+                    nonce,
+                    reports
+                        .iter()
+                        .filter_map(|r| r["name"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+            .collect();
+        let mut parts = Vec::new();
+        if !named.is_empty() {
+            parts.push(format!(
+                "reports already moved, by attempt: {}",
+                named.join("; ")
+            ));
+        }
+        if !self.unreadable.is_empty() {
+            parts.push(format!("it couldn't judge {}", self.unreadable.join(", ")));
+        }
+        parts.extend(self.warnings.iter().cloned());
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
+
+    fn moved_words(&self) -> String {
+        self.note().unwrap_or_else(|| "no reports moved".to_owned())
+    }
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// The live record answering to `token`, current or former, found
+    /// by token so a renamed lane's debt amends under its current name
+    /// and keeps its designation rewrite, beside every record the
+    /// scan could read and every one it couldn't.
+    ///
+    /// The unreadable names aren't an error to propagate and they
+    /// aren't absence either. When nobody readable answers, one of
+    /// them might be the very record that does, former tokens
+    /// included, so that scan proves no absence. A readable record
+    /// in hand is a different case: the caller judges whether the
+    /// amendment actually depends on anything an unreadable record
+    /// could be, rather than letting one corrupt neighbour block
+    /// every debt in the registry.
+    fn record_answering_to(
+        &self,
+        token: &str,
+    ) -> Result<(Option<AgentRecord>, Vec<AgentRecord>, Vec<String>)> {
+        let mut found = None;
+        let mut readable = Vec::new();
+        let mut unreadable = Vec::new();
+        for name in self.registered_names()? {
+            let record = match self.read_record_for_scan(&name) {
+                Ok(record) => record,
+                Err(error) => {
+                    unreadable.push(format!("{name:?}: {error}"));
+                    continue;
+                }
+            };
+            if let Some(record) = record {
+                if token_place(&record, token).is_some() {
+                    if found.is_some() {
+                        return Err(fail(format!(
+                            "two live records answer to the published token {token}; refusing \
+                             to amend a revive debt onto either of them"
+                        )));
+                    }
+                    found = Some(record.clone());
+                }
+                readable.push(record);
+            }
+        }
+        Ok((found, readable, unreadable))
+    }
+
+    /// Why an unreadable record still blocks this debt, when it
+    /// does: it could be a record the carried-edge judgement
+    /// depends on, and its identity can't be excluded.
+    ///
+    /// The judgement reads the record's local manager, that
+    /// manager's own chain — a cycle or an ancestor's authority
+    /// can turn on any of it — and the designated coordinator.
+    /// Edges resolve by token, so a renamed manager whose record
+    /// won't decode doesn't announce itself by the name the edge
+    /// carries; an unresolved local edge or designation beside
+    /// any unreadable record therefore still refuses, and says
+    /// which one it couldn't exclude. A parked, free or foreign
+    /// lane depends on none of it, and a chain that resolves whole
+    /// among readable records leaves a corrupt neighbour as a
+    /// named warning, exactly as the snapshot already treats it.
+    /// Reports below the lane can't change its own edge either: a
+    /// cycle has to come back through the ancestor chain above.
+    fn debt_dependency_blocker(
+        &self,
+        record: &AgentRecord,
+        readable: &[AgentRecord],
+    ) -> Option<String> {
+        if record.parked().is_some() {
+            return None;
+        }
+        let registry = self.registry_text();
+        let local = |edge: &super::control::Edge| Path::new(&edge.registry) == Path::new(&registry);
+        record.edge(super::control::MANAGED_BY).filter(&local)?;
+        if let Ok(Some((designation, None))) =
+            super::control::designated_record_from(&self.registry, readable)
+        {
+            return Some(format!(
+                "the designated coordinator {:?} doesn't resolve among the readable \
+                 records, so an unreadable one might be it",
+                designation.name
+            ));
+        }
+        let mut seen = BTreeSet::from([record.name.clone()]);
+        let mut current = record.clone();
+        while let Some(edge) = current.edge(super::control::MANAGED_BY).filter(&local) {
+            let answering: Vec<&AgentRecord> = readable
+                .iter()
+                .filter(|other| other.answers_to(&edge.token))
+                .collect();
+            let Some(manager) = answering.first() else {
+                return Some(format!(
+                    "the recorded manager {:?} of {:?} doesn't resolve among the readable \
+                     records, and edges resolve by token, so an unreadable one might be \
+                     that manager or an ancestor of it",
+                    edge.agent, current.name
+                ));
+            };
+            if answering.len() > 1 || !seen.insert(manager.name.clone()) {
+                // An ambiguous token authorizes nobody and a cycle
+                // is already closed among readable records, so
+                // neither outcome can turn on a corrupt neighbour.
+                break;
+            }
+            current = (*manager).clone();
+        }
+        None
+    }
+
+    /// Every debt `agent_name` owes, oldest first: the ones its live
+    /// record answers to, current or former, beside any a journal
+    /// recorded under this name whose record has since gone.
+    ///
+    /// All of them, never the first. A second revive before the
+    /// first debt amended leaves a designation-only old debt beside
+    /// the current generation's, and taking whichever sorted first
+    /// could amend the old one and leave the live edge unrejudged
+    /// with nothing in the result saying a debt still stood.
+    fn debts_for_lane(&self, agent_name: &str) -> Result<Vec<ReviveDebt>> {
+        let live = self.read_record(agent_name).ok();
+        Ok(revive_debts(&self.registry)?
+            .into_iter()
+            .filter(|debt| {
+                debt.name == agent_name
+                    || live
+                        .as_ref()
+                        .is_some_and(|record| token_place(record, &debt.published_token).is_some())
+            })
+            .collect())
+    }
+
+    /// Whether a debt outcome leaves the debt standing.
+    fn debt_kept(outcome: &Value) -> bool {
+        matches!(
+            outcome["outcome"].as_str(),
+            Some("journal-standing" | "unreadable-record" | "moved" | "blocked")
+        )
+    }
+
+    /// Amend every debt in `debts`, oldest first, answering one row
+    /// per debt. A refusal on one doesn't strand the rest, and it
+    /// doesn't vanish either: it stands in its own row, since the
+    /// marker is already durable and a rerun is the remedy.
+    fn amend_revive_debts(
+        &self,
+        debts: &[ReviveDebt],
+        own_restart: Option<&OwnRestartJournal>,
+    ) -> Vec<Value> {
+        debts
+            .iter()
+            .map(|debt| match self.amend_revive_debt(debt, own_restart) {
+                Ok(outcome) => outcome,
+                Err(error) => json!({"debt": debt.document(), "outcome": "blocked",
+                    "reason": error.to_string(),
+                    "finding": format!(
+                        "the revive debt for {} couldn't amend ({error}), so it stands; \
+                         rerun `agentctl revive {}` once that clears",
+                        debt.name, debt.name)}),
+            })
+            .collect()
+    }
+
+    fn unreadable_debt(debt: &ReviveDebt, unreadable: &[String], why: &str) -> Value {
+        json!({"debt": debt.document(), "outcome": "unreadable-record",
+            "unreadable": unreadable,
+            "finding": format!(
+                "a registered record couldn't be read ({}), and {why}, so the debt \
+                 stands unamended; make the record readable and rerun `agentctl \
+                 revive {}`",
+                unreadable.join("; "), debt.name)})
+    }
+
+    fn revive_journal_standing(&self, names: &[&str]) -> Result<bool> {
+        Ok(journals(&self.registry)?
+            .iter()
+            .any(|journal| names.contains(&journal.name.as_str())))
+    }
+
+    /// Amend one debt, with nothing held on entry.
+    ///
+    /// The amendment takes binding first and looks the token up under
+    /// it, because rename holds chat-binding through completion, so no
+    /// rename can move the record between that lookup and the lifecycle
+    /// lock. From there it comes back in the one global order —
+    /// binding, designation, the lane's lifecycle, identity, then the
+    /// cap leaf — and rechecks that the debt still stands, no journal
+    /// has appeared, and the published token is still the record's
+    /// current or former token. Waiting for designation while holding
+    /// lifecycle would deadlock against an org write queued behind the
+    /// revive, which is why the caller drops every guard first.
+    ///
+    /// Both endings remove the debt: a designation still naming the old
+    /// set gets rewritten, while one that moved away or already names
+    /// the current token is a proved no-op, and a crash between the
+    /// write and the removal repeats as that no-op. That judgement
+    /// lives in `amend_revive_under_cap`, beside the designation it
+    /// reads.
+    fn amend_revive_debt(
+        &self,
+        debt: &ReviveDebt,
+        own_restart: Option<&OwnRestartJournal>,
+    ) -> Result<Value> {
+        // Binding stands for the whole amendment, the no-record
+        // ending included. That ending used to decide nobody
+        // answered under binding alone while an archived revive took
+        // no binding lock at all, so the rename back could land the
+        // record between the scan and the removal. The archived
+        // rename takes binding now, which is what makes this scan a
+        // proof rather than a sample.
+        let _binding = chat_binding_lock(&self.registry)?;
+        // Every journal kind, not the revive one alone: the
+        // no-live-record ending below drops the debt, and an archived
+        // lane beside a restart journal would lose it silently. The
+        // one exemption is exactly the restart journal the caller
+        // proved its own, and only while its proved bytes still
+        // stand at that path: excluding it here without the
+        // no-record guard below would reopen that loss, including
+        // it makes the debt a restart, switch or replace just owed
+        // refuse its own completion for ever, and exempting a path
+        // whose journal has since moved on would let this amendment
+        // save beside bytes nobody judged.
+        let own_path = own_restart.and_then(OwnRestartJournal::standing_path);
+        if self
+            .pending_journal_names_beside(own_path)?
+            .contains(&debt.name)
+        {
+            return Ok(
+                json!({"debt": debt.document(), "outcome": "journal-standing",
+                "detail": "a standing journal wins, so the debt stands for it"}),
+            );
+        }
+        if read_revive_debt(&self.registry, &debt.published_token)?.is_none() {
+            return Ok(json!({"debt": debt.document(), "outcome": "gone"}));
+        }
+        let (found, _, unreadable) = self.record_answering_to(&debt.published_token)?;
+        if found.is_none() && !unreadable.is_empty() {
+            return Ok(Self::unreadable_debt(
+                debt,
+                &unreadable,
+                "it might be the one answering to the token this revive published, \
+                 which no readable record answers to",
+            ));
+        }
+        let Some(found) = found else {
+            if own_path.is_some() && self.pending_journal_names()?.contains(&debt.name) {
+                return Ok(
+                    json!({"debt": debt.document(), "outcome": "journal-standing",
+                    "detail": "a standing journal wins, so the debt stands for it"}),
+                );
+            }
+            // Only a debt with no live record drops without an
+            // amendment, and only when the scan read every record
+            // there was. The finding is named rather than swallowed.
+            remove_revive_debt(&self.registry, &debt.published_token)?;
+            return Ok(json!({"debt": debt.document(), "outcome": "no-live-record",
+                "finding": format!(
+                    "no live record answers to the token {}'s revive published, so its debt \
+                     dropped without an amendment; `agentctl org audit` names whatever the \
+                     old generation stranded", debt.name)}));
+        };
+        let _designation = self.designation_lock()?;
+        let _lifecycle = self.lock(&found.name)?;
+        let _identity = self.identity_lock()?;
+        let _cap = self.cap_leaf_lock()?;
+        let stands = read_revive_debt(&self.registry, &debt.published_token)?.is_some();
+        // Any journal this caller doesn't own reserving either
+        // name, or a departure on the found generation, pins bytes
+        // this amendment doesn't own. The debt stands for that
+        // route to finish first. The proved bytes are asked again
+        // here, under the full lock set, because binding alone
+        // stood during the scan above and the journal could have
+        // moved on while these locks were waited for.
+        let own_path = own_restart.and_then(OwnRestartJournal::standing_path);
+        let journal = self.revive_journal_standing(&[&found.name, &debt.name])?
+            || self
+                .pending_journal_names_beside(own_path)?
+                .iter()
+                .any(|name| name == &found.name || name == &debt.name)
+            || super::coordination::read_departures(&self.registry)
+                .names_current_token(&found.token);
+        // Absence is proved, never inferred from a failed read. The
+        // cancel path already said why: a record that exists and
+        // won't decode is a lane somebody has to repair, and
+        // dropping its debt would throw away the only proof of what
+        // its revive owed.
+        let mut record = if self.record_absent(&found.name)? {
+            None
+        } else {
+            match self.read_record(&found.name) {
+                Ok(record) => Some(record),
+                Err(error) => {
+                    if stands && !journal {
+                        return Ok(Self::unreadable_debt(
+                            debt,
+                            &[format!("{:?}: {error}", found.name)],
+                            "it's the very record this debt amends",
+                        ));
+                    }
+                    None
+                }
+            }
+        };
+        let place = record
+            .as_ref()
+            .and_then(|record| token_place(record, &debt.published_token));
+        if stands && !journal && place.is_none() {
+            // The name the scan found no longer answers. Before this
+            // drops, the whole registry answers again under the same
+            // binding lock: a record that moved keeps its debt for
+            // the repeat, and one nobody can read keeps it too when
+            // nobody readable answers.
+            let (again, _, unreadable) = self.record_answering_to(&debt.published_token)?;
+            if again.is_none() && !unreadable.is_empty() {
+                return Ok(Self::unreadable_debt(
+                    debt,
+                    &unreadable,
+                    "it might be the one answering to the token this revive published, \
+                     which no readable record answers to",
+                ));
+            }
+            if let Some(again) = again {
+                return Ok(json!({"debt": debt.document(), "outcome": "moved",
+                    "name": again.name,
+                    "finding": format!(
+                        "the record answering to {}'s published token moved to {:?} while \
+                         its debt was being locked, so the debt stands; rerun `agentctl \
+                         revive {}` to amend it under its current name",
+                        debt.name, again.name, again.name)}));
+            }
+        }
+        // Records this amendment doesn't depend on can't block it.
+        // The scan runs again under the locks, since a neighbour
+        // could have corrupted while they were waited for, and only
+        // a current-token amendment rejudges an edge at all: a
+        // designation-only one reads the designation file and the
+        // departure markers, so no record beside its own matters.
+        let mut unreadable_warnings = Vec::new();
+        if stands && !journal && place == Some(TokenPlace::Current) {
+            let (_, mut readable, unreadable) = self.record_answering_to(&debt.published_token)?;
+            if !unreadable.is_empty() {
+                let locked = record.as_ref().expect("a placed token has its record");
+                readable.retain(|other| other.name != locked.name);
+                readable.push(locked.clone());
+                if let Some(why) = self.debt_dependency_blocker(locked, &readable) {
+                    return Ok(Self::unreadable_debt(debt, &unreadable, &why));
+                }
+                unreadable_warnings = unreadable;
+            }
+        }
+        let own_journal_standing =
+            own_path.is_some() && self.pending_journal_names()?.contains(&debt.name);
+        match debt_recheck(stands, journal, place) {
+            DebtRecheck::Gone => Ok(json!({"debt": debt.document(), "outcome": "gone"})),
+            DebtRecheck::JournalStanding => Ok(json!({"debt": debt.document(),
+                "outcome": "journal-standing",
+                "detail": "a journal appeared, so the debt stands for the journal to win"})),
+            DebtRecheck::NoLiveRecord if own_journal_standing => {
+                Ok(json!({"debt": debt.document(),
+                    "outcome": "journal-standing",
+                    "detail": "a journal appeared, so the debt stands for the journal to win"}))
+            }
+            DebtRecheck::NoLiveRecord => {
+                remove_revive_debt(&self.registry, &debt.published_token)?;
+                Ok(json!({"debt": debt.document(), "outcome": "no-live-record",
+                    "finding": format!(
+                        "{} no longer answers to the token its revive published, so the debt \
+                         dropped without an amendment; `agentctl org audit` names the rest",
+                        found.name)}))
+            }
+            DebtRecheck::Amend | DebtRecheck::DesignationOnly => {
+                let designation_only = place == Some(TokenPlace::Former);
+                let record = record.as_mut().expect("a placed token has its record");
+                let amendment =
+                    self.amend_revive_under_cap(record, &debt.old_tokens, designation_only)?;
+                remove_revive_debt(&self.registry, &debt.published_token)?;
+                let mut outcome = json!({"debt": debt.document(), "name": found.name,
+                    "outcome": if designation_only { "designation-only" } else { "amended" },
+                    "amendment": amendment});
+                if !unreadable_warnings.is_empty() {
+                    // Named rather than dropped: the amendment didn't
+                    // depend on these records, but nobody should have
+                    // to find a corrupt neighbour by accident.
+                    outcome["unreadable"] = json!(unreadable_warnings);
+                    outcome["warnings"] = json!([format!(
+                        "direct reports: unreadable records weren't guessed and this \
+                         amendment didn't depend on them: {}",
+                        unreadable_warnings.join("; ")
+                    )]);
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// The debt a repeat revive of `agent_name` must settle first, when
+    /// one stands and no journal does. The journal's own error tells
+    /// the operator to rerun with the old token while the harness is
+    /// alive by then, so this runs before the expected-token and
+    /// liveness checks rather than behind them.
+    fn revive_debt_shortcut_beside(
+        &self,
+        agent_name: &str,
+        dry_run: bool,
+        own_restart: Option<&Path>,
+    ) -> Result<Option<Value>> {
+        // The restart that drives this revive claimed or wrote the
+        // journal at that path, and its own writes have since moved
+        // it to `exited`. Capturing the standing bytes here, rather
+        // than exempting the path on the claim's word alone, is
+        // what keeps a journal a concurrent rerun advanced from
+        // earning the exemption unjudged.
+        let own_restart = OwnRestartJournal::standing(own_restart, agent_name);
+        self.revive_debt_shortcut_reporting(agent_name, dry_run, false, own_restart.as_ref())
+    }
+
+    fn revive_debt_shortcut_reporting(
+        &self,
+        agent_name: &str,
+        dry_run: bool,
+        report_journal: bool,
+        own_restart: Option<&OwnRestartJournal>,
+    ) -> Result<Option<Value>> {
+        let debts = self.debts_for_lane(agent_name)?;
+        if debts.is_empty() {
+            return Ok(None);
+        }
+        let mut names: Vec<&str> = vec![agent_name];
+        names.extend(debts.iter().map(|debt| debt.name.as_str()));
+        if self.revive_journal_standing(&names)? {
+            // A standing journal wins in every case; the shortcut runs
+            // only when no journal stands. A revive reads that as
+            // "finish the journal", which is right for it and wrong
+            // for a caller about to designate, exit or launch beside
+            // the lane: those need the debt named as standing, since
+            // nothing here settled it.
+            if !report_journal {
+                return Ok(None);
+            }
+            let outcomes: Vec<Value> = debts
+                .iter()
+                .map(|debt| {
+                    json!({"debt": debt.document(), "outcome": "journal-standing",
+                        "detail": "a revive journal stands beside this debt, so the \
+                                   journal wins and the debt stands for it"})
+                })
+                .collect();
+            return Ok(Some(json!({"name": agent_name, "action": "revive-debt",
+                "revived": false, "journal_standing": true,
+                "debt_outcome": outcomes[0].clone(), "debt_outcomes": outcomes,
+                "revive_debt_standing": true,
+                "detail": "a revive journal stands beside this lane's debt, so nothing \
+                           settled it; finish the journal with a revive first"})));
+        }
+        if dry_run {
+            // The real amendment clears departure markers and
+            // rejudges the edge, and both fail closed on a malformed
+            // marker. A dry plan that promised the settlement anyway
+            // would be the one answer the real command refuses.
+            if let Err(error) = self.clean_departures() {
+                return Ok(Some(json!({"name": agent_name, "action": "blocked",
+                    "reason": error.to_string(),
+                    "debts": debts.iter().map(ReviveDebt::document).collect::<Vec<_>>()})));
+            }
+            let mut plan = json!({"name": agent_name, "action": "revive-debt",
+                "debt": debts[0].document(),
+                "debts": debts.iter().map(ReviveDebt::document).collect::<Vec<_>>(),
+                "reason": "a published revive still owes its edge and designation amendment",
+                "detail": "a published revive still owes its edge and designation amendment; \
+                           a real revive settles every debt this lane owes, oldest first, \
+                           and launches nothing"});
+            if let Ok(record) = self.read_record(agent_name) {
+                plan["carried_edge"] = self.planned_revive_edge(&record);
+            }
+            return Ok(Some(plan));
+        }
+        let outcomes = self.amend_revive_debts(&debts, own_restart);
+        let standing = outcomes.iter().any(Self::debt_kept);
+        Ok(Some(
+            json!({"name": agent_name, "action": "revive-debt", "revived": false,
+            "debt_outcome": outcomes[0].clone(),
+            "debt_outcomes": outcomes,
+            "revive_debt_standing": standing,
+            "detail": if standing {
+                "the revive had already published; this rerun settled what it could and a \
+                 debt still stands, named in its own row"
+            } else {
+                "the revive had already published; this rerun settled what it owed the tree"
+            }}),
+        ))
+    }
+
+    /// Settle every debt `agent_name` owes, for a caller that has to
+    /// launch the lane afterwards rather than report the shortcut.
+    /// `None` when no debt stands at all; otherwise the shortcut's
+    /// own document, whose `revive_debt_standing` says whether the
+    /// lane is clear to plan again. A journal standing beside the
+    /// debt reports it standing rather than answering `None`:
+    /// restore plans again on this, and a live handover target with
+    /// both a journal and a debt used to read as clear and get
+    /// designated beside both, with its edge never rejudged.
+    pub(crate) fn settle_revive_debts_for(&self, agent_name: &str) -> Result<Option<Value>> {
+        self.revive_debt_shortcut_reporting(agent_name, false, true, None)
+    }
+
+    /// Settle what `agent_name` owes before an exit, refusing a debt
+    /// that stays standing. Answers whether anything settled, so
+    /// the caller reloads a record the amendment may have rewritten.
+    fn settle_debts_before_exit(
+        &self,
+        agent_name: &str,
+        what: &str,
+        own_restart: Option<&OwnRestartJournal>,
+    ) -> Result<bool> {
+        // `own_restart` carries only a journal that already stood
+        // when this run found it and that the caller proved this
+        // lane's own, never the path a fresh run is about to claim:
+        // a journal appearing there during the settlement belongs
+        // to whoever claimed it.
+        let Some(settled) =
+            self.revive_debt_shortcut_reporting(agent_name, false, true, own_restart)?
+        else {
+            return Ok(false);
+        };
+        if settled["revive_debt_standing"] == true {
+            return Err(fail(format!(
+                "a revive debt for {agent_name:?} still stands ({}), so {what} exited \
+                 nothing beside it",
+                settled["debt_outcomes"]
+            )));
+        }
+        Ok(true)
+    }
+
+    /// Refuse a debt standing at an exit's final proof. The entry
+    /// settled everything that stood then, so this is a debt that
+    /// appeared during the wait; amending it takes binding before
+    /// lifecycle, which the exit's lock can't give it.
+    fn refuse_standing_revive_debt(&self, agent_name: &str) -> Result<()> {
+        let debts = self.debts_for_lane(agent_name)?;
+        if debts.is_empty() {
+            return Ok(());
+        }
+        Err(fail(format!(
+            "a revive debt for {agent_name:?} appeared during the wait ({}), so nothing \
+             was exited beside it; rerun the command, which settles it first",
+            json!(debts.iter().map(ReviveDebt::document).collect::<Vec<_>>())
+        )))
+    }
+
+    /// Revive a lane whose standing debts settle first, then launch
+    /// whatever the revive itself decides. The plain revive keeps
+    /// its own contract — a rerun that finds a debt settles it and
+    /// launches nothing, because the harness is usually alive by
+    /// then — so a caller that needs the lane up has to say so.
+    pub(crate) fn revive_settling_debts(
+        &self,
+        agent_name: &str,
+        startup_timeout: Duration,
+    ) -> Result<Value> {
+        let settled = self.settle_revive_debts_for(agent_name)?;
+        if let Some(settled) = &settled {
+            // A journal beside the debt is this revive's to finish,
+            // and finishing it is what amends the debt; every other
+            // standing debt refuses before anything launches.
+            if settled["revive_debt_standing"] == true && settled["journal_standing"] != true {
+                return Err(fail(format!(
+                    "a revive debt for {agent_name:?} still stands ({}), so nothing was \
+                     launched beside it",
+                    settled["debt_outcomes"]
+                )));
+            }
+        }
+        let mut result = self.revive(agent_name, false, None, startup_timeout)?;
+        if result["action"] == "revive-debt" {
+            return Err(fail(format!(
+                "a revive debt for {agent_name:?} appeared during the launch and settled \
+                 instead, so nothing launched; rerun it"
+            )));
+        }
+        if let Some(standing) = result.get("revive_debt_standing") {
+            // The lane launched, but a caller that needs it up and
+            // settled — a handover designating it next — mustn't
+            // read that as a clear lane.
+            return Err(fail(format!(
+                "the revive of {agent_name:?} launched and a revive debt still stands \
+                 ({standing}); rerun `agentctl revive {agent_name}` to settle it before \
+                 designating or launching anything beside it"
+            )));
+        }
+        if let Some(settled) = settled.filter(|s| s["journal_standing"] != true) {
+            result["revive_debts_settled"] = settled["debt_outcomes"].clone();
+        }
+        Ok(result)
+    }
+
+    /// Every standing debt, settled or only reported. `revive --all`
+    /// runs these before the name plans, keyed by published token,
+    /// since reviving the current name first can mint a second journal
+    /// beside the old debt; an archived or renamed record becomes a
+    /// blocked row rather than a plan carrying a debt, so the shortcut
+    /// can't depend on the dry plan's answer.
+    fn settle_revive_debts(&self, dry_run: bool) -> Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        // Oldest first, so a lane with two debts settles its
+        // designation-only old one before the current edge. A
+        // malformed departure marker blocks the dry rows too, since
+        // the real amendment fails closed on it.
+        let malformed = dry_run.then(|| self.clean_departures().err()).flatten();
+        for debt in revive_debts(&self.registry)? {
+            if dry_run {
+                let mut row = json!({"name": debt.name, "action": "revive-debt",
+                    "debt": debt.document(),
+                    "journal_standing": self.revive_journal_standing(&[&debt.name])?,
+                    "detail": "standing revive debt, reported untouched by a dry run"});
+                if let Some(error) = &malformed {
+                    row["action"] = json!("blocked");
+                    row["reason"] = json!(error.to_string());
+                } else if let Ok((Some(record), _, _)) =
+                    self.record_answering_to(&debt.published_token)
+                {
+                    row["carried_edge"] = self.planned_revive_edge(&record);
+                }
+                rows.push(row);
+                continue;
+            }
+            match self.amend_revive_debt(&debt, None) {
+                Ok(outcome) => rows.push(json!({"name": debt.name, "action": "revive-debt",
+                    "revive_debt_standing": Self::debt_kept(&outcome),
+                    "debt_outcome": outcome})),
+                Err(error) => rows.push(json!({"name": debt.name, "action": "blocked",
+                    "debt": debt.document(), "reason": error.to_string()})),
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Write the debt a ready journal owes, unless the candidate
+    /// already carries its rejudged edge. The caller makes this the
+    /// last step before the journal unlinks.
+    fn owe_revive_debt(&self, journal: &Journal, old: &AgentRecord) -> Result<()> {
+        let debt = ReviveDebt::new(
+            &journal.name,
+            &format!("{}.json", journal.old_token),
+            &journal.new_token,
+            old,
+            unix_seconds(),
+        );
+        write_revive_debt(&self.registry, &debt)
+    }
+
+    /// Amend the debt `finish_revive` left, once its caller has dropped
+    /// every guard. A revive whose amendment can't run reports the
+    /// revive done with the debt standing and named, since the marker
+    /// is already durable.
+    fn amend_after_finish(&self, name: &str, result: &mut Value, own_restart: Option<&Path>) {
+        // Every debt this lane owes, not the first one found: a
+        // second revive before the first debt amended is exactly
+        // the case where amending one and reporting the revive done
+        // leaves the current generation's edge unrejudged. A
+        // malformed debt marker is named too, rather than reading
+        // as no debt at all.
+        let debts = match self.debts_for_lane(name) {
+            Ok(debts) => debts,
+            Err(error) => {
+                result["revive_debt_standing"] = json!({
+                    "reason": error.to_string(),
+                    "remedy": format!("rerun `agentctl revive {name}` to settle it")});
+                return;
+            }
+        };
+        if debts.is_empty() {
+            return;
+        }
+        // The operation that drove this revive claimed or wrote the
+        // restart journal and moved it on with its own writes, so
+        // the exemption captures what stands there now and the
+        // amendment rechecks it under its locks.
+        let own_restart = OwnRestartJournal::standing(own_restart, name);
+        let outcomes = self.amend_revive_debts(&debts, own_restart.as_ref());
+        let kept: Vec<Value> = outcomes
+            .iter()
+            .filter(|outcome| Self::debt_kept(outcome))
+            .cloned()
+            .collect();
+        result["revive_debt"] = outcomes[outcomes.len() - 1].clone();
+        result["revive_debts"] = json!(outcomes);
+        if !kept.is_empty() {
+            result["revive_debt_standing"] = json!({"debts": kept,
+                "remedy": format!("rerun `agentctl revive {name}` to settle it")});
+        }
+    }
+
+    /// Settle a standing debt inside rename completion, whose caller
+    /// already holds binding, both name locks, identity, designation
+    /// and the cap leaf. Rename is safer than the ordinary amendment
+    /// here for a stated reason: it holds chat-binding from the scan
+    /// through completion, so every writer that could hold designation
+    /// and wait for a lifecycle lock is already queued on binding,
+    /// while a designation clear holds designation alone and never
+    /// waits for a lifecycle lock. The rechecks are the amendment's
+    /// own: the debt still stands, no revive journal appeared, and the
+    /// published token is current or former.
+    pub(super) fn amend_revive_debt_under_rename_locks(
+        &self,
+        record: &mut AgentRecord,
+    ) -> Result<Option<Value>> {
+        // Every debt the renamed record answers to, oldest first.
+        // Rename completion is the last repeatable command once the
+        // old name goes, so amending only the first would strand
+        // the rest behind a name nobody can rerun.
+        let debts: Vec<ReviveDebt> = revive_debts(&self.registry)?
+            .into_iter()
+            .filter(|debt| token_place(record, &debt.published_token).is_some())
+            .collect();
+        if debts.is_empty() {
+            return Ok(None);
+        }
+        let mut outcomes = Vec::new();
+        for debt in &debts {
+            let stands = read_revive_debt(&self.registry, &debt.published_token)?.is_some();
+            let journal = self.revive_journal_standing(&[&record.name, &debt.name])?;
+            let place = token_place(record, &debt.published_token);
+            outcomes.push(match debt_recheck(stands, journal, place) {
+                DebtRecheck::Gone => {
+                    json!({"debt": debt.document(), "outcome": "gone"})
+                }
+                DebtRecheck::JournalStanding => json!({"debt": debt.document(),
+                    "outcome": "journal-standing",
+                    "detail": "a journal appeared, so the debt stands for it to win"}),
+                // The record is in hand under both name locks, so
+                // this can't mean nobody answers. Keeping the debt
+                // costs a rerun; dropping it on a state nobody
+                // proved costs the amendment.
+                DebtRecheck::NoLiveRecord => json!({"debt": debt.document(),
+                    "outcome": "moved",
+                    "finding": "the renamed record no longer answers to this debt's \
+                                published token, so the debt stands for a rerun to judge \
+                                under whatever name does"}),
+                DebtRecheck::Amend | DebtRecheck::DesignationOnly => {
+                    let designation_only = place == Some(TokenPlace::Former);
+                    let amendment =
+                        self.amend_revive_under_cap(record, &debt.old_tokens, designation_only)?;
+                    remove_revive_debt(&self.registry, &debt.published_token)?;
+                    json!({"debt": debt.document(),
+                        "outcome": if designation_only { "designation-only" } else { "amended" },
+                        "amendment": amendment})
+                }
+            });
+        }
+        let standing = outcomes.iter().any(Self::debt_kept);
+        let amendment = outcomes[outcomes.len() - 1]["amendment"].clone();
+        Ok(Some(json!({
+            "debt": debts[debts.len() - 1].document(),
+            "debts": outcomes,
+            "revive_debt_standing": standing,
+            "amendment": amendment,
+        })))
+    }
+
+    /// Whether the record under the locks is still the one the
+    /// evicted-token transaction judged. A mismatch drops lifecycle and
+    /// identity before a bounded repeat; a stale expected token
+    /// refuses in the loop's exit conditions rather than spending them.
+    fn evicted_pins_stand(
+        record: &AgentRecord,
+        pins: &super::coordination::EvictedTokenPins,
+    ) -> bool {
+        record.token == pins.record_token && record.former_tokens() == pins.former_tokens
+    }
+
+    /// Require a departure nonce to still stand beside its token. A
+    /// cancel in the gap makes the attempt refuse or re-prepare, since
+    /// the marker is what kept a delegate from landing a report under
+    /// the old generation meanwhile.
+    fn departure_stands(&self, nonce: &str, token: &str) -> Result<bool> {
+        let departures = super::coordination::read_departures(&self.registry);
+        departures.require_clean()?;
+        Ok(departures
+            .markers
+            .iter()
+            .any(|marker| marker.nonce == nonce && marker.token == token))
+    }
+
+    /// Remove only this attempt's marker, under the departing lifecycle
+    /// lock the caller holds and the cap leaf taken here, as a cancel
+    /// does. Two concurrent attempts therefore stay out of each other's
+    /// way.
+    fn remove_own_departure_under_lifecycle(&self, nonce: &str) -> Result<()> {
+        let _cap = self.cap_leaf_lock()?;
+        super::coordination::remove_departures(&self.registry, &[nonce.to_owned()])?;
+        Ok(())
     }
 }
 
@@ -11885,5 +14877,1208 @@ mod discovery_tests {
             SessionDiscovery::None
         ));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+/// The revive lifecycle against a real registry on disk: debts, markers,
+/// carried edges and evicted tokens are files here, and the transactions
+/// under test are the production ones. A decision table over mocked facts
+/// couldn't have caught any of the review's blockers, because each one
+/// lived in what a file said after a crash.
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use crate::subagents::tests::{Fake, Fixture};
+
+    fn registry(fixture: &Fixture) -> PathBuf {
+        fixture.root.join("registry")
+    }
+
+    fn directory(fixture: &Fixture, name: &str) -> PathBuf {
+        agent_queue::registry::directory(&registry(fixture), name).unwrap()
+    }
+
+    fn document(fixture: &Fixture, name: &str) -> Value {
+        agent::read_private_json(&directory(fixture, name).join("agent.json")).unwrap()
+    }
+
+    fn edit(fixture: &Fixture, name: &str, change: impl FnOnce(&mut Value)) {
+        let mut value = document(fixture, name);
+        change(&mut value);
+        agent::atomic_json(&directory(fixture, name).join("agent.json"), &value).unwrap();
+    }
+
+    fn template() -> Value {
+        let scratch = Fixture::new();
+        scratch.start(None);
+        document(&scratch, "worker")
+    }
+
+    fn put(fixture: &Fixture, template: &Value, name: &str) -> String {
+        let pid = 10_000
+            + name.bytes().fold(0_u64, |held, byte| {
+                held.wrapping_mul(131).wrapping_add(u64::from(byte))
+            }) % 50_000;
+        let mut value = template.clone();
+        let token = format!("{name}-generation");
+        value["name"] = json!(name);
+        value["token"] = json!(token);
+        value["pane_id"] = json!(format!("{name}-pane"));
+        value["tab_id"] = json!(format!("{name}-tab"));
+        value["terminal_id"] = Value::Null;
+        value["lifecycle"] = json!("running");
+        value["paused"] = json!(false);
+        value["cwd"] = json!(fixture.root.display().to_string());
+        if let Some(identity) = value["harness_identity"].as_object_mut() {
+            identity.insert("pid".to_owned(), json!(pid));
+            identity.insert("starttime_ticks".to_owned(), json!(pid));
+        }
+        for key in [
+            "native_session",
+            "session_agent",
+            "session_value",
+            "goal_session_id",
+            "resume",
+        ] {
+            value[key] = Value::Null;
+        }
+        if let Some(spec) = value["launch_spec"].as_object_mut() {
+            spec.insert("native_session".to_owned(), Value::Null);
+        }
+        for key in [
+            "created_by",
+            "managed_by",
+            "purpose",
+            "team_speaker",
+            "manager_role",
+            "parked",
+            "unowned",
+            "finished",
+            "former_tokens",
+        ] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        value["slot"] = Value::Null;
+        agent_queue::registry::prepare(&registry(fixture)).unwrap();
+        let directory = directory(fixture, name);
+        if !directory.exists() {
+            DirBuilder::new().mode(0o700).create(&directory).unwrap();
+        }
+        agent::atomic_json(&directory.join("agent.json"), &value).unwrap();
+        token
+    }
+
+    fn setup(names: &[&str]) -> Fixture {
+        let fixture = Fixture::new();
+        let template = template();
+        for name in names {
+            put(&fixture, &template, name);
+        }
+        fixture
+    }
+
+    fn edge_to(fixture: &Fixture, agent: &str, token: &str, proof: &str) -> Value {
+        json!({
+            "agent": agent,
+            "registry": fs::canonicalize(registry(fixture)).unwrap().display().to_string(),
+            "token": token,
+            "proof": proof,
+        })
+    }
+
+    fn edge(fixture: &Fixture, agent: &str) -> Value {
+        edge_to(fixture, agent, &format!("{agent}-generation"), "assigned")
+    }
+
+    fn grant(fixture: &Fixture, manager: &str) {
+        let registry_text = fs::canonicalize(registry(fixture))
+            .unwrap()
+            .display()
+            .to_string();
+        edit(fixture, manager, |document| {
+            document["manager_role"] = json!({
+                "schema": "agentctl-manager-role/v1", "state": "granted",
+                "grant_id": "0123456789abcdef0123456789abcdef",
+                "root": {"name": "coord", "registry": registry_text, "token": "coord-generation"},
+                "changed_at": 1.0,
+                "proof": {"kind": "designated-coordinator", "agent": "coord", "token": "coord-generation"},
+                "charter_attempt": 1,
+            });
+        });
+    }
+
+    fn designate(fixture: &Fixture) {
+        fixture
+            .manager()
+            .coordinator_set_in("coord", &fixture.root.join("none"))
+            .unwrap();
+    }
+
+    fn park(fixture: &Fixture, name: &str, remembered: Option<Value>) {
+        let now = unix_seconds();
+        edit(fixture, name, move |d| {
+            d.as_object_mut().unwrap().remove("managed_by");
+            d["parked"] = json!({
+                "schema": "agentctl-parked/v1",
+                "parked_at": now - 3600.0,
+                "parked_by": {"kind": "owner-console", "user": "owner"},
+                "reason": "finished; awaiting retirement",
+                "review_at": now + 3600.0,
+                "previous_managed_by": remembered,
+            });
+        });
+    }
+
+    fn debt(name: &str, published: &str, old: &[&str], owed_at: f64) -> ReviveDebt {
+        serde_json::from_value(json!({
+            "schema": "agentctl-revive-debt/v1",
+            "name": name,
+            "journal": format!("{}.json", old.first().unwrap_or(&"old-generation")),
+            "published_token": published,
+            "archive_identity": old.first().unwrap_or(&"old-generation"),
+            "old_tokens": old,
+            "owed_at": owed_at,
+        }))
+        .unwrap()
+    }
+
+    fn departures(fixture: &Fixture) -> Vec<PathBuf> {
+        let directory = registry(fixture).join("departures");
+        let mut paths: Vec<PathBuf> = fs::read_dir(&directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    fn headless_start() -> HeadlessStart {
+        HeadlessStart {
+            harness: "claude".to_owned(),
+            arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+            reasoning_effort: Some("high".to_owned()),
+            launch: false,
+            brief: Some("do the thing".to_owned()),
+            ..HeadlessStart::default()
+        }
+    }
+
+    fn spawned() -> super::super::headless::FakeWrapperLaunch {
+        super::super::headless::FakeWrapperLaunch {
+            status: json!({"ok": true, "status": "idle", "busy": false, "harness_pid": 222,
+                           "running_turn": null}),
+            harness_identity: Some(CustomProcessIdentity {
+                version: 1,
+                boot_id: "22222222-3333-4444-5555-666666666666".to_owned(),
+                pid: 222,
+                starttime_ticks: 232,
+                executable_device: 5,
+                executable_inode: 6,
+            }),
+            ..super::super::headless::FakeWrapperLaunch::default()
+        }
+    }
+
+    #[test]
+    fn a_crash_repeat_rewrites_its_debt_under_a_new_timestamp() {
+        // The debt write is the last step before the journal unlinks,
+        // so a crash between them reruns finish with a debt differing
+        // in exactly `owed_at`. Comparing whole documents made that
+        // rerun refuse itself for ever.
+        let fixture = setup(&["worker"]);
+        let registry = registry(&fixture);
+        let first = debt(
+            "worker",
+            "worker-generation",
+            &["old-one", "old-zero"],
+            100.0,
+        );
+        write_revive_debt(&registry, &first).unwrap();
+        let repeat = debt(
+            "worker",
+            "worker-generation",
+            &["old-one", "old-zero"],
+            9_999.0,
+        );
+        write_revive_debt(&registry, &repeat).unwrap();
+        assert_eq!(
+            read_revive_debt(&registry, "worker-generation")
+                .unwrap()
+                .unwrap()
+                .owed_at,
+            100.0,
+            "the standing marker keeps its own timestamp"
+        );
+        // A different identity for one published token still refuses.
+        let other = debt("worker", "worker-generation", &["somebody-else"], 100.0);
+        let error = write_revive_debt(&registry, &other)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("different revive debt"), "{error}");
+    }
+
+    #[test]
+    fn every_debt_a_lane_owes_amends_oldest_first() {
+        // Worker revived twice before either debt amended: the old
+        // debt's published token is former now, and amending only
+        // whichever sorted first left the live edge unrejudged.
+        let fixture = setup(&["coord", "worker"]);
+        designate(&fixture);
+        edit(&fixture, "worker", |d| {
+            d["former_tokens"] = json!(["older-zero", "middle-one"]);
+        });
+        let stale = edge_to(&fixture, "gone", "gone-generation", "assigned");
+        edit(&fixture, "worker", |d| d["managed_by"] = stale);
+        super::super::coordination::write_departure(&registry(&fixture), "worker", "middle-one")
+            .unwrap();
+        // Written newest first, so token order can't save the test.
+        write_revive_debt(
+            &registry(&fixture),
+            &debt(
+                "worker",
+                "worker-generation",
+                &["middle-one", "older-zero"],
+                200.0,
+            ),
+        )
+        .unwrap();
+        write_revive_debt(
+            &registry(&fixture),
+            &debt("worker", "middle-one", &["older-zero"], 100.0),
+        )
+        .unwrap();
+
+        let manager = fixture.manager();
+        let plan = manager
+            .revive("worker", true, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(plan["action"], "revive-debt", "{plan}");
+        assert_eq!(plan["debts"].as_array().unwrap().len(), 2, "{plan}");
+        assert_eq!(plan["carried_edge"]["outcome"], "unowned", "{plan}");
+
+        let result = manager
+            .revive("worker", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["action"], "revive-debt", "{result}");
+        assert_eq!(result["revive_debt_standing"], false, "{result}");
+        let outcomes = result["debt_outcomes"].as_array().unwrap();
+        assert_eq!(outcomes.len(), 2, "{result}");
+        assert_eq!(outcomes[0]["outcome"], "designation-only", "{result}");
+        assert_eq!(outcomes[1]["outcome"], "amended", "{result}");
+        assert!(revive_debts(&registry(&fixture)).unwrap().is_empty());
+        let worker = document(&fixture, "worker");
+        assert!(worker.get("managed_by").is_none(), "{worker}");
+        assert!(worker.get("unowned").is_some(), "{worker}");
+        assert!(departures(&fixture).is_empty(), "the old marker cleared");
+    }
+
+    #[test]
+    fn an_unreadable_record_keeps_its_debt_with_the_finding_named() {
+        let fixture = setup(&["coord", "worker"]);
+        designate(&fixture);
+        write_revive_debt(
+            &registry(&fixture),
+            &debt("worker", "worker-generation", &["old-one"], 100.0),
+        )
+        .unwrap();
+        let path = directory(&fixture, "worker").join("agent.json");
+        fs::write(&path, "{not json").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let result = fixture
+            .manager()
+            .revive("worker", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["action"], "revive-debt", "{result}");
+        assert_eq!(result["revive_debt_standing"], true, "{result}");
+        assert_eq!(
+            result["debt_outcomes"][0]["outcome"], "unreadable-record",
+            "{result}"
+        );
+        assert!(
+            result["debt_outcomes"][0]["finding"]
+                .as_str()
+                .unwrap()
+                .contains("worker"),
+            "{result}"
+        );
+        assert_eq!(revive_debts(&registry(&fixture)).unwrap().len(), 1);
+
+        // `revive --all` names the lane blocked beside its standing
+        // debt instead of losing the whole run to one corrupt record.
+        let all = fixture
+            .manager()
+            .revive_all(true, Duration::from_secs(30))
+            .unwrap();
+        assert!(
+            all["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| { row["name"] == "worker" && row["action"] == "blocked" }),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn a_debt_nobody_answers_drops_only_on_a_readable_registry() {
+        let fixture = setup(&["coord"]);
+        designate(&fixture);
+        write_revive_debt(
+            &registry(&fixture),
+            &debt("worker", "worker-generation", &["old-one"], 100.0),
+        )
+        .unwrap();
+        let rows = fixture.manager().settle_revive_debts(false).unwrap();
+        assert_eq!(
+            rows[0]["debt_outcome"]["outcome"], "no-live-record",
+            "{rows:?}"
+        );
+        assert!(rows[0]["debt_outcome"]["finding"].is_string(), "{rows:?}");
+        assert!(revive_debts(&registry(&fixture)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_archived_headless_report_of_a_stopped_manager_takes_the_marker() {
+        // The review's blocker, whole: the manager stopped while the
+        // report was archived, so its edge resolves to nobody, and a
+        // departure marker a crash left names the very token it comes
+        // back under. The dry plan previews the marker, and the real
+        // revive clears the departure and writes the unowned marker
+        // instead of keeping a stale edge that counts nowhere.
+        let fixture = setup(&["coord"]);
+        designate(&fixture);
+        let manager = fixture.manager();
+        manager
+            .start_headless("lead", &fixture.root, headless_start())
+            .unwrap();
+        let mut record = manager.load("lead").unwrap();
+        record
+            .extra
+            .insert("former_tokens".to_owned(), json!(["lead-zero"]));
+        manager.save(&record).unwrap();
+        let stale = edge_to(&fixture, "gone", "gone-generation", "harness-ancestry");
+        edit(&fixture, "lead", |d| {
+            d["managed_by"] = stale.clone();
+            d["created_by"] = stale;
+            d["lifecycle"] = json!("stopped");
+        });
+        super::super::coordination::write_departure(&registry(&fixture), "lead", &record.token)
+            .unwrap();
+        super::super::coordination::write_departure(&registry(&fixture), "lead", "lead-zero")
+            .unwrap();
+        let archive = registry(&fixture).join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let archived = archive.join(format!("lead-{}", record.token));
+        fs::rename(manager.directory("lead").unwrap(), &archived).unwrap();
+        let launches = super::super::headless::pretend_wrapper_launch(spawned());
+
+        let plan = manager
+            .revive_archived("lead", true, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(plan["action"], "revive", "{plan}");
+        assert_eq!(plan["carried_edge"]["outcome"], "unowned", "{plan}");
+        assert_eq!(plan["carried_edge"]["recorded_manager"], "gone", "{plan}");
+        assert_eq!(plan["carried_edge"]["resolved"], false, "{plan}");
+        assert!(archived.exists() && launches.calls().is_empty());
+
+        let result = manager
+            .revive_archived("lead", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["revived"], true, "{result}");
+        assert_eq!(result["carried_edge"]["outcome"], "unowned", "{result}");
+        assert_eq!(launches.calls(), ["lead"]);
+        assert!(departures(&fixture).is_empty(), "both markers cleared");
+        let lead = document(&fixture, "lead");
+        assert!(lead.get("managed_by").is_none(), "{lead}");
+        assert!(lead.get("unowned").is_some(), "{lead}");
+        assert_eq!(
+            lead["created_by"]["token"], "gone-generation",
+            "provenance doesn't move: {lead}"
+        );
+    }
+
+    #[test]
+    fn an_ineligible_manager_gives_the_marker_and_never_an_ancestor() {
+        // The writer table keeps a carried edge only while the manager
+        // is still eligible for it. A parked lead under the coordinator
+        // isn't, and rehoming the report to the coordinator would be a
+        // move nobody asked for.
+        let fixture = setup(&["coord", "lead", "worker"]);
+        designate(&fixture);
+        grant(&fixture, "lead");
+        let under_coord = edge(&fixture, "coord");
+        edit(&fixture, "lead", |d| d["managed_by"] = under_coord);
+        let under_lead = edge(&fixture, "lead");
+        edit(&fixture, "worker", |d| d["managed_by"] = under_lead);
+        park(&fixture, "lead", Some(edge(&fixture, "coord")));
+
+        let manager = fixture.manager();
+        let plan = manager.planned_revive_edge(&manager.load("worker").unwrap());
+        assert_eq!(plan["outcome"], "unowned", "{plan}");
+        assert_eq!(plan["resolved"], true, "{plan}");
+
+        let mut record = manager.load("worker").unwrap();
+        super::super::coordination::write_departure(&registry(&fixture), "worker", &record.token)
+            .unwrap();
+        let outcome = manager
+            .rejudge_revive_edge_under_lifecycle(&mut record)
+            .unwrap();
+        manager.save(&record).unwrap();
+        assert_eq!(outcome["outcome"], "unowned", "{outcome}");
+        let worker = document(&fixture, "worker");
+        assert!(worker.get("managed_by").is_none(), "{worker}");
+        assert!(worker.get("unowned").is_some(), "{worker}");
+        assert!(departures(&fixture).is_empty());
+    }
+
+    #[test]
+    fn a_creation_edge_and_a_full_span_both_survive_the_judgement() {
+        // A creator holds exactly the helper it created, so its edge
+        // stays; and a rewrite never refuses for the cap, which means
+        // the document has to warn where the lane counted.
+        let fixture = setup(&["coord", "creator", "helper", "other"]);
+        designate(&fixture);
+        let creation = edge_to(
+            &fixture,
+            "creator",
+            "creator-generation",
+            "harness-ancestry",
+        );
+        edit(&fixture, "helper", |d| {
+            d["managed_by"] = creation.clone();
+            d["created_by"] = creation;
+        });
+        let manager = fixture.manager();
+        let plan = manager.planned_revive_edge(&manager.load("helper").unwrap());
+        assert_eq!(plan["outcome"], "kept", "{plan}");
+        assert_eq!(plan["manager"], "creator", "{plan}");
+
+        grant(&fixture, "creator");
+        let assigned = edge(&fixture, "creator");
+        edit(&fixture, "other", |d| d["managed_by"] = assigned);
+        fs::write(
+            registry(&fixture).join("settings.json"),
+            "{\"direct_report_cap\": 1}",
+        )
+        .unwrap();
+        let plan = manager.planned_revive_edge(&manager.load("helper").unwrap());
+        assert_eq!(plan["outcome"], "kept", "{plan}");
+        assert!(
+            plan["warnings"].to_string().contains("direct_report_cap 1"),
+            "{plan}"
+        );
+    }
+
+    fn evicting(fixture: &Fixture, name: &str) {
+        let former: Vec<String> = (0..32).map(|n| format!("{name}-old-{n}")).collect();
+        edit(fixture, name, |d| d["former_tokens"] = json!(former));
+    }
+
+    #[test]
+    fn evicted_reports_settle_by_proof_and_provenance_never_moves() {
+        let fixture = setup(&["coord", "lead", "helper", "foreign", "parked"]);
+        designate(&fixture);
+        evicting(&fixture, "lead");
+        let creation = edge_to(&fixture, "lead", "lead-old-0", "harness-ancestry");
+        edit(&fixture, "helper", |d| {
+            d["managed_by"] = creation.clone();
+            d["created_by"] = creation;
+        });
+        let mut elsewhere = edge_to(&fixture, "lead", "lead-old-0", "assigned");
+        elsewhere["registry"] = json!("/somewhere/else");
+        edit(&fixture, "foreign", |d| {
+            d["managed_by"] = elsewhere.clone();
+            d["created_by"] = elsewhere;
+        });
+        park(
+            &fixture,
+            "parked",
+            Some(edge_to(&fixture, "lead", "lead-old-0", "assigned")),
+        );
+
+        // No grant: the creation proof aged out, so the helper takes
+        // the marker. Its `created_by` still names the generation
+        // that created it, and the foreign edge isn't ours to touch.
+        let manager = fixture.manager();
+        let pins = manager
+            .revive_evicted_token_transaction("lead", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pins.record_token, "lead-generation");
+        assert_eq!(pins.former_tokens.len(), 32);
+        let helper = document(&fixture, "helper");
+        assert!(helper.get("managed_by").is_none(), "{helper}");
+        assert!(helper.get("unowned").is_some(), "{helper}");
+        assert_eq!(helper["created_by"]["token"], "lead-old-0", "{helper}");
+        let foreign = document(&fixture, "foreign");
+        assert_eq!(foreign["managed_by"]["token"], "lead-old-0", "{foreign}");
+        assert_eq!(foreign["created_by"]["token"], "lead-old-0", "{foreign}");
+        assert!(
+            document(&fixture, "parked")["parked"]["previous_managed_by"].is_null(),
+            "a remembered edge with no proof left settles to none"
+        );
+
+        // A current grant authorizes an assigned edge to the
+        // pre-revive token instead, provenance still unmoved.
+        grant(&fixture, "lead");
+        let creation = edge_to(&fixture, "lead", "lead-old-0", "harness-ancestry");
+        edit(&fixture, "helper", |d| {
+            d.as_object_mut().unwrap().remove("unowned");
+            d["managed_by"] = creation;
+        });
+        manager
+            .revive_evicted_token_transaction("lead", None)
+            .unwrap()
+            .unwrap();
+        let helper = document(&fixture, "helper");
+        assert_eq!(helper["managed_by"]["token"], "lead-generation", "{helper}");
+        assert_eq!(helper["managed_by"]["proof"], "assigned", "{helper}");
+        assert_eq!(helper["created_by"]["token"], "lead-old-0", "{helper}");
+    }
+
+    #[test]
+    fn a_revive_that_evicts_nothing_still_pins_what_it_judged() {
+        let fixture = setup(&["coord", "worker"]);
+        designate(&fixture);
+        let manager = fixture.manager();
+        let pins = manager
+            .revive_evicted_token_transaction("worker", None)
+            .unwrap()
+            .expect("pins stand whether or not anything evicted");
+        assert_eq!(pins.record_token, "worker-generation");
+        assert!(pins.former_tokens.is_empty());
+        // And a successor that fully revived in the gap doesn't match.
+        let mut successor = manager.load("worker").unwrap();
+        successor.token = "worker-successor".to_owned();
+        assert!(!ManagedAgents::<Fake>::evicted_pins_stand(
+            &successor, &pins
+        ));
+
+        // An unreadable designation refuses the transaction rather
+        // than settling reports beside a root nobody judged.
+        evicting(&fixture, "worker");
+        let path = registry(&fixture).join("coordinator.json");
+        fs::write(&path, "{}").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(manager
+            .revive_evicted_token_transaction("worker", None)
+            .is_err());
+    }
+
+    #[test]
+    fn every_dry_shape_previews_the_carried_edge() {
+        // Live interactive, dead under a stopped manager.
+        let fixture = setup(&["coord"]);
+        designate(&fixture);
+        fixture.start(None);
+        let manager = fixture.manager();
+        let worker = manager.load("worker").unwrap();
+        let stale = edge_to(&fixture, "gone", "gone-generation", "assigned");
+        edit(&fixture, "worker", |d| d["managed_by"] = stale);
+        fixture
+            .client
+            .dead_panes
+            .lock()
+            .unwrap()
+            .insert(worker.pane_id.clone().unwrap());
+        let plan = manager
+            .revive("worker", true, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(plan["carried_edge"]["outcome"], "unowned", "{plan}");
+
+        // A malformed departure marker blocks the dry plan, because
+        // the real command fails closed on the same marker.
+        let departures = registry(&fixture).join("departures");
+        fs::create_dir_all(&departures).unwrap();
+        fs::set_permissions(&departures, fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = departures.join("0123456789abcdef0123456789abcdef.json");
+        fs::write(&marker, "{\"schema\": \"nope\"}").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        let plan = manager
+            .revive("worker", true, None, Duration::from_secs(30))
+            .unwrap();
+        // The lane is dead and running, so no skip is reachable
+        // here; a conditional assertion would let the shape this
+        // case exists for pass unexamined.
+        assert_eq!(plan["action"], "blocked", "{plan}");
+        assert_eq!(plan["carried_edge"]["outcome"], "unjudged", "{plan}");
+        fs::remove_file(&marker).unwrap();
+
+        // Live headless.
+        manager
+            .start_headless("lead", &fixture.root, headless_start())
+            .unwrap();
+        let stale = edge_to(&fixture, "gone", "gone-generation", "assigned");
+        edit(&fixture, "lead", |d| d["managed_by"] = stale);
+        let plan = manager
+            .revive("lead", true, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(plan["carried_edge"]["outcome"], "unowned", "{plan}");
+
+        // A ready journal previews its candidate, which is the record
+        // the debt amendment will rejudge — an older build's candidate
+        // included, since nobody rejudged that edge before the journal.
+        let old = manager.load("worker").unwrap();
+        let journal: Journal = serde_json::from_value(json!({
+            "schema": "agentctl-revive/v1", "name": "worker",
+            "old_token": old.token, "new_token": "worker-candidate",
+            "phase": "ready", "started_at": 1.0,
+            "old_directory_device": 1, "old_directory_inode": 2,
+            "new_directory_device": 1, "new_directory_inode": 3,
+            "old_record_sha256": "a".repeat(64),
+            "stopped_record_sha256": "b".repeat(64),
+            "ready_record_sha256": "c".repeat(64),
+            "proof": {"kind": "missing", "pane_id": "w1:p1", "tab_id": "w1:t1",
+                      "workspace_id": "w1", "cwd": fixture.root.display().to_string(),
+                      "terminal_id": null, "reported_agent": null,
+                      "reported_session_agent": null, "reported_session_value": null,
+                      "shell": null, "shell_executable": null},
+        }))
+        .unwrap();
+        let stage = registry(&fixture)
+            .join(".revives")
+            .join(&old.token)
+            .join("new");
+        fs::create_dir_all(&stage).unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut candidate = document(&fixture, "worker");
+        candidate["token"] = json!("worker-candidate");
+        // The candidate carries a live coordinator edge the old record
+        // doesn't, so judging the old record would preview the wrong
+        // answer and this test can tell them apart.
+        candidate["managed_by"] = edge(&fixture, "coord");
+        agent::atomic_json(&stage.join("agent.json"), &candidate).unwrap();
+        let plan = manager.pending_revive_plan(&journal, &old, b"{}");
+        assert_eq!(plan["carried_edge"]["outcome"], "kept", "{plan}");
+        assert_eq!(plan["carried_edge"]["manager"], "coord", "{plan}");
+    }
+
+    #[test]
+    fn a_replace_plan_previews_the_edge_and_refuses_an_unjudged_registry() {
+        let fixture = setup(&["coord"]);
+        designate(&fixture);
+        fixture
+            .manager()
+            .start(
+                "mu-worker",
+                &fixture.root,
+                StartOptions {
+                    harness: "muse".to_owned(),
+                    harness_args: vec!["--approval-mode".to_owned(), "never".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+        let rule = "\u{2500}".repeat(40);
+        *fixture.client.screen.lock().unwrap() = Some(format!(
+            "old work\n{rule}\n\u{276f}\n{rule}\nmodel-a-preview \u{b7} xhigh \u{b7} /work \u{b7} YOLO\n"
+        ));
+        let stale = edge_to(&fixture, "gone", "gone-generation", "assigned");
+        edit(&fixture, "mu-worker", |d| d["managed_by"] = stale);
+        let options = ReplaceOptions {
+            brief: "New work".to_owned(),
+            sender_header: "[from coordinator via agentctl]".to_owned(),
+            handoff: None,
+            profile: None,
+            model: None,
+            effort: None,
+            purpose: None,
+            pending: ReplacePending::Refuse,
+            when_idle: false,
+            force: false,
+            wait_idle: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(30),
+            stop_background_tasks: true,
+            discard_queued_input: false,
+            keep_bindings: false,
+            new_name: None,
+            bindings: RenameBindings::Refuse,
+            brief_inspected: false,
+            keep_checkout: false,
+            task: None,
+            bases: Vec::new(),
+            branches: Vec::new(),
+            expected_token: None,
+            message_id: None,
+        };
+        let plan = fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap();
+        assert_eq!(plan["carried_edge"]["outcome"], "unowned", "{plan}");
+
+        // The other half of the name: a plan that promises a launch
+        // refuses a registry nobody can judge, rather than carrying
+        // the unjudged edge as a footnote the real command would
+        // then refuse over. The departure fence runs before the
+        // carried edge here, so the refusal an operator reads is
+        // the marker's own, remedy included, rather than the
+        // carried edge's "can't be judged" wrapper around it.
+        let marker = malformed_marker(&fixture);
+        let error = fixture
+            .manager()
+            .replace_plan("mu-worker", &options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("malformed departure marker")
+                && error.contains("a corrupt marker can't be told from a departure")
+                && error.contains("tree reads and writes stop until an operator removes it")
+                && error.contains("`agentctl org audit` still lists what stands"),
+            "{error}"
+        );
+        fs::remove_file(marker).unwrap();
+        assert_eq!(
+            fixture
+                .manager()
+                .replace_plan("mu-worker", &options)
+                .unwrap()["carried_edge"]["outcome"],
+            "unowned",
+            "the refusal was the marker's, not the lane's"
+        );
+    }
+
+    fn replace_options() -> ReplaceOptions {
+        ReplaceOptions {
+            brief: "Fix the parser".to_owned(),
+            sender_header: "[from coordinator via agentctl]".to_owned(),
+            handoff: None,
+            profile: None,
+            model: None,
+            effort: None,
+            purpose: Some("fix-parser".to_owned()),
+            pending: ReplacePending::Refuse,
+            when_idle: false,
+            force: false,
+            wait_idle: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(30),
+            stop_background_tasks: true,
+            discard_queued_input: false,
+            keep_bindings: false,
+            new_name: Some("mu-parser".to_owned()),
+            bindings: RenameBindings::Refuse,
+            brief_inspected: false,
+            keep_checkout: false,
+            task: Some("parser-fix".to_owned()),
+            bases: Vec::new(),
+            branches: Vec::new(),
+            expected_token: None,
+            message_id: None,
+        }
+    }
+
+    #[test]
+    fn a_pure_preflight_reports_its_own_recycle_journal_and_recovers_nothing() {
+        // Recovery finishes a slot recycle, so the judgement a severing
+        // replace makes before it prepares anything — no lifecycle
+        // lock held, screen checks still to come — may only report the
+        // journal. The locked pass settles it.
+        let fixture = setup(&["mu-worker"]);
+        let manager = fixture.manager();
+        let mut record = manager.load("mu-worker").unwrap();
+        record.slot = Some("slot-a".to_owned());
+        record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+        record.pane_id = None;
+        manager.save(&record).unwrap();
+        let bin = fixture.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let log = fixture.root.join("wrkslots.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+old='{{"slot":"slot-a","agent":"mu-worker","task":"old","purpose":"the-old-task","slot_type":"agent","machine":"host","generation":1,"owner":{{"pid":4242}},"owner_state":"live","handoff":null,"checkouts":[{{"name":"product","branch":"mu-worker/old","start_point":"0000000000000000000000000000000000000000","head":"0000000000000000000000000000000000000000","landed_ref":"refs/remotes/origin/main"}}]}}'
+new='{{"slot":"slot-a","agent":"mu-parser","task":"parser-fix","purpose":"fix-parser","slot_type":"agent","machine":"host","generation":2,"owner":null,"owner_state":"indeterminate","owner_binding":"unbound","handoff":null,"checkouts":[{{"name":"product","branch":"mu-parser/parser-fix","start_point":"1111111111111111111111111111111111111111","head":"1111111111111111111111111111111111111111","landed_ref":"refs/remotes/origin/main"}}]}}'
+journal='{{"journal":"FINISH.1.host.6.slot-a.journal","slot":"slot-a","kind":"recycle","schema":1,"actor_pid":4243,"alive":false,"state":"interrupted","age_seconds":3,"recover_command":"wrkslots recover --coordinator-pid PID --slot slot-a","recycle_target":{{"machine":"host","previous":{{"agent":"mu-worker","generation":1,"task":"old"}},"new_agent":"mu-parser","task":"parser-fix","purpose":"fix-parser","checkouts":[{{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","new_branch":"mu-parser/parser-fix","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}}]}},"reason":"actor PID 4243 is dead"}}'
+case "$*" in
+*status*)
+  if [ -e '{log}.recycled' ]; then row=$new; journals='[]'; else row=$old; journals="[$journal]"; fi
+  printf '{{"active":[%s],"interrupted_journals":%s}}\n' "$row" "$journals" ;;
+*recover*) touch '{log}.recycled'; echo recovered ;;
+*) echo "unexpected: $*" >&2; exit 2 ;;
+esac
+"#,
+            log = log.display()
+        );
+        fs::write(bin.join("wrkslots"), script).unwrap();
+        fs::set_permissions(bin.join("wrkslots"), fs::Permissions::from_mode(0o755)).unwrap();
+        let plan = json!({
+            "slot": "slot-a", "machine": "host", "generation": 1,
+            "previous": {"agent": "mu-worker", "generation": 1, "task": "old"},
+            "agent": "mu-parser", "task": "parser-fix", "purpose": "fix-parser",
+            "checkouts": [{"name": "product", "old_branch": "mu-worker/old",
+                "old_head": "0000000000000000000000000000000000000000",
+                "branch": "mu-parser/parser-fix",
+                "base_ref": "refs/remotes/origin/main",
+                "base_sha": "1111111111111111111111111111111111111111"}],
+        });
+        let options = replace_options();
+
+        let (answer, judged) = manager
+            .recycle_slot(&record, &options, true, Some(&plan), false, true)
+            .unwrap();
+        assert_eq!(answer["own_recycle_journal"], true, "{answer}");
+        assert!(judged.is_none());
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(
+            !calls.contains("recover"),
+            "a pure pass recovers nothing: {calls}"
+        );
+        assert!(!fixture.root.join("wrkslots.log.recycled").exists());
+        // And the pure exit judgement reads that answer as something
+        // the locked pass settles, not as a refusal.
+        assert_eq!(
+            judge_exit(ExitFacts {
+                queue_unreadable: false,
+                pane_unreadable: false,
+                waiting: 0,
+                pending: Some(ReplacePending::Refuse),
+                draft: false,
+                may_clear_draft: false,
+                own_recycle_journal: answer["own_recycle_journal"] == true,
+                slot_or_screen_refusal: false,
+            }),
+            ExitJudgement::LockedPassWillSettle
+        );
+
+        let (answer, _) = manager
+            .recycle_slot(&record, &options, true, Some(&plan), false, false)
+            .unwrap();
+        assert_eq!(answer["recognized"], true, "{answer}");
+        assert!(fs::read_to_string(&log).unwrap().contains("recover"));
+    }
+
+    fn corrupt(fixture: &Fixture, name: &str) {
+        let path = directory(fixture, name).join("agent.json");
+        fs::write(&path, "{not json").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn malformed_marker(fixture: &Fixture) -> PathBuf {
+        let departures = registry(fixture).join("departures");
+        fs::create_dir_all(&departures).unwrap();
+        fs::set_permissions(&departures, fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = departures.join("0123456789abcdef0123456789abcdef.json");
+        fs::write(&marker, "{\"schema\": \"nope\"}").unwrap();
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+        marker
+    }
+
+    /// One ready revive journal on disk, spelled the way the scan
+    /// reads it, for a lane a crash left mid-revive.
+    fn standing_journal(fixture: &Fixture, name: &str, old_token: &str, new_token: &str) {
+        let directory = registry(fixture).join(".revives");
+        agent::create_private_directory(&directory, "revive journal directory", false, false)
+            .unwrap();
+        agent::atomic_json(
+            &directory.join(format!("{old_token}.json")),
+            &json!({
+                "schema": "agentctl-revive/v1", "name": name,
+                "old_token": old_token, "new_token": new_token,
+                "phase": "ready", "started_at": 1.0,
+                "old_directory_device": 1, "old_directory_inode": 2,
+                "new_directory_device": 1, "new_directory_inode": 3,
+                "old_record_sha256": "a".repeat(64),
+                "stopped_record_sha256": "b".repeat(64),
+                "ready_record_sha256": "c".repeat(64),
+                "proof": {"kind": "missing", "pane_id": "w1:p1", "tab_id": "w1:t1",
+                          "workspace_id": "w1", "cwd": fixture.root.display().to_string(),
+                          "terminal_id": null, "reported_agent": null,
+                          "reported_session_agent": null, "reported_session_value": null,
+                          "shell": null, "shell_executable": null},
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_archived_headless_refusal_leaves_the_record_archived() {
+        // The blocker's whole shape. The rename used to come first,
+        // so a malformed departure marker refused beside a live
+        // `stopped` record; once an operator removed the marker,
+        // `--archived` saw that record first and handed it to a live
+        // revive, which refuses a lifecycle that isn't running.
+        let fixture = setup(&["coord"]);
+        designate(&fixture);
+        let manager = fixture.manager();
+        manager
+            .start_headless("lead", &fixture.root, headless_start())
+            .unwrap();
+        let record = manager.load("lead").unwrap();
+        let under_coord = edge(&fixture, "coord");
+        edit(&fixture, "lead", |d| {
+            d["managed_by"] = under_coord;
+            d["lifecycle"] = json!("stopped");
+        });
+        let archive = registry(&fixture).join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let archived = archive.join(format!("lead-{}", record.token));
+        fs::rename(manager.directory("lead").unwrap(), &archived).unwrap();
+        let before = fs::read(archived.join("agent.json")).unwrap();
+        let marker = malformed_marker(&fixture);
+        let launches = super::super::headless::pretend_wrapper_launch(spawned());
+
+        let error = manager
+            .revive_archived("lead", false, None, Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("malformed departure marker"), "{error}");
+        assert_eq!(
+            fs::read(archived.join("agent.json")).unwrap(),
+            before,
+            "the refusal rewrote the archive"
+        );
+        assert!(
+            manager.read_record("lead").is_err() && manager.record_absent("lead").unwrap(),
+            "the refusal stranded a live record"
+        );
+        assert!(launches.calls().is_empty());
+
+        // The operator removes the marker, and the same command now
+        // brings the lane back whole through the fake wrapper.
+        fs::remove_file(&marker).unwrap();
+        let result = manager
+            .revive_archived("lead", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["revived"], true, "{result}");
+        assert_eq!(result["carried_edge"]["outcome"], "kept", "{result}");
+        assert_eq!(launches.calls(), ["lead"]);
+        assert!(!archived.exists());
+        let lead = document(&fixture, "lead");
+        assert_eq!(lead["lifecycle"], "running", "{lead}");
+        assert_eq!(lead["managed_by"]["agent"], "coord", "{lead}");
+    }
+
+    #[test]
+    fn an_archived_interactive_refusal_leaves_the_record_archived() {
+        let fixture = setup(&["coord", "worker"]);
+        designate(&fixture);
+        edit(&fixture, "worker", |d| d["lifecycle"] = json!("stopped"));
+        let manager = fixture.manager();
+        let archive = registry(&fixture).join("archive");
+        fs::create_dir_all(&archive).unwrap();
+        let archived = archive.join("worker-worker-generation");
+        fs::rename(manager.directory("worker").unwrap(), &archived).unwrap();
+        let before = fs::read(archived.join("agent.json")).unwrap();
+        malformed_marker(&fixture);
+
+        let error = manager
+            .revive_archived("worker", false, None, Duration::from_secs(30))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("malformed departure marker"), "{error}");
+        assert_eq!(fs::read(archived.join("agent.json")).unwrap(), before);
+        assert!(manager.record_absent("worker").unwrap());
+    }
+
+    /// A worker owing one debt under a granted lead, for the
+    /// corruption cases: what changes between them is only which
+    /// record won't decode.
+    fn owing_worker(names: &[&str]) -> Fixture {
+        let fixture = setup(names);
+        designate(&fixture);
+        grant(&fixture, "lead");
+        let under_coord = edge(&fixture, "coord");
+        edit(&fixture, "lead", |d| d["managed_by"] = under_coord);
+        let under_lead = edge(&fixture, "lead");
+        edit(&fixture, "worker", |d| d["managed_by"] = under_lead);
+        write_revive_debt(
+            &registry(&fixture),
+            &debt("worker", "worker-generation", &["old-one"], 100.0),
+        )
+        .unwrap();
+        fixture
+    }
+
+    #[test]
+    fn a_corrupt_neighbour_warns_while_a_corrupt_manager_blocks() {
+        // One corrupt record used to block every revive debt in the
+        // registry, whatever the amendment actually read.
+        let fixture = owing_worker(&["coord", "lead", "worker", "stranger"]);
+        corrupt(&fixture, "stranger");
+        let result = fixture
+            .manager()
+            .revive("worker", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["revive_debt_standing"], false, "{result}");
+        let outcome = &result["debt_outcomes"][0];
+        assert_eq!(outcome["outcome"], "amended", "{result}");
+        assert!(
+            outcome["unreadable"].to_string().contains("stranger"),
+            "{result}"
+        );
+        assert!(
+            outcome["warnings"].to_string().contains("stranger"),
+            "the neighbour is named, not dropped: {result}"
+        );
+        assert!(revive_debts(&registry(&fixture)).unwrap().is_empty());
+        assert_eq!(
+            document(&fixture, "worker")["managed_by"]["agent"],
+            "lead",
+            "the chain resolved whole among readable records"
+        );
+
+        // The manager itself is the opposite answer. Edges resolve
+        // by token, so an unreadable record can't be excluded as
+        // that manager, and rejudging past it would mark the lane
+        // unowned over a record somebody only has to repair.
+        let fixture = owing_worker(&["coord", "lead", "worker"]);
+        corrupt(&fixture, "lead");
+        let result = fixture
+            .manager()
+            .revive("worker", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["revive_debt_standing"], true, "{result}");
+        let outcome = &result["debt_outcomes"][0];
+        assert_eq!(outcome["outcome"], "unreadable-record", "{result}");
+        assert!(
+            outcome["finding"].to_string().contains("recorded manager"),
+            "the finding says why this one blocks: {result}"
+        );
+        assert_eq!(revive_debts(&registry(&fixture)).unwrap().len(), 1);
+        assert_eq!(
+            document(&fixture, "worker")["managed_by"]["agent"],
+            "lead",
+            "nothing rejudged the edge past the corrupt manager"
+        );
+
+        // So is the designated coordinator, whose identity decides
+        // whether the lead's grant still authorizes anything.
+        let fixture = owing_worker(&["coord", "lead", "worker"]);
+        corrupt(&fixture, "coord");
+        let result = fixture
+            .manager()
+            .revive("worker", false, None, Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(result["revive_debt_standing"], true, "{result}");
+        assert!(
+            result["debt_outcomes"][0]["finding"]
+                .to_string()
+                .contains("designated coordinator"),
+            "{result}"
+        );
+        assert_eq!(revive_debts(&registry(&fixture)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_live_handover_target_with_a_journal_and_a_debt_isnt_designated() {
+        // A journal wins inside a revive, which is right for the
+        // revive and was wrong for everyone else: the settlement
+        // answered nothing, a live target read as clear, and the
+        // handover designated it beside both the journal and the
+        // debt, with its edge never rejudged.
+        let fixture = setup(&["coord-old", "coord-new"]);
+        let manager = fixture.manager();
+        manager
+            .coordinator_set_in("coord-old", &fixture.root.join("none"))
+            .unwrap();
+        write_revive_debt(
+            &registry(&fixture),
+            &debt("coord-new", "coord-new-generation", &["old-one"], 100.0),
+        )
+        .unwrap();
+        standing_journal(&fixture, "coord-new", "old-one", "coord-new-generation");
+
+        let settled = manager
+            .settle_revive_debts_for("coord-new")
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled["revive_debt_standing"], true, "{settled}");
+        assert_eq!(settled["journal_standing"], true, "{settled}");
+
+        // The journal has to arrive after the handover's opening
+        // load for this to test the debt refusal at all: staged
+        // before it, that load refuses the name as an incomplete
+        // revive and the settlement never runs. So the journal goes,
+        // the old lane's lifecycle lock is held here, and the
+        // handover — which loads its target before it judges the
+        // old lane's stop under that lock — gets the journal back
+        // while it waits. The registered waiter is the event that
+        // proves the load already happened, the way the
+        // direct-report lock tests stage their replacements; no
+        // sleep decides the order.
+        fs::remove_file(registry(&fixture).join(".revives/old-one.json")).unwrap();
+        let holder = manager.lock("coord-old").unwrap();
+        let error = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                manager
+                    .handover("coord-old", "coord-new")
+                    .map_err(|error| error.to_string())
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let report = crate::lock_wait::contention(&registry(&fixture), "coord-old");
+                if report["waiters"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty())
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the handover never registered as a waiter: {report}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            standing_journal(&fixture, "coord-new", "old-one", "coord-new-generation");
+            drop(holder);
+            waiting.join().unwrap()
+        })
+        .unwrap_err();
+        assert!(
+            error.contains("revive debt") && error.contains("designated nobody"),
+            "the debt refusal is the one under test: {error}"
+        );
+        assert_eq!(
+            manager.designated_coordinator().unwrap().as_deref(),
+            Some("coord-old"),
+            "the designation moved beside an unsettled journal and debt"
+        );
+        assert_eq!(manager.load("coord-old").unwrap().lifecycle, "running");
+        assert_eq!(revive_debts(&registry(&fixture)).unwrap().len(), 1);
+        assert_eq!(journals(&registry(&fixture)).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_timeout_names_every_attempts_reports() {
+        use super::super::coordination::{DeparturePreparation, RehomedReport};
+        let preparation = |nonce: &str, reports: &[&str]| DeparturePreparation {
+            nonce: Some(nonce.to_owned()),
+            token: "worker-generation".to_owned(),
+            reports: reports
+                .iter()
+                .map(|name| RehomedReport {
+                    name: (*name).to_owned(),
+                    destination: Some("coord".to_owned()),
+                })
+                .collect(),
+            warnings: vec!["the same warning".to_owned()],
+            unreadable: Vec::new(),
+        };
+        let mut attempt = DepartureAttempt::from_preparation(
+            "worker",
+            preparation("nonce-one", &["helper"]),
+            None,
+        )
+        .unwrap();
+        // Work arrived, the marker went, and the re-wait prepared
+        // again under a new nonce. The first attempt's span stays
+        // moved either way, so the timeout has to name both.
+        attempt
+            .absorb_attempt(preparation("nonce-two", &["parked", "late"]))
+            .unwrap();
+        let note = attempt.moved_words();
+        for named in ["nonce-one", "helper", "nonce-two", "parked", "late"] {
+            assert!(note.contains(named), "{named} missing from {note}");
+        }
+        assert_eq!(
+            note.matches("the same warning").count(),
+            1,
+            "a warning judged again isn't a new fact: {note}"
+        );
+        assert_eq!(attempt.moved_document().as_array().unwrap().len(), 2);
+        assert_eq!(attempt.nonce, "nonce-two");
     }
 }

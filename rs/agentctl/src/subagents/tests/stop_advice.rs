@@ -258,7 +258,13 @@ fn changed_or_untrusted_snapshot_cannot_supply_a_replacement_token_in_advice() {
         }
         let mut recovery = RecoveryAction::Doctor;
         let error = manager
-            .retire_managed_dead_locked(&record, &pinned, &StopOptions::default(), &mut recovery)
+            .retire_managed_dead_locked(
+                &record,
+                &pinned,
+                &StopOptions::default(),
+                &mut recovery,
+                &mut StopRouteOutcome::default(),
+            )
             .unwrap_err();
         assert_eq!(recovery, RecoveryAction::Doctor, "{case}: {error}");
         assert_eq!(error.exit_code(), 75, "{case}");

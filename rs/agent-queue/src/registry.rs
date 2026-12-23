@@ -95,8 +95,10 @@ pub const ALIASES: &str = "aliases";
 /// joined when an older migration moved the former into `agents/` as if it
 /// were an agent (#1425): every known registry directory belongs here, in
 /// one list shared by migration, listing, and doctor. `lean-settings` holds
-/// the rendered settings of coordinator-lean agents (#2322).
-pub const RESERVED_NAMES: [&str; 9] = [
+/// the rendered settings of coordinator-lean agents (#2322), and
+/// `departures` holds one marker per stop in flight, so an agent
+/// taking that name would put its record where the markers live.
+pub const RESERVED_NAMES: [&str; 10] = [
     "archive",
     AGENTS,
     LOCKS,
@@ -106,6 +108,7 @@ pub const RESERVED_NAMES: [&str; 9] = [
     "restore",
     "restore-reports",
     "lean-settings",
+    "departures",
 ];
 /// The registry-wide lock files, `REGISTRY/.<stem>.lock`, that are fixed items, not agents'
 /// layout-1 locks. Layout 1 shared `.coordinator.lock` between the designation and an agent
@@ -739,6 +742,10 @@ mod tests {
         assert!(!is_agent_name("restore-reports"));
         // #2322: the coordinator-lean settings collection is a registry directory.
         assert!(!is_agent_name("lean-settings"));
+        // Departure markers are a registry collection too.
+        fs::create_dir(registry.join("departures")).unwrap();
+        assert!(!is_agent_name("departures"));
+        assert!(locate(&registry, "departures").is_err());
         assert!(locate(&registry, "restore").is_err());
         assert!(names(&registry).unwrap().is_empty());
         assert!(is_tripwire(&registry.join("agents/agent.json")));

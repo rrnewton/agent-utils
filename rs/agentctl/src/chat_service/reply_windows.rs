@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use super::owner_alarm::{Notice, OwnerAlarm};
 use super::{post_alarm_notices, reborrow, save_owner_alarm, service_log, RootMessageTransport};
-use crate::agent::DrainOptions;
+use crate::agent::{DrainOptions, SendKind};
 use crate::chat_runtime::reply_windows::{
     ClosureBatch, ClosureCause, ClosureStep, ReplyWindowRules, SWEEP_INTERVAL,
 };
@@ -215,9 +215,10 @@ impl ReplyWindowWatch {
         self.next_check = now + CHECK_INTERVAL;
         let agent = state.config().agent_name.clone();
         let mut notify = |body: &str, message_id: &str| {
+            // Closure, capacity and gap alarms to the agent alike.
             let options = DrainOptions {
                 ready_timeout: AGENT_NOTICE_READY_TIMEOUT,
-                ..DrainOptions::default()
+                ..DrainOptions::of_kind(SendKind::BridgeNotice)
             };
             manager
                 .send_identified(&agent, body, options, Some(message_id), None)

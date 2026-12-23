@@ -20,6 +20,8 @@ fn ended(name: &str, status: &str, screen: &str, end: f64) -> Observation {
 /// One pending notice, due at `due_at`, for a direct flush.
 fn digest_notice(agent: &str, kind: EpisodeKind, detail: &str, due_at: f64) -> PendingNotice {
     PendingNotice {
+        not_before: None,
+        parked_review: false,
         agent: agent.to_owned(),
         kind,
         since: due_at,
@@ -27,6 +29,7 @@ fn digest_notice(agent: &str, kind: EpisodeKind, detail: &str, due_at: f64) -> P
         next: Vec::new(),
         recipient: None,
         redirected: false,
+        redirected_from: None,
         delivery: None,
         retry: Retry::default(),
         idle_level: kind.idle_escalation().then_some(0),

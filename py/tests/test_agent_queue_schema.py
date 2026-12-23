@@ -155,3 +155,21 @@ def test_tombstone_and_sidecar_validate() -> None:
         sidecar,
         sidecar,
     )
+
+
+def test_send_kinds_match_the_generated_schema() -> None:
+    from agentctl.agent import SEND_KINDS
+
+    schema = load("queue-item")
+    defs = cast(dict[str, object], schema["$defs"])
+    send_kind = cast(dict[str, object], defs["SendKind"])
+    # The set is open: any string validates, and the known kinds ride
+    # as examples rather than as a closed list a newer stamp falls
+    # out of. Producers still refuse a name outside SEND_KINDS.
+    assert send_kind["type"] == "string"
+    assert "oneOf" not in send_kind and "enum" not in send_kind
+    assert tuple(cast(list[str], send_kind["examples"])) == SEND_KINDS
+    for kind in SEND_KINDS:
+        assert validate({"text": "x", "send_kind": kind}, schema, schema) == []
+    assert validate({"text": "x", "send_kind": "from-the-future"}, schema, schema) == []
+    assert validate({"text": "x", "send_kind": 7}, schema, schema)

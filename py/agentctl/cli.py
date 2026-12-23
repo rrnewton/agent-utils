@@ -177,7 +177,8 @@ _HELP_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
         "list", "status", "read", "wait", "doctor", "tree", "capabilities",
     )),
     ("Coordinate", (
-        "chat", "hold", "profiles", "coordinator", "manage", "delegate", "org",
+        "chat", "hold", "profiles", "coordinator", "manage", "delegate", "manager",
+        "park", "unpark", "org",
         "purpose", "set", "progress",
     )),
     ("Names and harnesses", (
@@ -509,15 +510,21 @@ def parser() -> argparse.ArgumentParser:
         "\n\nDirect-report cap: direct_report_cap in REGISTRY/settings.json bounds one manager's live "
         "(running or starting) effective direct reports (a JSON integer from 0 to 1000000; default 8 "
         "when absent or null, 0 turns the cap off, and an unusable value warns and uses 8). A warning "
-        "prints at 6 or more effective direct reports, whatever enabled cap is set. Only resolved "
-        "in-registry edges count, cycle cuts included; unowned, stale-token and other-registry lanes "
-        "count for nobody (#3103), though the agent a start creates counts once for its own check, a sub-coordinator's reports do not count at the root, and stopped, "
+        "prints at 6 or more effective direct reports, whatever enabled cap is set. Counting reads the "
+        "role-effective tree this edition derives from the recorded fields: a live lane counts against "
+        "its role-effective parent when its in-registry edge resolves (cycle cuts included), when a "
+        "deliberate-unowned marker stands, or when its park's review has passed, while an unexpired park "
+        "spends no span and lanes that were already free-floating, stale-token and other-registry lanes "
+        "included, count for nobody (#3103). A nominal, finished, parked, departing, declined or revoked "
+        "manager relieves nobody's span, so its reports roll up to the nearest manager who is real, and a "
+        "malformed departure marker stops the cap until an operator removes it, cap off included. The agent "
+        "a start creates counts once for its own check, a real sub-coordinator's reports do not count at the root, and stopped, "
         "stopping, launch-failed, and unreadable records count nowhere (unreadable ones are named). "
-        "This edition records no manager edge, so its start always counts at the designated coordinator "
-        "and can refuse where a Rust start under a sub-coordinator would allow; with no designated "
+        "This edition records no manager edge, so its start always counts at the designated coordinator and stamps the deliberate-unowned marker before the first save, which keeps the lane counting in every later check; it "
+        "can refuse where a Rust start under a sub-coordinator would allow; with no designated "
         "coordinator there is nobody to cap. A start over the cap refuses with exit 1 before any pane, "
-        "record, slot claim, or brief, naming the manager and reports and printing the split that fits "
-        "(#3129): one Rust start that creates a sub-coordinator taking a fitted counted subset "
+        "record, slot claim, or brief, naming the manager and reports, parking and retiring finished "
+        "reports first, and printing the split that fits (#3129): one Rust start that creates a sub-coordinator taking a fitted counted subset "
         "(--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing "
         "PROFILE and the brief to choose), the same subset delegated to an existing live "
         "sub-coordinator with room, then a stop command; where no single start can fit both "
@@ -744,7 +751,7 @@ def parser() -> argparse.ArgumentParser:
         "replaying its launch spec (launch_spec in status: what ran, written at start and read from the pinned process at "
         "adopt and anchor) with one explicit resume. A record without a spec is rebuilt from its launch policy and profile; "
         "an adopted record needs a spec, and its old pane is left open. "
-        "Preserves the old quarantine in its archive; queued prompts are carried into the new generation and delivered once it is ready.",
+        "Preserves the old quarantine in its archive; queued prompts are carried into the new generation and delivered once it is ready. A lane that holds recorded reports, carries coordination fields, or stands departing is the Rust edition's to revive, so this edition refuses it by name (a dry run reports it blocked) rather than reviving a stale edge; a deliberate-unowned marker alone revives here.",
         "agentctl revive reviewer\n  agentctl revive --all --dry-run")
     revive.add_argument("name", nargs="?", metavar="NAME", help="registered session name; required unless --all is used")
     revive.add_argument("--all", action="store_true", help="consider every registered name; continue past blocked records")
@@ -786,7 +793,9 @@ def parser() -> argparse.ArgumentParser:
         "re-arm notice), or when Claude Code, whose "
         "screen counts background work without naming it, shows its background-task exit dialog. "
         "Edition note: same-pane reuse is implemented only by the Rust edition; this edition relaunches "
-        "in a fresh tab and closes the old pane (see agent-utils-986).",
+        "in a fresh tab and closes the old pane (see agent-utils-986). A coordinated lane refuses here "
+        "before any wait or exit, naming the Rust restart, since a restart ends in a revive this edition "
+        "can't settle for it.",
         "agentctl restart reviewer --when-idle", named=False)
     restart.add_argument("name", nargs="?", metavar="NAME", help="registered session name; required unless --team is used")
     restart.add_argument("--team", action="store_true",
@@ -818,7 +827,7 @@ def parser() -> argparse.ArgumentParser:
         "agentctl promote reviewer", named=True)
     promote.add_argument("--expected-token", metavar="TOKEN", help="require this record generation")
 
-    stop = command("stop", "Stop an owned runtime, or unregister an adopted runtime without closing it, and archive state.",
+    stop = command("stop", "Stop an owned runtime, or unregister an adopted runtime without closing it, and archive state. A lane that holds recorded reports, carries coordination fields, or stands departing is the Rust edition's to stop, so this edition refuses it by name rather than stranding its span; a deliberate-unowned marker alone stops here.",
         "agentctl stop reviewer\nagentctl stop reviewer --retire-dead-adoption --expected-token TOKEN --expected-record-sha256 SHA256", named=True)
     stop.add_argument("--expected-token", metavar="TOKEN",
         help="require this exact current registry generation (raw token or its sha256:<12 hex> marker); mandatory for dead managed or adopted recovery")
@@ -883,7 +892,11 @@ def parser() -> argparse.ArgumentParser:
                    "manager's live effective direct reports and leave it over direct_report_cap in "
                    "REGISTRY/settings.json (default 8, 0 off, warning at 6) refuses with exit 1; a "
                    "no-increase move, a stopped agent, or a retry is allowed, and --pin and --unpin are "
-                   "exempt.",
+                   "exempt. The destination must be real -- the coordinator, a granted "
+                   "manager, or the lane's own creator -- and --clear on a lane whose edge "
+                   "counted stamps a deliberate-unowned marker, so it counts against the "
+                   "coordinator in every later check; `agentctl park` is where finished lanes "
+                   "go.",
          "agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n  agentctl manage worker-1"),
         ("delegate", "Move a subset of one manager's effective direct reports (stopped lanes may move) "
                      "to an existing live "
@@ -897,14 +910,61 @@ def parser() -> argparse.ArgumentParser:
                      "warning at 6) refuses with exit 1. One message with the caller's brief and a "
                      "generated roster queues to SUB only, a retry briefs nobody twice, and --dry-run "
                      "(default: off) prints the validated move and counts and writes and sends nothing. "
-                     "Output is one JSON document either way.",
+                     "Output is one JSON document either way. A target with no manager role "
+                     "gets the grant in the same command, which needs standing over the target "
+                     "and the reports' source, and the generated charter goes last and says it "
+                     "wins.",
          "agentctl delegate --to lieutenant worker-1 worker-2 --brief-file brief.md\n"
          "  agentctl delegate --to lieutenant worker-1 worker-2 --brief-file brief.md --dry-run"),
+        ("manager", "Grant, revoke, decline, or list explicit manager roles, the role that lets "
+                    "an agent hold reports it did not itself create (Rust edition only; this "
+                    "edition refuses): `agentctl manager grant NAME [--brief-file PATH]`, "
+                    "`manager revoke NAME`, `manager decline`, and `manager list`. The owner "
+                    "console and the designated coordinator grant anyone but the coordinator, a "
+                    "granted manager grants inside its own role-effective subtree, and a "
+                    "creation-only manager grants nobody. The charter agentctl generates goes "
+                    "last and says it wins over a brief that contradicts it, decline is the "
+                    "proved caller giving its own role back so it takes no name, and decline and "
+                    "revoke stick until a fresh grant. A finished worker never holds reports, so "
+                    "a parked, finished, or departing lane refuses as a target. Every verb prints "
+                    "one JSON document; exit 1 for a validation refusal and 75 for a write or "
+                    "charter-send failure.",
+         "agentctl manager grant lieutenant --brief-file brief.md\n"
+         "  agentctl manager list\n  agentctl manager decline"),
+        ("park", "Park finished or idle lanes on the coordinator's own list, with a reason and a "
+                 "date by which somebody looks again (Rust edition only; this edition refuses): "
+                 "`agentctl park NAME... --reason TEXT --review-in DAYS [--dry-run]`. Parking is "
+                 "a field on the lane, not an edge to a worker, so a parked lane reports to the "
+                 "designated coordinator and spends no span until its review passes, when it "
+                 "counts again and its held routine notices go out together. Parking quiets "
+                 "bookkeeping, never alarms. --reason is one bounded line and --review-in is "
+                 "more than 0 and at most 7 days, both required; only the coordinator or the "
+                 "owner console parks, and a manager with live reports, the coordinator, and a "
+                 "stopped lane refuse. --dry-run (default: off) writes nothing. Output is one "
+                 "JSON document either way.",
+         "agentctl park lane-a lane-b --reason 'finished; awaiting retirement' --review-in 2\n"
+         "  agentctl park lane-a --reason 'waiting on an upstream fix' --review-in 0.5 --dry-run"),
+        ("unpark", "Take lanes off the coordinator's parked list (Rust edition only; this "
+                   "edition refuses): `agentctl unpark NAME... [--dry-run]`. The remembered "
+                   "manager comes back only when that edge still resolves, is authorized now, "
+                   "and closes no cycle; otherwise the lane lands on the designated coordinator, "
+                   "or takes the deliberate-unowned marker when no designation resolves. The cap "
+                   "judges the result as a move, so an unpark that would increase a manager past "
+                   "direct_report_cap in REGISTRY/settings.json (default 8, 0 off) refuses with "
+                   "exit 1. --dry-run (default: off) writes nothing. Output is one JSON document "
+                   "either way.",
+         "agentctl unpark lane-a --dry-run\n  agentctl unpark lane-a lane-b"),
         ("org", "Move the control tree without losing who reports to whom, or name a team "
                 "speaker (Rust edition only; this edition refuses): `agentctl org move --root "
                 "NAME [--dry-run] [--json]` inserts a new root above the current coordinator, "
-                "which keeps every implicit and explicit report, and `agentctl org move NAME "
-                "--under PARENT [--dry-run] [--json]` moves one agent and its subtree. Text is "
+                "which keeps only the span its authorized edges prove, under a preservation "
+                "grant where it can still hold reports; parked and deliberate-unowned lanes "
+                "follow the designation, while free, stale, malformed, self, foreign and "
+                "cycle-cut lanes display under whichever root stands, records untouched, "
+                "because looking like a report never proved one. `agentctl org move NAME "
+                "--under PARENT [--dry-run] [--json]` moves one agent and its subtree, "
+                "pinning a roll-up the move would otherwise carry with it and never "
+                "touching a parked lane or an authorized edge already in use. Text is "
                 "the default, with before and after trees; --json prints schema "
                 "agentctl-org-move/v1. --dry-run (default: off) takes no locks and writes "
                 "nothing, a real run reads the registry back under its locks, ambiguous cases "
@@ -914,11 +974,18 @@ def parser() -> argparse.ArgumentParser:
                 "speaker grant NAME`, `revoke NAME`, and `list` manage the root-granted team "
                 "speaker: the proved coordinator or the owner console grants and revokes, list "
                 "prints schema agentctl-team-speakers/v1 with no raw token, and a new root "
-                "makes a grant not current.",
+                "makes a grant not current. `agentctl org audit [--json]` is the partial read "
+                "a registry with something wrong in it needs: unclassified managers and where "
+                "their reports roll up to, finished managers, overdue parks, standing "
+                "departures, unreadable records, and every finding's remedy, writing nothing "
+                "and creating no lock file. `agentctl org departure cancel NAME [--token TOKEN]` "
+                "clears a departure a stop or replace left standing, with --token naming an "
+                "older generation a successor has replaced.",
          "agentctl org move --root liaison --dry-run\n"
          "  agentctl org move lane-a --under lieutenant\n"
          "  agentctl org speaker grant lieutenant\n"
-         "  agentctl org speaker list"),
+         "  agentctl org speaker list\n  agentctl org audit --json\n"
+         "  agentctl org departure cancel lane-a"),
         ("set", "Change a registered agent's durable settings, such as whether it is a standing agent (Rust "
          "edition only; this edition refuses).", "agentctl set reviewer-1 --standing"),
         ("purpose", "Show, set, or clear the one-line purpose recorded for an agent (Rust edition only; this "
@@ -1062,7 +1129,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
-_RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "org", "set",
+_RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "manager", "park", "unpark", "org", "set",
               "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a

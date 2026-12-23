@@ -44,6 +44,7 @@ def _record(
     registry: Path, name: str, *, lifecycle: str = "running",
     adapter: str = "herdr", backend: str = "herdr", mode: str = "interactive",
     managed_by: dict[str, object] | None = None,
+    extra: dict[str, object] | None = None,
 ) -> dict[str, object]:
     registry.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = registry / "agents" / name
@@ -57,6 +58,8 @@ def _record(
     ).to_document()
     if managed_by is not None:
         document["managed_by"] = managed_by
+    if extra:
+        document.update(extra)
     path = directory / "agent.json"
     path.write_text(json.dumps(document), encoding="utf-8")
     os.chmod(path, 0o600)
@@ -70,6 +73,22 @@ def _designate(registry: Path, name: str, *, token: str | None = None) -> None:
         "token": token if token is not None else f"tok-{name}", "set_at": 0,
     }), encoding="utf-8")
     os.chmod(path, 0o600)
+
+
+def _grant(registry: Path, coordinator: str = "coord", **overrides: object) -> dict[str, object]:
+    """A current explicit manager grant, as the Rust writer stamps it."""
+    role: dict[str, object] = {
+        "schema": "agentctl-manager-role/v1", "state": "granted",
+        "grant_id": "0123456789abcdef0123456789abcdef",
+        "root": {"name": coordinator, "registry": os.path.realpath(registry),
+                 "token": f"tok-{coordinator}"},
+        "changed_at": 1.0,
+        "proof": {"kind": "designated-coordinator", "agent": coordinator,
+                  "token": f"tok-{coordinator}"},
+        "charter_attempt": 1,
+    }
+    role.update(overrides)
+    return {"manager_role": role}
 
 
 def _settings(registry: Path, text: str) -> None:
@@ -88,8 +107,15 @@ def _reports(registry: Path, count: int) -> list[str]:
 
 
 def _split(registry: Path, names: list[str]) -> str:
-    """The fitted sub-coordinator guidance (#3129), spelled whole."""
+    """The fitted guidance (#3129), spelled whole, parking first. No
+    lane in these fixtures is finished, so the park command keeps its
+    NAME placeholder and no stop command names a live lane."""
     return (
+        "park finished reports first "
+        f"('agentctl --registry {registry} park NAME --reason "
+        "'finished; awaiting retirement' --review-in 2', swapping in the "
+        "finished names) or retire them, because finished work needs no "
+        "sub-coordinator; if live work still fills the span, "
         "create a sub-coordinator that takes a subset in one start "
         f"('agentctl --registry {registry} start SUB --cwd DIR --profile PROFILE "
         f"--managed-by coord --file BRIEF_FILE --takes-reports {','.join(names)}', "
@@ -227,16 +253,17 @@ def test_effective_tree_counts_owned_cycle_and_live_only(
     _designate(registry, "coord")
     _record(registry, "free")
     _record(registry, "starting-one", lifecycle="starting")
-    _record(registry, "sub", managed_by=_edge(registry, "coord"))
+    _record(registry, "sub", managed_by=_edge(registry, "coord"), extra=_grant(registry))
     _record(registry, "leaf", managed_by=_edge(registry, "sub"))
     _record(registry, "stale", managed_by=_edge(registry, "sub", token="tok-absent"))
     _record(registry, "foreign", managed_by=_edge(
         registry, "sub", registry_text=str(tmp_path / "elsewhere")))
     _record(registry, "selfy", managed_by=_edge(registry, "selfy"))
-    # Sorted walk: cycle-a is on the cycle and is cut to the root;
+    # A cycle the authorized edges themselves form (both members
+    # hold grants): cycle-a is on it and is cut to the root;
     # cycle-b keeps cycle-a, and cycle-c merely leads in and keeps it too.
-    _record(registry, "cycle-a", managed_by=_edge(registry, "cycle-b"))
-    _record(registry, "cycle-b", managed_by=_edge(registry, "cycle-a"))
+    _record(registry, "cycle-a", managed_by=_edge(registry, "cycle-b"), extra=_grant(registry))
+    _record(registry, "cycle-b", managed_by=_edge(registry, "cycle-a"), extra=_grant(registry))
     _record(registry, "cycle-c", managed_by=_edge(registry, "cycle-a"))
     _record(registry, "stopped-sub", lifecycle="stopped",
             managed_by=_edge(registry, "coord"))
@@ -262,11 +289,12 @@ def test_effective_tree_counts_owned_cycle_and_live_only(
     assert assessment.root == "coord" and assessment.cap == 8
     assert assessment.corrupt == ("both", "corrupt")
     # #3103: free, stale, foreign, self-edge and starting-unowned lanes
-    # count for nobody; the cycle cut and recorded sub count.
-    assert assessment.reports["coord"] == ("cycle-a", "sub")
+    # count for nobody; the cycle cut and granted sub count, and a
+    # stopped manager holds nothing, so its child rolls up to the root.
+    assert assessment.reports["coord"] == ("cycle-a", "kept-child", "sub")
     assert assessment.reports["sub"] == ("leaf",)
     assert assessment.reports["cycle-a"] == ("cycle-b", "cycle-c")
-    assert assessment.reports["stopped-sub"] == ("kept-child",)
+    assert assessment.reports["stopped-sub"] == ()
     counted = {child for reports in assessment.reports.values() for child in reports}
     assert not counted & {"gone", "going", "failed", "corrupt", "both", "coord"}
     warnings = manager._check_direct_report_cap("new-one")
@@ -347,7 +375,7 @@ def test_nested_and_scan_only_records_count(
     registry = manager.registry
     _record(registry, "coord")
     _designate(registry, "coord")
-    _record(registry, "sub", managed_by=_edge(registry, "coord"))
+    _record(registry, "sub", managed_by=_edge(registry, "coord"), extra=_grant(registry))
     template = _record(registry, "leaf", managed_by=_edge(registry, "sub"))
     nested = _nested_v2_record(
         template, "nested-leaf", "tok-nested-leaf",
@@ -365,6 +393,10 @@ def test_nested_and_scan_only_records_count(
     assert assessment.reports["sub"] == ("leaf", "nested-leaf")
     assert assessment.reports["coord"] == (
         "cloud-one", "sub", "tmux-foreign", "tmux-one", "wrapper-one")
+    # The listing reads the cap's scan, so a lane this edition
+    # can't drive still nests where Rust hangs it.
+    assert manager._children_counts()["coord"] == 5
+    assert manager._children_count("sub") == 2
 
 
 def test_no_root_and_unresolved_designation_cap_nobody(
@@ -413,8 +445,8 @@ def test_eighth_report_starts_with_warning_in_result_and_stderr(
     manager, fake = setup(tmp_path, monkeypatch)
     _reports(manager.registry, 7)
     result = manager.start("eighth", cwd=str(tmp_path), harness="codex", brief="work")
-    # The subject counts for its own check but records no edge, so the
-    # fitted subset names counted reports only (#3129).
+    # The fitted subset names the reports counted before the start, so
+    # the guidance never suggests parking the lane just created.
     warning = ('direct reports: manager "coord" now has 8 effective direct reports '
                "(direct_report_cap 8); plan a sub-coordinator split before the cap "
                f"forces one: {_split(manager.registry, ['report-a', 'report-b'])}")
@@ -449,7 +481,9 @@ def test_ninth_refuses_before_slot_pane_record_or_brief(
     assert "Python records no manager edge, so this start counts at the designated" in message
     assert f"agentctl --registry {registry} manage ninth --by MANAGER" in message
     assert "got 8.0" in message and "using the default direct-report cap of 8" in message
-    assert "finished" not in message and "idle" not in message
+    # Park-first guidance names finished work without claiming any
+    # lane here is finished; idle still isn't claimed at all.
+    assert "swapping in the finished names" in message and "idle" not in message
     assert not log.exists(), "the slot shell-command query ran"
     assert fake.presentations == [] and fake.launched == [] and fake.submitted == []
     assert not (registry / "agents" / "ninth").exists()
@@ -529,9 +563,11 @@ def test_headless_eighth_warns_and_ninth_refuses_before_worker(
     warnings = cast(list[str], result["direct_report_warnings"])
     assert len(warnings) == 1 and "now has 8 effective direct reports" in warnings[0]
     assert warnings[0] in capsys.readouterr().err
-    # The eighth is unowned and counts for nobody (#3103); an eighth
-    # recorded report is what refuses the next start.
-    _record(sessions.registry, "report-h", managed_by=_edge(sessions.registry, "coord"))
+    # The eighth carries the deliberate-unowned marker, so it counts
+    # at the root itself and the next start is the one refused.
+    eighth = json.loads((sessions.registry / "agents" / "eighth" / "agent.json").read_text())
+    assert eighth["unowned"]["schema"] == "agentctl-unowned/v1"
+    assert eighth["unowned"]["reason"] == "no-edges" and "managed_by" not in eighth
     before = list(calls)
     with pytest.raises(AgentRefused, match="would make 9"):
         sessions.start_session("ninth", cwd=str(tmp_path), mode="headless", brief="no")
@@ -601,7 +637,7 @@ def test_revive_is_exempt_over_the_cap(
     assert result["revived"] is True
 
 
-def test_concurrent_unowned_starts_do_not_count_each_other(
+def test_concurrent_starts_count_each_other_through_the_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, fake = setup(tmp_path, monkeypatch)
@@ -630,12 +666,12 @@ def test_concurrent_unowned_starts_do_not_count_each_other(
     for thread in threads:
         thread.join(timeout=30)
     assert not any(thread.is_alive() for thread in threads)
-    # Each subject counts once for its own check (#3103), but an unowned
-    # record counts for nobody afterwards, so both starts pass and the
-    # recorded span is still seven.
-    assert sorted(outcomes) == ["started", "started"]
-    assert len(fake.launched) == 2
-    assert len(manager._direct_report_assessment().reports["coord"]) == 7
+    # The marker rides the first save under the cap leaf, so whichever
+    # start loses the race reads a span the winner already spends:
+    # one starts, one refuses, and the counted span is eight.
+    assert sorted(outcomes) == ["refused", "started"]
+    assert len(fake.launched) == 1
+    assert len(manager._direct_report_assessment().reports["coord"]) == 8
     assert (manager.registry / ".direct_reports.lock").exists()
 
 
@@ -664,6 +700,20 @@ def test_rust_only_delegate_manage_and_takes_reports_by_name(
          "org is implemented only by the Rust"),
         (["--registry", str(registry), "org", "speaker", "list"],
          "org is implemented only by the Rust"),
+        (["--registry", str(registry), "manager", "grant", "sub"],
+         "manager is implemented only by the Rust"),
+        (["--registry", str(registry), "manager", "decline"],
+         "manager is implemented only by the Rust"),
+        (["--registry", str(registry), "manager", "list"],
+         "manager is implemented only by the Rust"),
+        (["--registry", str(registry), "park", "a", "--reason", "finished",
+          "--review-in", "2"], "park is implemented only by the Rust"),
+        (["--registry", str(registry), "unpark", "a"],
+         "unpark is implemented only by the Rust"),
+        (["--registry", str(registry), "org", "audit", "--json"],
+         "org is implemented only by the Rust"),
+        (["--registry", str(registry), "org", "departure", "cancel", "a"],
+         "org is implemented only by the Rust"),
         (["--registry", str(registry), "coordinator", "repair-reports", "--apply"],
          "coordinator is implemented only by the Rust"),
         (["--registry", str(registry), "start", "new-one",
@@ -690,9 +740,17 @@ def test_help_states_cap_and_rust_only_syntax(
                    "default 8", "no-increase"],
         "delegate": ["delegate --to SUB NAME... --brief-file PATH [--dry-run]",
                      "direct_report_cap", "default 8", "roster", "JSON"],
-        "org": ["org move --root NAME [--dry-run] [--json]",
+"org": ["org move --root NAME [--dry-run] [--json]",
                 "org move NAME --under PARENT", "agentctl-org-move/v1",
-                "agentctl-team-speakers/v1", "org speaker list", "exit 1", "75"],
+                "agentctl-team-speakers/v1", "org speaker list", "exit 1", "75",
+                "org audit [--json]", "org departure cancel NAME [--token TOKEN]",
+                "unclassified"],
+        "manager": ["manager grant NAME [--brief-file PATH]", "manager decline",
+                    "charter", "finished worker never holds reports", "JSON"],
+        "park": ["park NAME... --reason TEXT --review-in DAYS [--dry-run]",
+                 "at most 7 days", "never alarms", "JSON"],
+        "unpark": ["unpark NAME... [--dry-run]", "authorized now",
+                   "direct_report_cap"],
         "coordinator": ["coordinator repair-reports [--from OLD] [--apply]",
                         "rewires the old generation's reports first",
                         "writing nothing by default", "Rust edition only"],
@@ -797,16 +855,17 @@ def test_status_names_the_owner_principal_only_for_the_coordinator(
 def test_tree_children_warn_only_when_materially_uncounted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#3129, spelled as the Rust edition spells it: unowned lanes
-    still count for nobody (#3103), so the start succeeds, and only
-    the warning names the load the cap cannot see."""
+    """#3129, spelled as the Rust edition spells it: lanes that were
+    already free-floating still count for nobody (#3103), so the start
+    succeeds, and only the warning names the load the cap cannot see.
+    The start's own lane isn't that load, since its marker counts it."""
     manager, _fake = setup(tmp_path, monkeypatch)
     registry = manager.registry
     _record(registry, "coord")
     _designate(registry, "coord")
     _record(registry, "free-a")
-    # Two uncounted tree children after the start, the subject this
-    # edition leaves unowned included: no warning.
+    # One uncounted tree child after the start, because the subject
+    # counts through its marker: no warning.
     assert manager._check_direct_report_cap("own") == []
 
     for name in ("lane-a", "lane-b"):
@@ -821,10 +880,10 @@ def test_tree_children_warn_only_when_materially_uncounted(
     warnings = manager._check_direct_report_cap("own")
     assert warnings == [
         'direct reports: manager "coord" has 6 live tree children, but '
-        "the cap counts only 0 recorded direct reports; 6 lanes hang "
+        "the cap counts only 1 direct reports; 5 lanes hang "
         "there in the tree without counting (foreign, free-a, lane-a, "
-        "lane-b, own, selfish), because unowned, stale-token and "
-        "other-registry lanes count for nobody and the cap will not "
+        "lane-b, selfish), because free-floating, stale-token, "
+        "other-registry and unexpired-parked lanes count for nobody and the cap will not "
         "refuse for them. Record a manager for lanes this team owns "
         f"('agentctl --registry {registry} manage NAME --by MANAGER'); "
         "2 of them name this coordinator and this registry with a stale "
@@ -854,6 +913,6 @@ def test_adopt_carries_the_tree_warning(
     assert len(warnings) == 1, warnings
     assert (
         'direct reports: manager "coord" has 3 live tree children, '
-        "but the cap counts only 0 recorded direct reports; 3 lanes "
+        "but the cap counts only 0 direct reports; 3 lanes "
         "hang there in the tree without counting "
         "(free-a, free-b, recovered)" in warnings[0])

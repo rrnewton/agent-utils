@@ -233,6 +233,8 @@ impl AgentctlQueueDeliverer {
     /// reader may ignore until P2 teaches drainers to honour them.
     fn document(&self, id: &str, envelope: &Value, rendered: &str) -> Value {
         let mut item = agent_queue::queue::plain_item(id, rendered);
+        // Team routing is ordinary CLI traffic, however it arrived.
+        agent_queue::schema::stamp_send_kind(&mut item, agent_queue::SendKind::Ordinary);
         if let Some(obj) = item.as_object_mut() {
             // No `not_after` on the item (#2420 R4b): a drainer sets an item past its not_after
             // aside untyped, so a team message accepted in time but drained late was lost. The

@@ -973,7 +973,6 @@ pub(super) struct TurnRunnerStop {
     runtime_lock: Option<File>,
     evidence: Evidence,
     home: String,
-    destination: PathBuf,
 }
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
@@ -1040,14 +1039,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "retiring headless worker {name:?}, whose runner has exited, requires --expected-token"
             )));
         }
-        let (_archive, destination) = self.archive_destination(&initial.record)?;
+        self.check_archive_destination(&initial.record)?;
         Ok(TurnRunnerStop {
             pinned,
             initial,
             runtime_lock,
             evidence,
             home,
-            destination,
         })
     }
 
@@ -1059,6 +1057,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: AgentRecord,
         options: &StopOptions,
         recovery: &mut RecoveryAction,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         let name = record.name.clone();
         let TurnRunnerStop {
@@ -1067,7 +1066,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             runtime_lock,
             evidence,
             home,
-            destination,
         } = self.turn_runner_stop_guards(&record, options, recovery)?;
         let current = self.managed_record_snapshot(&pinned, &record.token)?;
         if !current.same_generation(&initial) {
@@ -1075,6 +1073,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "refusing to retire headless worker {name:?}: registry record changed"
             )));
         }
+        // Checked in the guards, created by the route, and rechecked
+        // before the stopped bytes cross the point of no return.
+        let (_, destination) = self.archive_destination(&initial.record)?;
         let mut stopped = current.record;
         stopped.lifecycle = "stopped".to_owned();
         let mut stopped_bytes = serde_json::to_vec_pretty(&stopped)
@@ -1089,9 +1090,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let state_path = fs::symlink_metadata(&state)
             .is_ok()
             .then(|| state.to_string_lossy().into_owned());
+        // The runtime was proved dead before anything here ran, so
+        // the stopped bytes and the publication are the whole
+        // outcome: a guard refusal above is clean, and an ambiguous
+        // publication keeps the departure marker.
+        outcome.crossed();
+        // The stop's own exact bytes, under its prepared departure.
         atomic_replace_bytes(&pinned, "agent.json", &stopped_bytes)
             .map_err(|error| *error.error)?;
-        self.publish_pinned_directory(&pinned, &destination, &stopped_bytes)?;
+        self.publish_pinned_directory_reporting(&pinned, &destination, &stopped_bytes, outcome)?;
         self.raise_archived_at(&destination);
         drop(runtime_lock);
         let runtime = relocate_receipt_paths(

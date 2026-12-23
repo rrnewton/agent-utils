@@ -1,26 +1,15 @@
 //! The direct-report cap and delegation (#3015
 //! agentctl-direct-report-cap).
 //!
-//! Counted reports are `running` or `starting` records with a resolved
-//! in-registry edge whose effective parent is the manager (#3103
-//! direct-report-unowned): unowned and other-registry lanes the tree
-//! merely hangs at the root count for nobody, cycle cuts count, a
-//! stopped parent keeps its live children, and a
-//! corrupt record counts for nobody and is named. Every change is
-//! judged by simulating the whole graph, because moving one lane can
-//! move a cycle cut and other lanes with it. Counting only recorded
-//! edges is deliberate, so a success still warns when live tree
-//! children materially exceed the counted span (#3129): the cap will
-//! not refuse for that load, and only a warning can name it. A
-//! coordinator replacement rewires the reports the old generation's
-//! tokens prove, and `coordinator repair-reports` audits or repairs
-//! the stranded set an earlier replacement left, neither of them
-//! claiming an unowned or other-registry lane. A rewire that would
-//! leave the coordinator in a raw cycle clears its own manager edge
-//! first, because the strict cycle checks would otherwise refuse
-//! the very split the warnings print; a repair apply also refuses
-//! while a record is unreadable, since that record might answer to
-//! a token the audit can only call unanswered by any readable one.
+//! The cap reads the role-effective tree's parents and counting
+//! flag. A nominal manager relieves nobody's span, an overdue park
+//! and a deliberate-unowned marker count at the coordinator, free
+//! and stale lanes count for nobody, and finished work's remedy is
+//! parking or retiring it before any split. Every change simulates
+//! the whole tree state, because a grant or a finish moves lanes an
+//! edge-only picture wouldn't. Delegate grants an ungranted target
+//! in the same command when the actor has standing, and its one
+//! message carries the brief, the roster, and the charter last.
 //!
 //! `.direct_reports.lock` is a leaf lock: taken only after any
 //! lifecycle locks, identity where identity is already held, and
@@ -49,9 +38,12 @@
 //! write itself, so no start can record a lane under the old
 //! coordinator in between. Their lane set is dynamic, so a set that
 //! changed while its locks were taken drops them and plans again,
-//! bounded, rather than locking a new name out of sorted order. No
-//! path holds it under a queue delivery,
-//! binding, or pane lock, and nothing inside it waits for or tries
+//! bounded, rather than locking a new name out of sorted order.
+//! Binding stands beside it on the tree writers above, and a
+//! finished-stamp round is the path that holds it under a queue's
+//! `.delivery.lock`, taking every lock in its set as a nonblocking
+//! try so it waits on nothing while holding anything; no pane lock
+//! stands beside it, and nothing inside it waits for or tries
 //! another lock, so a drain's delivery yield and pane retake, a
 //! countermand's second pane, per-item claim tries, and layout
 //! migration's tries inside an agent directory add no edge to or from
@@ -67,15 +59,19 @@
 //! later repair calls that lane stranded.
 
 use super::control::{
-    cleaned_purpose, control_nodes, designated_record_from, effective_tree, resolve,
-    start_edge_warning, ControlNode, Designation, Edge, EffectiveTree, CREATED_BY,
-    DESIGNATION_FILE, MANAGED_BY, PROOF_ANCESTRY, PROOF_ASSIGNED,
+    cleaned_purpose, control_nodes_at, current_grant, designated_record_from, effective_tree,
+    resolve, start_edge_warning, ControlNode, Designation, Edge, EffectiveTree, RecordPin,
+    CREATED_BY, DESIGNATION_FILE, MANAGED_BY, PROOF_ANCESTRY, PROOF_ASSIGNED,
+};
+use super::coordination::{
+    unowned_marker, Departures, EdgesOff, ManagerRole, NodeChange, Simulation, TreeContext,
+    TreeState, Unowned,
 };
 use super::*;
 use crate::sender_header::Sender;
 
 /// The leaf registry lock serialising cap checks with record creation.
-const DIRECT_REPORTS_LOCK: &str = ".direct_reports.lock";
+pub(super) const DIRECT_REPORTS_LOCK: &str = ".direct_reports.lock";
 
 /// Edges one start prepared once: the cap checks and the record use
 /// the same explicit and ancestry edges, never a reread tree.
@@ -84,15 +80,21 @@ pub(super) struct PreparedCreation {
     explicit: Option<Edge>,
     ancestry: Option<Edge>,
     record_edges: bool,
+    /// A departing caller keeps `created_by` as provenance, but
+    /// no `managed_by` lands on it and the marker does instead.
+    departing_caller: bool,
+    unowned: Option<Unowned>,
 }
 
 impl PreparedCreation {
     /// The `managed_by` edge the record will carry: explicit first,
     /// else ancestry when edges are recorded.
     fn managed(&self) -> Option<Edge> {
-        self.explicit
-            .clone()
-            .or_else(|| self.record_edges.then(|| self.ancestry.clone()).flatten())
+        self.explicit.clone().or_else(|| {
+            (self.record_edges && !self.departing_caller)
+                .then(|| self.ancestry.clone())
+                .flatten()
+        })
     }
 }
 
@@ -114,46 +116,61 @@ pub(super) struct TakesChecked {
 
 /// One registry snapshot for cap decisions: readable records in name
 /// order, unreadable registered names, and the designated root.
-struct Snapshot {
-    records: Vec<AgentRecord>,
-    unreadable: Vec<String>,
-    designated: Option<String>,
-    designation_unresolved: bool,
-    registry: String,
+pub(super) struct Snapshot {
+    pub(super) records: Vec<AgentRecord>,
+    pub(super) unreadable: Vec<String>,
+    pub(super) designated: Option<String>,
+    pub(super) designation_unresolved: bool,
+    pub(super) registry: String,
+    pub(super) departures: Departures,
+    pub(super) now: f64,
 }
 
 impl Snapshot {
-    fn nodes(&self) -> Vec<ControlNode> {
-        control_nodes(&self.records)
+    pub(super) fn nodes(&self) -> Vec<ControlNode> {
+        control_nodes_at(&self.records, &self.departures, self.now)
+    }
+    pub(super) fn state(&self) -> TreeState {
+        TreeState {
+            nodes: self.nodes(),
+            designated: self.designated.clone(),
+            registry: self.registry.clone(),
+            now: self.now,
+        }
+    }
+    pub(super) fn simulate_state(
+        &self,
+        simulation: &Simulation,
+    ) -> (Vec<ControlNode>, EffectiveTree) {
+        self.state().simulated_tree(simulation)
     }
 
-    fn tree(&self, nodes: &[ControlNode]) -> EffectiveTree {
+    pub(super) fn tree(&self, nodes: &[ControlNode]) -> EffectiveTree {
         effective_tree(nodes, Path::new(&self.registry), self.designated.as_deref())
     }
 
-    fn record(&self, name: &str) -> Option<&AgentRecord> {
+    pub(super) fn record(&self, name: &str) -> Option<&AgentRecord> {
         self.records.iter().find(|record| record.name == name)
     }
 
-    /// The whole graph with `changes` applied to `managed_by` edges
-    /// and `added` joined, nodes restored to name order.
-    fn simulate(
+    pub(super) fn context<'a>(&'a self, nodes: &'a [ControlNode]) -> TreeContext<'a> {
+        TreeContext::new(nodes, &self.registry, self.designated.as_deref())
+    }
+
+    /// Edge-only shorthand over the whole-state simulation.
+    pub(super) fn simulate(
         &self,
         changes: &BTreeMap<String, Option<Edge>>,
         added: Option<ControlNode>,
     ) -> (Vec<ControlNode>, EffectiveTree) {
-        let mut nodes = self.nodes();
-        for node in &mut nodes {
-            if let Some(edge) = changes.get(&node.name) {
-                node.managed_by = edge.clone();
-            }
-        }
-        if let Some(added) = added {
-            nodes.push(added);
-        }
-        nodes.sort_by(|left, right| left.name.cmp(&right.name));
-        let tree = self.tree(&nodes);
-        (nodes, tree)
+        self.simulate_state(&Simulation {
+            changes: changes
+                .iter()
+                .map(|(n, e)| (n.clone(), NodeChange::edge(e.clone())))
+                .collect(),
+            add: added.into_iter().collect(),
+            ..Default::default()
+        })
     }
 }
 
@@ -169,6 +186,11 @@ pub(super) struct ReportRewire {
     /// Whether the target's own manager edge was cleared, because
     /// the proposed edges would have left it in a raw cycle.
     pub(super) coordinator_edge_cleared: bool,
+    /// Reports a journal or a departure pinned, left byte-exact
+    /// while the rest of the span moved, in name order.
+    pub(super) skipped: Vec<String>,
+    /// One named warning per skipped report, in the same order.
+    pub(super) warnings: Vec<String>,
     /// Records that could not be written, by name and error: a
     /// report, or the coordinator's own cycle-clearing write.
     failed: Vec<Value>,
@@ -176,8 +198,22 @@ pub(super) struct ReportRewire {
     _cap: agent_queue::fsio::HeldLock,
 }
 
-/// Live owned direct reports of `manager`, in name order (#3103):
-/// unmanaged and manager-not-here records count for nobody.
+/// One rewire plan: the reports the writes may move, beside the
+/// pinned ones they must leave alone and the warning naming each.
+/// The locked round compares the whole plan, not just the movable
+/// names, so a lane that gained or lost a pin during the lock wait
+/// replans rather than riding a stale verdict.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct RewirePlan {
+    names: Vec<String>,
+    skipped: Vec<String>,
+    warnings: Vec<String>,
+}
+
+/// Live counted direct reports of `manager`, in name order. The
+/// cap reads role-effective parents and the counting flag instead
+/// of excluding notes, so a nominal manager relieves nobody's span
+/// and an overdue park or deliberate marker counts at the root.
 pub(super) fn live_reports(
     nodes: &[ControlNode],
     tree: &EffectiveTree,
@@ -185,13 +221,7 @@ pub(super) fn live_reports(
 ) -> Vec<String> {
     let mut reports: Vec<String> = nodes
         .iter()
-        .filter(|node| node.reachable && node.name != manager)
-        .filter(|node| {
-            !matches!(
-                tree.notes.get(&node.name).copied(),
-                Some("unmanaged" | "manager-not-here")
-            )
-        })
+        .filter(|node| node.live() && node.name != manager && tree.counts(&node.name))
         .filter(|node| tree.parents.get(&node.name).cloned().flatten().as_deref() == Some(manager))
         .map(|node| node.name.clone())
         .collect();
@@ -207,7 +237,7 @@ pub(super) fn live_reports(
 fn live_tree_children(nodes: &[ControlNode], tree: &EffectiveTree, manager: &str) -> Vec<String> {
     let mut children: Vec<String> = nodes
         .iter()
-        .filter(|node| node.reachable && node.name != manager)
+        .filter(|node| node.live() && node.name != manager)
         .filter(|node| tree.parents.get(&node.name).cloned().flatten().as_deref() == Some(manager))
         .map(|node| node.name.clone())
         .collect();
@@ -239,7 +269,7 @@ fn stranded_reports(snapshot: &Snapshot, from: &str, target: &str) -> Vec<String
     let nodes = snapshot.nodes();
     let mut names: Vec<String> = nodes
         .iter()
-        .filter(|node| node.name != target)
+        .filter(|node| node.name != target && node.parked.is_none())
         .filter(|node| {
             node.managed_by
                 .as_ref()
@@ -265,7 +295,7 @@ fn with_subject(mut reports: Vec<String>, subject: &str) -> Vec<String> {
 /// Whether walking raw parents from `agent` repeats a name: the
 /// strict cycle rule `manage` already applied, a pre-existing cycle
 /// above the proposed manager included.
-fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
+pub(super) fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
     let mut seen = BTreeSet::new();
     let mut current = Some(agent.to_owned());
     while let Some(name) = current {
@@ -315,39 +345,104 @@ fn rewire_leaves_cycle(
 /// cap sends the refused start back to the same refusal. When no `k`
 /// fits — the manager and a sub-coordinator together exceed two caps,
 /// or the cap cannot hold two — the subset is what an existing live
-/// sub-coordinator with room could take first, from `counted` where
-/// the manager has any and from `fallback` (a delegate's incoming
-/// lanes) where it has none.
+/// sub-coordinator with room could take first, from `pool` where the
+/// manager has any and from `fallback` (a delegate's incoming lanes)
+/// where it has none.
+///
+/// `total` and `pool` stay apart, because they answer different
+/// questions. The arithmetic reads every counted report, an overdue
+/// park included, while the names may only come from lanes a delegate
+/// or a takes-reports start would actually accept. Counting the pool
+/// as the total would claim a subset fits a span it can't relieve,
+/// and naming the total would print parked or departing lanes those
+/// writers refuse by name.
 fn split_subset(
-    counted: &[String],
+    total: usize,
+    pool: &[String],
     fallback: &[String],
     cap: usize,
     room: usize,
 ) -> (Vec<String>, bool) {
-    let before = counted.len();
-    let least = 2.max((before + 1).saturating_sub(cap));
-    let most = cap.min(before);
-    if least <= most {
-        let wanted = 2.max((before + 1 + room).saturating_sub(cap));
-        return (counted[..wanted.min(most)].to_vec(), true);
+    let least = 2.max((total + 1).saturating_sub(cap));
+    let most = cap.min(pool.len());
+    if total > 0 && least <= most {
+        let wanted = 2.max((total + 1 + room).saturating_sub(cap));
+        return (pool[..wanted.min(most)].to_vec(), true);
     }
-    let names = if before > 0 { counted } else { fallback };
+    let names = if pool.is_empty() { fallback } else { pool };
     (names[..cap.min(names.len())].to_vec(), false)
 }
 
 /// The attempted `--takes-reports` subset corrected to the nearest
 /// count that fits both managers (#3129), keeping the caller's own
-/// names first, or `None` where no subset fits.
-fn fitted_takes(names: &[String], counted: &[String], cap: usize) -> Option<Vec<String>> {
-    let before = counted.len();
-    let least = 2.max((before + 1).saturating_sub(cap));
-    let most = cap.min(before);
+/// names first, or `None` where no subset fits. Only lanes the start
+/// would accept may join the caller's names, so an overdue park in
+/// the counted span never rides into the corrected command.
+fn fitted_takes(
+    names: &[String],
+    total: usize,
+    pool: &[String],
+    cap: usize,
+) -> Option<Vec<String>> {
+    let least = 2.max((total + 1).saturating_sub(cap));
+    let most = cap.min(pool.len());
     (least <= most).then(|| {
         let mut subset = names.to_vec();
-        subset.extend(counted.iter().filter(|name| !names.contains(name)).cloned());
+        subset.extend(pool.iter().filter(|name| !names.contains(name)).cloned());
         subset.truncate(names.len().clamp(least, most));
         subset.sort();
         subset
+    })
+}
+
+/// Lanes a delegate or a takes-reports start accepts as subjects:
+/// neither parked nor departing nor journal-pinned, which both
+/// writers refuse by name. A name no node answers to isn't one
+/// either, since guidance can't prove what it is.
+fn movable(view: TreeContext<'_>, names: &[String], journals: &BTreeSet<String>) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| !journals.contains(*name))
+        .filter(|name| {
+            view.node(name)
+                .is_some_and(|node| node.parked.is_none() && !node.departing)
+        })
+        .cloned()
+        .collect()
+}
+
+/// The first manager one simulated change would push over the cap,
+/// judged over the whole tree rather than the destination alone.
+/// One change moves lanes an edge-only picture wouldn't: clearing or
+/// delegating half of a granted cycle makes the other half's
+/// authorized edge real, so that manager gains a report no
+/// destination check ever sees. Only an increase refuses, because a
+/// span the roll-up already left over the cap warns rather than
+/// refusing every later move that doesn't grow it. `preferred` is
+/// judged first so a refusal names the destination when the
+/// destination is the one that grew, and `forgiven` names the
+/// reports an org pin merely made counted for each manager, which
+/// that move warns about instead.
+pub(super) fn increased_over_cap(
+    before: (&[ControlNode], &EffectiveTree),
+    after: (&[ControlNode], &EffectiveTree),
+    cap: usize,
+    preferred: Option<&str>,
+    forgiven: &BTreeMap<String, BTreeSet<String>>,
+) -> Option<(String, Vec<String>, Vec<String>)> {
+    let mut managers: Vec<String> = after.0.iter().map(|n| n.name.clone()).collect();
+    managers.sort();
+    if let Some(preferred) = preferred.filter(|name| managers.iter().any(|m| m == name)) {
+        managers.retain(|name| name != preferred);
+        managers.insert(0, preferred.to_owned());
+    }
+    managers.into_iter().find_map(|manager| {
+        let was = live_reports(before.0, before.1, &manager);
+        let mut now = live_reports(after.0, after.1, &manager);
+        if let Some(pinned) = forgiven.get(&manager) {
+            now.retain(|name| !pinned.contains(name));
+        }
+        (now.len() > cap && now.len() > was.len()).then_some((manager, was, now))
     })
 }
 
@@ -408,7 +503,9 @@ fn error_with_text(error: AgentError, text: String) -> AgentError {
 }
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
-    fn direct_snapshot(&self) -> Result<Snapshot> {
+    pub(super) fn direct_snapshot(&self) -> Result<Snapshot> {
+        let departures = self.clean_departures()?;
+        let now = unix_seconds();
         let names = registered_names_at(&self.registry)?;
         let mut records = Vec::new();
         let mut unreadable = Vec::new();
@@ -441,12 +538,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             designated,
             designation_unresolved,
             registry: self.registry_text(),
+            departures,
+            now,
         })
     }
 
     /// The cap and the warnings every verdict carries: an unusable
     /// setting, unreadable records, and an unresolved designation.
-    fn cap_and_warnings(
+    pub(super) fn cap_and_warnings(
         &self,
         snapshot: &Snapshot,
         snapshot_when_off: bool,
@@ -483,6 +582,154 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .to_string()
     }
 
+    pub(super) fn park_command(&self, names: &[String]) -> String {
+        let mut words = vec!["park"];
+        words.extend(names.iter().map(String::as_str));
+        words.extend([
+            "--reason",
+            "finished; awaiting retirement",
+            "--review-in",
+            "2",
+        ]);
+        self.agentctl_command(&words)
+    }
+
+    pub(super) fn grant_command(&self, name: &str) -> String {
+        self.agentctl_command(&["manager", "grant", name, "--brief-file", "BRIEF_FILE"])
+    }
+
+    pub(super) fn unpark_command(&self, name: &str) -> String {
+        self.agentctl_command(&["unpark", name])
+    }
+
+    /// `verb` in the caller's own voice when this process may park
+    /// and unpark, and attributed to the coordinator or the owner
+    /// when it may not. Both commands share that one authorization,
+    /// so their guidance shares this too.
+    pub(super) fn park_verb(&self, designated: Option<&str>, verb: &str) -> String {
+        if self.caller_may_park(designated) {
+            verb.to_owned()
+        } else {
+            format!("have the coordinator or the owner {verb}")
+        }
+    }
+
+    /// The refusal for a destination that isn't a real manager,
+    /// naming the two things the caller probably meant.
+    pub(super) fn no_role_refusal(
+        &self,
+        what: &str,
+        manager: &str,
+        why: Option<&str>,
+        view: TreeContext<'_>,
+        tree: &EffectiveTree,
+    ) -> AgentError {
+        let state = why.map(|why| format!(" ({why})")).unwrap_or_default();
+        refused(format!(
+            "{what} refused: {manager:?} holds no manager role{state}, so an edge to it \
+             would be unclassified and roll up; {} '{}' if it really \
+             manages a span, or {} finished lanes with '{}' instead",
+            self.grant_verb(view, tree, manager, "grant the role with"),
+            self.grant_command(manager),
+            self.park_verb(view.designated, "park"),
+            self.park_command(&["NAME".to_owned()]),
+        ))
+    }
+
+    /// Refuse a parked, finished, or departing tree subject or
+    /// destination by name, printing the remedy that fits.
+    pub(super) fn refuse_unavailable(
+        &self,
+        what: &str,
+        node: &ControlNode,
+        designated: Option<&str>,
+    ) -> Result<()> {
+        if node.parked.is_some() {
+            return Err(refused(format!(
+                "{what} refused: {:?} is parked; {} it first with '{}'",
+                node.name,
+                self.park_verb(designated, "unpark"),
+                self.unpark_command(&node.name)
+            )));
+        }
+        if node.departing {
+            return Err(refused(format!(
+                "{what} refused: {:?} is departing, so no edge may land on it and it can't move",
+                node.name
+            )));
+        }
+        if node.finished_for(designated) {
+            return Err(refused(format!(
+                "{what} refused: {:?} is finished (lifecycle {:?}{}), and a finished worker \
+                 never holds reports; send it real work first if it should manage again, or \
+                 {} finished lanes with '{}'",
+                node.name,
+                node.lifecycle,
+                node.finished
+                    .as_ref()
+                    .map(|f| format!(", {} stamp", f.kind))
+                    .unwrap_or_default(),
+                self.park_verb(designated, "park"),
+                self.park_command(&["NAME".to_owned()])
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn refuse_parked_subject(&self, what: &str, node: &ControlNode) -> Result<()> {
+        if node.parked.is_some() {
+            let designated = self.designated_coordinator().ok().flatten();
+            return Err(refused(format!(
+                "{what} refused: {:?} is parked; {} it first with '{}'",
+                node.name,
+                self.park_verb(designated.as_deref(), "unpark"),
+                self.unpark_command(&node.name)
+            )));
+        }
+        if node.departing {
+            return Err(refused(format!(
+                "{what} refused: {:?} is departing, so it can't move",
+                node.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// A destination an assigned edge can authorize: the coordinator
+    /// or a current grant holder who holds reports at all.
+    pub(super) fn require_real_manager(
+        &self,
+        what: &str,
+        nodes: &[ControlNode],
+        registry: &str,
+        designated: Option<&str>,
+        manager: &ControlNode,
+    ) -> Result<()> {
+        self.refuse_unavailable(what, manager, designated)?;
+        // The tree is built only on a refusal, where the grant
+        // remedy needs it to judge the caller's standing; the
+        // accepting path pays nothing for guidance it won't print.
+        let refusal = |why| {
+            let tree = effective_tree(nodes, Path::new(registry), designated);
+            self.no_role_refusal(
+                what,
+                &manager.name,
+                why,
+                TreeContext::new(nodes, registry, designated),
+                &tree,
+            )
+        };
+        if let Some(why) = manager.holds_nothing(designated) {
+            return Err(refusal(Some(why)));
+        }
+        if Some(manager.name.as_str()) != designated
+            && current_grant(nodes, Path::new(registry), manager).is_none()
+        {
+            return Err(refusal(None));
+        }
+        Ok(())
+    }
+
     /// The split a warning or refusal prints (#3129): the
     /// sub-coordinator start that takes a fitted counted subset in one
     /// command, beside delegating that subset to one that already
@@ -496,22 +743,140 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// lane needs no new span at all; only Muse and Codex have an
     /// agentctl `ultra` level, so no Claude Code ultracode switch is
     /// printed while #2924 is open.
+    ///
+    /// The nodes decide what may be named, because counted isn't
+    /// movable. An overdue park and a departing lane both count, and
+    /// delegate and `--takes-reports` refuse both by name, so a span
+    /// of overdue parks gets the re-park that relieves it rather than
+    /// a subset that supposedly fits. A creation-only manager full
+    /// of helpers gets no `--managed-by` start either, since an
+    /// explicit destination must be the coordinator or a grant
+    /// holder, and parking names who may actually do it: the parked
+    /// set is the coordinator's list, so a caller who isn't the
+    /// coordinator or the owner is told to ask rather than handed a
+    /// command `park` would refuse it, whoever holds the span.
     pub(super) fn split_guidance(
         &self,
+        view: TreeContext<'_>,
         manager: &str,
         counted: &[String],
         fallback: &[String],
         cap: usize,
         room: usize,
     ) -> String {
-        let (subset, fits) = split_subset(counted, fallback, cap, room);
-        if subset.is_empty() {
-            return "record a manager for the live lanes first, because no counted \
-                    report can move yet"
-                .to_owned();
+        let node = |name: &String| view.node(name);
+        // Guidance is infallible, so an unreadable journal pins
+        // every name here rather than printing a subset or a park
+        // command a writer would refuse for a reason nobody can see.
+        let journals = self
+            .pending_journal_names()
+            .unwrap_or_else(|_| counted.iter().chain(fallback).cloned().collect());
+        let journalled: Vec<String> = counted
+            .iter()
+            .filter(|name| journals.contains(*name))
+            .cloned()
+            .collect();
+        let departing: Vec<String> = counted
+            .iter()
+            .filter(|name| !journals.contains(*name) && node(name).is_some_and(|n| n.departing))
+            .cloned()
+            .collect();
+        let overdue: Vec<String> = counted
+            .iter()
+            .filter(|name| {
+                !journals.contains(*name)
+                    && node(name).is_some_and(|n| !n.departing && n.parked.is_some())
+            })
+            .cloned()
+            .collect();
+        let finished: Vec<String> = movable(view, counted, &journals)
+            .into_iter()
+            .filter(|name| node(name).is_some_and(|n| n.finished_for(view.designated)))
+            .collect();
+        let active: Vec<String> = movable(view, counted, &journals)
+            .into_iter()
+            .filter(|name| !finished.contains(name))
+            .collect();
+        // Only the coordinator or the owner parks, so this keys on
+        // the proved caller and never on whose span is being
+        // relieved. The old span-shaped test handed a plain worker
+        // reading about the coordinator's span a command `park`
+        // refuses it, while the coordinator reading about a
+        // sub-manager was told to ask itself.
+        let park_who = self.park_verb(view.designated, "park");
+        let mut first_steps: Vec<String> = Vec::new();
+        if !overdue.is_empty() {
+            first_steps.push(format!(
+                "{park_who} the overdue parked lanes again ({}) with '{}', or retire \
+                 them, because an overdue park counts until somebody looks at it and no \
+                 delegate or split start may take a parked lane",
+                overdue.join(", "),
+                self.park_command(&overdue)
+            ));
         }
+        if !finished.is_empty() {
+            first_steps.push(format!(
+                "{park_who} finished reports first ({}) with '{}' or retire them \
+                 ('{}'), because finished work needs no sub-coordinator",
+                finished.join(", "),
+                self.park_command(&finished),
+                self.agentctl_command(&["stop", &finished[0]])
+            ));
+        }
+        if first_steps.is_empty() {
+            first_steps.push(format!(
+                "{park_who} finished reports first ('{}', swapping in the finished \
+                 names) or retire them, because finished work needs no sub-coordinator",
+                self.park_command(&["NAME".to_owned()])
+            ));
+        }
+        if !departing.is_empty() {
+            first_steps.push(format!(
+                "{} {} departing and can't move or park until the departure settles",
+                departing.join(", "),
+                if departing.len() == 1 { "is" } else { "are" }
+            ));
+        }
+        if !journalled.is_empty() {
+            first_steps.push(format!(
+                "{} {} a pending revive, rename, or restart journal and can't move or \
+                 park until completion rejudges the carried record",
+                journalled.join(", "),
+                if journalled.len() == 1 {
+                    "carries"
+                } else {
+                    "carry"
+                }
+            ));
+        }
+        if counted.len() > cap.saturating_mul(2) {
+            first_steps.push(
+                "this span sits far past the cap, so several moves or parks will be needed"
+                    .to_owned(),
+            );
+        }
+        let fallback_active: Vec<String> = if counted.is_empty() {
+            movable(view, fallback, &journals)
+                .into_iter()
+                .filter(|name| !node(name).is_some_and(|n| n.finished_for(view.designated)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (subset, fits) = split_subset(counted.len(), &active, &fallback_active, cap, room);
+        if subset.is_empty() {
+            return format!(
+                "{}; no counted report can move yet, so no delegate or split start is \
+                 printed here",
+                first_steps.join("; ")
+            );
+        }
+        let park_first = format!(
+            "{}; if live work still fills the span, ",
+            first_steps.join("; ")
+        );
         let delegate = self.delegate_command("SUB", &subset, Path::new("BRIEF_FILE"));
-        let split = if fits {
+        let split = if fits && view.real_manager(manager) {
             let takes = subset.join(",");
             let start = self.agentctl_command(&[
                 "start",
@@ -534,6 +899,44 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  ('{delegate}'); the names are a counted subset that fits, so swap in one \
                  area's reports at the same count"
             )
+        } else if fits
+            && view.node(manager).is_some_and(|n| {
+                matches!(
+                    n.holds_nothing(view.designated),
+                    Some("departing" | "parked" | "finished")
+                )
+            })
+        {
+            // Parked, departing, or finished (terminal included): a grant would
+            // refuse this target, the designated coordinator included,
+            // so guidance mustn't print one.
+            format!(
+                "delegate that subset to an existing live sub-coordinator with room \
+                 ('{delegate}'); the names are a counted subset that fits, but no \
+                 sub-coordinator start can name {manager:?} with --managed-by and it \
+                 can't take a grant while it's {}, so settle that first",
+                view.node(manager)
+                    .and_then(|n| n.holds_nothing(view.designated))
+                    .unwrap_or("unavailable")
+            )
+        } else if fits {
+            // The arithmetic fits and the start still wouldn't run:
+            // this manager holds helpers only by creation, and an
+            // explicit destination must be real.
+            format!(
+                "delegate that subset to an existing live sub-coordinator with room \
+                 ('{delegate}'); the names are a counted subset that fits, but no \
+                 sub-coordinator start can name {manager:?} with --managed-by while it \
+                 holds these lanes only by creation, so {} '{}' if it \
+                 should manage a span of its own",
+                self.grant_verb(
+                    view,
+                    &effective_tree(view.nodes, Path::new(view.registry), view.designated),
+                    manager,
+                    "grant it first with",
+                ),
+                self.grant_command(manager)
+            )
         } else {
             format!(
                 "no single sub-coordinator start can leave both managers inside \
@@ -542,7 +945,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )
         };
         format!(
-            "{split}; or widen an existing lane (LANE) where its context matches, rather \
+            "{park_first}{split}; or widen an existing lane (LANE) where its context matches, rather \
              than adding load to this span, with ('{}') for a Muse or Codex lane (Claude Code \
              has no agentctl ultra or ultracode switch yet, and the change is recorded, not \
              forced mid-turn), then ('{}') bundling the related work and telling it to use \
@@ -559,6 +962,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// be taken.
     pub(super) fn span_warning(
         &self,
+        view: TreeContext<'_>,
         manager: &str,
         counted: &[String],
         after: usize,
@@ -570,7 +974,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "direct reports: manager {manager:?} now has {after} effective direct \
                  reports (direct_report_cap {cap}); plan a sub-coordinator split before \
                  the cap forces one: {}",
-                self.split_guidance(manager, counted, counted, cap, 1)
+                self.split_guidance(view, manager, counted, counted, cap, 1)
             )
         })
     }
@@ -672,8 +1076,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let mut text = format!(
             "direct reports: manager {manager:?} has {} live tree children, but the cap \
-             counts only {} recorded direct reports; {} lanes hang there in the tree \
-             without counting ({}), because unowned, stale-token and other-registry \
+             counts only {} direct reports; {} lanes hang there in the tree \
+             without counting ({}), because free-floating, stale-token, other-registry and unexpired-parked \
              lanes count for nobody and the cap will not refuse for them. Record a \
              manager for lanes this team owns ('{}')",
             children.len(),
@@ -724,6 +1128,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cap_refusal(
         &self,
+        view: TreeContext<'_>,
         action: &str,
         subject: &str,
         manager: &str,
@@ -745,7 +1150,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // The split leaves room for what was refused, not merely a
         // manager back at exactly the cap.
         let room = after_count.saturating_sub(before.len()).max(1);
-        let guidance = self.split_guidance(manager, before, after, cap, room);
+        let guidance = self.split_guidance(view, manager, before, after, cap, room);
         let settings = self.settings_path();
         let mut text = format!(
             "direct-report cap refused {action}: manager {manager:?} has {} effective direct \
@@ -811,21 +1216,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if fs::symlink_metadata(&self.registry).is_ok() {
             agent::create_private_directory(&self.registry, "agent registry", true, true)?;
         }
-        let explicit = self
-            .start_edges
-            .lock()
-            .expect("start edges lock poisoned")
-            .explicit
-            .clone();
+        let (explicit, edges_off) = {
+            let mut start = self.start_edges.lock().expect("start edges lock poisoned");
+            (start.explicit.clone(), std::mem::take(&mut start.edges_off))
+        };
         let ancestry = (record_edges || explicit.is_some())
             .then(|| self.caller_edge())
             .flatten();
         {
             let mut start = self.start_edges.lock().expect("start edges lock poisoned");
             start.prepared = Some(PreparedCreation {
+                unowned: (!record_edges && explicit.is_none() && edges_off == EdgesOff::Deliberate)
+                    .then(|| unowned_marker(unix_seconds(), self.unowned_proof(), "no-edges")),
                 explicit,
                 ancestry,
                 record_edges,
+                departing_caller: false,
             });
             start.direct_warnings = Vec::new();
             start.takes_checked = None;
@@ -895,10 +1301,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .expect("start edges lock poisoned")
             .created_token = Some(record.token.clone());
         if !prepared.record_edges && prepared.explicit.is_none() {
+            record.set_unowned(prepared.unowned.as_ref());
             return;
         }
         record.set_edge(CREATED_BY, prepared.ancestry.as_ref());
         record.set_edge(MANAGED_BY, prepared.managed().as_ref());
+        record.set_unowned(prepared.unowned.as_ref());
         self.start_edges
             .lock()
             .expect("start edges lock poisoned")
@@ -911,7 +1319,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// Canonical names through `load` (aliases resolved, corrupt or
     /// renaming records refused), duplicates refused by name.
-    fn canonical_reports(&self, names: &[String], what: &str) -> Result<Vec<String>> {
+    pub(super) fn canonical_reports(&self, names: &[String], what: &str) -> Result<Vec<String>> {
         let mut canonical = Vec::new();
         for name in names {
             let record = self
@@ -939,7 +1347,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         brief: Option<&str>,
     ) -> Result<Vec<String>> {
-        let (prepared, takes) = {
+        let (mut prepared, takes) = {
             let start = self.start_edges.lock().expect("start edges lock poisoned");
             (
                 start.prepared.clone().expect("prepared by preflight"),
@@ -963,6 +1371,71 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(refused(text));
             }
         }
+        // Role checks live here, in the locked snapshot on the
+        // authoritative pass, never where the CLI read the manager
+        // before the locks. Every role writer holds the cap leaf, so
+        // a decline either landed before it or waits behind it.
+        let what_start = format!("start of {agent_name:?}");
+        if let Some(explicit) = &prepared.explicit {
+            let manager = resolve(&nodes, Path::new(&snapshot.registry), explicit)
+                .expect("explicit manager resolved above")
+                .clone();
+            self.require_real_manager(
+                &what_start,
+                &nodes,
+                &snapshot.registry,
+                snapshot.designated.as_deref(),
+                &manager,
+            )?;
+        }
+        if let Some(ancestry) = &prepared.ancestry {
+            let Some(caller) = resolve(&nodes, Path::new(&snapshot.registry), ancestry).cloned()
+            else {
+                return Err(refused(format!(
+                    "{what_start} refused: the proved caller {:?} no longer resolves to a \
+                     record of this registry, so no stale edge was recorded; repeat the command",
+                    ancestry.agent
+                )));
+            };
+            let ancestry_manages = prepared.explicit.is_none() && prepared.record_edges;
+            if ancestry_manages && caller.departing {
+                // `created_by` stays as provenance, `managed_by`
+                // doesn't land, and the unowned marker does.
+                prepared.departing_caller = true;
+                prepared.unowned = Some(unowned_marker(
+                    snapshot.now,
+                    json!({"kind": "departure"}),
+                    "departing-caller",
+                ));
+                warnings.push(format!(
+                    "direct reports: caller {:?} is departing, so {agent_name:?} records it \
+                     only as creator and counts as deliberately unowned at the coordinator",
+                    caller.name
+                ));
+            } else if ancestry_manages {
+                if caller.finished_for(snapshot.designated.as_deref()) {
+                    self.refuse_unavailable(&what_start, &caller, snapshot.designated.as_deref())?;
+                }
+                match caller.holds_nothing(snapshot.designated.as_deref()) {
+                    Some(why) => warnings.push(format!(
+                        "direct reports: caller {:?} is {why}, so the creation edge to \
+                         {agent_name:?} authorizes nothing and the helper counts against \
+                         whoever the role-effective walk reaches",
+                        caller.name
+                    )),
+                    None => warnings.push(format!(
+                        "direct reports: {:?} created {agent_name:?}, so it owns that helper \
+                         and will take its notices; the creation edge grants no authority \
+                         over anyone else",
+                        caller.name
+                    )),
+                }
+            }
+            self.start_edges
+                .lock()
+                .expect("start edges lock poisoned")
+                .prepared = Some(prepared.clone());
+        }
         // A provisional generation no edge names, live, with the same
         // managed_by the record will carry. A stale caller edge is
         // recorded but resolves to nobody, so the tree hangs the new
@@ -979,6 +1452,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             token: token.clone(),
             former_tokens: Vec::new(),
             managed_by: prepared.managed(),
+            managed_by_malformed: false,
+            created_by: (prepared.record_edges || prepared.explicit.is_some())
+                .then(|| prepared.ancestry.clone())
+                .flatten(),
+            lifecycle: "running".to_owned(),
+            manager_role: None,
+            parked: None,
+            unowned: prepared.unowned.clone(),
+            finished: None,
+            departing: false,
+            standing: false,
+            now: snapshot.now,
             reachable: true,
         };
         let (plain_nodes, plain_tree) =
@@ -995,6 +1480,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if let Some(cap) = cap {
                 if after.len() > cap {
                     return Err(self.cap_refusal(
+                        snapshot.context(&plain_nodes),
                         &format!("start of {agent_name:?}"),
                         "this start",
                         &manager,
@@ -1006,7 +1492,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ));
                 }
             }
-            warnings.extend(self.span_warning(&manager, &counted, after.len(), cap));
+            if let Some(cap) = cap {
+                if let Some((grown, was, now)) = increased_over_cap(
+                    (&nodes, &current),
+                    (&plain_nodes, &plain_tree),
+                    cap,
+                    Some(&manager),
+                    &BTreeMap::new(),
+                ) {
+                    return Err(self.cap_refusal(
+                        snapshot.context(&plain_nodes),
+                        &format!("start of {agent_name:?}"),
+                        "this start",
+                        &grown,
+                        &was,
+                        now.len(),
+                        &now,
+                        cap,
+                        &warnings,
+                    ));
+                }
+            }
+            warnings.extend(self.span_warning(
+                snapshot.context(&plain_nodes),
+                &manager,
+                &counted,
+                after.len(),
+                cap,
+            ));
             warnings.extend(self.tree_span_warning(
                 &snapshot,
                 &plain_nodes,
@@ -1041,6 +1554,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  explicit manager and no designated coordinator), so it has no reports to take"
             )));
         };
+        // Named reports refuse whole when a journal pins one, in
+        // the preflight as well as under the locks. Starting the
+        // new lane first and only then meeting the pin in the
+        // post-launch delegate would strand a live lane on a move
+        // this check could have refused before anything launched.
+        let journals = self.pending_journal_names()?;
         for name in &names {
             let record = snapshot.record(name).ok_or_else(|| {
                 refused(format!(
@@ -1058,13 +1577,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     "{what} refused: {name:?} is the agent being started"
                 )));
             }
+            if let Some(node) = nodes.iter().find(|n| &n.name == name) {
+                self.refuse_parked_subject(&what, node)?;
+            }
+            if journals.contains(name) {
+                return Err(RecordPin::Journal.refusal(&what, name));
+            }
             let parent = plain_tree.parents.get(name).cloned().flatten();
             if !matches!(record.lifecycle.as_str(), "running" | "starting")
                 || parent.as_deref() != Some(source.as_str())
-                || matches!(
-                    plain_tree.notes.get(name).copied(),
-                    Some("unmanaged" | "manager-not-here")
-                )
+                || !plain_tree.counts(name)
             {
                 return Err(refused(format!(
                     "{what} refused: {name:?} is not a counted live effective direct report \
@@ -1074,6 +1596,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
+        // The new lane is always granted post-launch, so the grant
+        // is in the simulated target before the cap judges it. This
+        // standing check is advisory; `delegate_core` after the
+        // launch is authoritative, since a decline can land between.
+        let Some(root) = snapshot.designated.clone() else {
+            return Err(refused(format!(
+                "{what} refused: no designated coordinator resolves, and a manager grant \
+                 records the root it was made under; designate one first"
+            )));
+        };
+        let actor = self.coordination_actor(&what, &snapshot.records, None)?;
+        self.require_source_standing(
+            &what,
+            &actor,
+            TreeContext::new(&nodes, &snapshot.registry, Some(&root)),
+            &snapshot.tree(&nodes),
+            &source,
+        )?;
+        let mut provisional = provisional;
+        provisional.manager_role = Some(self.new_manager_grant(
+            &actor,
+            &snapshot.records,
+            &root,
+            &snapshot.registry,
+            brief,
+        )?);
         let changes: BTreeMap<String, Option<Edge>> = names
             .iter()
             .map(|name| {
@@ -1106,10 +1654,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // that fits (#3129); where none fits, the source's
                 // reports plus the new agent exceed two caps and a
                 // different subset cannot help.
-                let fitted = fitted_takes(&names, &source_before, cap);
+                let pool = movable(snapshot.context(&nodes), &source_before, &journals);
+                let fitted = fitted_takes(&names, source_before.len(), &pool, cap);
                 let subset = fitted
                     .clone()
-                    .unwrap_or_else(|| split_subset(&source_before, &source_before, cap, 1).0);
+                    .unwrap_or_else(|| split_subset(source_before.len(), &pool, &pool, cap, 1).0);
                 let advice = match &fitted {
                     None => "no single start can satisfy both managers, so delegate to \
                              an existing agent first or retire reports before starting one"
@@ -1154,6 +1703,35 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(refused(text));
             }
         }
+        if let Some(cap) = cap {
+            // The source and the new lane passed above, with the new
+            // lane counted for its own check. Every other manager
+            // still answers, because moving reports can make an
+            // edge elsewhere real.
+            if let Some((grown, was, now)) = increased_over_cap(
+                (&nodes, &current),
+                (&after_nodes, &after_tree),
+                cap,
+                Some(&source),
+                &BTreeMap::new(),
+            ) {
+                // `with_subject` may count the new lane where the
+                // tree doesn't, so the source itself can only appear
+                // here when it truly grew past the cap, which the
+                // check above already refused.
+                return Err(self.cap_refusal(
+                    snapshot.context(&after_nodes),
+                    &what,
+                    "this start",
+                    &grown,
+                    &was,
+                    now.len(),
+                    &now,
+                    cap,
+                    &warnings,
+                ));
+            }
+        }
         self.start_edges
             .lock()
             .expect("start edges lock poisoned")
@@ -1169,7 +1747,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 })
                 .collect(),
         });
-        warnings.extend(self.span_warning(&source, &source_counted, source_after.len(), cap));
+        warnings.extend(self.span_warning(
+            snapshot.context(&after_nodes),
+            &source,
+            &source_counted,
+            source_after.len(),
+            cap,
+        ));
         warnings.extend(self.tree_span_warning(
             &snapshot,
             &after_nodes,
@@ -1178,7 +1762,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &source_counted,
             cap,
         ));
-        warnings.extend(self.span_warning(agent_name, &target_after, target_after.len(), cap));
+        warnings.extend(self.span_warning(
+            snapshot.context(&after_nodes),
+            agent_name,
+            &target_after,
+            target_after.len(),
+            cap,
+        ));
         warnings.extend(self.tree_span_warning(
             &snapshot,
             &after_nodes,
@@ -1199,6 +1789,31 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (cap, mut warnings) = self.cap_and_warnings(&snapshot, false);
         let nodes = snapshot.nodes();
         let tree = snapshot.tree(&nodes);
+        if tree.notes.get(&record.name).copied() == Some("unclassified") {
+            let recorded = tree
+                .raw
+                .get(&record.name)
+                .cloned()
+                .flatten()
+                .unwrap_or_default();
+            warnings.push(format!(
+                "direct reports: the adopt edge to {recorded:?} is unclassified, because \
+                 {recorded:?} holds no manager role and adopt creates nothing; {:?} rolls up \
+                 to {:?}. {} '{}' if {recorded:?} really manages it, or {} \
+                 finished lanes with '{}'",
+                record.name,
+                tree.parent(&record.name).unwrap_or("nobody"),
+                self.grant_verb(
+                    snapshot.context(&nodes),
+                    &tree,
+                    &recorded,
+                    "Grant the role with"
+                ),
+                self.grant_command(&recorded),
+                self.park_verb(snapshot.designated.as_deref(), "park"),
+                self.park_command(std::slice::from_ref(&record.name))
+            ));
+        }
         if let Some(manager) = tree.parents.get(&record.name).cloned().flatten() {
             let counted = live_reports(&nodes, &tree, &manager);
             let after = with_subject(counted.clone(), &record.name).len();
@@ -1206,9 +1821,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Some(cap) if after > cap => warnings.push(format!(
                     "direct reports: adopt leaves manager {manager:?} with {after} effective \
                      direct reports, over direct_report_cap {cap}; split the span now: {}",
-                    self.split_guidance(&manager, &counted, &counted, cap, 1)
+                    self.split_guidance(
+                        snapshot.context(&nodes),
+                        &manager,
+                        &counted,
+                        &counted,
+                        cap,
+                        1
+                    )
                 )),
-                _ => warnings.extend(self.span_warning(&manager, &counted, after, cap)),
+                _ => warnings.extend(self.span_warning(
+                    snapshot.context(&nodes),
+                    &manager,
+                    &counted,
+                    after,
+                    cap,
+                )),
             }
             warnings
                 .extend(self.tree_span_warning(&snapshot, &nodes, &tree, &manager, &counted, cap));
@@ -1252,9 +1880,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Some(cap) if after > cap => warnings.push(format!(
                 "direct reports: manager {agent_name:?} now has {after} effective direct \
                  reports, over direct_report_cap {cap}; split the span now: {}",
-                self.split_guidance(agent_name, &counted, &counted, cap, 1)
+                self.split_guidance(
+                    snapshot.context(&nodes),
+                    agent_name,
+                    &counted,
+                    &counted,
+                    cap,
+                    1
+                )
             )),
-            _ => warnings.extend(self.span_warning(agent_name, &counted, after, cap)),
+            _ => warnings.extend(self.span_warning(
+                snapshot.context(&nodes),
+                agent_name,
+                &counted,
+                after,
+                cap,
+            )),
         }
         warnings.extend(self.tree_span_warning_from(
             snapshot,
@@ -1266,6 +1907,33 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             repair_from,
         ));
         warnings
+    }
+
+    /// Split `candidates` into the reports a rewire may move and
+    /// the ones a journal or a departure pins. Departure comes from
+    /// the snapshot's own nodes and the journals are read beside
+    /// it, in every planning round, so the locked round judges the
+    /// pins that actually stand under the locks. An unreadable
+    /// journal refuses the whole rewire, since nobody can say which
+    /// record it pins.
+    fn rewire_plan(&self, snapshot: &Snapshot, candidates: Vec<String>) -> Result<RewirePlan> {
+        let journals = self.pending_journal_names()?;
+        let nodes = snapshot.nodes();
+        let mut plan = RewirePlan::default();
+        for name in candidates {
+            let departing = nodes
+                .iter()
+                .find(|node| node.name == name)
+                .is_some_and(|node| node.departing);
+            match RecordPin::of(&name, departing, &journals) {
+                Some(pin) => {
+                    plan.warnings.push(pin.skipped_warning(&name));
+                    plan.skipped.push(name);
+                }
+                None => plan.names.push(name),
+            }
+        }
+        Ok(plan)
     }
 
     /// Rewire the reports `plan` names in a snapshot to `target`,
@@ -1300,7 +1968,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// writes them, and `created_by` never changes. A record that
     /// cannot be written is named and the rest still move, the
     /// coordinator's own clearing write included, because repeating
-    /// either command finishes what is left. The cap never refuses
+    /// either command finishes what is left. A report a journal or
+    /// a departure pins isn't written at all and rides in the
+    /// result's skipped names with a warning, as `plan_rehome`
+    /// leaves one; the target itself refuses the whole command
+    /// when it's pinned, judged again under its lock. The cap never refuses
     /// here: a replacement or a repair that leaves the root over it
     /// warns, as an adopt does, rather than stranding a team on a
     /// coordinator it cannot replace.
@@ -1309,11 +1981,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         target: &str,
         target_token: &str,
         what: &str,
-        mut plan: impl FnMut(&Snapshot) -> Result<Vec<String>>,
+        mut plan: impl FnMut(&Snapshot) -> Result<RewirePlan>,
     ) -> Result<ReportRewire> {
         for _ in 0..8 {
             let snapshot = self.direct_snapshot()?;
-            let names = plan(&snapshot)?;
+            let planned = plan(&snapshot)?;
+            let names = planned.names.clone();
             // The target locks with its lanes, as a delegate's target
             // does, so it cannot stop or be replaced under the writes.
             // Exact names only, as an org write locks (#3135): the
@@ -1341,10 +2014,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                      its reports were being locked, so no edge was written; repeat the command"
                 )));
             }
-            if plan(&snapshot)? != names {
+            if plan(&snapshot)? != planned {
                 drop(cap);
                 drop(lanes);
                 continue;
+            }
+            // The target is the command's own subject, so a pin on
+            // it refuses whole rather than skipping. Its cycle-
+            // clearing write and, for a set, the stamp clear beside
+            // the designation would both rewrite bytes another
+            // route pinned, and designating it anyway would leave
+            // the team on a generation completion may replace.
+            // This recheck runs under the target's lifecycle lock,
+            // because a departure or a journal can land during the
+            // wait for that lock.
+            if let Some(record) = snapshot.record(target) {
+                let journals = self.pending_journal_names()?;
+                if let Some(pin) = RecordPin::of(
+                    target,
+                    snapshot.departures.names_current_token(&record.token),
+                    &journals,
+                ) {
+                    return Err(pin.refusal(what, target));
+                }
             }
             let edge = assigned_edge(&snapshot.registry, target, target_token);
             let mut rewired = Vec::new();
@@ -1369,6 +2061,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     Some(record) => {
                         let mut record = record.clone();
                         record.set_edge(MANAGED_BY, Some(&edge));
+                        record.set_unowned(None);
                         self.save(&record)
                     }
                     None => Err(fail("the record is no longer readable")),
@@ -1382,6 +2075,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 snapshot,
                 rewired,
                 coordinator_edge_cleared,
+                skipped: planned.skipped,
+                warnings: planned.warnings,
                 failed,
                 _lanes: lanes,
                 _cap: cap,
@@ -1458,12 +2153,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ///
     /// A report is a readable record, the new root excluded, whose
     /// `managed_by` names this registry and a token the old
-    /// generation answers to. The token is the proof, so a lane from
+    /// generation answers to, or whose departure marker names that
+    /// generation while no edge stands. The second shape is health
+    /// turnover's: its stop un-owned the span before a replacement
+    /// existed, and the marker kept the token so this set — or a
+    /// retry after a failed start — can still prove whose team it
+    /// was. The token is the proof either way, so a lane from
     /// before a revive or a rename moves with the rest, and every
     /// lifecycle moves, a stopped lane included, rather than a revive
-    /// bringing the stale edge back. Nothing else does: an unowned
-    /// lane, another registry's lane, a lane stranded on some other
-    /// name, a sub-coordinator's own reports, and the old coordinator
+    /// bringing the stale edge back. Nothing else does: a lane
+    /// un-owned any other way, another registry's lane, a lane
+    /// stranded on some other name, a sub-coordinator's own
+    /// reports, and the old coordinator
     /// itself keep the edges they have, because a shared registry
     /// never charges one coordinator for another team's lanes
     /// (#3103). The old coordinator is excluded by its generation,
@@ -1474,7 +2175,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// readable answers to. A write failure refuses the set before
     /// the designation moves, naming who moved and who did not, so
     /// repeating the same command still knows the old generation and
-    /// finishes the rest.
+    /// finishes the rest. A report a journal or a departure pins
+    /// keeps its exact bytes and a named warning instead of an edge:
+    /// turnover's stop already skipped a crash-ready revive journal,
+    /// and the replacement's set mustn't be the route that changes
+    /// the digest completion is about to check. The new coordinator
+    /// itself refuses whole when it's pinned.
     pub(super) fn rewire_coordinator_reports(
         &self,
         previous: Option<&Designation>,
@@ -1497,17 +2203,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 let mut names: Vec<String> = snapshot
                     .nodes()
                     .iter()
-                    .filter(|node| node.name != target && !old.contains(node.name.as_str()))
+                    .filter(|node| {
+                        node.name != target
+                            && node.parked.is_none()
+                            && !old.contains(node.name.as_str())
+                    })
                     .filter(|node| {
                         node.managed_by.as_ref().is_some_and(|edge| {
                             Path::new(&edge.registry) == Path::new(&snapshot.registry)
                                 && tokens.contains(&edge.token)
-                        })
+                        }) || (node.managed_by.is_none()
+                            && !node.managed_by_malformed
+                            && node
+                                .unowned
+                                .as_ref()
+                                .and_then(|marker| marker.departure_token())
+                                .is_some_and(|token| tokens.contains(token)))
                     })
                     .map(|node| node.name.clone())
                     .collect();
                 names.sort();
-                Ok(names)
+                self.rewire_plan(snapshot, names)
             })?;
         if !rewire.failed.is_empty() {
             let failed: Vec<String> = rewire
@@ -1566,7 +2282,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// clears where the repair would close a cycle, `created_by`
     /// never changes, the cap refuses nothing, and a record that
     /// cannot be written is named in `failed` while the rest still
-    /// move, so repeating the command finishes what is left. One JSON
+    /// move, so repeating the command finishes what is left. A
+    /// stranded lane a journal or a departure pins stays in the
+    /// stranded rows but out of `would_rewire` and `rewired`, named
+    /// in `skipped` with a warning, because its bytes belong to the
+    /// route that pinned them; a pinned coordinator refuses the
+    /// apply whole, and the audit says so rather than promising a
+    /// repair that won't run. One JSON
     /// document either way, with the exact repair command for this
     /// registry in it and no free text out of a record: a proof
     /// outside the two an edge can carry prints as `unknown`.
@@ -1606,6 +2328,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         from_name: &str,
                         stranded: &[String],
                         moved: &[String],
+                        skipped: &[String],
+                        pin_warnings: &[String],
                         failed: &[Value],
                         cleared: Option<bool>,
                         after_snapshot: Option<&Snapshot>|
@@ -1622,8 +2346,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // An audit simulates its repair, the coordinator's own
             // cycle-clearing edge included; an apply reports the tree
             // its writes actually left, failed lanes included.
-            let would_clear = rewire_leaves_cycle(before, stranded, target, token);
-            let (counted_after, tree_after, warnings) = match after_snapshot {
+            let would_clear = rewire_leaves_cycle(before, moved, target, token);
+            let (counted_after, tree_after, mut warnings) = match after_snapshot {
                 Some(after) => {
                     let after_nodes = after.nodes();
                     let after_tree = after.tree(&after_nodes);
@@ -1634,7 +2358,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     )
                 }
                 None => {
-                    let mut changes: BTreeMap<String, Option<Edge>> = stranded
+                    let mut changes: BTreeMap<String, Option<Edge>> = moved
                         .iter()
                         .map(|lane| {
                             (
@@ -1654,6 +2378,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     )
                 }
             };
+            // The pins lead, since they explain why a stranded row
+            // isn't in the moved set beside it.
+            warnings.splice(0..0, pin_warnings.iter().cloned());
             let rows: Vec<Value> = stranded
                 .iter()
                 .filter_map(|lane| before.record(lane))
@@ -1683,6 +2410,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "coordinator": {"name": target, "token": token},
                 "from": from_name,
                 "stranded": rows,
+                "skipped": skipped,
                 "failed": failed,
                 "unreadable": before.unreadable,
                 "counted_reports": counted,
@@ -1708,13 +2436,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let snapshot = self.direct_snapshot()?;
             let (target, token, from_name) = target_of(&snapshot)?;
             let stranded = stranded_reports(&snapshot, &from_name, &target);
+            let planned = self.rewire_plan(&snapshot, stranded.clone())?;
+            let journals = self.pending_journal_names()?;
+            let target_pin = RecordPin::of(
+                &target,
+                snapshot.departures.names_current_token(&token),
+                &journals,
+            );
+            let (moved, skipped, pin_warnings) = match target_pin {
+                Some(pin) => {
+                    let why = match pin {
+                        RecordPin::Journal => {
+                            "carries a pending revive, rename, or restart journal"
+                        }
+                        RecordPin::Departure => "is departing",
+                    };
+                    let mut warnings = vec![format!(
+                        "direct reports: the designated coordinator {target:?} {why}, so \
+                         --apply would refuse whole and nothing here would move; let that \
+                         route settle, then audit again"
+                    )];
+                    warnings.extend(planned.warnings);
+                    (Vec::new(), stranded.clone(), warnings)
+                }
+                None => (planned.names, planned.skipped, planned.warnings),
+            };
             return Ok(document(
                 &snapshot,
                 &target,
                 &token,
                 &from_name,
                 &stranded,
-                &stranded,
+                &moved,
+                &skipped,
+                &pin_warnings,
                 &[],
                 None,
                 None,
@@ -1746,7 +2501,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         self.agentctl_command(&["doctor"]),
                     )));
                 }
-                Ok(stranded_reports(snapshot, &from_name, &target))
+                self.rewire_plan(snapshot, stranded_reports(snapshot, &from_name, &target))
             })?;
         let stranded = stranded_reports(&rewire.snapshot, &from_name, &target);
         let after = self.direct_snapshot()?;
@@ -1757,6 +2512,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &from_name,
             &stranded,
             &rewire.rewired,
+            &rewire.skipped,
+            &rewire.warnings,
             &rewire.failed,
             Some(rewire.coordinator_edge_cleared),
             Some(&after),
@@ -1773,7 +2530,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         record: &AgentRecord,
         edge: Option<&Edge>,
-    ) -> Result<Vec<String>> {
+        caller: bool,
+    ) -> Result<(Vec<String>, Option<Option<Unowned>>)> {
         let snapshot = self.direct_snapshot()?;
         let (cap, mut warnings) = self.cap_and_warnings(&snapshot, false);
         let nodes = snapshot.nodes();
@@ -1796,8 +2554,84 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let current = snapshot.tree(&nodes);
-        let changes = BTreeMap::from([(record.name.clone(), edge.cloned())]);
-        let (after_nodes, after_tree) = snapshot.simulate(&changes, None);
+        let what = format!("manage of {agent_name:?}");
+        let subject = nodes.iter().find(|n| n.name == record.name).cloned();
+        if let Some(subject) = &subject {
+            self.refuse_parked_subject(&what, subject)?;
+        }
+        // The caller saves this record even when a clear turns out
+        // to be a no-op, so a journal on the subject refuses here
+        // under the lifecycle and cap locks. A journal on the
+        // destination doesn't: no byte of that record changes, and
+        // its token is exactly what completion keeps resolving.
+        if self.pending_journal_names()?.contains(&record.name) {
+            return Err(RecordPin::Journal.refusal(&what, &record.name));
+        }
+        // The marker follows the counting exactly. An authorized
+        // edge clears it; clearing a resolved edge stamps it, an
+        // unclassified one included; clearing a foreign, stale, or
+        // malformed edge is a repair and stamps nothing; and a lane
+        // with no edge is a no-op that claims nothing.
+        let unowned: Option<Option<Unowned>> = match edge {
+            Some(edge) => {
+                let manager = resolve(&nodes, Path::new(&snapshot.registry), edge)
+                    .expect("manager resolved above")
+                    .clone();
+                let reclaim = caller
+                    && subject.as_ref().is_some_and(|subject| {
+                        subject.created_by.as_ref().is_some_and(|created| {
+                            Path::new(&created.registry) == Path::new(&snapshot.registry)
+                                && manager.answers_to(&created.token)
+                        })
+                    });
+                if reclaim {
+                    // The one exception that proves itself: the
+                    // proved creator restores its creation edge.
+                    self.refuse_unavailable(&what, &manager, snapshot.designated.as_deref())?;
+                    if let Some(why) = manager.holds_nothing(snapshot.designated.as_deref()) {
+                        return Err(self.no_role_refusal(
+                            &what,
+                            &manager.name,
+                            Some(why),
+                            snapshot.context(&nodes),
+                            &current,
+                        ));
+                    }
+                } else {
+                    self.require_real_manager(
+                        &what,
+                        &nodes,
+                        &snapshot.registry,
+                        snapshot.designated.as_deref(),
+                        &manager,
+                    )?;
+                }
+                Some(None)
+            }
+            None => {
+                let Some(subject) = &subject else {
+                    return Ok((warnings, None));
+                };
+                if subject.managed_by.is_none() && !subject.managed_by_malformed {
+                    return Ok((warnings, None));
+                }
+                if current.raw.get(&record.name).is_some_and(Option::is_some) {
+                    Some(Some(unowned_marker(
+                        snapshot.now,
+                        self.unowned_proof(),
+                        "clear",
+                    )))
+                } else {
+                    None
+                }
+            }
+        };
+        let mut change = NodeChange::edge(edge.cloned());
+        change.unowned = unowned.clone();
+        let (after_nodes, after_tree) = snapshot.simulate_state(&Simulation {
+            changes: BTreeMap::from([(record.name.clone(), change)]),
+            ..Default::default()
+        });
         if let Some(edge) = edge {
             if raw_cycle(&after_tree, &record.name) {
                 return Err(fail(format!(
@@ -1806,17 +2640,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        let Some(destination) = after_tree.parents.get(&record.name).cloned().flatten() else {
-            return Ok(warnings);
-        };
-        let before = live_reports(&nodes, &current, &destination);
-        let after = live_reports(&after_nodes, &after_tree, &destination);
+        let destination = after_tree.parents.get(&record.name).cloned().flatten();
+        // The whole simulated tree, before any early return for a
+        // lane with nowhere to land: clearing half of a granted
+        // cycle makes the other half's edge real, and that manager
+        // isn't this manage's destination.
         if let Some(cap) = cap {
-            if after.len() > cap && after.len() > before.len() {
+            if let Some((grown, before, after)) = increased_over_cap(
+                (&nodes, &current),
+                (&after_nodes, &after_tree),
+                cap,
+                destination.as_deref(),
+                &BTreeMap::new(),
+            ) {
                 return Err(self.cap_refusal(
+                    snapshot.context(&after_nodes),
                     &format!("manage of {agent_name:?}"),
                     "this manage",
-                    &destination,
+                    &grown,
                     &before,
                     after.len(),
                     &after,
@@ -1825,7 +2666,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
         }
-        warnings.extend(self.span_warning(&destination, &after, after.len(), cap));
+        let Some(destination) = destination else {
+            return Ok((warnings, unowned));
+        };
+        let after = live_reports(&after_nodes, &after_tree, &destination);
+        warnings.extend(self.span_warning(
+            snapshot.context(&after_nodes),
+            &destination,
+            &after,
+            after.len(),
+            cap,
+        ));
         warnings.extend(self.tree_span_warning(
             &snapshot,
             &after_nodes,
@@ -1834,7 +2685,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &after,
             cap,
         ));
-        Ok(warnings)
+        Ok((warnings, unowned))
     }
 
     /// `agentctl delegate` (#3015): move a validated subset under an
@@ -1941,9 +2792,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (to, names) = self.canonical_delegate(call)?;
         // Validate once before the lifecycle locks, then in full
         // under them and the leaf cap lock.
-        self.plan_delegate(call, &to, &names)?;
+        let first_plan = self.plan_delegate(call, &to, &names)?;
         let mut lock_names = names.clone();
         lock_names.push(to.clone());
+        // A grant this command will create locks its proved actor
+        // too, so the actor can't stop between standing and writes.
+        if let Some(actor) = &first_plan.actor_name {
+            lock_names.push(actor.clone());
+        }
         lock_names.sort();
         lock_names.dedup();
         let mut locks = Vec::new();
@@ -1963,7 +2819,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let plan = self.plan_delegate(call, &to, &names)?;
+        if plan.actor_name.is_some() && plan.actor_name != first_plan.actor_name {
+            return Err(fail(
+                "delegate: the proved actor changed while its locks were taken; repeat the command",
+            ));
+        }
         let repeat = self.delegate_command(&to, &names, &call.brief_file);
+        // The grant lands before the edges, under the cap leaf: a
+        // failure part way leaves a granted manager with some
+        // reports, which a repeat finishes.
+        if let Some(grant) = &plan.grant {
+            let mut record = self.load(&to)?;
+            if record.token != plan.target_token {
+                return Err(fail(format!(
+                    "delegate to {to:?} stopped: the target was replaced; repeat '{repeat}'"
+                )));
+            }
+            record.set_manager_role(Some(grant));
+            self.save(&record).map_err(|e| fail(format!(
+                "delegate to {to:?} stopped at the grant write ({e}): nothing moved; repeat '{repeat}'")))?;
+        }
         let mut moved: Vec<String> = Vec::new();
         for name in &plan.moving {
             let write = (|| -> Result<()> {
@@ -1972,6 +2847,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     MANAGED_BY,
                     Some(&assigned_edge(&plan.registry, &to, &plan.target_token)),
                 );
+                record.set_unowned(None);
                 self.save(&record)
             })();
             if let Err(error) = write {
@@ -2071,12 +2947,44 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let nodes = snapshot.nodes();
         let current = snapshot.tree(&nodes);
-        // Already means the raw resolved parent is the target, never
-        // mere root fallback to a root target.
-        let (already, moving): (Vec<String>, Vec<String>) = names
+        let target_node = nodes
             .iter()
+            .find(|n| n.name == to)
             .cloned()
-            .partition(|name| current.raw.get(name).cloned().flatten().as_deref() == Some(to));
+            .ok_or_else(|| {
+                refused(format!(
+                    "delegate refused: target {to:?} has no readable record"
+                ))
+            })?;
+        self.refuse_unavailable("delegate", &target_node, snapshot.designated.as_deref())?;
+        for name in names {
+            if let Some(node) = nodes.iter().find(|n| &n.name == name) {
+                self.refuse_parked_subject("delegate", node)?;
+            }
+        }
+        // Every name here was named, so a journal on any of them
+        // refuses whole rather than moving a subset. The target
+        // counts too: this command may grant it in the same breath,
+        // and queueing a roster to a generation completion is about
+        // to replace isn't a move anyone can rely on. A dry run
+        // plans through here, so it predicts the refusal, and the
+        // locked replan judges the pins under the locks.
+        let journals = self.pending_journal_names()?;
+        for name in std::iter::once(to).chain(names.iter().map(String::as_str)) {
+            if journals.contains(name) {
+                return Err(RecordPin::Journal.refusal("delegate", name));
+            }
+        }
+        // Already means the raw resolved parent is the target with
+        // no marker to clear, never mere root fallback.
+        let (already, moving): (Vec<String>, Vec<String>) =
+            names.iter().cloned().partition(|name| {
+                current.raw.get(name).cloned().flatten().as_deref() == Some(to)
+                    && nodes
+                        .iter()
+                        .find(|n| &n.name == name)
+                        .is_some_and(|n| n.unowned.is_none())
+            });
         let mut source: Option<String> = None;
         for name in &moving {
             let parent = current.parents.get(name).cloned().flatten();
@@ -2107,16 +3015,86 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        let changes: BTreeMap<String, Option<Edge>> = moving
+        // A target that isn't real gets the grant in this same
+        // command, and that needs standing over the target and the
+        // reports' source. The coordinator or an already-granted
+        // manager keeps today's caller model, because moving
+        // reports to a real manager creates no authority. A dry run
+        // plans through this same code, so it predicts the refusal.
+        let existing = (Some(to) != snapshot.designated.as_deref())
+            .then(|| current_grant(&nodes, Path::new(&snapshot.registry), &target_node))
+            .flatten()
+            .filter(|_| {
+                target_node
+                    .holds_nothing(snapshot.designated.as_deref())
+                    .is_none()
+            })
+            .cloned();
+        let (mut grant, actor_name) =
+            if Some(to) == snapshot.designated.as_deref() || existing.is_some() {
+                (None, None)
+            } else {
+                let Some(root) = snapshot.designated.clone() else {
+                    return Err(refused(
+                        "delegate refused: the target holds no manager role and no designated \
+                     coordinator resolves, so no grant can record its root; designate one first",
+                    ));
+                };
+                let actor = self.coordination_actor("delegate", &snapshot.records, None)?;
+                self.require_grant_standing(
+                    "delegate",
+                    &actor,
+                    TreeContext::new(&nodes, &snapshot.registry, Some(&root)),
+                    &current,
+                    to,
+                )?;
+                if let Some(source) = &source {
+                    self.require_source_standing(
+                        "delegate",
+                        &actor,
+                        TreeContext::new(&nodes, &snapshot.registry, Some(&root)),
+                        &current,
+                        source,
+                    )?;
+                }
+                let actor_name = actor.agent_name().map(str::to_owned);
+                (
+                    Some(self.new_manager_grant(
+                        &actor,
+                        &snapshot.records,
+                        &root,
+                        &snapshot.registry,
+                        Some(&call.brief),
+                    )?),
+                    actor_name,
+                )
+            };
+        let grant_id = grant
+            .as_ref()
+            .or(existing.as_ref())
+            .and_then(|g| g.grant_id.clone());
+        let mut changes: BTreeMap<String, NodeChange> = moving
             .iter()
             .map(|name| {
-                (
-                    name.clone(),
-                    Some(assigned_edge(&snapshot.registry, to, &target.token)),
-                )
+                let mut change =
+                    NodeChange::edge(Some(assigned_edge(&snapshot.registry, to, &target.token)));
+                change.unowned = Some(None);
+                (name.clone(), change)
             })
             .collect();
-        let (after_nodes, after_tree) = snapshot.simulate(&changes, None);
+        if let Some(grant) = &grant {
+            changes.insert(
+                to.to_owned(),
+                NodeChange {
+                    manager_role: Some(Some(grant.clone())),
+                    ..Default::default()
+                },
+            );
+        }
+        let (after_nodes, after_tree) = snapshot.simulate_state(&Simulation {
+            changes,
+            ..Default::default()
+        });
         for name in names {
             if raw_cycle(&after_tree, name) {
                 return Err(refused(format!(
@@ -2128,14 +3106,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let target_before = live_reports(&nodes, &current, to);
         let target_after = live_reports(&after_nodes, &after_tree, to);
         if let Some(cap_value) = cap {
-            if target_after.len() > cap_value && target_after.len() > target_before.len() {
+            // Every manager, the target first: the grant this
+            // delegate may create pulls the target's recorded span
+            // in with it, and moving half of a cycle can grow a
+            // manager the delegate never named.
+            if let Some((grown, before, after)) = increased_over_cap(
+                (&nodes, &current),
+                (&after_nodes, &after_tree),
+                cap_value,
+                Some(to),
+                &BTreeMap::new(),
+            ) {
                 return Err(self.cap_refusal(
+                    snapshot.context(&after_nodes),
                     &format!("delegate to {to:?}"),
                     "this delegate",
-                    to,
-                    &target_before,
-                    target_after.len(),
-                    &target_after,
+                    &grown,
+                    &before,
+                    after.len(),
+                    &after,
                     cap_value,
                     &warnings,
                 ));
@@ -2163,14 +3152,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 directory: record.cwd.clone(),
             })
             .collect();
-        let message_id = delegate_message_id(to, names, &call.brief);
-        let text = delegate_message_text(call, to, &roster);
-        self.delegate_sendable(&target, &text)?;
+        let message_id = delegate_message_id(to, names, &call.brief, grant_id.as_deref());
+        if let Some(grant) = &mut grant {
+            // The roster message carries this grant's charter, so the
+            // record names the message that actually went out. A later
+            // bare grant can then find it instead of sending another.
+            grant.charter_message_id = Some(message_id.clone());
+        }
+        let charter = grant_id.as_ref().map(|_| self.manager_charter(to));
+        let text = delegate_message_text(call, to, &roster, charter.as_deref());
+        self.delegate_sendable("delegate", &target, &text)?;
         // A delegate of free-floating lanes to the root itself has
         // one manager, not two, so its warnings print once.
         if let (Some(source), Some(counted)) = (&source, &source_after) {
             if source != to {
-                warnings.extend(self.span_warning(source, counted, counted.len(), cap));
+                warnings.extend(self.span_warning(
+                    snapshot.context(&after_nodes),
+                    source,
+                    counted,
+                    counted.len(),
+                    cap,
+                ));
                 warnings.extend(self.tree_span_warning(
                     &snapshot,
                     &after_nodes,
@@ -2181,7 +3183,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
         }
-        warnings.extend(self.span_warning(to, &target_after, target_after.len(), cap));
+        warnings.extend(self.span_warning(
+            snapshot.context(&after_nodes),
+            to,
+            &target_after,
+            target_after.len(),
+            cap,
+        ));
         warnings.extend(self.tree_span_warning(
             &snapshot,
             &after_nodes,
@@ -2205,6 +3213,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             warnings,
             target_token: target.token.clone(),
             registry: snapshot.registry.clone(),
+            grant,
+            grant_id,
+            actor_name,
         })
     }
 
@@ -2213,10 +3224,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Size is the transformed text each mode's send would hold —
     /// send-time field resolved, control characters shown — never
     /// the raw brief, whose escapes can grow it past a limit.
-    fn delegate_sendable(&self, target: &AgentRecord, text: &str) -> Result<()> {
+    pub(super) fn delegate_sendable(
+        &self,
+        what: &str,
+        target: &AgentRecord,
+        text: &str,
+    ) -> Result<()> {
         let refused_target = |why: String| {
             refused(format!(
-                "delegate refused: target {:?} {why}; nothing was moved",
+                "{what} refused: target {:?} {why}; nothing was moved",
                 target.name
             ))
         };
@@ -2385,6 +3401,86 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
     }
 
+    /// A queued message's state for one generation, when a receipt
+    /// proves one. `cancelled` and `failed` are what bump a bare
+    /// grant's charter attempt.
+    pub(super) fn coordination_message_state(
+        &self,
+        to: &str,
+        token: &str,
+        id: &str,
+    ) -> Option<String> {
+        let (document, _) = self.receipt(to, id).ok()?;
+        if self.load(to).is_ok_and(|r| r.token != token) {
+            return None;
+        }
+        document["state"].as_str().map(str::to_owned)
+    }
+
+    /// One charter to one generation through its mode's durable
+    /// queue, with every tree lock already dropped.
+    pub(super) fn queue_coordination_message(
+        &self,
+        to: &str,
+        token: &str,
+        text: &str,
+        id: &str,
+    ) -> Result<Value> {
+        let target = self.load(to)?;
+        check_send_generation(&target, Some(token))?;
+        if let Some(state) = self.coordination_message_state(to, token, id) {
+            if matches!(
+                state.as_str(),
+                "delivered" | "pending" | "held" | "inflight"
+            ) {
+                return Ok(self
+                    .receipt(to, id)
+                    .map(|(d, _)| d)
+                    .unwrap_or_else(|_| json!({"state": state})));
+            }
+            if state != "unknown" {
+                return Err(fail(format!(
+                    "message {id} is {state} and wasn't sent again under the same message id"
+                )));
+            }
+        }
+        if target.is_headless() {
+            match self.send_headless_for_generation_kind(
+                to,
+                text,
+                Some(id),
+                token,
+                SendKind::Charter,
+            ) {
+                Ok(result) => Ok(json!(result)),
+                Err(error) => match self.coordination_message_state(to, token, id) {
+                    Some(state)
+                        if matches!(
+                            state.as_str(),
+                            "delivered" | "pending" | "held" | "inflight"
+                        ) =>
+                    {
+                        Ok(self
+                            .receipt(to, id)
+                            .map(|(d, _)| d)
+                            .unwrap_or_else(|_| json!({"state": state})))
+                    }
+                    _ => Err(error),
+                },
+            }
+        } else if target.is_cloud() {
+            self.send_cloud_for_generation_kind(to, text, Some(id), token, SendKind::Charter)
+        } else {
+            Ok(json!(self.queue_identified_for_generation_kind(
+                to,
+                text,
+                Some(id),
+                token,
+                SendKind::Charter
+            )?))
+        }
+    }
+
     /// Finish a public start (#3015): consume the `--takes-reports`
     /// request, and after the inner start returned — its locks gone —
     /// move the subset and queue the roster. A launch failure moves
@@ -2542,6 +3638,9 @@ struct DelegatePlan {
     warnings: Vec<String>,
     target_token: String,
     registry: String,
+    grant: Option<ManagerRole>,
+    grant_id: Option<String>,
+    actor_name: Option<String>,
 }
 
 impl DelegatePlan {
@@ -2574,6 +3673,7 @@ impl DelegatePlan {
                 "slot": row.slot,
                 "directory": row.directory,
             })).collect::<Vec<_>>(),
+            "manager_grant": {"created": self.grant.is_some(), "grant_id": self.grant_id},
             "message_id": self.message_id,
             "message": message,
             "warnings": self.warnings,
@@ -2586,13 +3686,17 @@ impl DelegatePlan {
 /// rendered facts or the sender, which can change between a failed
 /// attempt and its retry. An intentional later repeat of the same
 /// brief is therefore also suppressed.
-fn delegate_message_id(to: &str, names: &[String], brief: &str) -> String {
+fn delegate_message_id(to: &str, names: &[String], brief: &str, grant_id: Option<&str>) -> String {
     let mut hash = Sha256::new();
     let mut field = |bytes: &[u8]| {
         hash.update((bytes.len() as u64).to_be_bytes());
         hash.update(bytes);
     };
-    field(b"agentctl-delegate/v1");
+    field(b"agentctl-delegate/v2");
+    // Charter identity comes from the grant: a repeat after a send
+    // failure finishes under the same ID, while a fresh grant after
+    // a decline is a new message rather than a suppressed copy.
+    field(grant_id.unwrap_or("").as_bytes());
     field(to.as_bytes());
     field(&(names.len() as u64).to_be_bytes());
     for name in names {
@@ -2606,7 +3710,12 @@ fn delegate_message_id(to: &str, names: &[String], brief: &str) -> String {
 /// start, an intro in its place, because the start brief was already
 /// delivered or queued), the generated roster, and what it owns,
 /// opened with the mandatory sender header.
-fn delegate_message_text(call: &DelegateCall, to: &str, roster: &[RosterRow]) -> String {
+fn delegate_message_text(
+    call: &DelegateCall,
+    to: &str,
+    roster: &[RosterRow],
+    charter: Option<&str>,
+) -> String {
     let opening = if call.takes_intro {
         format!(
             "The reports named at your start now answer to you, {to}. Your start brief was \
@@ -2629,10 +3738,11 @@ fn delegate_message_text(call: &DelegateCall, to: &str, roster: &[RosterRow]) ->
         }
     }
     text.push_str(
-        "\nYou own these reports: read their notice digests, answer their questions, act on \
-         or retire each finished lane, and send a summary to your manager instead of lane \
-         traffic. The moved lanes were sent no prompt; their next watcher notice and \
+        "\nThe moved lanes were sent no prompt; their next watcher notice and \
          `agentctl send --to-manager` resolve to you.",
     );
+    if let Some(charter) = charter {
+        text.push_str(charter);
+    }
     crate::sender_header::stamp(&text, &call.sender, crate::sender_header::ROUTE)
 }

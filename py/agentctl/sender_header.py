@@ -47,7 +47,12 @@ SEPARATOR = " · "
 #: list misses could pass an owner-terminal proof.
 _HARNESSES = ("claude", "codex", "muse", "agy", "pi")
 _AGENT_NAME = re.compile(r"[a-z][a-z0-9-]{0,31}")
-_RESERVED = ("archive", "agents", "locks", "bridges")
+#: The registry's reserved names, spelled out because this module stays
+#: free of the registry reader: `registry_layout.RESERVED_NAMES` is the
+#: list, and a name it reserves is no sender here either, exactly as the
+#: Rust `resolve` asks its own `name` check.
+_RESERVED = ("archive", "agents", "locks", "bridges", "aliases", "turnover-pins",
+             "restore", "restore-reports", "lean-settings", "departures")
 _FIELD_KEY = re.compile(r"[a-z-]+")
 
 

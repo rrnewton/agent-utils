@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from agentctl.agent import _fsync_dir, _open_private_lock, drain, enqueue, resolve_target
+from agentctl.agent import _enqueue_kind, _fsync_dir, _open_private_lock, drain, resolve_target
 from agentctl.chat import (
     _DEFAULT_OBSERVER_WRITE_INTERVAL, _MAX_QUEUE_ARTIFACT_BYTES, Bridge, _OutputObserver,
     _OutputSubscription, _chat_atomic_policy, _contains_no_bots_token, _cursor, _private, _read,
@@ -432,8 +432,11 @@ class _Runtime:
         self.next_poll = 0.0
         self.next_drain = 0.0
         self.delivery_tentative: set[str] = set()
-        self.delivery_prompts: dict[str, str] = {}
-        self.delivery_inflight: dict[str, str] = {}
+        # Queue id -> (prompt, send_kind): one batch mixes owner
+        # requests with bridge feedback, so the kind travels with
+        # the prompt it classifies, through cooldown and recovery.
+        self.delivery_prompts: dict[str, tuple[str, str]] = {}
+        self.delivery_inflight: dict[str, tuple[str, str]] = {}
         self.poll_checkpoint: dict[str, object] | None = None
         self.reconcile_window: _ReconcileWindow | None = None
         self.reconcile_requested = True
@@ -542,7 +545,7 @@ class _Runtime:
             # A worker may still be waiting to enqueue an owner-registered
             # prompt. The stable disk snapshot cannot include it yet; preserve
             # its bounded in-flight authority before processing a fast echo.
-            for identifier, prompt in self.delivery_inflight.items():
+            for identifier, (prompt, _kind) in self.delivery_inflight.items():
                 self.bridge._remember_prompt(identifier, prompt)
             records = [(self.bridge.state / "requests" / (get_str(record, "key", "request") + ".json"), record)
                        for record in loaded]
@@ -779,10 +782,10 @@ class _Runtime:
         return str(kind), accepted_key
 
     def _stage_request(self, path: Path, record: dict[str, object],
-                       now: float) -> tuple[bool, tuple[str, str] | None]:
+                       now: float) -> tuple[bool, tuple[str, str, str] | None]:
         queue_root = self.bridge.state / "queue"
         pending = False
-        prompt: tuple[str, str] | None = None
+        prompt: tuple[str, str, str] | None = None
         key = get_str(record, "key", "request")
         queue_id = get_str(record, "queue_id", "request")
         changed = False
@@ -810,7 +813,7 @@ class _Runtime:
                 record.update(phase="queued", queued_at=_utc())
                 changed = True
             else:
-                prompt = (queue_id, self.bridge._prompt(record))
+                prompt = (queue_id, self.bridge._prompt(record), "owner-prompt")
                 pending = True
         if record["phase"] == "queued":
             if (queue_root / "processed" / f"{queue_id}.json").exists():
@@ -850,13 +853,15 @@ class _Runtime:
                 self._send_start(path, record, reply)
         return pending, prompt
 
-    def _start_delivery(self, pending: bool, to_enqueue: list[tuple[str, str]], now: float) -> None:
-        self.bridge._reserve_queue_prompts(to_enqueue)
-        for identifier, prompt in to_enqueue:
+    def _start_delivery(
+            self, pending: bool, to_enqueue: list[tuple[str, str, str]], now: float) -> None:
+        self.bridge._reserve_queue_prompts(
+            [(identifier, prompt) for identifier, prompt, _kind in to_enqueue])
+        for identifier, prompt, kind in to_enqueue:
             previous = self.delivery_prompts.get(identifier)
-            if previous is not None and previous != prompt:
+            if previous is not None and previous != (prompt, kind):
                 raise ValueError("delivery identity was reused with different prompt text")
-            self.delivery_prompts[identifier] = prompt
+            self.delivery_prompts[identifier] = (prompt, kind)
         self.delivery_pending = self.delivery_pending or pending or bool(self.delivery_prompts)
         if self.delivery_pending and ("drain", "queue") not in self.jobs and now >= self.next_drain:
             self.next_drain = now + self.recovery_interval
@@ -867,7 +872,7 @@ class _Runtime:
             # Register before scheduling the worker: a fast prompt echo must
             # not beat owner-side cache visibility. Failed tentative entries
             # are exact-checked when this worker completes.
-            for identifier, prompt in batch.items():
+            for identifier, (prompt, _kind) in batch.items():
                 if self.bridge._remember_prompt(identifier, prompt):
                     self.delivery_tentative.add(identifier)
             # enqueue shares the delivery lock with drain. Both belong in the
@@ -878,10 +883,11 @@ class _Runtime:
                 # queue ID begins with its message's creation time, so queuing the
                 # batch in ID order types its requests in the order their messages
                 # were created, then its `feedback-` notices.
-                for identifier, prompt in sorted(batch.items()):
-                    enqueue(str(queue_root), prompt, message_id=identifier,
-                            max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
-                            atomic_policy=_chat_atomic_policy(self.bridge.state))
+                for identifier, (prompt, kind) in sorted(batch.items()):
+                    _enqueue_kind(str(queue_root), prompt, send_kind=kind,
+                                  message_id=identifier,
+                                  max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
+                                  atomic_policy=_chat_atomic_policy(self.bridge.state))
                 return drain(self.bridge.client, self.bridge.config.target,
                              str(queue_root), ready_timeout=0,
                              max_artifact_bytes=_MAX_QUEUE_ARTIFACT_BYTES,
@@ -922,7 +928,7 @@ class _Runtime:
                 self.next_drain = 0.0
             self.deferred_dirty = False
         pending = False
-        to_enqueue: list[tuple[str, str]] = []
+        to_enqueue: list[tuple[str, str, str]] = []
         selected = [self.records[key] for key in self._ordered_record_keys(now, keys)]
         for path, record in selected:
             waiting, prompt = self._stage_request(path, record, now)
@@ -933,7 +939,7 @@ class _Runtime:
             for identifier, (feedback_text, queued) in self.feedback_pending.items():
                 pending = True
                 if not queued:
-                    to_enqueue.append((identifier, feedback_text))
+                    to_enqueue.append((identifier, feedback_text, "bridge-notice"))
             self.feedback_dirty = False
         self._start_delivery(pending, to_enqueue, now)
         if ((self.reconcile_requested or now >= self.next_poll) and ("poll", "page") not in self.jobs
@@ -1172,10 +1178,10 @@ class _Runtime:
             for identifier in self.delivery_tentative:
                 self.bridge._forget_tentative_prompt(identifier)
             self.delivery_tentative.clear()
-            for identifier, prompt in self.delivery_inflight.items():
+            for identifier, classified in self.delivery_inflight.items():
                 if not any((self.bridge.state / "queue" / phase / f"{identifier}.json").exists()
                            for phase in ("inbox", "inflight", "processed", "failed")):
-                    self.delivery_prompts[identifier] = prompt
+                    self.delivery_prompts[identifier] = classified
             self.delivery_inflight.clear()
             # A stage that ran while this worker was opening may have queued
             # the same durable identity again before its artifact appeared.

@@ -72,7 +72,32 @@ fn edge(fixture: &Fixture, agent: &str) -> Value {
     })
 }
 
+/// An assigned edge alone creates no authority, so a fixture that means a
+/// real manager grants the role too.
+fn grant_manager(fixture: &Fixture, manager: &str) {
+    if !directory(fixture, manager).join("agent.json").exists() {
+        return;
+    }
+    let registry_text = fs::canonicalize(registry(fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    edit(fixture, manager, |document| {
+        if document.get("manager_role").is_none() {
+            document["manager_role"] = json!({
+                "schema": "agentctl-manager-role/v1", "state": "granted",
+                "grant_id": "0123456789abcdef0123456789abcdef",
+                "root": {"name": "coord", "registry": registry_text, "token": "coord-generation"},
+                "changed_at": 1.0,
+                "proof": {"kind": "designated-coordinator", "agent": "coord", "token": "coord-generation"},
+                "charter_attempt": 1,
+            });
+        }
+    });
+}
+
 fn managed(fixture: &Fixture, name: &str, manager: &str) {
+    grant_manager(fixture, manager);
     let value = edge(fixture, manager);
     edit(fixture, name, |document| document["managed_by"] = value);
 }
@@ -140,29 +165,157 @@ fn replaced_during_lock_wait<T: Send>(
     name: &str,
     send: impl FnOnce() -> T + Send,
 ) -> T {
-    std::thread::scope(|scope| {
-        let waiting = scope.spawn(send);
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let report = crate::lock_wait::contention(&registry(fixture), name);
-            if report["waiters"]
-                .as_array()
-                .is_some_and(|list| !list.is_empty())
-            {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the send never registered as a waiter: {report}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        edit(fixture, name, |d| {
-            d["token"] = json!("replacement-generation");
+    during_lock_wait(
+        fixture,
+        holder,
+        name,
+        || {
+            edit(fixture, name, |d| {
+                d["token"] = json!("replacement-generation");
+            })
+        },
+        send,
+    )
+}
+
+fn record_bytes(fixture: &Fixture, name: &str) -> Vec<u8> {
+    fs::read(directory(fixture, name).join("agent.json")).unwrap()
+}
+
+/// A real crash-ready revive journal on disk, pinning `name`'s
+/// record by the SHA-256 of its exact bytes, and that digest. The
+/// journal scan parses it the way completion would, so a test can
+/// prove the digest still matches after another route ran.
+fn revive_journal(fixture: &Fixture, name: &str) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let bytes = record_bytes(fixture, name);
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let token = format!("{name}-generation");
+    let journals = registry(fixture).join(".revives");
+    agent::create_private_directory(&journals, "revive journals", false, false).unwrap();
+    let metadata = fs::metadata(directory(fixture, name)).unwrap();
+    agent::atomic_json(
+        &journals.join(format!("{token}.json")),
+        &json!({
+            "schema": "agentctl-revive/v1", "name": name,
+            "old_token": token, "new_token": format!("{name}-next"),
+            "phase": "ready", "started_at": 1.0,
+            "old_directory_device": metadata.dev(),
+            "old_directory_inode": metadata.ino(),
+            "new_directory_device": metadata.dev(),
+            "new_directory_inode": metadata.ino() + 1,
+            "old_record_sha256": digest,
+            "stopped_record_sha256": digest,
+            "ready_record_sha256": digest,
+            "proof": {"kind": "missing", "pane_id": format!("{name}-pane"),
+                      "tab_id": format!("{name}-tab"), "workspace_id": "workspace",
+                      "cwd": fixture.root.display().to_string(),
+                      "terminal_id": null, "reported_agent": null,
+                      "reported_session_agent": null, "reported_session_value": null,
+                      "shell": null, "shell_executable": null},
+        }),
+    )
+    .unwrap();
+    digest
+}
+
+/// One `.restarts/` journal, in the shape a restart route writes
+/// it. `load` knows nothing of these, which is the whole point of
+/// the scenes below: a refusal under one can't be the load refusal
+/// a revive or rename journal would have given for free.
+fn restart_journal(fixture: &Fixture, file_token: &str, document: Value) {
+    let directory = registry(fixture).join(".restarts");
+    agent::create_private_directory(&directory, "restart journal directory", true, true).unwrap();
+    agent::atomic_json(&directory.join(format!("{file_token}.json")), &document).unwrap();
+}
+
+/// An ordinary restart of `name` that crashed with the exit typed,
+/// so its journal pins the lane in every reading.
+fn exiting_restart(fixture: &Fixture, name: &str) {
+    restart_journal(
+        fixture,
+        &format!("{name}-generation"),
+        json!({
+            "schema": "agentctl-restart/v1", "name": name,
+            "old_token": format!("{name}-generation"),
+            "session": "session-1", "started_at": unix_seconds() - 60.0,
+            "phase": "exiting",
+        }),
+    );
+}
+
+/// A replace of `name` that crashed after the rename, so only
+/// `name-next` answers for the record and the journal's
+/// `replace.new_name` is the name a command would actually type.
+fn replace_journal(fixture: &Fixture, name: &str) {
+    restart_journal(
+        fixture,
+        &format!("{name}-generation"),
+        json!({
+            "schema": "agentctl-restart/v1", "name": name,
+            "token": format!("{name}-generation"), "session": "session-1",
+            "session_transcript": null, "started_at": unix_seconds() - 60.0,
+            "harness_switch": {"from_harness": "claude", "harness": "muse",
+                "arguments": [], "brief": null, "old_record": {}},
+            "replace": {"new_name": format!("{name}-next"), "profile": null,
+                "cwd": null, "model": null, "purpose": "the span",
+                "managed_by": null, "takes_reports": false},
+            "phase": "exited",
+        }),
+    );
+}
+
+/// A departure marker for `name`'s current token, through the
+/// writer a real stop preparation uses.
+fn departure(fixture: &Fixture, name: &str) {
+    crate::subagents::coordination::write_departure(
+        &registry(fixture),
+        name,
+        &format!("{name}-generation"),
+    )
+    .unwrap();
+}
+
+/// A manager whose proved caller is `name`, by that lane's pinned
+/// harness standing among this process's ancestors.
+fn caller_manager<'a>(fixture: &'a Fixture, name: &str, pid: u64) -> ManagedAgents<'a, Fake> {
+    edit(fixture, name, |d| {
+        d["harness_identity"] = json!(Fake::harness(pid))
+    });
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[pid]);
+    manager
+}
+
+fn finished_field(fixture: &Fixture, name: &str) {
+    edit(fixture, name, |d| {
+        d["finished"] = json!({
+            "schema": "agentctl-finished/v1", "kind": "done", "since": 1.0,
+            "verdict": "DONE: shipped"});
+    });
+}
+
+fn park_field(fixture: &Fixture, name: &str, remembered: Option<&str>, overdue: bool) {
+    let now = unix_seconds();
+    let remembered = remembered.map(|manager| edge(fixture, manager));
+    edit(fixture, name, |d| {
+        d.as_object_mut().unwrap().remove("managed_by");
+        d["parked"] = json!({
+            "schema": "agentctl-parked/v1",
+            "parked_at": now - 3600.0,
+            "parked_by": {"kind": "owner-console", "user": "owner"},
+            "reason": "finished; awaiting retirement",
+            "review_at": if overdue { now - 60.0 } else { now + 3600.0 },
+            "previous_managed_by": remembered,
         });
-        drop(holder);
-        waiting.join().unwrap()
-    })
+    });
+}
+
+/// An edge with no grant behind it. `managed` grants the manager,
+/// so a nominal chain needs this instead.
+fn raw_managed(fixture: &Fixture, name: &str, manager: &str) {
+    let value = edge(fixture, manager);
+    edit(fixture, name, |d| d["managed_by"] = value);
 }
 
 #[test]
@@ -395,10 +548,12 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
     ] {
         assert!(text.contains(needle), "{needle} in {text}");
     }
+    // Parking finished work comes before the split, without the
+    // guidance ever claiming these particular lanes are the finished
+    // or idle ones: a stamp is what proves that, and none stands here.
+    assert!(text.contains("park finished reports first"), "{text}");
     assert!(
-        !text.contains("finished")
-            && !text.contains("idle")
-            && !text.contains("set-effort LANE ultracode"),
+        !text.contains("idle") && !text.contains("set-effort LANE ultracode"),
         "{text}"
     );
     assert!(!directory(&fixture, "ninth").exists(), "no record");
@@ -480,13 +635,19 @@ fn direct_report_counting_ignores_free_stale_foreign_and_counts_cycle_cut() {
         .start_headless("new-lane", &fixture.root, headless(None))
         .unwrap_err()
         .to_string();
-    // Root: sub and cycle-a only (#3103). Not free, stale, foreign,
-    // sub-lane (sub's),
-    // cycle-b (cycle-a's), old-child (a stopped parent keeps it),
+    // Root: sub, cycle-a, and old-child (#3103). A stopped parent
+    // holds nothing, so its resolved child rolls up and counts
+    // where it landed rather than spending a dead lane's span. Not
+    // free, stale, foreign, sub-lane (sub's), cycle-b (cycle-a's),
     // stopped, or failed.
     assert!(
-        error.contains("has 2 effective direct reports (cycle-a, sub)"),
+        error.contains("has 3 effective direct reports (cycle-a, old-child, sub)"),
         "{error}"
+    );
+    assert_eq!(
+        manager.children_count("old-parent"),
+        0,
+        "a finished worker never holds reports, in the tree either"
     );
     assert!(
         error.contains("unreadable records count for nobody and were not guessed: corrupt"),
@@ -677,13 +838,21 @@ fn direct_report_manage_cap_clear_and_no_increase() {
         .unwrap();
     manager.manage("outsider", ManageAction::Pin).unwrap();
     manager.manage("outsider", ManageAction::Unpin).unwrap();
-    // A cycle still gets the existing error.
+    // A cycle still gets the existing error. The destination holds
+    // a grant first, because an ungranted one refuses on the role
+    // before any cycle could be written, and this case exists to
+    // prove the cycle check itself.
+    grant_manager(&fixture, &under[0]);
     let error = manager
         .manage("sub", ManageAction::By(under[0].clone()))
         .unwrap_err();
     assert!(error.to_string().contains("would make a cycle"), "{error}");
+    assert_eq!(document(&fixture, "sub")["managed_by"]["agent"], "coord");
 
-    // Clearing un-owns a lane and is never refused by the root (#3103).
+    // Clearing a resolved edge un-owns a lane on purpose, so the
+    // marker counts at the root and a clear into a full root
+    // refuses rather than relieving the span it lands on. With
+    // room, the same clear lands and keeps counting there.
     let fixture = Fixture::new();
     put(&fixture, &template, "coord");
     put(&fixture, &template, "sub");
@@ -693,8 +862,22 @@ fn direct_report_manage_cap_clear_and_no_increase() {
     lanes(&fixture, &template, "free", 7);
     let manager = fixture.manager();
     manager.coordinator_set("coord").unwrap();
+    let error = manager.manage("lane", ManageAction::Clear).unwrap_err();
+    assert_eq!(error.exit_code(), 1, "{error}");
+    assert!(
+        error.to_string().contains("has 8 effective direct reports")
+            && error.to_string().contains("park finished reports first"),
+        "{error}"
+    );
+    assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "sub");
+    assert!(document(&fixture, "lane").get("unowned").is_none());
+    edit(&fixture, "free-a", |d| d["lifecycle"] = json!("stopped"));
     manager.manage("lane", ManageAction::Clear).unwrap();
     assert!(document(&fixture, "lane").get("managed_by").is_none());
+    assert_eq!(document(&fixture, "lane")["unowned"]["reason"], "clear");
+    assert!(manager
+        .counted_direct_reports("coord")
+        .contains(&"lane".to_owned()));
 }
 
 #[test]
@@ -850,7 +1033,11 @@ fn direct_report_delegate_moves_free_floating_with_one_brief_and_repeat_is_safe(
         d["purpose"] = json!("parser work");
     });
     manager.coordinator_set("coord").unwrap();
-    // A partial earlier attempt: one lane already moved.
+    // A partial earlier attempt: one lane already moved. That
+    // attempt can only have landed on a real manager, so the sub
+    // holds its grant before the move; delegate creating the grant
+    // itself has its own test.
+    grant_manager(&fixture, "sub");
     manager
         .manage("lane-c", ManageAction::By("sub".to_owned()))
         .unwrap();
@@ -884,7 +1071,7 @@ fn direct_report_delegate_moves_free_floating_with_one_brief_and_repeat_is_safe(
         "notice digests",
         "questions",
         "retire",
-        "summary to your manager",
+        "Send your manager one summary per work cycle instead of lane traffic.",
     ] {
         assert!(text.contains(needle), "{needle} in {text}");
     }
@@ -1007,6 +1194,10 @@ fn direct_report_delegate_cycle_cap_and_stopped_lane() {
         );
     }
     put(&fixture, &template, "extra");
+    // Eight counted reports need a real manager to count against;
+    // ungranted, the whole span would roll up to the coordinator
+    // and this case would prove the roll-up instead of the cap.
+    grant_manager(&fixture, "sub");
     manager.coordinator_set("coord").unwrap();
     let brief = fixture.root.join("brief.md");
     fs::write(&brief, "Take it.\n").unwrap();
@@ -1341,19 +1532,33 @@ fn direct_report_manage_stale_edge_and_designated_root_warnings() {
     put(&fixture, &template, "lane");
     let manager = fixture.manager();
     manager.coordinator_set("coord").unwrap();
-    manager
-        .manage("lane", ManageAction::By("sub".to_owned()))
-        .unwrap();
-    let record = manager.load("lane").unwrap();
-    let edge = record.edge("managed_by").unwrap();
-    // The manager is replaced after the edge was loaded, as a wait
-    // for the lane and leaf locks allows.
-    edit(&fixture, "sub", |d| d["token"] = json!("sub-replaced"));
-    let error = manager
-        .manage_direct_report_warnings("lane", &record, Some(&edge))
-        .unwrap_err();
-    assert_eq!(error.exit_code(), 1, "{error}");
-    assert!(error.to_string().contains("token is stale"), "{error}");
+    grant_manager(&fixture, "sub");
+    // The manager is replaced after `manage` loaded it and while
+    // the command waits for the lane's lifecycle lock, which is
+    // the race the locked recheck exists for. Handing the warnings
+    // helper a stale edge directly couldn't tell whether `manage`
+    // still asked it under the locks at all.
+    let lane_before = record_bytes(&fixture, "lane");
+    let holder = manager.lock("lane").unwrap();
+    let error = during_lock_wait(
+        &fixture,
+        holder,
+        "lane",
+        || edit(&fixture, "sub", |d| d["token"] = json!("sub-replaced")),
+        || {
+            manager
+                .manage("lane", ManageAction::By("sub".to_owned()))
+                .map_err(|error| (error.exit_code(), error.to_string()))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.0, 1, "{}", error.1);
+    assert!(error.1.contains("token is stale"), "{}", error.1);
+    assert_eq!(
+        record_bytes(&fixture, "lane"),
+        lane_before,
+        "no edge was saved"
+    );
 
     // A root designated over manager-not-here agents gains no counted
     // span (#3103), and the designation warns about the tree instead
@@ -1363,16 +1568,24 @@ fn direct_report_manage_stale_edge_and_designated_root_warnings() {
     lanes(&fixture, &template, "lane", 8);
     put(&fixture, &template, "ninth");
     let manager = fixture.manager();
-    assert!(manager.designated_direct_report_warnings("root").is_empty());
+    // The warning as `coordinator set` prints it, in the report
+    // the command returns. Asking the warnings helper again
+    // afterwards would stay green if the set stopped carrying it.
     let report = manager.coordinator_set("root").unwrap();
     assert_eq!(report["direct_reports"]["rewired"], json!([]), "{report}");
-    let warnings = manager.designated_direct_report_warnings("root");
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warnings = report["direct_report_warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1, "{report}");
     assert!(
-        warnings[0].contains("has 9 live tree children, but the cap counts only 0"),
-        "{warnings:?}"
+        warnings[0]
+            .as_str()
+            .unwrap()
+            .contains("has 9 live tree children, but the cap counts only 0"),
+        "{report}"
     );
-    assert_eq!(manager.children_count("root"), 0);
+    // Nesting and span, side by side: the tree hangs all nine
+    // under the root, and the cap charges it for none of them.
+    assert_eq!(manager.children_count("root"), 9);
+    assert!(manager.counted_direct_reports("root").is_empty());
 }
 
 #[test]
@@ -1749,7 +1962,12 @@ fn direct_report_same_name_turnover_rewires_archived_generation() {
         );
     }
     assert!(document(&fixture, "unowned").get("managed_by").is_none());
-    assert_eq!(manager.children_count("coord"), 2);
+    // The free lane nests under the root without spending its span.
+    assert_eq!(manager.children_count("coord"), 3);
+    assert_eq!(
+        manager.counted_direct_reports("coord"),
+        ["lane-a", "lane-b"]
+    );
 }
 
 #[test]
@@ -1809,7 +2027,7 @@ fn direct_report_tree_children_warn_only_when_materially_uncounted() {
     assert!(
         warning.contains(
             "manager \"coord\" has 4 live tree children, but the cap counts only 0 \
-             recorded direct reports"
+             direct reports"
         ) && warning.contains("(foreign, lane-a, lane-b, own)")
             && warning.contains("count for nobody")
             && warning.contains("lane-a, lane-b")
@@ -2422,7 +2640,10 @@ fn direct_report_stop_handover_and_as_coordinator_rewire_the_old_reports() {
         "{result}"
     );
     assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "foreign");
-    assert_eq!(manager.children_count("foreign"), 1);
+    // The old coordinator stands parentless beside the rewired
+    // lane, so nesting reads two where the span reads one.
+    assert_eq!(manager.children_count("foreign"), 2);
+    assert_eq!(manager.counted_direct_reports("foreign"), ["lane"]);
 }
 
 #[test]
@@ -2509,6 +2730,18 @@ fn direct_report_health_turnover_itself_rewires_the_stopped_coordinators_reports
         d["managed_by"] = json!({"agent": "worker", "registry": registry_text,
             "token": old_token, "proof": "harness-ancestry"});
     });
+    // Another manager's departure left this lane unowned too. Its
+    // marker names that generation, so this turnover must not
+    // claim it: the token is the whole proof, either way.
+    put(&fixture, &template, "other");
+    edit(&fixture, "other", |d| {
+        d["unowned"] = json!({
+            "schema": "agentctl-unowned/v1", "unowned_at": 1.0,
+            "proof": {"kind": "departure", "agent": "elsewhere",
+                "token": "elsewhere-generation"},
+            "reason": "departure",
+        });
+    });
     let manager = fixture.manager();
     manager.coordinator_set("worker").unwrap();
     assert!(std::process::Command::new("/usr/bin/git")
@@ -2543,7 +2776,18 @@ fn direct_report_health_turnover_itself_rewires_the_stopped_coordinators_reports
         .to_owned();
     assert_ne!(new_token, old_token);
     assert_eq!(document(&fixture, "lane")["managed_by"]["token"], new_token);
-    assert_eq!(manager.children_count("worker"), 1);
+    assert!(document(&fixture, "lane").get("unowned").is_none());
+    // The stop could only un-own the span, and the marker's token
+    // is what let the set rewire it. The other manager's lane
+    // keeps its marker and gains no edge, though it still counts
+    // at the root as deliberately unowned.
+    assert!(document(&fixture, "other").get("managed_by").is_none());
+    assert_eq!(
+        document(&fixture, "other")["unowned"]["proof"]["token"],
+        "elsewhere-generation"
+    );
+    assert_eq!(manager.children_count("worker"), 2);
+    assert_eq!(manager.counted_direct_reports("worker"), ["lane", "other"]);
 }
 
 #[test]
@@ -2668,4 +2912,1649 @@ fn direct_report_a_live_alias_beside_a_lane_does_not_hang_the_rewire() {
         }
         assert!(aliases.join("lane-a.json").exists(), "repair {repair}");
     }
+}
+
+#[test]
+fn a_replacement_skips_journalled_and_departing_reports_byte_exact() {
+    // Turnover's stop correctly skips a report a crash-ready revive
+    // journal pins. The replacement's set mustn't be the route that
+    // rewrites it anyway, because `finish_revive` would then refuse
+    // its changed digest for ever. A departing report rides beside
+    // it on the same terms, while the ordinary span still moves.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord-old", "coord-new", "lane", "journalled", "leaving"] {
+        put(&fixture, &template, name);
+    }
+    for name in ["lane", "journalled", "leaving"] {
+        managed(&fixture, name, "coord-old");
+    }
+    let manager = fixture.manager();
+    manager
+        .coordinator_set_in("coord-old", &fixture.root.join("none"))
+        .unwrap();
+    let digest = revive_journal(&fixture, "journalled");
+    departure(&fixture, "leaving");
+    let journalled_before = record_bytes(&fixture, "journalled");
+    let leaving_before = record_bytes(&fixture, "leaving");
+
+    let report = manager
+        .coordinator_set_in("coord-new", &fixture.root.join("none"))
+        .unwrap();
+    assert_eq!(
+        report["direct_reports"]["rewired"],
+        json!(["lane"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["direct_reports"]["skipped"],
+        json!(["journalled", "leaving"]),
+        "{report}"
+    );
+    let warnings = report["direct_report_warnings"].to_string();
+    assert!(
+        warnings.contains("journalled")
+            && warnings.contains("pending revive, rename, or restart journal")
+            && warnings.contains("wasn't rewritten"),
+        "{report}"
+    );
+    assert!(
+        warnings.contains("leaving") && warnings.contains("is departing"),
+        "{report}"
+    );
+    assert_eq!(record_bytes(&fixture, "journalled"), journalled_before);
+    // The digest check completion makes, on the bytes that stand.
+    assert_eq!(
+        format!("{:x}", Sha256::digest(record_bytes(&fixture, "journalled"))),
+        digest,
+        "finish_revive would still prove its candidate"
+    );
+    assert_eq!(record_bytes(&fixture, "leaving"), leaving_before);
+    assert_eq!(
+        document(&fixture, "lane")["managed_by"],
+        edge(&fixture, "coord-new")
+    );
+    assert_eq!(report["name"], "coord-new");
+}
+
+#[test]
+fn repair_reports_skips_pinned_lanes_in_the_audit_and_the_apply() {
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "lane", "journalled", "leaving"] {
+        put(&fixture, &template, name);
+    }
+    for name in ["lane", "journalled", "leaving"] {
+        strand(&fixture, name, "coord");
+    }
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    let digest = revive_journal(&fixture, "journalled");
+    departure(&fixture, "leaving");
+    let journalled_before = record_bytes(&fixture, "journalled");
+    let leaving_before = record_bytes(&fixture, "leaving");
+
+    // The audit still shows the whole stranded set, because that's
+    // what an operator judges. What it mustn't do is promise moves
+    // the apply would refuse to make.
+    let audit = manager.coordinator_repair_reports(None, false).unwrap();
+    assert_eq!(audit["would_rewire"], json!(["lane"]), "{audit}");
+    assert_eq!(
+        audit["skipped"],
+        json!(["journalled", "leaving"]),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["stranded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["journalled", "lane", "leaving"],
+        "{audit}"
+    );
+    assert!(
+        audit["warnings"].to_string().contains("wasn't rewritten"),
+        "{audit}"
+    );
+
+    let applied = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(applied["rewired"], json!(["lane"]), "{applied}");
+    assert_eq!(
+        applied["skipped"],
+        json!(["journalled", "leaving"]),
+        "{applied}"
+    );
+    assert_eq!(applied["failed"], json!([]), "{applied}");
+    let warnings = applied["warnings"].to_string();
+    assert!(
+        warnings.contains("journalled") && warnings.contains("leaving"),
+        "{applied}"
+    );
+    assert_eq!(record_bytes(&fixture, "journalled"), journalled_before);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(record_bytes(&fixture, "journalled"))),
+        digest
+    );
+    assert_eq!(record_bytes(&fixture, "leaving"), leaving_before);
+    assert_eq!(
+        document(&fixture, "lane")["managed_by"],
+        edge(&fixture, "coord")
+    );
+
+    // A pinned coordinator refuses the apply whole, and the audit
+    // says so rather than promising the repair.
+    revive_journal(&fixture, "coord");
+    let audit = manager.coordinator_repair_reports(None, false).unwrap();
+    assert_eq!(audit["would_rewire"], json!([]), "{audit}");
+    assert!(
+        audit["warnings"]
+            .to_string()
+            .contains("--apply would refuse whole"),
+        "{audit}"
+    );
+    let error = manager.coordinator_repair_reports(None, true).unwrap_err();
+    assert!(error.to_string().contains("journal"), "{error}");
+}
+
+#[test]
+fn a_pinned_coordinator_target_refuses_and_keeps_its_stamp() {
+    // Designation clears a finished stamp and the rewire may clear
+    // the target's own edge. Both are rewrites, so a journal on the
+    // target refuses the set before any report moves, and a
+    // departure does the same on the first-designation path, where
+    // no rewire stands to recheck under the locks. The journal
+    // scene runs twice, because the two kinds refuse at different
+    // doors: a revive journal stops `load` itself, with the rerun
+    // that finishes it, while a restart journal loads perfectly
+    // well and so makes the set earn its own pin refusal. Either
+    // scene alone would leave one of those doors unproved.
+    let template = template();
+    for pin in ["restart", "revive"] {
+        let fixture = Fixture::new();
+        for name in ["coord-old", "coord-new", "lane"] {
+            put(&fixture, &template, name);
+        }
+        managed(&fixture, "lane", "coord-old");
+        let manager = fixture.manager();
+        manager
+            .coordinator_set_in("coord-old", &fixture.root.join("none"))
+            .unwrap();
+        finished_field(&fixture, "coord-new");
+        let digest = if pin == "revive" {
+            revive_journal(&fixture, "coord-new")
+        } else {
+            exiting_restart(&fixture, "coord-new");
+            assert!(
+                manager.load("coord-new").is_ok(),
+                "the restart pin mustn't refuse at load, or this scene proves nothing"
+            );
+            format!("{:x}", Sha256::digest(record_bytes(&fixture, "coord-new")))
+        };
+        let target_before = record_bytes(&fixture, "coord-new");
+        let lane_before = record_bytes(&fixture, "lane");
+        let error = manager
+            .coordinator_set_in("coord-new", &fixture.root.join("none"))
+            .unwrap_err();
+        let text = error.to_string();
+        if pin == "revive" {
+            assert!(
+                text.contains(
+                    "revive of 'coord-new' is incomplete; rerun `agentctl revive \
+                               coord-new --expected-token "
+                ),
+                "{pin}: {text}"
+            );
+        } else {
+            assert!(
+                text.contains(
+                    "coordinator set refused: \"coord-new\" carries a pending revive, \
+                     rename, or restart journal, which pins its exact record bytes"
+                ) && text.contains("nothing was changed"),
+                "{pin}: {text}"
+            );
+        }
+        assert_eq!(record_bytes(&fixture, "coord-new"), target_before, "{pin}");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(record_bytes(&fixture, "coord-new"))),
+            digest,
+            "{pin}"
+        );
+        assert!(
+            document(&fixture, "coord-new").get("finished").is_some(),
+            "{pin}: the stamp wasn't cleared"
+        );
+        assert_eq!(
+            record_bytes(&fixture, "lane"),
+            lane_before,
+            "{pin}: no report moved"
+        );
+        assert_eq!(
+            manager.coordinator_show().unwrap()["name"],
+            "coord-old",
+            "{pin}"
+        );
+    }
+
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    finished_field(&fixture, "coord");
+    departure(&fixture, "coord");
+    let before = record_bytes(&fixture, "coord");
+    let manager = fixture.manager();
+    let error = manager
+        .coordinator_set_in("coord", &fixture.root.join("none"))
+        .unwrap_err();
+    assert!(error.to_string().contains("departing"), "{error}");
+    assert_eq!(record_bytes(&fixture, "coord"), before);
+    assert_eq!(manager.coordinator_show().unwrap()["designated"], false);
+}
+
+#[test]
+fn named_subjects_refuse_a_journal_whole() {
+    // Delegate, manage, standing, and a takes-reports start all
+    // name their subject, so none of them moves a subset or writes
+    // around a pin. A revive journal refuses these at `load`,
+    // before any command's own pin guard can speak, so each case
+    // asserts that exact refusal and its rerun rather than a word
+    // the lane's name happens to contain. The restart twin below
+    // is where the commands earn their own refusals, since its
+    // pins load cleanly; departing subjects already refused by
+    // name there too.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "sub", "lane", "journalled"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "sub", "coord");
+    managed(&fixture, "lane", "coord");
+    managed(&fixture, "journalled", "coord");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    revive_journal(&fixture, "journalled");
+    let before = record_bytes(&fixture, "journalled");
+    let lane_before = record_bytes(&fixture, "lane");
+    let brief = fixture.root.join("brief.md");
+    fs::write(&brief, "Take them.\n").unwrap();
+    let refuses_revive = |what: &str, name: &str, error: &AgentError| {
+        let text = error.to_string();
+        assert!(
+            text.contains(&format!(
+                "revive of '{name}' is incomplete; rerun `agentctl revive {name} \
+                 --expected-token "
+            )),
+            "{what}: {text}"
+        );
+    };
+
+    for dry in [true, false] {
+        let error = manager
+            .delegate(
+                "sub",
+                &["lane".to_owned(), "journalled".to_owned()],
+                "Take them.\n",
+                &brief,
+                &sender(),
+                dry,
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().starts_with("delegate refused: "),
+            "dry {dry}: {error}"
+        );
+        refuses_revive(&format!("delegate report dry={dry}"), "journalled", &error);
+    }
+    // A journalled target refuses too, even with movable lanes.
+    revive_journal(&fixture, "sub");
+    let error = manager
+        .delegate(
+            "sub",
+            &["lane".to_owned()],
+            "Take them.\n",
+            &brief,
+            &sender(),
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().starts_with("delegate refused: "),
+        "{error}"
+    );
+    refuses_revive("delegate target", "sub", &error);
+
+    for action in [
+        ManageAction::Clear,
+        ManageAction::By("coord".to_owned()),
+        ManageAction::Pin,
+    ] {
+        let error = manager.manage("journalled", action).unwrap_err();
+        refuses_revive("manage", "journalled", &error);
+    }
+    let error = manager.set_standing("journalled", true).unwrap_err();
+    refuses_revive("standing", "journalled", &error);
+    let error = manager
+        .purpose("journalled", Some("new purpose"), false)
+        .unwrap_err();
+    refuses_revive("purpose", "journalled", &error);
+    assert_eq!(record_bytes(&fixture, "journalled"), before);
+    assert_eq!(record_bytes(&fixture, "lane"), lane_before, "nothing moved");
+
+    // The takes-reports pin lands in the preflight, before a lane
+    // launches and only then meets it in the post-launch delegate.
+    manager.set_start_takes_reports(
+        vec!["lane".to_owned(), "journalled".to_owned()],
+        brief.clone(),
+        sender(),
+    );
+    let error = manager
+        .start_headless("new-sub", &fixture.root, headless(Some("Take them.\n")))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("start of \"new-sub\" --takes-reports refused: "),
+        "{error}"
+    );
+    refuses_revive("takes-reports", "journalled", &error);
+    assert!(!directory(&fixture, "new-sub").exists(), "nothing launched");
+}
+
+#[test]
+fn named_subjects_refuse_a_restart_journal_and_a_departure() {
+    // The revive-journal twin above is partly vacuous, because
+    // `load` already refuses a revive or rename journal and most
+    // of these commands would have errored on that alone. A
+    // restart journal and a departure marker load perfectly well,
+    // so this scene proves the load first and then makes every
+    // named command earn its own refusal. The third pin is the
+    // one a name list is likeliest to miss: a replace that crashed
+    // after its rename leaves the record answering to
+    // `replace.new_name` alone.
+    let template = template();
+    for (pin, subject) in [
+        ("exiting", "pinned"),
+        ("replace-new-name", "pinned-next"),
+        ("departure", "pinned"),
+    ] {
+        let fixture = Fixture::new();
+        for name in ["coord", "sub", "lane", subject] {
+            put(&fixture, &template, name);
+        }
+        managed(&fixture, "sub", "coord");
+        managed(&fixture, "lane", "coord");
+        managed(&fixture, subject, "coord");
+        // A standing purpose, so clearing one is a real write and
+        // not the no-op `purpose` answers without saving.
+        edit(&fixture, subject, |d| {
+            d["purpose"] = json!("the old purpose")
+        });
+        let manager = fixture.manager();
+        manager.coordinator_set("coord").unwrap();
+        match pin {
+            "exiting" => exiting_restart(&fixture, subject),
+            "replace-new-name" => replace_journal(&fixture, "pinned"),
+            _ => departure(&fixture, subject),
+        }
+        assert!(
+            manager.load(subject).is_ok(),
+            "{pin}: the pin mustn't refuse at load, or this scene proves nothing"
+        );
+        let before = record_bytes(&fixture, subject);
+        let lane_before = record_bytes(&fixture, "lane");
+        let sub_before = record_bytes(&fixture, "sub");
+        let brief = fixture.root.join("brief.md");
+        fs::write(&brief, "Take them.\n").unwrap();
+        // The pin's own words beside the name the caller typed. A
+        // bare error would also cover a cap or standing refusal
+        // this scene doesn't mean to exercise. A restart journal
+        // has two exact wordings, and both belong here: snapshot
+        // planners (delegate, manage of an edge, takes-reports)
+        // know only the shared journal set and say so, while the
+        // guarded record writes (pin and unpin, standing, purpose)
+        // read the kinds fresh and name the restart journal and
+        // the rerun that finishes it. Either wording still has to
+        // say the journal pins the exact bytes and that nothing
+        // changed, so a cap refusal can't slip through as a pin.
+        let refuses = |what: &str, error: &AgentError| {
+            let text = error.to_string();
+            let pinned = if pin == "departure" {
+                text.contains("departing")
+            } else {
+                (text.contains(&format!(
+                    "{subject:?} carries a pending revive, rename, or restart journal"
+                )) || text.contains(&format!(
+                    "{subject:?} carries a pending restart journal (an interrupted \
+                     restart, harness switch, or replace)"
+                ))) && text.contains("which pins its exact record bytes")
+                    && text.contains("nothing was changed")
+            };
+            assert!(
+                text.contains(&format!("{subject:?}")) && pinned,
+                "{pin} {what}: {text}"
+            );
+        };
+
+        for dry in [true, false] {
+            let error = manager
+                .delegate(
+                    "sub",
+                    &["lane".to_owned(), subject.to_owned()],
+                    "Take them.\n",
+                    &brief,
+                    &sender(),
+                    dry,
+                )
+                .unwrap_err();
+            refuses(&format!("delegate report dry={dry}"), &error);
+        }
+        // The target counts too, with only movable reports named.
+        let error = manager
+            .delegate(
+                subject,
+                &["lane".to_owned()],
+                "Take them.\n",
+                &brief,
+                &sender(),
+                false,
+            )
+            .unwrap_err();
+        refuses("delegate target", &error);
+
+        for action in [
+            ManageAction::Clear,
+            ManageAction::By("coord".to_owned()),
+            ManageAction::Pin,
+            ManageAction::Unpin,
+        ] {
+            let error = manager.manage(subject, action).unwrap_err();
+            refuses("manage", &error);
+        }
+        for standing in [true, false] {
+            let error = manager.set_standing(subject, standing).unwrap_err();
+            refuses("standing", &error);
+        }
+        let error = manager
+            .purpose(subject, Some("a new purpose"), false)
+            .unwrap_err();
+        refuses("purpose set", &error);
+        let error = manager.purpose(subject, None, true).unwrap_err();
+        refuses("purpose clear", &error);
+
+        // Park and a bare grant judge the whole org snapshot, so a
+        // journal refuses there in the snapshot's words — the
+        // replace names its old lane, which is what an operator
+        // has to finish — while a departure refuses by subject.
+        let error = manager
+            .park(
+                &[subject.to_owned()],
+                "finished; awaiting retirement",
+                2.0,
+                Ok(("owner".to_owned(), "x".to_owned())),
+                false,
+            )
+            .unwrap_err();
+        let error_grant = manager
+            .manager_grant(
+                subject,
+                None,
+                None,
+                &sender(),
+                Ok(("owner".to_owned(), "x".to_owned())),
+            )
+            .unwrap_err();
+        for (what, error) in [("park", &error), ("manager grant", &error_grant)] {
+            let text = error.to_string();
+            if pin == "departure" {
+                refuses(what, error);
+            } else {
+                assert!(
+                    text.contains("\"pinned\"")
+                        && text.contains("is incomplete")
+                        && text.contains("pinned by its journal"),
+                    "{pin} {what}: {text}"
+                );
+            }
+        }
+
+        manager.set_start_takes_reports(
+            vec!["lane".to_owned(), subject.to_owned()],
+            brief.clone(),
+            sender(),
+        );
+        let error = manager
+            .start_headless("new-sub", &fixture.root, headless(Some("Take them.\n")))
+            .unwrap_err();
+        refuses("takes-reports", &error);
+        assert!(
+            !directory(&fixture, "new-sub").exists(),
+            "{pin}: nothing launched"
+        );
+
+        assert_eq!(record_bytes(&fixture, subject), before, "{pin}");
+        assert_eq!(record_bytes(&fixture, "lane"), lane_before, "{pin}");
+        assert_eq!(record_bytes(&fixture, "sub"), sub_before, "{pin}");
+    }
+}
+
+#[test]
+fn park_guidance_keys_on_the_caller_not_the_span() {
+    // Only the designated coordinator or the owner parks. The span
+    // here is the coordinator's own in every call, which is exactly
+    // the shape the old test got wrong: a plain worker reading about
+    // it was told to park in its own voice.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord", "lead", "worker", "done-a", "done-b", "live-a", "live-b",
+    ] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "lead", "coord");
+    grant_manager(&fixture, "lead");
+    for name in ["worker", "done-a", "done-b", "live-a", "live-b"] {
+        raw_managed(&fixture, name, "coord");
+    }
+    finished_field(&fixture, "done-a");
+    finished_field(&fixture, "done-b");
+    fixture.manager().coordinator_set("coord").unwrap();
+    // Six counted reports over a cap of four, read through the
+    // audit's own over-cap finding. Calling the guidance helper
+    // directly would stay green if the audit stopped asking it, or
+    // asked it about some other set of lanes.
+    settings(&fixture, "{\"direct_report_cap\": 4}");
+    let guidance = |manager: &ManagedAgents<'_, Fake>| {
+        let audit = manager.org_audit().unwrap();
+        audit["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|finding| finding["kind"] == "over-cap" && finding["agent"] == "coord")
+            .unwrap_or_else(|| panic!("no over-cap finding for coord: {audit}"))["remedy"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // A plain worker, and a granted manager beside it: park refuses
+    // both, so both get the command attributed to who can run it.
+    let worker = caller_manager(&fixture, "worker", 77);
+    let text = guidance(&worker);
+    assert!(
+        text.contains("have the coordinator or the owner park finished reports first"),
+        "{text}"
+    );
+    assert!(
+        !text.starts_with("park finished"),
+        "a worker was told to park itself: {text}"
+    );
+    // That refusal is real, not a reading of the code.
+    let error = worker
+        .park(
+            &["done-a".to_owned()],
+            "finished; awaiting retirement",
+            2.0,
+            Ok(("owner".to_owned(), "x".to_owned())),
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("only the designated coordinator or the owner"),
+        "{error}"
+    );
+    let lead = caller_manager(&fixture, "lead", 78);
+    let text = guidance(&lead);
+    assert!(
+        text.contains("have the coordinator or the owner park finished reports first"),
+        "a granted manager still isn't the coordinator: {text}"
+    );
+
+    // The coordinator itself, and an unregistered operator process,
+    // keep the direct park-first guidance with the finished names.
+    let coord = caller_manager(&fixture, "coord", 79);
+    let text = guidance(&coord);
+    assert!(text.starts_with("park finished reports first"), "{text}");
+    assert!(text.contains("done-a, done-b"), "{text}");
+    assert!(!text.contains("have the coordinator"), "{text}");
+    let text = guidance(&fixture.manager());
+    assert!(text.starts_with("park finished reports first"), "{text}");
+}
+
+#[test]
+fn audit_grant_guidance_keys_on_the_callers_standing() {
+    // Park guidance already asks who is calling, and a grant needs
+    // the same care with a wider answer. The owner and the
+    // coordinator may grant anyone but the coordinator, and a
+    // granted manager may grant inside its own subtree, so the
+    // lead above a nominal manager keeps the direct voice that a
+    // plain worker and a manager beside it mustn't get. Both audit
+    // branches that print a grant stand here: a manager nobody
+    // granted, and one that declined.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord",
+        "lead",
+        "other-lead",
+        "worker",
+        "nominal-mid",
+        "nominal-leaf",
+        "declined",
+        "declined-report",
+    ] {
+        put(&fixture, &template, name);
+    }
+    raw_managed(&fixture, "lead", "coord");
+    grant_manager(&fixture, "lead");
+    raw_managed(&fixture, "other-lead", "coord");
+    grant_manager(&fixture, "other-lead");
+    raw_managed(&fixture, "worker", "coord");
+    raw_managed(&fixture, "nominal-mid", "lead");
+    raw_managed(&fixture, "nominal-leaf", "nominal-mid");
+    raw_managed(&fixture, "declined", "lead");
+    edit(&fixture, "declined", |d| {
+        d["manager_role"] = json!({
+            "schema": "agentctl-manager-role/v1", "state": "declined",
+            "changed_at": 1.0,
+            "proof": {"kind": "self", "agent": "declined",
+                "token": "declined-generation"},
+        })
+    });
+    raw_managed(&fixture, "declined-report", "declined");
+    fixture.manager().coordinator_set("coord").unwrap();
+
+    let remedies = |manager: &ManagedAgents<'_, Fake>| {
+        let audit = manager.org_audit().unwrap();
+        let row = |name: &str| {
+            audit["unclassified_managers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["manager"] == name)
+                .unwrap_or_else(|| panic!("no unclassified row for {name}: {audit}"))
+                .clone()
+        };
+        (row("nominal-mid"), row("declined"))
+    };
+    // Who can run the command has to be said before the command
+    // itself, or the remedy still opens by telling this caller to
+    // grant a role `manager grant` would refuse it.
+    let attributed = |who: &str, remedy: &str| {
+        let command = remedy
+            .find("manager grant")
+            .unwrap_or_else(|| panic!("{who}: no grant command in {remedy}"));
+        assert!(
+            remedy[..command].contains("coordinator"),
+            "{who} was handed a grant in its own voice: {remedy}"
+        );
+    };
+
+    let worker = caller_manager(&fixture, "worker", 81);
+    let (nominal, declined) = remedies(&worker);
+    assert!(nominal["grant_command"].is_string(), "{nominal}");
+    attributed("worker nominal", nominal["remedy"].as_str().unwrap());
+    attributed("worker declined", declined["remedy"].as_str().unwrap());
+    // Those refusals are real, not a reading of the standing check.
+    let error = worker
+        .manager_grant(
+            "nominal-mid",
+            None,
+            None,
+            &sender(),
+            Ok(("owner".to_owned(), "x".to_owned())),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("holds no current manager grant"),
+        "{error}"
+    );
+
+    // A grant of its own isn't standing over somebody else's span.
+    let other = caller_manager(&fixture, "other-lead", 82);
+    let (nominal, declined) = remedies(&other);
+    attributed("other-lead nominal", nominal["remedy"].as_str().unwrap());
+    attributed("other-lead declined", declined["remedy"].as_str().unwrap());
+    let error = other
+        .manager_grant(
+            "nominal-mid",
+            None,
+            None,
+            &sender(),
+            Ok(("owner".to_owned(), "x".to_owned())),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("role-effective subtree"),
+        "{error}"
+    );
+
+    // The granted manager above both lanes may grant either one,
+    // so it keeps the direct voice the callers above lost. So do
+    // the coordinator and an unregistered operator process.
+    let lead = caller_manager(&fixture, "lead", 83);
+    let coord = caller_manager(&fixture, "coord", 84);
+    let operator = fixture.manager();
+    for manager in [&lead, &coord, &operator] {
+        let (nominal, declined) = remedies(manager);
+        let remedy = nominal["remedy"].as_str().unwrap();
+        assert!(remedy.starts_with("grant the role with"), "{remedy}");
+        let remedy = declined["remedy"].as_str().unwrap();
+        assert!(remedy.contains("so grant it fresh with"), "{remedy}");
+    }
+    // And the lead's direct voice is earned: the grant it was told
+    // to make really lands.
+    let granted = lead
+        .manager_grant(
+            "nominal-mid",
+            None,
+            None,
+            &sender(),
+            Ok(("owner".to_owned(), "x".to_owned())),
+        )
+        .unwrap();
+    assert_eq!(granted["granted"], true, "{granted}");
+    assert_eq!(
+        document(&fixture, "nominal-mid")["manager_role"]["state"],
+        "granted"
+    );
+}
+
+#[test]
+fn a_nominal_chain_past_sixty_four_edges_reaches_its_granted_ancestor() {
+    // Eighty nominal edges between the leaf and the grant. A depth
+    // bound cut this walk at 64 and left the leaf on the root
+    // fallback, counting there and proving nobody; a seen set walks
+    // the whole chain because nothing repeats.
+    let fixture = Fixture::new();
+    let template = template();
+    put(&fixture, &template, "coord");
+    put(&fixture, &template, "lead");
+    managed(&fixture, "lead", "coord");
+    grant_manager(&fixture, "lead");
+    let chain: Vec<String> = (0..80).map(|index| format!("nominal-{index:02}")).collect();
+    for name in &chain {
+        put(&fixture, &template, name);
+    }
+    put(&fixture, &template, "leaf");
+    raw_managed(&fixture, &chain[0], "lead");
+    for pair in chain.windows(2) {
+        raw_managed(&fixture, &pair[1], &pair[0]);
+    }
+    raw_managed(&fixture, "leaf", chain.last().unwrap());
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+
+    let tree = manager.tree().unwrap();
+    let mut parents = BTreeMap::new();
+    let mut notes = BTreeMap::new();
+    fn walk(
+        node: &Value,
+        parent: Option<&str>,
+        parents: &mut BTreeMap<String, Option<String>>,
+        notes: &mut BTreeMap<String, String>,
+    ) {
+        let name = node["name"].as_str().unwrap().to_owned();
+        parents.insert(name.clone(), parent.map(str::to_owned));
+        notes.insert(name.clone(), node["control"].as_str().unwrap().to_owned());
+        for child in node["children"].as_array().unwrap() {
+            walk(child, Some(&name), parents, notes);
+        }
+    }
+    for root in tree["roots"].as_array().unwrap() {
+        walk(root, None, &mut parents, &mut notes);
+    }
+    // Every nominal lane rolls up to the grant, the leaf included,
+    // because each walk reaches lead before anything repeats. The
+    // first nominal lane's own edge to lead is authorized, so only
+    // the rest read as unclassified.
+    assert_eq!(parents["leaf"].as_deref(), Some("lead"));
+    assert_eq!(notes["leaf"], "unclassified");
+    assert_eq!(notes["nominal-00"], "managed");
+    for name in &chain {
+        assert_eq!(parents[name].as_deref(), Some("lead"), "{name}");
+    }
+    assert!(manager
+        .counted_direct_reports("lead")
+        .contains(&"leaf".to_owned()));
+    assert_eq!(manager.counted_direct_reports("lead").len(), 81);
+    assert_eq!(manager.counted_direct_reports("coord"), ["lead"]);
+    assert!(manager.manages("lead", "leaf"));
+    assert!(manager
+        .live_children("lead")
+        .unwrap()
+        .contains(&"leaf".to_owned()));
+
+    // A granted chain just as long keeps every ancestor, because
+    // the ancestor walk shares the seen set rather than a bound of
+    // its own. Standing and skip-level marks read that walk.
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    let granted: Vec<String> = (0..80).map(|index| format!("granted-{index:02}")).collect();
+    for name in &granted {
+        put(&fixture, &template, name);
+    }
+    put(&fixture, &template, "leaf");
+    managed(&fixture, &granted[0], "coord");
+    for pair in granted.windows(2) {
+        managed(&fixture, &pair[1], &pair[0]);
+    }
+    managed(&fixture, "leaf", granted.last().unwrap());
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    assert!(manager.manages("coord", "leaf"));
+    assert!(manager.manages("granted-00", "leaf"));
+    assert_eq!(manager.counted_direct_reports("granted-79"), ["leaf"]);
+    assert_eq!(manager.children_count("granted-40"), 1);
+    let skip = manager.skip_level_for("leaf", "coord").unwrap();
+    assert!(skip.starts_with("leaf -> coord via granted-79"), "{skip}");
+    assert!(skip.contains("granted-00"), "{skip}");
+
+    // A nominal cycle still terminates with the note it always had,
+    // and an authorized one is still cut at its first member. The
+    // seen set yields nobody for the first shape, so the root
+    // fallback hangs it, and the distinct ancestors for the second.
+    let fixture = Fixture::new();
+    for name in ["coord", "spin-a", "spin-b", "cycle-a", "cycle-b"] {
+        put(&fixture, &template, name);
+    }
+    raw_managed(&fixture, "spin-a", "spin-b");
+    raw_managed(&fixture, "spin-b", "spin-a");
+    managed(&fixture, "cycle-a", "cycle-b");
+    managed(&fixture, "cycle-b", "cycle-a");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    let audit = manager.org_audit().unwrap();
+    assert_eq!(audit["tree"]["notes"]["spin-a"], "unclassified", "{audit}");
+    assert_eq!(audit["tree"]["notes"]["spin-b"], "unclassified", "{audit}");
+    assert_eq!(audit["tree"]["parents"]["spin-a"], "coord", "{audit}");
+    assert_eq!(audit["tree"]["parents"]["spin-b"], "coord", "{audit}");
+    assert_eq!(audit["tree"]["counting"]["spin-a"], true, "{audit}");
+    assert_eq!(audit["tree"]["notes"]["cycle-a"], "cycle", "{audit}");
+    assert_eq!(audit["tree"]["notes"]["cycle-b"], "managed", "{audit}");
+    assert_eq!(audit["tree"]["parents"]["cycle-a"], "coord", "{audit}");
+    assert_eq!(audit["tree"]["parents"]["cycle-b"], "cycle-a", "{audit}");
+    // Ancestor walks over the cut tree end at the root, with no
+    // repeat and no bound doing the work.
+    assert!(manager.manages("coord", "cycle-b"));
+    assert!(!manager.manages("cycle-b", "cycle-a"));
+}
+
+#[test]
+fn every_surface_agrees_on_one_derivation_table() {
+    // The table the design asks for, now that placement, proof, and
+    // counting are three sets. Every expected value below is written
+    // out by hand for this one registry, so a surface can't pass by
+    // agreeing with the helper it was supposed to be checked
+    // against. The surfaces are the tree text and JSON, the listing
+    // counts, the proved-children and standing reads, `manager
+    // list`, the org audit, the tab-order parents, and the
+    // registry view the chat bridge renders `!who` from.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord",
+        "lead",
+        "worker",
+        "nominal-mid",
+        "nominal-leaf",
+        "creator",
+        "helper",
+        "parked",
+        "overdue",
+        "done-mgr",
+        "done-report",
+        "free",
+        "foreign",
+        "stale",
+        "unowned",
+        "departing",
+        "stopped",
+        "cycle-a",
+        "cycle-b",
+    ] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "lead", "coord");
+    grant_manager(&fixture, "lead");
+    raw_managed(&fixture, "worker", "lead");
+    raw_managed(&fixture, "nominal-mid", "lead");
+    raw_managed(&fixture, "nominal-leaf", "nominal-mid");
+    raw_managed(&fixture, "creator", "coord");
+    let mut creation = edge(&fixture, "creator");
+    creation["proof"] = json!("harness-ancestry");
+    edit(&fixture, "helper", |d| {
+        d["created_by"] = creation.clone();
+        d["managed_by"] = creation;
+    });
+    park_field(&fixture, "parked", Some("lead"), false);
+    park_field(&fixture, "overdue", Some("lead"), true);
+    grant_manager(&fixture, "done-mgr");
+    raw_managed(&fixture, "done-mgr", "coord");
+    finished_field(&fixture, "done-mgr");
+    raw_managed(&fixture, "done-report", "done-mgr");
+    edit(&fixture, "foreign", |d| {
+        d["managed_by"] = json!({"agent": "elsewhere", "registry": "/other/registry",
+            "token": "elsewhere-1", "proof": "assigned"});
+    });
+    strand(&fixture, "stale", "coord");
+    edit(&fixture, "unowned", |d| {
+        d["unowned"] = json!({
+            "schema": "agentctl-unowned/v1", "unowned_at": 1.0,
+            "proof": {"kind": "unproved"}, "reason": "clear"});
+    });
+    raw_managed(&fixture, "departing", "lead");
+    // Both states on one lane, the shape a stop prepares over a
+    // lane that already carries a stamp.
+    finished_field(&fixture, "departing");
+    raw_managed(&fixture, "stopped", "lead");
+    edit(&fixture, "stopped", |d| d["lifecycle"] = json!("stopped"));
+    managed(&fixture, "cycle-a", "cycle-b");
+    managed(&fixture, "cycle-b", "cycle-a");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    departure(&fixture, "departing");
+
+    // name, placement, note, counting, proved parent, recorded
+    // parent, winning authority, recorded authority, departing.
+    type Expected<'a> = (
+        &'a str,
+        Option<&'a str>,
+        &'a str,
+        bool,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        bool,
+    );
+    #[rustfmt::skip]
+    let expected: &[Expected<'_>] = &[
+        ("coord", None, "unmanaged", false, None, None, None, None, false),
+        ("lead", Some("coord"), "managed", true, Some("coord"), Some("coord"), Some("coordinator"), Some("coordinator"), false),
+        ("worker", Some("lead"), "managed", true, Some("lead"), Some("lead"), Some("grant"), Some("grant"), false),
+        ("nominal-mid", Some("lead"), "managed", true, Some("lead"), Some("lead"), Some("grant"), Some("grant"), false),
+        ("nominal-leaf", Some("lead"), "unclassified", true, Some("lead"), Some("nominal-mid"), Some("grant"), None, false),
+        ("creator", Some("coord"), "managed", true, Some("coord"), Some("coord"), Some("coordinator"), Some("coordinator"), false),
+        ("helper", Some("creator"), "managed", true, Some("creator"), Some("creator"), Some("creation"), Some("creation"), false),
+        ("parked", Some("coord"), "parked", false, Some("coord"), None, Some("coordinator"), None, false),
+        ("overdue", Some("coord"), "parked-overdue", true, Some("coord"), None, Some("coordinator"), None, false),
+        ("done-mgr", Some("coord"), "managed", true, Some("coord"), Some("coord"), Some("coordinator"), Some("coordinator"), false),
+        ("done-report", Some("coord"), "unclassified", true, Some("coord"), Some("done-mgr"), Some("coordinator"), None, false),
+        ("free", Some("coord"), "unmanaged", false, None, None, None, None, false),
+        ("foreign", Some("coord"), "manager-not-here", false, None, None, None, None, false),
+        ("stale", Some("coord"), "manager-not-here", false, None, None, None, None, false),
+        ("unowned", Some("coord"), "unowned", true, Some("coord"), None, None, None, false),
+        ("departing", Some("lead"), "managed", true, Some("lead"), Some("lead"), Some("grant"), Some("grant"), true),
+        ("stopped", Some("lead"), "managed", false, Some("lead"), Some("lead"), Some("grant"), Some("grant"), false),
+        ("cycle-a", Some("coord"), "cycle", true, Some("coord"), Some("cycle-b"), Some("grant"), Some("grant"), false),
+        ("cycle-b", Some("cycle-a"), "managed", true, Some("cycle-a"), Some("cycle-a"), Some("grant"), Some("grant"), false),
+    ];
+
+    // Tree JSON, walked as a nesting rather than read off its own
+    // annotations, and then the annotations beside it.
+    let tree = manager.tree().unwrap();
+    let mut nested: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut nodes: BTreeMap<String, Value> = BTreeMap::new();
+    fn walk(
+        node: &Value,
+        parent: Option<&str>,
+        nested: &mut BTreeMap<String, Option<String>>,
+        nodes: &mut BTreeMap<String, Value>,
+    ) {
+        let name = node["name"].as_str().unwrap().to_owned();
+        nested.insert(name.clone(), parent.map(str::to_owned));
+        nodes.insert(name.clone(), node.clone());
+        for child in node["children"].as_array().unwrap() {
+            walk(child, Some(&name), nested, nodes);
+        }
+    }
+    for root in tree["roots"].as_array().unwrap() {
+        walk(root, None, &mut nested, &mut nodes);
+    }
+    // Tree text, parsed back from its branch prefixes.
+    let text = render_tree(&tree);
+    let mut printed: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut stack: Vec<String> = Vec::new();
+    for line in text
+        .lines()
+        .skip(1)
+        .filter(|line| !line.starts_with("unchecked bridge:"))
+    {
+        let chars: Vec<char> = line.chars().collect();
+        let (depth, rest) = match chars.iter().position(|ch| *ch == '─') {
+            Some(index) => (
+                (index - 1) / 4 + 1,
+                chars[index + 3..].iter().collect::<String>(),
+            ),
+            None => (0, line.to_owned()),
+        };
+        let name = rest.split(" (").next().unwrap().trim().to_owned();
+        stack.truncate(depth);
+        printed.insert(name.clone(), stack.last().cloned());
+        stack.push(name);
+    }
+
+    let audit = manager.org_audit().unwrap();
+    let tabs = manager.ordering_facts();
+    let chat = crate::subagents::control::registry_tree_view(&registry(&fixture));
+    let counts = manager.children_counts();
+    for (name, parent, note, counting, proved, recorded, authority, recorded_authority, leaving) in
+        expected
+    {
+        let (name, parent) = (*name, *parent);
+        assert_eq!(
+            nested[name].as_deref(),
+            parent,
+            "tree JSON nesting for {name}"
+        );
+        assert_eq!(
+            printed[name].as_deref(),
+            parent,
+            "tree text for {name}: {text}"
+        );
+        assert_eq!(
+            tabs.parents.get(name).map(String::as_str),
+            parent,
+            "tab order for {name}"
+        );
+        assert_eq!(
+            chat.parents.get(name).map(String::as_str),
+            parent,
+            "chat view for {name}"
+        );
+        assert_eq!(
+            audit["tree"]["parents"][name],
+            json!(parent),
+            "audit parent for {name}"
+        );
+        assert_eq!(
+            audit["tree"]["notes"][name],
+            json!(note),
+            "audit note for {name}"
+        );
+        assert_eq!(
+            audit["tree"]["recorded"][name],
+            json!(recorded),
+            "audit recorded for {name}"
+        );
+        assert_eq!(
+            audit["tree"]["counting"][name],
+            json!(counting),
+            "audit counting for {name}"
+        );
+        assert_eq!(
+            audit["tree"]["departing"][name],
+            json!(leaving),
+            "audit departing for {name}"
+        );
+
+        let node = &nodes[name];
+        assert_eq!(
+            node["control"],
+            json!(if name == "coord" {
+                "designated-coordinator"
+            } else {
+                *note
+            }),
+            "tree control for {name}"
+        );
+        let facts = &node["coordination"];
+        assert_eq!(facts["effective_parent"], json!(parent), "{name}");
+        assert_eq!(facts["recorded_parent"], json!(recorded), "{name}");
+        assert_eq!(facts["counting"], json!(counting), "{name}");
+        assert_eq!(facts["departing"], json!(leaving), "{name}");
+        assert_eq!(facts["authority"], json!(authority), "{name}");
+        assert_eq!(
+            facts["recorded_authority"],
+            json!(recorded_authority),
+            "{name}"
+        );
+
+        let row = chat.agents.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(row.control, *note, "chat note for {name}");
+        assert_eq!(row.counting, *counting, "chat counting for {name}");
+        assert_eq!(row.departing, *leaving, "chat departing for {name}");
+        assert_eq!(
+            row.recorded_parent.as_deref(),
+            *recorded,
+            "chat recorded for {name}"
+        );
+
+        // Proof is its own set. A proved parent manages the lane,
+        // and a lane display merely hung somewhere proves nobody,
+        // however the tree nested it.
+        match (parent, proved) {
+            (_, Some(proved)) => assert!(manager.manages(proved, name), "{proved} proves {name}"),
+            (Some(parent), None) => {
+                assert!(
+                    !manager.manages(parent, name),
+                    "{parent} only displays {name}"
+                )
+            }
+            (None, None) => {}
+        }
+        assert_eq!(
+            counts[name],
+            manager.children_count(name),
+            "counts for {name}"
+        );
+    }
+    assert_eq!(nested.len(), expected.len(), "{tree}");
+    assert_eq!(printed.len(), expected.len(), "{text}");
+
+    // The three sets, spelled out for the spans where they differ.
+    // Placement at the root holds fallback and parked lanes, the
+    // cap charges it for seven, and a broadcast reaches the proved
+    // live ones that aren't parked.
+    assert_eq!(manager.children_count("coord"), 11);
+    assert_eq!(manager.children_count("lead"), 5);
+    assert_eq!(manager.children_count("creator"), 1);
+    assert_eq!(manager.children_count("nominal-mid"), 0);
+    assert_eq!(
+        manager.counted_direct_reports("coord"),
+        [
+            "creator",
+            "cycle-a",
+            "done-mgr",
+            "done-report",
+            "lead",
+            "overdue",
+            "unowned"
+        ]
+    );
+    assert_eq!(
+        manager.counted_direct_reports("lead"),
+        ["departing", "nominal-leaf", "nominal-mid", "worker"]
+    );
+    assert_eq!(
+        manager.live_children("coord").unwrap(),
+        [
+            "creator",
+            "cycle-a",
+            "done-mgr",
+            "done-report",
+            "lead",
+            "unowned"
+        ]
+    );
+    assert_eq!(
+        manager.live_children("lead").unwrap(),
+        ["departing", "nominal-leaf", "nominal-mid", "worker"]
+    );
+
+    // `manager list` names placement and the span separately.
+    let managers = manager.manager_list().unwrap();
+    let row = |name: &str| {
+        managers["managers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no manager row for {name}: {managers}"))
+            .clone()
+    };
+    assert_eq!(
+        row("coord")["tree_children"],
+        json!([
+            "creator",
+            "cycle-a",
+            "done-mgr",
+            "done-report",
+            "foreign",
+            "free",
+            "lead",
+            "overdue",
+            "parked",
+            "stale",
+            "unowned"
+        ])
+    );
+    assert_eq!(
+        row("coord")["counted_reports"],
+        json!([
+            "creator",
+            "cycle-a",
+            "done-mgr",
+            "done-report",
+            "lead",
+            "overdue",
+            "unowned"
+        ])
+    );
+    assert_eq!(
+        row("lead")["tree_children"],
+        json!([
+            "departing",
+            "nominal-leaf",
+            "nominal-mid",
+            "stopped",
+            "worker"
+        ])
+    );
+    assert_eq!(
+        row("lead")["counted_reports"],
+        json!(["departing", "nominal-leaf", "nominal-mid", "worker"])
+    );
+    assert_eq!(row("creator")["tree_children"], json!(["helper"]));
+    assert_eq!(row("creator")["creation_only"], true);
+    assert_eq!(row("nominal-mid")["tree_children"], json!([]));
+    assert_eq!(
+        row("nominal-mid")["recorded_reports"],
+        json!(["nominal-leaf"])
+    );
+    assert_eq!(row("done-mgr")["tree_children"], json!([]));
+    assert_eq!(row("cycle-a")["tree_children"], json!(["cycle-b"]));
+
+    // The audit's findings name the same lanes for the same reasons.
+    let findings: Vec<(String, String)> = audit["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["kind"].as_str().unwrap().to_owned(),
+                finding["agent"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    for wanted in [
+        ("foreign-edge", "foreign"),
+        ("stale-edge", "stale"),
+        ("free-floating", "free"),
+        ("parked-overdue", "overdue"),
+        ("authorized-cycle", "cycle-a"),
+        ("departure-standing", "departing"),
+        ("report-under-finished", "done-report"),
+    ] {
+        assert!(
+            findings.contains(&(wanted.0.to_owned(), wanted.1.to_owned())),
+            "{wanted:?} in {audit}"
+        );
+    }
+    let unclassified: Vec<String> = audit["unclassified_managers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| {
+            row["reports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|report| {
+                    format!(
+                        "{}:{}",
+                        report["name"].as_str().unwrap(),
+                        report["rolls_up_to"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        unclassified,
+        ["done-report:coord", "nominal-leaf:lead"],
+        "{audit}"
+    );
+
+    // The text says the same things in words.
+    for needle in [
+        "nominal-leaf (running; unclassified edge to nominal-mid; rolled up here)",
+        "parked (running; parked until review",
+        "overdue (running; parked, review overdue",
+        "free (running; no manager recorded)",
+        "foreign (running; managed by elsewhere outside this registry or stopped)",
+        "unowned (running; deliberately unowned; counts at the coordinator)",
+        "departing (running; departing; finished (done))",
+        "cycle-a (running; pinned; managed_by forms a cycle; cut here",
+        "done-mgr (running; finished (done)",
+    ] {
+        assert!(text.contains(needle), "{needle} in {text}");
+    }
+}
+
+#[test]
+fn list_rows_and_who_render_the_derived_tree() {
+    // The table above stops at the views these surfaces render
+    // from, and that gap hid a real lie: `!who NAME` read the
+    // parent map alone, so a free lane the fallback hung under
+    // the coordinator printed `managed by: coord`. This scene
+    // therefore reads what a person reads. `list --no-probe` is
+    // the production command's own row builder, minus the
+    // `tab_hygiene` object the CLI stamps on afterwards and the
+    // live probe a Herdr client would answer. `!who` goes through
+    // `bang::snapshot`, the snapshot admission builds, and the
+    // renderer the bridge posts from, scoped to the coordinator
+    // as a channel message scopes it. Only the status probe is a
+    // stand-in, at the seam the renderer injects it through,
+    // because no pane stands behind these records.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord",
+        "lead",
+        "nominal-mid",
+        "nominal-leaf",
+        "declined",
+        "declined-report",
+        "parked",
+        "done-mgr",
+        "done-report",
+        "free",
+        "stale",
+        "unowned",
+        "departing",
+        "journalled",
+        "reviving",
+        "stopped",
+    ] {
+        put(&fixture, &template, name);
+    }
+    raw_managed(&fixture, "lead", "coord");
+    grant_manager(&fixture, "lead");
+    raw_managed(&fixture, "nominal-mid", "lead");
+    raw_managed(&fixture, "nominal-leaf", "nominal-mid");
+    raw_managed(&fixture, "declined", "lead");
+    edit(&fixture, "declined", |d| {
+        d["manager_role"] = json!({
+            "schema": "agentctl-manager-role/v1", "state": "declined",
+            "changed_at": 1.0,
+            "proof": {"kind": "self", "agent": "declined",
+                "token": "declined-generation"},
+        })
+    });
+    raw_managed(&fixture, "declined-report", "declined");
+    park_field(&fixture, "parked", Some("lead"), false);
+    raw_managed(&fixture, "done-mgr", "coord");
+    grant_manager(&fixture, "done-mgr");
+    finished_field(&fixture, "done-mgr");
+    raw_managed(&fixture, "done-report", "done-mgr");
+    strand(&fixture, "stale", "coord");
+    edit(&fixture, "unowned", |d| {
+        d["unowned"] = json!({
+            "schema": "agentctl-unowned/v1", "unowned_at": 1.0,
+            "proof": {"kind": "unproved"}, "reason": "clear"});
+    });
+    for name in ["departing", "journalled", "reviving", "stopped"] {
+        raw_managed(&fixture, name, "lead");
+    }
+    finished_field(&fixture, "departing");
+    edit(&fixture, "stopped", |d| d["lifecycle"] = json!("stopped"));
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    // Pins last, as a real registry acquires them: nothing above
+    // may save a record a journal or a departure already owns.
+    departure(&fixture, "departing");
+    exiting_restart(&fixture, "journalled");
+    revive_journal(&fixture, "reviving");
+
+    // `list` carries the recorded edge beside a nesting count, and
+    // the two answer different questions on the same row. The
+    // nominal manager, the declined one, and the finished one all
+    // show no children however many edges name them, while the
+    // coordinator's count holds the parked, free, stale, and
+    // unowned lanes the fallback hung there, and the lead's holds
+    // a stopped child, a departing one, and both journalled ones.
+    let rows = manager.list_showing_no_probe(false).unwrap();
+    assert_eq!(rows.len(), 16, "{rows:?}");
+    assert_eq!(rows[0]["name"], "coord", "the root lists first: {rows:?}");
+    let row = |name: &str| {
+        rows.iter()
+            .find(|row| row["name"] == name)
+            .unwrap_or_else(|| panic!("no list row for {name}: {rows:?}"))
+    };
+    for (name, children) in [
+        ("coord", 7),
+        ("lead", 8),
+        ("nominal-mid", 0),
+        ("declined", 0),
+        ("done-mgr", 0),
+        ("free", 0),
+    ] {
+        assert_eq!(
+            row(name)["children_count"],
+            children,
+            "{name}: {}",
+            row(name)
+        );
+        assert_eq!(row(name)["probe"], "skipped", "{name}");
+    }
+    assert_eq!(row("nominal-leaf")["managed_by"]["agent"], "nominal-mid");
+    assert_eq!(row("declined-report")["managed_by"]["agent"], "declined");
+    assert_eq!(row("done-report")["managed_by"]["agent"], "done-mgr");
+    assert_eq!(row("stale")["managed_by"]["agent"], "coord");
+    assert!(row("free").get("managed_by").is_none(), "{}", row("free"));
+    assert_eq!(
+        row("parked")["parked"]["reason"],
+        "finished; awaiting retirement"
+    );
+    assert_eq!(
+        row("parked")["parked"]["previous_managed_by"]["agent"],
+        "lead"
+    );
+    assert_eq!(row("done-mgr")["finished"]["kind"], "done");
+    assert_eq!(row("departing")["finished"]["kind"], "done");
+    assert_eq!(row("done-mgr")["manager_role"]["state"], "granted");
+    assert_eq!(row("declined")["manager_role"]["state"], "declined");
+    assert_eq!(row("unowned")["unowned"]["reason"], "clear");
+    assert_eq!(row("stopped")["lifecycle"], "stopped");
+    // A restart journal and a departure load, so both lanes keep
+    // ordinary rows. A revive journal refuses at load, and the
+    // listing owes that lane an error row naming the rerun rather
+    // than dropping it or inventing a status.
+    for name in ["journalled", "departing"] {
+        assert!(
+            row(name).get("record_error").is_none(),
+            "{name}: {}",
+            row(name)
+        );
+        assert_eq!(row(name)["managed_by"]["agent"], "lead", "{name}");
+    }
+    assert_eq!(row("reviving")["record_error"], true);
+    assert_eq!(row("reviving")["agent_status"], "unknown");
+    assert!(
+        row("reviving")["probe_error"]
+            .as_str()
+            .unwrap()
+            .contains("revive of 'reviving' is incomplete"),
+        "{}",
+        row("reviving")
+    );
+
+    // The chart itself, indentation included. A lane rolled up
+    // past a nominal, declined, or finished manager sits beside
+    // that manager rather than under it, the parked and fallback
+    // lanes sit under the coordinator, and the departing lane
+    // carries its mark on the line a reader scans.
+    #[derive(Debug)]
+    struct Idle;
+    impl crate::chat_runtime::who::WhoStatusProbe for Idle {
+        fn probe(
+            &self,
+            agents: &[crate::chat_runtime::who::WhoProbeAgent],
+        ) -> BTreeMap<String, crate::chat_runtime::who::WhoProbeFacts> {
+            agents
+                .iter()
+                .map(|agent| {
+                    (
+                        agent.name.clone(),
+                        crate::chat_runtime::who::WhoProbeFacts {
+                            verified_status: Some("idle".to_owned()),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect()
+        }
+    }
+    let snapshot = crate::chat_runtime::bang::snapshot(&registry(&fixture));
+    let scope = crate::chat_runtime::who::WhoScope::Current {
+        name: "coord".to_owned(),
+    };
+    let who = crate::chat_runtime::who::render_who(&snapshot, Some(&scope), Some(&Idle));
+    assert!(who.contains("Sub-team of coord"), "{who}");
+    assert!(who.contains("— 16 agent(s)"), "{who}");
+    let charted: Vec<(usize, &str)> = who
+        .lines()
+        .filter(|line| line.trim().starts_with("- ") && line.contains(" — "))
+        .map(|line| {
+            (
+                (line.len() - line.trim_start().len()) / 2,
+                line.trim()
+                    .strip_prefix("- ")
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        charted,
+        [
+            (0, "coord"),
+            (1, "lead"),
+            (2, "declined"),
+            (2, "declined-report"),
+            (2, "departing"),
+            (2, "journalled"),
+            (2, "nominal-leaf"),
+            (2, "nominal-mid"),
+            (2, "reviving"),
+            (2, "stopped"),
+            (1, "done-mgr"),
+            (1, "done-report"),
+            (1, "free"),
+            (1, "parked"),
+            (1, "stale"),
+            (1, "unowned"),
+        ],
+        "{who}"
+    );
+    assert!(who.contains("- coord (15 reports) —"), "{who}");
+    assert!(who.contains("\n  - lead (8 reports) —"), "{who}");
+    assert!(!who.contains("nominal-mid ("), "{who}");
+    assert!(!who.contains("done-mgr ("), "{who}");
+    let line = |name: &str| {
+        who.lines()
+            .find(|line| line.trim().starts_with(&format!("- {name}")))
+            .unwrap_or_else(|| panic!("no chart line for {name}: {who}"))
+            .to_owned()
+    };
+    assert!(
+        line("departing").contains("· departing · finished (done)"),
+        "{}",
+        line("departing")
+    );
+    assert!(line("stopped").contains("— stopped"), "{}", line("stopped"));
+    // The finished manager carries its stamp on the chart line
+    // itself. Its report sitting beside it is the shape; this is
+    // the reason, and the chart used to show one without the other.
+    assert!(
+        line("done-mgr").contains("· finished (done)"),
+        "{}",
+        line("done-mgr")
+    );
+    assert!(
+        !line("done-report").contains("finished"),
+        "{}",
+        line("done-report")
+    );
+    assert!(line("lead").contains("— idle · pinned"), "{}", line("lead"));
+    assert!(
+        line("journalled").contains("— idle"),
+        "{}",
+        line("journalled")
+    );
+
+    // `!who NAME`, where placement, proof, and counting have to
+    // stay three answers in words. A proved parent prints as the
+    // manager with the recorded one beside it when the lane rolled
+    // up; a lane only the fallback placed says nobody manages it
+    // and where the chart shows it instead.
+    let detail = |name: &str| {
+        crate::chat_runtime::who::render_who_one(&snapshot, name, Some(&scope), Some(&Idle))
+    };
+    for (name, needles) in [
+        (
+            "nominal-leaf",
+            &[
+                "- managed by: lead\n",
+                "- control: unclassified (recorded manager: nominal-mid); counting: yes",
+            ][..],
+        ),
+        (
+            "declined-report",
+            &[
+                "- managed by: lead\n",
+                "- control: unclassified (recorded manager: declined); counting: yes",
+            ],
+        ),
+        (
+            "done-report",
+            &[
+                "- managed by: coord\n",
+                "- control: unclassified (recorded manager: done-mgr); counting: yes",
+            ],
+        ),
+        (
+            "parked",
+            &["- managed by: coord\n", "- control: parked; counting: no"],
+        ),
+        (
+            "free",
+            &["- managed by: (none recorded; shown under coord, the designated coordinator)"],
+        ),
+        (
+            "stale",
+            &[
+                "- managed by: (none usable — the recorded managed_by names coord in this registry, but no record answers to its token; the coord registered here is a different generation; shown under coord, the designated coordinator)",
+                "- control: manager-not-here; counting: no",
+            ],
+        ),
+        (
+            "unowned",
+            &["- managed by: coord\n", "- control: unowned; counting: yes"],
+        ),
+        (
+            "departing",
+            &[
+                "- managed by: lead\n",
+                "- control: managed (recorded manager: lead); counting: yes; departing",
+                "- finished: done",
+            ],
+        ),
+        ("journalled", &["- managed by: lead\n"]),
+        ("reviving", &["- managed by: lead\n"]),
+        (
+            "coord",
+            &["- managed by: (none recorded — the designated coordinator roots the chart)"],
+        ),
+    ] {
+        let text = detail(name);
+        for needle in needles {
+            assert!(text.contains(needle), "{name}: {needle:?} in {text}");
+        }
+    }
+    // The fallback mustn't read as management in either shape,
+    // and an ordinary lane grows no control line it didn't have.
+    for name in ["free", "stale"] {
+        assert!(!detail(name).contains("- managed by: coord\n"), "{name}");
+    }
+    assert!(
+        !detail("journalled").contains("- control:"),
+        "{}",
+        detail("journalled")
+    );
+    assert!(
+        detail("lead").contains("**lead** (8 reports)"),
+        "{}",
+        detail("lead")
+    );
+    assert!(
+        detail("done-mgr").contains("- finished: done"),
+        "{}",
+        detail("done-mgr")
+    );
 }

@@ -100,35 +100,76 @@ Use the installed command as the authority:
   are the report, with the idle episode as backstop; still send for a question, or when no
   watcher runs. Run one watcher, not `watch-agents` and `inbox watch` together.
 - `agentctl send --to-manager --file PROMPT` / `agentctl send --to-children --file PROMPT`
-  (relationship addressing: `--to-manager` delivers to your recorded
-  `managed_by` without naming it — with no manager, to the designated coordinator, said so in the
-  header; `--to-children` delivers one durable copy to each live agent you manage and prints who
-  got it. The caller is proved by process ancestry, as with `agentctl manage`. A send to a
+  (relationship addressing: `--to-manager` delivers to the nearest reachable manager in the
+  role-effective tree without naming it — with nobody real above you, to the designated
+  coordinator, said so in the header; `--to-children` delivers one durable copy to each live
+  agent somebody proved you manage, fallback and parked lanes excluded, and prints who got it. The caller is proved by process ancestry, as with `agentctl manage`. A send to a
   grandparent or grandchild is marked `skip-level: SENDER -> TARGET via CHAIN` in its header;
   direct, peer and unrelated sends stay plain. `agentctl list` and `status` show `managed_by` and
   `children_count`)
 - direct-report cap (#3015 agentctl-direct-report-cap): `direct_report_cap` in
   `REGISTRY/settings.json` caps one manager's live effective direct reports in both editions
-  (default 8, 0 off, warning at 6; only resolved in-registry edges count, so
-  unowned and other teams' lanes count for nobody, though the agent a start creates counts
-  once for its own check, #3103 direct-report-unowned). No per-start bypass. Split with
+  (default 8, 0 off, warning at 6; a resolved in-registry edge, a deliberate-unowned marker
+  and an overdue park count, so Rust's `--no-edges` routes don't relieve a span, a
+  `manage --clear` into a full root refuses, and every Python start stamps the marker since it
+  records no edge, while a lane with neither an edge nor a marker and other teams' lanes count
+  for nobody after the start's own check, #3103 direct-report-unowned). Both editions read the same role-effective tree here,
+  placement, proof, and counting kept apart: the tree hangs a free lane under the coordinator for
+  display, but that proves no report and spends no span, so `--to-children` and a team restart
+  can't reach another team's lanes, and neither takes a parked lane. No per-start bypass. Split with
   `agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`, or while full
   `agentctl start SUB --file PATH --takes-reports A,B,C` (at least two counted live reports,
   both managers inside the cap after the move). The warning at 6 and every cap refusal print
   that split with the registry, manager and a fitted counted subset filled in, or say no single
   start can fit both managers. A success warns when at least three live tree children hang
-  under a manager without counting (#3129), a coordinator replacement rewires the old
-  generation's reports itself (clearing the new root's own edge where the rewire would close a
-  raw cycle), and `agentctl coordinator repair-reports [--from OLD] [--apply]` audits reports an
+  under a manager without counting (#3129), a coordinator replacement rewires the reports a
+  standing edge or a departure marker still proves were the old generation's (clearing the new
+  root's own edge where the rewire would close a raw cycle; a span the departing coordinator's
+  stop could hand to an eligible granted ancestor stays with that ancestor, and a report a
+  journal or its own departure pins rides in `skipped`), and `agentctl coordinator repair-reports [--from OLD] [--apply]` audits reports an
   earlier replacement stranded -- writing nothing by default -- and rewires them with `--apply`,
   which refuses while any record is unreadable and never claims an unowned or other-registry lane; the guide's cap
   section says which edition offers those commands, and has the counting, refusals, and JSON
+- manager roles and parking: management beyond the helpers an agent created itself is a granted
+  role, and one role-effective tree decides routing, the cap, display, and tab order, so a
+  nominal manager relieves nobody's span and a finished worker never holds reports.
+  `agentctl manager grant NAME [--brief-file PATH]` names a manager and queues a charter agentctl
+  generates last, which says it wins over a brief that contradicts it; `manager decline` is the
+  proved caller giving its own role back, `manager revoke NAME` takes one away, and both stick
+  until a fresh grant. `agentctl park NAME... --reason TEXT --review-in DAYS` is where finished
+  lanes go — the coordinator's own list, no span until the review passes, alarms never held — and
+  `agentctl unpark NAME...` restores a remembered manager only when that edge is still authorized.
+  A coordinator who wants a finished lane managing again sends it work first, through the Rust
+  edition, and delegates after, since clearing a stamp brings no reports back and work Python
+  queues doesn't itself clear one. One scan reads every queue phase — waiting work a tombstone
+  didn't set aside, claimed work a cancel couldn't recall, processed work, and a failed filing
+  typing may have reached — and a fresh look just before the stamp catches earlier work typed at
+  the pane, though work typed between that read and the locks can still take a stamp a later pass clears. The pin lives in the record save, so a record a
+  revive, rename, or restart journal (`.restarts/` included) or a departure holds is skipped
+  and reported by an automatic pass and refused by a command that named it, since completion
+  rejudges it when it resumes. Creation meets the same pin, because a journal reserves a
+  replace's `new_name`, and stopping or renaming a lane a restart journal holds refuses with
+  that rerun named, and adopt beside a malformed departure marker refuses in both editions;
+  finish the journal rather than working around the refusal. `resume` beside a handoff journal
+  alone is the one exception in both editions, since its notice is owed to a paused lane, while
+  pausing again still refuses. Rust grant guidance is direct only where the caller may grant or no
+  lane can be proved (Python's root split prints no grant), and recovery notices follow the role walk beside the direct sends. A dry revive's
+  `carried_edge` is the real rejudgement on a snapshot, but the row proves only what its shape
+  judged without locks — an archived interactive row proves almost nothing else. `children_count` reads that same tree in both editions, so
+  the root's count holds the parked and free-floating lanes the fallback hung there and isn't
+  its cap span. A coordinated lane — reports, coordination fields, the designation, a departure
+  or a revive debt — refuses a Python stop, revive, or restart by name, with the Rust command to
+  repeat; a deliberate-unowned marker alone still stops and revives there. `agentctl org audit [--json]` lists unclassified
+  and finished managers, overdue parks, and standing departures with a remedy each, writing
+  nothing; grant the real lieutenants before restarting the watcher on a build with roles
 - org move and team speakers (#3135 org-move-team-speaker): `agentctl org move --root NAME
-  --dry-run` inserts a new root above the current coordinator without dragging its implicit
-  reports along, and `agentctl org move NAME --under PARENT` moves one subtree; always read the
-  dry run's before and after trees first, because pins make implicit reports explicit and
-  counted. `agentctl org speaker grant|revoke|list` manages the root-granted lieutenant who may
-  speak for the team through agent-teams. A new root makes grants stale, revocation does not
+  --dry-run` inserts a new root above the current coordinator, which keeps only the span its
+  authorized edges prove; parked and deliberate-unowned lanes follow the designation, while
+  free, stale and foreign lanes display under whichever root stands, records untouched, since
+  nobody proved they were reports. `agentctl org move NAME --under PARENT` moves one subtree and
+  pins a roll-up the move would otherwise carry with it; always read the dry run's before and
+  after trees first. `agentctl org speaker grant|revoke|list` manages the root-granted lieutenant who may
+  speak for the team through agent-teams. A new root makes a speaker grant not current, revocation does not
   recall mail already in an outbox, and restore.json, chat bridges, and watcher units are
   warnings rather than edits. A root move never rewires the old coordinator's explicit reports
   to the new root, because that is what a replacement set is for; its cap warnings are the cap's
@@ -219,8 +260,11 @@ command line. The session title defaults to the agent name.
 When the old coordinator should stay and keep its team, that is an org
 move rather than a handover: run `agentctl org move --root NEW --dry-run`,
 read the trees and warnings, then make the real move. Do not reach for
-`coordinator set` there, because moving the designation alone drags every
-implicit report to the new root.
+`coordinator set` there, because a set is a replacement: it rewires the
+reports the old generation's tokens prove to the new coordinator, where
+a root move leaves the previous coordinator holding the span its
+authorized edges prove. Lanes nobody proved display under whichever root
+stands either way, and no move claims them.
 
 When the registry's designated coordinator changes (a session is retired and a successor takes over), inter-team delivery through `agent-teams` follows the designation — but only declarations that name the registry resolve it. A declaration pinned to the old coordinator's name keeps delivering into its unread queue while every listing shows the new coordinator as live. Hand over in this order:
 

@@ -117,6 +117,9 @@ class Sessions(ManagedAgents):
                       deliver_while_working: bool = False) -> dict[str, object]:
         """Create a native interactive terminal or a persistent headless runner."""
         _name(name)
+        # Both modes: the interactive start rechecks under its lock,
+        # and the headless one below does the same.
+        self._refuse_reserved_name(name, "start")
         if profile is not None and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", profile) is None:
             raise AgentDeliveryError("invalid launch profile name")
         if mode == "interactive":
@@ -185,6 +188,7 @@ class Sessions(ManagedAgents):
                            registry_required=_req_registry, profile=_req_profile, profiles=_req_profiles)
         with self._lock(name):
             with self._identity_transaction():
+                self._refuse_reserved_name(name, "headless start")
                 directory = self._directory(name)
                 if os.path.lexists(directory):
                     raise AgentDeliveryError(f"agent {name!r} already registered; stop it before reusing the name")
@@ -201,6 +205,9 @@ class Sessions(ManagedAgents):
                     resolved_purpose = resolve_purpose(purpose, None, brief)
                     if resolved_purpose is not None:
                         record.set_purpose(resolved_purpose)
+                    # The marker rides the first save under the cap leaf,
+                    # as an interactive start's does.
+                    self._stamp_unowned_start(record)
                     self._save(record)
                 try:
                     response = self._worker(record, "start", cwd=root, harness=harness,
@@ -319,6 +326,10 @@ class Sessions(ManagedAgents):
                 result["probe_error"] = None
             except (HerdrRunError, OSError, ValueError) as exc:
                 result.update(probe_error=str(exc), agent_status="unknown")
+            # Every status-shaped row carries the nesting count, a
+            # turn-runner's included, as its no-probe row already did.
+            result["children_count"] = (
+                self._children_count(record.name) if children is None else children)
         result["capabilities"] = self._capabilities(record)
         return result
 
@@ -471,6 +482,10 @@ class Sessions(ManagedAgents):
             current = self._load(name)
             if current.token != record.token:
                 raise AgentDeliveryError("session was replaced before stop")
+            # A turn-runner lane can hold reports or a grant like any
+            # other, and this route archives it just as finally.
+            self._refuse_coordinated_lifecycle("stop", current)
+            self._refuse_journal_pin("stop", current.name)
             result = self._worker(current, "stop")
             current.lifecycle = "stopped"
             self._save(current)
@@ -487,10 +502,20 @@ class Sessions(ManagedAgents):
         """Hand off input after in-flight work; preserve the running conversation."""
         with self._lock(name):
             record = self._load(name)
+            # The base pause's one exception stands here too, since
+            # this override is the CLI's: an explicit resume beside
+            # a handoff journal alone, judged before the worker is
+            # told anything.
+            handoff = not paused and self._only_handoff_pin(record.name, record.token)
+            if not handoff:
+                self._refuse_pinned_record("pause", record)
             if record.adapter == "turn-runner":
                 self._worker(record, "pause" if paused else "resume")
             record.paused = paused
-            self._save(record)
+            if handoff:
+                self._save_as_owner(record)
+            else:
+                self._save(record)
             return {"name": name, "token": record.token, "paused": paused}
 
     def _refuse_rust_only_repair(self, name: str) -> None:
@@ -526,6 +551,7 @@ class Sessions(ManagedAgents):
             if action == "repair":
                 self._refuse_rust_only_repair(name)
             record = self._load(name)
+            self._refuse_pinned_record(action, record)
             if record.adapter != "turn-runner":
                 raise AgentDeliveryError(f"{action} requires a persistent turn-runner session")
             self._require_automation(record)

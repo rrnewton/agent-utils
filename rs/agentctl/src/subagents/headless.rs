@@ -1162,7 +1162,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let mut record = self.load(agent_name)?;
             if let Some(identity) = &fake.harness_identity {
                 record.harness_identity = Some(identity.clone());
-                self.save(&record)?;
+                // The real spawn hook skips a pinned record and
+                // keeps the identity owed, while the wrapper it
+                // belongs to comes up either way. A guarded save
+                // here would instead fail a revive launch under its
+                // own restart journal, which production doesn't.
+                let _ = self.save_skipping_pinned(&record)?;
             }
             let mut answer = fake.status.clone();
             if answer["session"].is_null() {
@@ -1393,9 +1398,20 @@ impl<'m, 'a, A: ManagedApi + ?Sized> RecordIdentity<'m, 'a, A> {
             ));
         }
         update(&mut record)?;
-        self.manager
-            .save(&record)
-            .map_err(|error| E::from(error.to_string()))
+        // The wrapper's own bookkeeping, not an operator's ask. A
+        // pinned lane keeps the bytes its journal or stop judged,
+        // and the skip travels as the hook's error, which the
+        // wrapper already logs as an error event and keeps owed:
+        // a harness identity re-pins on its retry loop, and a
+        // discovered session stays in its sidecar for the next
+        // init. Claiming success here would drop that retry.
+        match self.manager.save_skipping_pinned(&record) {
+            Ok(None) => Ok(()),
+            Ok(Some(reason)) => Err(E::from(format!(
+                "the record update was skipped, because {reason}"
+            ))),
+            Err(error) => Err(E::from(error.to_string())),
+        }
     }
 }
 
@@ -1663,6 +1679,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         options: HeadlessStart,
     ) -> Result<Value> {
         name(agent_name)?;
+        // Before a slot query, a record, a unit, or a tab. The
+        // locked recheck below is the binding one.
+        self.refuse_reserved_name(agent_name, "headless start")?;
         // #2590: a brief's sender is refused before any record or queue
         // change, never after the agent is half registered.
         if options
@@ -1923,6 +1942,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
 
         let lock = self.lock(agent_name)?;
+        self.refuse_reserved_name(agent_name, "headless start")?;
         // The lock resolved a kept alias to the renamed agent; the
         // old name itself must not be registered while the alias
         // lives, or this directory's queue and status would resolve
@@ -2064,6 +2084,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     None,
                     false,
                     None,
+                    SendKind::Brief,
                 )?
                 .id,
             ),
@@ -2605,20 +2626,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(fail(refusal));
             }
         }
-        // A slotted lane started before the slot schema takes its stamp
-        // now, before the harness spawns (#3328 review). Waiting for
-        // some later save would leave a window in which an older binary
-        // still reads this lane as one it can run unboxed, and a wrapper
-        // that runs for days may not save the record again for as long.
+        // The launch's own record updates, judged whole and saved
+        // once. A slotted lane started before the slot schema takes
+        // its stamp now, before the harness spawns (#3328 review):
+        // waiting for some later save would leave a window in which
+        // an older binary still reads this lane as one it can run
+        // unboxed, and a wrapper that runs for days may not save the
+        // record again for as long.
+        //
+        // The save skips a pinned lane instead of exiting on it. A
+        // preserved unit tail can carry an `--effort` from before a
+        // switch journalled this very relaunch, and the guarded save
+        // made the wrapper die on the pin of the operation that asked
+        // for it. This process can't take the lifecycle lock to bind
+        // the check either, since its launcher holds that lock until
+        // `headless.lock` stands. The values below still govern this
+        // launch from memory, the stamp included, and the write stays
+        // owed: the journal owner's own save stamps the record, and
+        // a later unpinned launch repeats the update from its tail.
+        let mut updated = false;
         if headless_spec_needs_stamp(&record) {
             stamp_headless_spec(&mut record);
-            self.save(&record)?;
+            updated = true;
         }
         if let Some(effort) = effort {
             crate::profiles::validate_effort(&record.harness, effort)?;
             if record.reasoning_effort.as_deref() != Some(effort) {
                 record.reasoning_effort = Some(effort.to_owned());
-                self.save(&record)?;
+                updated = true;
             }
         }
         if let Some(masked) = masked_override {
@@ -2626,7 +2661,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 crate::masked::validate_masked_paths(&masked, "masked paths").map_err(fail)?;
             if record.masked_paths_override.as_deref() != Some(masked.as_slice()) {
                 record.masked_paths_override = Some(masked);
-                self.save(&record)?;
+                updated = true;
+            }
+        }
+        if updated {
+            if let Some(reason) = self.save_skipping_pinned(&record)? {
+                eprintln!(
+                    "agentctl run-headless: {agent_name}: the launch's record update was \
+                     skipped and stays owed, because {reason}; this launch runs with the \
+                     values it was given"
+                );
             }
         }
         if !record.is_headless() {
@@ -3013,6 +3057,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         not_after: Option<u64>,
         raw: bool,
         supersede_key: Option<&str>,
+        kind: SendKind,
     ) -> Result<agent_queue::queue::Enqueued> {
         let from = headless_sender()?;
         // A text the wrapper could never hand over is refused here, so the sender learns it
@@ -3043,6 +3088,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         item[agent_queue::queue::SUPERSEDE_KEY] = json!(key);
                     }
                     stamp_owner_agent(&mut item, &from);
+                    agent_queue::schema::stamp_send_kind(&mut item, kind);
                     return item;
                 }
                 // A chat request prompt names its message's create time, as for a pane queue:
@@ -3070,6 +3116,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 // Stored under the text rule once the send-time field is resolved (#2804).
                 crate::agent::store_shown(&mut item, identifier);
                 stamp_owner_agent(&mut item, &from);
+                agent_queue::schema::stamp_send_kind(&mut item, kind);
                 item
             },
         )?)
@@ -3441,6 +3488,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             wait,
             &|_| {},
             None,
+            SendKind::Ordinary,
         )
     }
 
@@ -3455,6 +3503,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         message_id: Option<&str>,
         expected_token: &str,
     ) -> Result<QueueResult> {
+        // The delegate roster brief is this path's caller.
+        self.send_headless_for_generation_kind(
+            agent_name,
+            text,
+            message_id,
+            expected_token,
+            SendKind::Brief,
+        )
+    }
+
+    /// [`Self::send_headless_for_generation`] for a prompt of
+    /// `kind`: a grant charter is a charter, never a brief.
+    pub(super) fn send_headless_for_generation_kind(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: Option<&str>,
+        expected_token: &str,
+        kind: SendKind,
+    ) -> Result<QueueResult> {
         self.send_headless_inner(
             agent_name,
             text,
@@ -3466,6 +3534,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Duration::ZERO,
             &|_| {},
             Some(expected_token),
+            kind,
         )
     }
 
@@ -3497,6 +3566,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             wait,
             receipt,
             None,
+            SendKind::Ordinary,
         )
     }
 
@@ -3513,6 +3583,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         wait: Duration,
         receipt: &dyn Fn(&str),
         expected_token: Option<&str>,
+        kind: SendKind,
     ) -> Result<QueueResult> {
         // #2834: the urgent flag alone raises the lifecycle-lock rank, as an
         // interactive urgent send does. `turnover --interrupt` sets it for its
@@ -3528,7 +3599,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             crate::relay::assert_sender_current(self).map_err(fail)?;
             let record = self.load(agent_name)?;
             check_send_generation(&record, expected_token)?;
-            self.enqueue_for(
+            let enqueued = self.enqueue_for(
                 &record,
                 text,
                 message_id,
@@ -3537,7 +3608,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 not_after,
                 false,
                 supersede_key,
-            )?
+                kind,
+            )?;
+            // The enqueue refuses a duplicate in any phase, so its
+            // success is a new prompt, and the lifecycle lock still
+            // stands for the clearing.
+            self.clear_finished_for_new_work(&record, kind);
+            enqueued
         };
         let id = enqueued.id;
         receipt(&id);
@@ -3577,7 +3654,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             options.not_after,
             options.raw_prompt,
             supersede_key,
+            options.send_kind,
         )?;
+        self.clear_finished_for_new_work(record, options.send_kind);
         let id = enqueued.id;
         let blocked = self.wake(&record.name);
         // The caller holds the lifecycle lock that `stop` needs: never wait long under it.
@@ -3621,7 +3700,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             options.not_after,
             options.raw_prompt,
             None,
+            options.send_kind,
         )?;
+        self.clear_finished_for_new_work(record, options.send_kind);
         let id = enqueued.id;
         drop(lock);
         let blocked = self.wake_within(&record.name, CHAT_WAKE_TIMEOUT);
@@ -3710,6 +3791,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         not_after: Option<u64>,
         raw: bool,
         supersede_key: Option<&str>,
+        kind: SendKind,
     ) -> Result<(PathBuf, agent_queue::queue::Enqueued)> {
         if !record.is_headless() || record.lifecycle != "running" {
             return Err(fail(format!(
@@ -3736,6 +3818,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             not_after,
             raw,
             supersede_key,
+            kind,
         )?;
         Ok((queue_root, enqueued))
     }
@@ -3793,6 +3876,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 None,
                 false,
                 None,
+                SendKind::Raw,
             )?
             .id;
         drop(lock);
@@ -4215,16 +4299,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         options: &StopOptions,
+        refuse_blocked_wrapper: bool,
     ) -> Result<()> {
         self.headless_stop_guards(record, options)?;
-        self.archive_destination(record)?;
+        self.check_archive_destination(record)?;
         let directory = self.directory(&record.name)?;
         match wrapper_state_at(record, &directory) {
             WrapperState::Alive(_) => Ok(()),
-            WrapperState::Blocked(reason) => Err(fail(format!(
+            WrapperState::Blocked(reason) if refuse_blocked_wrapper => Err(fail(format!(
                 "refusing to stop {:?}: {reason}; the record is unchanged",
                 record.name
             ))),
+            // The departure wrapper's preflight: a real stop retries
+            // this wrapper for its full ask window, so a silent or
+            // busy socket isn't a deterministic refusal here.
+            WrapperState::Blocked(_) => Ok(()),
             WrapperState::Dead => Self::refuse_live_orphan_harness(&record.name, &directory),
         }
     }
@@ -4240,6 +4329,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: AgentRecord,
         options: &StopOptions,
+        outcome: &mut StopRouteOutcome,
     ) -> Result<Value> {
         let name = record.name.clone();
         let (mut slot_judgement, kept_slot, wrapper_answered) =
@@ -4258,6 +4348,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ),
                 StopAsk::Unreachable(_) => (false, false),
             };
+        // An answered ask or a recorded stop marker is the point of no
+        // return: the wrapper is ending its harness, or no wrapper
+        // started later will relaunch one. An unreachable wrapper that
+        // still holds its lock below is a clean refusal instead, since
+        // nothing was asked of it that it can be proved to have heard.
+        if asked || recorded {
+            outcome.crossed();
+        }
         let deadline = Instant::now() + STOP_WAIT;
         let lock = loop {
             if let Some(lock) = wrapper::try_lock(&directory)? {
@@ -4276,6 +4374,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // stop asks, kept slot or not, and it asks before the clean
         // slot is judged again: an orphan is the refusal a person
         // needs, not a blockers list it happens to appear in.
+        if wrapper_answered {
+            // A wrapper answered the guards and its lock is ours now,
+            // so it stopped during this attempt however the ask read.
+            outcome.crossed();
+        }
         Self::refuse_live_orphan_harness(&name, &directory)?;
         if slot_judgement.is_some() && wrapper_answered {
             // A clean verdict beside a live wrapper means its harness
@@ -4322,9 +4425,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "refusing stopped agent record larger than {MAX_AGENT_RECORD_BYTES} bytes"
             )));
         }
+        // The stop's own exact bytes, under its prepared departure.
         atomic_replace_bytes(&pinned, "agent.json", &stopped_bytes)
             .map_err(|error| *error.error)?;
-        self.publish_pinned_directory(&pinned, &destination, &stopped_bytes)?;
+        self.publish_pinned_directory_reporting(&pinned, &destination, &stopped_bytes, outcome)?;
         self.raise_archived_at(&destination);
         drop(lock);
         let unit = format!("agentctl-headless-{name}.service");
@@ -5092,5 +5196,61 @@ mod tests {
         let refusal = codex_approvals_refusal(600, "the registry default").unwrap();
         assert!(refusal.contains("approval_timeout_s=600"), "{refusal}");
         assert!(refusal.contains("registry default"), "{refusal}");
+    }
+
+    #[test]
+    fn the_wrapper_keeps_a_pinned_update_owed_instead_of_writing_it() {
+        use wrapper::Hooks as _;
+        let fixture = crate::subagents::tests::Fixture::new();
+        let manager = fixture.manager();
+        manager
+            .start_headless(
+                "cx",
+                &fixture.root,
+                HeadlessStart {
+                    harness: "codex".to_owned(),
+                    arguments: vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()],
+                    reasoning_effort: Some("high".to_owned()),
+                    launch: false,
+                    ..HeadlessStart::default()
+                },
+            )
+            .unwrap();
+        let token = manager.read_record("cx").unwrap().token;
+        crate::subagents::coordination::write_departure(
+            &fixture.root.join("registry"),
+            "cx",
+            &token,
+        )
+        .unwrap();
+        let path = fixture.root.join("registry/agents/cx/agent.json");
+        let before = fs::read(&path).unwrap();
+        let hooks = RecordIdentity {
+            manager: &manager,
+            name: "cx".to_owned(),
+            token,
+            slot_binds: None,
+            slot_bind_sent: Mutex::new(None),
+        };
+        let session = "0b7c9a2e-1f3d-4c5b-8a69-2d4e6f8a0b1c";
+        // Transient, not a mismatch and not success: the wrapper
+        // logs it and keeps the retry.
+        let Err(wrapper::SessionPersistError::Transient(message)) =
+            hooks.session_discovered(session)
+        else {
+            panic!("a pinned record took the discovered session");
+        };
+        assert!(
+            message.contains("the record update was skipped") && message.contains("departing"),
+            "{message}"
+        );
+        let error = hooks.harness_spawned(1).unwrap_err();
+        assert!(error.contains("the record update was skipped"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(fixture.root.join("registry/departures")).unwrap();
+        hooks.session_discovered(session).unwrap();
+        let record = manager.read_record("cx").unwrap();
+        assert_eq!(record.headless_session().unwrap(), session);
+        assert!(!record.headless_session_pending());
     }
 }

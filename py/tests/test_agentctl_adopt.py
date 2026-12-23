@@ -3155,7 +3155,8 @@ def test_serialized_enqueue_gives_up_at_the_deadline_and_queues_nothing(
         with pytest.raises(AgentDeliveryError, match="gave up at its deadline"):
             agent._enqueue(
                 str(root), "never queued", message_id="deadline-py-1",
-                serialize=True, deadline_end=time.monotonic() - 1.0,
+                serialize=True, send_kind="ordinary",
+                deadline_end=time.monotonic() - 1.0,
             )
     finally:
         os.close(holder)

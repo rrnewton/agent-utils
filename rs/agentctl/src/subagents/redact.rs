@@ -612,11 +612,28 @@ impl<C: ManagedApi + ?Sized> ManagedAgents<'_, C> {
         let agent_dir = self.directory(&record_name)?;
         let record_absent = self.record_absent(&record_name)?;
         let mut stopped = true;
+        let mut live_token = String::new();
         if !record_absent {
             // Every failure but absence propagates: a corrupt live
             // record never cleans an archive in its place.
-            stopped = self.load_quiet(&record_name)?.lifecycle == "stopped";
+            let record = self.load_quiet(&record_name)?;
+            stopped = record.lifecycle == "stopped";
+            live_token = record.token;
             let _ = redactor.real_directory(&agent_dir.join("queue"))?;
+        }
+        // Redact rewrites the queue and the events beside the
+        // record rather than the record itself, so the guarded
+        // save can't cover it. A restart journal or a departure
+        // therefore refuses here, dry run included, as the rename
+        // and revive fence above always did: the queue a replace
+        // means to drain and the events a stop means to archive
+        // aren't this command's to rewrite meanwhile. An absent
+        // record asks about journals alone, since no current
+        // token stands for a marker to name.
+        if let Some(reason) = self.record_write_pin(&record_name, &live_token)? {
+            return Err(refused(format!(
+                "redact refused: {reason}; nothing was changed"
+            )));
         }
         let _queue = if record_absent {
             None

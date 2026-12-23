@@ -2,10 +2,12 @@
 //!
 //! Placement, scope, report and collapse counts, and the detail
 //! view all read one display-parent map (#3127
-//! chat-who-effective-tree): the designated coordinator roots the
-//! chart and agents with no usable edge hang under it, while a
-//! disconnected cycle keeps its header and back-edge leaf. Only
-//! sibling order still reads the raw ordering facts. A scoped chart
+//! chat-who-effective-tree): the role-effective tree decides
+//! where every lane nests, so an unclassified edge rolls up to
+//! the nearest manager who is real, a lane nobody proved hangs
+//! under the designated coordinator, and an authorized cycle is
+//! cut at its first member before the chart ever sees it. Sibling
+//! order reads the same ordering facts. A scoped chart
 //! is the current agent's subtree alone (#3197 chat-who-subtree):
 //! the thread's bound agent when one is bound, else the bridge's
 //! own target, with nothing above or beside that agent. The chart
@@ -154,8 +156,10 @@ struct Chart<'a> {
     children: BTreeMap<String, Vec<String>>,
     /// Report counts of the display tree, as printed.
     counts: BTreeMap<String, crate::tab_order::ReportCounts>,
-    /// Report counts of the raw resolved edges, for sibling order
-    /// alone (#2950), so display placement ranks nobody.
+    /// Report counts of the ordering facts' role-effective
+    /// parents, for sibling order (#2950). They part from the
+    /// display counts only where the reader claimed no parents
+    /// at all, as malformed departure markers make it do.
     order_counts: BTreeMap<String, crate::tab_order::ReportCounts>,
     cycle_members: BTreeSet<String>,
 }
@@ -359,6 +363,12 @@ impl Chart<'_> {
         ));
         if agent.pinned {
             line.push_str(" · pinned");
+        }
+        if agent.departing {
+            line.push_str(" · departing");
+        }
+        if let Some(finished) = &agent.finished {
+            line.push_str(&format!(" · finished ({})", finished.kind));
         }
         if this_thread {
             line.push_str(" · this thread");
@@ -733,10 +743,23 @@ impl Chart<'_> {
     }
 
     /// The detail view's `managed by` line, from the display map
-    /// the chart itself uses (#3127). A resolved parent prints as
+    /// the chart itself uses (#3127). A proved parent prints as
     /// itself, the coordinator prints as the root whatever its edge
     /// says, and a fallback names both the reason and where the
     /// chart shows the agent instead.
+    ///
+    /// Placement alone can't answer this any more. The
+    /// role-effective tree hangs a free or manager-not-here lane
+    /// under the coordinator, so its parent map names the
+    /// coordinator for a lane nobody proved a report of, and
+    /// printing that as `managed by` would make the fallback the
+    /// delegation the derivation exists to refuse. The note is
+    /// what separates the two, exactly as `proved_parent` reads
+    /// it: those two notes prove nobody, while a park, a
+    /// deliberate-unowned marker, and a resolved edge — an
+    /// unclassified roll-up and a cycle cut included — prove the
+    /// parent the derivation landed on, with the control line
+    /// below saying which of those it was.
     fn managed_by_line(&self, agent: &BangAgent) -> String {
         let resolved = self
             .snapshot
@@ -745,7 +768,18 @@ impl Chart<'_> {
             .get(&agent.name)
             .filter(|parent| *parent != &agent.name && self.by_name.contains_key(parent.as_str()));
         if self.coordinator() == Some(agent.name.as_str()) {
-            return match (resolved, self.unusable_edge(agent)) {
+            // The tree gives the root no parent, so its own edge
+            // survives only as the recorded manager. Reading the
+            // parent map here would call a perfectly resolved edge
+            // a different generation.
+            let recorded = agent
+                .recorded_parent
+                .as_ref()
+                .filter(|parent| {
+                    *parent != &agent.name && self.by_name.contains_key(parent.as_str())
+                })
+                .or(resolved);
+            return match (recorded, self.unusable_edge(agent)) {
                 (Some(parent), _) => format!(
                     "- managed by: (none — the designated coordinator roots the \
                      chart; its recorded managed_by resolves to {parent})\n"
@@ -759,8 +793,9 @@ impl Chart<'_> {
                     .to_owned(),
             };
         }
-        if let Some(parent) =
-            resolved.filter(|parent| self.parents.get(&agent.name) == Some(parent))
+        let proved = resolved
+            .filter(|_| !matches!(agent.control.as_str(), "unmanaged" | "manager-not-here"));
+        if let Some(parent) = proved.filter(|parent| self.parents.get(&agent.name) == Some(parent))
         {
             let mut notes: Vec<&str> = Vec::new();
             if self.cycle_members.contains(&agent.name) {
@@ -867,6 +902,7 @@ impl Chart<'_> {
                 managers.join(", ")
             ));
         }
+        footnotes.push_str(&departure_error(self.snapshot));
         footnotes.push_str(&unchecked_bridges(self.snapshot));
         footnotes.push_str(footer);
         if !footnotes.is_empty() {
@@ -875,6 +911,53 @@ impl Chart<'_> {
         }
         out
     }
+}
+
+/// The detail view's control line, when the role-effective tree
+/// has something to say that placement can't: a departing lane, or
+/// a note other than an ordinary managed or unmanaged one. It
+/// names the recorded manager an unclassified edge rolled up from
+/// and whether the lane spends a span, because a free lane hung
+/// under the coordinator looks exactly like a counting one.
+fn control_line(agent: &BangAgent) -> Option<String> {
+    if !agent.departing
+        && !matches!(
+            agent.control.as_str(),
+            "unclassified" | "parked" | "parked-overdue" | "unowned" | "cycle" | "manager-not-here"
+        )
+    {
+        return None;
+    }
+    let recorded = agent
+        .recorded_parent
+        .as_deref()
+        .map_or_else(String::new, |parent| {
+            format!(" (recorded manager: {parent})")
+        });
+    Some(format!(
+        "- control: {}{recorded}; counting: {}{}\n",
+        agent.control,
+        if agent.counting { "yes" } else { "no" },
+        if agent.departing { "; departing" } else { "" }
+    ))
+}
+
+/// Why this chart claims no recorded parents, when malformed
+/// departure markers made the reader refuse them. Bounded like
+/// the unchecked-bridge rows, since the marker paths aren't ours
+/// to size.
+fn departure_error(snapshot: &BangSnapshot) -> String {
+    snapshot
+        .departure_error
+        .as_ref()
+        .map_or_else(String::new, |error| {
+            let error: String = error.chars().take(240).collect();
+            format!(
+                "Departure markers couldn't be trusted ({error}), so this chart claims no \
+             recorded parents; any placement under the coordinator is the display \
+             fallback alone.\n"
+            )
+        })
 }
 
 /// Journal-bearing bridges the ordering could not judge (#3085),
@@ -957,13 +1040,17 @@ fn resolve_scope<'a>(snapshot: &'a BangSnapshot, scope: Option<&'a WhoScope>) ->
 }
 
 fn vanished(name: &str, snapshot: &BangSnapshot) -> String {
-    let unchecked = unchecked_bridges(snapshot);
+    let notes = format!(
+        "{}{}",
+        departure_error(snapshot),
+        unchecked_bridges(snapshot)
+    );
     format!(
         "This thread is bound to {name}, but that agent is no longer registered. No sub-team chart is available.\n{}\nDetails: !who NAME · Help: !help",
-        if unchecked.is_empty() {
+        if notes.is_empty() {
             String::new()
         } else {
-            format!("\n{unchecked}")
+            format!("\n{notes}")
         }
     )
 }
@@ -1028,7 +1115,8 @@ fn render_who_budget(
     };
     if snapshot.agents.is_empty() && !scoped {
         return format!(
-            "{header}(no agents registered)\n{}",
+            "{header}(no agents registered)\n{}{}",
+            departure_error(snapshot),
             unchecked_bridges(snapshot)
         );
     }
@@ -1128,6 +1216,12 @@ pub(crate) fn render_who_one(
         agent.pinned_source
     ));
     out.push_str(&chart.managed_by_line(agent));
+    if let Some(line) = control_line(agent) {
+        out.push_str(&line);
+    }
+    if let Some(finished) = &agent.finished {
+        out.push_str(&format!("- finished: {}\n", finished.kind));
+    }
     if let Some(error) = own.and_then(|facts| facts.turn_error.as_ref()) {
         let detail: String = error.detail.chars().take(200).collect();
         out.push_str(&format!("- turn error: {detail}\n"));
@@ -1204,6 +1298,16 @@ mod tests {
             pinned_explicit: None,
             parent: parent.map(str::to_owned),
             purpose: None,
+            control: if parent.is_some() {
+                "managed"
+            } else {
+                "unmanaged"
+            }
+            .to_owned(),
+            departing: false,
+            counting: parent.is_some(),
+            recorded_parent: parent.map(str::to_owned),
+            finished: None,
         }
     }
 
@@ -1223,6 +1327,7 @@ mod tests {
             registry: std::path::PathBuf::from("/registry"),
             host: "example".to_owned(),
             agents,
+            departure_error: None,
             facts: crate::tab_order::OrderFacts {
                 designated: Some("coord".to_owned()),
                 parents,
@@ -1300,6 +1405,40 @@ mod tests {
         empty.facts.unchecked_bridges =
             vec!["\"/registry/bridges/old\" (deregistered stage complete)".to_owned()];
         assert!(render_who(&empty, None, None).contains("Unchecked bridges (1):"));
+    }
+
+    #[test]
+    fn who_says_what_placement_cannot() {
+        // The role-effective reader carried departing, counting and
+        // the recorded manager, and no renderer said them, so a
+        // lane rolled up from a nominal manager and a departing
+        // lead both charted as ordinary reports. A malformed marker
+        // is worse: the reader refused every parent, and the
+        // fallback placement passed for a derivation.
+        let mut snap = team();
+        let lead = snap.agents.iter_mut().find(|a| a.name == "lead").unwrap();
+        lead.departing = true;
+        let child = snap.agents.iter_mut().find(|a| a.name == "child").unwrap();
+        child.control = "unclassified".to_owned();
+        child.recorded_parent = Some("nominal".to_owned());
+        child.counting = true;
+        let chart = render_who(&snap, None, None);
+        assert!(chart.contains("· departing"), "{chart}");
+        let detail = render_who_one(&snap, "child", None, None);
+        assert!(
+            detail.contains("- control: unclassified (recorded manager: nominal); counting: yes"),
+            "{detail}"
+        );
+        // An ordinary managed lane grows no line it didn't have.
+        let ordinary = render_who_one(&snap, "sibling", None, None);
+        assert!(!ordinary.contains("- control:"), "{ordinary}");
+        snap.departure_error = Some("malformed departure marker(s) /registry/x".to_owned());
+        for text in [
+            render_who(&snap, None, None),
+            render_who_one(&snap, "child", None, None),
+        ] {
+            assert!(text.contains("claims no recorded parents"), "{text}");
+        }
     }
 
     #[test]

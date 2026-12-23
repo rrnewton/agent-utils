@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::agent::{AgentError, DrainOptions};
+use crate::agent::{AgentError, DrainOptions, SendKind};
 use crate::profiles::UnknownKeys;
 use crate::subagents::{
     queue_drain_row_ok, AdoptOptions, ManagedAgents, ManagedApi, StopOptions,
@@ -4063,12 +4063,62 @@ fn recover_agent<A: ManagedApi + ?Sized>(
             Err(error) => json!({"name": name, "action": "refused", "reason": error.to_string()}),
         };
     }
-    let plan = match manager.revive(name, true, None, options.startup_timeout) {
+    let mut plan = match manager.revive(name, true, None, options.startup_timeout) {
         Ok(plan) => plan,
         Err(error) => {
             return json!({"name": name, "action": "refused", "reason": error.to_string()});
         }
     };
+    // A crash-left revive debt is exactly what a boot restore meets,
+    // and it isn't a refusal: the revive already published, so the
+    // lane owes its edge and designation amendment and may still need
+    // launching afterwards. Restore settles every debt the lane owes
+    // and plans again on what stands, rather than falling through a
+    // match that didn't know the word and reporting a refused lane
+    // with no reason. A dry run reports the debt row itself, untouched.
+    // Bounded, because a debt that stays standing — an unreadable
+    // record, a journal that appeared — would answer the same way for
+    // ever, and that lane is refused with the finding named.
+    let mut settled_debts: Vec<Value> = Vec::new();
+    for _ in 0..3 {
+        if plan["action"] != "revive-debt" || options.dry_run {
+            break;
+        }
+        let settled = match manager.settle_revive_debts_for(name) {
+            Ok(Some(settled)) => settled,
+            Ok(None) => break,
+            Err(error) => {
+                return json!({"name": name, "action": "refused",
+                    "reason": format!("its revive debt couldn't settle: {error}"),
+                    "revive_debts": plan["debts"]});
+            }
+        };
+        let standing = settled["revive_debt_standing"] == true;
+        settled_debts.extend(
+            settled["debt_outcomes"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        if standing {
+            return json!({"name": name, "action": "refused",
+                "reason": "a revive debt still stands, so restore launched nothing beside it",
+                "revive_debts": settled_debts});
+        }
+        plan = match manager.revive(name, true, None, options.startup_timeout) {
+            Ok(plan) => plan,
+            Err(error) => {
+                return json!({"name": name, "action": "refused",
+                    "reason": error.to_string(), "revive_debts": settled_debts});
+            }
+        };
+    }
+    if plan["action"] == "revive-debt" && !options.dry_run {
+        return json!({"name": name, "action": "refused",
+            "reason": "a revive debt kept standing through three settlements, so restore \
+                       launched nothing beside it",
+            "revive_debts": settled_debts});
+    }
     // A conversation that cannot be resumed never blocks a restore: the agent starts fresh,
     // and the report, the coordinator's notice and the agent's first prompt say so loudly
     // (owner decision, #686 agent-turnover). A pending revive journal finishes as it began.
@@ -4116,29 +4166,61 @@ fn recover_agent<A: ManagedApi + ?Sized>(
         "revive" | "recover" => {
             let token = plan["token"].as_str().map(str::to_owned);
             match manager.revive(name, false, token.as_deref(), options.startup_timeout) {
-                Ok(result) => json!({
-                    "name": name,
-                    "action": "revived",
-                    "pane_id": result["pane_id"],
-                    "workspace_id": result["workspace_id"],
-                    "profile_refresh": result["profile_refresh"],
-                    "queued_delivered": result["queued_delivered"].as_array().map_or(0, Vec::len),
-                    "queued_archived": result["queued_archived"].as_array().map_or(0, Vec::len),
-                    "queued_uncertain": result["queued_uncertain"].as_array().map_or(0, Vec::len),
-                    "queued_pending": result["queued_pending"].as_array().map_or(0, Vec::len),
+                // A debt that appeared between the plan and the launch
+                // settles in the revive and launches nothing, so this
+                // mustn't count as a lane brought back.
+                Ok(result) if result["action"] == "revive-debt" => json!({
+                    "name": name, "action": "refused",
+                    "reason": "a revive debt appeared between the plan and the launch and \
+                               settled instead, so nothing launched; rerun the restore",
+                    "revive_debts": result["debt_outcomes"],
                 }),
+                Ok(result) => {
+                    let mut row = json!({
+                        "name": name,
+                        "action": "revived",
+                        "pane_id": result["pane_id"],
+                        "workspace_id": result["workspace_id"],
+                        "profile_refresh": result["profile_refresh"],
+                        "queued_delivered": result["queued_delivered"].as_array().map_or(0, Vec::len),
+                        "queued_archived": result["queued_archived"].as_array().map_or(0, Vec::len),
+                        "queued_uncertain": result["queued_uncertain"].as_array().map_or(0, Vec::len),
+                        "queued_pending": result["queued_pending"].as_array().map_or(0, Vec::len),
+                    });
+                    // Finishing a journal is what amends the debt
+                    // beside it, and an amendment that couldn't run
+                    // leaves the lane up with its edge unrejudged.
+                    // The row names that rather than reading as a
+                    // clean revive.
+                    if let Some(standing) = result.get("revive_debt_standing") {
+                        row["revive_debt_standing"] = standing.clone();
+                        row["revive_debts"] = result["revive_debts"].clone();
+                    }
+                    row
+                }
                 Err(error) => {
                     json!({"name": name, "action": "refused", "reason": error.to_string()})
                 }
             }
         }
         "skip" => json!({"name": name, "action": "skipped", "reason": plan["reason"]}),
-        _ => json!({"name": name, "action": "refused", "reason": plan["reason"]}),
+        // Only a dry run reaches here, since a real one settled the
+        // debts and planned again above.
+        "revive-debt" => json!({"name": name, "action": "revive-debt", "dry_run": true,
+            "debts": plan["debts"], "reason": plan["detail"]}),
+        _ => json!({"name": name, "action": "refused",
+            "reason": plan["reason"].as_str().unwrap_or("the revive plan refused")}),
     };
     // A live slotted lane's plan already read who owns its slot
     // (#1130), and dropping that here left the report saying a lane
     // was skipped with nothing about the slot it stands in — including
     // when the answer was owed, with the rebind remedy in it.
+    if !settled_debts.is_empty() && row.get("revive_debts").is_none() {
+        row["revive_debts"] = json!(settled_debts);
+    }
+    if let Some(carried) = plan.get("carried_edge") {
+        row["carried_edge"] = carried.clone();
+    }
     if row["action"] == "skipped" {
         if let Some(owner) = plan.get("slot_owner") {
             row["slot_owner"] = owner.clone();
@@ -4207,6 +4289,12 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
     };
     let token = plan["token"].as_str().map(str::to_owned);
     let result = match manager.revive(name, false, token.as_deref(), options.startup_timeout) {
+        Ok(result) if result["action"] == "revive-debt" => {
+            return json!({"name": name, "action": "refused",
+                "reason": format!("{reason}; a revive debt appeared and settled instead, \
+                                   so no fresh session launched; rerun the restore"),
+                "revive_debts": result["debt_outcomes"]});
+        }
         Ok(result) => result,
         Err(error) => {
             return json!({"name": name, "action": "refused",
@@ -4237,7 +4325,8 @@ fn revive_fresh<A: ManagedApi + ?Sized>(
         &prompt,
         DrainOptions {
             ready_timeout: Duration::from_secs(60),
-            ..DrainOptions::default()
+            // A fresh lane's prompt is work, beside restore's notices.
+            ..DrainOptions::of_kind(SendKind::Brief)
         },
         Some(&format!(
             "restore-fresh-{}",
@@ -5499,6 +5588,25 @@ fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
         ),
         format!("Refused: {}.", list("refused", &reason)),
         format!(
+            "Revive debts settled before planning (a crash left the revive published but \
+             unamended): {}.",
+            {
+                let items = agents
+                    .iter()
+                    .filter(|row| {
+                        row["revive_debts"].as_array().is_some_and(|d| !d.is_empty())
+                            || row["action"] == "revive-debt"
+                    })
+                    .map(|row| row["name"].as_str().unwrap_or("?").to_owned())
+                    .collect::<Vec<_>>();
+                if items.is_empty() {
+                    "none".to_owned()
+                } else {
+                    items.join("; ")
+                }
+            }
+        ),
+        format!(
             "Slot owner transfer refused (the lane is up; run its remedy): {}.",
             {
                 let items = agents
@@ -5869,6 +5977,33 @@ fn stale_wrapper_refresh(host: &dyn Host, registry: &Path, agent_name: &str) -> 
     binary_predates_viewer_ensure(host, &binary).then(|| wrapper_refresh_command(registry))
 }
 
+/// Name a viewer recreation the record-pin guard refused as
+/// `pinned`, rather than as a plain failure.
+///
+/// A journalled or departing lane's exact record bytes belong to
+/// the route that pinned them, so recording a viewer tab would make
+/// that route refuse bytes it can no longer prove. Nothing is wrong
+/// with the restore and nothing needs an operator: the viewer heals
+/// on a later pass, once the journal finishes or the departure
+/// settles, and the row should say that instead of joining the
+/// failures somebody has to triage. The row is the only interface
+/// here, so the guard's own two refusal phrases carry the fact.
+fn name_pinned_viewer(row: &mut Value) {
+    let Some(reason) = row["reason"].as_str() else {
+        return;
+    };
+    let pinned = row["state"] == "failed"
+        && (reason.contains("which pins its exact record bytes")
+            || reason.contains("so its record is the one a stop route pinned"));
+    if pinned {
+        let reason = reason.to_owned();
+        row["state"] = json!("pinned");
+        row["warning"] = json!(format!(
+            "{reason}; the viewer heals on a later restore, once the pin settles"
+        ));
+    }
+}
+
 /// One `headless_viewers` row per headless agent whose record names a
 /// viewer tab (#2214): proof (and, unless `dry_run`, recreation) through
 /// the manager, plus the stale-snapshot note when the agent's wrapper
@@ -5920,6 +6055,7 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
         ) else {
             continue;
         };
+        name_pinned_viewer(&mut row);
         if let Some(refresh) = stale_wrapper_refresh(host, registry, name) {
             row["wrapper_snapshot"] = json!("stale");
             row["refresh_command"] = json!(refresh);
@@ -6380,7 +6516,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
             }
             coordinator_ok = matches!(
                 row["action"].as_str(),
-                Some("revived" | "promoted" | "skipped" | "revive" | "promote")
+                Some("revived" | "promoted" | "skipped" | "revive" | "promote" | "revive-debt")
             );
             report["coordinator"] = row;
             if coordinator_ok {
@@ -7284,7 +7420,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
             let options = DrainOptions {
                 ready_timeout: Duration::from_secs(60),
                 deliver_while_working: true,
-                ..DrainOptions::default()
+                ..DrainOptions::of_kind(SendKind::Restore)
             };
             report["notice"] = match manager.send_identified(
                 name,
@@ -9402,7 +9538,7 @@ fn notify_new_duplicates<A: ManagedApi + ?Sized>(
                 DrainOptions {
                     ready_timeout: Duration::from_secs(30),
                     deliver_while_working: true,
-                    ..DrainOptions::default()
+                    ..DrainOptions::of_kind(SendKind::WatcherNotice)
                 },
                 Some(&message_id),
                 None,
@@ -9519,7 +9655,7 @@ fn alert<A: ManagedApi + ?Sized>(
             DrainOptions {
                 ready_timeout: Duration::from_secs(30),
                 deliver_while_working: true,
-                ..DrainOptions::default()
+                ..DrainOptions::of_kind(SendKind::WatcherNotice)
             },
             Some(&message_id),
             None,
@@ -16282,5 +16418,143 @@ mod seam_tests {
             resolve_program(Some(""), true, "systemd-run"),
             "/nonexistent/agentctl-test-harness-refusal"
         );
+    }
+}
+
+/// A crash-left revive debt, through `recover_agent` itself against a
+/// real registry: the debt is a file, the lane is a started record, and
+/// restore has to settle the one before it can plan the other.
+#[cfg(test)]
+mod revive_debt_tests {
+    use super::*;
+    use crate::subagents::tests::Fixture;
+    fn options(dry_run: bool) -> RestoreOptions {
+        RestoreOptions {
+            force: false,
+            dry_run,
+            startup_timeout: Duration::from_secs(30),
+            wrkslots: None,
+            herdr_bin: PathBuf::from("/bin/true"),
+        }
+    }
+
+    #[test]
+    fn restore_settles_a_revive_debt_and_plans_again() {
+        let fixture = Fixture::new();
+        let started = fixture.start(None);
+        let token = started["token"].as_str().unwrap().to_owned();
+        let registry = fixture.root.join("registry");
+        let debts = registry.join(".revive-debts");
+        fs::create_dir_all(&debts).unwrap();
+        fs::set_permissions(&debts, fs::Permissions::from_mode(0o700)).unwrap();
+        let debt = debts.join(format!("{token}.json"));
+        crate::agent::atomic_json(
+            &debt,
+            &json!({
+                "schema": "agentctl-revive-debt/v1",
+                "name": "worker",
+                "journal": "old-generation.json",
+                "published_token": token,
+                "archive_identity": "old-generation",
+                "old_tokens": ["old-generation"],
+                "owed_at": 100.0,
+            }),
+        )
+        .unwrap();
+        let config = RestoreConfig::load(&registry).unwrap();
+        let names = vec!["worker".to_owned()];
+
+        // A dry run reports the debt row itself and touches nothing,
+        // rather than a refused lane with a null reason.
+        let row = recover_agent(
+            &fixture.manager(),
+            &fixture.client,
+            &config,
+            &names,
+            "worker",
+            &options(true),
+        );
+        assert_eq!(row["action"], "revive-debt", "{row}");
+        assert_eq!(row["debts"].as_array().unwrap().len(), 1, "{row}");
+        assert!(debt.exists());
+
+        // The real run settles it and plans again on what stands. This
+        // lane's harness is alive, so the honest answer after the
+        // settlement is a skip that names the debt it settled — never
+        // a revived lane nothing launched, and never a refusal.
+        let row = recover_agent(
+            &fixture.manager(),
+            &fixture.client,
+            &config,
+            &names,
+            "worker",
+            &options(false),
+        );
+        assert_eq!(row["action"], "skipped", "{row}");
+        assert_eq!(row["revive_debts"][0]["outcome"], "amended", "{row}");
+        assert!(!debt.exists(), "the debt settled");
+
+        // A debt that can't settle refuses by name instead of
+        // launching beside it.
+        crate::agent::atomic_json(
+            &debt,
+            &json!({
+                "schema": "agentctl-revive-debt/v1",
+                "name": "worker",
+                "journal": "old-generation.json",
+                "published_token": token,
+                "archive_identity": "old-generation",
+                "old_tokens": ["old-generation"],
+                "owed_at": 100.0,
+            }),
+        )
+        .unwrap();
+        let record = registry.join("agents/worker/agent.json");
+        fs::write(&record, "{not json").unwrap();
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        let row = recover_agent(
+            &fixture.manager(),
+            &fixture.client,
+            &config,
+            &names,
+            "worker",
+            &options(false),
+        );
+        assert_eq!(row["action"], "refused", "{row}");
+        assert!(
+            row["reason"].as_str().is_some_and(|r| !r.is_empty()),
+            "{row}"
+        );
+        assert!(debt.exists(), "an unreadable record keeps its debt");
+    }
+
+    #[test]
+    fn a_pinned_viewer_is_named_rather_than_failed() {
+        // The record-pin guard's two refusals, verbatim in shape: a
+        // journal pins the lane, or a stop route does. Neither is a
+        // restore failure, and the viewer heals once the pin settles.
+        for reason in [
+            "viewer recreation refused: \"worker\" carries a pending revive, rename, or \
+             restart journal, which pins its exact record bytes; finish that journal \
+             first, because rewriting the record would make completion refuse bytes it \
+             can no longer prove; nothing was changed",
+            "viewer recreation refused: \"worker\" is departing, so its record is the one \
+             a stop route pinned; let the departure settle first; nothing was changed",
+        ] {
+            let mut row = json!({"name": "worker", "state": "failed", "reason": reason});
+            name_pinned_viewer(&mut row);
+            assert_eq!(row["state"], "pinned", "{row}");
+            assert!(
+                row["warning"].to_string().contains("later restore"),
+                "{row}"
+            );
+            assert_eq!(row["reason"], reason, "the guard's own words stand");
+        }
+        // A real failure keeps its state, and so does every other row.
+        let mut row = json!({"name": "worker", "state": "failed",
+            "reason": "the viewer tab couldn't be created"});
+        name_pinned_viewer(&mut row);
+        assert_eq!(row["state"], "failed", "{row}");
+        assert!(row.get("warning").is_none(), "{row}");
     }
 }

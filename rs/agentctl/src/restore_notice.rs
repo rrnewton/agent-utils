@@ -16,6 +16,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use crate::agent::SendKind;
 use crate::restore::{resume_brief_template, RestoreConfig, RestoreEpoch};
 use crate::subagents::{ManagedAgents, ManagedApi};
 
@@ -63,12 +64,13 @@ pub fn after_restore<A: ManagedApi + ?Sized>(
             let id = message_id("imback", epoch, &other.name);
             let result = (|| -> crate::subagents::Result<crate::agent::QueueResult> {
                 let manager = ManagedAgents::new(client, &other.registry)?;
-                manager.queue_identified(
+                manager.queue_identified_kind(
                     &other.name,
                     summary,
                     None,
                     Some("restore-imback"),
                     Some(&id),
+                    SendKind::Restore,
                 )
             })();
             bridges.push(queued(&other.name, &id, result));
@@ -97,7 +99,15 @@ pub fn after_restore<A: ManagedApi + ?Sized>(
                 catch_up.push(queued(
                     name,
                     &id,
-                    manager.queue_identified(name, &text, None, Some("restore-catchup"), Some(&id)),
+                    manager.queue_identified_kind(
+                        name,
+                        &text,
+                        None,
+                        Some("restore-catchup"),
+                        Some(&id),
+                        // Catch-up is work, beside the notices.
+                        SendKind::Brief,
+                    ),
                 ));
             }
         }
@@ -182,8 +192,14 @@ pub fn resume_briefs<A: ManagedApi + ?Sized>(
                 })
             }
             _ => {
-                match manager.queue_identified(name, &text, None, Some("restore-brief"), Some(&id))
-                {
+                match manager.queue_identified_kind(
+                    name,
+                    &text,
+                    None,
+                    Some("restore-brief"),
+                    Some(&id),
+                    SendKind::Brief,
+                ) {
                     Ok(result) => json!({
                         "name": name,
                         "action": "queued",

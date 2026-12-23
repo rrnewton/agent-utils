@@ -492,6 +492,14 @@ def test_agentctl_capability_comparison_exemption_is_scoped_to_its_operator_guid
         project, comparison + " Cargo", document_name="USER_GUIDE.md")
     assert "foreign-package term 'pip'" in rust_check._doc_violations(
         crate, comparison + " pip", document_name="src/embedded_userguide.md")
+    # The skill ships in both packages from one source, so the exemption
+    # has to stand on both sides or one archive stays red.
+    assert not python_check._doc_violations(project, comparison, document_name="AGENTCTL_SKILL.md")
+    assert not rust_check._doc_violations(crate, comparison, document_name="src/embedded_agentctl_skill.md")
+    assert "foreign-language term 'Cargo'" in python_check._doc_violations(
+        project, comparison + " Cargo", document_name="AGENTCTL_SKILL.md")
+    assert "foreign-package term 'pip'" in rust_check._doc_violations(
+        crate, comparison + " pip", document_name="src/embedded_agentctl_skill.md")
 
 
 def test_tick_hub_git_hooks_default_exemption_is_exact() -> None:
