@@ -5,6 +5,80 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.2] - 2026-12-23
+
+### Fixed
+
+- Doctor and `share-submodules` no longer call a slot healthy when
+  Git can't open its submodule (#3386 dead-private-module). A
+  `.git` file naming a deleted `.git/modules/<name>`, or a malformed
+  gitfile, isn't linked-shaped, so the pointer judge correctly
+  returned no problem for it and the populated gate then dropped it:
+  the inventory listed nothing, both doctor walks stayed quiet, and
+  `--apply` reported a successful repair of nothing while plain Git
+  in the top checkout exited 128. A separate judge now answers for a
+  `.git` entry the pointer judge declines, without Git discovery and
+  without a Git process, because discovery walks past an empty
+  `.git` directory to the slot itself and opens a sound symlink as
+  whatever repository the link names. The judges, the checkout
+  locator and the fence repairs share one strict pointer parse,
+  and the admin's `commondir` and `gitdir` links go through the
+  same core, because a stripping copy in any of them is the same
+  hole one file further in: a trailing space in `commondir` left a
+  pinned shared submodule reading as shared while Git exited 128,
+  a NUL in either link crashed the inventory, and the nested
+  repair's stripping gitfile read resolved the neighbour of a
+  module directory ending with a space, so a fence repair either
+  refused a sound submodule or wrote its checkout into that
+  neighbour's `core.worktree` and reported success. Discovery
+  splits what Git prints on LF alone for the matching reason,
+  since `splitlines` also splits on the vertical tab and form feed
+  Git accepts in a submodule's name, and the `.gitmodules` and
+  worktree-config `-z --list` listings are read as bytes through one
+  shared parser, because a text read
+  turned a CR in a submodule's name or path into an LF and the
+  declaration vanished before any walk could judge it. An empty or
+  valueless `core.worktree` is a pin the fence repair refuses too,
+  since Git exits 128 in either shape. A tab or no space after
+  `gitdir:`, an embedded NUL and a trailing space naming a
+  different directory don't slip past as sound now, while CRLF,
+  blank lines after the line, no final newline and a path that
+  itself starts or ends with a space still parse. The parse isn't
+  Git's exactly, since Git truncates at a NUL and this one blocks
+  the link by name. The
+  inventory and the apply name it, as do the sharing pass, recycle
+  admission, identity, the source preparation state, the
+  private-history scan and the setup-hook installers; doctor's
+  worktree-config check names a broken slot checkout while its
+  shared walk stands aside, although a dead source earns the
+  preparation row beside the worktree-config finding, because that
+  walk dedups the source across slots and the slot side is
+  sometimes the only way to reach it. A malformed top checkout
+  refuses before any submodule pin stands, and a dead leaf still
+  leaves its component's pin standing. The
+  populated gate keeps its meaning for removal, with one monotone
+  widening: it takes the strict parse or the legacy stripping
+  read, so an empty, missing or deinited directory shares normally
+  and a fenced copy's dead git directory stays no authored work to
+  inspect, while a module directory whose name ends with a space,
+  which Git creates itself, reads as the private clone it is
+  instead of vanishing. A sound checkout sharing can't name stays
+  private on purpose: where the resolved checkout path or the module
+  repository's path carries a carriage return, a line feed or a
+  non-UTF-8 byte, Git would write that path into the linked
+  worktree's pointers and the strict parse wouldn't read them back,
+  so create declines it before fetching, preparing or adding
+  anything and the hook's stock clone serves it, the inventory blocks
+  it with no reclaimable bytes, the apply refuses in its preflight
+  rather than deleting the checkout first, and doctor doesn't call it
+  shareable. A plain sibling still shares, and a pin refusal after a
+  worktree is added now takes that worktree back out instead of
+  leaving a registration no retry can repair. Nothing deletes the broken
+  checkout's files or clones over them. Submodule sharing remains
+  Python-only, as it was, and a structurally sound git directory
+  whose `HEAD` is garbage still reaches discovery, where the
+  inventory blocks it generically.
+
 ## [0.30.1] - 2026-12-23
 
 ### Fixed
