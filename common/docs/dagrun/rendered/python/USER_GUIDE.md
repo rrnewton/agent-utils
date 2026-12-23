@@ -58,7 +58,11 @@ login refuses rather than falling back to the active account. An explicit
 bare first word still has to resolve to the canonical first executable in a
 nonempty `PATH` entry or refuse by name, since naming a program isn't a reason
 to let a spawn read an empty entry as the current directory. A bare
-`$GH_PACED_REAL_GH` resolves the same way before it's judged. Only the first
+`$GH_PACED_REAL_GH` resolves the same way before it's judged, and that judgment
+scans any readable file that isn't a plausible ELF binary, shebang or not, since a
+spawn retries a file with no exec format through a shell once gh-paced gets it. Each
+spawn judges the command again before gh's own arguments join the line, because a
+command's `argv` is a list a caller can clear after construction. Only the first
 word is the program, so the `gh` inside `env FOO=1 gh` or a caller's own
 wrapper still searches `PATH` on its own terms, and the override and
 no-account routes read no host at all, whatever ambient variables travel with

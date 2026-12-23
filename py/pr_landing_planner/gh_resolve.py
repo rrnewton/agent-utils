@@ -22,8 +22,9 @@ The order, first match wins:
    ``target/<host>/release/gh-paced`` in its build tree), then a ``gh-paced``
    in a nonempty ``PATH`` entry. It wraps the real ``gh``:
    ``GH_PACED_REAL_GH`` when set (judged the same way, and refused by name when it might wrap gh-paced), else the first ``gh`` in a nonempty ``PATH``
-   entry that might not itself wrap gh-paced (any readable script naming
-   gh-paced anywhere in it is skipped here, marker or not, as is a hardlink
+   entry that might not itself wrap gh-paced (any readable file that isn't
+   an ELF binary and names gh-paced anywhere in it is skipped here, marker
+   or shebang or not, as is a hardlink
    to gh-paced, because pacing a wrapper again proves one account outside
    while the inner wrapper proves another), else
    gh-paced's own default. The identity has to be configured outright:
@@ -97,7 +98,7 @@ the bytes.
 
 The v1 check proves only what it can. The resolver accepts a script that
 declares the contract and is shaped like one, which keeps a plain binary, a
-stub and a passing comment from answering for a configured account. It isn't
+placeholder and a passing comment from answering for a configured account. It isn't
 a defence against whoever controls ``PATH``, because that person already
 chooses the code the tool runs.
 
@@ -118,7 +119,7 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 OVERRIDE_VARIABLE = "AGENT_UTILS_GH"
 ACCOUNT_VARIABLE = "GH_PACED_ACCOUNT"
@@ -176,28 +177,46 @@ class GhCommand:
     proxy or pane allowlists key on the program.
 
     The first word is a file by the time a command exists. Explicit seams
-    build this type directly — the planner's ``--gh-cmd`` and wrkviz's
-    ``GhApiTransport(gh=...)`` among them — so resolving here is what keeps
+    build this type directly — an explicit command flag and an explicit
+    API transport among them — so resolving here is what keeps
     every one of them from spawning a bare name through an empty ``PATH``
     entry, including a seam added later that forgets to ask. An empty argv
     refuses too, since a caller appending ``api`` to one would otherwise
     spawn ``api``. :func:`resolve_gh` resolves against the environment it
     was handed before it gets here, so a program carrying a slash doesn't
     meet the process ``PATH`` a second time.
+
+    Construction alone isn't the guard, though, because ``argv`` is a list
+    a caller can still clear or rewrite afterwards — a cleared transport
+    command ran a planted ``./api`` that way. Every spawn therefore asks
+    :meth:`spawn_argv` again, cheaply and before its own arguments join
+    the line.
     """
 
     argv: list[str]
     env: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "argv", self.spawn_argv())
+
+    def spawn_argv(self) -> list[str]:
+        """The argv to spawn, judged again at the spawn seat.
+
+        An empty command refuses before ``api`` or ``pr`` can become the
+        program, and a bare first word — which only a rewrite after
+        construction can produce, since every route here resolves one —
+        becomes the canonical file in a nonempty ``PATH`` entry or
+        refuses by name. A program carrying a slash stands as spelled,
+        so the resolver's own answers don't meet the process ``PATH`` a
+        second time.
+        """
+
         if not self.argv:
             raise GhResolveError(
                 "a GitHub command names no program, so nothing here can say what to "
                 "run; name an executable instead of an empty command"
             )
-        object.__setattr__(
-            self, "argv", [program_on_path(self.argv[0]), *self.argv[1:]]
-        )
+        return [program_on_path(self.argv[0]), *self.argv[1:]]
 
     def environment(self, base: Mapping[str, str] | None = None) -> dict[str, str]:
         """*base* (the process environment by default) with this command's pairs over it."""
@@ -219,8 +238,8 @@ def source_root() -> Path | None:
 def normalize_hostname(host: str) -> str:
     """A hostname in the form gh-paced compares: lower case, no trailing dot.
 
-    This mirrors ``normalize_hostname`` in ``rs/gh-paced/src/identity.rs``,
-    including its odd corners, because the two have to agree on whether
+    This is gh-paced's own reading, including its odd corners, because
+    the two have to agree on whether
     ``GH_HOST`` and ``GH_TEAM_HOST`` name one host. An empty port is no
     port, ``:443`` and ``:0443`` are the bare host spelled out, another port
     keeps its number without leading zeros, and a port too large for gh-paced's
@@ -377,25 +396,81 @@ def _built_gh_paced(root: Path) -> Path | None:
     return None
 
 
+def _plausible_elf(head: bytes, length: int) -> bool:
+    """Whether *head* is the header of an ELF executable or shared object.
+
+    Magic alone isn't enough: a file opening with the four ELF bytes and
+    a newline is a shell script to the ``ENOEXEC`` fallback, which ran it
+    in a probe, so only a header whose class, encoding, type and
+    program-header table all agree — the table inside a file of *length*
+    bytes included — earns the skip. Anything this reading can't vouch
+    for gets scanned, which costs a read and never a wrong answer.
+    """
+
+    if len(head) < 52 or head[:4] != b"\x7fELF":
+        return False
+    elf_class, data = head[4], head[5]
+    if elf_class not in (1, 2) or data not in (1, 2) or head[6] != 1:
+        return False
+    order: Literal["little", "big"] = "little" if data == 1 else "big"
+
+    def number(at: int, size: int) -> int:
+        return int.from_bytes(head[at : at + size], order)
+
+    if number(16, 2) not in (2, 3) or number(18, 2) == 0 or number(20, 4) != 1:
+        return False
+    if elf_class == 2:
+        if len(head) < 64:
+            return False
+        ehsize, phentsize, phnum = number(52, 2), number(54, 2), number(56, 2)
+        phoff, entry = number(32, 8), number(24, 8)
+        want_ehsize, want_phentsize = 64, 56
+    else:
+        ehsize, phentsize, phnum = number(40, 2), number(42, 2), number(44, 2)
+        phoff, entry = number(28, 4), number(24, 4)
+        want_ehsize, want_phentsize = 52, 32
+    return (
+        ehsize == want_ehsize
+        and phentsize == want_phentsize
+        and phnum not in (0, 0xFFFF)
+        and phoff != 0
+        and entry != 0
+        and phoff + phnum * phentsize <= length
+    )
+
+
 def _might_wrap_gh_paced(path: Path) -> bool:
-    """True for a readable script that names gh-paced anywhere, comments included.
+    """True for a readable file that names gh-paced anywhere, comments included.
 
     This broad check answers only "don't wrap this again" when the resolver
-    chooses the real gh. Skipping a script whose whole body is a comment
+    chooses the real gh. Skipping a file whose whole body is a comment
     costs a candidate, while wrapping an unmarked custom wrapper proves one
     account outside and lets the inner wrapper drop those tokens and prove
     whatever account it hard-codes. Trusting a script to answer alone is
-    the strict question, and :func:`_declared_wrapper` asks it. A file
-    nobody can read proves neither thing: execute-only is how a real binary
-    can stand, while a script in that state can't even be run by its
-    interpreter.
+    the strict question, and :func:`_declared_wrapper` asks it, shebang
+    included.
 
-    The scan streams the whole readable script, keeping enough overlap
+    The scan streams the whole readable file, keeping enough overlap
     that a mention straddling a chunk boundary still counts: a wrapper
     with 70,000 bytes of comment before its hardcoded account used to
     become ``--real-gh`` when only the first 64 KiB were read. A read
-    that fails partway skips the candidate too, because the unread rest
-    could name anything.
+    that fails counts too, the first one included, because the unread
+    rest could name anything; Python retries an interrupted read itself.
+    Only a plausible ELF header (:func:`_plausible_elf`) skips the scan,
+    since reading a large real binary on every call would be the price
+    otherwise, and a copy of the pacer binary stays a stated limit.
+    Everything else is scanned, because the kernel isn't the only
+    reader: a Rust spawn retries an ``ENOEXEC`` file through ``/bin/sh``
+    even though Python's own spawn raises for one, so deleting the
+    shebang, or opening with a BOM, a blank line, a space, bare ELF
+    magic, or another format's magic, still leaves a script the shell
+    runs once gh-paced gets it. Scanning a non-ELF binary can therefore
+    skip one that merely carries the word, and that's the safe direction
+    on a Linux host, where such a file reaches a shell or a
+    ``binfmt_misc`` handler rather than loading. A file nobody can open
+    proves neither thing: execute-only is how a real binary can stand,
+    while a script in that state can't be read by its interpreter or by
+    the shell fallback.
     """
 
     try:
@@ -404,17 +479,20 @@ def _might_wrap_gh_paced(path: Path) -> bool:
         return False
     with handle:
         try:
-            tail = handle.read(2)
-            if tail != b"#!":
+            length = os.fstat(handle.fileno()).st_size
+            tail = handle.read(64)
+            if _plausible_elf(tail, length):
                 return False
-            while chunk := handle.read(_CHUNK_BYTES):
+            while True:
+                chunk = handle.read(_CHUNK_BYTES)
                 data = tail + chunk
                 if b"gh-paced" in data:
                     return True
+                if not chunk:
+                    return False
                 tail = data[-(len(b"gh-paced") - 1) :]
         except OSError:
             return True
-    return False
 
 
 def _physical_lines(handle: BinaryIO) -> Iterator[str]:
@@ -641,7 +719,7 @@ def _declared_wrapper(path: Path) -> bool:
     isn't obliged to put its exec in the first 64 KiB. Any script can copy
     a marker, and a dead exec after ``exit 0`` still passes, so this
     doesn't prove the wrapper paces anything. It keeps a plain binary, a
-    stub and a passing comment from answering for a configured account.
+    placeholder and a passing comment from answering for a configured account.
     Probing the candidate would mean executing the unjudged script, and a
     hash of the shipped ``gh-team`` would break on version skew, so neither
     buys more.
@@ -767,7 +845,7 @@ def _real_gh(env: Mapping[str, str], paced: Path) -> str | None:
         judged = _canonical(Path(configured))
         if judged is not None and (_same_file(judged, paced) or _might_wrap_gh_paced(judged)):
             raise GhResolveError(
-                f"{REAL_GH_VARIABLE} names gh-paced itself or a script that might wrap "
+                f"{REAL_GH_VARIABLE} names gh-paced itself or a file that might wrap "
                 "it (a hardlink counts, since identity is device and inode), and "
                 "pacing a wrapper again proves one account outside while the inner "
                 "one proves another; point it at the real GitHub CLI or unset it"

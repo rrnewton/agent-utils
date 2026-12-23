@@ -37,20 +37,59 @@ echo "call $* host=$GH_HOST team=${GH_TEAM_HOST:-<unset>} token=$GH_TOKEN gh_pat
 echo "real gh ran"
 "#;
 
+/// Write an executable from a child process, never from this one. A
+/// sibling test thread can fork while this process holds a fake open
+/// for writing, and that child keeps the descriptor until it execs,
+/// so the next exec fails with "Text file busy"; passing alone only
+/// confirms that race. A child writer leaves no write descriptor in
+/// this process for a sibling's fork to inherit.
+fn write_executable(path: &Path, bytes: &[u8]) {
+    use std::io::Write as _;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    assert!(child.wait().unwrap().success(), "writing {path:?}");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Copy an executable the same way, for a copy this test then runs.
+fn copy_executable(from: &Path, to: &Path) {
+    assert!(
+        Command::new("/bin/cp")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success(),
+        "copying {from:?}"
+    );
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 struct Team {
     dir: PathBuf,
 }
 
 impl Team {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("gh-team-{}-{name}", std::process::id()));
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gh-team-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         for sub in ["bin", "state", "home"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let gh = dir.join("real-gh");
-        std::fs::write(&gh, FAKE_GH).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&dir.join("real-gh"), FAKE_GH.as_bytes());
         let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
         symlink(&wrapper, dir.join("bin/gh")).unwrap();
         std::fs::write(dir.join("gh.log"), "").unwrap();
@@ -443,8 +482,7 @@ fn judged_is_executed_for_programs_hardlinks_and_gh_path() {
     std::fs::create_dir_all(&work).unwrap();
     for name in ["gh-paced", "gh"] {
         let fake = work.join(name);
-        std::fs::write(&fake, "#!/bin/sh\necho cwd-ran >> \"${FAKE_GH_LOG:?}\"\n").unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&fake, b"#!/bin/sh\necho cwd-ran >> \"${FAKE_GH_LOG:?}\"\n");
     }
     for (variable, value) in [
         ("GH_PACED", "gh-paced"),
@@ -475,8 +513,7 @@ fn judged_is_executed_for_programs_hardlinks_and_gh_path() {
     // the checkout's device into the test's.
     let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
     let copied = team.dir.join("gh-team-copy");
-    std::fs::copy(&wrapper, &copied).unwrap();
-    std::fs::set_permissions(&copied, std::fs::Permissions::from_mode(0o755)).unwrap();
+    copy_executable(&wrapper, &copied);
     let linked = team.dir.join("linked");
     std::fs::hard_link(&copied, &linked).unwrap();
     for variable in ["GH_PACED_REAL_GH", "GH_PACED"] {
@@ -529,15 +566,14 @@ fn an_empty_path_entry_cant_supply_readlink() {
     let work = team.dir.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let planted = work.join("readlink");
-    std::fs::write(
+    write_executable(
         &planted,
         format!(
             "#!/bin/bash\necho ran >> {}\necho /elsewhere/gh\n",
             work.join("readlink-ran").display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
     let output = team.run_program(
         &team.dir.join("bin/gh"),
         &["pr", "view", "5"],
@@ -564,20 +600,42 @@ fn an_empty_path_entry_cant_supply_readlink() {
 #[test]
 fn a_configured_real_gh_is_judged_through_the_team_route() {
     let team = Team::new("real-gh-judged");
+    // The copy stands in for the Cargo binary and the wrapper runs the
+    // copy, since a hardlink can't cross from the checkout's device
+    // into the test's. Same directory, same device, same inode.
+    let pacer = team.dir.join("pacer-copy");
+    copy_executable(Path::new(PACED), &pacer);
     let hardlink = team.dir.join("hardlinked-pacer");
-    std::fs::hard_link(PACED, &hardlink).unwrap();
+    std::fs::hard_link(&pacer, &hardlink).unwrap();
     let script = team.dir.join("wrapper-gh");
-    std::fs::write(
+    write_executable(
         &script,
-        "#!/bin/bash\nexec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for candidate in [&hardlink, &script] {
+        b"#!/bin/bash\nexec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n",
+    );
+    // A spawn retries an ENOEXEC file through /bin/sh, so deleting
+    // the shebang — or opening with a BOM, a blank line, a space, or
+    // bare ELF magic — still leaves a script the shell would run
+    // under the inner account. The direct route carries the wider
+    // table; these are the spellings a review ran through here.
+    let body: &[u8] = b"exec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n";
+    let mut candidates = vec![hardlink, script];
+    for (name, opening) in [
+        ("shebangless", &b""[..]),
+        ("bom", &b"\xef\xbb\xbf#!/bin/bash\n"[..]),
+        ("blank-line", &b"\n#!/bin/bash\n"[..]),
+        ("space", &b" #!/bin/bash\n"[..]),
+        ("bare-elf", &b"\x7fELF\n"[..]),
+    ] {
+        let candidate = team.dir.join(format!("opening-{name}"));
+        write_executable(&candidate, &[opening, body].concat());
+        candidates.push(candidate);
+    }
+    for candidate in &candidates {
         let output = team.run(
             &["pr", "view", "5"],
             &[
                 ("GH_PACED_ACCOUNT", "team-account"),
+                ("GH_PACED", pacer.to_str().unwrap()),
                 ("GH_PACED_REAL_GH", candidate.to_str().unwrap()),
             ],
         );

@@ -18,8 +18,8 @@ empty one. Local git never meets the network wrapper. `net()` is the one place
 that knows a host call carries one, resolving the inner program before it
 prepends the wrapper, while the spawn below it resolves only the first word it
 was handed and leaves subcommands, wrapper arguments and everything after them
-verbatim. That distinction is the fix for a real regression: the round before
-this one guessed the inner program from the wrapper's length, so with any
+verbatim. That distinction is the fix for a real regression: an earlier round
+guessed the inner program from the wrapper's length, so with any
 `--net-wrapper` configured an unwrapped `git rev-parse …` looked for `rev-parse`
 on `PATH`, usually refusing and otherwise rewriting the subcommand to whatever
 executable carried that name. Only the first word of an explicit command is the
@@ -27,16 +27,19 @@ program all the same, and a name carrying a slash stands as spelled, so a
 priority shell command and the inside of a caller's wrapper still search `PATH`
 on their own terms. A non-UTF-8 entry survives as bytes, where the same earlier
 round had introduced a replacement-character decoy, and a relative entry counts
-from this process's directory rather than from `--git-dir`. A missing `gh` stops
-collection at exit 2 and names the program; enrichment alone degrades to
-nothing if `gh` stops resolving after the list, which isn't the same claim. Its git spawns drop the four GitHub token
+from this process's directory rather than from `--git-dir`. An explicitly empty
+`--gh-cmd ""` stays empty, construction succeeds because the string is stored, and
+the first call refuses at exit 2 rather than finding another command. A missing `gh`
+stops collection at exit 2 and names the program; enrichment alone degrades, holding
+the pull request as review-evidence-unavailable, if `gh` stops resolving or vanishes
+after the list, which isn't the same claim. Its git spawns drop the four GitHub token
 variables all the same, so an ambient token can't reach a credential helper,
 while the account and host stay ambient and a wrapper helper keeps working. For library use, declare the dependency and import it as
 `pr_landing_planner`:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.6"
+pr-landing-planner = "0.7"
 ```
 
 The crate exports `FakeHost`, `GitHubHost`, the `VcsHost` trait, collection

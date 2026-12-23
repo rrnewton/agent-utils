@@ -221,10 +221,10 @@ PASS-THROUGH OPTIONS (before the required `--`)
                    canonical file it found there. Every candidate meets one
                    judgment here, the wrappers' files included, since they
                    exec gh-paced with this flag: gh-paced itself by device
-                   and inode, a hardlink included, or a readable script
-                   naming gh-paced anywhere, a comment included, refuses at
-                   78. A direct call skips a fixed location that fails for
-                   the next one; a directory or a missing file stays at 127.
+                   and inode, a hardlink included, or a readable file that isn't
+                   an ELF binary and names gh-paced anywhere, a comment or a
+                   missing shebang included, refuses at 78. A direct call skips a
+                   fixed location that fails for the next one; a directory or a missing file stays at 127.
   --admin-allow-file PATH
                    Host-local admin allowlist file. Default:
                    $GH_PACED_ADMIN_ALLOW_FILE, else
@@ -386,7 +386,7 @@ EXIT STATUS
       not obtained within GH_PACED_LOCK_WAIT (within what is left of
       GH_PACED_GIT_MAX_WAIT for GIT_CREDENTIAL)
   78  configuration error, a non-UTF-8 $XDG_STATE_HOME and a real gh
-      that's gh-paced itself or a script that might wrap it included,
+      that's gh-paced itself or a file that might wrap it included,
       and no usable stored login for the
       configured account on the configured host (a GIT_CREDENTIAL call then
       also prints `quit=1`, as it does for every failure before gh starts)
@@ -767,48 +767,159 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Whether a readable script names gh-paced anywhere, comments
+/// Whether *head* is the header of an ELF executable or shared
+/// object the kernel could load, program headers inside a file of
+/// *len* bytes included. Magic alone isn't enough: a file opening
+/// with the four ELF bytes and a newline is a shell script to the
+/// `ENOEXEC` fallback, which ran it in a probe, so only a header
+/// whose class, encoding, type and program-header table all agree
+/// earns the skip. Anything this reading can't vouch for gets
+/// scanned, which costs a read and never a wrong answer.
+fn plausible_elf(head: &[u8], len: u64) -> bool {
+    if head.len() < 52 || head[..4] != *b"\x7fELF" {
+        return false;
+    }
+    let (class, data) = (head[4], head[5]);
+    if !matches!(class, 1 | 2) || !matches!(data, 1 | 2) || head[6] != 1 {
+        return false;
+    }
+    let u16_at = |at: usize| {
+        let bytes: [u8; 2] = head[at..at + 2].try_into().unwrap();
+        if data == 1 {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    };
+    let u32_at = |at: usize| {
+        let bytes: [u8; 4] = head[at..at + 4].try_into().unwrap();
+        if data == 1 {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    };
+    if !matches!(u16_at(16), 2 | 3) || u16_at(18) == 0 || u32_at(20) != 1 {
+        return false;
+    }
+    let (ehsize, phentsize, phnum, phoff, entry, want_ehsize, want_phentsize) = if class == 2 {
+        if head.len() < 64 {
+            return false;
+        }
+        let u64_at = |at: usize| {
+            let bytes: [u8; 8] = head[at..at + 8].try_into().unwrap();
+            if data == 1 {
+                u64::from_le_bytes(bytes)
+            } else {
+                u64::from_be_bytes(bytes)
+            }
+        };
+        (
+            u16_at(52),
+            u16_at(54),
+            u16_at(56),
+            u64_at(32),
+            u64_at(24),
+            64,
+            56,
+        )
+    } else {
+        (
+            u16_at(40),
+            u16_at(42),
+            u16_at(44),
+            u64::from(u32_at(28)),
+            u64::from(u32_at(24)),
+            52,
+            32,
+        )
+    };
+    ehsize == want_ehsize
+        && phentsize == want_phentsize
+        && phnum != 0
+        && phnum != 0xffff
+        && phoff != 0
+        && entry != 0
+        && phoff
+            .checked_add(u64::from(phnum) * u64::from(phentsize))
+            .is_some_and(|end| end <= len)
+}
+
+/// Whether a readable file names gh-paced anywhere, comments
 /// included — the resolvers' broad "don't wrap this again" reading,
 /// in the one place every route passes through.
 ///
 /// Wrapping an unmarked custom wrapper proves one account outside
 /// and lets the inner wrapper drop those tokens and prove whatever
-/// account it hard-codes, so the scan streams the whole script with
+/// account it hard-codes, so the scan streams the whole file with
 /// enough overlap that a mention straddling a chunk boundary still
-/// counts, and a read that fails partway counts too, since the
-/// unread rest could name anything. A file nobody can read proves
-/// neither thing: execute-only is how a real binary can stand, while
-/// a script in that state can't even be run by its interpreter. The
-/// cost is plain, and it lands on tests first: a fake or a shim
-/// script that merely mentions gh-paced in a comment now refuses as
-/// the real gh, so the fakes in this tree don't.
+/// counts, and a read that fails counts too — the first one
+/// included — since the unread rest could name anything;
+/// `Interrupted` retries, because a signal isn't a failure to read.
+/// Only a plausible ELF header ([`plausible_elf`]) skips the scan,
+/// since reading a large real binary on every call would be the
+/// price otherwise, and a copy of the pacer binary stays the stated
+/// limit it always was. Everything else is scanned, because the
+/// kernel isn't the only reader: a spawn retries an `ENOEXEC` file
+/// through `/bin/sh`, so deleting the shebang, or opening with a
+/// BOM, a blank line, a space, bare ELF magic, or another format's
+/// magic, still leaves a script the shell runs. Scanning a non-ELF
+/// binary can therefore refuse one that merely carries the word,
+/// and that's the safe direction on a Linux host, where such a file
+/// reaches a shell or a `binfmt_misc` handler rather than loading.
+/// A file nobody can open proves neither thing: execute-only is how
+/// a real binary can stand, while a script in that state can't be
+/// read by its interpreter or by the shell fallback. The cost is
+/// plain, and it lands on tests first: a fake or a shim that merely
+/// mentions gh-paced in a comment now refuses as the real gh, so the
+/// fakes in this tree don't.
 fn might_wrap_gh_paced(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
+    let len = file.metadata().map(|found| found.len()).unwrap_or(0);
     let mut tail: Vec<u8> = Vec::new();
-    let mut first = true;
-    loop {
-        let mut chunk = [0u8; 8192];
-        let read = match file.read(&mut chunk) {
-            Ok(0) => return false,
-            Ok(n) => n,
-            Err(_) => return !first,
-        };
-        if first {
-            if !chunk[..read].starts_with(b"#!") {
-                return false;
-            }
-            first = false;
+    while tail.len() < 64 {
+        let mut chunk = [0u8; 64];
+        match file.read(&mut chunk[..64 - tail.len()]) {
+            Ok(0) => break,
+            Ok(read) => tail.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
         }
+    }
+    if plausible_elf(&tail, len) {
+        return false;
+    }
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return true,
+        };
         let mut data = std::mem::take(&mut tail);
         data.extend_from_slice(&chunk[..read]);
-        if data.windows(8).any(|w| w == b"gh-paced") {
+        if data.windows(8).any(|window| window == b"gh-paced") {
             return true;
         }
-        let keep = data.len().min(7);
-        tail = data[data.len() - keep..].to_vec();
+        if read == 0 {
+            return false;
+        }
+        tail = data.split_off(data.len().saturating_sub(7));
     }
+}
+
+/// Whether this user can execute `path`, as the kernel reads it.
+/// Any execute bit isn't enough, as the resolvers found: a 0o001
+/// file this user owns has one set and still can't run.
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c_path` is a live NUL-terminated string.
+    path.is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) } == 0
 }
 
 /// Resolve the real gh from an explicit option, the environment, then the fixed locations.
@@ -823,11 +934,27 @@ fn might_wrap_gh_paced(path: &Path) -> bool {
 /// direct and `gh-team` routes while the guide claimed otherwise. A
 /// configured file that fails refuses by name, since somebody named
 /// it outright; a fixed location that fails is skipped for the next
-/// one, as a PATH candidate is.
+/// one, as a PATH candidate is. A fixed location also has to be an
+/// executable file this user can run, because a clean file nobody
+/// can execute used to win here and then fail at the spawn, while the
+/// real gh stood in the next location. A configured file keeps its
+/// older answers instead: missing or not a file stays at 127, and a
+/// non-executable one fails at the spawn somebody configured.
 pub fn resolve_real_gh(
     opt: Option<&str>,
     env: &dyn Fn(&str) -> Option<String>,
     self_exe: Option<&Path>,
+) -> Result<PathBuf, (i32, String)> {
+    resolve_real_gh_from(opt, env, self_exe, &DEFAULT_REAL_GH.map(PathBuf::from))
+}
+
+/// [`resolve_real_gh`] with the fixed locations named, so a test can
+/// stand its own files where the hard-coded ones would be.
+fn resolve_real_gh_from(
+    opt: Option<&str>,
+    env: &dyn Fn(&str) -> Option<String>,
+    self_exe: Option<&Path>,
+    fixed: &[PathBuf],
 ) -> Result<PathBuf, (i32, String)> {
     let judged =
         |path: &Path| !self_exe.is_some_and(|me| same_file(path, me)) && !might_wrap_gh_paced(path);
@@ -861,7 +988,7 @@ pub fn resolve_real_gh(
                 return Err((
                     EXIT_CONFIG,
                     format!(
-                        "{source} {} is gh-paced itself or a script that might wrap it (a \
+                        "{source} {} is gh-paced itself or a file that might wrap it (a \
                          hardlink counts, since identity is device and inode), and pacing a \
                          wrapper again proves one account outside while the inner one proves \
                          another; point it at the real GitHub CLI",
@@ -872,10 +999,10 @@ pub fn resolve_real_gh(
             Ok(p)
         }
         None => {
-            let files: Vec<PathBuf> = DEFAULT_REAL_GH
+            let files: Vec<PathBuf> = fixed
                 .iter()
-                .map(PathBuf::from)
-                .filter(|p| p.is_file())
+                .filter(|p| is_executable_file(p))
+                .cloned()
                 .collect();
             if let Some(p) = files.iter().find(|p| judged(p)) {
                 return Ok(p.clone());
@@ -885,13 +1012,17 @@ pub fn resolve_real_gh(
                     EXIT_NO_GH,
                     format!(
                         "no real gh found at {}; pass --real-gh PATH",
-                        DEFAULT_REAL_GH.join(" or ")
+                        fixed
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(" or ")
                     ),
                 ))
             } else {
                 Err((
                     EXIT_CONFIG,
-                    "the gh in the fixed locations is gh-paced itself or a script that might \
+                    "the gh in the fixed locations is gh-paced itself or a file that might \
                      wrap it, so nothing there is the real GitHub CLI; pass --real-gh PATH"
                         .to_string(),
                 ))
@@ -1771,5 +1902,110 @@ mod tests {
         );
         assert_eq!(command_in_argv(&argv(&["--drain"])), None);
         assert_eq!(command_in_argv(&argv(&[])), None);
+    }
+
+    /// A plausible ELF64 header with its one program header inside the
+    /// file, and a mention behind it: the skip is for this shape, not
+    /// for the magic a shell script can open with.
+    fn elf_file() -> Vec<u8> {
+        let mut text = vec![0u8; 64 + 56];
+        text[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        text[16..18].copy_from_slice(&3u16.to_le_bytes());
+        text[18..20].copy_from_slice(&62u16.to_le_bytes());
+        text[20..24].copy_from_slice(&1u32.to_le_bytes());
+        text[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        text[32..40].copy_from_slice(&64u64.to_le_bytes());
+        text[52..54].copy_from_slice(&64u16.to_le_bytes());
+        text[54..56].copy_from_slice(&56u16.to_le_bytes());
+        text[56..58].copy_from_slice(&1u16.to_le_bytes());
+        text.extend_from_slice(b"gh-paced");
+        text
+    }
+
+    #[test]
+    fn only_a_plausible_elf_skips_the_real_gh_scan() {
+        let elf = elf_file();
+        assert!(plausible_elf(&elf[..64], elf.len() as u64));
+        // Each field the reading vouches for, broken one at a time,
+        // plus a table past the end of the file and a short head.
+        for at in [4, 5, 6, 16, 18, 20, 25, 32, 52, 54, 56] {
+            let mut broken = elf.clone();
+            broken[at] = 0;
+            assert!(
+                !plausible_elf(&broken[..64], broken.len() as u64),
+                "byte {at}"
+            );
+        }
+        assert!(!plausible_elf(&elf[..64], 100));
+        assert!(!plausible_elf(&elf[..40], elf.len() as u64));
+        assert!(!plausible_elf(b"\x7fELF\necho ran\n", 14));
+    }
+
+    #[test]
+    fn a_fixed_location_that_cant_run_doesnt_block_the_next_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "gh-paced-fixed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, bytes: &[u8], mode: u32| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let clean = put("clean", b"#!/bin/sh\nexit 0\n", 0o755);
+        // Clean but not executable this user can run, a directory, and
+        // a shebangless wrapper first: the real gh behind them wins.
+        // Nothing here is executed, so writing from this process can't
+        // meet the busy race the process tests write around.
+        let plain = put("plain", b"#!/bin/sh\nexit 0\n", 0o644);
+        let unusable = put("unusable", b"#!/bin/sh\nexit 0\n", 0o001);
+        let wrapper = put("wrapper", b"exec /opt/gh-paced --account x\n", 0o755);
+        let elf = put("elf", &elf_file(), 0o755);
+        let env = |_: &str| None;
+        assert_eq!(
+            resolve_real_gh_from(None, &env, None, &[plain.clone(), clean.clone()]).unwrap(),
+            clean
+        );
+        assert_eq!(
+            resolve_real_gh_from(
+                None,
+                &env,
+                None,
+                &[unusable, wrapper.clone(), dir.clone(), clean.clone()]
+            )
+            .unwrap(),
+            clean
+        );
+        // A plausible ELF carrying the word answers, since the scan
+        // never reads a large real binary.
+        assert_eq!(
+            resolve_real_gh_from(None, &env, None, std::slice::from_ref(&elf)).unwrap(),
+            elf
+        );
+        // Nothing executable is no gh at 127; only wrappers is a
+        // configuration error, as before.
+        assert_eq!(
+            resolve_real_gh_from(None, &env, None, &[plain, dir.join("missing")])
+                .unwrap_err()
+                .0,
+            EXIT_NO_GH
+        );
+        assert_eq!(
+            resolve_real_gh_from(None, &env, None, &[wrapper])
+                .unwrap_err()
+                .0,
+            EXIT_CONFIG
+        );
+        // A first read that fails counts, where it used to read as
+        // clean: opening a directory succeeds and reading it doesn't.
+        assert!(might_wrap_gh_paced(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

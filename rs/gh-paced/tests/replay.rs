@@ -219,7 +219,14 @@ fn always_alive(_: &Holder) -> bool {
 }
 
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("gh-paced-replay-{}-{name}", std::process::id()));
+    // A counter beside the pid and name, so a shared helper's callers
+    // can't remove each other's directory mid-run.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "gh-paced-replay-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

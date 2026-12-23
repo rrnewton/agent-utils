@@ -17,8 +17,13 @@
 # segments and their percent escapes are cleaned, although an empty
 # segment in this file stays a typo worth refusing. /{id} is allowed only as
 # the final segment of a PUT or DELETE on a .../rulesets path. fields=
-# restricts the request body to the named fields (fail closed when the
-# body cannot be inspected).
+# restricts every field that endpoint reading sends, its parameters
+# included, to the named fields (fail closed when the body cannot be
+# inspected). A parameter counts wherever the endpoint carries it, in a
+# query, a fragment or a matrix suffix, so an innocent ?per_page=100
+# refuses beside a restricted entry unless the entry names per_page too.
+# The parameters answer per endpoint, though, so a query on an ordinary
+# endpoint beside the admitted one doesn't sink the entry.
 
 PATCH repos/OWNER/REPO fields=default_branch,allow_merge_commit
 POST repos/OWNER/REPO/rulesets

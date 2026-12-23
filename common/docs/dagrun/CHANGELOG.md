@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.0] - 2026-12-23
+
+### Changed
+
+- Breaking, as a minor below 1.0: dagrun's copy of the shared Python resolver scans any readable real gh that isn't a plausible ELF binary, and its artifacts backend judges the command again at the spawn. Deleting the shebang from a wrapper proving another account walked past the `#!` scan in 0.29.0, although a spawn retries a file with no exec format through a shell once gh-paced gets it, so only a plausible ELF header skips the scan now — magic alone doesn't earn it — and a read that fails counts as wrapper-shaped, the first read included. A non-ELF binary that merely carries the word can be skipped for that reach, while a copy of the pacer, a symlink alias and a name built from strings don't name it. Construction alone wasn't the guard beside that, since a command's `argv` is a list a caller can clear afterwards, so each spawn judges the command before gh's own arguments join the line. The Rust edition's code didn't change in this round, and its version moves to keep the editions agreeing; its sync tests stopped asserting path strings and plant an executable decoy under the spelling each backend could run instead, requiring the decoy's marker to stay absent or reading the record the real process wrote, a non-UTF-8 entry's replacement character and a non-executable first candidate included. The backend still degrades on a resolver error, so dagrun's run exit doesn't move, Python's `git:` backend still spawns bare `git`, and dagrun outside sync still spawns bare names (#3381 gh-identity).
+
 ## [0.29.0] - 2026-12-23
 
 ### Changed
@@ -15,7 +21,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Changed
 
-- Breaking, as a minor below 1.0: dagrun's copy of the shared resolver makes the same two judgments gh-paced already made, which is the only dagrun code this round changes. A trailing colon goes only when it's an empty port, so `x.example:8443:` is invalid on the configured Python resolver route rather than coming back unnormalized — Rust dagrun reads no host, and the override and no-account routes don't either — and a configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it refuses by name instead of being skipped for another file. The backend degrades on that resolver error as it does on the others, so dagrun's run exit doesn't move. The Rust edition still doesn't resolve, and its version moves only to keep the editions agreeing (#3381 gh-identity).
+- Breaking, as a minor below 1.0: dagrun's copy of the shared resolver makes the same two judgments the other resolver copies make, which is the only dagrun code this round changes. Only the host rule is one gh-paced already made, whatever this entry first said: gh-paced itself compared canonical paths and didn't scan the real gh until its 0.7.0, so the hardlink judgment below wasn't its to copy. A trailing colon goes only when it's an empty port, so `x.example:8443:` is invalid on the configured Python resolver route rather than coming back unnormalized — Rust dagrun reads no host, and the override and no-account routes don't either — and a configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it refuses by name instead of being skipped for another file. The backend degrades on that resolver error as it does on the others, so dagrun's run exit doesn't move. The Rust edition still doesn't resolve, and its version moves only to keep the editions agreeing (#3381 gh-identity).
 
 ## [0.27.0] - 2026-12-23
 

@@ -118,11 +118,9 @@ const TOKEN_VARIABLES: [&str; 4] = [
 /// the canonical first executable in a nonempty entry, and a name no
 /// nonempty entry holds refuses, because handing it to a spawn would
 /// let an empty entry run the working directory's file — this planner
-/// ran `./gh` and `./git` that way while the Python resolver beside it
-/// refused to return a bare name at all.
+/// ran `./gh` and `./git` that way.
 ///
-/// The answer is an OS string, as it is in Python and in the Rust
-/// wrkviz mirror. `to_string_lossy()` used to turn a program under a
+/// The answer is an OS string. `to_string_lossy()` used to turn a program under a
 /// non-UTF-8 directory into its replacement-character decoy, which is
 /// a different file or no file at all. Resolution happens in this
 /// process, so a relative entry counts from this process's directory
@@ -288,8 +286,8 @@ impl GitHubHost {
     /// This is the one place that knows a call carries the wrapper, so
     /// it's where the gh or git behind it resolves: a wrapper handed a
     /// bare name would search PATH again on its own and find the working
-    /// directory's file. It resolves with no wrapper too, as the Python
-    /// edition's `_net` does, which leaves `spawn` one job. The wrapper's
+    /// directory's file. It resolves with no wrapper too, which leaves
+    /// `spawn` one job. The wrapper's
     /// own arguments aren't programs and aren't touched, however
     /// program-shaped they look.
     fn net(&self, command: Vec<OsString>) -> Result<Vec<OsString>, String> {

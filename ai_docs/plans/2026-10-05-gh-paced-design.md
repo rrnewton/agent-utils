@@ -132,11 +132,14 @@ spawns and Rust dagrun outside sync mean the empty-entry claim still isn't
 tree-wide. The real gh meets one judgment in gh-paced itself, since `gh-team`
 and the printed wrappers exec it with `--real-gh` and a direct caller arrives
 there too; the scripts needed no second copy, and a fake that merely mentions
-gh-paced in a comment now refuses as the real gh. A typed field file's content
-answers like the inline spelling, JSON keeps every duplicate key for the
-credential check, the content guard, admin fields and query extraction alike,
-and credential keys, non-JSON bodies and the environment sweep all answer by
-component meaning rather than by the prefixes a review walked past. The host
+gh-paced in a comment now refuses as the real gh. That round scanned only a readable
+`#!` script, though, which the next review walked past by deleting the shebang. A
+typed field file's content answers like the inline spelling, JSON keeps every
+duplicate key for the credential check, the content guard, admin fields and query
+extraction alike, and credential keys, non-JSON bodies and the environment sweep
+moved away from the prefixes a review had walked past, without reaching a
+construction yet: the key grammar and the sweep were still enumerations, and
+whitespace still meant prose. The host
 claim got its scope at the same time, because `x.example:8443:` is invalid
 wherever a route reads a host — the configured resolver routes, gh-paced and
 the wrappers — while the Rust planner, Rust dagrun, the override and no-account
@@ -145,11 +148,54 @@ fetches don't read one, although the ambient variables still travel. Two breaks
 the earlier round made without saying so are named where they happened: a
 relative `PATH` entry in both planners started counting from the process's
 directory rather than `--git-dir`, and `browse -bL0` and `status -eL0/x`
-refused once every read met the one limit reader. The identity rounds were checked
+refused once every read met the one limit reader. The review of that round found the
+plumbing in the right places and its own headline untrue, because the neighbouring
+spelling often didn't answer like the one beside it. A comma in an ordinary GraphQL
+document truncated the query reader, a quoted or spaced key emptied the credential
+fallback, and `-h` — the documented shorthand for the homepage flag that delta said it
+fixed — wasn't read as a target at all. The current shape therefore changes the
+readers rather than lengthening their lists. One shared reader finds the key before a
+separator for the credential scan, the override scan and the scrubber, taking spaces,
+tabs and quotes off first. Bytes that start like JSON and don't parse refuse as
+uninspectable in the credential check and the content guard alike, since depth, NDJSON,
+trailing text, a mark, invalid UTF-8 and `1e999` had all read as clean text beside the
+token or the escaped string they carried; `{owner}/{repo}` stays prose and a long
+integer runs. What stands in a field value decides the reading, so each line answers for
+the assignment it opens with, XML counts however it's printed, and a GraphQL document
+reads as code with its aliases, variable uses, comments and body sentences intact. The
+prose exemption covers sentences alone, which leaves an unquoted passphrase of plain
+words and a secret in a comment as stated limits, and a Markdown code block's `TOKEN=…`
+refuses. The key grammar spells out only the benign side: a `key`, `code`, `phrase` or
+`seed` with any modifier that isn't known-benign fails closed, the short words carry
+ordinary glue, exact metadata such as `secret_name` runs, and `promo_code`, `token_type`
+and a public `deploy_key` are prices, while a wholly new credential stem isn't caught by
+its name. The environment sweep takes each named interpreter family whole beside code-path,
+startup-hook and preload shapes, so `PYTHONPATH` and a harmless `PYTHONIOENCODING` go
+together and `CROSSLINE_DIR` survives, and a GitHub word anywhere in any run beside a
+credential goes in any case. Only a plausible ELF header skips the real-gh scan now, magic
+alone included in what gets scanned, a read that fails counts, a fixed location has to be
+executable by this user, and a copy of the pacer, a symlink alias and a string-built name
+stay named limits. The homepage shorthand answers to its long name on both repo commands, a
+bare single-label target counts where the place says a target belongs, and
+`--cert-identity` gets a credential check without a host judgment. Python's planner wraps
+every spawn failure into the error enrichment already catches, which makes a degradation
+claim true that the previous release shipped false, an explicitly empty `--gh-cmd` refuses
+at the first call in both editions, and every Python transport judges its command again at
+the spawn. The endpoint's two readings and the priced scan's per-command inventory are
+below, since they belong to classification rather than identity. The identity rounds were checked
 hermetically, against recorder fakes with synthetic values and no gh on
 `PATH`; no real gh, credential store or network stood behind them, so what
 only the real CLI could confirm stays named as unconfirmed rather than
-leaned on. An omission can still cost identity protection for a command's own
+leaned on. The process tests plant an executable decoy under the exact spelling
+each seam could run — `./gh`, `./git`, `./rev-parse`, `./api`, a non-UTF-8 entry's
+replacement character, a cleared transport command — each case either requiring the
+decoy's marker to stay absent or reading a record a process that wasn't the decoy
+wrote, rather than re-deriving a path string from the resolver's own return value. A gate compares the resolver
+copies byte for byte, since four copies drifting would be the next round's finding. Two
+process facts the suite establishes directly are worth keeping here: a Rust spawn retries
+a file with no exec format through `/bin/sh`, tested on the same bytes a refusal is
+tested on, and a gh that deletes a copy of itself after the list leaves a plan that
+finishes with that pull request held. An omission can still cost identity protection for a command's own
 URL, which the guide now says plainly; a WRITE charge doesn't cover it. Identity is never discovered
 from GitHub. The sanctioned account for this repository is the owner's own,
 `rrnewton`; the suspended bot stays unnamed, here as everywhere else. gh-paced runs the
@@ -197,14 +243,30 @@ anything. The endpoint's own query string joined those readings in the following
 round, since collecting GraphQL documents from fields and inputs alone priced
 `graphql?query=mutation{x}` beside a benign field as a read, and an admin
 entry's `fields=` ignored `repos/o/r?private=true` beside an allowed
-`default_branch`. One parameter reader serves both questions — decoded to a fixed
-point before anything splits, `&`, `;`, `,`, `?` and `#` all separating, a
-fragment counted — and the query answers per reading, because readings are
-alternatives for one call. A query in the URL alone is a READ, an innocent
-`?per_page=100` beside a restricted entry refuses unless the entry names it, a
-method override refuses as a spelling in a header, a field, a query or a body
-file, `--preview` and `-p` have to name a plain preview or a comma list of them,
-and the collaborator exemption names exactly one segment. Whether GitHub honours
+`default_branch`. That round used one parameter reader for both questions, decoding
+to a fixed point before anything split, and its review showed why one reading can't do
+both jobs. Commas are insignificant in GraphQL, so splitting on one truncated an
+ordinary document at its mutation, while anchoring on a query mark returned nothing for
+a matrix suffix that the canonical segments beside it already read as the endpoint. An
+endpoint therefore gets two readings, and neither may replace the other. The standard
+one splits the raw query and fragment on `&` alone and decodes each key and value on its
+own, which is the reading a document needs. The decoded superset reads every `key=value`
+anywhere on the whole endpoint, valueless names beside them, which is what hidden
+parameters need; its documents stand twice, cut at the next separator and as everything
+behind the `=`, since nobody knows which separator a front end would have stopped at.
+Admin parameters answer per endpoint, because readings are alternatives for one call,
+while GraphQL documents pool deliberately, since a body can't be assigned to a reading —
+the design and guide said per reading for both, which was never what the code did. The
+superset's prices are stated where callers meet them: the word `mutation` in the variables
+behind a benign URL query prices a write, an innocent `?per_page=100` beside a restricted
+entry refuses unless the entry names it, and a `=` inside a branch name is a field there,
+although an unrestricted entry still admits it. A query in the URL alone is a READ, a
+method override refuses as a spelling in a header, a field, any endpoint parameter or a
+body file, XML and TOML included, and the collaborator exemption names exactly one
+segment. A preview name is judged by what a preview is rather than by a list of headers
+somebody tried: at most 32 characters, a lowercase letter first, single hyphens, one space
+behind a comma and no long hex or unbroken run, so `Inertia`, a control character that
+trimming used to hide, and a token standing where a name belongs all refuse. Whether GitHub honours
 a URL document beside a field, an override, or a preview turned into an `Accept`
 header is inference in each case; nobody here has confirmed any of it against a
 real gh, and the wrapper doesn't lean on a front end rejecting the shape. An
@@ -217,11 +279,17 @@ beside a valid one too, and a missing watch interval answers the same way,
 because charging one token leaned on gh rejecting a shape nobody had confirmed
 on every list. The largest limit gh can read prices at that cost instead and
 admission answers 75, which is the exit the code always gave a huge parseable
-limit, whatever the guide once promised. Inside a shorthand group the scan uses
-the guard's arity tables now, so `-lLTS`, `-aLinus`, `-bLTS`, `browse -bL0`,
-`status -eL0/x` and `codespace ports -cL0` run again, while bundled booleans
-still price, an unknown letter doesn't stop the scan, and a separate value that
-looks like the flag keeps the superset. Every priced flag counts — each method, `--input`, limit and interval —
+limit, whatever the guide once promised. Inside a shorthand group only a letter this
+priced command is known to give a value may stop the scan, so `-lLTS`, `-aLinus`, `-bLTS`,
+`browse -bL0`, `browse -cL0`, `status -eL0/x` and `codespace ports -cL0` run, while
+`pr list -bL100000` prices its limit because `pr list` has no `-b`. Asking the general
+arity table had been wrong in both directions at once, since browse's optional `-c` wasn't
+in it and a letter known elsewhere stopped a scan it had no business stopping. The table
+now answers two questions from one set of facts, because the readers fail closed in
+opposite directions: the body scan still reads a `-b` on a read as a body, and the target
+parser still lets it take its token. Omitting a priced letter can overprice an attached
+value holding an `L`, which is the refusal a caller can see, while bundled booleans still
+price and a separate value that looks like the flag keeps the superset. Every priced flag counts — each method, `--input`, limit and interval —
 and pagination or a watch is on when any occurrence is on. That's honest about
 scripts rather than convenient for them: `--paginate --paginate=false` costs
 10, so a wrapper that means to override its caller drops the caller's flag,

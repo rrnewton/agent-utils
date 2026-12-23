@@ -365,7 +365,10 @@ def _build_host(ns: argparse.Namespace) -> tuple[VcsHost, str, str]:
         git_dir=ns.git_dir if isinstance(ns.git_dir, str) else ".",
         remote=ns.remote if isinstance(ns.remote, str) else "origin",
         net_wrapper=wrapper,
-        gh_cmd=ns.gh_cmd if isinstance(ns.gh_cmd, str) and ns.gh_cmd else None,
+        # An explicitly empty --gh-cmd stays empty, so the host refuses it
+        # at the first call the way the Rust edition does. Folding it to
+        # None silently turned the flag into the resolver's command.
+        gh_cmd=ns.gh_cmd if isinstance(ns.gh_cmd, str) else None,
     )
     repo = ns.repo if isinstance(ns.repo, str) else DEFAULT_REPO
     base = ns.base if isinstance(ns.base, str) else DEFAULT_BASE

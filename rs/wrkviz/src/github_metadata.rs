@@ -750,40 +750,135 @@ fn built_gh_paced(root: &Path) -> Option<PathBuf> {
     candidates.iter().find_map(|path| canonical(path))
 }
 
-/// True for a readable script that names gh-paced anywhere, comments included.
+/// Whether *head* is the header of an ELF executable or shared
+/// object the kernel could load, program headers inside a file of
+/// *len* bytes included. Magic alone isn't enough: a file opening
+/// with the four ELF bytes and a newline is a shell script to the
+/// `ENOEXEC` fallback, which ran it in a probe, so only a header
+/// whose class, encoding, type and program-header table all agree
+/// earns the skip. Anything this reading can't vouch for gets
+/// scanned, which costs a read and never a wrong answer.
+fn plausible_elf(head: &[u8], len: u64) -> bool {
+    if head.len() < 52 || head[..4] != *b"\x7fELF" {
+        return false;
+    }
+    let (class, data) = (head[4], head[5]);
+    if !matches!(class, 1 | 2) || !matches!(data, 1 | 2) || head[6] != 1 {
+        return false;
+    }
+    let u16_at = |at: usize| {
+        let bytes: [u8; 2] = head[at..at + 2].try_into().unwrap();
+        if data == 1 {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    };
+    let u32_at = |at: usize| {
+        let bytes: [u8; 4] = head[at..at + 4].try_into().unwrap();
+        if data == 1 {
+            u32::from_le_bytes(bytes)
+        } else {
+            u32::from_be_bytes(bytes)
+        }
+    };
+    if !matches!(u16_at(16), 2 | 3) || u16_at(18) == 0 || u32_at(20) != 1 {
+        return false;
+    }
+    let (ehsize, phentsize, phnum, phoff, entry, want_ehsize, want_phentsize) = if class == 2 {
+        if head.len() < 64 {
+            return false;
+        }
+        let u64_at = |at: usize| {
+            let bytes: [u8; 8] = head[at..at + 8].try_into().unwrap();
+            if data == 1 {
+                u64::from_le_bytes(bytes)
+            } else {
+                u64::from_be_bytes(bytes)
+            }
+        };
+        (
+            u16_at(52),
+            u16_at(54),
+            u16_at(56),
+            u64_at(32),
+            u64_at(24),
+            64,
+            56,
+        )
+    } else {
+        (
+            u16_at(40),
+            u16_at(42),
+            u16_at(44),
+            u64::from(u32_at(28)),
+            u64::from(u32_at(24)),
+            52,
+            32,
+        )
+    };
+    ehsize == want_ehsize
+        && phentsize == want_phentsize
+        && phnum != 0
+        && phnum != 0xffff
+        && phoff != 0
+        && entry != 0
+        && phoff
+            .checked_add(u64::from(phnum) * u64::from(phentsize))
+            .is_some_and(|end| end <= len)
+}
+
+/// Whether a readable file names gh-paced anywhere, comments
+/// included. This broad check answers only "don't wrap this again"
+/// when the resolver chooses the real gh; trusting a script to
+/// answer alone is the strict question, and [`declared_wrapper`]
+/// asks it, shebang included.
 ///
-/// This broad check answers only "don't wrap this again" when the resolver
-/// chooses the real gh. Skipping a script whose whole body is a comment
-/// costs a candidate, while wrapping an unmarked custom wrapper proves one
-/// account outside and lets the inner wrapper drop those tokens and prove
-/// whatever account it hard-codes. Trusting a script to answer alone is
-/// the strict question, and [`declared_wrapper`] asks it. A file nobody
-/// can read proves neither thing: execute-only is how a real binary can
-/// stand, while a script in that state can't even be run by its interpreter.
-///
-/// The scan streams the whole readable script, keeping enough overlap that
-/// a mention straddling a chunk boundary still counts: a wrapper with
-/// 70,000 bytes of comment before its hardcoded account used to become
-/// `--real-gh` when only the first 64 KiB were read. A read that fails
-/// partway skips the candidate too, because the unread rest could name
-/// anything.
+/// Wrapping an unmarked custom wrapper proves one account outside
+/// and lets the inner wrapper drop those tokens and prove whatever
+/// account it hard-codes, so the scan streams the whole file with
+/// enough overlap that a mention straddling a chunk boundary still
+/// counts, and a read that fails counts too — the first one
+/// included — since the unread rest could name anything;
+/// `Interrupted` retries, because a signal isn't a failure to read.
+/// Only a plausible ELF header ([`plausible_elf`]) skips the scan,
+/// since reading a large real binary on every call would be the
+/// price otherwise, and a copy of the pacer binary stays the stated
+/// limit it always was. Everything else is scanned, because the
+/// kernel isn't the only reader: a spawn retries an `ENOEXEC` file
+/// through `/bin/sh`, so deleting the shebang, or opening with a
+/// BOM, a blank line, a space, bare ELF magic, or another format's
+/// magic, still leaves a script the shell runs. Scanning a non-ELF
+/// binary can therefore refuse one that merely carries the word,
+/// and that's the safe direction on a Linux host, where such a file
+/// reaches a shell or a `binfmt_misc` handler rather than loading.
+/// A file nobody can open proves neither thing: execute-only is how
+/// a real binary can stand, while a script in that state can't be
+/// read by its interpreter or by the shell fallback. The cost is
+/// plain, and it lands on tests first: a fake or a shim that merely
+/// mentions gh-paced in a comment is skipped as the real gh, so
+/// the fakes in this tree don't.
 fn might_wrap_gh_paced(path: &Path) -> bool {
     let Ok(mut file) = std::fs::File::open(path) else {
         return false;
     };
-    let mut tail = vec![0u8; 2];
-    match file.read_exact(&mut tail) {
-        Ok(()) if tail == b"#!" => {}
-        Ok(()) => return false,
-        // A file shorter than a shebang names nothing; any other failure
-        // after a successful open leaves the rest unread.
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => return false,
-        Err(_) => return true,
+    let len = file.metadata().map(|found| found.len()).unwrap_or(0);
+    let mut tail: Vec<u8> = Vec::new();
+    while tail.len() < 64 {
+        let mut chunk = [0u8; 64];
+        match file.read(&mut chunk[..64 - tail.len()]) {
+            Ok(0) => break,
+            Ok(read) => tail.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
+    if plausible_elf(&tail, len) {
+        return false;
     }
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
         let read = match file.read(&mut chunk) {
-            Ok(0) => return false,
             Ok(read) => read,
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return true,
@@ -792,6 +887,9 @@ fn might_wrap_gh_paced(path: &Path) -> bool {
         data.extend_from_slice(&chunk[..read]);
         if data.windows(8).any(|window| window == b"gh-paced") {
             return true;
+        }
+        if read == 0 {
+            return false;
         }
         tail = data.split_off(data.len().saturating_sub(7));
     }
@@ -1126,7 +1224,7 @@ fn real_gh(
         if let Some(judged) = canonical(Path::new(&configured)) {
             if same_file(&judged, paced) || might_wrap_gh_paced(&judged) {
                 return Err(
-                    "GH_PACED_REAL_GH names gh-paced itself or a script that might \
+                    "GH_PACED_REAL_GH names gh-paced itself or a file that might \
                      wrap it (a hardlink counts, since identity is device and inode), \
                      and pacing a wrapper again proves one account outside while the \
                      inner one proves another; point it at the real GitHub CLI or \
@@ -1739,26 +1837,55 @@ mod identity_tests {
     use std::ffi::{OsStr, OsString};
     use std::path::{Path, PathBuf};
 
-    fn program(path: &Path, body: &str) -> PathBuf {
+    /// Write an executable from a child process, never from this one: a
+    /// sibling test thread can fork while this process holds a fake
+    /// open for writing, and that child keeps the descriptor until it
+    /// execs, so a spawn this module makes itself — a transport's,
+    /// which no test retry can reach — fails with "Text file busy".
+    fn bytes(path: &Path, data: &[u8]) -> PathBuf {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
         #[cfg(unix)]
         {
+            use std::io::Write as _;
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(data).unwrap();
+            assert!(child.wait().unwrap().success(), "writing {path:?}");
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        #[cfg(not(unix))]
+        std::fs::write(path, data).unwrap();
         path.to_path_buf()
     }
 
+    fn program(path: &Path, body: &str) -> PathBuf {
+        bytes(path, format!("#!/bin/sh\n{body}").as_bytes())
+    }
+
     fn script(path: &Path, text: &str) -> PathBuf {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        path.to_path_buf()
+        bytes(path, text.as_bytes())
+    }
+
+    /// A plausible ELF64 header, its program header inside the file.
+    /// Identical in Python, where the same shape earns the skip.
+    fn elf_file() -> Vec<u8> {
+        let mut text = vec![0u8; 64 + 56];
+        text[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        text[16..18].copy_from_slice(&3u16.to_le_bytes());
+        text[18..20].copy_from_slice(&62u16.to_le_bytes());
+        text[20..24].copy_from_slice(&1u32.to_le_bytes());
+        text[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        text[32..40].copy_from_slice(&64u64.to_le_bytes());
+        text[52..54].copy_from_slice(&64u16.to_le_bytes());
+        text[54..56].copy_from_slice(&56u16.to_le_bytes());
+        text[56..58].copy_from_slice(&1u16.to_le_bytes());
+        text.extend_from_slice(b"gh-paced");
+        text
     }
 
     /// A fake recording the argv and identity environment it was spawned with.
@@ -2222,17 +2349,10 @@ mod identity_tests {
         }
         let temp = crate::summarize_core::TempDir::new("wrkviz-gh-detect-").unwrap();
         // A binary, however many marker bytes it carries.
-        std::fs::create_dir_all(temp.path.join("bin")).unwrap();
-        std::fs::write(
-            temp.path.join("bin/gh"),
-            b"\x7fELF\x02\x01\x01\x00# gh-paced-wrapper/v1 gh-paced",
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            temp.path.join("bin/gh"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        bytes(
+            &temp.path.join("bin/gh"),
+            &[elf_file().as_slice(), &b" # gh-paced-wrapper/v1"[..]].concat(),
+        );
         assert!(resolve(
             None,
             &temp.path.join("bin").display().to_string(),
@@ -2587,15 +2707,19 @@ mod identity_tests {
         let paced = program(&temp.path.join("paced/gh-paced"), "");
         let real = program(&temp.path.join("real/gh"), "echo active\n");
         let real_os = std::fs::canonicalize(&real).unwrap().into_os_string();
-        for (index, at) in [70000usize, 65533, 131065].iter().enumerate() {
+        // A mention far in, and mentions straddling a chunk boundary
+        // itself: a 64-byte head and then 64 KiB reads end at 65600
+        // and 131136, so a mention starting three bytes earlier is
+        // what an overlap-free scan would miss. The older cases padded
+        // by eye and straddled nothing. Identical in Python.
+        for (index, at) in [70000usize, 65600, 131136].iter().enumerate() {
             let directory = temp.path.join(format!("wrap{index}"));
-            script(
-                &directory.join("gh"),
-                &format!(
-                    "#!/bin/bash\n#{}\nexec /opt/gh-paced --account hardcoded\n",
-                    "x".repeat(*at)
-                ),
-            );
+            let start = if index == 0 { *at } else { at - 3 };
+            let mut text = b"#!/bin/bash\n#".to_vec();
+            text.resize(start - b"\nexec /opt/".len(), b'x');
+            text.extend_from_slice(b"\nexec /opt/gh-paced --account hardcoded\n");
+            assert_eq!(&text[start..start + 8], b"gh-paced");
+            bytes(&directory.join("gh"), &text);
             let command = resolve(
                 None,
                 &format!(
@@ -2667,6 +2791,79 @@ mod identity_tests {
             Some("example-user")
         )
         .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_the_shebang_doesnt_answer_as_the_real_gh() {
+        // A spawn retries an ENOEXEC file through /bin/sh, so none of
+        // these openings may answer as the real gh, on a PATH candidate
+        // or a configured one, while a plausible ELF carrying the word
+        // still answers. Identical in Python.
+        let temp = crate::summarize_core::TempDir::new("wrkviz-gh-openings-").unwrap();
+        let paced = program(&temp.path.join("paced/gh-paced"), "");
+        let real = program(&temp.path.join("real/gh"), "echo active\n");
+        let real_os = std::fs::canonicalize(&real).unwrap().into_os_string();
+        let body: &[u8] = b"exec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n";
+        for (name, opening) in [
+            ("shebangless", &b""[..]),
+            ("bom", &b"\xef\xbb\xbf#!/bin/bash\n"[..]),
+            ("blank-line", &b"\n#!/bin/bash\n"[..]),
+            ("space", &b" #!/bin/bash\n"[..]),
+            ("bare-elf", &b"\x7fELF\n"[..]),
+            ("pe", &b"MZ\n"[..]),
+            ("macho", &b"\xcf\xfa\xed\xfe\n"[..]),
+            ("zip", &b"PK\x03\x04\n"[..]),
+        ] {
+            let candidate = bytes(&temp.path.join(name).join("gh"), &[opening, body].concat());
+            let command = resolve(
+                None,
+                &format!(
+                    "{}:{}",
+                    candidate.parent().unwrap().display(),
+                    temp.path.join("real").display()
+                ),
+                Some(paced.clone()),
+                Some("example-user"),
+            )
+            .unwrap();
+            assert!(
+                command.argv.contains(&real_os),
+                "{name}: {:?}",
+                command.argv
+            );
+            let why = resolve_gh_from(
+                None,
+                OsStr::new(""),
+                Some(paced.clone()),
+                Some("example-user".into()),
+                None,
+                None,
+                Some(candidate.into_os_string()),
+            )
+            .unwrap_err();
+            assert!(why.contains("GH_PACED_REAL_GH"), "{name}: {why}");
+        }
+        let elf = bytes(&temp.path.join("elf/gh"), &elf_file());
+        let command = resolve(
+            None,
+            &format!(
+                "{}:{}",
+                temp.path.join("elf").display(),
+                temp.path.join("real").display()
+            ),
+            Some(paced),
+            Some("example-user"),
+        )
+        .unwrap();
+        assert_eq!(
+            command.argv[command.argv.len() - 3..],
+            [
+                OsString::from("--real-gh"),
+                std::fs::canonicalize(&elf).unwrap().into_os_string(),
+                OsString::from("--")
+            ]
+        );
     }
 
     #[cfg(unix)]

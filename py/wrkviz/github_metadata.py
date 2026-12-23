@@ -319,6 +319,12 @@ class GhApiTransport:
         path = _validate_api_url(url)
         try:
             command = self.gh if self.gh is not None else resolve_gh()
+            # The spawn seat asks again, before "api" joins the line:
+            # construction resolved the program, but argv is a list a
+            # caller can clear afterwards, and a cleared one ran a
+            # planted ./api. A bare rewrite resolves from a nonempty
+            # PATH entry or refuses, as the Rust transport's spawn does.
+            prefix = command.spawn_argv()
         except GhResolveError as error:
             raise GitHubMetadataError(str(error)) from error
         # The hostname stands in the line because this module only ever
@@ -326,7 +332,7 @@ class GhApiTransport:
         # strips it to a path here. Without the pin, a stray GH_HOST in the
         # environment would retarget that path at another host instead of
         # refusing, since the resolver hands the configured host to gh-paced.
-        argv = [*command.argv, "api", "--hostname", "github.com", "--include", "--method", "GET"]
+        argv = [*prefix, "api", "--hostname", "github.com", "--include", "--method", "GET"]
         for name, value in headers.items():
             if name.lower() in ("authorization", "cookie", "host"):
                 raise GitHubMetadataError(

@@ -720,6 +720,110 @@ evidence either way. Full validate and the farm haven't run and the host wasn't
 hot, so this says nothing yet about a hot host or about what only the real CLI
 could confirm.
 
+A CHANGES review of that round found the plumbing in the right places and the
+round's own headline untrue, because the neighbouring spelling often didn't
+answer like the one beside it. A comma in an ordinary GraphQL document
+truncated the query reader, a quoted or spaced key emptied the credential
+fallback, whitespace alone meant prose, bytes that didn't parse as JSON fell
+through as clean text, `PYTHONPATH` rode through an environment sweep that
+dropped `PYTHONSTARTUP`, deleting a shebang walked past the real-gh scan on
+every route, and `-h`, the documented shorthand for the homepage flag the
+delta said it fixed, wasn't read as a target at all. Python's planner didn't
+degrade when gh vanished after the list, either, although the changelog said
+it did. The paragraphs above therefore describe what those rounds meant to do
+in several places, and the corrections now sit inside the 0.6.0 and 0.7.0
+changelog entries that made the claims, root changelog included, rather than
+only in the newest one. This round changes the readers instead of lengthening
+their lists, and each construction states the price it charges beside the
+hole it closes.
+
+An endpoint gets two readings, because a document and a hidden parameter need
+different ones. The standard reading splits the raw query and fragment on `&`
+and decodes each key and value on its own, so an insignificant comma and an
+escaped separator inside a string don't truncate a document. The decoded
+superset reads every `key=value` anywhere on the whole endpoint, valueless
+names beside them, so a matrix suffix, a pipe, `%00` or a double escape can't
+hide a document, a field or an override from segments that already read that
+endpoint as `graphql` or `hooks`. Superset documents stand cut and whole, the
+word `mutation` in the variables behind a benign URL query is the price, admin
+parameters answer per endpoint while documents pool deliberately, and a branch
+name's `=` or an innocent `per_page` is a field to a restricted entry. The
+admin example says it restricts every field a reading sends now, since "body
+fields" was the claim a matrix suffix disproved. A preview name is a short
+hyphenated word rather than a list of headers somebody tried, so `Inertia`, a
+control character trimming used to hide and a token standing where a name
+belongs all refuse. Front-end acceptance of any of these shapes stays
+inference nobody here has confirmed.
+
+One shared reader finds the key before a separator for the credential scan,
+the override scan and the scrubber. JSON that starts like JSON and doesn't
+parse refuses as uninspectable in the credential check and the content guard
+alike, wherever the source stands, with the bytes answering for a float
+outside the finite range before the parser sees it, since feature unification
+from another crate shouldn't decide whether `1e999` parses. Clean contents
+refuse too, while `{owner}/{repo}` stays prose and a long integer runs. What
+stands in a field value decides the reading: assignment lines catch canonical
+YAML, TOML, INI and a Markdown code block's `TOKEN=…`, XML counts however
+it's printed, and GraphQL reads as code with its aliases, variable uses,
+comments and body sentences intact. The prose exemption covers sentences
+alone, so the guides no longer promise a token can't travel as data in any
+spelling — an unquoted passphrase of plain words and a secret in a comment
+travel, and a credential standing where data stands refuses. The key grammar
+spells out only the benign side, so unknown modifiers fail closed, `promo_code`
+and `token_type` are prices, exact `secret_name` and `session_count` run, a
+typed `false` or `null` and an empty `Authorization:` run, and a wholly new
+credential stem isn't caught by its name. Interpreter families go whole beside
+code-path, startup-hook and preload shapes, `PYTHONIOENCODING` with its family
+and `CROSSLINE_DIR` staying, and a GitHub word anywhere in any run beside a
+credential goes in any case. `-h` answers to `--homepage` on both repo
+commands, a bare single-label target counts where the place says a target
+belongs, and `--cert-identity` gets a credential check without a host judgment.
+
+Only a plausible ELF header skips the real-gh scan in gh-paced and every
+resolver copy, magic alone included in what gets scanned, because the suite
+establishes directly that a spawn retries a file with no exec format through
+`/bin/sh`. A read that fails counts, a fixed location has to be executable by
+this user, and a pacer copy, a symlink alias and a string-built name stay named
+limits beside the non-ELF binary the scan can refuse for carrying the word.
+Python's planner wraps every spawn failure into the error enrichment and
+retirement permissions already catch, which makes the degradation true only
+now; a missing gh at collection still exits 2, an empty `--gh-cmd` refuses at
+the first call in both editions rather than earlier in either, and every Python
+transport judges its command again at the spawn. Only a letter a priced command
+is known to give a value stops the limit scan, so `browse -cL0` runs and
+`pr list -bL100000` prices, while the body scan keeps the broader question on
+purpose. The process tests plant an executable decoy under the exact spelling
+each seam could run and read a marker or a record back, rather than re-deriving
+a path from the resolver's return value, and executables are written by a child
+process now, since a sibling thread's fork inheriting a write descriptor was the
+`Text file busy` race the previous round noted.
+
+This round takes gh-paced 0.8.0, wrkviz 0.7.0, dagrun 0.30.0 and the planner
+0.7.0, each its own breaking minor, with every version copy moved: manifests,
+`__init__` versions, a `Cargo.lock` regenerated offline from the manifests, the
+planner's version and guide test pins, and the dependency snippets in the
+fragments and their rendered guides. Dagrun's Rust code didn't change apart from
+its tests.
+
+Verification is hermetic and focused, against recorder fakes with synthetic
+values, under `env -i` with no gh on `PATH`, no gh configuration or credentials,
+and no network. The Python count names its scope exactly: eight files —
+`test_gh_resolve.py`, `test_githubhost_rollup.py`, `test_gh_resolve_copies.py`,
+`test_planner_cli.py`, `test_planner_priority.py`,
+`test_timeline_github_metadata.py`, `test_timeline_github_enrich.py` and
+`test_sync.py` — ran under a hostile ambient account and passed 222 tests, which
+isn't the Python suite. On the Rust side, `cargo test -p gh-paced --tests`
+passed 217 library, 128 cli, 9 conformance, 11 gh-team and 32 replay tests, and
+`cargo test -p dagrun --lib sync::` passed its 6 sync tests; clippy with
+warnings refused, the format check and the gh-paced doctests were clean in that
+run. The combined `cargo test --locked --offline -p gh-paced -p
+pr-landing-planner -p wrkviz --lib` run passed 217 gh-paced, 70 planner and 48
+wrkviz library tests, which matters beside the gh-paced-only run because
+wrkviz turns on serde's arbitrary precision and a number shouldn't answer two
+ways.
+Full validate and the farm haven't run and the host wasn't hot, so this says
+nothing yet about a hot host or about what only the real CLI could confirm.
+
 ## Terms
 
 - **Configured identity**: an account named outright, with the GitHub host its

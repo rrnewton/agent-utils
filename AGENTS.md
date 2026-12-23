@@ -63,15 +63,21 @@ explicit `$AGENT_UTILS_GH`, the no-account route, Python's `--gh-cmd` and
 explicit wrkviz transport and the planners' git fetches don't interpret one,
 although the ambient variables still travel to whatever they run. Gh-paced also
 judges the real gh itself on every route, since the wrappers hand it the file
-with `--real-gh`, so a hardlink to the pacer or a script that might wrap it —
-a comment naming gh-paced is enough — refuses at 78 on a direct or `gh-team`
-route too. `gh-team` proves
+with `--real-gh`, so a hardlink to the pacer or a readable file that isn't a
+plausible ELF binary and might wrap it — a comment naming gh-paced is enough, and
+a missing shebang doesn't help, since a spawn retries such a file through a shell —
+refuses at 78 on a direct or `gh-team` route too. That scan reads a name rather than
+an intention, though: a copy of the pacer, a symlink alias and a name built from
+strings don't name it, and anyone who can configure the real gh can configure
+anything. `gh-team` proves
 and paces every non-local call that reaches it, extensions calling back through
 `GH_PATH` included where gh honours a pre-set value; local calls need no login,
 so `--version` and help still answer on a machine where nothing is signed in,
 with the caller's token variables dropped all the same, although a credential
 request still gets judged whole, so storing a password through git can't run
-there and neither can sending a token as data. A tool an agent invokes
+there, and neither can a credential standing where data stands — a field, a file,
+a config line, a GraphQL argument — although a sentence stays a sentence, so prose
+carries whatever somebody typed into it. A tool an agent invokes
 can still get there another way, though. Rust dagrun's sync backends and the
 Rust planner's default resolve each bare program they spawn to the canonical
 first executable in a nonempty `PATH` entry or refuse by name, reading no

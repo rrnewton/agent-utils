@@ -766,3 +766,108 @@ def test_priority_and_the_version_stamp_spawn_no_bare_name(
     assert source.priority(3, []) == source._default
     assert "nonempty PATH" in (source.last_error or "")
     assert not stray.exists()
+
+
+def test_a_gh_deleted_after_the_list_degrades_enrichment(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The command resolves once and the host caches it, so a fake that
+    # lists one pull request and then deletes itself used to raise a
+    # bare FileNotFoundError enrichment never caught: a plan Rust
+    # finished with the pull request held exited 2. Every spawn comes
+    # through _run, and _run answers a spawn failure as the host
+    # command error both degradations already catch.
+    fake = tmp_path / "gh"
+    fake.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "print(json.dumps([{'number': 1, 'headRefName': 'a', 'baseRefName': 'main'}]))\n"
+        "os.unlink(sys.argv[0])\n"
+    )
+    fake.chmod(0o755)
+    host = GitHubHost(git_dir=str(tmp_path), gh_cmd=str(fake))
+    prs = host.list_open_prs("owner/repo", "main")
+    assert [p.number for p in prs] == [1]
+    assert prs[0].review_evidence_unavailable
+    assert prs[0].checks == ()
+    assert "#1" in capsys.readouterr().err
+    # The retirement seat meets the same error type, not an OSError.
+    with pytest.raises(HostCommandError, match="could not run"):
+        host._retirement_permission("owner/repo", "someone")
+    # The rest of the spawn class: a file nobody can execute, a file
+    # with no exec format Python will take, and a working directory
+    # that went away.
+    plain = tmp_path / "plain"
+    plain.write_text("exit 0\n")
+    plain.chmod(0o644)
+    shebangless = tmp_path / "shebangless"
+    shebangless.write_text("exit 0\n")
+    shebangless.chmod(0o755)
+    for cmd, cwd in (
+        ([str(plain)], None),
+        ([str(shebangless)], None),
+        ([str(tmp_path / "missing")], None),
+        ([sys.executable, "-c", "pass"], str(tmp_path / "gone")),
+    ):
+        with pytest.raises(HostCommandError, match="could not run"):
+            githubhost._run(cmd, cwd=cwd)
+    with pytest.raises(HostCommandError, match="empty command"):
+        githubhost._run([], cwd=None)
+
+
+def test_an_explicitly_empty_gh_cmd_refuses_instead_of_resolving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The CLI folded a falsy --gh-cmd to None, so the same command
+    # line Rust refuses at 2 ran the resolver's recorder and exited
+    # 0. The recorder here is what makes the test mean something: the
+    # resolver would happily supply it.
+    from pr_landing_planner import cli
+
+    record = tmp_path / "record"
+    _recording_fake(tmp_path / "tools" / "gh", record, "gh", "print('[]')\n")
+    monkeypatch.setattr(
+        githubhost, "resolve_gh",
+        lambda: GhCommand([str((tmp_path / "tools" / "gh").resolve())]),
+    )
+    rc = cli.main([
+        "graph", "--repo", "owner/repo", "--base", "main",
+        "--git-dir", str(tmp_path), "--gh-cmd", "",
+    ])
+    assert rc == 2
+    assert "empty program" in capsys.readouterr().err
+    assert not record.exists(), "the resolver's gh ran for an empty flag"
+    # Timing matches Rust, which stores the string and resolves at
+    # the spawn: construction succeeds, and the first call refuses.
+    # The guide shouldn't claim an earlier refusal than that.
+    host = GitHubHost(git_dir=str(tmp_path), gh_cmd="")
+    with pytest.raises(HostCommandError, match="empty program"):
+        host._run_gh(["pr", "list"])
+    missing = GitHubHost(git_dir=str(tmp_path), gh_cmd="no-such-gh-anywhere")
+    monkeypatch.setenv("PATH", ":/nope")
+    with pytest.raises(HostCommandError, match="nonempty PATH"):
+        missing._run_gh(["pr", "list"])
+
+
+def test_a_cleared_cached_argv_cant_make_pr_the_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The transport's cleared-argv hole, in the planner's cache: argv
+    # is a list, so the spawn seat judges it again before gh's own
+    # arguments join the line.
+    stray = tmp_path / "stray"
+    _recording_fake(tmp_path / "pr", stray, "pr")
+    _recording_fake(tmp_path / "tools" / "gh", tmp_path / "record", "gh", "print('[]')\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f":{tmp_path / 'tools'}")
+    host = GitHubHost(git_dir=str(tmp_path), gh_cmd="gh")
+    assert host._run_gh(["pr", "list"]).stdout.strip() == "[]"
+    cached = host._gh()
+    cached.argv.clear()
+    with pytest.raises(HostCommandError, match="names no program"):
+        host._run_gh(["pr", "list"])
+    monkeypatch.setenv("PATH", ":/nope")
+    cached.argv[:] = ["pr"]
+    with pytest.raises(HostCommandError, match="nonempty PATH"):
+        host._run_gh(["pr", "list"])
+    assert not stray.exists()

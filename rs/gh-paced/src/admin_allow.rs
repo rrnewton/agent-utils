@@ -27,11 +27,16 @@
 //!   `*`, `?` and any `{...}` other than the single ruleset form below are malformed.
 //! * `/{id}` is allowed only as the final segment of a `PUT` or `DELETE` on a
 //!   `.../rulesets` path; it matches exactly one further non-empty segment.
-//! * `fields=a,b` (only as a third token) restricts the request body: every field the
-//!   call sends (`-f`/`-F`/`--raw-field`/`--field` keys and top-level `--input` JSON
-//!   keys) must be listed. A call whose body cannot be inspected is refused when the
-//!   entry restricts fields (fail closed). Several entries may name one method and path
-//!   with different fields, and any one of them may admit the call on its own; their
+//! * `fields=a,b` (only as a third token) restricts every field that endpoint reading
+//!   sends, not the body alone: `-f`/`-F`/`--raw-field`/`--field` keys, top-level
+//!   `--input` JSON keys, and the parameters the whole endpoint carries, in a query, a
+//!   fragment or a matrix suffix alike, must all be listed. An innocent `?per_page=100`
+//!   therefore refuses beside a restricted entry unless the entry names `per_page` too,
+//!   and a `=` inside a branch name counts as a field in the same way. The parameters
+//!   answer per endpoint rather than pooling across the line, so one reading's query
+//!   doesn't sink another's entry. A call whose body cannot be inspected is refused when
+//!   the entry restricts fields (fail closed). Several entries may name one method and
+//!   path with different fields, and any one of them may admit the call on its own; their
 //!   fields don't pool, so a call that needs two entries between them stays refused.
 //!
 //! A missing file means no entries (every admin call stays refused). A malformed,
@@ -374,15 +379,18 @@ pub fn extract_fields(a: &ApiArgs) -> FieldSet {
     extract_fields_for(a, None)
 }
 
-/// [`extract_fields`] for one endpoint reading, its query included.
+/// [`extract_fields`] for one endpoint reading, its parameters included.
 ///
 /// Gh moves fields into the URL for a read and beside `--input`, so a
-/// query parameter is a field in another spelling. Reading only the
-/// body let `repos/o/r?private=true` ride an entry that admitted
-/// `default_branch` alone. The query answers per endpoint rather
-/// than pooling across the line, because readings are alternatives
-/// for the one call gh makes and one endpoint's parameters shouldn't
-/// widen or sink another's.
+/// parameter is a field in another spelling. Reading only the body
+/// let `repos/o/r?private=true` ride an entry that admitted
+/// `default_branch` alone, and anchoring the reader on a query mark
+/// then let `hooks;private=true` do the same work, which is why the
+/// shared scan reads the whole decoded endpoint. It answers per
+/// endpoint rather than pooling across the line, because readings are
+/// alternatives for the one call gh makes and one endpoint's
+/// parameters shouldn't widen or sink another's; GraphQL documents
+/// pool deliberately, since a body can't be assigned to a reading.
 pub fn extract_fields_for(a: &ApiArgs, endpoint: Option<&str>) -> FieldSet {
     let mut fields: Vec<String> = Vec::new();
     for pair in a.raw_fields.iter().chain(a.typed_fields.iter()) {
@@ -911,5 +919,77 @@ mod tests {
             Some(vec!["default_branch".to_string()])
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `fields=` restricts the whole reading, so a parameter in a
+    /// matrix suffix, an innocent `per_page` and a `=` inside a branch
+    /// name all answer to it, each endpoint on its own.
+    #[test]
+    fn endpoint_parameters_are_fields_for_that_reading() {
+        let a = ApiArgs {
+            raw_fields: vec!["name=x".to_string()],
+            ..ApiArgs::default()
+        };
+        for endpoint in [
+            "repos/o/r/hooks;private=true",
+            "repos/o/r/hooks|private=true",
+            "repos/o/r/hooks%00private=true",
+            "repos/o/r/hooks;private",
+            "repos/o/r/hooks?nested[private]=true",
+        ] {
+            let fields = extract_fields_for(&a, Some(endpoint));
+            let known = fields.sorted_unique().unwrap();
+            assert!(
+                known.contains(&"private".to_string()),
+                "{endpoint:?}: {known:?}"
+            );
+            assert!(known.contains(&"name".to_string()), "{endpoint:?}");
+        }
+        // The cost the example names: a restricted entry has to list
+        // `per_page` before an innocent one runs beside it.
+        let es = entries("POST repos/o/r/hooks fields=name\n");
+        assert!(check(
+            &es,
+            None,
+            "POST",
+            "repos/o/r/hooks?per_page=100",
+            &extract_fields_for(&a, Some("repos/o/r/hooks?per_page=100")),
+        )
+        .is_err());
+        let es = entries("POST repos/o/r/hooks fields=name,per_page\n");
+        assert!(check(
+            &es,
+            None,
+            "POST",
+            "repos/o/r/hooks?per_page=100",
+            &extract_fields_for(&a, Some("repos/o/r/hooks?per_page=100")),
+        )
+        .is_ok());
+        // Per reading: the ordinary endpoint's parameters aren't in
+        // the admitted one's field set at all.
+        assert_eq!(
+            extract_fields_for(&a, Some("repos/o/r/hooks")).sorted_unique(),
+            Some(vec!["name".to_string()])
+        );
+        // A `=` inside a branch name is a field to the superset scan,
+        // which is the price of not knowing which suffixes a front end
+        // honours; an unrestricted entry still admits the call.
+        let fields = extract_fields_for(&a, Some("repos/o/r/branches/feat=x/protection"));
+        assert!(
+            fields
+                .sorted_unique()
+                .unwrap()
+                .contains(&"feat".to_string()),
+            "{fields:?}"
+        );
+        let es = entries("PUT repos/o/r/branches/feat=x/protection\n");
+        assert!(check(
+            &es,
+            None,
+            "PUT",
+            "repos/o/r/branches/feat=x/protection",
+            &fields,
+        )
+        .is_ok());
     }
 }

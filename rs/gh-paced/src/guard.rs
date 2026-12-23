@@ -3,9 +3,11 @@
 //! GitHub issue, comment and pull-request text is for short human-readable notes. This guard
 //! refuses a write whose body sources (inline flags, body files, `gh api` fields, `--input`
 //! request files, and stdin) total more than `max_body_bytes`, or contain a base64-looking run
-//! longer than `max_base64_run` characters. It also refuses write forms whose body gh composes
-//! itself after the guard has run (an editor, a template, `--fill`, an interactive prompt),
-//! because their content cannot be inspected. `GH_PACED_ALLOW_LARGE_BODY=1` skips it.
+//! longer than `max_base64_run` characters, the decoded strings of a JSON-shaped source
+//! included; one that starts like JSON and doesn't parse refuses as uninspectable. It also
+//! refuses write forms whose body gh composes itself after the guard has run (an editor, a
+//! template, `--fill`, an interactive prompt), because their content cannot be inspected.
+//! `GH_PACED_ALLOW_LARGE_BODY=1` skips it.
 
 use crate::classify::{normalize_endpoint, Classification};
 use crate::config::Config;
@@ -1504,8 +1506,9 @@ fn scoped_repo_flags(command: &str) -> &'static [&'static str] {
 /// here at all, so a local `config set git_protocol ssh --host
 /// tenant.example` wrote another host's configuration while the
 /// config reader skipped the flag for arity. Both names now stand
-/// here, and config's `-h` joins them in the shorthand reading below,
-/// scoped to config because `-h` is help or a homepage elsewhere.
+/// here. Config's `-h` and a repo create's or edit's `-h` join them
+/// in the shorthand reading below, each scoped to its own commands
+/// because the letter is help almost everywhere else.
 const NAMED_TARGET_FLAGS: &[&str] = &[
     "hostname",
     "host",
@@ -1518,6 +1521,7 @@ const NAMED_TARGET_FLAGS: &[&str] = &[
     "homepage",
     "tuf-url",
     "cert-oidc-issuer",
+    "cert-identity",
 ];
 
 /// The value-taking long flags gh 2.104 gives the modelled commands:
@@ -1925,13 +1929,122 @@ fn known_long(name: &str) -> bool {
     name == "help" || TEXT_VALUE_LONGS.contains(&name) || BOOL_LONGS.contains(&name)
 }
 
-/// Whether a shorthand takes a value on this command, from gh 2.104's
-/// reference for the commands the identity check reads. Letters gh uses
-/// for one thing everywhere answer outright; the rest name the commands
-/// where the letter carries a value, because `-c` is a category on a
-/// discussion and `--comments` on a view, and only one of those may
-/// swallow the next word. A letter a command doesn't have is gh's to
-/// reject before it runs, as with the long flags.
+/// The shorthands that take a value on one priced command — every
+/// read and search the limit reader prices, a watch included — or
+/// `None` for a command the general table below still answers for.
+///
+/// The limit scan needs this inventory and the general table can't
+/// stand in for it. That table answers by letter across every
+/// modelled command, so a letter some other command knows stopped
+/// the scan here: `pr list -bL100000` cost one token, because `-b`
+/// is a body or a branch elsewhere although `pr list` has no `-b`
+/// at all. Only a letter listed for this command may stop the priced
+/// scan now, and an unlisted one leaves it running, so the limit or
+/// the interval behind it still prices. The inventory names only
+/// letters known to carry a value on the command beside them,
+/// browse's `-c` included, whose value is optional and only ever
+/// attached. Omitting a letter gh does give a command can overprice
+/// an attached value that happens to hold an `L`, while listing one
+/// it doesn't have would underprice a limit, so the list errs toward
+/// the refusal a caller can see.
+///
+/// This inventory doesn't replace [`short_takes_value`], though,
+/// because the two readers fail closed in opposite directions. A
+/// priced scan must not let an unlisted letter hide a limit, while
+/// the body scan must still read `-b` on a read as a body and the
+/// target parser must still let it take its token, or the secret
+/// behind a boolean exception stands in the audit and the digits of
+/// `-bL1000` read as an unknown `-1` flag. One table of facts, two
+/// questions asked of it, is what keeps those from trading places.
+fn priced_short_values(c: &Classification) -> Option<&'static str> {
+    if c.family == "search" {
+        return Some("Lqt");
+    }
+    Some(match c.command.as_str() {
+        "browse" => "bcLR",
+        "credits" => "L",
+        "status" => "eLo",
+        "extension search" | "skill search" => "L",
+        "codespace ports" => "cL",
+        "issue artifact list" | "issue artifact view" => "LqRt",
+        "issue artifact download" => "LR",
+        "repo autolink list" | "repo autolink view" => "LqRt",
+        "repo deploy-key list" => "LR",
+        "pr view" | "pr status" | "issue view" | "issue status" => "qRt",
+        "pr list" => "AaBHLlmqRSst",
+        "pr checks" => "iLqRt",
+        "pr diff" => "eR",
+        "pr checkout" => "bR",
+        "issue list" => "AaLlmqRSst",
+        "run view" => "ajqRt",
+        "run list" => "bceLqRstuw",
+        "run download" => "DnpR",
+        "run watch" => "iR",
+        "workflow view" => "qrRt",
+        "workflow list" => "LqRt",
+        "repo view" => "qt",
+        "repo list" => "lLqt",
+        "repo clone" => "u",
+        "repo set-default" => "",
+        "repo gitignore" | "repo license" => "Lqt",
+        "repo read-dir" | "repo read-file" => "R",
+        "discussion view" => "qRt",
+        "discussion list" => "cLqRst",
+        "skill list" => "L",
+        "skill preview" => "",
+        "release view" => "qRt",
+        "release list" => "LqRt",
+        "release download" => "ADpR",
+        "release verify" | "release verify-asset" => "R",
+        "label list" => "LqRt",
+        "gist view" => "f",
+        "gist list" => "Lqt",
+        "gist clone" => "",
+        "secret list" => "aeLoR",
+        "variable list" => "eLoR",
+        "variable get" => "eoR",
+        "cache list" => "kLqRt",
+        "ssh-key list" | "gpg-key list" | "org list" => "L",
+        "project view" | "project list" | "project field-list" | "project item-list" => "Lqt",
+        "ruleset view" | "ruleset list" => "LqRt",
+        "ruleset check" => "R",
+        "attestation verify" | "attestation download" => "dLR",
+        "attestation trusted-root" => "",
+        "codespace view" => "cqt",
+        "codespace list" => "Lqtu",
+        "codespace logs" => "c",
+        "extension list" | "extension browse" => "L",
+        "agent-task view" | "agent-task list" => "Lqt",
+        _ => return None,
+    })
+}
+
+/// Whether this priced command is known to give a shorthand a value,
+/// which is the only thing that may stop a limit or interval scan
+/// inside its token. `-L` always answers yes here, because the limit
+/// reader prices one standing on every read and search, a view
+/// included, so its digits are its value rather than flags of their
+/// own. A command the reader doesn't price falls back to
+/// [`short_takes_value`], since no scan asks this question there.
+pub(crate) fn short_value_known_here(c: &Classification, ch: char) -> bool {
+    match priced_short_values(c) {
+        Some(letters) => ch == 'L' || letters.contains(ch),
+        None => short_takes_value(c, ch),
+    }
+}
+
+/// Whether a shorthand takes a value if it stands on this command,
+/// from gh 2.104's reference for the commands the identity check
+/// reads. This is the target parser's and the body scan's question,
+/// and it's broader than [`short_value_known_here`] on purpose:
+/// letters gh uses for one thing everywhere answer outright, a body
+/// `-b` on a read included, because inspecting and redacting what
+/// stands behind one is the safe direction there. The rest name the
+/// commands where the letter carries a value, browse's optional `-c`
+/// among them, because `-c` is a category on a discussion and
+/// `--comments` on a view, and only one of those may swallow the next
+/// word. A letter a command doesn't have is gh's to reject before it
+/// runs, as with the long flags.
 pub(crate) fn short_takes_value(c: &Classification, ch: char) -> bool {
     let cmd = c.command.as_str();
     match ch {
@@ -1945,7 +2058,8 @@ pub(crate) fn short_takes_value(c: &Classification, ch: char) -> bool {
             c.family == "codespace"
                 || matches!(
                     cmd,
-                    "discussion create"
+                    "browse"
+                        | "discussion create"
                         | "discussion edit"
                         | "discussion list"
                         | "issue close"
@@ -2272,17 +2386,39 @@ pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
             let chars: Vec<char> = t[1..].chars().collect();
             for (j, ch) in chars.iter().enumerate() {
                 if cmd == "browse" && *ch == 'c' {
-                    // `--commit` takes a value only inline or attached,
-                    // so the rest of the token is its value and the next
-                    // word is still a positional.
+                    // The shared arity function says `-c` takes a
+                    // value here, as the limit scan reads it; only the
+                    // optional part is this parser's own, since
+                    // `--commit` takes that value inline or attached
+                    // alone and the next word is still a positional.
                     break;
                 }
                 // Shorthands stay scoped where the long names don't,
                 // because a letter means several things: `-r` is the
                 // repositories on a secret or variable and a reviewer, a
                 // reason or a ref elsewhere, `-p` a project or a
-                // protocol, and `-s` a search or a state.
-                let named_flag = (c.family == "config" && *ch == 'h').then_some("host");
+                // protocol, and `-s` a search or a state. `-h` is the
+                // sharpest of them, since it's help almost everywhere,
+                // config's host, an auth leaf's hostname in its exact
+                // parser, and the homepage on the two repo commands
+                // that take one. Mapping only config left the
+                // documented shorthand for `--homepage` unjudged in
+                // every spelling, a password in it included, although
+                // the arity table already knew the letter took the
+                // homepage's value there. The neighbours were audited
+                // beside it: `--tuf-url`, `--cert-oidc-issuer`, the
+                // signer pair, the URL-reference flags and
+                // `--branch-repo` have no shorthand in these tables,
+                // while `-R`, a secret's `-r`, a template's `-p`, a
+                // sync's `-s` and config's `-h` already answer to
+                // their long names, and the credential-bearing
+                // shorthands belong to the api parser, the body scan
+                // or a clone's git flags.
+                let named_flag = match (cmd, *ch) {
+                    _ if c.family == "config" && *ch == 'h' => Some("host"),
+                    ("repo create" | "repo edit", 'h') => Some("homepage"),
+                    _ => None,
+                };
                 let repo_flag = match (cmd, *ch) {
                     ("repo create", 'p') => Some("template"),
                     ("repo sync", 's') => Some("source"),
@@ -2650,15 +2786,38 @@ fn evaluate_after(
     }
     for (flag, bytes, json, truncated) in &texts {
         let mut run = longest_base64_run(bytes);
-        if *json {
+        if *json || crate::identity::looks_like_json(bytes) {
             // The duplicate-aware reader, since an escaped first
             // `body` beside a small second one is still data gh sends.
-            if let Some(value) = crate::identity::Json::parse(bytes) {
-                let mut strings = Vec::new();
-                value.strings(&mut strings);
-                for s in strings {
-                    run = run.max(longest_base64_run(s.as_bytes()));
+            // A JSON-shaped source answers wherever it stands, not
+            // only on `--input`, because a field file or a body file
+            // can carry the same escaped string. When it starts like
+            // JSON and doesn't parse — one level past the parser's
+            // recursion limit, NDJSON, trailing text, a byte order
+            // mark — nobody can say what its strings hold, so it
+            // refuses as uninspectable rather than falling through to
+            // the raw scan as clean text. Ordinary prose doesn't pay
+            // for that: the shared shape check wants JSON's own
+            // furniture behind the brace, so `{owner}/{repo}` and a
+            // Markdown link stay prose. A truncated source already
+            // refuses for its size, and the cut is this guard's own,
+            // so it doesn't also claim the whole file wouldn't parse.
+            match crate::identity::Json::parse(bytes) {
+                Some(value) => {
+                    let mut strings = Vec::new();
+                    value.strings(&mut strings);
+                    for s in strings {
+                        run = run.max(longest_base64_run(s.as_bytes()));
+                    }
                 }
+                None if !*truncated && crate::identity::looks_like_json(bytes) => {
+                    reasons.push(format!(
+                        "{flag} starts like JSON but doesn't parse as it, so gh-paced can't \
+                         inspect the text inside it; send valid JSON, or plain text that \
+                         doesn't open as a JSON object or array"
+                    ));
+                }
+                None => {}
             }
         }
         if run > cfg.max_base64_run {
@@ -4143,5 +4302,154 @@ mod tests {
             Verdict::Allow { .. }
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The documented shorthand for `--homepage` answers to its long
+    /// name in every spelling. Mapping only config's `-h` left a
+    /// password in a repo homepage unjudged, although the arity table
+    /// already knew the letter took the value there.
+    #[test]
+    fn a_repo_homepage_shorthand_is_a_named_target() {
+        let value = "https://user:FAKE-SYNTH-123456@example.invalid/x";
+        for command in [&["repo", "create"][..], &["repo", "edit"]] {
+            let c = classify(&argv(command), &Config::default());
+            for rest in [
+                vec!["-h".to_string(), value.to_string()],
+                vec![format!("-h{value}")],
+                vec![format!("-h={value}")],
+                vec!["--homepage".to_string(), value.to_string()],
+                vec![format!("--homepage={value}")],
+            ] {
+                let parsed = target_args(&c, &rest);
+                assert_eq!(
+                    parsed.named,
+                    [("homepage", value.to_string())],
+                    "{command:?} {rest:?}"
+                );
+                assert!(parsed.positionals.is_empty(), "{command:?} {rest:?}");
+            }
+        }
+        // Behind a bundled boolean, and beside a clean homepage.
+        let c = classify(&argv(&["repo", "create"]), &Config::default());
+        assert_eq!(
+            target_args(&c, &argv(&[&format!("-ch{value}")]))
+                .named
+                .len(),
+            1
+        );
+        assert_eq!(
+            target_args(&c, &argv(&["-h", "https://example.invalid"])).named,
+            [("homepage", "https://example.invalid".to_string())]
+        );
+        // The letter keeps its other meanings, and the external
+        // addresses with no shorthand still answer to their long names.
+        let c = classify(&argv(&["config", "set"]), &Config::default());
+        assert_eq!(
+            target_args(&c, &argv(&["-h", "tenant.example"])).named,
+            [("host", "tenant.example".to_string())]
+        );
+        let c = classify(&argv(&["pr", "view"]), &Config::default());
+        assert!(target_args(&c, &argv(&["-h=false", "1"])).named.is_empty());
+        let c = classify(&argv(&["attestation", "verify"]), &Config::default());
+        for flag in [
+            "tuf-url",
+            "cert-oidc-issuer",
+            "signer-repo",
+            "signer-workflow",
+        ] {
+            let parsed = target_args(&c, &argv(&[&format!("--{flag}={value}")]));
+            assert_eq!(parsed.named.len(), 1, "--{flag}");
+            assert_eq!(parsed.named[0].0, flag);
+        }
+        // Browse's `-c` is the shared arity function's answer, with
+        // only the optional part kept here: a bare `-c` leaves the
+        // next word a positional for the identity check.
+        let c = classify(&argv(&["browse"]), &Config::default());
+        assert!(short_takes_value(&c, 'c'));
+        assert!(short_value_known_here(&c, 'c'));
+        assert_eq!(
+            target_args(&c, &argv(&["-c", "https://tenant.ghe.com/o/r"])).positionals,
+            argv(&["https://tenant.ghe.com/o/r"])
+        );
+        assert_eq!(
+            target_args(&c, &argv(&["-cdeadbeef", "docs/readme.md"])).positionals,
+            argv(&["docs/readme.md"])
+        );
+        // The two questions the tables answer, kept apart: `-b` isn't
+        // known here, so it can't hide a limit, although a `-b`
+        // standing on the line still takes its token for the body and
+        // target scans. `-L` is known on every priced command, a view
+        // included, so its digits never read as flags.
+        let c = classify(&argv(&["pr", "list"]), &Config::default());
+        assert!(!short_value_known_here(&c, 'b'));
+        assert!(short_value_known_here(&c, 'l'));
+        assert!(short_takes_value(&c, 'b'));
+        let c = classify(&argv(&["pr", "view"]), &Config::default());
+        assert!(short_value_known_here(&c, 'L'));
+        assert_eq!(target_args(&c, &argv(&["-bL1000"])).unknown_flag, None);
+    }
+
+    /// Text that starts like JSON and doesn't parse is uninspectable,
+    /// not clean: a large escaped string one level past the parser's
+    /// recursion limit used to run where the same string at a shallow
+    /// depth refused.
+    #[test]
+    fn json_that_doesnt_parse_is_uninspectable() {
+        let cfg = Config::default();
+        let nested = |depth: usize, inner: &str| {
+            format!("{}{inner}{}", "{\"a\":".repeat(depth), "}".repeat(depth))
+        };
+        let escaped = format!("\"{}\"", "\\u0041".repeat(1100));
+        for json in [true, false] {
+            // Shallow, the decoded string is the encoded run it is.
+            let sources = vec![src("--input", inline(&nested(10, &escaped)), json)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(m) if m.contains("base64")),
+                "json={json}"
+            );
+            let sources = vec![src("--input", inline(&nested(200, &escaped)), json)];
+            let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
+                panic!("depth 200 ran as clean text, json={json}");
+            };
+            assert!(m.contains("starts like JSON but doesn't parse"), "{m}");
+            for text in [
+                "{\"body\":}",
+                "[{\"a\":1},]",
+                "{\"a\":1} trailing",
+                "{\"a\":1}\n{\"b\":2}",
+                "\u{feff}{\"a\":1}",
+                "{'a':1}",
+                "[1,2,]",
+                "{\"a\":1e999}",
+            ] {
+                let sources = vec![src("-b", inline(text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:?} json={json}"
+                );
+            }
+        }
+        // Invalid UTF-8 beside the brace is the same case, asked on
+        // bytes rather than on text somebody already cleaned.
+        let sources = vec![src("--input", SourceKind::Stdin, true)];
+        assert!(matches!(
+            evaluate(&sources, &cfg, Some(b"{\"a\":\"\xff\"}")),
+            Verdict::Refuse(_)
+        ));
+        // Ordinary prose and valid JSON keep running.
+        for text in [
+            "{owner}/{repo} is a placeholder",
+            "[text](https://example.invalid)",
+            "{ viewer { login } }",
+            "plain words about a change",
+            "{\"body\":\"plain words\"}",
+            "[1,2,3]",
+        ] {
+            let sources = vec![src("-b", inline(text), false)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                "{text:?}"
+            );
+        }
     }
 }

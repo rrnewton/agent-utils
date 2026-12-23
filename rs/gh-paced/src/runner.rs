@@ -1751,18 +1751,37 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("env");
         let script = dir.join("drainer");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\ncat > /dev/null\nprintf '%s|%s|%s|%s|%s|%s\n' \
-                 \"${{GH_PACED_ACCOUNT-<unset>}}\" \"${{GH_HOST-<unset>}}\" \
-                 \"${{GH_TEAM_HOST-<unset>}}\" \"${{GH_TOKEN-<unset>}}\" \
-                 \"${{GITHUB_PAT-<unset>}}\" \"${{NODE_TLS_REJECT_UNAUTHORIZED-<unset>}}\" \
-                 > {}\n",
-                out.display()
-            ),
-        )
-        .unwrap();
+        // Every variable the ambient list below plants is printed
+        // here: the recorder used to omit GHCR_TOKEN and LD_PRELOAD,
+        // so their removal was asserted by nobody. A child writes the
+        // script, since a sibling thread's fork can otherwise hold
+        // this process's write descriptor and make the drainer's exec
+        // fail with "Text file busy".
+        let text = format!(
+            "#!/bin/sh\ncat > /dev/null\nprintf '%s|%s|%s|%s|%s|%s|%s|%s\n' \
+             \"${{GH_PACED_ACCOUNT-<unset>}}\" \"${{GH_HOST-<unset>}}\" \
+             \"${{GH_TEAM_HOST-<unset>}}\" \"${{GH_TOKEN-<unset>}}\" \
+             \"${{GITHUB_PAT-<unset>}}\" \"${{GHCR_TOKEN-<unset>}}\" \
+             \"${{LD_PRELOAD-<unset>}}\" \"${{NODE_TLS_REJECT_UNAUTHORIZED-<unset>}}\" \
+             > {}\n",
+            out.display()
+        );
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
+            .arg(&script)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write as _;
+            writer
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        }
+        assert!(writer.wait().unwrap().success());
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         // Ambient values the settled ones have to beat, handed in
@@ -1808,7 +1827,7 @@ mod tests {
         }
         assert_eq!(
             text.trim(),
-            "settled|github.example|github.example|<unset>|<unset>|<unset>"
+            "settled|github.example|github.example|<unset>|<unset>|<unset>|<unset>|<unset>"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

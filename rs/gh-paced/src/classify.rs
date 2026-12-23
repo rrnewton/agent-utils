@@ -1213,17 +1213,24 @@ fn short_group_value(group: &str, target: char) -> GroupValue<'_> {
 /// that can't price one of them refuses rather than guessing which reading gh took.
 ///
 /// Inside a shorthand group the scan isn't a superset any more,
-/// because the guard's arity tables know which letters take a value
-/// on this command and pflag gives such a letter the rest of the
-/// token. Scanning on past one refused ordinary lines whose attached
-/// value began with `L`: `pr list -lLTS` is a label, `issue list
-/// -aLinus` an assignee, `run list -bLTS` and `browse -bL0` branches,
+/// because the guard's arity tables know which letters this priced
+/// command is known to give a value, browse's optional `-c` included,
+/// and pflag gives such a letter the rest of the token. That's a
+/// narrower question than the target parser asks the same tables,
+/// since a `-b` standing on a read should still take its token there
+/// without being allowed to hide a limit here. Scanning on past a
+/// known letter refused ordinary lines whose attached value began
+/// with `L`: `pr list
+/// -lLTS` is a label, `issue list -aLinus` an assignee, `run list
+/// -bLTS` and `browse -bL0` branches, `browse -cL0` a commit,
 /// `status -eL0/x` an exclusion and `codespace ports -cL0` a
-/// codespace, and none of them carries a limit. An unknown letter
-/// still doesn't stop the scan, since nobody can say whether it took
-/// the rest, and a token standing as another flag's separate value
-/// is still examined in its own right, which is where the superset
-/// bargain above still earns its keep.
+/// codespace, and none of them carries a limit. A letter this command
+/// doesn't have still doesn't stop the scan, however well some other
+/// command knows it, since `pr list -bL100000` put a limit behind a
+/// letter only a body or a branch elsewhere could have taken. A token
+/// standing as another flag's separate value is still examined in its
+/// own right, which is where the superset bargain above still earns
+/// its keep.
 fn priced_flag_values<'a>(
     c: &Classification,
     rest: &'a [String],
@@ -1259,7 +1266,7 @@ fn priced_flag_values<'a>(
                 });
                 break;
             }
-            if ch == '=' || crate::guard::short_takes_value(c, ch) {
+            if ch == '=' || crate::guard::short_value_known_here(c, ch) {
                 break;
             }
         }
@@ -3155,35 +3162,280 @@ fn read_small(path: &str) -> Option<String> {
     Some(buf)
 }
 
-/// The parameters an endpoint's query or fragment carries, decoded
-/// to a fixed point before anything splits them, so an escaped
-/// separator can't hide a parameter from pricing or from an admin
-/// entry's `fields=`. Commas and semicolons separate beside `&`, for
-/// the reason the credential scan reads them that way: a front end
-/// that treats one as a separator is exactly the habit the wrapper
-/// won't lean on. A fragment counts too, although gh presumably
-/// doesn't send one, because nobody here has confirmed that.
-/// Nesting past the decoding bound answers no parameters at all,
-/// since the credential check has already refused that spelling.
-pub(crate) fn endpoint_parameters(endpoint: &str) -> Vec<(String, String)> {
-    let Some(decoded) = crate::identity::percent_decoded(endpoint) else {
-        return Vec::new();
-    };
-    let Some(at) = decoded.find(['?', '#']) else {
-        return Vec::new();
-    };
-    decoded[at + 1..]
-        .split(['&', ';', ',', '?', '#'])
-        .filter(|piece| !piece.is_empty())
-        .map(|piece| {
-            let (key, value) = piece.split_once('=').unwrap_or((piece, ""));
-            (
-                key.trim().replace('+', " ").trim().to_string(),
-                value.replace('+', " "),
+/// One parameter the decoded superset reading found in an endpoint.
+///
+/// `value` stops at the next parameter separator, which is the
+/// reading an admin field or a method override wants. `rest` is
+/// everything behind the `=` for a valued parameter, because a
+/// GraphQL document may hold any of those separators inside itself
+/// and nobody here knows which one a front end would stop at. A
+/// valueless parameter (`hooks;private`, `graphql;query`) has no
+/// rest at all.
+struct EndpointParameter {
+    key: String,
+    value: String,
+    rest: Option<String>,
+}
+
+/// The bytes a parameter key is made of. A dot and brackets stay in,
+/// so `nested[private]` and `a.b` keep the name their caller
+/// spelled; every other punctuation mark, a control character and a
+/// space included, can stand in front of a key instead.
+fn parameter_key_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'[' | b']')
+}
+
+/// What can separate one parameter from the next in the decoded
+/// superset reading: the separators themselves, and the whitespace
+/// and control characters an escape may have been hiding
+/// (`hooks%20private=true`, `hooks%00private=true`).
+fn parameter_separator(b: u8) -> bool {
+    matches!(b, b'?' | b'#' | b'&' | b';' | b',' | b'|') || b <= b' ' || b == 0x7f
+}
+
+/// A parameter's value in the superset reading, stopping at the
+/// next separator. Spacing in front of it doesn't make it empty, so
+/// `_method=%20DELETE` still holds a value.
+fn parameter_value(rest: &str) -> String {
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    let end = rest
+        .bytes()
+        .position(parameter_separator)
+        .unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+/// Every parameter in the whole endpoint, decoded to a fixed point
+/// first so an escaped separator can't hide one, or `None` when the
+/// escapes nest past the decoding bound.
+///
+/// The scan doesn't anchor on `?` or `#`, because the canonical
+/// segments beside it already read `hooks;private=true` as `hooks`
+/// and `graphql%3B...` as `graphql`: a matrix suffix is precisely
+/// the front-end habit this code won't lean on, and a reader that
+/// returned nothing without a query mark contradicted the segments
+/// rather than merely trusting GitHub. So every `=` answers, with
+/// the name read back over the key bytes behind it the way the
+/// credential scan reads one, which makes `;`, `%3B`, `,`, `&`,
+/// `|`, `.`, `:`, `/`, `%00`, `%20` and `.json;` one question
+/// rather than a list of spellings. Spacing and quoting in front of
+/// the `=` go first, since `private%20=true` is the same parameter.
+/// A valueless name behind a separator counts beside them
+/// (`hooks;private`, `?query&amp;x=1`), although a name with more
+/// text behind its space doesn't, because `,query R{y}` inside a
+/// document is a second operation rather than an empty parameter.
+///
+/// This is a superset, and it charges for that. A `=` inside a
+/// branch or a file name names a field here, so a restricted admin
+/// entry refuses such a call unless it names that field too, and a
+/// word behind a comma in a query value is a field as well. Nothing
+/// here knows which of these spellings GitHub honours; the safe
+/// side of that doubt is the one that refuses.
+fn decoded_endpoint_parameters(endpoint: &str) -> Option<Vec<EndpointParameter>> {
+    let decoded = crate::identity::percent_decoded(endpoint)?.replace('+', " ");
+    let bytes = decoded.as_bytes();
+    let mut out = Vec::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b != b'=' {
+            continue;
+        }
+        let mut end = i;
+        while end > 0
+            && matches!(
+                bytes[end - 1],
+                b' ' | b'\t' | b'\r' | b'\n' | 0 | b'"' | b'\'' | b'`'
             )
-        })
-        .filter(|(key, _)| !key.is_empty())
-        .collect()
+        {
+            end -= 1;
+        }
+        let mut start = end;
+        while start > 0 && parameter_key_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            continue;
+        }
+        let rest = &decoded[i + 1..];
+        out.push(EndpointParameter {
+            key: decoded[start..end].to_string(),
+            value: parameter_value(rest),
+            rest: Some(rest.to_string()),
+        });
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if !parameter_separator(b) {
+            continue;
+        }
+        let mut start = i + 1;
+        while start < bytes.len() && matches!(bytes[start], b'"' | b'\'' | b'`') {
+            start += 1;
+        }
+        let mut end = start;
+        while end < bytes.len() && parameter_key_byte(bytes[end]) {
+            end += 1;
+        }
+        if start == end {
+            continue;
+        }
+        let mut after = end;
+        while after < bytes.len() && matches!(bytes[after], b'"' | b'\'' | b'`' | b' ' | b'\t') {
+            after += 1;
+        }
+        // An `=` here means the valued scan above already has this
+        // name, and ordinary text means it was never a parameter.
+        if after < bytes.len() && !parameter_separator(bytes[after]) {
+            continue;
+        }
+        out.push(EndpointParameter {
+            key: decoded[start..end].to_string(),
+            value: String::new(),
+            rest: None,
+        });
+    }
+    Some(out)
+}
+
+/// The parameters an endpoint carries, for an admin entry's
+/// `fields=` and for the method-override check, from
+/// [`decoded_endpoint_parameters`]. Each name stands whole and under
+/// its last dotted or bracketed piece as well, because
+/// `hooks.private=true` and `nested[private]=true` shouldn't answer
+/// to a name the entry happened to allow for something else.
+/// Nesting past the decoding bound answers no parameters at all,
+/// since the credential check has already refused that spelling;
+/// GraphQL documents read the same scan through its `Option`, so
+/// they fail safe there instead.
+pub(crate) fn endpoint_parameters(endpoint: &str) -> Vec<(String, String)> {
+    let Some(parameters) = decoded_endpoint_parameters(endpoint) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for parameter in parameters {
+        let suffix = parameter
+            .key
+            .rsplit(['.', '[', ']'])
+            .find(|piece| !piece.is_empty())
+            .map(str::to_string);
+        out.push((parameter.key.clone(), parameter.value.clone()));
+        if let Some(suffix) = suffix.filter(|suffix| *suffix != parameter.key) {
+            out.push((suffix, parameter.value));
+        }
+    }
+    out
+}
+
+/// The standard reading of an endpoint's query and fragment, which
+/// is the reading a document needs and the superset above can't
+/// give it.
+///
+/// The raw text splits before anything decodes: the part behind
+/// each `?` or `#` cuts on `&` alone, and each key and value then
+/// decodes on its own. Commas are insignificant in GraphQL and a
+/// `%26`, `%3F`, `%23`, `%3B` or `%2C` inside a string was never a
+/// separator, so decoding first and splitting after truncated
+/// `query=query+Q{x},mutation+M{y}` at the comma and dropped the
+/// mutation as a key with no `=`. A `;` isn't a standard separator
+/// either, and splitting on one would cut a document whose string
+/// holds a semicolon in the same way. A fragment counts beside the
+/// query, although gh presumably doesn't send one, because nobody
+/// here has confirmed that, and the part behind a `?` runs to the
+/// end rather than stopping at a `#`, so a document a front end
+/// might read whole isn't truncated here either.
+fn standard_endpoint_parameters(endpoint: &str) -> Option<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (at, _) in endpoint
+        .char_indices()
+        .filter(|(_, c)| matches!(c, '?' | '#'))
+    {
+        for piece in endpoint[at + 1..].split('&') {
+            if piece.is_empty() {
+                continue;
+            }
+            let (key, value) = piece.split_once('=').unwrap_or((piece, ""));
+            let key = crate::identity::percent_decoded(&key.replace('+', " "))?;
+            let key = key.trim().trim_matches(['"', '\'', '`']).trim().to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let value = crate::identity::percent_decoded(&value.replace('+', " "))?;
+            out.push((key, value));
+        }
+    }
+    Some(out)
+}
+
+/// What a parameter name says about a GraphQL document. The name
+/// folds case, since the structural words beside it do, and a
+/// dotted prefix doesn't launder it (`graphql.query=...`). Brackets
+/// anywhere around the word, or more name behind it, is the nested
+/// form nobody can inspect as one document.
+enum QueryKey {
+    Document,
+    Nested,
+    Other,
+}
+
+fn query_key(key: &str) -> QueryKey {
+    let lower = key.to_ascii_lowercase();
+    let parts: Vec<&str> = lower
+        .split(['.', '[', ']'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if !parts.contains(&"query") {
+        QueryKey::Other
+    } else if lower.contains('[') || parts.last().copied() != Some("query") {
+        QueryKey::Nested
+    } else {
+        QueryKey::Document
+    }
+}
+
+fn push_graphql_query(docs: &mut Vec<String>, query: String) -> Option<()> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    docs.push(query);
+    Some(())
+}
+
+/// Every document one endpoint may carry, from both readings, or
+/// `None` when one of them can't be inspected.
+///
+/// Neither reading replaces the other. The standard one keeps a
+/// document whole through its commas, semicolons and escaped
+/// separators, while the decoded superset finds the `query=` a
+/// matrix suffix, a comma, a pipe, a `.json;` or a `%2526` hid from
+/// a query mark. A superset document stands twice, cut at the next
+/// separator and as everything behind its `=`: the cut copy is what
+/// makes an empty `graphql;query=&amp;x=1` uninspectable, and the
+/// whole copy is what keeps a mutation behind an insignificant
+/// comma in the document, since nobody here knows which separator
+/// a front end would have stopped at. That whole copy charges for
+/// its reach, because the word `mutation` in the variables or the
+/// operation name behind a benign URL query prices the call as a
+/// write; a query in a field doesn't carry that price, and it's the
+/// spelling gh documents.
+fn endpoint_graphql_documents(endpoint: &str, docs: &mut Vec<String>) -> Option<()> {
+    for (key, value) in standard_endpoint_parameters(endpoint)? {
+        match query_key(&key) {
+            QueryKey::Document => push_graphql_query(docs, value)?,
+            QueryKey::Nested => return None,
+            QueryKey::Other => {}
+        }
+    }
+    for parameter in decoded_endpoint_parameters(endpoint)? {
+        match query_key(&parameter.key) {
+            QueryKey::Document => {
+                push_graphql_query(docs, parameter.value)?;
+                if let Some(rest) = parameter.rest {
+                    push_graphql_query(docs, rest)?;
+                }
+            }
+            QueryKey::Nested => return None,
+            QueryKey::Other => {}
+        }
+    }
+    Some(())
 }
 
 /// Every GraphQL document a `gh api graphql` call may send, or `None` when any part of the
@@ -3195,8 +3447,8 @@ pub(crate) fn endpoint_parameters(endpoint: &str) -> Vec<(String, String)> {
 ///
 /// - every `-f/-F query=...` value (a typed `@file` is read; `@-` is uninspectable);
 /// - a key such as `query[...]`, which gh nests into an object, is uninspectable;
-/// - every `query=` in an endpoint's own query string, which is a document
-///   candidate like a field is;
+/// - every `query=` an endpoint carries, in the standard and the decoded
+///   superset reading alike, which is a document candidate like a field is;
 /// - every `--input FILE`, which must be a JSON object with a string `query`; its raw text
 ///   is also returned so the word `mutation` anywhere in it (a second operation, an
 ///   escaped name) counts. The parser once kept only the last file, so a query standing
@@ -3205,13 +3457,7 @@ pub(crate) fn endpoint_parameters(endpoint: &str) -> Vec<(String, String)> {
 ///   since there's nothing in it to vouch for a read.
 fn graphql_documents(a: &ApiArgs, endpoints: &[&String]) -> Option<Vec<String>> {
     let mut docs = Vec::new();
-    fn push_query(docs: &mut Vec<String>, query: String) -> Option<()> {
-        if query.trim().is_empty() {
-            return None;
-        }
-        docs.push(query);
-        Some(())
-    }
+    let push_query = push_graphql_query;
     for f in &a.raw_fields {
         let (key, value) = f.split_once('=').unwrap_or((f.as_str(), ""));
         if key == "query" {
@@ -3239,14 +3485,18 @@ fn graphql_documents(a: &ApiArgs, endpoints: &[&String]) -> Option<Vec<String>> 
     // anyone read; whether GitHub honours the URL copy beside a
     // field is inference, and the rule here is not to lean on the
     // front end rejecting it.
+    //
+    // The documents pool across every endpoint on the line, on
+    // purpose, and that isn't the admin fields' rule. Fields answer
+    // per endpoint because the readings are alternatives and one
+    // endpoint's parameters shouldn't sink another's entry, while a
+    // body belongs to the whole line: the fields and the inputs
+    // below can't be assigned to one reading at all, so a mutation
+    // spelled on an ordinary endpoint beside a GraphQL one prices
+    // the call as a write rather than being read as a document this
+    // call couldn't have sent. A test relies on that reading.
     for endpoint in endpoints {
-        for (key, value) in endpoint_parameters(endpoint) {
-            if key == "query" {
-                push_query(&mut docs, value)?;
-            } else if key.starts_with("query[") {
-                return None;
-            }
-        }
+        endpoint_graphql_documents(endpoint, &mut docs)?;
     }
     for input in a.all_inputs() {
         if input == "-" {
@@ -3601,7 +3851,11 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     // `--preview` reached no structure at all before this: gh turns
     // it into an `Accept` header (inference — nobody here ran real
     // gh), so a value carrying a newline, a credential or header
-    // punctuation can't be shown to be a preview name.
+    // punctuation can't be shown to be a preview name. The name is
+    // judged by what a preview is — a short hyphenated word — rather
+    // than by a list of headers somebody tried, because trimming
+    // each comma piece let `inertia\r\n` run and a 64-character
+    // alphabet let a token and a hex run stand where a name belongs.
     let header_name = |header: &str| {
         let header = header.trim();
         let cut = header.find([':', '=', ' ', '\t']).unwrap_or(header.len());
@@ -3634,18 +3888,34 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
         return c;
     }
     let plain_preview = |value: &str| {
+        // No control character anywhere, trimmed or not: a tab after
+        // a comma and a carriage return at the end are header text,
+        // not spacing. One ordinary space behind a comma is the only
+        // spacing a list may carry.
         !value.is_empty()
-            && value.split(',').all(|name| {
-                let name = name.trim();
+            && value.bytes().all(|b| b >= b' ' && b != 0x7f)
+            && value.split(',').enumerate().all(|(i, piece)| {
+                let name = if i == 0 {
+                    piece
+                } else {
+                    piece.strip_prefix(' ').unwrap_or(piece)
+                };
                 !name.is_empty()
-                    && name.len() <= 64
+                    && name.len() <= 32
+                    && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
                     && name
                         .bytes()
-                        .next()
-                        .is_some_and(|b| b.is_ascii_alphanumeric())
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                        .last()
+                        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && name.bytes().all(|b| {
+                        b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
+                    })
+                    && !name.contains("--")
+                    // A long hex run or a long unbroken word isn't a
+                    // preview name, whatever alphabet it uses: the
+                    // names gh documents are short hyphenated words.
+                    && !(name.len() >= 16 && name.bytes().all(|b| b.is_ascii_hexdigit()))
+                    && !(name.len() >= 20 && !name.contains('-'))
                     && !crate::identity::credential_key(name)
             })
     };
@@ -6403,5 +6673,312 @@ mod tests {
         let c = cls("pr list --limit 9223372036854775807");
         assert!(c.refusal.is_none(), "{c:?}");
         assert_eq!(c.cost, u32::MAX);
+    }
+
+    /// A document needs the standard reading and a hidden parameter
+    /// needs the superset, so neither may replace the other: a comma
+    /// or an escaped separator inside a document used to truncate it
+    /// at the mutation, while a matrix suffix returned no parameters
+    /// at all.
+    #[test]
+    fn a_graphql_document_survives_both_endpoint_readings() {
+        let mut endpoints = vec![
+            "graphql?query=query+Q{x},mutation+M{y}&operationName=M".to_string(),
+            "graphql?query=query{x(a:\",\")},mutation{y}".to_string(),
+            "graphql?query=query{x(a:\";\")},mutation{y}".to_string(),
+            "graphql?query=query{x}%23c%0Amutation{y}".to_string(),
+            "graphql?query=query{x}#mutation{y}".to_string(),
+            "graphql?x=1%2526query=mutation{x}".to_string(),
+            "graphql%3Fquery%3Dmutation{x}".to_string(),
+            "graphql;\"query\"=mutation{x}".to_string(),
+            "graphql;query%20=mutation{x}".to_string(),
+            "graphql;QUERY=mutation{x}".to_string(),
+        ];
+        for escape in ["%26", "%3F", "%23", "%3B", "%2C", "%2526"] {
+            endpoints.push(format!(
+                "graphql?query=query{{x(a:\"{escape}\")}},mutation{{y}}"
+            ));
+        }
+        // Every way a parameter can hang off an endpoint without a
+        // query mark, beside a benign field that used to vouch for it.
+        for suffix in [
+            ";query=mutation{x}",
+            "&query=mutation{x}",
+            ",query=mutation{x}",
+            "|query=mutation{x}",
+            "%3Bquery=mutation{x}",
+            ".json;query=mutation{x}",
+            ".query=mutation{x}",
+            ":query=mutation{x}",
+            "/query=mutation{x}",
+            "%00query=mutation{x}",
+            "%20query=mutation{x}",
+            ";query[x]=query{x}",
+            "?nested[query]=query{x}",
+            ";query.foo=query{x}",
+            ";query=&x=1",
+            ";query",
+            "?query&x=1",
+        ] {
+            endpoints.push(format!("graphql{suffix}"));
+        }
+        for endpoint in &endpoints {
+            let c = cls_argv(&["api", "-X", "GET", endpoint, "-f", "query=query{x}"]);
+            assert_eq!(c.class, Class::Write, "{endpoint:?}: {c:?}");
+        }
+        // The ordinary documents those spellings were hiding in: two
+        // named queries behind an insignificant comma, a string
+        // holding every separator, variables, and a matrix query.
+        for endpoint in [
+            "graphql?query=query+Q{x},query+R{y}&operationName=Q",
+            "graphql?query=query{x(a:\"%26;x,y\")}&operationName=Q",
+            "graphql?query=query{x}&variables=%7B%22a%22%3A1%7D",
+            "graphql;query=query{x}",
+            "graphql?query=query{x}",
+        ] {
+            let c = cls_argv(&["api", "-X", "GET", endpoint]);
+            assert_eq!((c.class, c.cost), (Class::Read, 1), "{endpoint:?}: {c:?}");
+        }
+        // The whole copy behind a URL query charges for its reach, as
+        // its comment says: nobody knows which separator a front end
+        // would have stopped at, so the word in the variables prices
+        // a write here, although a field query wouldn't.
+        let c = cls_argv(&[
+            "api",
+            "-X",
+            "GET",
+            "graphql?query=query{x}&variables={\"s\":\"mutation\"}",
+        ]);
+        assert_eq!(c.class, Class::Write, "{c:?}");
+        // Documents pool across endpoints deliberately, unlike admin
+        // fields: a mutation on the ordinary endpoint beside a
+        // GraphQL one prices the call.
+        let c = cls_argv(&[
+            "api",
+            "-X",
+            "GET",
+            "graphql",
+            "user;query=mutation{x}",
+            "-f",
+            "query=query{x}",
+        ]);
+        assert_eq!(c.class, Class::Write, "{c:?}");
+    }
+
+    /// A parameter anywhere on the endpoint is a field for a
+    /// restricted admin entry and an override wherever it stands, so
+    /// a matrix suffix can't ride an entry or keep an exemption.
+    #[test]
+    fn a_matrix_parameter_answers_to_admin_fields_and_overrides() {
+        let cfg = cfg_allow("POST repos/o/r/hooks fields=name\n");
+        for endpoint in [
+            "repos/o/r/hooks;private=true",
+            "repos/o/r/hooks%3Bprivate=true",
+            "repos/o/r/hooks,private=true",
+            "repos/o/r/hooks&private=true",
+            "repos/o/r/hooks|private=true",
+            "repos/o/r/hooks.private=true",
+            "repos/o/r/hooks:private=true",
+            "repos/o/r/hooks%00private=true",
+            "repos/o/r/hooks%20private=true",
+            "repos/o/r/hooks;private=true?name=x",
+            "repos/o/r/hooks?name=x|private=true",
+            "repos/o/r/hooks.json;private=true",
+            "repos/o/r/hooks;private",
+            "repos/o/r/hooks;\"private\"=true",
+            "repos/o/r/hooks;private%20=true",
+            "repos/o/r/hooks?nested[private]=true",
+            "repos/o/r/hooks?per_page=100",
+            "repos/o/r/hooks;per_page=100",
+            "repos/o/r/hooks?x=1%2526private=true",
+        ] {
+            let c = classify(
+                &[
+                    "api".to_string(),
+                    "-X".to_string(),
+                    "POST".to_string(),
+                    endpoint.to_string(),
+                    "-f".to_string(),
+                    "name=x".to_string(),
+                ],
+                &cfg,
+            );
+            assert!(c.refusal.is_some(), "{endpoint:?}: {c:?}");
+            assert!(c.admin_allow.is_none(), "{endpoint:?}");
+        }
+        // The admitted call itself, in its ordinary and suffixed
+        // spellings, and a parameter the entry names.
+        for endpoint in [
+            "repos/o/r/hooks",
+            "repos/o/r/hooks.json",
+            "repos/o/r/hooks;",
+            "repos/o/r/hooks?name=x",
+            "repos/o/r/hooks;name=x",
+            "https://api.github.com/repos/o/r/hooks",
+        ] {
+            let c = cls_allow(&format!("api -X POST {endpoint} -f name=x"), &cfg);
+            assert!(c.refusal.is_none(), "{endpoint:?}: {c:?}");
+            assert!(c.admin_allow.is_some(), "{endpoint:?}");
+        }
+        let cfg = cfg_allow("POST repos/o/r/hooks fields=name,per_page\n");
+        assert!(
+            cls_allow("api -X POST repos/o/r/hooks?per_page=100 -f name=x", &cfg)
+                .refusal
+                .is_none()
+        );
+        // Per endpoint, not pooled: a matrix parameter on the
+        // ordinary endpoint beside it doesn't sink the entry.
+        let cfg = cfg_allow("POST repos/o/r/hooks fields=name\n");
+        assert!(cls_allow(
+            "api -X POST repos/o/r/hooks user;private=true -f name=x",
+            &cfg
+        )
+        .refusal
+        .is_none());
+        // An override in a matrix suffix refuses, and neither the
+        // rename nor the collaborator exemption survives one.
+        for args in [
+            &["api", "graphql;_method=DELETE", "-f", "query=query{x}"][..],
+            &["api", "graphql,_method=DELETE", "-f", "query=query{x}"][..],
+            &["api", "graphql|_method=DELETE", "-f", "query=query{x}"][..],
+            &["api", "graphql%3B_method=DELETE", "-f", "query=query{x}"][..],
+            &["api", "graphql;_method%20=DELETE", "-f", "query=query{x}"][..],
+            &["api", "graphql;_method=%20DELETE", "-f", "query=query{x}"][..],
+            &[
+                "api",
+                "-X",
+                "POST",
+                "repos/o/r/branches/protection/rename;_method=DELETE",
+                "-f",
+                "new_name=x",
+            ][..],
+            &[
+                "api",
+                "-X",
+                "DELETE",
+                "repos/o/r/collaborators/me;_method=PUT",
+            ][..],
+        ] {
+            let c = cls_argv(args);
+            assert!(c.refusal.is_some(), "{args:?}: {c:?}");
+        }
+        // An empty override asks for nothing, and the exemptions
+        // themselves still run.
+        assert!(
+            cls_argv(&["api", "graphql;_method=", "-f", "query=query{x}"])
+                .refusal
+                .is_none()
+        );
+        assert!(cls("api -X DELETE repos/o/r/collaborators/me")
+            .refusal
+            .is_none());
+    }
+
+    /// A preview is a short hyphenated word, so trimming can't launder
+    /// a control character and a token can't stand where a name
+    /// belongs, however plain its alphabet looks.
+    #[test]
+    fn a_preview_name_is_a_short_hyphenated_word() {
+        for value in [
+            "inertia\r\n",
+            "inertia\n",
+            "inertia\t",
+            "\tinertia",
+            "inertia,\tnebula",
+            "inertia,  nebula",
+            " inertia",
+            "inertia ",
+            "inertia ,nebula",
+            "inertia\0",
+            "ghp_0123456789abcdefghij0123456789abcd",
+            "github_pat_0123456789abcdefghij",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef",
+            "abcdefghijklmnopqrst",
+            "inertia_preview",
+            "inertia.preview",
+            "Inertia",
+            "-inertia",
+            "inertia-",
+            "inertia--preview",
+            "aaaaaaaaaa-bbbbbbbbbb-ccccccccccc",
+            "token",
+            "inertia,ghp_0123456789abcdefghij0123456789abcd",
+        ] {
+            let c = cls_argv(&["api", "user", "--preview", value]);
+            assert!(c.refusal.is_some(), "{value:?}: {c:?}");
+            let c = cls_argv(&["api", "user", "-p", value]);
+            assert!(c.refusal.is_some(), "-p {value:?}: {c:?}");
+        }
+        for value in [
+            "inertia",
+            "nebula",
+            "inertia-preview",
+            "inertia-preview,nebula",
+            "inertia-preview, nebula",
+            "ant-man",
+            "luke-cage",
+            "v2",
+            "a1",
+        ] {
+            let c = cls_argv(&["api", "user", "--preview", value]);
+            assert!(c.refusal.is_none(), "{value:?}: {c:?}");
+        }
+    }
+
+    /// Browse's optional `-c` and a letter only another command knows
+    /// were the same table disagreeing with itself in both directions:
+    /// a commit priced as a limit, and a limit hidden behind a letter
+    /// this command doesn't have.
+    #[test]
+    fn a_priced_scan_stops_only_at_a_letter_this_command_has() {
+        for line in [
+            "browse -cL0",
+            "browse -cL100000",
+            "browse -c=deadbeef",
+            "pr list -SLTS",
+            "pr list -ALinus",
+            "pr list -BL0",
+            "run list -wL0",
+            "release download -pL0",
+            "release download -DL0",
+            "cache list -kL0",
+            "gist view -fL0",
+            "pr checkout -bL0",
+            "codespace ports -cL0",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+            assert_eq!(c.cost, 1, "{line:?}: {c:?}");
+        }
+        for (line, cost) in [
+            ("pr list -bL100000", 1000),
+            ("pr list -gL1000", 10),
+            ("pr list -FL1000", 10),
+            ("pr list -TL1000", 10),
+            ("issue list -bL1000", 10),
+            ("browse -qL1000", 10),
+            ("browse -tL1000", 10),
+            ("status -bL100000", 1000),
+            ("search issues -bL1000", 10),
+            ("codespace ports -bL1000", 10),
+            ("run list -dL1000", 10),
+            ("gist list -bL1000", 10),
+            ("pr view -bL1000", 10),
+        ] {
+            let c = cls(line);
+            assert_eq!(c.cost, cost, "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        // An unpriceable limit behind such a letter refuses, and a
+        // watch interval answers the same way.
+        assert!(cls("pr list -bL0").refusal.is_some());
+        assert!(clsw("run watch 1 -bi0").refusal.is_some());
+        assert!(clsw("pr checks 1 --watch -bi0").refusal.is_some());
+        assert!(clsw("run watch 1 -i30").refusal.is_none());
+        // A bare `-c` still leaves the next word a positional, which
+        // is the target parser's optional part rather than a second
+        // arity answer.
+        assert_eq!(cls("browse -c docs/readme.md").cost, 1);
     }
 }

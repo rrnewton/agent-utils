@@ -59,7 +59,7 @@ Common collection flags include:
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
 | `--net-wrapper PREFIX` | Optional command prefix for gh, the git fetch and the priority command. Local git never meets it, and the wrapper's own arguments stay verbatim. |
-| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, and a bare one still has to resolve in a nonempty `PATH` entry. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
+| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. The whole value is one program name and isn't split, a bare one still has to resolve in a nonempty `PATH` entry, and an explicitly empty value refuses at the first call rather than selecting another command. It bypasses the default GitHub command selection and identity, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment, although the ambient variables still travel. |
 
 Content-identity checks fail closed if the fetched head differs from host
 metadata or caller evidence names a different fetched head. A recorded base

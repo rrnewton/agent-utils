@@ -1104,7 +1104,9 @@ impl Wrapper<'_> {
                 // shaped reading missed a token standing where the
                 // user name belongs (`https://SYNTHSECRET@host/x`),
                 // because no password colon stands before the `@`.
-                "homepage" | "tuf-url" | "cert-oidc-issuer" => held(&format!("`--{flag}`"), value),
+                "homepage" | "tuf-url" | "cert-oidc-issuer" | "cert-identity" => {
+                    held(&format!("`--{flag}`"), value)
+                }
                 "signer-repo" => repository("`--signer-repo`", value),
                 // `[host/]owner/repo/.github/workflows/<file>@<ref>`:
                 // the host is there only when `.github` stands fourth.
@@ -2133,27 +2135,29 @@ impl Wrapper<'_> {
         // a first file carrying a token shouldn't escape because a
         // clean one followed it.
         let a = parse_api(rest);
-        let mut sources: Vec<(bool, String)> = a
+        let mut sources: Vec<(Option<String>, String)> = a
             .all_inputs()
             .into_iter()
-            .map(|input| (false, input.clone()))
+            .map(|input| (None, input.clone()))
             .collect();
         for pair in &a.typed_fields {
-            let Some((_, value)) = pair.split_once('=') else {
+            let Some((key, value)) = pair.split_once('=') else {
                 continue;
             };
             if let Some(path) = value.strip_prefix('@') {
                 if !path.is_empty() {
                     // `@-` is stdin, in the spelling the loop below
-                    // already reads.
-                    sources.push((true, path.to_string()));
+                    // already reads. The key travels with the file,
+                    // because a query file that doesn't open like a
+                    // document still holds one.
+                    sources.push((Some(key.to_string()), path.to_string()));
                 }
             }
         }
         let limit = usize::try_from(crate::classify::MAX_INSPECT_BYTES).unwrap_or(usize::MAX);
         let mut stdin: Option<Vec<u8>> = None;
         for (field, input) in &sources {
-            let what = if *field {
+            let what = if field.is_some() {
                 "a `gh api` field file"
             } else {
                 "a `gh api --input` body"
@@ -2204,8 +2208,8 @@ impl Wrapper<'_> {
                     EXIT_USAGE,
                 ));
             }
-            let found = if *field {
-                identity::api_field_file_credential(&bytes)
+            let found = if let Some(key) = field {
+                identity::api_field_file_credential_for(key, &bytes)
             } else {
                 identity::api_input_credential(&bytes)
             };

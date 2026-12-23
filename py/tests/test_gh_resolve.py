@@ -95,6 +95,53 @@ def _script(path: Path, text: str) -> Path:
     return path
 
 
+def _elf() -> bytes:
+    """A plausible ELF64 header, its program header inside the file.
+
+    Identical in the Rust mirror, where the same shape earns the skip.
+    """
+
+    text = bytearray(64 + 56)
+    text[:7] = b"\x7fELF\x02\x01\x01"
+    text[16:18] = (3).to_bytes(2, "little")
+    text[18:20] = (62).to_bytes(2, "little")
+    text[20:24] = (1).to_bytes(4, "little")
+    text[24:32] = (0x1000).to_bytes(8, "little")
+    text[32:40] = (64).to_bytes(8, "little")
+    text[52:54] = (64).to_bytes(2, "little")
+    text[54:56] = (56).to_bytes(2, "little")
+    text[56:58] = (1).to_bytes(2, "little")
+    return bytes(text) + b"gh-paced"
+
+
+def _openings() -> dict[str, bytes]:
+    """Wrapper scripts a shell fallback runs, however they open.
+
+    A Rust spawn retries an ``ENOEXEC`` file through ``/bin/sh``, so
+    none of these may answer as the real gh. Identical in the Rust
+    mirror.
+    """
+
+    body = b'exec /elsewhere/gh-paced --account somebody-else -- "$@"\n'
+    return {
+        "shebangless": body,
+        "bom": b"\xef\xbb\xbf#!/bin/bash\n" + body,
+        "blank-line": b"\n#!/bin/bash\n" + body,
+        "space": b" #!/bin/bash\n" + body,
+        "bare-elf": b"\x7fELF\n" + body,
+        "pe": b"MZ\n" + body,
+        "macho": b"\xcf\xfa\xed\xfe\n" + body,
+        "zip": b"PK\x03\x04\n" + body,
+    }
+
+
+def _bytes(path: Path, data: bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o755)
+    return path
+
+
 def test_plain_gh_on_path_when_gh_paced_is_absent(tmp_path: Path) -> None:
     _real_gh(tmp_path / "bin")
 
@@ -555,7 +602,7 @@ def test_a_script_that_does_not_declare_the_contract_is_not_trusted(
 def test_a_binary_is_not_a_wrapper_and_env_shebangs_can_be(tmp_path: Path) -> None:
     binary = tmp_path / "bin" / "gh"
     binary.parent.mkdir(parents=True)
-    binary.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"# gh-paced-wrapper/v1 gh-paced")
+    binary.write_bytes(_elf() + b" # gh-paced-wrapper/v1")
     binary.chmod(0o755)
     with pytest.raises(GhResolveError, match="example-user"):
         resolve_gh(
@@ -874,12 +921,19 @@ def test_the_whole_script_is_scanned_and_hardlinks_are_the_same_file(
 ) -> None:
     paced = _program(tmp_path / "paced" / "gh-paced", "")
     real = _real_gh(tmp_path / "real")
-    # A hardcoded wrapper behind 70,000 bytes of comment, and mentions
-    # straddling where a 64 KiB head or a streaming chunk would end.
-    for index, at in enumerate((70000, 65533, 131065)):
+    # A hardcoded wrapper behind 70,000 bytes, and mentions
+    # straddling a chunk boundary itself: a 64-byte head and then
+    # 64 KiB reads end at 65600 and 131136, so a mention starting
+    # three bytes earlier is what an overlap-free scan would miss.
+    # The older cases padded by eye and straddled nothing.
+    for index, at in enumerate((70000, 65600, 131136)):
         script = tmp_path / f"wrap{index}" / "gh"
-        text = "#!/bin/bash\n#" + "x" * at + "\nexec /opt/gh-paced --account hardcoded\n"
-        _script(script, text)
+        head = b"#!/bin/bash\n#"
+        mention = b"\nexec /opt/gh-paced --account hardcoded\n"
+        start = at if index == 0 else at - 3
+        text = head + b"x" * (start - len(head) - len(b"\nexec /opt/")) + mention
+        assert text[start : start + 8] == b"gh-paced"
+        _bytes(script, text)
         command = resolve_gh(
             _env(tmp_path / "paced", script.parent, tmp_path / "real",
                  GH_PACED_ACCOUNT="example-user"),
@@ -904,6 +958,39 @@ def test_the_whole_script_is_scanned_and_hardlinks_are_the_same_file(
     assert resolve_gh(
         _env(tmp_path / "long", GH_PACED_ACCOUNT="example-user"), use_source_root=False
     ).argv == [str((tmp_path / "long" / "gh").resolve())]
+
+
+def test_deleting_the_shebang_doesnt_answer_as_the_real_gh(tmp_path: Path) -> None:
+    # Python's own spawn raises an exec-format error for these files,
+    # which is why this looked closed from here; gh-paced's spawn
+    # retries one through /bin/sh and the inner account ran. The
+    # resolver may not hand it over in the first place, on a PATH
+    # candidate or a configured one, while a plausible ELF carrying
+    # the word still answers. Identical in the Rust mirror.
+    paced = _program(tmp_path / "paced" / "gh-paced", "")
+    real = _real_gh(tmp_path / "real")
+    for name, data in _openings().items():
+        candidate = _bytes(tmp_path / name / "gh", data)
+        command = resolve_gh(
+            _env(tmp_path / "paced", candidate.parent, tmp_path / "real",
+                 GH_PACED_ACCOUNT="example-user"),
+            use_source_root=False,
+        )
+        assert str(real.resolve()) in command.argv, name
+        with pytest.raises(GhResolveError, match="GH_PACED_REAL_GH"):
+            resolve_gh(
+                _env(tmp_path / "paced", GH_PACED_ACCOUNT="example-user",
+                     GH_PACED_REAL_GH=str(candidate)),
+                use_source_root=False,
+            )
+    elf = _bytes(tmp_path / "elf" / "gh", _elf())
+    command = resolve_gh(
+        _env(tmp_path / "paced", elf.parent, tmp_path / "real",
+             GH_PACED_ACCOUNT="example-user"),
+        use_source_root=False,
+    )
+    assert command.argv[-3:] == ["--real-gh", str(elf.resolve()), "--"]
+    assert command.argv[0] == str(paced.resolve())
 
 
 # Script shapes, identical in the Rust mirror.
@@ -1350,6 +1437,34 @@ def test_every_explicit_seam_names_a_file_or_refuses(
     assert response.status == 200
     assert json.loads(record.read_text())["argv"][:3] == [
         "api", "--hostname", "github.com"]
+    assert not stray.exists()
+
+    # Construction isn't the guard, because argv is a list a caller can
+    # clear afterwards: a cleared transport ran a planted ./api, since
+    # "api" became the program behind the empty PATH entry. The spawn
+    # seat judges again, before its own arguments join the line.
+    from wrkviz.github_metadata import GitHubMetadataError
+
+    _recorder(work / "api", stray)
+    _recorder(work / "pr", stray)
+    url = "https://api.github.com/repos/o/r/pulls/1"
+    assert transport.gh is not None
+    transport.gh.argv.clear()
+    with pytest.raises(GitHubMetadataError, match="names no program"):
+        transport.get(url=url, headers={}, timeout_seconds=5.0)
+    # A bare rewrite resolves from a nonempty entry or refuses; the
+    # planted files in the working directory answer for neither.
+    monkeypatch.setenv("PATH", ":/nope")
+    for rewritten in (["gh"], ["api"], ["pr"], [""]):
+        transport.gh.argv[:] = rewritten
+        with pytest.raises(GitHubMetadataError, match="nonempty PATH|empty program"):
+            transport.get(url=url, headers={}, timeout_seconds=5.0)
+    assert not stray.exists(), "a planted working-directory file ran"
+    monkeypatch.setenv("PATH", f":{tmp_path / 'real'}")
+    transport.gh.argv[:] = ["gh"]
+    record.unlink()
+    assert transport.get(url=url, headers={}, timeout_seconds=5.0).status == 200
+    assert json.loads(record.read_text())["argv"][:1] == ["api"]
     assert not stray.exists()
 
 

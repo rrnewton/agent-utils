@@ -237,37 +237,52 @@ pub fn retargeting_git_variable(name: &str) -> bool {
 /// `PIP_TRUSTED_HOST`, `GODEBUG`, and anything ending in `_CA_BUNDLE`,
 /// `_CA_CERTS`, `_CA_CERT`, `_CAINFO` or `_CAPATH`
 /// (`REQUESTS_CA_BUNDLE` and `NODE_EXTRA_CA_CERTS` among them).
-/// `NODE_OPTIONS`, `RUBYOPT` and `PERL5OPT` go with the JVM options,
-/// because each one preloads code into a stack an extension might run,
-/// which is a transport chosen for one call however it's spelled. A
-/// prefix list wasn't the whole class, though: `NPM_CONFIG_STRICT_SSL`
-/// turns verification off for npm without standing under any prefix
-/// above, so a name carrying an `SSL` or `TLS` component goes wherever
-/// the component stands, and `LD_PRELOAD` preloads code into gh itself
-/// rather than into some stack beside it. The whole dynamic-loader
-/// family goes with it (`LD_`, `DYLD_`), beside the shell and Python
-/// startup files (`BASH_ENV`, `ENV`, `PYTHONSTARTUP`). That's a real
-/// cost worth naming: a caller who exports `LD_LIBRARY_PATH` so an
-/// extension finds its libraries, or names a TLS version their stack
-/// should use, doesn't get either through the pacer. A standing
-/// configuration can still name an authority, the system store
-/// included; what can't is one call. The proxies themselves stay, and
-/// they're a named limit rather than part of this class.
+/// Code loading answers by family for the same reason. Naming the
+/// startup switches one at a time dropped `PYTHONSTARTUP` while
+/// `PYTHONPATH` — which preloads code into non-interactive Python
+/// more reliably — rode through, so the whole family of every common
+/// interpreter and build tool goes (`PYTHON`, `PERL`, `RUBY`,
+/// `NODE_`, `LUA_`, `PHP`, `DOTNET_`, `JAVA` and `JDK`, `CARGO_`,
+/// `RUSTC`, `GEM_`, `BUNDLE_`, `JULIA_`, `GOFLAGS` and its kin among
+/// them), with `CLASSPATH`, the shell startup files (`BASH_ENV`,
+/// `ENV`, `ZDOTDIR`) and any name shaped like a code path, a startup
+/// hook or a preload beside them, whoever's stack it belongs to.
+/// `PATH` itself stays, and so do `MANPATH`, `INFOPATH` and a plain
+/// `DATA_PATH`, because gh finds its programs through the first and
+/// the others don't load anything. A prefix list wasn't the whole TLS
+/// class either: `NPM_CONFIG_STRICT_SSL` turns verification off for
+/// npm without standing under any prefix above, so `SSL` or `TLS` as a
+/// component, at either end of a run, or glued to the word it governs
+/// (`PGSSLMODE`, `SSLKEYLOGFILE`) goes wherever it stands, while
+/// `CROSSLINE_DIR` only crosses the letters and stays. The whole
+/// dynamic-loader family goes with them (`LD_`, `DYLD_`), since
+/// `LD_PRELOAD` preloads code into gh itself rather than into some
+/// stack beside it. That's a real cost worth naming: a caller who
+/// exports `LD_LIBRARY_PATH` or `PYTHONPATH` so an extension finds
+/// its code, or names a TLS version their stack should use, doesn't
+/// get any of it through the pacer, and an interpreter variable that
+/// chooses nothing dangerous, such as `PYTHONIOENCODING`, goes with
+/// its family. A standing configuration can still name an authority,
+/// the system store included; what can't is one call. The proxies
+/// themselves stay, and they're a named limit rather than part of
+/// this class.
 ///
-/// GitHub token aliases answer by meaning rather than by prefix. A
-/// name whose components say GitHub — `GH`, `GITHUB`, `GHE`, `GHCR`
-/// or `ACTIONS` standing anywhere among them — and whose components
-/// also name a credential goes, and so does a glued spelling like
-/// `GITHUBTOKEN` or `GHTOKEN`, where what follows the GitHub word is
-/// itself a credential key. The prefix reading this replaces let
-/// `GHCR_TOKEN`, `GHE_TOKEN`, `GITHUBTOKEN`, `ACTIONS_RUNTIME_TOKEN`,
-/// `GH_AUTHENTICATION` and a plain `MY_GITHUB_PAT` ride through, which
-/// is the next alias somebody invents arriving early. The rule still
-/// stops at GitHub on purpose. A generic `*_TOKEN` or
-/// credential-shaped sweep would take `SSH_AUTH_SOCK` and
+/// GitHub token aliases answer by meaning rather than by position. A
+/// name carrying a GitHub word anywhere in any run, in any case —
+/// `GH`, `GITHUB`, `GHE`, `GHCR` or `ACTIONS` — and also naming a
+/// credential under [`credential_key`] goes, so `ACTIONSTOKEN`,
+/// `MY_GHTOKEN`, `XGITHUB_TOKEN`, `githubtoken`, `GH_KEY` and
+/// `GITHUB_RSA_KEY` need no spellings of their own. The prefix reading
+/// this replaces kept every one of those while dropping
+/// `GITHUBTOKEN` beside them, which is the next alias somebody
+/// invents arriving early. Carrying the letters is enough on the
+/// GitHub side, so `RIGHT_TOKEN` and `GHOST_TOKEN` go too; a child
+/// losing a variable gh never reads costs less than a glued alias
+/// arriving. The rule still stops at GitHub on purpose. A generic
+/// `*_TOKEN` or credential-shaped sweep would take `SSH_AUTH_SOCK` and
 /// `DBUS_SESSION_BUS_ADDRESS` with it — the keyring gh reads its
-/// stored login from needs the second — and a token for some other
-/// service is that service's business, not a second GitHub login.
+/// stored login from needs the second — and `NPM_TOKEN` is that
+/// service's business, not a second GitHub login.
 /// [`TOKEN_VARIABLES`] itself is still removed by name wherever a
 /// child is spawned, because the settled token goes back into exactly
 /// one of them.
@@ -292,26 +307,92 @@ pub fn retargeting_git_variable(name: &str) -> bool {
 /// SSH clones outright; the guides name that limit instead, since an
 /// SSH clone authenticates through a key rather than the proved token.
 pub fn per_call_child_variable(name: &str) -> bool {
-    let parts = key_components(name);
-    let github = parts
-        .iter()
-        .any(|p| matches!(p.as_str(), "gh" | "github" | "ghe" | "ghcr" | "actions"))
-        // A glued alias has no component boundary to read, so what
-        // follows the GitHub word has to be a credential key itself:
-        // `GITHUBTOKEN` and `GHTOKEN` go, while `GHOST` and
-        // `GITHUBER` name nothing.
-        || ["GITHUB", "GHCR", "GHE", "GH"]
+    let runs: Vec<String> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|r| !r.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    // Every GitHub word wherever it stands, in any case; position is
+    // what the old reading leaned on and what `MY_GHTOKEN` walked
+    // past. `github` needs its own entry beside `gh`, since the name
+    // doesn't contain the initialism's letters together.
+    let github = runs.iter().any(|r| {
+        ["github", "gh", "actions"]
             .iter()
-            .any(|word| name.strip_prefix(word).is_some_and(credential_key));
+            .any(|word| r.contains(word))
+    });
+    let upper = name.to_ascii_uppercase();
+    // `SSL` or `TLS` governing something: a whole run, either end of
+    // one, or glued to the word it governs. Letters merely crossed
+    // by another word (`CROSSLINE`, `CLASSLOAD`) govern nothing.
+    let tls = runs.iter().any(|run| {
+        ["ssl", "tls"].iter().any(|word| {
+            run.starts_with(word)
+                || run.ends_with(word)
+                || run.match_indices(word).any(|(at, _)| {
+                    [
+                        "mode", "cert", "verify", "key", "ca", "trust", "version", "protocol",
+                        "cipher", "file", "dir", "path", "store", "keylog", "log", "options",
+                        "config", "conf", "ctx", "context", "engine", "provider", "modules",
+                        "root", "crl", "enabled", "disabled", "required", "prefer", "min", "max",
+                    ]
+                    .iter()
+                    .any(|g| run[at + word.len()..].starts_with(g))
+                })
+        })
+    });
+    // A code path whoever's stack it is, judged by what stands
+    // before `PATH`: code gets loaded from a module, plugin, library
+    // or toolchain path and not from `MANPATH` or `DATA_PATH`.
+    let code_path = upper.contains("PRELOAD")
+        || upper.contains("STARTUP")
+        || [
+            "MODULEPATH",
+            "LOADPATH",
+            "LIBPATH",
+            "CLASSPATH",
+            "PLUGINPATH",
+        ]
+        .iter()
+        .any(|w| upper.contains(w))
+        || upper.ends_with("_HOOKS")
+        || upper.ends_with("_LIBS")
+        || upper.strip_suffix("_PATH").is_some_and(|owner| {
+            [
+                "MODULE",
+                "PLUGIN",
+                "EXTENSION",
+                "LIBRARY",
+                "LIB",
+                "INCLUDE",
+                "CLASS",
+                "SCRIPT",
+                "CODE",
+                "EXEC",
+                "IMPORT",
+                "LOAD",
+                "SEARCH",
+                "BIN",
+                "SDK",
+                "TOOLCHAIN",
+                "COMPILER",
+                "INTERPRETER",
+                "RUNTIME",
+                "ENGINE",
+                "GEM",
+                "BUNDLE",
+            ]
+            .iter()
+            .any(|w| owner == *w || owner.ends_with(&format!("_{w}")) || owner.ends_with(w))
+        });
     retargeting_git_variable(name)
         || (github && credential_key(name))
-        // `PGSSLMODE` glues the word in, so the component only has
-        // to carry it.
-        || parts.iter().any(|p| p.contains("ssl") || p.contains("tls"))
-        || name.starts_with("LD_")
-        || name.starts_with("DYLD_")
+        || tls
+        || code_path
+        || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
         || matches!(
-            name,
+            upper.as_str(),
             "SSLKEYLOGFILE"
                 | "KEYLOGFILE"
                 | "KEYLOG_FILE"
@@ -345,22 +426,91 @@ pub fn per_call_child_variable(name: &str) -> bool {
                 | "PYTHONSTARTUP"
                 | "NPM_CONFIG_CAFILE"
                 | "NODE_EXTRA_CA_CERTS"
+                | "ZDOTDIR"
+                | "KSH_ENV"
+                | "SHELLOPTS"
+                | "BASHOPTS"
+                | "PROMPT_COMMAND"
+                | "CDPATH"
+                | "CLASSPATH"
+                | "CPATH"
+                | "LIBRARY_PATH"
+                | "GOFLAGS"
+                | "GOENV"
+                | "GOTOOLCHAIN"
+                | "GOEXPERIMENT"
+                | "CC"
+                | "CXX"
+                | "CPP"
+                | "LD"
+                | "AR"
+                | "CFLAGS"
+                | "CXXFLAGS"
+                | "CPPFLAGS"
+                | "LDFLAGS"
+                | "MAKEFLAGS"
+                | "RUSTFLAGS"
+                | "RUSTDOCFLAGS"
         )
         || [
+            // TLS stacks, then every common interpreter and build
+            // tool whole: which of a family's variables loads code
+            // isn't a distinction one call should lean on, and a new
+            // variable in a known family needs no entry here.
             "SSL_",
             "OPENSSL_",
             "CURL_",
             "GNUTLS_",
             "X509_",
-            "NODE_TLS_",
-            "DENO_TLS_",
-            "PERL_LWP_SSL_",
-            "CARGO_HTTP_",
-            "BUN_CONFIG_TLS",
             "GH_DEBUG",
+            "PYTHON",
+            "PERL",
+            "RUBY",
+            "NODE_",
+            "NODEPATH",
+            "LUA_",
+            "PHP",
+            "DOTNET_",
+            "JAVA",
+            "JDK",
+            "_JAVA",
+            "CARGO_",
+            "RUSTC",
+            "GEM_",
+            "BUNDLE_",
+            "JULIA_",
+            "DENO_",
+            "BUN_",
+            "NPM_CONFIG_",
+            "YARN_",
+            "PNPM_",
+            "PIP_",
+            "UV_",
+            "COMPOSER_",
+            "GRADLE_",
+            "MAVEN_",
+            "SBT_",
+            "SCALA_",
+            "KOTLIN_",
+            "GROOVY_",
+            "CLOJURE_",
+            "ERL_",
+            "ELIXIR_",
+            "GHC_",
+            "OCAML",
+            "GUILE_",
+            "TCL",
+            "R_LIBS",
+            "R_PROFILE",
+            "R_ENVIRON",
+            "R_HOME",
+            "PKG_CONFIG_",
+            "CMAKE_",
+            "ZSH_",
+            "FISH_",
         ]
         .iter()
-        .any(|prefix| name.starts_with(prefix))
+        .any(|prefix| upper.starts_with(prefix))
         || [
             "_CA_BUNDLE",
             "_CA_CERTS",
@@ -376,7 +526,7 @@ pub fn per_call_child_variable(name: &str) -> bool {
             "_KEYSTORE",
         ]
         .iter()
-        .any(|suffix| name.ends_with(suffix))
+        .any(|suffix| upper.ends_with(suffix))
 }
 
 /// Whether two hostnames name the same target.
@@ -640,38 +790,52 @@ fn key_components(key: &str) -> Vec<String> {
 /// Whether a key names a credential, in a query, a field, a header or
 /// free text.
 ///
-/// The key answers by what its components mean, not by a spelling list
-/// the next spelling walks past. Components come from separators and
-/// camel case first, so `access_token`, `accessToken` and
-/// `X-Api-Key` are the words they spell. A joined compound then answers
-/// for a credential stem at either end: `accesstoken`, `clientsecret`
-/// and `refreshcredential` end in one, while `passwordhash`,
-/// `tokenstring`, `authcookie` and `sessionid` begin with one and carry
-/// only a suffix that says how the credential is held. A `key` counts
-/// only with a modifier that makes it a secret — `privatekey`,
-/// `accesskey`, `signing_key`, `encryptionkey` — because GitHub's cache
-/// list takes a bare `key`, and `sort_key`, `public_key`, `monkey` and
-/// `keyboard` mean something else. A plural is ordinary glue too, so
-/// `passwords`, `secrets`, `cookies` and `tokens` answer for their
-/// singulars — an earlier reading kept `tokens` benign as a count and
-/// let the other plurals through with it, which wasn't a distinction
-/// anything could defend. `authentication` and `authorisation` are
-/// stems beside `authorization`, since `auth` alone left both
-/// spellings carrying a suffix that made another word, and a verifier
-/// or an assertion counts wherever it stands, which is what covers
-/// `code_verifier` and `client_assertion` without naming OAuth's
-/// whole vocabulary one field at a time. `tokenizer`, `secretary`,
-/// `author`, `authenticated` and `passenger` still don't count, since
-/// none of their components is a credential word; `pass`, `cred`,
-/// `creds`, `pat`, `sig`, `pin` and `otp` count only standing alone
-/// as a component, which is what keeps those neighbours benign while
-/// `passphrase` and `passcode` are stems of their own. A variant
-/// nobody enumerated here therefore fails closed whenever it joins a
-/// credential stem to ordinary glue, and the price is a metadata name
-/// like `token_type`, which refuses beside the token it describes,
-/// and a `deploy_key` or `ssh_key` field, which refuses although
-/// GitHub's own deploy keys are public halves.
+/// The key answers by what its components mean, and an unrecognised
+/// compound fails closed rather than waiting for somebody to add it
+/// to a list. Components come from separators and camel case first,
+/// so `access_token`, `accessToken` and `X-Api-Key` are the words
+/// they spell, and the alphanumeric runs stand beside them so a
+/// spelling camel case takes apart the wrong way (`2FA`,
+/// `SAMLResponse`) still gets read joined.
+///
+/// Four shapes do the work, and each one only spells out the benign
+/// side. A credential stem counts wherever it stands and whatever
+/// follows it, except a tail that plainly makes another word:
+/// `tokenbase64`, `secretblob`, `authn`, `authenticator`, `passkey`,
+/// `keytab`, `truststore` and `private_pem` need no entries of their
+/// own, while `tokenizer`, `secretary`, `author` and `authenticated`
+/// stay the words they are. A `key`, a `code`, a `phrase` or a `seed`
+/// counts with any modifier that isn't known-benign, joined or
+/// separated, which is what closes `rsa_key`, `license_key`,
+/// `security_code`, `one_time_code`, `recoverycode`, `seed_phrase`
+/// and the next algorithm or owner nobody thought of; GitHub's cache
+/// list takes a bare `key`, and `sort_key`, `public_key`,
+/// `status_code`, `monkey`, `xcode`, `random_seed` and `catchphrase`
+/// mean something else. Material standing after one counts too, so
+/// `key_data`, `key_pem` and `codeword` don't need a modifier, while
+/// `keyboard`, `keypath`, `key_value` and `code_review` run. The
+/// short words (`pin`, `otp`, `pat`, `cred`, `pass`, `sig`, `mfa`,
+/// `2fa` and their kin) carry ordinary glue in either order, because
+/// `pincode` and `userpin` were the neighbours an exact-component
+/// reading let through, and only `spin`, `sacred`, `compass` and a
+/// few plain English words stand in the way. A connection string or a
+/// database URL counts in any joining, since the password rides
+/// inside it.
+///
+/// The one carve-out in the other direction is exact metadata:
+/// `secret_name`, `session_count` and `token_total` name or count a
+/// credential rather than holding one, in that exact shape and no
+/// wider, so `secret_name_value` refuses. Everything else pays the
+/// stated price. `token_type` and `tokentype` refuse beside the token
+/// they describe, a public `deploy_key` refuses although GitHub's own
+/// deploy keys are public halves, and an unlisted benign compound
+/// such as `promo_code` or `ratelimit_key` refuses until somebody
+/// can say why it's benign, rather than running until somebody
+/// notices it isn't.
 pub(crate) fn credential_key(key: &str) -> bool {
+    // Words that mean a credential by themselves, wherever they
+    // stand and whatever follows, bar the tails below that make a
+    // different English word.
     const STEMS: &[&str] = &[
         "token",
         "secret",
@@ -679,9 +843,9 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "passwd",
         "passphrase",
         "passcode",
+        "passkey",
         "pwd",
         "credential",
-        "credentials",
         "authorization",
         "authorisation",
         "authentication",
@@ -696,142 +860,504 @@ pub(crate) fn credential_key(key: &str) -> bool {
         "assertion",
         "keypair",
         "keystore",
+        "keytab",
+        "truststore",
         "connectionstring",
+        "connstring",
+        "connstr",
+        "mnemonic",
+        "saml",
+        "pem",
         "auth",
     ];
-    const EXACT: &[&str] = &[
-        "pass", "cred", "creds", "pat", "sig", "basic", "apikey", "pin", "otp", "totp", "csrf",
-        "xsrf", "hmac", "dsn", "pkey", "privkey", "mnemonic",
+    // Short words that mean one with ordinary glue around them, but
+    // not inside a longer English word: `pincode`, `userpin` and
+    // `mypatdata` count, while `spindle`, `patch` and `design` carry
+    // a tail that says nothing about how a value is held.
+    const SHORT: &[&str] = &[
+        "totp", "otp", "csrf", "xsrf", "hmac", "dsn", "mfa", "2fa", "pin", "pat", "creds", "cred",
+        "sig", "pass",
     ];
-    // What may follow a stem in one joined word: how the value is held,
-    // an index, or another credential word. `type` is deliberately not
-    // here in joined form (`tokentype` is metadata), although a
-    // separated `token` component already answers for `token_type`.
-    let suffix = |rest: &str| {
-        // A plural stands wherever the singular could: `secrets`,
-        // `secretvalues` and `tokens2`'s cousins all carry the same
-        // glue with an `s` in it.
-        let bare = rest.strip_suffix('s').unwrap_or(rest);
-        // `passwords2` and `token2` alike: an optional plural, then
-        // an index.
-        let indexed = rest
+    // How a value may be held, in any sequence, with plurals and an
+    // index anywhere: `secretvalues`, `tokenbytes2`, `codesets`.
+    const GLUE: &[&str] = &[
+        "value",
+        "data",
+        "string",
+        "bytes",
+        "byte",
+        "text",
+        "blob",
+        "base64",
+        "b64",
+        "encoded",
+        "encoding",
+        "hex",
+        "raw",
+        "plain",
+        "plaintext",
+        "binary",
+        "material",
+        "content",
+        "payload",
+        "file",
+        "path",
+        "header",
+        "hash",
+        "digest",
+        "code",
+        "key",
+        "id",
+        "list",
+        "array",
+        "set",
+        "item",
+        "entry",
+        "field",
+        "param",
+        "parameter",
+        "info",
+        "detail",
+        "record",
+        "pem",
+        "der",
+        "word",
+        "helper",
+        "store",
+        "ring",
+        "chain",
+        "pair",
+    ];
+    // The benign side, which is the only side worth spelling out. A
+    // modifier longer than the benign word still counts as that word
+    // when it ends in one (`httpstatus_code`, `mypublic_key`), except
+    // for the shortest, where `foobar` would otherwise borrow `bar`.
+    const BENIGN_KEY: &[&str] = &[
+        "sort",
+        "public",
+        "cache",
+        "partition",
+        "primary",
+        "foreign",
+        "unique",
+        "row",
+        "map",
+        "dict",
+        "hot",
+        "shortcut",
+        "arrow",
+        "enter",
+        "escape",
+        "function",
+        "meta",
+        "ctrl",
+        "control",
+        "shift",
+        "alt",
+        "command",
+        "option",
+        "return",
+        "tab",
+        "delete",
+        "backspace",
+        "space",
+        "keyboard",
+        "group",
+        "join",
+        "lookup",
+        "index",
+        "search",
+        "hash",
+        "shard",
+        "routing",
+        "idempotency",
+        "dedupe",
+        "dedup",
+        "correlation",
+        "natural",
+        "surrogate",
+        "composite",
+        "candidate",
+        "alternate",
+        "reference",
+        "object",
+        "file",
+        "path",
+        "name",
+        "label",
+        "tag",
+        "config",
+        "setting",
+        "preference",
+        "registry",
+        "json",
+        "yaml",
+        "field",
+        "column",
+        "record",
+        "item",
+        "entry",
+        "node",
+        "edge",
+        "tree",
+        "parent",
+        "child",
+        "color",
+        "colour",
+        "chroma",
+        "answer",
+        "legend",
+        "major",
+        "minor",
+        "mon",
+        "don",
+        "tur",
+        "hoc",
+        "whis",
+        "low",
+        "turn",
+    ];
+    const BENIGN_CODE: &[&str] = &[
+        "status",
+        "error",
+        "exit",
+        "country",
+        "postal",
+        "color",
+        "colour",
+        "http",
+        "response",
+        "reason",
+        "result",
+        "return",
+        "fault",
+        "warning",
+        "category",
+        "type",
+        "class",
+        "product",
+        "item",
+        "airport",
+        "currency",
+        "language",
+        "locale",
+        "region",
+        "state",
+        "province",
+        "area",
+        "dial",
+        "trans",
+        "hard",
+        "short",
+        "source",
+        "byte",
+        "post",
+        "hash",
+        "check",
+        "key",
+        "scan",
+        "char",
+        "character",
+        "escape",
+        "control",
+        "function",
+        "tracking",
+        "reference",
+        "internal",
+        "external",
+        "legacy",
+        "version",
+        "build",
+        "release",
+        "test",
+        "example",
+        "sample",
+        "demo",
+        "zip",
+        "sku",
+        "bar",
+        "uni",
+        "de",
+        "en",
+        "re",
+        "op",
+        "qr",
+        "g",
+        "x",
+    ];
+    const BENIGN_PHRASE: &[&str] = &[
+        "search", "catch", "exact", "query", "match", "key", "common", "english", "noun", "verb",
+        "full", "whole", "given",
+    ];
+    const BENIGN_SEED: &[&str] = &[
+        "random",
+        "rng",
+        "prng",
+        "hash",
+        "test",
+        "fuzz",
+        "property",
+        "simulation",
+        "model",
+        "training",
+        "data",
+        "flower",
+        "plant",
+        "bird",
+        "lin",
+        "flax",
+    ];
+    // Owners whose URL carries a password inside it.
+    const URL_OWNERS: &[&str] = &[
+        "database",
+        "redis",
+        "postgres",
+        "postgresql",
+        "mysql",
+        "mariadb",
+        "mongo",
+        "mongodb",
+        "amqp",
+        "rabbit",
+        "connection",
+        "conn",
+        "dsn",
+        "db",
+    ];
+    // Ordinary glue, in any sequence: a plural, an index, or words
+    // saying how the value is held, so `codesets2` and
+    // `secretvaluesdata` don't each need a spelling of their own.
+    // A tail that isn't glue is what keeps `spindle` and `patch`
+    // English.
+    fn glue(rest: &str) -> bool {
+        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
+        if rest
             .strip_prefix('s')
-            .unwrap_or(rest)
-            .bytes()
-            .all(|b| b.is_ascii_digit());
-        !rest.is_empty()
-            && (rest == "s"
-                || indexed
-                || matches!(
-                    bare,
-                    "id" | "key"
-                        | "value"
-                        | "code"
-                        | "header"
-                        | "string"
-                        | "hash"
-                        | "digest"
-                        | "byte"
-                        | "text"
-                        | "data"
-                        | "material"
-                        | "file"
-                        | "path"
-                        | "list"
-                        | "array"
-                        | "set"
-                )
-                || STEMS.iter().any(|stem| {
-                    rest == *stem || rest.ends_with(stem) || bare == *stem || bare.ends_with(stem)
-                }))
+            .is_some_and(|r| r.is_empty() || r.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        GLUE.iter().any(|word| {
+            rest.strip_prefix(word)
+                .is_some_and(|r| glue(r) || r.strip_prefix('s').is_some_and(glue))
+        })
+    }
+    let benign = |word: &str, list: &[&str]| {
+        list.iter()
+            .any(|b| word == *b || (b.len() >= 4 && word.ends_with(b)))
     };
-    let key_modifier = |word: &str| {
-        [
-            "private",
-            "access",
-            "api",
-            "secret",
-            "signing",
-            "encryption",
-            "encrypted",
-            "master",
-            "client",
-            "auth",
-            "session",
-            "credential",
-            "bearer",
-            "oauth",
-            "ssh",
-            "deploy",
-            "gpg",
-            "pgp",
-            "host",
-            "ssl",
-            "tls",
-            "hmac",
-            "shared",
-            "consumer",
-            "service",
-            "account",
-            "storage",
-            "vault",
-            "recovery",
-            "device",
-            "user",
-            "certificate",
-            "cert",
-        ]
-        .iter()
-        .any(|m| word == *m || word.ends_with(m))
+    // Material standing after a word, with glue behind it:
+    // `keydata2`, `codewords`, `seedphrase` (through `phrase`).
+    let forward = |rest: &str, words: &[&str]| {
+        words.iter().any(|word| {
+            rest.strip_prefix(word)
+                .is_some_and(|r| glue(r) || r.strip_prefix('s').is_some_and(glue))
+        })
+    };
+    // A word that needs a modifier or material beside it, the
+    // modifiers known to mean something else, and the material that
+    // may stand after it. `key_value`, `code_review`, `seed_value`
+    // and `phrase_search` run because what follows them isn't here.
+    let compounds: [(&str, &[&str], &[&str]); 4] = [
+        (
+            "key",
+            BENIGN_KEY,
+            &[
+                "data", "material", "file", "ring", "chain", "tab", "store", "pair", "blob",
+                "base64", "encoded", "bytes", "text", "der", "content",
+            ],
+        ),
+        (
+            "code",
+            BENIGN_CODE,
+            &[
+                "value", "data", "string", "bytes", "text", "blob", "base64", "encoded",
+                "material", "word", "phrase",
+            ],
+        ),
+        ("phrase", BENIGN_PHRASE, &[]),
+        (
+            "seed",
+            BENIGN_SEED,
+            &["words", "word", "material", "backup", "recovery"],
+        ),
+    ];
+    let part_credential = |part: &str| {
+        // Plain English that ends in a short word. The list stays
+        // this short on purpose: an unlisted word ending in `pin`
+        // refuses, which is the price the other direction kept
+        // charging to `userpin`.
+        if matches!(
+            part,
+            "spin"
+                | "spins"
+                | "sacred"
+                | "compat"
+                | "compass"
+                | "bypass"
+                | "surpass"
+                | "trespass"
+                | "overpass"
+                | "underpass"
+                | "expat"
+        ) {
+            return false;
+        }
+        if part == "basic"
+            || part
+                .strip_prefix("basic")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+        let stem = STEMS.iter().any(|stem| {
+            part.match_indices(stem).any(|(at, _)| {
+                let tail = &part[at + stem.len()..];
+                // Only a tail that plainly makes another word saves
+                // a stem. `authenticator` isn't on the list beside
+                // `authenticated`, because an authenticator's value
+                // is a credential and an adjective isn't.
+                !match *stem {
+                    "token" => matches!(
+                        tail,
+                        "izer"
+                            | "izers"
+                            | "ise"
+                            | "ize"
+                            | "ised"
+                            | "ized"
+                            | "ising"
+                            | "izing"
+                            | "isation"
+                            | "ization"
+                            | "isations"
+                            | "izations"
+                    ),
+                    "secret" => matches!(
+                        tail,
+                        "ary"
+                            | "aries"
+                            | "ion"
+                            | "ions"
+                            | "ive"
+                            | "ively"
+                            | "e"
+                            | "ed"
+                            | "es"
+                            | "ing"
+                    ),
+                    "auth" => matches!(
+                        tail,
+                        "or" | "ors"
+                            | "ored"
+                            | "oring"
+                            | "orial"
+                            | "ority"
+                            | "oritative"
+                            | "oritatively"
+                            | "orship"
+                            | "entic"
+                            | "entically"
+                            | "enticity"
+                            | "enticated"
+                            | "enticating"
+                    ),
+                    "credential" => tail == "ed",
+                    _ => false,
+                }
+            })
+        });
+        if stem {
+            return true;
+        }
+        if SHORT.iter().any(|word| {
+            part.match_indices(word)
+                .any(|(at, _)| glue(&part[at + word.len()..]))
+        }) {
+            return true;
+        }
+        if compounds.iter().any(|(word, benign_words, material)| {
+            part.match_indices(word).any(|(at, _)| {
+                let (before, after) = (&part[..at], &part[at + word.len()..]);
+                // Any modifier that isn't known-benign, with glue
+                // behind the word, or material after a bare word.
+                (!before.is_empty() && !benign(before, benign_words) && glue(after))
+                    || (before.is_empty() && forward(after, material))
+            })
+        }) {
+            return true;
+        }
+        let bare = part.strip_suffix('s').unwrap_or(part);
+        bare.strip_suffix("url")
+            .or_else(|| bare.strip_suffix("uri"))
+            .is_some_and(|owner| {
+                !owner.is_empty() && URL_OWNERS.iter().any(|o| owner == *o || owner.ends_with(o))
+            })
     };
     let parts = key_components(key);
-    // A key's modifier usually stands before it. Material, a pair, a
-    // store or a file standing after one says the same thing, and a
-    // connection string carries its password inside it, so those
-    // pairs count in the order they're written.
-    if parts.windows(2).any(|w| {
-        (matches!(w[1].as_str(), "key" | "keys") && key_modifier(&w[0]))
-            || (w[0] == "key"
-                && matches!(
-                    w[1].as_str(),
-                    "material" | "pair" | "store" | "file" | "ring"
-                ))
-            || (w[0] == "connection" && w[1] == "string")
-            || (matches!(
-                w[0].as_str(),
-                "recovery" | "backup" | "device" | "verification"
-            ) && matches!(w[1].as_str(), "code" | "codes"))
+    // Exact metadata, and only that shape: a stem that names or
+    // counts a credential holds none, while anything standing
+    // beside it (`secret_name_value`, `my_secret_name`) answers
+    // through the shapes below.
+    let joined = parts.concat();
+    if [
+        "token",
+        "secret",
+        "session",
+        "cookie",
+        "password",
+        "credential",
+        "apikey",
+    ]
+    .iter()
+    .any(|stem| {
+        ["name", "count", "total"]
+            .iter()
+            .any(|meta| joined == format!("{stem}{meta}") || joined == format!("{stem}s{meta}"))
     }) {
-        return true;
+        return false;
     }
-    parts.iter().any(|part| {
-        // `creds2` and `pat2` are the exact word with an index.
-        EXACT.contains(&part.trim_end_matches(|c: char| c.is_ascii_digit()))
-            // A stem anywhere in one joined word counts, whatever
-            // glue stands before it, as long as what follows says only
-            // how the value is held: `clientsecretstring` and
-            // `sessioncredentialbytes` are compounds, while
-            // `tokenizer`, `secretary` and `author` carry a suffix
-            // that makes another word.
-            || STEMS.iter().any(|stem| {
-                part.match_indices(stem).any(|(at, _)| {
-                    let rest = &part[at + stem.len()..];
-                    rest.is_empty() || suffix(rest)
-                })
-            })
-            || part.match_indices("key").any(|(at, _)| {
-                let (before, rest) = (&part[..at], &part[at + 3..]);
-                (!before.is_empty()
-                    && key_modifier(before)
-                    && (rest.is_empty() || rest == "s" || suffix(rest)))
-                    // `keymaterial` and `keyfile` in joined form.
-                    // `keyboard`, `keynote` and `keypath` carry a
-                    // suffix that makes another word, so the list
-                    // here is narrower than [`suffix`].
-                    || (before.is_empty()
-                        && matches!(rest, "material" | "file" | "files" | "ring"))
-            })
-    })
+    // The same compounds, separated. A known-benign modifier keeps
+    // its word benign even with material behind it, so
+    // `public_key_data` and `status_code_value` run while `key_data`
+    // and `code_value` don't.
+    for (i, part) in parts.iter().enumerate() {
+        let before = i.checked_sub(1).map(|j| parts[j].as_str());
+        let after = parts.get(i + 1).map(String::as_str);
+        if let Some((_, benign_words, material)) = compounds
+            .iter()
+            .find(|(word, _, _)| part == word || part == &format!("{word}s"))
+        {
+            if before.is_some_and(|b| !benign(b, benign_words)) {
+                return true;
+            }
+            if before.is_none_or(|b| !benign(b, benign_words))
+                && after.is_some_and(|a| forward(a, material))
+            {
+                return true;
+            }
+        }
+        if matches!(part.as_str(), "conn" | "connection")
+            && after.is_some_and(|a| matches!(a, "string" | "str" | "url" | "uri" | "dsn"))
+        {
+            return true;
+        }
+        if matches!(part.as_str(), "url" | "uri")
+            && before.is_some_and(|b| URL_OWNERS.iter().any(|o| b == *o || b.ends_with(o)))
+        {
+            return true;
+        }
+    }
+    // Components and the runs they came from both answer, since
+    // camel case takes `2FA` and `SAMLResponse` apart in places no
+    // compound stands.
+    parts.iter().any(|part| part_credential(part))
+        || key
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|r| !r.is_empty())
+            .any(|r| part_credential(&r.to_ascii_lowercase()))
 }
 
 /// Most percent-decoding rounds judging or redaction will do. Each
@@ -883,66 +1409,88 @@ fn percent_decoded_round(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Whether decoded text carries a named credential anywhere a parameter
-/// could stand. Every `=` and `:` answers, with the name read back to
-/// the last separator — query, fragment, matrix, comma and pipe lists,
-/// a slash, a quote, or an earlier `=` — so `?x=1,token=…`,
-/// `user/token=…`, a nested `q=token=…` and a JSON `"token": "…"` are
-/// one question rather than four lists. A comma isn't a standard query
-/// separator, which doesn't matter here: a front end or a list parser
-/// that treats it as one is exactly the habit the wrapper won't lean
-/// on. The value has to hold something, so `token=` and `token=&x=1`
-/// stay absent, and a colon doing ordinary work (`https:`, a time, a
-/// search qualifier like `author:`) names no credential.
-fn named_credential(text: &str) -> bool {
+/// The key standing before the `=` or `:` at `at`, with where it
+/// starts, when one does.
+///
+/// This is the one reader behind the credential scan, the method
+/// override scan and the scrubber, because readers that disagreed
+/// are what let a quoted or spaced key through: the quote right
+/// before a JSON colon counted as a separator, so `"token": "…"`
+/// read back empty and canonical TOML's `token = "…"` did the same
+/// work with a space. Trailing spaces, tabs and quotes (single,
+/// double or backtick, in any mixture) therefore come off first, and
+/// what remains reads back over the characters a key is made of —
+/// brackets included, so `a[token] = …` and `"a[secret]" : …` keep
+/// their nesting — stopping at whatever separator stands before it,
+/// which is why the caller doesn't need to know whether it was
+/// reading a query, a matrix parameter, JSON, TOML or a header.
+fn key_before_separator(text: &str, at: usize) -> Option<(usize, &str)> {
     let bytes = text.as_bytes();
-    let separator = |b: u8| {
-        matches!(
-            b,
-            b'?' | b'&'
-                | b'#'
-                | b';'
-                | b','
-                | b'|'
-                | b'/'
-                | b'\\'
-                | b' '
-                | b'\t'
-                | b'\n'
-                | b'\r'
-                | b'('
-                | b')'
-                | b'{'
-                | b'}'
-                | b'<'
-                | b'>'
-                | b'"'
-                | b'\''
-                | b'`'
-                | b'='
-                | b':'
-        )
-    };
-    for (i, &b) in bytes.iter().enumerate() {
-        if !matches!(b, b'=' | b':') {
-            continue;
-        }
-        // The value, with the spacing and quoting JSON puts around it
-        // already gone. Nothing, or another separator, is no value.
-        let rest = text[i + 1..].trim_start_matches([' ', '\t', '"', '\'', '`']);
-        if rest.is_empty() || rest.starts_with(['&', '#', ';', ',', '|', '?', '}', ']', ')']) {
-            continue;
-        }
-        let mut start = i;
-        while start > 0 && !separator(bytes[start - 1]) {
-            start -= 1;
-        }
-        let key = text[start..i].trim_matches([' ', '\t', '"', '\'']);
-        if !key.is_empty() && credential_key(key) {
-            return true;
-        }
+    let mut end = at;
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'\r' | b'"' | b'\'' | b'`') {
+        end -= 1;
     }
-    false
+    let mut start = end;
+    while start > 0
+        && (bytes[start - 1].is_ascii_alphanumeric()
+            || matches!(
+                bytes[start - 1],
+                b'_' | b'-' | b'.' | b'[' | b']' | b'+' | b'$'
+            ))
+    {
+        start -= 1;
+    }
+    (start < end).then_some((start, &text[start..end]))
+}
+
+/// Whether anything material stands where an assignment's value
+/// belongs. An empty, blank or empty-quoted value holds nothing, and
+/// neither does `[]` or `{}` standing alone or another parameter's
+/// separator; anything else holds something, a value on the next
+/// line included, since YAML puts one there.
+fn assignment_value_material(rest: &str) -> bool {
+    let rest = rest.trim_start_matches([' ', '\t']);
+    if let Some(quote) = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\'' | '`'))
+    {
+        let inner = &rest[quote.len_utf8()..];
+        return !inner.split(quote).next().unwrap_or("").trim().is_empty();
+    }
+    if let Some(after) = rest.strip_prefix("[]").or_else(|| rest.strip_prefix("{}")) {
+        return !(after.is_empty()
+            || after.starts_with(|c: char| {
+                c.is_whitespace() || matches!(c, '&' | '#' | ';' | ',' | '|' | '?' | '}' | ']')
+            }));
+    }
+    !rest.trim().is_empty() && !rest.starts_with(['&', '#', ';', ',', '|', '?', '}', ']', ')'])
+}
+
+/// Whether any `=` or `:` in `text` has a key `wanted` accepts and
+/// material behind it, in any spacing or quoting.
+fn named_assignment(text: &str, wanted: impl Fn(&str) -> bool) -> bool {
+    text.bytes().enumerate().any(|(i, b)| {
+        matches!(b, b'=' | b':')
+            && assignment_value_material(&text[i + 1..])
+            && key_before_separator(text, i).is_some_and(|(_, key)| wanted(key))
+    })
+}
+
+/// Whether decoded text carries a named credential anywhere a parameter
+/// could stand. Every `=` and `:` answers through
+/// [`key_before_separator`], so `?x=1,token=…`, `user/token=…`, a
+/// nested `q=token=…`, a JSON `"token" : "…"`, TOML's
+/// `token = "…"` and an endpoint's `token%20=…` are one question
+/// rather than six lists. A comma isn't a standard query separator,
+/// which doesn't matter here: a front end or a list parser that
+/// treats it as one is exactly the habit the wrapper won't lean on.
+/// The value has to hold something, so `token=`, `token=""` and
+/// `token=&x=1` stay absent, and a colon doing ordinary work
+/// (`https:`, a time, a search qualifier like `author:`) names no
+/// credential.
+fn named_credential(text: &str) -> bool {
+    named_assignment(text, credential_key)
 }
 
 /// Whether a target's query, fragment or path parameters carry a
@@ -1014,6 +1562,16 @@ pub(crate) enum Json {
 
 impl Json {
     pub(crate) fn parse(bytes: &[u8]) -> Option<Json> {
+        // The bytes answer for numbers outside the finite range
+        // before serde sees them, because which visitor a number
+        // reaches depends on features another crate in the workspace
+        // may have turned on: alone, serde reads `1e999` as infinity
+        // through `visit_f64`, while `arbitrary_precision` never
+        // sends it there at all. A body shouldn't parse in one build
+        // and refuse in another.
+        if json_number_out_of_range(bytes) {
+            return None;
+        }
         serde_json::from_slice(bytes).ok()
     }
 
@@ -1043,6 +1601,58 @@ impl Json {
     }
 }
 
+/// Whether a number outside a string names a value the finite range
+/// can't hold.
+///
+/// A four-hundred digit integer refuses beside `1e999` and
+/// `1.8e308`, because serde alone can't read it at all while an
+/// arbitrary-precision build holds it exactly, and the same body
+/// shouldn't answer two ways. A string's
+/// contents aren't numbers however they're spelled, escaped quotes
+/// included, and `1e-999` and `0e999` are finite values that happen
+/// to be zero. A token that isn't a number at all is serde's to
+/// refuse, so this scan only answers for well-formed ones.
+fn json_number_out_of_range(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => i += 2,
+                        b'"' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_digit()
+                        || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+                {
+                    i += 1;
+                }
+                let token = &bytes[start..i];
+                if std::str::from_utf8(token)
+                    .ok()
+                    .and_then(|t| t.parse::<f64>().ok())
+                    .is_some_and(|v| !v.is_finite())
+                {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 impl<'de> serde::Deserialize<'de> for Json {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Json, D::Error> {
         struct Visitor;
@@ -1061,6 +1671,8 @@ impl<'de> serde::Deserialize<'de> for Json {
                 Ok(Json::Number)
             }
             fn visit_f64<E>(self, _: f64) -> Result<Json, E> {
+                // The byte scan in `parse` already refused every
+                // number outside the finite range.
                 Ok(Json::Number)
             }
             fn visit_str<E>(self, v: &str) -> Result<Json, E> {
@@ -1097,6 +1709,82 @@ impl<'de> serde::Deserialize<'de> for Json {
     }
 }
 
+/// Whether bytes start like a JSON object or array, whatever follows.
+///
+/// The question is asked on bytes rather than text, because a byte
+/// order mark, a UTF-16 spelling or invalid UTF-8 beside the token
+/// are exactly the cases a text reading turns into clean prose.
+/// Marks and whitespace come off first, and what stands behind the
+/// brace or bracket has to be JSON's own furniture — a quoted key, a
+/// closing brace, a number, `true` — which is what keeps ordinary
+/// prose running: `{owner}/{repo} is a placeholder`,
+/// `{ viewer { login } }` and `[text](https://example.invalid)` open
+/// with a word, not with JSON. Depth, trailing text, a second
+/// document, a trailing comma and `1e999` all still look like JSON
+/// here, which is the point: the caller decides what an unparseable
+/// one means, and [`uninspectable_json`] is that decision for every
+/// place a body gets judged.
+pub(crate) fn looks_like_json(bytes: &[u8]) -> bool {
+    // A UTF-16 mark names an encoding serde won't read, so the
+    // ASCII half of each unit answers for the shape.
+    let mut owned = None;
+    for (mark, little) in [([0xff, 0xfe], true), ([0xfe, 0xff], false)] {
+        if let Some(rest) = bytes.strip_prefix(&mark) {
+            owned = Some(
+                rest.chunks(2)
+                    .map(|pair| match pair {
+                        [low, 0] if little => *low,
+                        [0, high] if !little => *high,
+                        _ => b'?',
+                    })
+                    .collect::<Vec<u8>>(),
+            );
+        }
+    }
+    let mut rest = owned.as_deref().unwrap_or(bytes);
+    loop {
+        let trimmed = rest
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(rest)
+            .trim_ascii_start();
+        if trimmed.len() == rest.len() {
+            break;
+        }
+        rest = trimmed;
+    }
+    let Some((&first, after)) = rest.split_first() else {
+        return false;
+    };
+    let after = after.trim_ascii_start();
+    match first {
+        b'{' => after.is_empty() || matches!(after[0], b'"' | b'\'' | b'}'),
+        b'[' => {
+            after.is_empty()
+                || matches!(
+                    after[0],
+                    b']' | b'{' | b'[' | b'"' | b'\'' | b'-' | b'0'..=b'9'
+                )
+                || [b"true".as_slice(), b"false", b"null"]
+                    .iter()
+                    .any(|word| after.starts_with(word))
+        }
+        _ => false,
+    }
+}
+
+/// Whether bytes start like JSON and don't parse as it, so nobody
+/// can say what's inside them.
+///
+/// A body that doesn't parse used to fall through to the raw scan,
+/// where valid JSON one level past serde's recursion limit, NDJSON,
+/// trailing bytes, a BOM and invalid UTF-8 were all read as clean
+/// text beside the token they carried, and the content guard lost a
+/// large escaped string the same way. Uninspectable isn't clean, in
+/// either place.
+pub(crate) fn uninspectable_json(bytes: &[u8]) -> bool {
+    looks_like_json(bytes) && Json::parse(bytes).is_none()
+}
+
 /// Whether a key asks a server to read the call as another method:
 /// `_method` in any nesting, or a method-override name. Server
 /// support for either spelling is unverified, and refusing the
@@ -1130,16 +1818,28 @@ pub(crate) fn method_override_header(name: &str) -> bool {
 
 /// Whether a JSON body carries a credential: a credential-named key
 /// with material under it at any depth, every duplicate occurrence
-/// counted, or a string that's wholly a credential-bearing value.
-/// Prose inside a string stays prose, since a body that mentions a
-/// URL in a sentence is a body; the string answers only when the
-/// whole of it is the shaped value.
+/// counted, or a string carrying one under the field reading. Prose
+/// inside a string stays prose, since a body that mentions a URL in
+/// a sentence is a body, and a string that's wholly JSON-like but
+/// won't parse is uninspectable there as anywhere. A `query` string
+/// is the exception in the other direction: the key already says a
+/// document belongs there, so it meets the code reading however it
+/// opens, aliases and body sentences included.
 fn json_credential(value: &Json) -> bool {
     match value {
         Json::Object(pairs) => pairs.iter().any(|(key, held)| {
-            (percent_decoded(key).is_none_or(|k| credential_key(&k)) && held.material())
-                || (method_override_key(key) && held.material())
-                || json_credential(held)
+            let decoded = percent_decoded(key);
+            if (decoded.as_deref().is_none_or(credential_key) || method_override_key(key))
+                && held.material()
+            {
+                return true;
+            }
+            if decoded.as_deref().is_some_and(query_key) {
+                if let Json::String(s) = held {
+                    return query_value_credential(s);
+                }
+            }
+            json_credential(held)
         }),
         Json::Array(items) => items.iter().any(json_credential),
         Json::String(s) => field_value_credential(s),
@@ -1147,12 +1847,360 @@ fn json_credential(value: &Json) -> bool {
     }
 }
 
-/// Whether one api field or JSON string value is wholly a
-/// credential-bearing value, encoded spellings included. Whitespace is
-/// what tells a value from prose here: `body=see https://u:pw@… for
-/// it` is text gh posts, while the URL standing alone as the value is
-/// a target the request carries, and a JSON object or array standing
-/// alone gets read as JSON however it's spaced.
+/// The shaped scans a value with nothing sentence-like in it meets.
+fn shaped_credential(text: &str) -> bool {
+    named_credential(text)
+        || password_shaped(text)
+        || embedded_url_credential(text)
+        || override_parameter(text)
+}
+
+/// Whether a word looks like a value rather than a word of a
+/// sentence: a digit, the punctuation values carry, capitals past
+/// the first letter, or real length.
+fn credential_shaped_word(word: &str) -> bool {
+    let word = word.trim_matches(|c: char| matches!(c, ',' | ';' | '.' | '!' | '?' | ')' | '('));
+    word.len() >= 24
+        || word
+            .bytes()
+            .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'+' | b'/' | b'=' | b'@' | b'\\'))
+        || word.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 2
+}
+
+/// A `Bearer`, `Basic` or `Token` scheme with material after it, in
+/// any whitespace. A tab is whitespace here, which is the whole
+/// reason `Accept: Bearer\t…` used to run.
+fn scheme_credential(value: &str) -> bool {
+    let mut words = value.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    matches!(
+        first
+            .trim_end_matches([':', ',', ';'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "bearer" | "basic" | "token"
+    ) && words.next().is_some_and(|word| {
+        word.bytes().any(|b| b.is_ascii_alphanumeric())
+            && !matches!(
+                word.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "token"
+                    | "tokens"
+                    | "auth"
+                    | "authentication"
+                    | "credential"
+                    | "credentials"
+                    | "header"
+                    | "headers"
+                    | "scheme"
+                    | "access"
+            )
+    })
+}
+
+/// One line's assignment, when the line opens with one: list,
+/// quote and comment markers and an `export` or its kin come off,
+/// then a key in any quoting, spaces or tabs, and `=` or `:`.
+fn line_assignment(line: &str) -> Option<(&str, &str)> {
+    let mut line = line.trim();
+    loop {
+        let stripped = line.trim_start_matches(['>', '#']).trim_start();
+        let stripped = ["- ", "* ", "+ "]
+            .iter()
+            .find_map(|m| stripped.strip_prefix(m))
+            .unwrap_or(stripped)
+            .trim_start();
+        // A numbered list item, `1. token: …`.
+        let stripped = stripped
+            .split_once(['.', ')'])
+            .filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(stripped, |(_, rest)| rest.trim_start());
+        if stripped.len() == line.len() {
+            break;
+        }
+        line = stripped;
+    }
+    // `export TOKEN=…`, `ENV TOKEN=…`, `declare -x TOKEN=…`.
+    if let Some((word, rest)) = line.split_once(char::is_whitespace) {
+        if matches!(
+            word.to_ascii_lowercase().as_str(),
+            "export" | "env" | "set" | "arg" | "declare" | "local" | "readonly" | "typeset"
+        ) {
+            let rest = rest.trim_start();
+            line = match rest.split_once(char::is_whitespace) {
+                Some((flag, after)) if flag.starts_with('-') => after.trim_start(),
+                _ => rest,
+            };
+        }
+    }
+    let line = line.trim_start_matches(['"', '\'', '`']);
+    let end = line
+        .find(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '+' | '$'))
+        })
+        .unwrap_or(line.len());
+    if end == 0 || !line[..end].bytes().any(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let rest = line[end..].trim_start_matches([' ', '\t', '"', '\'', '`']);
+    let value = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':'))?;
+    Some((&line[..end], value.trim()))
+}
+
+/// Whether one line is an assignment carrying a credential, however
+/// it's spaced. This is the reading whitespace used to switch off:
+/// canonical YAML, TOML and INI all put spaces around the separator,
+/// so `token: …` under `name: x`, `token = "…"` and a section's
+/// `token = …` ran while `token:…` refused. A line answers for
+/// itself rather than for the document around it, which is what
+/// catches a Markdown code block's `TOKEN=…` too.
+///
+/// What keeps a sentence a sentence is where the key stands and what
+/// follows it. The key has to open the line, so `a token=example in
+/// prose` is prose; and an unquoted value of several plain words is
+/// a sentence too, so `Token: the stored token has a shape` runs,
+/// while a single token, a quoted string, a `Bearer` scheme or a
+/// word shaped like a value refuses. An unquoted passphrase of plain
+/// words is the stated limit that bargain leaves. A key naming no
+/// credential still answers for a value standing alone under it — a
+/// callback URL, a nested assignment, a header scheme — because
+/// `callback: //…@evil.example/x` and `Accept: Bearer\t…` don't
+/// become prose for having a benign name.
+fn line_credential(line: &str) -> bool {
+    fn segment(line: &str) -> bool {
+        let line = line.trim();
+        let Some((key, value)) = line_assignment(line) else {
+            // A header scheme standing alone on its line. This comes
+            // after the assignment reading, because `token: ''` and
+            // `token: false` open with the same word a scheme does
+            // and hold nothing.
+            return line.split_whitespace().count() == 2 && scheme_credential(line);
+        };
+        // A trailing comment isn't part of the value.
+        let value = [" #", "\t#", " ;"]
+            .iter()
+            .filter_map(|m| value.find(m))
+            .min()
+            .map_or(value, |at| value[..at].trim_end());
+        let (quoted, core) = match value
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\'' | '`'))
+        {
+            Some(quote) => {
+                let inner = &value[quote.len_utf8()..];
+                (true, inner.split(quote).next().unwrap_or(""))
+            }
+            None => (false, value.trim_end_matches([',', ';'])),
+        };
+        if core.trim().is_empty()
+            || (!quoted && matches!(core.trim(), "false" | "true" | "null" | "~" | "[]" | "{}"))
+        {
+            return false;
+        }
+        if method_override_key(key) {
+            return true;
+        }
+        let words: Vec<&str> = core.split_whitespace().collect();
+        let scheme = words.len() == 2 && scheme_credential(core);
+        if credential_key(key) {
+            return quoted
+                || words.len() <= 1
+                || scheme
+                || words.iter().any(|w| credential_shaped_word(w))
+                || shaped_credential(core);
+        }
+        if scheme {
+            return true;
+        }
+        let core = core.trim();
+        if looks_like_json(core.as_bytes()) || core.starts_with('<') || looks_like_graphql(core) {
+            return field_value_credential(core);
+        }
+        if quoted || words.len() <= 1 {
+            return shaped_credential(core);
+        }
+        // `data: token: …` nests one assignment in another.
+        line_assignment(core).is_some() && segment(core)
+    }
+    line.split(['&', ';', '|', ',']).any(segment)
+}
+
+/// Whether a key names a GraphQL document: `query`, `a[query]` or
+/// `query[text]`, but not `search_query`, which is text.
+fn query_key(key: &str) -> bool {
+    key.split(['[', ']', '.'])
+        .any(|s| s.eq_ignore_ascii_case("query"))
+}
+
+/// Whether text opens like a GraphQL document, comments and a byte
+/// order mark aside: an operation or fragment, or a selection set
+/// that isn't JSON.
+fn looks_like_graphql(text: &str) -> bool {
+    let mut rest = text.trim().trim_start_matches('\u{feff}').trim_start();
+    while rest.starts_with('#') {
+        rest = rest.split_once('\n').map_or("", |(_, r)| r).trim_start();
+    }
+    if rest.starts_with('{') {
+        return !looks_like_json(rest.as_bytes()) && rest.contains('}');
+    }
+    ["query", "mutation", "subscription", "fragment"]
+        .iter()
+        .any(|word| {
+            rest.strip_prefix(word).is_some_and(|after| {
+                after
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    && rest.contains('{')
+            })
+        })
+}
+
+/// Whether a GraphQL document carries a credential in its arguments.
+///
+/// A collected document is code rather than prose, so the spaces
+/// GraphQL is written with don't exempt it: an argument or object
+/// field naming a credential refuses with any material value, a
+/// variable's default value included, and a string literal answers
+/// for what it wholly holds. Reading the syntax is what keeps the
+/// ordinary document running beside it. An alias (`token: viewer`),
+/// a variable used rather than supplied (`token: $token`), a comment
+/// and a sentence inside a `body:` string all stay what they are,
+/// which a flat named-parameter scan over the document couldn't say.
+fn graphql_credential(text: &str) -> bool {
+    // One string literal at `at`, as its contents and the byte after
+    // it. Block strings stand raw; a regular string's escapes come
+    // off, so `"token: …\nname: x"` gets read as the lines it is.
+    fn string_at(text: &str, at: usize) -> Option<(String, usize)> {
+        let tail = &text[at..];
+        if let Some(inner) = tail.strip_prefix("\"\"\"") {
+            return Some(match inner.find("\"\"\"") {
+                Some(e) => (inner[..e].to_string(), at + 3 + e + 3),
+                None => (inner.to_string(), text.len()),
+            });
+        }
+        let inner = tail.strip_prefix('"')?;
+        let mut out = String::new();
+        let mut chars = inner.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '"' => return Some((out, at + 1 + i + 1)),
+                '\\' => match chars.next() {
+                    Some((_, 'n')) => out.push('\n'),
+                    Some((_, 't')) => out.push('\t'),
+                    Some((_, 'r')) => out.push('\r'),
+                    Some((_, other)) => out.push(other),
+                    None => break,
+                },
+                _ => out.push(c),
+            }
+        }
+        Some((out, text.len()))
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut parens = 0i32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                i = text[i..].find('\n').map_or(text.len(), |e| i + e);
+            }
+            b'"' => {
+                let (content, end) = string_at(text, i).unwrap_or_default();
+                if field_value_credential(&content) {
+                    return true;
+                }
+                i = end.max(i + 1);
+            }
+            b'(' => {
+                parens += 1;
+                i += 1;
+            }
+            b')' => {
+                parens -= 1;
+                i += 1;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let name = &text[start..i];
+                let variable = text[..start].trim_end().ends_with('$');
+                let after = text[i..].trim_start();
+                let Some(value) = after.strip_prefix(':').map(str::trim_start) else {
+                    continue;
+                };
+                if !(credential_key(name) || method_override_key(name)) {
+                    continue;
+                }
+                // A variable definition supplies a credential only
+                // through its default; the type after the colon
+                // isn't one.
+                let value = if variable {
+                    let head = value.split([',', ')', '{']).next().unwrap_or("");
+                    match head.split_once('=') {
+                        Some((_, default)) => default.trim(),
+                        None => continue,
+                    }
+                } else {
+                    value
+                };
+                let material = if value.starts_with('"') {
+                    string_at(value, 0).is_some_and(|(s, _)| !s.trim().is_empty())
+                } else if value.starts_with('$') {
+                    false
+                } else {
+                    let word = value
+                        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ')' | '}' | ']'))
+                        .next()
+                        .unwrap_or("");
+                    !word.is_empty()
+                        && !matches!(word, "null" | "false" | "true" | "[]" | "{}")
+                        // Outside parentheses a name after a colon is
+                        // an alias's field. A number, list or object
+                        // can't be one, so `{token: 123456}` is an
+                        // assignment however it arrived.
+                        && (parens > 0
+                            || word
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'[' | b'{')))
+                };
+                if material {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// A GraphQL document under a `query` key, judged as code whatever
+/// shape it opens with, with JSON or XML standing there read as
+/// itself and an encoded spelling read beside the plain one.
+fn query_value_credential(value: &str) -> bool {
+    let trimmed = value.trim();
+    if looks_like_json(trimmed.as_bytes()) || trimmed.starts_with('<') {
+        return field_value_credential(value);
+    }
+    graphql_credential(value)
+        || percent_decoded(value).is_none_or(|d| d != value && graphql_credential(&d))
+}
+
+/// Whether one api field or JSON string value carries a credential,
+/// encoded spellings included. The shape of what stands there decides
+/// the reading rather than whether it happens to hold whitespace:
+/// JSON reads as JSON and JSON that won't parse is uninspectable, XML
+/// reads as XML, a GraphQL document reads as code, and every other
+/// line answers for the assignment it opens with. A sentence stays a
+/// sentence, since `body=see https://u:pw@… for it` is text gh posts
+/// and a Markdown body mentioning `token=example` in one is notes.
 fn field_value_credential(value: &str) -> bool {
     let value = value.trim();
     if value.is_empty() {
@@ -1162,37 +2210,86 @@ fn field_value_credential(value: &str) -> bool {
         return true;
     };
     for candidate in [value, decoded.trim()] {
-        if candidate.starts_with(['{', '[']) {
-            if let Some(json) = Json::parse(candidate.as_bytes()) {
-                if json_credential(&json) {
-                    return true;
-                }
-                continue;
+        if looks_like_json(candidate.as_bytes()) {
+            // JSON that won't parse — depth, trailing bytes, a second
+            // document, a mark — is uninspectable, not clean text.
+            match Json::parse(candidate.as_bytes()) {
+                Some(json) if json_credential(&json) => return true,
+                Some(_) => continue,
+                None => return true,
             }
         }
-        if candidate.starts_with('<') && xml_credential(candidate) {
+        if candidate.trim_start_matches('\u{feff}').starts_with('<')
+            && (xml_credential(candidate) || override_parameter(candidate))
+        {
             return true;
         }
-        let shaped = |text: &str| {
-            named_credential(text)
-                || password_shaped(text)
-                || embedded_url_credential(text)
-                || override_parameter(text)
-        };
-        if !candidate.chars().any(char::is_whitespace) && shaped(candidate) {
+        // A document gets the code reading and only that, since its
+        // aliases and body strings aren't assignments.
+        if looks_like_graphql(candidate) {
+            if graphql_credential(candidate) {
+                return true;
+            }
+            continue;
+        }
+        // Each line answers for itself: the assignment it opens
+        // with, or the shaped scans when nothing sentence-like
+        // stands on it.
+        if candidate.lines().any(|line| {
+            line_credential(line)
+                || (!line.trim().chars().any(char::is_whitespace) && shaped_credential(line.trim()))
+        }) {
             return true;
         }
-        // Parameter text on several lines isn't prose for holding
-        // newlines: `access_token=…\nx=1` in a field file is a form
-        // body, while a paragraph has spaces on its lines.
-        let lines: Vec<&str> = candidate
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.len() > 1
-            && lines.iter().all(|l| !l.chars().any(char::is_whitespace))
-            && lines.iter().any(|l| shaped(l))
+    }
+    false
+}
+
+/// Whether text carries a URL with userinfo of its own, wherever the
+/// URL stands. A named-parameter scan can't see
+/// `callback=https://u:…@evil.example/x`, because `callback` names
+/// no credential and the password isn't a parameter of anything; a
+/// token standing where the user name belongs counts too, since it
+/// can't be told from somebody else's user name. An authority is an
+/// authority however it's introduced — a scheme with its slashes
+/// half-spelled, or a bare run of separators — because requiring
+/// `://` here while the target parser reads `//evil.example/x` as a
+/// host was exactly the disagreement `callback=//…@evil.example/x`
+/// rode through. `git` and `x-access-token` with nothing after them
+/// stay, as they do on a target.
+fn embedded_url_credential(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let authority_credential = |after: &str| {
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '`' | '<' | '>')
+            })
+            .unwrap_or(after.len());
+        after[..end]
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, host)| {
+                !host.is_empty()
+                    && (userinfo.contains(':') || !matches!(userinfo, "git" | "x-access-token"))
+            })
+    };
+    let lower = text.to_ascii_lowercase();
+    for i in 0..bytes.len() {
+        // A run of at least two separators, at its first byte only.
+        if matches!(bytes[i], b'/' | b'\\') && (i == 0 || !matches!(bytes[i - 1], b'/' | b'\\')) {
+            let rest = text[i..].trim_start_matches(['/', '\\']);
+            if text.len() - i - rest.len() >= 2 && authority_credential(rest) {
+                return true;
+            }
+        }
+        // A known scheme may stand half-spelled, slashes or none.
+        if bytes[i] == b':'
+            && KNOWN_SCHEMES.iter().any(|scheme| {
+                i >= scheme.len()
+                    && lower.is_char_boundary(i - scheme.len())
+                    && &lower[i - scheme.len()..i] == *scheme
+            })
+            && authority_credential(text[i + 1..].trim_start_matches(['/', '\\']))
         {
             return true;
         }
@@ -1200,136 +2297,267 @@ fn field_value_credential(value: &str) -> bool {
     false
 }
 
-/// Whether text carries a schemeful URL with userinfo of its own,
-/// wherever the URL stands. A named-parameter scan can't see
-/// `callback=https://u:…@evil.example/x`, because `callback` names
-/// no credential and the password isn't a parameter of anything; a
-/// token standing where the user name belongs counts too, since it
-/// can't be told from somebody else's user name. `git` and
-/// `x-access-token` with nothing after them stay, as they do on a
-/// target.
-fn embedded_url_credential(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let after = &rest[at + 3..];
-        let end = after
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '<' | '>')
-            })
-            .unwrap_or(after.len());
-        let authority = &after[..end];
-        if let Some((userinfo, _)) = authority.rsplit_once('@') {
-            if userinfo.contains(':') || !matches!(userinfo, "git" | "x-access-token") {
-                return true;
-            }
-        }
-        rest = &after[end.min(after.len())..];
-        if rest.is_empty() {
-            break;
+/// Where the tag opening `text` ends, just after its `>`, with a `>`
+/// inside a quoted attribute left where it belongs.
+fn xml_tag_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, b) in text.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if matches!(b, b'"' | b'\'') => quote = Some(b),
+            None if b == b'>' => return Some(i + 1),
+            None => {}
         }
     }
-    false
+    None
 }
 
-/// The credential-named XML elements in `text`, as `(name start,
-/// value start)` for each one with material inside it. A namespace
-/// prefix isn't part of the name that matters, attributes answer
-/// through the named-parameter scan beside this, and an empty or
-/// self-closing element carries nothing.
-fn xml_credential_elements(text: &str) -> Vec<(usize, usize)> {
+/// A tag's name, attributes, and whether it closes or closes itself.
+type XmlTagParts<'a> = (&'a str, Vec<(&'a str, &'a str)>, bool, bool);
+
+/// The parts of the text between a tag's brackets, when it's a tag
+/// at all.
+fn xml_tag_parts(tag: &str) -> Option<XmlTagParts<'_>> {
+    let tag = tag.trim();
+    let (closing, tag) = match tag.strip_prefix('/') {
+        Some(rest) => (true, rest.trim_start()),
+        None => (false, tag),
+    };
+    if tag.is_empty() || tag.starts_with(['!', '?']) {
+        return None;
+    }
+    let name_end = tag
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(tag.len());
+    let (name, mut rest) = (&tag[..name_end], &tag[name_end..]);
+    if name.is_empty() {
+        return None;
+    }
+    let mut attrs = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() || rest == "/" {
+            break;
+        }
+        let end = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '=' | '/'))
+            .unwrap_or(rest.len());
+        if end == 0 {
+            rest = &rest[1..];
+            continue;
+        }
+        let attr = &rest[..end];
+        rest = rest[end..].trim_start();
+        let Some(after) = rest.strip_prefix('=') else {
+            attrs.push((attr, ""));
+            continue;
+        };
+        let after = after.trim_start();
+        let (value, tail) = match after.chars().next().filter(|c| matches!(c, '"' | '\'')) {
+            Some(quote) => {
+                let inner = &after[quote.len_utf8()..];
+                match inner.find(quote) {
+                    Some(e) => (&inner[..e], &inner[e + quote.len_utf8()..]),
+                    None => (inner, ""),
+                }
+            }
+            None => {
+                let e = after
+                    .find(|c: char| c.is_whitespace() || c == '/')
+                    .unwrap_or(after.len());
+                (&after[..e], &after[e..])
+            }
+        };
+        attrs.push((attr, value));
+        rest = tail;
+    }
+    Some((name, attrs, closing, tag.trim_end().ends_with('/')))
+}
+
+/// Every tag in `text`, as `(start, after the tag, between the
+/// brackets)`. A comment or CDATA opening steps over its own marker
+/// rather than swallowing what follows, since the bytes travel
+/// either way. A processing instruction goes whole when it closes,
+/// and steps over its own marker when it doesn't — the scrubber's
+/// earlier passes can eat the `?>`, and skipping to the end there
+/// hid every element behind a pretty-printed declaration.
+fn xml_tags(text: &str) -> Vec<(usize, usize, &str)> {
     let mut out = Vec::new();
     let mut i = 0;
     while let Some(open) = text[i..].find('<') {
         let start = i + open;
-        let Some(close) = text[start..].find('>') else {
+        let tail = &text[start..];
+        if tail.starts_with("<!--") {
+            i = start + 4;
+            continue;
+        }
+        if tail.starts_with("<![CDATA[") {
+            i = start + 9;
+            continue;
+        }
+        if tail.starts_with("<?") {
+            i = tail.find("?>").map_or(start + 2, |e| start + e + 2);
+            continue;
+        }
+        let Some(end) = xml_tag_end(tail) else {
             break;
         };
-        let tag = &text[start + 1..start + close];
-        i = start + close + 1;
-        if tag.starts_with(['/', '!', '?']) || tag.trim_end().ends_with('/') {
+        out.push((start, start + end, &tail[1..end - 1]));
+        i = start + end;
+    }
+    out
+}
+
+fn xml_local(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// An attribute that holds something other than a namespace or the
+/// XML machinery itself.
+fn xml_attr_material(name: &str, value: &str) -> bool {
+    !value.trim().is_empty()
+        && name != "xmlns"
+        && !name.starts_with("xmlns:")
+        && !name.starts_with("xml:")
+}
+
+/// Whether anything material stands inside an element, however
+/// it's printed: text at any depth, a CDATA section's contents, or
+/// a nested attribute's value. Comments and the tags themselves
+/// aren't material, so an empty or comment-only element carries
+/// nothing, while pretty-printed CDATA, a comment before the value
+/// and a nested element all answer for what they hold — the three
+/// spellings a reader that stopped at the first `<` let through.
+fn xml_content_material(content: &str) -> bool {
+    let mut text = String::new();
+    let mut rest = content;
+    let mut attr = false;
+    while let Some(at) = rest.find('<') {
+        text.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if tail.starts_with("<!--") {
+            rest = tail.find("-->").map_or("", |e| &tail[e + 3..]);
             continue;
         }
-        let name = tag
-            .split(|c: char| c.is_whitespace())
-            .next()
-            .unwrap_or("")
-            .rsplit(':')
-            .next()
-            .unwrap_or("");
-        if name.is_empty() || !credential_key(name) {
+        if let Some(inner) = tail.strip_prefix("<![CDATA[") {
+            match inner.find("]]>") {
+                Some(e) => {
+                    text.push_str(&inner[..e]);
+                    rest = &inner[e + 3..];
+                }
+                None => {
+                    text.push_str(inner);
+                    rest = "";
+                }
+            }
             continue;
         }
-        let value_start = start + close + 1;
-        let value = &text[value_start..];
-        let end = value.find('<').unwrap_or(value.len());
-        if !value[..end].trim().is_empty()
-            || value.starts_with("<![CDATA[")
-                && value
-                    .get(9..)
-                    .is_some_and(|v| !v.split("]]>").next().unwrap_or("").trim().is_empty())
-        {
-            out.push((start, value_start));
+        let Some(end) = xml_tag_end(tail) else {
+            break;
+        };
+        if let Some((_, attrs, _, _)) = xml_tag_parts(&tail[1..end - 1]) {
+            attr = attr || attrs.iter().any(|(n, v)| xml_attr_material(n, v));
+        }
+        rest = &tail[end..];
+    }
+    text.push_str(rest);
+    attr || !text.trim().is_empty()
+}
+
+/// The XML elements `wanted` accepts, as `(element start, value
+/// start)` for each one holding material. An element holding its
+/// value in an attribute reports the byte after its `<`, because
+/// that's where a scrubber has to cut.
+fn xml_elements(text: &str, wanted: impl Fn(&str) -> bool) -> Vec<(usize, usize)> {
+    let tags = xml_tags(text);
+    let mut out = Vec::new();
+    for (index, (start, end, tag)) in tags.iter().enumerate() {
+        let Some((name, attrs, closing, self_closing)) = xml_tag_parts(tag) else {
+            continue;
+        };
+        if closing || !wanted(xml_local(name)) {
+            continue;
+        }
+        if attrs.iter().any(|(n, v)| xml_attr_material(n, v)) {
+            out.push((*start, *start + 1));
+            continue;
+        }
+        if self_closing {
+            continue;
+        }
+        // Everything up to the matching close, nested elements of
+        // the same name counted, or the rest of the text when nobody
+        // closed it.
+        let mut depth = 1;
+        let mut content_end = text.len();
+        for (later, _, later_tag) in &tags[index + 1..] {
+            let Some((later_name, _, later_closing, later_self)) = xml_tag_parts(later_tag) else {
+                continue;
+            };
+            if later_name != name {
+                continue;
+            }
+            if later_closing {
+                depth -= 1;
+                if depth == 0 {
+                    content_end = *later;
+                    break;
+                }
+            } else if !later_self {
+                depth += 1;
+            }
+        }
+        if xml_content_material(&text[*end..content_end]) {
+            out.push((*start, *end));
         }
     }
     out
 }
 
+/// Whether any tag carries an attribute `wanted` accepts, with
+/// material in it: `<x token="…"/>` and `<x _method="DELETE">` in
+/// any spacing or quoting, namespaces included.
+fn xml_attribute(text: &str, wanted: impl Fn(&str) -> bool) -> bool {
+    xml_tags(text).iter().any(|(_, _, tag)| {
+        xml_tag_parts(tag).is_some_and(|(_, attrs, closing, _)| {
+            !closing
+                && attrs
+                    .iter()
+                    .any(|(n, v)| wanted(xml_local(n)) && !v.trim().is_empty())
+        })
+    })
+}
+
+/// The credential-named XML elements in `text`, for the scrubber and
+/// the credential check alike.
+fn xml_credential_elements(text: &str) -> Vec<(usize, usize)> {
+    xml_elements(text, credential_key)
+}
+
 fn xml_credential(text: &str) -> bool {
-    !xml_credential_elements(text).is_empty()
+    !xml_credential_elements(text).is_empty() || xml_attribute(text, credential_key)
 }
 
 /// Whether parameter text carries a method override, in any
-/// separator spelling the named-credential scan reads.
+/// spelling the credential scan reads: `_method = "DELETE"` through
+/// the shared key reader, and an XML `<_method>DELETE</_method>` or
+/// attribute beside it, since an override doesn't become safe for
+/// standing in brackets.
 fn override_parameter(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.iter().enumerate().any(|(i, &b)| {
-        if !matches!(b, b'=' | b':') {
-            return false;
-        }
-        let rest = text[i + 1..].trim_start_matches([' ', '\t', '"', '\'', '`']);
-        if rest.is_empty() || rest.starts_with(['&', '#', ';', ',', '|', '?', '}', ']', ')']) {
-            return false;
-        }
-        let mut start = i;
-        while start > 0
-            && !matches!(
-                bytes[start - 1],
-                b'?' | b'&'
-                    | b'#'
-                    | b';'
-                    | b','
-                    | b'|'
-                    | b'/'
-                    | b'\\'
-                    | b' '
-                    | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b'('
-                    | b')'
-                    | b'{'
-                    | b'}'
-                    | b'<'
-                    | b'>'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b'='
-                    | b':'
-            )
-        {
-            start -= 1;
-        }
-        let key = text[start..i].trim_matches([' ', '\t', '"', '\'']);
-        !key.is_empty() && method_override_key(key)
-    })
+    named_assignment(text, method_override_key)
+        || !xml_elements(text, method_override_key).is_empty()
+        || xml_attribute(text, method_override_key)
 }
 
 /// What credential a `gh api` field carries, when it carries one: a
 /// credential-named key at any nesting (`token`, `a[access_token]`,
-/// `config[secret]`, an escaped spelling) with something under it, or
-/// a value that's wholly a credential-bearing URL, parameter string
-/// or JSON body.
+/// `config[secret]`, an escaped spelling) with something under it, a
+/// GraphQL document under a `query` key carrying one in its
+/// arguments, or a value carrying one under the field reading. A
+/// typed `false`, `null`, `[]` or `{}` holds nothing, exactly as it
+/// wouldn't in JSON, while a raw `-f token=false` sends the string
+/// and refuses.
 ///
 /// A field is the endpoint's query in another spelling — gh moves
 /// fields into the URL for a read and beside `--input` — so judging
@@ -1349,10 +2577,14 @@ pub(crate) fn api_field_credential(pair: &str, typed: bool) -> Option<&'static s
     if value.trim().is_empty() {
         return None;
     }
+    if typed && Json::parse(value.trim().as_bytes()).is_some_and(|json| !json.material()) {
+        return None;
+    }
     // A leading dash is pflag's, not the key's: `-f --repo=…` is a field
     // whose key merely looks like a flag, and the dashes carry no meaning.
     let key = key.trim_start_matches('-');
-    if percent_decoded(key).is_none_or(|k| credential_key(&k)) {
+    let decoded = percent_decoded(key);
+    if decoded.as_deref().is_none_or(credential_key) {
         return Some("a credential under a credential-named field");
     }
     if method_override_key(key) {
@@ -1360,6 +2592,9 @@ pub(crate) fn api_field_credential(pair: &str, typed: bool) -> Option<&'static s
     }
     if typed && value.starts_with('@') {
         return None;
+    }
+    if decoded.as_deref().is_some_and(query_key) {
+        return query_value_credential(value).then_some("a credential in a GraphQL document");
     }
     field_value_credential(value).then_some("a credential in a field value")
 }
@@ -1370,14 +2605,18 @@ pub(crate) fn api_field_credential(pair: &str, typed: bool) -> Option<&'static s
 /// stood in shouldn't decide whether anyone read it.
 ///
 /// JSON gets read as JSON with every duplicate key kept, so a
-/// credential key with material under it refuses at any depth while
-/// prose in a body string stays prose and `{"token":false}` carries
-/// nothing to refuse. Anything else answers for what it could be: a
-/// form-encoded `access_token=…` is the same request without the
-/// braces, a URL with userinfo counts wherever it stands
-/// (`callback=https://u:…@evil.example/x` named no credential
-/// parameter at all), an XML `<token>…</token>` element counts, and
-/// a `_method` override refuses in either shape. Raw text stays
+/// credential key with material under it refuses while prose in a
+/// body string stays prose and `{"token":false}` carries nothing to
+/// refuse, and bytes that start like JSON and don't parse — past
+/// serde's depth, NDJSON, trailing text, a mark, invalid UTF-8 —
+/// refuse as uninspectable rather than falling through to a raw scan
+/// that read them clean. Anything else answers for what it could be:
+/// a form-encoded `access_token=…` is the same request without the
+/// braces, canonical TOML or YAML spacing included, a URL with
+/// userinfo counts wherever it stands
+/// (`callback=//…@evil.example/x` named no credential parameter at
+/// all), an XML element or attribute counts however it's printed,
+/// and a `_method` override refuses in every shape. Raw text stays
 /// stricter than a JSON string on purpose, because a `--input` file
 /// is the request itself rather than a place for prose: a paragraph
 /// mentioning `token=example` refuses there, while the same sentence
@@ -1386,6 +2625,9 @@ pub(crate) fn api_input_credential(bytes: &[u8]) -> Option<&'static str> {
     if let Some(json) = Json::parse(bytes) {
         return json_credential(&json).then_some("a credential in the request body");
     }
+    if looks_like_json(bytes) {
+        return Some("content that starts like JSON and couldn't be inspected");
+    }
     let text = String::from_utf8_lossy(bytes);
     let Some(decoded) = percent_decoded(&text) else {
         return Some("percent-encoding nested too deeply to read in the request body");
@@ -1393,12 +2635,19 @@ pub(crate) fn api_input_credential(bytes: &[u8]) -> Option<&'static str> {
     [text.as_ref(), decoded.as_str()]
         .iter()
         .find_map(|candidate| {
-            if override_parameter(candidate) {
+            if uninspectable_json(candidate.trim().as_bytes()) {
+                Some("content that starts like JSON and couldn't be inspected")
+            } else if override_parameter(candidate) {
                 Some("a method override in the request body")
             } else if named_credential(candidate)
                 || password_shaped(candidate)
                 || embedded_url_credential(candidate)
                 || xml_credential(candidate)
+                // Each line meets the assignment reading beside the
+                // strict scans, since a scheme under a benign name
+                // (`Accept: Bearer\t…`) names no credential key for
+                // the named scan to find.
+                || candidate.lines().any(line_credential)
             {
                 Some("a credential in the request body")
             } else {
@@ -1410,18 +2659,38 @@ pub(crate) fn api_input_credential(bytes: &[u8]) -> Option<&'static str> {
 /// What credential the content of a typed `@file` or `@-` field
 /// carries. The content is one field value, so it meets the inline
 /// value's reading rather than `--input`'s: JSON and XML answer
-/// however they're spaced, parameter text and a URL with userinfo
-/// answer when they stand as the value, and a Markdown body that
-/// mentions `token=example` in a sentence stays the prose it is.
-/// That keeps `-F body=@notes.md` and a GraphQL query file running
-/// while `-F data=@file` holding `{"token":"…"}` refuses exactly as
-/// the inline spelling does.
+/// however they're spaced, JSON that won't parse is uninspectable on
+/// its bytes rather than clean after a lossy reading, each assignment
+/// line answers for itself, and a Markdown body that mentions
+/// `token=example` in a sentence stays the prose it is. A document
+/// that opens like GraphQL gets the code reading even without its
+/// key, which keeps an ordinary query file running while one
+/// supplying a token argument refuses exactly as the inline spelling
+/// does.
 pub(crate) fn api_field_file_credential(bytes: &[u8]) -> Option<&'static str> {
-    let text = String::from_utf8_lossy(bytes);
-    if override_parameter(text.trim()) && !text.trim().chars().any(char::is_whitespace) {
-        return Some("a method override in a field file");
+    if uninspectable_json(bytes) {
+        return Some("content that starts like JSON and couldn't be inspected");
     }
+    let text = String::from_utf8_lossy(bytes);
     field_value_credential(&text).then_some("a credential in a field file")
+}
+
+/// [`api_field_file_credential`] when the caller knows the field's
+/// key, so a `query` file meets the code reading whatever shape it
+/// opens with rather than only when the document announces itself.
+/// The wrapper should prefer this wherever it still holds the pair;
+/// the key's own credential or override reading stays with
+/// [`api_field_credential`], which judged the pair already.
+pub(crate) fn api_field_file_credential_for(key: &str, bytes: &[u8]) -> Option<&'static str> {
+    let key = key.trim_start_matches('-');
+    if percent_decoded(key).as_deref().is_some_and(query_key) {
+        if uninspectable_json(bytes) {
+            return Some("content that starts like JSON and couldn't be inspected");
+        }
+        let text = String::from_utf8_lossy(bytes);
+        return query_value_credential(&text).then_some("a credential in a GraphQL document");
+    }
+    api_field_file_credential(bytes)
 }
 
 /// The scheme and authority of a value, even when the host after the
@@ -1471,10 +2740,13 @@ fn authority_like(value: &str) -> Option<(Option<String>, &str)> {
 /// running, while a token-only authority can't be told from somebody
 /// else's user name and goes with it.
 ///
-/// A bare value counts only when what stands after the `@` looks like a
-/// host — a dot, a port, or a path with a repository under it — or a
-/// password colon stands before it, because a branch called `foo@bar`
-/// is a branch. The value itself never appears in the answer.
+/// A bare value counts however the host after the `@` is spelled,
+/// because this reading only runs where the place already says a
+/// target belongs: `--homepage …@intranet` doesn't become a branch
+/// for having a single label and nothing under it. A place that says
+/// nothing keeps the narrower [`password_or_parameter_credential`],
+/// where a branch called `foo@bar` is still a branch. The value
+/// itself never appears in the answer.
 pub fn target_credential(value: &str, account: &str) -> Option<&'static str> {
     let value = value.trim();
     if credential_parameter(value) {
@@ -1531,12 +2803,10 @@ fn target_userinfo(value: &str, account: &str) -> Option<&'static str> {
     let first = parts.first().copied().unwrap_or("");
     if let Some((userinfo, host)) = first.rsplit_once('@') {
         // The place already says a target belongs here, so userinfo
-        // with anything under it counts however the host is spelled:
-        // a token before a single-label host (`SECRET@intranet/r`)
-        // ran while a dot or a third part was required. A bare
-        // `foo@bar` still doesn't, since nothing stands under it.
-        let host_shaped = parts.len() >= 2 || host.contains(['.', ':']);
-        if host_shaped && !host.is_empty() && !safe(userinfo, None, false) {
+        // counts however the host is spelled and whatever stands
+        // under it, nothing included: `SECRET@intranet` ran while a
+        // dot, a port or a path was required beside it.
+        if !host.is_empty() && !safe(userinfo, None, false) {
             return Some("userinfo of its own");
         }
     }
@@ -1987,19 +3257,15 @@ fn scrub_named_credential(text: &str) -> String {
         }
     };
     for (i, &b) in bytes.iter().enumerate() {
-        if !matches!(b, b':' | b'=') || decoded[i + 1..].trim().is_empty() {
+        if !matches!(b, b':' | b'=') || !assignment_value_material(&decoded[i + 1..]) {
             continue;
         }
-        let mut end = i;
-        while end > 0 && matches!(bytes[end - 1], b' ' | b'\t' | b'"' | b'\'') {
-            end -= 1;
-        }
-        let mut start = end;
-        while start > 0 && key_char(bytes[start - 1]) {
-            start -= 1;
-        }
-        if start < end && credential_key(&decoded[start..end]) {
-            note(start, i, b);
+        // The shared reader, so a backticked or spaced key redacts
+        // exactly where it refuses.
+        if let Some((start, key)) = key_before_separator(&decoded, i) {
+            if credential_key(key) {
+                note(start, i, b);
+            }
         }
     }
     let shaped = |raw: &str| {
@@ -2762,35 +4028,43 @@ pub fn credential_host(request: &[u8], account: &str) -> Result<Option<String>, 
 /// component refuses however somebody prefixes it, and `Host` stands
 /// beside them because it retargets a request whose URL read as the
 /// configured host. A benign name doesn't excuse the value either: a
-/// bearer or basic credential, a named credential or a password in
-/// userinfo under `Accept` is still a second credential on the wire.
-/// `Accept`, `Content-Type`, `User-Agent`, `X-GitHub-Api-Version` and
-/// their kin run as they did. Only a canonical name or the word
-/// `credential` comes back, never the caller's spelling or value.
+/// bearer or basic credential in any whitespace, a named credential
+/// or userinfo under `Accept` is still a second credential on the
+/// wire, although an empty header carries nothing however it's named
+/// and runs. `Accept`, `Content-Type`, `User-Agent`,
+/// `X-GitHub-Api-Version` and their kin run as they did. Only a
+/// canonical name or the word `credential` comes back, never the
+/// caller's spelling or value.
 pub fn credential_header(header: &str) -> Option<&'static str> {
     let header = header.trim();
-    let cut = header.find([':', '=', ' ', '\t']).unwrap_or(header.len());
+    // The colon names the header when there is one, spaces in the
+    // name included; otherwise an `=` or the first whitespace does.
+    let cut = header
+        .find(':')
+        .or_else(|| header.find(['=', ' ', '\t']))
+        .unwrap_or(header.len());
     let name = header[..cut].trim();
-    if let Some(known) = ["Authorization", "Proxy-Authorization", "Cookie", "Host"]
-        .into_iter()
-        .find(|blocked| name.eq_ignore_ascii_case(blocked))
-    {
-        return Some(known);
-    }
-    if percent_decoded(name).is_none_or(|n| credential_key(&n)) && !name.is_empty() {
-        return Some("credential");
-    }
     let value = header[cut..]
         .trim_start_matches([':', '=', ' ', '\t'])
         .trim();
     if value.is_empty() {
         return None;
     }
-    let lower = value.to_ascii_lowercase();
-    let scheme = ["bearer ", "basic ", "token "]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix) && !value[prefix.len()..].trim().is_empty());
-    (scheme || password_or_parameter_credential(value).is_some()).then_some("credential")
+    if let Some(known) = ["Authorization", "Proxy-Authorization", "Cookie", "Host"]
+        .into_iter()
+        .find(|blocked| name.eq_ignore_ascii_case(blocked))
+    {
+        return Some(known);
+    }
+    if !name.is_empty() && percent_decoded(name).is_none_or(|n| credential_key(&n)) {
+        return Some("credential");
+    }
+    let scheme = value.split([';', ',']).any(|s| scheme_credential(s.trim()));
+    (scheme
+        || password_or_parameter_credential(value).is_some()
+        || embedded_url_credential(value)
+        || percent_decoded(value).is_none_or(|d| embedded_url_credential(&d)))
+    .then_some("credential")
 }
 
 /// Why an explicit target can't run under the configured identity, when it
@@ -3868,7 +5142,8 @@ mod tests {
             "repos/o/r?per_page=100&page=2",
             "search/issues?q=repo:o/r+is:open",
             "repos/o/r/branches/feat@x",
-            "foo@bar",
+            "git@intranet",
+            "octocat@intranet",
             "release-1.2/fix",
             "o/r/.github/workflows/x.yml@main",
             "user?access_token=",
@@ -4154,7 +5429,6 @@ mod tests {
             "private",
             "client_id",
             "passenger",
-            "tokentype",
             "X-GitHub-Api-Version",
             "User-Agent",
             "Accept",
@@ -4510,5 +5784,679 @@ mod tests {
         ] {
             assert!(!per_call_child_variable(name), "{name}");
         }
+    }
+
+    /// Quoting and spacing around a key are furniture, in every
+    /// combination, and JSON nobody can parse refuses rather than
+    /// reading as clean text. The combinations matter more than any
+    /// one spelling: the last round passed its own lines while the
+    /// neighbour beside each one ran.
+    #[test]
+    fn a_spaced_or_quoted_key_and_unreadable_json_refuse() {
+        let fake = "FAKE-SYNTH-123456";
+        for quote in ["", "\"", "'", "`"] {
+            for gap in ["", " ", "\t", "  \t "] {
+                for sep in ['=', ':'] {
+                    for key in ["token", "a[token]", "rsa_key"] {
+                        let body =
+                            format!("name = x\n{quote}{key}{quote}{gap}{sep}{gap}\"{fake}\"\n");
+                        assert!(api_input_credential(body.as_bytes()).is_some(), "{body:?}");
+                        assert!(
+                            api_field_file_credential(body.as_bytes()).is_some(),
+                            "{body:?}"
+                        );
+                        assert!(
+                            api_field_credential(&format!("x={body}"), false).is_some(),
+                            "{body:?}"
+                        );
+                        assert!(
+                            !strip_credentials(&body).contains(fake),
+                            "{body:?} -> {:?}",
+                            strip_credentials(&body)
+                        );
+                    }
+                    let over = format!("x=1\n{quote}_method{quote}{gap}{sep}{gap}\"DELETE\"\n");
+                    assert!(api_input_credential(over.as_bytes()).is_some(), "{over:?}");
+                    assert!(
+                        api_field_file_credential(over.as_bytes()).is_some(),
+                        "{over:?}"
+                    );
+                }
+            }
+        }
+        for value in [
+            format!("user?token%20={fake}"),
+            format!("user?%22token%22%20:%20%22{fake}%22"),
+            format!("user?x=1,%60secret%60%09=%09{fake}"),
+        ] {
+            assert!(target_credential(&value, "octocat").is_some(), "{value}");
+        }
+        assert!(override_parameter("user?_method\t=\tDELETE"));
+        // An empty value stays absent in the same furniture.
+        for body in [
+            "token = \"\"\n",
+            "token: ''\n",
+            "`token` = []\n",
+            "token=&x=1",
+            "token: false\nsecret: null\npassword: ~\n",
+        ] {
+            assert_eq!(api_field_file_credential(body.as_bytes()), None, "{body:?}");
+        }
+
+        let deep = format!(
+            "{}{{\"token\":\"{fake}\"}}{}",
+            "{\"a\":".repeat(200),
+            "}".repeat(200)
+        );
+        let mut bodies: Vec<Vec<u8>> = vec![
+            deep.into_bytes(),
+            format!("{{\"x\":1e999,\"token\":\"{fake}\"}}").into_bytes(),
+            format!("{{\"x\":1}}\n{{\"token\":\"{fake}\"}}\n").into_bytes(),
+            format!("{{\"token\":\"{fake}\"}} trailing").into_bytes(),
+            format!("{{\"token\":\"{fake}\",}}").into_bytes(),
+            format!("[{{\"token\":\"{fake}\"}},]").into_bytes(),
+            format!("{{'token':'{fake}'}}").into_bytes(),
+            // Clean contents don't rescue a shape nobody can inspect.
+            b"{\"body\":\"ok\"} trailing".to_vec(),
+            b"[1,2,]".to_vec(),
+            b"{".to_vec(),
+        ];
+        let mut bom = vec![0xef, 0xbb, 0xbf];
+        bom.extend_from_slice(format!("{{\"token\":\"{fake}\"}}").as_bytes());
+        bodies.push(bom);
+        let mut invalid = format!("{{\"token\":\"{fake}\",\"x\":\"").into_bytes();
+        invalid.extend_from_slice(&[0xff, b'"', b'}']);
+        bodies.push(invalid);
+        let mut utf16 = vec![0xff, 0xfe];
+        for b in format!("{{\"token\":\"{fake}\"}}").bytes() {
+            utf16.extend_from_slice(&[b, 0]);
+        }
+        bodies.push(utf16);
+        for body in &bodies {
+            assert!(looks_like_json(body), "{body:?}");
+            assert!(uninspectable_json(body), "{body:?}");
+            assert!(api_input_credential(body).is_some(), "{body:?}");
+            assert!(api_field_file_credential(body).is_some(), "{body:?}");
+        }
+        // A string wholly JSON-like gets the same answer at depth,
+        // whether the inner document parses or not.
+        for body in [
+            format!(r#"{{"body":"{{\"token\":\"{fake}\"}} trailing"}}"#),
+            format!(r#"{{"a":[{{"body":"[{{\"secret\":\"{fake}\"}},]"}}]}}"#),
+            format!(r#"{{"body":"{{\"token\":\"{fake}\"}}"}}"#),
+        ] {
+            assert!(api_input_credential(body.as_bytes()).is_some(), "{body}");
+            assert!(
+                api_field_credential(&format!("x={body}"), false).is_some(),
+                "{body}"
+            );
+        }
+        // Braces and brackets opening ordinary prose aren't JSON.
+        for body in [
+            b"{owner}/{repo} is a placeholder for the path".as_slice(),
+            b"[text](https://example.invalid) and more words here",
+            b"{ viewer { login } }",
+            b"ordinary request text",
+        ] {
+            assert!(!looks_like_json(body), "{body:?}");
+            assert_eq!(api_field_file_credential(body), None, "{body:?}");
+        }
+        assert!(looks_like_json(b"  {\"x\":1}"));
+        assert!(!uninspectable_json(b"  {\"x\":1}"));
+        // Numbers answer on the bytes, so the same body parses or
+        // refuses whatever features another crate turned on. A
+        // number outside the finite range refuses in either build,
+        // a tiny exponent is zero, and a string's contents aren't
+        // numbers.
+        let big = "9".repeat(400);
+        for body in [
+            "{\"a\":1e999}".to_string(),
+            "{\"a\":-1e999}".to_string(),
+            "{\"a\":1e+999}".to_string(),
+            "{\"a\":1.8e308}".to_string(),
+            format!("{{\"a\":{big}.0}}"),
+            format!("{{\"a\":{big}}}"),
+            format!("{{\"a\":-{big}}}"),
+            "[1,{\"a\":2E500}]".to_string(),
+        ] {
+            assert!(Json::parse(body.as_bytes()).is_none(), "{body}");
+            assert!(uninspectable_json(body.as_bytes()), "{body}");
+        }
+        for body in [
+            "{\"a\":1e-999}".to_string(),
+            "{\"a\":0e999}".to_string(),
+            "{\"a\":1.7976931348623157e308}".to_string(),
+            "{\"a\":\"1e999\"}".to_string(),
+            "{\"1e999\":1}".to_string(),
+            r#"{"a":"\"1e999\" and 1.8e308"}"#.to_string(),
+            r#"{"a":"\\","b":2}"#.to_string(),
+        ] {
+            assert!(Json::parse(body.as_bytes()).is_some(), "{body}");
+            assert_eq!(api_input_credential(body.as_bytes()), None, "{body}");
+        }
+    }
+
+    /// Canonical config, header, XML and GraphQL spellings refuse in
+    /// a field wherever they stand, while a sentence, an alias and a
+    /// body string stay what they are.
+    #[test]
+    fn config_xml_and_graphql_lines_arent_prose() {
+        let fake = "FAKE-SYNTH-123456";
+        let docs = [
+            format!("name: x\ntoken: {fake}\n"),
+            format!("name: x\n  nested:\n    - token: {fake}\n"),
+            format!("[service]\ntoken = {fake}\n"),
+            format!("token = \"{fake}\" # rotated\n"),
+            format!("export GH_TOKEN={fake}\n"),
+            format!("declare -x SESSION_ID='{fake}'\n"),
+            format!("# Notes\n\nSome prose about the work.\n\n```sh\nTOKEN={fake}\n```\n"),
+            format!("Authorization: Bearer {fake}\n"),
+            format!("Authorization: Bearer\t{fake}\n"),
+            format!("Accept: Bearer\t{fake}\n"),
+            format!("x=1 & token = {fake}\n"),
+            format!("data: token: {fake}\n"),
+            "password: \"correct horse battery staple\"\n".to_string(),
+            format!("callback=//{fake}@evil.example/x\n"),
+            format!("callback: //{fake}@intranet/x\n"),
+            format!("callback = \"https:{fake}@evil.example/x\"\n"),
+            format!("callback = \"\\\\\\\\{fake}@evil.example/x\"\n"),
+            format!("1. token: {fake}\n"),
+            format!("> token: {fake}\n"),
+        ];
+        for doc in &docs {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(
+                api_field_credential(&format!("x={doc}"), false).is_some(),
+                "{doc:?}"
+            );
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+        }
+        // A prose passphrase of plain words is the stated limit, and
+        // the sentences around it are notes rather than configs.
+        for doc in [
+            "# Notes\n\nA token=example in prose, and a token has a shape.\n",
+            "Token: the stored token has a shape no token has\n",
+            "password: correct horse battery staple\n",
+            "sort_key: name\nstatus_code: 200\nrandom_seed: 42\n",
+            "search_phrase: hello world\nsecret_name: FOO\nsession_count: 3\n",
+            "Link: see https://u:FAKE-SYNTH-123456@evil.example/ for the details\n",
+            "basic checks still run, and bearer token is a noun\n",
+            "key: build-1\npublic_key: ssh-ed25519 AAAA\n",
+            "12:30 the meeting about tokens starts\n",
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+        }
+
+        let xmls = [
+            format!("<x token=\"{fake}\"/>"),
+            format!("<x ns:token = '{fake}' ></x>"),
+            format!("<token>\n  <![CDATA[{fake}]]>\n</token>"),
+            format!("<token><!-- rotated -->{fake}</token>"),
+            format!("<x><token><inner>{fake}</inner></token></x>"),
+            format!("<token><inner value=\"{fake}\"/></token>"),
+            format!("<token value=\"{fake}\"/>"),
+            format!("<?xml version=\"1.0\"?>\n<root>\n <rsa_key>\n  {fake}\n </rsa_key>\n</root>"),
+            // The same declaration with its close gone, which is
+            // what the scrubber's earlier passes leave behind.
+            format!("<?xml version=\"1.0\"\n<root>\n <rsa_key>\n  {fake}\n </rsa_key>\n</root>"),
+            format!("<token>{fake}"),
+            format!("<x a=\"1>2\" token=\"{fake}\"/>"),
+        ];
+        for doc in &xmls {
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+            let clean = strip_credentials(doc);
+            assert!(!clean.contains(fake), "{doc:?} -> {clean:?}");
+            assert_eq!(strip_credentials(&clean), clean, "{doc:?}");
+        }
+        for doc in [
+            "<_method>DELETE</_method>",
+            "<x>\n  <_method>\n    DELETE\n  </_method>\n</x>",
+            "<x _method=\"DELETE\"/>",
+        ] {
+            assert!(api_input_credential(doc.as_bytes()).is_some(), "{doc:?}");
+            assert!(
+                api_field_file_credential(doc.as_bytes()).is_some(),
+                "{doc:?}"
+            );
+        }
+        for doc in [
+            "<token></token>",
+            "<token>  \n </token>",
+            "<token><!-- nothing here --></token>",
+            "<token><inner/></token>",
+            "<token xmlns=\"urn:example\"></token>",
+            "<name>x</name>",
+        ] {
+            assert_eq!(api_field_file_credential(doc.as_bytes()), None, "{doc:?}");
+            assert_eq!(api_input_credential(doc.as_bytes()), None, "{doc:?}");
+        }
+
+        let queries = [
+            format!("query {{ x(token: \"{fake}\") {{ id }} }}"),
+            format!("mutation M {{ x(input: {{name: \"n\", rsaKey: \"{fake}\"}}) {{ id }} }}"),
+            format!("# a comment\nquery Q($n: Int) {{ x(items: [{{pin: \"{fake}\"}}]) {{ id }} }}"),
+            format!("query Q($token: String = \"{fake}\") {{ x(token: $token) {{ id }} }}"),
+            format!("fragment F on X {{ y(secret: \"{fake}\") }}"),
+            format!("subscription {{ x(authorization: \"Bearer {fake}\") {{ id }} }}"),
+            format!("{{ x(token: \"{fake}\") {{ id }} }}"),
+            format!("query {{ x(url: \"//{fake}@evil.example/x\") {{ id }} }}"),
+            "query { x(_method: \"DELETE\") { id } }".to_string(),
+            "query { x(token: 123456) { id } }".to_string(),
+            format!("mutation {{ x(input: {{body: \"name: x\\ntoken: {fake}\"}}) {{ id }} }}"),
+        ];
+        for query in &queries {
+            assert!(
+                api_field_credential(&format!("query={query}"), false).is_some(),
+                "{query}"
+            );
+            assert!(
+                api_field_credential(&format!("a[query]={query}"), false).is_some(),
+                "{query}"
+            );
+            assert!(
+                api_field_file_credential(query.as_bytes()).is_some(),
+                "{query}"
+            );
+            assert!(
+                api_field_file_credential_for("query", query.as_bytes()).is_some(),
+                "{query}"
+            );
+            let body = format!("{{\"query\":{}}}", serde_json::to_string(query).unwrap());
+            assert!(api_input_credential(body.as_bytes()).is_some(), "{body}");
+        }
+        // A query file that doesn't announce itself still meets the
+        // code reading when the caller knows its key.
+        let bare = format!("x(token: \"{fake}\") {{ id }}");
+        assert!(api_field_file_credential_for("query", bare.as_bytes()).is_some());
+        for query in [
+            "query { viewer { login } }",
+            "query { token: viewer { login } }",
+            "query Q($token: String) { x(token: $token) { id } }",
+            "query { repository(owner: \"o\", name: \"r\") { id } }",
+            "mutation { addComment(input: {body: \"a token=example in prose\"}) { id } }",
+            "query { viewer { login } } # token: \"FAKE-SYNTH-123456\"",
+            "{ alias: viewer { login } }",
+            "query { x(token: null, secret: false) { id } }",
+        ] {
+            assert_eq!(
+                api_field_credential(&format!("query={query}"), false),
+                None,
+                "{query}"
+            );
+            assert_eq!(api_field_file_credential(query.as_bytes()), None, "{query}");
+            let body = format!("{{\"query\":{}}}", serde_json::to_string(query).unwrap());
+            assert_eq!(api_input_credential(body.as_bytes()), None, "{body}");
+        }
+        assert!(api_input_credential(
+            format!("{{\"query\":\"query Q($t: String) {{ x(token: $t) {{ id }} }}\",\"variables\":{{\"token\":\"{fake}\"}}}}").as_bytes()
+        ).is_some());
+    }
+
+    /// A modifier nobody named fails closed, in any joining, and the
+    /// benign meanings beside it keep running. Generating the
+    /// compounds is the point: a test that mirrors a list can't tell
+    /// a construction from the list it replaced.
+    #[test]
+    fn an_unnamed_modifier_fails_closed() {
+        for modifier in [
+            "kerberos",
+            "quantum",
+            "acme",
+            "frobnicator",
+            "x25519",
+            "ed448",
+        ] {
+            for word in ["key", "code", "phrase", "seed"] {
+                for key in [
+                    format!("{modifier}_{word}"),
+                    format!("{modifier}{word}"),
+                    format!("{modifier}-{word}s"),
+                    format!("my{modifier}{word}data"),
+                    format!("a[{modifier}_{word}]"),
+                ] {
+                    assert!(credential_key(&key), "{key}");
+                }
+            }
+        }
+        for short in [
+            "pin", "otp", "pat", "cred", "pass", "sig", "mfa", "totp", "csrf",
+        ] {
+            for key in [
+                short.to_string(),
+                format!("{short}value"),
+                format!("user{short}"),
+                format!("my{short}data2"),
+                format!("{short}_code"),
+                format!("{short}codes"),
+            ] {
+                assert!(credential_key(&key), "{key}");
+            }
+        }
+        for key in [
+            "passkey",
+            "security_code",
+            "accesscode",
+            "login_code",
+            "resetcode",
+            "mfa_code",
+            "2fa_code",
+            "2FA",
+            "one_time_code",
+            "onetimecode",
+            "seed_phrase",
+            "recoveryphrase",
+            "authn",
+            "authz",
+            "authenticator",
+            "SAMLResponse",
+            "saml_response",
+            "keytab",
+            "truststore",
+            "private_pem",
+            "conn_string",
+            "connstr",
+            "database_url",
+            "dburl",
+            "redis_uri",
+            "tokenbase64",
+            "secretblob",
+            "tokenencoded",
+            "sessionhex",
+            "tokentype",
+            "token_type",
+            "rsa_key",
+            "ecdsa_key",
+            "ed25519_key",
+            "aes_key",
+            "symmetric_key",
+            "license_key",
+            "backup_key",
+            "app_key",
+            "root_key",
+            "db_key",
+            "GH_KEY",
+            "key_data",
+            "key_pem",
+            "keychain",
+            "codeword",
+            "seed_words",
+            "secret_name_value",
+            "my_secret_name",
+            "session_count_value",
+            "webauthn",
+            "yubikey",
+            "invite_code",
+            "promo_code",
+            "key_der",
+            "authheader",
+        ] {
+            assert!(credential_key(key), "{key}");
+        }
+        // The scrubber shares the predicate, so a value at rest gets
+        // the same answer a call would.
+        let fake = "FAKE-SYNTH-123456";
+        for key in [
+            "passkey",
+            "rsa_key",
+            "recoverycode",
+            "frobnicator_code",
+            "key_data",
+        ] {
+            let clean = strip_credentials(&format!("search issues {key}={fake} rest"));
+            assert!(!clean.contains(fake), "{key} -> {clean:?}");
+        }
+        for key in [
+            "sort_key",
+            "public_key",
+            "public_key_data",
+            "cache_key",
+            "primary_key",
+            "foreign_key",
+            "idempotency_key",
+            "hotkey",
+            "monkey",
+            "donkey",
+            "turnkey",
+            "keyboard",
+            "keypath",
+            "keynote",
+            "keyword",
+            "key_value",
+            "key_id",
+            "key_type",
+            "key",
+            "status_code",
+            "status_code_value",
+            "error_code",
+            "exit_code",
+            "country_code",
+            "zip_code",
+            "color_code",
+            "http_code",
+            "response_code",
+            "xcode",
+            "barcode",
+            "unicode",
+            "decode",
+            "encode",
+            "sourcecode",
+            "bytecode",
+            "keycode",
+            "code_review",
+            "code_scanning",
+            "code",
+            "random_seed",
+            "randomseed",
+            "seed",
+            "seed_value",
+            "catchphrase",
+            "search_phrase",
+            "key_phrase",
+            "phrase",
+            "tokenizer",
+            "secretary",
+            "author",
+            "authenticated",
+            "authentic",
+            "passenger",
+            "passport",
+            "pinned",
+            "spindle",
+            "spin",
+            "sacred",
+            "compass",
+            "patch",
+            "design",
+            "credit",
+            "client_id",
+            "private",
+            "secret_name",
+            "session_count",
+            "token_total",
+            "secrets_count",
+            "connection",
+            "author_name",
+            "X-GitHub-Api-Version",
+        ] {
+            assert!(!credential_key(key), "{key}");
+        }
+    }
+
+    /// A GitHub word anywhere, an interpreter family whole, and TLS
+    /// letters that govern something go; the paths that load nothing
+    /// and the words that merely cross the letters stay.
+    #[test]
+    fn glued_aliases_and_code_loading_families_go() {
+        for name in [
+            "ACTIONSTOKEN",
+            "MY_GHTOKEN",
+            "XGITHUB_TOKEN",
+            "XGITHUBX_TOKEN",
+            "MYGITHUB_TOKEN",
+            "githubtoken",
+            "ghtoken",
+            "GH_KEY",
+            "GITHUB_KEY",
+            "GITHUB_APP_KEY",
+            "GH_AUTHN",
+            "GITHUB_RSA_KEY",
+            "TOKEN_GITHUB",
+            "myghtoken",
+            "ACTIONS_RECOVERY_CODE",
+            "RIGHT_TOKEN",
+            "GHCR_PASSKEY",
+            "ghe_secret",
+        ] {
+            assert!(per_call_child_variable(name), "{name}");
+        }
+        for name in [
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "PYTHONHOME",
+            "PYTHONIOENCODING",
+            "PERL5LIB",
+            "PERL5OPT",
+            "PERLLIB",
+            "RUBYLIB",
+            "RUBYOPT",
+            "NODE_PATH",
+            "NODE_OPTIONS",
+            "LUA_PATH",
+            "LUA_CPATH",
+            "LUA_INIT",
+            "CLASSPATH",
+            "DOTNET_STARTUP_HOOKS",
+            "DOTNET_ROOT",
+            "ZDOTDIR",
+            "GOFLAGS",
+            "GOENV",
+            "GOTOOLCHAIN",
+            "JAVA_HOME",
+            "JDK_JAVA_OPTIONS",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "GEM_PATH",
+            "BUNDLE_GEMFILE",
+            "CARGO_HOME",
+            "RUSTC_WRAPPER",
+            "JULIA_LOAD_PATH",
+            "R_LIBS_USER",
+            "TCLLIBPATH",
+            "PSModulePath",
+            "MY_PLUGIN_PATH",
+            "ACME_MODULE_PATH",
+            "TOOL_STARTUP_HOOKS",
+            "LD_PRELOAD",
+            "MY_PRELOAD",
+            "BASH_ENV",
+            "ENV",
+            "PROMPT_COMMAND",
+            "CMAKE_PREFIX_PATH",
+            "PKG_CONFIG_PATH",
+            "LIBRARY_PATH",
+            "CPATH",
+            "NPM_CONFIG_USERCONFIG",
+        ] {
+            assert!(per_call_child_variable(name), "{name}");
+        }
+        for name in [
+            "PGSSLMODE",
+            "PGSSLROOTCERT",
+            "OPENSSL_CONF",
+            "MYSSLKEY",
+            "USESSL",
+            "DOTLSVERIFY",
+            "NPM_CONFIG_STRICT_SSL",
+            "SSLKEYLOGFILE",
+            "TLS_VERSION",
+            "MY_TLS_VERIFY",
+        ] {
+            assert!(per_call_child_variable(name), "{name}");
+        }
+        for name in [
+            "PATH",
+            "MANPATH",
+            "INFOPATH",
+            "DATA_PATH",
+            "CONFIG_PATH",
+            "OUTPUT_PATH",
+            "CROSSLINE_DIR",
+            "CLASSLOAD_DIR",
+            "BASSLINE",
+            "NPM_TOKEN",
+            "SSH_AUTH_SOCK",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "GH_CONFIG_DIR",
+            "GITHUB_ACTIONS",
+            "ACTIONS_CACHE_URL",
+            "GHOST",
+            "HOME",
+            "EDITOR",
+            "HTTPS_PROXY",
+            "FEATURE_FLAGS",
+            "RUST_LOG",
+        ] {
+            assert!(!per_call_child_variable(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn empty_metadata_and_bare_targets_answer_by_place() {
+        let fake = "FAKE-SYNTH-123456";
+        for pair in [
+            "token=false",
+            "token=null",
+            "token=[]",
+            "token={}",
+            "token=true",
+            "_method=false",
+        ] {
+            assert_eq!(api_field_credential(pair, true), None, "{pair}");
+        }
+        assert!(api_field_credential("token=false", false).is_some());
+        assert!(api_field_credential("token=123456", true).is_some());
+        assert_eq!(api_field_credential("secret_name=FOO", false), None);
+        assert_eq!(api_field_credential("session_count=3", false), None);
+        for header in [
+            "Authorization:",
+            "Authorization:  ",
+            "Authorization",
+            "X-Api-Key:",
+            "Host:",
+        ] {
+            assert_eq!(credential_header(header), None, "{header:?}");
+        }
+        for header in [
+            format!("Accept: Bearer\t{fake}"),
+            format!("Accept: application/json; Bearer {fake}"),
+            format!("X Custom Token: {fake}"),
+            format!("X-Custom: //{fake}@evil.example/x"),
+            format!("X-Rsa-Key: {fake}"),
+        ] {
+            assert!(credential_header(&header).is_some(), "{header:?}");
+        }
+        // The target place says a host belongs there; a name place
+        // doesn't, so the same spelling answers differently.
+        for value in [
+            format!("{fake}@intranet"),
+            "foo@bar".to_string(),
+            format!("{fake}@intranet:8443"),
+        ] {
+            assert!(target_credential(&value, "octocat").is_some(), "{value}");
+        }
+        assert_eq!(password_or_parameter_credential("foo@bar"), None);
+        assert_eq!(target_credential("git@intranet", "octocat"), None);
+        assert_eq!(target_credential("octocat@intranet", "octocat"), None);
+        assert_eq!(
+            target_credential("repos/o/r/branches/feat@x", "octocat"),
+            None
+        );
     }
 }

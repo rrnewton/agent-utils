@@ -1034,8 +1034,15 @@ the ambient variables still travel to the child in both cases.
 A configured `$GH_PACED_REAL_GH` that hardlinks gh-paced or might wrap it
 refuses by name rather than being skipped, a bare value resolving through a
 nonempty entry before it's judged, so `GH_PACED_REAL_GH=gh` works through the
-resolver now. Gh-paced makes that judgment again at its own door, which is what
-covers a direct call and `gh-team` beside the resolvers. One rule covers `$GH_HOST` and
+resolver now. The judgment scans any readable file that isn't a plausible ELF
+binary, shebang or not, in both editions, and a read that fails counts too. The
+kernel isn't the only reader, since gh-paced's spawn retries a file with no exec format
+through `/bin/sh` even though Python's own spawn raises for one, so deleting the
+shebang — or opening with a mark, a blank line or bare ELF magic — still leaves a
+script the shell runs once gh-paced gets it. Scanning a non-ELF binary can therefore
+skip one that merely carries the word, while a copy of the pacer, a symlink alias and
+a name built from strings don't name it. Gh-paced makes that judgment again at its own
+door, which is what covers a direct call and `gh-team` beside the resolvers. One rule covers `$GH_HOST` and
 `$GH_TEAM_HOST` — each validated and normalized, a trailing colon going only
 when it's an empty port so `x.example:8443:` is invalid,
 an invalid host such as `.` or a disagreement refusing, neither meaning
@@ -1053,7 +1060,12 @@ that transport builds its own line with no github.com pin from wrkviz.
 chooses a command instead of the resolver's choice while keeping the
 github.com pin in the line wrkviz builds. A bare first word there resolves in a
 nonempty entry at construction and an empty command raises at construction
-too, rather than failing as a fetch later, and a string isn't split. That route
+too, rather than failing as a fetch later, and a string isn't split. Construction
+alone isn't the guard, though, because `argv` is a list a caller can clear afterwards
+and a cleared one ran a planted `./api`, since `api` became the program behind the
+empty PATH entry. The spawn therefore judges the command again, before `api` joins the
+line; an empty command refuses there, and a
+bare rewrite resolves from a nonempty entry or refuses. That route
 reads no host, although the ambient host variables still travel, so a wrapper
 named there can refuse an invalid one before the pin matters. A resolver
 refusal on the default route records a fetch failure for that pull and keeps the

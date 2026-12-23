@@ -46,8 +46,7 @@ fn err<T>(msg: String) -> Result<T, SyncError> {
 /// *program* as a file to execute, never through an empty `PATH` entry.
 ///
 /// These backends used to hand `gh`, `git` and `unzip` to a spawn as bare
-/// names, so an empty entry ran the working directory's file, and Python's
-/// artifacts backend refused a bare `gh` beside them. A name carrying a
+/// names, so an empty entry ran the working directory's file. A name carrying a
 /// slash stands as spelled; a bare one becomes the canonical first
 /// executable in a nonempty entry, and a name no nonempty entry holds
 /// refuses by name instead. Resolution happens in this process, so a
@@ -821,42 +820,150 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sync_programs_never_come_from_an_empty_path_entry() {
-        // The artifacts backend handed a bare `gh` to a spawn, so an empty
-        // entry ran ./gh while Python's backend refused one. A recorder
-        // on PATH, an empty entry beside it, and a non-UTF-8 directory
-        // cover the spawns this module owns.
+        // The artifacts backend handed a bare `gh` to a spawn, so an
+        // empty entry ran ./gh while Python's backend refused one.
+        // Planted gh, git and unzip files in the working directory are
+        // what make the refusal mean something — without them, deleting
+        // the empty-entry skip would usually refuse in exactly the same
+        // way — and a real artifact carries the download through the
+        // second gh call and unzip, which an empty list never reached.
+        // The working directory belongs to a child copy of this test
+        // binary, since tests share this process's directory.
         use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = unique_dir("path");
+        let Some(dir) = std::env::var_os("DAGRUN_SYNC_PATH_TEST_DIR").map(PathBuf::from) else {
+            let dir = unique_dir("path");
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sync::tests::sync_programs_never_come_from_an_empty_path_entry",
+                    "--nocapture",
+                ])
+                .env("DAGRUN_SYNC_PATH_TEST_DIR", &dir)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
         let record = dir.join("record");
-        let fake = |path: &Path, body: &str| {
+        let stray = dir.join("stray");
+        // A child writes each fake, since a sibling thread's fork can
+        // otherwise hold this process's write descriptor and make the
+        // backend's own exec fail with "Text file busy".
+        let fake = |path: &Path, log: &Path, body: &str| {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(
-                path,
-                format!(
-                    "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n{body}",
-                    record.display()
-                ),
-            )
-            .unwrap();
+            let text = format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$0\" \"$*\" >> '{}'\n{body}",
+                log.display()
+            );
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
+                .arg(path)
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+            assert!(child.wait().unwrap().success(), "writing {path:?}");
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         };
-        fake(&dir.join("tools/gh"), "printf '{\"artifacts\":[]}'\n");
+        for name in ["gh", "git", "unzip"] {
+            fake(&dir.join(name), &stray, "exit 0\n");
+        }
+        let summary_file = dir.join("summary.json");
+        fs::write(&summary_file, summary::to_json(&delta("g.a", 1.0))).unwrap();
+        let member = summary_object_name(MID, CC);
+        fake(
+            &dir.join("tools/gh"),
+            &record,
+            "case \"$2\" in\n  */zip) printf 'zip-bytes' ;;\n  *) printf '%s' \
+             '{\"artifacts\":[{\"name\":\"sum\",\"id\":7,\
+             \"created_at\":\"2026-02-01T00:00:00Z\",\"expired\":false}]}' ;;\nesac\n",
+        );
+        fake(
+            &dir.join("tools/unzip"),
+            &record,
+            &format!("/bin/cp '{}' \"$5/{member}\"\n", summary_file.display()),
+        );
+        fake(
+            &dir.join("tools/git"),
+            &record,
+            &format!(
+                "if [ \"$1\" = show ]; then /bin/cat '{}'; fi\nexit 0\n",
+                summary_file.display()
+            ),
+        );
 
         let mut backend = GitHubArtifactsBackend::new("sum", Some("o/r".into()));
         backend.path_env = Some(":/nope".into());
         let why = backend.download(MID, CC).unwrap_err().0;
         assert!(why.contains("gh isn't in a nonempty PATH"), "{why}");
-        assert!(!record.exists());
+        assert!(!record.exists() && !stray.exists());
+        // gh on PATH and unzip only in the working directory: the
+        // listing and the zip run, and then unzip refuses by name.
+        fake(
+            &dir.join("gh-only/gh"),
+            &record,
+            &format!("exec '{}' \"$@\"\n", dir.join("tools/gh").display()),
+        );
+        backend.path_env = Some(format!(":{}", dir.join("gh-only").display()).into());
+        let why = backend.download(MID, CC).unwrap_err().0;
+        assert!(why.contains("unzip isn't in a nonempty PATH"), "{why}");
+        assert!(!stray.exists(), "the planted unzip ran");
+        // The whole download, with the empty entry still in front.
+        let _ = fs::remove_file(&record);
         backend.path_env = Some(format!(":{}", dir.join("tools").display()).into());
         assert_eq!(
-            summary::summary_stats(&backend.download(MID, CC).unwrap()).0,
-            0
+            summary::summary_stats(&backend.download(MID, CC).unwrap()),
+            (1, 1, 1)
         );
+        let calls = fs::read_to_string(&record).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 3, "{calls}");
+        assert!(
+            lines[0].contains("tools/gh api repos/o/r/actions/artifacts --paginate"),
+            "{calls}"
+        );
+        assert!(
+            lines[1].contains("tools/gh api repos/o/r/actions/artifacts/7/zip"),
+            "{calls}"
+        );
+        assert!(lines[2].contains("tools/unzip -o -q"), "{calls}");
+
+        // The git backend resolves its git the same way, in a fresh
+        // checkout whose directory isn't this one.
+        let mut git = GitBranchBackend::new("unused", "profile-data", ".");
+        git.path_env = Some(":/nope".into());
+        let why = git.download(MID, CC).unwrap_err().0;
+        assert!(why.contains("git isn't in a nonempty PATH"), "{why}");
+        assert!(!stray.exists(), "the planted git ran");
+        let _ = fs::remove_file(&record);
+        git.path_env = Some(format!(":{}", dir.join("tools").display()).into());
         assert_eq!(
-            fs::read_to_string(&record).unwrap().trim(),
-            "api repos/o/r/actions/artifacts --paginate"
+            summary::summary_stats(&git.download(MID, CC).unwrap()),
+            (1, 1, 1)
         );
+        let calls = fs::read_to_string(&record).unwrap();
+        for want in [
+            "tools/git init",
+            "tools/git remote add",
+            "tools/git fetch",
+            "tools/git show FETCH_HEAD:",
+        ] {
+            assert!(calls.contains(want), "{want} not in {calls}");
+        }
+        assert!(!stray.exists());
 
         // Slash names stand, empty ones refuse, and a non-UTF-8 entry
         // names its own file rather than the replacement-character decoy.
@@ -868,27 +975,20 @@ mod tests {
         let mut bad = dir.clone().into_os_string().into_vec();
         bad.extend_from_slice(b"/bad-\xff");
         let bad = PathBuf::from(OsString::from_vec(bad));
-        fake(&bad.join("git"), "");
-        fake(&dir.join("bad-\u{fffd}/git"), "");
+        fake(&bad.join("git"), &record, "");
+        fake(&dir.join("bad-\u{fffd}/git"), &stray, "");
         let resolved = program_in_path(OsStr::new("git"), bad.as_os_str()).unwrap();
         assert!(
             resolved.as_bytes().ends_with(b"bad-\xff/git"),
             "{resolved:?}"
         );
         // A relative entry counts from this process's directory, which
-        // tests share, so it's spelled from wherever this process stands.
-        let here = std::env::current_dir().unwrap();
-        let mut relative = PathBuf::new();
-        for _ in here.components().skip(1) {
-            relative.push("..");
-        }
-        relative.push(dir.join("tools").strip_prefix("/").unwrap());
+        // the child owns, so tools is right here.
         assert_eq!(
-            program_in_path(OsStr::new("gh"), relative.as_os_str()).unwrap(),
+            program_in_path(OsStr::new("gh"), OsStr::new("tools")).unwrap(),
             fs::canonicalize(dir.join("tools/gh"))
                 .unwrap()
                 .into_os_string()
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

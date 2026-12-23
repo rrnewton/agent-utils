@@ -180,14 +180,27 @@ def _run(
     # clone the child is about to run in. Subcommands and later
     # arguments stand verbatim, however program-shaped they look.
     resolved = list(cmd)
+    if not resolved:
+        raise HostCommandError(cmd, 2, "an empty command names no program to run")
     try:
         resolved[0] = program_on_path(resolved[0])
     except GhResolveError as error:
         raise HostCommandError(cmd, 2, str(error)) from error
-    proc = subprocess.run(
-        resolved, cwd=cwd, capture_output=True, text=True,
-        env=_git_environment() if env is None else dict(env),
-    )
+    # A spawn that can't start is a host command failure like any other.
+    # The command is resolved once and cached, so a gh deleted after the
+    # list raised a bare FileNotFoundError here, and neither enrichment
+    # nor the retirement permissions catch one: a plan Rust finished with
+    # the pull request held exited 2 instead. Every host spawn comes through
+    # this function, so wrapping it here covers the whole class — a slash
+    # wrapper that vanishes mid-run, a non-executable file, an exec-format
+    # error, and a working directory that went away included.
+    try:
+        proc = subprocess.run(
+            resolved, cwd=cwd, capture_output=True, text=True,
+            env=_git_environment() if env is None else dict(env),
+        )
+    except OSError as error:
+        raise HostCommandError(cmd, 2, f"could not run {resolved[0]}: {error}") from error
     if proc.returncode not in allowed:
         raise HostCommandError(cmd, proc.returncode, proc.stderr)
     return proc
@@ -552,6 +565,8 @@ class GitHubHost:
         # wrapper's length which word might be a program — that reading
         # mistook ``rev-parse`` for one in the Rust edition.
         inner = list(cmd)
+        if not inner:
+            raise HostCommandError(cmd, 2, "an empty command names no program to run")
         try:
             inner[0] = program_on_path(inner[0])
         except GhResolveError as error:
@@ -571,8 +586,15 @@ class GitHubHost:
         """
 
         command = self._gh()
+        try:
+            # Judged again at the spawn, before gh's own arguments join
+            # the line: the cached argv is a list, and a cleared one
+            # would otherwise make "pr" the program the wrapper runs.
+            prefix = command.spawn_argv()
+        except GhResolveError as error:
+            raise HostCommandError(["gh"], 2, str(error)) from error
         return _run(
-            self._net([*command.argv, *args]), cwd=None, env=command.environment()
+            self._net([*prefix, *args]), cwd=None, env=command.environment()
         )
 
     def _retirement_permission(self, repo: str, author: str) -> str:

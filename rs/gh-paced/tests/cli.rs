@@ -147,6 +147,47 @@ if [ -n "${FAKE_GH_SIGNAL:-}" ]; then kill -s "$FAKE_GH_SIGNAL" $$; sleep 5; fi
 exit "${FAKE_GH_EXIT:-0}"
 "#;
 
+/// Write an executable from a child process, never from this one.
+///
+/// A sibling test thread can fork while this process holds a fake open
+/// for writing, and that child keeps the descriptor until it execs, so
+/// the next exec of the fake fails with "Text file busy". Passing alone
+/// only confirms that race. A child writer leaves no write descriptor
+/// anywhere in this process, so there's nothing for a sibling's fork to
+/// inherit, and no spawn needs a retry that could re-run a call the
+/// pacer already charged.
+fn write_executable(path: &std::path::Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exec /bin/cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    assert!(child.wait().unwrap().success(), "writing {path:?}");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Copy an executable the same way, for a copy this test then runs.
+fn copy_executable(from: &std::path::Path, to: &std::path::Path) {
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    assert!(
+        Command::new("/bin/cp")
+            .arg(from)
+            .arg(to)
+            .status()
+            .unwrap()
+            .success(),
+        "copying {from:?}"
+    );
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// A scratch directory with a fake gh, a state directory and a config file.
 struct Sandbox {
     dir: PathBuf,
@@ -154,13 +195,19 @@ struct Sandbox {
 
 impl Sandbox {
     fn new(name: &str, config: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("gh-paced-cli-{}-{name}", std::process::id()));
+        // A counter beside the pid and name, so two tests that pick
+        // the same name — a shared helper's callers included — can't
+        // remove each other's directory mid-run.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "gh-paced-cli-{}-{}-{name}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        let gh = dir.join("gh");
-        std::fs::write(&gh, FAKE_GH).unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&dir.join("gh"), FAKE_GH.as_bytes());
         std::fs::write(dir.join("config.json"), config).unwrap();
         std::fs::write(dir.join("gh.log"), "").unwrap();
         Self { dir }
@@ -177,7 +224,13 @@ impl Sandbox {
 
     /// `gh-paced <own> -- <args>` with a clean environment.
     fn paced(&self, own: &[&str], args: &[&str]) -> Command {
-        let mut c = Command::new(BIN);
+        self.paced_program(std::path::Path::new(BIN), own, args)
+    }
+
+    /// `paced` through a named copy of the binary, so a hardlink test
+    /// can run the copy whose inode its hardlink shares.
+    fn paced_program(&self, program: &std::path::Path, own: &[&str], args: &[&str]) -> Command {
+        let mut c = Command::new(program);
         c.env_clear()
             .env("PATH", test_path())
             .env("HOME", self.path("home"))
@@ -815,8 +868,7 @@ fn credential_helper_quits_when_gh_cannot_be_executed() {
     std::fs::write(&plain, FAKE_GH).unwrap();
     std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o644)).unwrap();
     let orphan = sb.path("gh-no-interpreter");
-    std::fs::write(&orphan, "#!/nonexistent/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&orphan, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&orphan, b"#!/nonexistent/sh\nexit 0\n");
     for gh in [&plain, &orphan] {
         let o = sb.run(&get, &[("GH_PACED_REAL_GH", gh.to_str().unwrap())]);
         let err = stderr(&o);
@@ -3377,12 +3429,10 @@ fn a_refused_alias_keeps_its_expansion_out_of_the_records() {
 /// checks its own argument and replaces the file gh gave it with `$FAKE_EDITOR_TEXT`.
 fn fake_editor(sb: &Sandbox) -> String {
     let path = sb.path("my editor");
-    std::fs::write(
+    write_executable(
         &path,
-        "#!/bin/bash\n[ \"$1\" = -x ] || exit 9\ncat \"$FAKE_EDITOR_TEXT\" > \"$2\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        b"#!/bin/bash\n[ \"$1\" = -x ] || exit 9\ncat \"$FAKE_EDITOR_TEXT\" > \"$2\"\n",
+    );
     format!("'{}' -x", path.display())
 }
 
@@ -7829,8 +7879,7 @@ if [ "$1 $2" = "api rate_limit" ]; then
 fi
 exit 0
 "#;
-    std::fs::write(sb.path("gh"), recorder).unwrap();
-    std::fs::set_permissions(sb.path("gh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&sb.path("gh"), recorder.as_bytes());
     std::fs::create_dir_all(sb.path("ghcfg")).unwrap();
     std::fs::write(sb.path("ghcfg/config.yml"), "aliases:\n  pv: pr view\n").unwrap();
     let cfg = sb.path("ghcfg").display().to_string();
@@ -7841,6 +7890,7 @@ exit 0
         "SSLKEYLOGFILE",
         "CURL_CA_BUNDLE",
         "GNUTLS_PIN",
+        "X509_CERT_FILE",
         "X509_CERT_FILE",
         "GODEBUG",
         "REQUESTS_CA_BUNDLE",
@@ -8487,17 +8537,17 @@ fn the_editor_sees_no_token_or_tls_switch() {
     let sb = Sandbox::new("editor-env", ROOMY);
     let out = sb.path("editor-env.txt");
     let editor = sb.path("editor.sh");
-    std::fs::write(
+    write_executable(
         &editor,
         format!(
-            "#!/bin/bash\nprintf '%s|%s|%s|%s\\n' \"${{GH_TOKEN-<unset>}}\" \
-             \"${{GITHUB_PAT-<unset>}}\" \"${{NODE_TLS_REJECT_UNAUTHORIZED-<unset>}}\" \
+            "#!/bin/bash\nprintf '%s|%s|%s|%s|%s|%s\\n' \"${{GH_TOKEN-<unset>}}\" \
+             \"${{GITHUB_PAT-<unset>}}\" \"${{GHCR_TOKEN-<unset>}}\" \
+             \"${{LD_PRELOAD-<unset>}}\" \"${{NODE_TLS_REJECT_UNAUTHORIZED-<unset>}}\" \
              \"${{GH_HOST-<unset>}}\" > {}\n",
             out.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        )
+        .as_bytes(),
+    );
     let file = sb.path("edit.md");
     std::fs::write(&file, "short\n").unwrap();
     let o = Command::new(BIN)
@@ -8509,6 +8559,8 @@ fn the_editor_sees_no_token_or_tls_switch() {
         .env("GH_PACED_EDITOR", &editor)
         .env("GH_TOKEN", "synthetic")
         .env("GITHUB_PAT", "synthetic")
+        .env("GHCR_TOKEN", "synthetic")
+        .env("LD_PRELOAD", "/nowhere.so")
         .env("NODE_TLS_REJECT_UNAUTHORIZED", "0")
         .env("GH_HOST", "github.example")
         .args(["--edit-guard", "test", file.to_str().unwrap()])
@@ -8518,7 +8570,7 @@ fn the_editor_sees_no_token_or_tls_switch() {
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(
         std::fs::read_to_string(&out).unwrap().trim(),
-        "<unset>|<unset>|<unset>|github.example"
+        "<unset>|<unset>|<unset>|<unset>|<unset>|github.example"
     );
 }
 
@@ -8598,6 +8650,7 @@ fn a_field_file_cant_launder_a_token_as_data() {
         &[],
     );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let _ = std::fs::remove_file(sb.path("stdin.out"));
     let o = run_with_stdin(
         &sb,
         &sb.path("stdin.out"),
@@ -8605,32 +8658,80 @@ fn a_field_file_cant_launder_a_token_as_data() {
         b"query { viewer { login } }\n",
     );
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    // The bytes themselves, not just the exit: a replay that dropped or
+    // truncated the buffered field file would exit 0 all the same.
+    assert_eq!(
+        std::fs::read(sb.path("stdin.out")).unwrap(),
+        b"query { viewer { login } }\n"
+    );
 }
 
 /// The real gh meets one judgement in gh-paced itself, so a direct
-/// caller can't hand it a hardlink to the pacer or a script that
-/// proves another account inside.
+/// caller can't hand it a hardlink to the pacer or a file that proves
+/// another account inside, however the file opens.
 #[test]
 fn a_configured_real_gh_is_judged_on_the_direct_route() {
     let sb = Sandbox::new("real-gh-judged", ROOMY);
+    // The copy stands in for the Cargo binary and this test runs the
+    // copy, since a hardlink can't cross from the checkout's device
+    // into the test's. Same directory, same device, same inode.
+    let pacer = sb.path("pacer-copy");
+    copy_executable(std::path::Path::new(BIN), &pacer);
     let hardlink = sb.path("hardlinked-pacer");
-    std::fs::hard_link(BIN, &hardlink).unwrap();
+    std::fs::hard_link(&pacer, &hardlink).unwrap();
     let script = sb.path("wrapper-gh");
-    std::fs::write(
+    write_executable(
         &script,
-        "#!/bin/bash\n# pads the mention past any short read\n".to_string()
+        ("#!/bin/bash\n# pads the mention past any short read\n".to_string()
             + &"# padding\n".repeat(9000)
-            + "exec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            + "exec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n")
+            .as_bytes(),
+    );
     let commented = sb.path("commented-gh");
-    std::fs::write(&commented, "#!/bin/bash\n# a fake for gh-paced\nexit 0\n").unwrap();
-    std::fs::set_permissions(&commented, std::fs::Permissions::from_mode(0o755)).unwrap();
-    for candidate in [&hardlink, &script, &commented] {
+    write_executable(&commented, b"#!/bin/bash\n# a fake for gh-paced\nexit 0\n");
+    // The kernel isn't the only reader: a spawn retries an ENOEXEC
+    // file through /bin/sh, so each of these openings leaves a script
+    // the shell runs. Bare ELF magic is one of them, which is why only
+    // a plausible ELF header skips the scan.
+    let body: &[u8] = b"exec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n";
+    let mut openings: Vec<(String, Vec<u8>)> = vec![
+        ("shebangless".into(), body.to_vec()),
+        (
+            "bom".into(),
+            [&b"\xef\xbb\xbf#!/bin/bash\n"[..], body].concat(),
+        ),
+        (
+            "blank-line".into(),
+            [&b"\n#!/bin/bash\n"[..], body].concat(),
+        ),
+        ("space".into(), [&b" #!/bin/bash\n"[..], body].concat()),
+        ("bare-elf".into(), [&b"\x7fELF\n"[..], body].concat()),
+        ("pe".into(), [&b"MZ\n"[..], body].concat()),
+        ("macho".into(), [&b"\xcf\xfa\xed\xfe\n"[..], body].concat()),
+        ("zip".into(), [&b"PK\x03\x04\n"[..], body].concat()),
+    ];
+    // A mention straddling a chunk boundary, padded to the boundary
+    // itself: a 64-byte head and then 64 KiB reads end at 65600 and
+    // 131136, so a mention starting three bytes earlier is the case an
+    // overlap-free scan would miss.
+    for boundary in [65600usize, 131136] {
+        let mut text = b"#!/bin/bash\n#".to_vec();
+        text.resize(boundary - 3 - b"\nexec /opt/".len(), b'x');
+        text.extend_from_slice(b"\nexec /opt/gh-paced --account somebody-else\n");
+        assert_eq!(&text[boundary - 3..boundary + 5], b"gh-paced");
+        openings.push((format!("boundary-{boundary}"), text));
+    }
+    let mut candidates = vec![hardlink, script, commented];
+    for (name, bytes) in &openings {
+        let candidate = sb.path(&format!("opening-{name}"));
+        write_executable(&candidate, bytes);
+        candidates.push(candidate);
+    }
+    for candidate in &candidates {
         for route in ["env", "flag"] {
             let mut c = if route == "flag" {
-                sb.paced(
+                sb.paced_program(
+                    &pacer,
                     &[
                         "--account",
                         "test",
@@ -8640,7 +8741,7 @@ fn a_configured_real_gh_is_judged_on_the_direct_route() {
                     &["pr", "view", "1"],
                 )
             } else {
-                let mut c = sb.cmd(&["pr", "view", "1"]);
+                let mut c = sb.paced_program(&pacer, &["--account", "test"], &["pr", "view", "1"]);
                 c.env("GH_PACED_REAL_GH", candidate);
                 c
             };
@@ -8668,6 +8769,24 @@ fn a_configured_real_gh_is_judged_on_the_direct_route() {
         .unwrap();
     assert_eq!(o.status.code(), Some(127), "{}", stderr(&o));
     assert!(sb.log().is_empty(), "{:?}", sb.log());
+    // And a clean shebangless file really does run through the shell
+    // fallback, which is what makes scanning it necessary rather than
+    // theoretical. The scan refuses mentions, not scripts.
+    let clean = sb.path("clean-shebangless");
+    write_executable(
+        &clean,
+        b"if [ \"$1 $2 $3\" = \"auth token --no-refresh\" ]; then echo stored-token-test; exit 0; fi\n\
+          if [ \"$1 $2\" = \"api rate_limit\" ]; then\n  r=$(( $(date +%s) + 3000 ))\n  \
+          printf '{\"resources\":{\"core\":{\"limit\":5000,\"used\":10,\"remaining\":4990,\"reset\":%s},\"graphql\":{\"limit\":5000,\"used\":0,\"remaining\":5000,\"reset\":%s},\"search\":{\"limit\":30,\"used\":0,\"remaining\":30,\"reset\":%s}}}\\n' \"$r\" \"$r\" \"$r\"\n  exit 0\nfi\n\
+          echo \"clean ran $*\"\n",
+    );
+    let o = sb
+        .paced_program(&pacer, &["--account", "test"], &["pr", "view", "1"])
+        .env("GH_PACED_REAL_GH", &clean)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("clean ran pr view 1"), "{}", stdout(&o));
 }
 
 /// An admin allow is recorded only for a call nothing else refused,

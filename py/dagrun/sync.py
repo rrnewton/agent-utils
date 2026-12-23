@@ -391,11 +391,19 @@ class GitHubArtifactsBackend:
         except GhResolveError as exc:
             raise SyncError(f"github-artifacts backend: {exc}") from exc
 
+    def _gh_prefix(self, command: GhCommand) -> list[str]:
+        # Judged again at the spawn seat, before gh's own arguments join
+        # the line, as every other Python transport does.
+        try:
+            return command.spawn_argv()
+        except GhResolveError as exc:
+            raise SyncError(f"github-artifacts backend: {exc}") from exc
+
     def _gh(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         command = self._gh_command()
         try:
             return subprocess.run(
-                [*command.argv, *args],
+                [*self._gh_prefix(command), *args],
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
@@ -412,7 +420,7 @@ class GitHubArtifactsBackend:
         try:
             with open(dest, "wb") as out:
                 proc = subprocess.run(
-                    [*command.argv, "api", api_path],
+                    [*self._gh_prefix(command), "api", api_path],
                     stdout=out,
                     stderr=subprocess.PIPE,
                     timeout=self.timeout,
