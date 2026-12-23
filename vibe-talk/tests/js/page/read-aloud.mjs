@@ -1921,12 +1921,12 @@ test("`#3220 vibe-talk-reverse-autoplay`: inside a message nothing reverses — 
   assert.deepEqual(streamedMessages(page), [ids[2], ids[1]], "finishing in reverse did not go on to the older message");
   assert.deepEqual(page.dismissCalls, [{ messages: [ids[2]] }], "the finished message was not marked read");
   assert.equal(page.el("read-steer-count").text(), "1 of 3", "the older message did not start at its first chunk");
-  // Back is still what was heard before, which in reverse is the newer message below (`#2623`).
+  // #3416 reverse-autoplay-unread: reverse Back exits the top to the previous unread, never the archived trail.
   await page.el("read-prev").click();
   await page.settle();
-  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Back did not rejoin the message heard before");
-  assert.equal(litBlock(page.el("discord-log").children[2]), "li:the rewrite is a draft");
-  assert.deepEqual(page.dismissCalls, [{ messages: [ids[2]] }], "Back archived something more");
+  assert.deepEqual(streamedMessages(page), [ids[2], ids[1], ids[0]], "Back rejoined an archived message");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "the previous unread didn't start at its top");
+  assert.deepEqual(page.dismissCalls, [{ messages: [ids[2]] }], "Back marked something read");
 });
 
 test("`#3220 vibe-talk-reverse-autoplay`: under Fold read a reverse advance still leaves the message just finished standing, archived and unfolded", async () => {
@@ -7746,4 +7746,58 @@ test("`#2864 vibe-talk-react-keeps-reading`: React on a document no message ment
   assert.equal(page.el("read-aloud-label").text(), "Pause", "the document read does not play on");
   await page.el("read-aloud-stop").click();
   await page.settle();
+});
+
+test("#3416 reverse-autoplay-unread: a banner switch backwards skips archived messages, and K Back presses land K unread back", async () => {
+  const page = newPage();
+  page.enableStreamedAudio();
+  page.enableAbort();
+  const ids = [1,2,3,4,5,6].map((at) => `100000000000000000${at}`);
+  for (const id of ids) page.speechBlocks[id] = BLOCKED_KINDS;
+  await signIn(page);
+  // Archived messages intervene everywhere the owner saw unarchive buttons.
+  page.dealtWith.add(ids[1]); page.dealtWith.add(ids[3]);
+  const rows = await inReadingMode(page, ids.map((id, at) => message({
+    id, author_id: `100000000000000001${at}`,
+    content: "The run finished.\n\n- the budget landed\n- the rewrite is a draft",
+    content_html: BLOCKED_HTML, timestamp: `2026-08-19T05:3${at}:00.000Z`,
+  })));
+  await rows[4].dispatch("click", {}); await page.settle();
+  await page.el("read-autoplay").click();
+  await finishFromStrip(page);
+  assert.deepEqual(streamedMessages(page), [ids[4], ids[5]]);
+  await finishFromStrip(page);
+  assert.equal(page.el("autoplay-turn").hidden, false, "no banner at the end");
+  await page.el("autoplay-turn-go").click(); await page.settle();
+  assert.deepEqual(streamedMessages(page), [ids[4], ids[5], ids[2]],
+    "the banner switch read an archived message instead of the nearest unread");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  // One Back at the top: one unread further back, archived skipped, nothing marked.
+  const dismissed = page.dismissCalls.length;
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(streamedMessages(page).at(-1), ids[0]);
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  assert.equal(page.dismissCalls.length, dismissed, "Back marked a message read");
+  // Right goes chunk by chunk and marks read only past the end.
+  await page.el("read-next").click(); await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "2 of 3");
+  assert.equal(page.dismissCalls.length, dismissed);
+  await page.el("read-next").click(); await page.settle();
+  await page.el("read-next").click(); await page.settle();
+  assert.equal(page.dismissCalls.at(-1).messages[0], ids[0], "Right past the end didn't mark it read");
+});
+
+test("#3416 reverse-autoplay-unread: K Back presses in reverse land K unread messages back, each at its top", async () => {
+  const { page, rows, ids } = await trailRead("reverse");
+  await rows[2].dispatch("click", {}); await page.settle();
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(streamedMessages(page).at(-1), ids[1]);
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(streamedMessages(page).at(-1), ids[0]);
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  assert.deepEqual(page.dismissCalls, [], "Back marked something read");
+  // Nothing unread above: Back stays, rather than falling through to an archived trail.
+  await page.el("read-prev").click(); await page.settle();
+  assert.equal(streamedMessages(page).at(-1), ids[0]);
 });

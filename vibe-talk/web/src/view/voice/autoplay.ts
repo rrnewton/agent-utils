@@ -148,6 +148,12 @@ export interface Autoplay {
   /** `#3239`: remember where Back left, so Forward returns there. */
   rememberForward(parts: readonly string[], at: AutoplayResume): void;
   takeForward(): AutoplayTrailEntry | null;
+  /**
+   * #3416 reverse-autoplay-unread. Back at the top in reverse: read the nearest unread row above `parts`, from its
+   * top, marking nothing read. True in reverse even with nothing above, so Back never falls
+   * through to the archived trail; false outside reverse, where `#2623` stands.
+   */
+  previousUnread(parts: readonly string[]): boolean;
 }
 
 /**
@@ -382,6 +388,18 @@ export function createAutoplay<Pane>(deps: AutoplayDependencies<Pane>): Autoplay
     },
     takeForward() {
       return forward.pop() ?? null;
+    },
+    previousUnread(parts) {
+      if (mode() !== "reverse" || parts.length === 0) return false;
+      for (const pane of deps.panes()) {
+        const rows = deps.paneRows(pane);
+        const at = rows.findIndex((row) => holds(row, parts));
+        if (at < 0) continue;
+        const previous = sweepFrom(rows, at, "reverse", parts)[0];
+        if (previous) { clearTurn(); deps.read(previous, true); }
+        return true;
+      }
+      return true;
     },
   };
 }

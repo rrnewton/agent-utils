@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.19.4 — 2026-12-23
+
+Backwards autoplay doesn't read archived messages any more. Back at the top of a message exits to the previous unread one and starts it at its top, so K presses land K unread messages back, and it marks nothing read, because only the first paragraph was heard. Forward still goes chunk by chunk and marks a message read past its end, a banner switch skips archived messages standing between unread ones, and manual Back still rejoins what was heard before. (#3416 reverse-autoplay-unread)
+
 ## 0.19.3 — 2026-12-23
 
 The Not noise rescue typechecks, and the documented limits say classed traces and split drafts plainly. (#3401 bridge-warnings-auto-read)

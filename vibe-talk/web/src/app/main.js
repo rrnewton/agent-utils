@@ -1108,6 +1108,7 @@ function readAloudOwner() {
     takePreviousRead: () => autoplay.takePrevious(),
     rememberForwardRead: (parts, at) => autoplay.rememberForward(parts, at),
     takeForwardRead: () => autoplay.takeForward(),
+    previousUnreadRead: (parts) => autoplay.previousUnread(parts),
     landOnPreviousRead: (parts) => landOnPreviousRead(parts),
     holdFinishedRead: (parts) => holdFinishedRead(parts),
     get currentView() { return screens.view(); },
@@ -4558,8 +4559,8 @@ const autoplay = createAutoplay({
     const unread = messages.filter((m) => stillToDo(m));
     return {
       own: unread.filter((m) => ownsMessage(m)).map((m) => String(m.id)),
-      readable: unread.length > 0 ? unread.some((m) => !ownsMessage(m))
-        : messages.some((m) => !ownsMessage(m)),
+      // #3416 reverse-autoplay-unread: unread replies don't make an archived root readable.
+      readable: unread.some((m) => !ownsMessage(m)),
     };
   },
   markOwnRead: (ids) => guardQuietly(() => dismissMessages({ messages: ids }))(),
@@ -4567,7 +4568,7 @@ const autoplay = createAutoplay({
   read: (row, advance) => (row.hasAttribute("data-card")
     ? guardQuietly(() => readAloudOwner().readCardAloud(row, advance === true))()
     : guardQuietly(() => readAloudOwner().readAloud(
-      rowMessages(row).filter((m) => !ownsMessage(m)).map((m) => String(m.id)), null, "autoplay"))()),
+      rowMessages(row).filter((m) => stillToDo(m) && !ownsMessage(m)).map((m) => String(m.id)), null, "autoplay"))()),
   setStatus: (text) => setStatus(text),
 });
 

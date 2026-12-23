@@ -233,6 +233,8 @@ export interface ReadAloudDependencies<Column = unknown> {
   takePreviousRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null; heardMs?: number } } | null;
   rememberForwardRead?(parts: string[], at: { part: number; block: number | null; chunk: number | null; heardMs?: number }): void;
   takeForwardRead?(): { parts: readonly string[]; at: { part: number; block: number | null; chunk: number | null; heardMs?: number } } | null;
+  /** #3416 reverse-autoplay-unread: in reverse, Back at the top reads the previous unread; false keeps the trail. */
+  previousUnreadRead?(parts: string[]): boolean;
   /**
    * `#2623`. Make the message `parts` stands for reachable and landed on (its folded run opened, the
    * row placed and held through the one target landing): true where a row was landed on. Reading it
@@ -4113,6 +4115,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   }
 
   function goBackToPrevious(): boolean {
+    // #3416 reverse-autoplay-unread: reverse Back exits the top to the previous unread, never the archived trail.
+    // It marks nothing read, because only the first paragraph was heard; K presses land K
+    // unread messages back, each at its top. Forward and manual reads keep `#2623` below.
+    const here = effectivePlaying();
+    if (here !== null && here.kind !== "document" && deps.previousUnreadRead?.(here.parts)) return true;
     if (!deps.takePreviousRead || !deps.landOnPreviousRead) return false;
     const entry = deps.takePreviousRead();
     if (entry === null || entry.parts.length === 0) return false;
