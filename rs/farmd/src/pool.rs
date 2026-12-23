@@ -3888,10 +3888,30 @@ mod tests {
     use super::*;
 
     fn dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("farmd-pool-{name}-{}", std::process::id()));
+        // The pid separates processes, but tests in one process run
+        // beside each other, so a repeated name would still share a
+        // tree. That isn't hypothetical: two launcher cases both
+        // asked for `manifest-launcher`, and the restarted one's
+        // opening sweep of the directory deleted the readiness
+        // verdict the pinned one's control was standing on.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("farmd-pool-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_repeated_test_directory_name_takes_nothing_from_the_first() {
+        let first = dir("manifest-launcher");
+        std::fs::write(first.join("readiness.json"), "warm").unwrap();
+        let second = dir("manifest-launcher");
+        assert_ne!(first, second);
+        assert_eq!(
+            std::fs::read_to_string(first.join("readiness.json")).unwrap(),
+            "warm"
+        );
     }
 
     /// A fake Podman for launcher tests: every digest warm unless a
@@ -6309,17 +6329,21 @@ mod tests {
         std::thread::scope(|scope| {
             let running = scope.spawn(|| ask(&matching));
             for _ in 0..6000 {
-                if reclaim.load(std::sync::atomic::Ordering::SeqCst) {
+                if reclaim.load(std::sync::atomic::Ordering::SeqCst) || running.is_finished() {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(
-                reclaim.load(std::sync::atomic::Ordering::SeqCst),
-                "the control never displaced anything, so the case above proves nothing"
-            );
+            if !reclaim.load(std::sync::atomic::Ordering::SeqCst) {
+                let (rc, _, why, _) = running.join().unwrap();
+                panic!(
+                    "the control never displaced anything, so the case above \
+                     proves nothing: rc {rc}: {why}"
+                );
+            }
             state.lock().unwrap().remove(&bg);
-            assert_eq!(running.join().unwrap().0, 0);
+            let (rc, _, why, _) = running.join().unwrap();
+            assert_eq!(rc, 0, "{why}");
         });
         assert!(matching.join("started").exists());
         assert!(state.lock().unwrap().is_empty());
@@ -6331,7 +6355,8 @@ mod tests {
         let before = calls.load(std::sync::atomic::Ordering::SeqCst);
         let dark = root.join("dark");
         envelope(&dark, "job-000003", 2, 1 << 30);
-        assert_eq!(ask(&dark).0, 0);
+        let (rc, _, why, _) = ask(&dark);
+        assert_eq!(rc, 0, "{why}");
         assert!(dark.join("started").exists());
         assert_eq!(
             calls.load(std::sync::atomic::Ordering::SeqCst),
@@ -6366,7 +6391,8 @@ mod tests {
         pinned(&held, "job-000006", &stale);
         std::fs::create_dir_all(held.join("farmd-attempt")).unwrap();
         std::fs::write(held.join("farmd-attempt/container.json"), "{}").unwrap();
-        assert_eq!(ask(&held).0, 0);
+        let (rc, _, why, _) = ask(&held);
+        assert_eq!(rc, 0, "{why}");
         assert!(held.join("started").exists(), "custody lost its flow");
         assert!(
             state
@@ -9009,8 +9035,7 @@ done < "$dir/names"
 
     #[test]
     fn capacity_ad_reflects_desktop_presence_and_gpu_budget() {
-        let dir = std::env::temp_dir().join(format!("farmd-pool-presence-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = dir("presence");
         let state = dir.join("state");
         std::fs::create_dir_all(state.join("capacity")).unwrap();
         let observed = 1_797_800_000u64;
