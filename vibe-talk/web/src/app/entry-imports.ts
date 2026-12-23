@@ -29,7 +29,7 @@ export { DISCORD_PAGE_LIMIT, OLDER_TRIGGER_PX } from "../core/channels/index.ts"
 export { isThreadRoot, readLook, unpackHeldMessages, unpackMessages, unpackReadSignature } from "../core/channels/index.ts";
 export { staleWords } from "../present/rows/index.ts";
 export { tokenFingerprint } from "../core/channels/index.ts";
-export { createDocumentsView, createViewSelector, DOC_STATES_KEY } from "../view/documents/index.ts";
+export { createDocumentsView, createViewSelector, DOC_BOOKMARKS_KEY, DOC_STATES_KEY } from "../view/documents/index.ts";
 export { createDiscussView } from "../view/catchup/index.ts";
 export { createGlossaryView, GLOSSARY_HIDDEN_KEY } from "../view/channel/index.ts";
 export { createTimelineView } from "../view/channel/index.ts";

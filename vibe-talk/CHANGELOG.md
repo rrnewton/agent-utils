@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.0 — 2026-12-23
+
+A document can carry a bookmark now, the channel's blue line inside the reader. The bottom bar's icon beside the hamburger puts it at the first chunk that starts on the screen, not one that started above the fold and runs through it. While a document reads, the same press stands in the strip where Auto was — Autoplay sweeps unread messages and a document read never asked it anything — and it bookmarks just before the highlighted chunk, playing or held. One line per document rides the synced per-document state beside the star, so your phone and desktop agree, and it follows its paragraph where a changed copy moved it rather than staying on whatever paragraph took its number. (#3400 document-bookmarks)
+
 ## 0.16.1 — 2026-12-22
 
 The edge-space search keeps its meaning at the surfaces around it. Picking dates, or `--since` in the search command, no longer swallows the date into an unclosed phrase or makes it an alternative after a stray OR, and the Documents reader reads a block across its inline markup, so bold inside "refused" can't invent the boundary the search rejected. Both search commands explain the rule in their help. (#3364 search-spaces)

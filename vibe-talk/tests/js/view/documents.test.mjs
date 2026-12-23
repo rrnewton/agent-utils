@@ -464,6 +464,7 @@ function fakeElement(tagName = "div") {
     getAttribute(name) { return name in el.attributes ? el.attributes[name] : null; },
     hasAttribute(name) { return name in el.attributes; },
     removeAttribute(name) { delete el.attributes[name]; },
+    toggleAttribute(name, on) { if (on) el.attributes[name] = ""; else delete el.attributes[name]; return Boolean(on); },
   };
   let className = "";
   let textContent = "";
@@ -483,6 +484,10 @@ function fakeElement(tagName = "div") {
       set: (value) => { innerHTML = String(value ?? ""); textContent = ""; el.children = []; el.childNodes = []; },
     },
     firstChild: { get: () => el.childNodes[0] ?? null },
+    nextSibling: { get: () => {
+      const siblings = el.parentNode?.childNodes ?? [];
+      return siblings[siblings.indexOf(el) + 1] ?? null;
+    } },
   });
   el.click = () => dispatchClick(el);
   return el;
@@ -1409,7 +1414,8 @@ async function withReader(options, run) {
   assert.equal(typeof mod.createDocumentsReader, "function", "reader does not export createDocumentsReader");
   const els = {};
   for (const id of ["doc-title", "doc-kind", "doc-outline", "doc-outline-pop", "doc-outline-open",
-    "doc-back", "doc-read", "doc-body", "scroll-area"]) els[id] = readerEl("div");
+    "doc-back", "doc-read", "doc-body", "scroll-area", "doc-bookmark", "read-bookmark",
+    "read-autoplay"]) els[id] = readerEl("div");
   const headings = options.headings || [];
   els["doc-body"].querySelectorAll = () => headings;
   els["scroll-area"].rectTop = options.rootTop ?? 0;
@@ -1430,6 +1436,8 @@ async function withReader(options, run) {
   const stops = [];
   const backs = [];
   const statuses = [];
+  const bookmarks = options.bookmarks ?? new Map();
+  const nudges = [];
   const reader = mod.createDocumentsReader({
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
     api,
@@ -1441,13 +1449,18 @@ async function withReader(options, run) {
     stopSpeaking: (key) => { stops.push(key); },
     onBack: () => { backs.push("back"); },
     onStatus: (text) => { statuses.push(text); },
+    holdRowAt: (area, row, delta) => { nudges.push(delta); },
+    bookmark: {
+      of: (key) => bookmarks.get(key) ?? null,
+      set: (key, bookmark) => { if (bookmark === null) bookmarks.delete(key); else bookmarks.set(key, bookmark); },
+    },
   });
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => readerEl(tag) };
   try {
     await reader.open("demo-doc");
     const buttons = els["doc-outline"].children.map((item) => item.children[0]);
-    await run({ reader, els, headings, buttons, reads, readFroms, stops, backs, statuses });
+    await run({ reader, els, headings, buttons, reads, readFroms, stops, backs, statuses, bookmarks, nudges });
   } finally {
     if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
   }
@@ -3861,6 +3874,38 @@ test("doc-states: parse, toggle and prune keep only flagged documents", () => {
   assert.equal(big.size, mod.DOC_STATES_KEPT, "the map is not capped");
   assert.equal(big.has("doc-0"), false, "the oldest state was not pruned");
   assert.equal(big.has(`doc-${mod.DOC_STATES_KEPT + 9}`), true, "the newest state was pruned");
+  // `#3400`: bookmarks keep a synced key of their own, because a tab from
+  // before them rewrites the flags whole on its next star and would erase
+  // every bookmark riding that value. The flags' kept form therefore never
+  // names a bookmark, and a bad bookmark drops only itself.
+  const mark = { block: 7, words: "0123456789abcdef" };
+  let marks = mod.withDocBookmark(new Map(), "c", mark);
+  assert.equal(mod.serializeDocStates(states).includes("0123456789abcdef"), false,
+    "a bookmark rode the flags' value, where an older tab would erase it");
+  assert.deepEqual(mod.parseDocBookmarks(mod.serializeDocBookmarks(marks)).get("c"), mark);
+  marks = mod.withDocBookmark(marks, "c", null);
+  assert.equal(marks.has("c"), false);
+  const bad = mod.parseDocBookmarks('{"a":{"b":-1,"w":"0123456789abcdef"},"b":{"b":1,"w":"nope"},"c":{"b":2,"w":"0123456789abcdef"}}');
+  assert.deepEqual([...bad.keys()], ["c"], "a bad bookmark wasn't dropped alone");
+  // A count can't promise the server's 64 KiB bound: five hundred deep
+  // repository keys pass it, so both maps drop their oldest until the kept
+  // form itself fits, and the entry just changed always stands.
+  const deep = (at) => `github:owner/repository@main:${"deep/path/".repeat(18)}document-${at}.md`;
+  let many = new Map();
+  let flags = new Map();
+  for (let at = 0; at < 500; at += 1) {
+    many = mod.withDocBookmark(many, deep(at), mark);
+    flags = mod.withDocFlag(flags, deep(at), "starred", true);
+  }
+  for (const [name, value, map] of [
+    ["bookmarks", mod.serializeDocBookmarks(many), many],
+    ["flags", mod.serializeDocStates(flags), flags],
+  ]) {
+    assert.equal(new TextEncoder().encode(value).length <= 48 * 1024, true,
+      `${name} kept ${new TextEncoder().encode(value).length} bytes past the bound`);
+    assert.equal(map.has(deep(499)), true, `${name} dropped the newest entry`);
+    assert.equal(map.has(deep(0)), false, `${name} kept its oldest past the byte bound`);
+  }
 });
 
 function memoryStorage() {
@@ -4449,5 +4494,102 @@ test("`#3206`: a superseded documents refresh paints nothing when it lands late"
     await first;
     assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"],
       "the older refresh painted over the newer");
+  });
+});
+
+// ---- 9. document bookmarks (`#3400 document-bookmarks`) ---------------------------------------
+
+const BOOKMARK = await load("src/view/documents/bookmark.ts");
+
+test("document bookmark: the first chunk that starts on the screen, at every boundary", () => {
+  const { bookmarkChunkOnScreen } = requireModule(BOOKMARK, "src/view/documents/bookmark.ts");
+  const band = { top: 100, foot: 700 };
+  // Block 1 started above the fold and runs through the top of the screen;
+  // the press takes block 2, whose start the reader can actually see. The
+  // Read button's meaningful-visible rule would have taken block 1.
+  assert.equal(bookmarkChunkOnScreen(
+    [{ top: -300, bottom: 0 }, { top: 0, bottom: 260 }, { top: 260, bottom: 420 }, { top: 420, bottom: 900 }], band), 2);
+  assert.equal(bookmarkChunkOnScreen([{ top: 0, bottom: 100 }, { top: 100, bottom: 300 }], band), 1,
+    "a start exactly at the fold isn't on the screen");
+  assert.equal(bookmarkChunkOnScreen([{ top: 0, bottom: 99.5 }, { top: 99.5, bottom: 300 }], band), 1,
+    "a whole-pixel landing a fraction above the fold lost its start");
+  assert.equal(bookmarkChunkOnScreen([{ top: 0, bottom: 700 }, { top: 700, bottom: 900 }], band), 0,
+    "a start at the band's foot, under the strip, counted as on the screen");
+  // One huge chunk covers the band whole, so nothing starts on the screen.
+  assert.equal(bookmarkChunkOnScreen(
+    [{ top: -500, bottom: -400 }, { top: -400, bottom: 1400 }, { top: 1400, bottom: 1500 }], band), 1,
+    "a huge chunk covering the screen took no bookmark");
+  assert.equal(bookmarkChunkOnScreen([{ top: -500, bottom: 0 }, { top: 800, bottom: 900 }], band), null);
+  assert.equal(bookmarkChunkOnScreen([], band), null);
+  // Blocks nest: an outer item, its inner item and the deepest all cover
+  // the band, and the deepest is the chunk the reader is in.
+  assert.equal(bookmarkChunkOnScreen(
+    [{ top: -900, bottom: 1600 }, { top: -500, bottom: 1200 }, { top: -200, bottom: 900 }, { top: 900, bottom: 1000 }], band), 2,
+    "a nested list bookmarked an outer item");
+  // An unmeasurable block starts and covers nothing, and refuses no press.
+  assert.equal(bookmarkChunkOnScreen([null, { top: 0, bottom: 260 }, null, { top: 260, bottom: 420 }], band), 3);
+  assert.equal(bookmarkChunkOnScreen([null, null], band), null);
+});
+
+test("document bookmark: the line follows its paragraph, and keeps its index where the words went", () => {
+  const { bookmarkBlockIn, bookmarkWords } = requireModule(BOOKMARK, "src/view/documents/bookmark.ts");
+  const before = ["Title", "Alpha words.", "Beta words.", "Closing."];
+  const mark = { block: 2, words: bookmarkWords(before[2]) };
+  assert.equal(bookmarkBlockIn(mark, before), 2);
+  // A section added above it: the line stays on Beta, not on whatever took 2.
+  assert.equal(bookmarkBlockIn(mark, ["Title", "New one.", "New two.", "Alpha words.", "Beta words.", "Closing."]), 4);
+  // Whitespace and case aren't the paragraph.
+  assert.equal(bookmarkBlockIn(mark, ["Title", "Alpha words.", "  beta   WORDS. ", "Closing."]), 2);
+  // A document repeating a paragraph: the nearest survivor.
+  assert.equal(bookmarkBlockIn({ block: 4, words: mark.words },
+    ["Beta words.", "a", "b", "c", "d", "Beta words."]), 5);
+  // Edited away: the index stands, clamped, rather than the line vanishing.
+  assert.equal(bookmarkBlockIn(mark, ["Title", "Alpha words.", "Beta, revised.", "Closing."]), 2);
+  assert.equal(bookmarkBlockIn({ block: 40, words: mark.words }, ["Title", "Short now."]), 1);
+  assert.equal(bookmarkBlockIn(mark, []), null);
+  assert.match(mark.words, /^[0-9a-f]{16}$/);
+  assert.notEqual(bookmarkWords("Beta words."), bookmarkWords("Beta word."));
+});
+
+test("documents reader: a bookmark press takes the lit chunk over the screen, and the line moves (`#3400`)", async () => {
+  await withReader({ content: LIST_DOC, outline: [] }, async ({ reader, els, reads, bookmarks }) => {
+    const { heading, items, closing } = drawnListBody(els);
+    const place = (el, top, bottom) => { el.getBoundingClientRect = () => ({ top, bottom }); };
+    els["scroll-area"].getBoundingClientRect = () => ({ top: 0, bottom: 600 });
+    // Block 1 is the first start on the screen, deliberately not the block
+    // the read will report, so the press has to choose between them.
+    place(heading, -100, 10);
+    place(items[0], 10, 100);
+    place(items[1], 100, 200);
+    place(items[2], 200, 300);
+    place(closing, 300, 400);
+    const lineOf = () => els["doc-body"].children.flatMap((kid) =>
+      kid.className === "doc-bookmark-line" ? [kid] : kid.children.filter((one) => one.className === "doc-bookmark-line"));
+    assert.equal(els["doc-bookmark"].hidden, false, "the bar's icon hides with a document open");
+    reader.placeBookmark();
+    assert.equal(bookmarks.get("demo-doc").block, 1, "no read standing didn't take the first start on the screen");
+    assert.equal(lineOf().length, 1);
+    assert.equal(lineOf()[0].nextSibling, items[0], "the line doesn't stand before the bookmarked chunk");
+    reader.readAloud();
+    const report = reads[0].onReadingBlock;
+    report(3);
+    // The strip's slot itself is the read owner's (`#3400`): its page tests
+    // drive pending, recovery and a failed jump, none of which reports here.
+    dispatchClick(els["read-bookmark"]);
+    assert.equal(bookmarks.get("demo-doc").block, 3, "the press took the screen over the highlighted chunk");
+    assert.equal(lineOf().length, 1, "a second press added a line instead of moving the one");
+    assert.equal(lineOf()[0].nextSibling, items[2]);
+    // Held, the report stands, so the same press still names that chunk.
+    report(4);
+    reader.placeBookmark();
+    assert.equal(bookmarks.get("demo-doc").block, 4);
+    assert.equal(lineOf()[0].nextSibling, closing);
+    report(null);
+    // The X on the line, and only it.
+    const clear = lineOf()[0].children[1];
+    assert.equal(clear.getAttribute("aria-label"), "Remove bookmark");
+    dispatchClick(clear);
+    assert.equal(bookmarks.has("demo-doc"), false, "the X kept the bookmark");
+    assert.equal(lineOf().length, 0, "the line outlived its bookmark");
   });
 });

@@ -217,6 +217,7 @@ export interface ElementById {
   "dismissed-sends-state": HTMLParagraphElement;
   "doc-back": HTMLButtonElement;
   "doc-body": HTMLDivElement;
+  "doc-bookmark": HTMLButtonElement;
   "doc-jump-discussion": HTMLButtonElement;
   "doc-jump-mention": HTMLButtonElement;
   "doc-jumps": HTMLDivElement;
@@ -596,6 +597,7 @@ export interface ElementById {
   "read-aloud-label": HTMLSpanElement;
   "read-aloud-stop": HTMLButtonElement;
   "read-autoplay": HTMLButtonElement;
+  "read-bookmark": HTMLButtonElement;
   "read-new": HTMLButtonElement;
   "read-new-label": HTMLSpanElement;
   "read-next": HTMLButtonElement;

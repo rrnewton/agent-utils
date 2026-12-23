@@ -437,6 +437,16 @@
     min-width: 0;
     box-sizing: border-box;
   }
+  /* `#3400`: the bookmark in the star's slot, which the reader's bar has
+     already given up, so the desk corner keeps its arithmetic. */
+  :root[data-pane="docs"] #control-bar[data-placement="bottom"] #doc-bookmark {
+    position: absolute;
+    right: calc(var(--dock-inset) + var(--dock-switch) + var(--dock-fetch) + var(--dock-menu) + 1.2rem);
+    bottom: 0.4rem;
+    width: var(--dock-menu);
+    min-width: 0;
+    box-sizing: border-box;
+  }
   :root[data-pane="docs"] #control-bar[data-placement="bottom"] #docs-downloaded-toggle {
     position: absolute;
     right: calc(var(--dock-inset) + var(--dock-switch) + var(--dock-fetch) + 2 * var(--dock-menu) + 1.6rem);
