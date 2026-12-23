@@ -1800,12 +1800,30 @@ def rooms_leg(page: Page, shape: Shape, notes: list[str]) -> None:
           f"{what}: the opening moved {moved:.1f}px for a {early}px scroll, "
           "so reclaiming the room jumped what stands above it")
     # Wholly off the top, the room goes and the item rides the scroll alone.
-    found = scroll_to(page, "600")
+    # The distance comes from the rects: this desk document hasn't 600px of
+    # scroll in it, and a clamped write would fail the exactness for the
+    # wrong reason.
+    scroll_to(page, "0")
+    geometry = cast(dict[str, float], page.evaluate(
+        """() => {
+              const area = document.getElementById('scroll-area');
+              const list = document.querySelector('#doc-body ul');
+              return { list_top: list.getBoundingClientRect().top,
+                       area_top: area.getBoundingClientRect().top,
+                       maximum: area.scrollHeight - area.clientHeight };
+            }"""))
+    held_item = cast(Nested, page.evaluate(NESTED_JS))["items"][0]["top"]
+    past = geometry["list_top"] + rooms["list"] - geometry["area_top"]
+    distance = int(min(geometry["maximum"] - 20, past + 150))
+    check(distance > past + 40,
+          f"{what}: the premise, the document's {geometry['maximum']:.0f}px of scroll "
+          f"can't take the reader well past a room ending {past:.0f}px down")
+    scroll_to(page, str(distance))
     check(standing()["list"] <= 0.5,
           f"{what}: the room still stands after scrolling wholly past it: {standing()}")
     item_top = cast(Nested, page.evaluate(NESTED_JS))["items"][0]["top"]
-    check(abs((held_item - item_top) - 600) <= 2,
-          f"{what}: the item moved {held_item - item_top:.1f}px for a 600px scroll, "
+    check(abs((held_item - item_top) - distance) <= 2,
+          f"{what}: the item moved {held_item - item_top:.1f}px for a {distance}px scroll, "
           "so the reclaim didn't give back exactly what the room had moved")
     # A room again, then Back: the list's own scroll isn't the reader's to spend.
     scroll_to(page, "0")
@@ -1817,7 +1835,20 @@ def rooms_leg(page: Page, shape: Shape, notes: list[str]) -> None:
         lambda: press(page, shape, "#doc-body .doc-bookmark-clear", "the line's X"),
         lambda: wait_line(page, None, what), f"{what}, a room to leave behind")
     check(standing()["body"] > 10, f"{what}: no room stands to leave behind: {standing()}")
+    # Back refreshes the list behind its stale cards and restores the recorded
+    # place when the answer lands, so the leg waits for the redraw it can see
+    # before it asserts an absolute scroll of its own.
+    page.evaluate(
+        """() => {
+              window.__roomsListRedrawn = false;
+              new MutationObserver(() => { window.__roomsListRedrawn = true; })
+                .observe(document.getElementById('documents-list'), { childList: true });
+            }""")
     back_to_list(page, shape)
+    browser_waits.wait_until(
+        page, "() => window.__roomsListRedrawn === true",
+        f"{what}: the list refresh behind Back to redraw its cards")
+    harness.settle_reader(page)
     found = measure(page)
     check(found["band"]["scroll_height"] - found["band"]["client_height"] > 250,
           f"{what}: the premise, the list barely scrolls, so a hidden room "

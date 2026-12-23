@@ -254,7 +254,7 @@ export interface ScrollKeeping {
   /** Take the rooms a tap held away (`#2285`: the room above the rows, whose height it answers,
    * and the floor under the content): for a keeper that places the reader right after (a filter
    * change), never a bare call. */
-  clearTapRooms(): number;
+  clearTapRooms(area?: HTMLElement): number;
   /** Take away only the rooms that belong to `root` (`#3400`): for a document opening in a
    * scroller it shares with a channel list, whose own room isn't the reader's to spend. */
   clearRoomsIn(root: HTMLElement): void;
@@ -624,11 +624,34 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return moved - px;
   }
 
+  /**
+   * Whether a room's element is drawn, in `area` where one is named (`#3400`).
+   * Views share a scroller here, so a hidden document's pane still sits inside
+   * the area a channel scrolls; what says the room is this view's to spend is
+   * a box, not containment. A host that draws no boxes at all keeps the old
+   * behaviour, since nothing there can tell one view from another.
+   */
+  function drawnRoom(element: HTMLElement | null, area?: HTMLElement): boolean {
+    if (element === null) return false;
+    if (area !== undefined && typeof area.contains === "function" && !area.contains(element)) return false;
+    if (typeof element.getBoundingClientRect !== "function") return true;
+    try {
+      const rect = element.getBoundingClientRect();
+      // A box with no top to report isn't a hidden one; only the empty box
+      // a `display: none` pane measures says nobody can see the room.
+      return !rect || !Number.isFinite(rect.top) || !(rect.top === 0 && rect.bottom === 0);
+    } catch {
+      return true;
+    }
+  }
+
   /** Take the rooms a tap held away (`#2285`): the room above the rows, whose height it
-   * answers, and the floor. The caller places the reader after it (a filter change does). */
-  function clearTapRooms(): number {
-    clearFloor();
-    return clearHeadRoom();
+   * answers, and the floor, where they're drawn in `area` — a channel filter change
+   * doesn't spend a hidden reader's floor (`#3400`). The caller places the reader
+   * after it (a filter change does). */
+  function clearTapRooms(area?: HTMLElement): number {
+    if (drawnRoom(floorBox, area)) clearFloor();
+    return drawnRoom(headList, area) ? clearHeadRoom() : 0;
   }
 
   /** Take the held room above the rows away and answer how far it had moved them (`#2285`). */
@@ -751,7 +774,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * the content stands taller than the floor by itself.
    */
   function trimFloor(area: HTMLElement): void {
-    if (floorBox === null || !area.contains(floorBox)) return;
+    if (floorBox === null || !drawnRoom(floorBox, area)) return;
     // At the head no place needs room past the foot.
     if (area.scrollTop <= 0) {
       clearFloor();
@@ -799,6 +822,11 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     }
     const excess = need > 0 ? addHeadRoom(list, row, need) : -need;
     const place = Math.max(0, excess);
+    // The excess is spent as scroll, and a list that fits the screen hasn't
+    // any to spend (`#3400`): the floor makes the place reachable first, as
+    // it does for a hold past the foot, rather than the clamp leaving the
+    // card where the released margin put it.
+    if (place > 0) raiseFloor(area, row, place);
     if (area.scrollTop !== place) {
       noteOwnWrite();
       area.scrollTop = place;
@@ -933,7 +961,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
         handScrolled = true;
         quietFrames = 0;
         if (handUnstamped) { handUnstamped = false; stamp(); } else { userInputAt = Date.now(); listInputAt.set(area, userInputAt); }
-        clearFootRoom();
+        if (drawnRoom(roomList, area)) clearFootRoom();
       }
     }, { passive: true });
   }
@@ -1213,9 +1241,11 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
 
   function toFoot(area: HTMLElement): void {
     // A deliberate write to the foot reclaims the held room (`#2076`): the rows'
-    // foot is the foot the reader is taken to. So do the tap's rooms (`#2285`).
-    clearFootRoom();
-    clearTapRooms();
+    // foot is the foot the reader is taken to. So do the tap's rooms (`#2285`),
+    // where they're drawn in this area — an arrival following the channel's
+    // foot doesn't lose a hidden reader the place it was parked in (`#3400`).
+    if (drawnRoom(roomList, area)) clearFootRoom();
+    clearTapRooms(area);
     writeTo(area, area.scrollHeight);
   }
 

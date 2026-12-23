@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.18.3 — 2026-12-23
+
+A hidden document keeps the room it was parked in now, whatever another view does in the shared scroller: a channel scroll, a filter change, or an arrival following the channel's foot no longer trims or clears a floor nobody can see, so you come back to the place you left rather than a foot that moved. A search that shortens the thread list to one screen also holds its substitute card exactly, since the floor makes the correction's excess scroll reachable instead of letting it clamp. (#3400 document-bookmarks)
+
 ## 0.18.2 — 2026-12-23
 
 The room a bookmark clear holds a block with now accounts for itself wherever it stands. A second clear on a different parent — a synced line arriving below what you're reading, say — gives back the earlier room instead of jumping the block by it, the room stays while it's still on screen and goes unseen once it isn't, and a room left in a hidden reader spends neither the documents list's scroll nor a gap over the next document you open. Thread cards get the same measured room, since their gap seam was releasing a margin the correction had already counted. (#3400 document-bookmarks)

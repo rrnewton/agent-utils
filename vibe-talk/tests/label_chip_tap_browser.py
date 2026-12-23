@@ -277,9 +277,26 @@ def run_scene(playwright: object, args: argparse.Namespace, size: str, name: str
 def reclaim(scene: Scene, tapped: str) -> float:
     """The reader scrolls down past the room above the rows: it goes, and no frame shows a row move for it."""
     page = scene.page
-    room = float(page.evaluate("() => parseFloat(document.getElementById('discord-log').style.paddingTop) || 0"))
+    # Where the room stands, not how tall it is (#3400): the list starts well
+    # below the scroller's head while a search is open — the bar's head padding,
+    # the signpost under it, the list's own margin — so the reader has to wheel
+    # past the room's real bottom, and a named distance priced off its height
+    # alone falls short on the phone.
+    geometry = page.evaluate("""() => {
+      const area = document.getElementById('scroll-area');
+      const list = document.getElementById('discord-log');
+      return { room: parseFloat(list.style.paddingTop) || 0,
+               listTop: list.getBoundingClientRect().top,
+               areaTop: area.getBoundingClientRect().top,
+               scrollTop: area.scrollTop,
+               maximum: area.scrollHeight - area.clientHeight };
+    }""")
+    room = float(geometry["room"])
     scene.check(room > 0, "no room stood above the rows to hold the first result low on the screen")
-    distance = room + 120
+    past = float(geometry["listTop"]) + room - float(geometry["areaTop"])
+    distance = past + 80
+    scene.check(float(geometry["scrollTop"]) + distance <= float(geometry["maximum"]),
+                f"the list can't scroll {distance:.0f} px past its room: {geometry}")
     page.evaluate(TRACE_JS, tapped)
     scene.until("() => window.__tapTrace.length >= 3", "the reclaim trace did not start")
     box = page.locator("#scroll-area").bounding_box()

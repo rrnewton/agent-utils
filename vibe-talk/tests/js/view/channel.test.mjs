@@ -1250,11 +1250,12 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
   // The fake with one list at the top is what hid all three faults here.
   const rig = () => {
     const handlers = {};
-    const state = { top: 0 };
+    const state = { top: 0, height: null };
     const area = {
-      clientHeight: 500, scrollHeight: 3000,
+      clientHeight: 500,
+      get scrollHeight() { return state.height ? state.height() : 3000; },
       get scrollTop() { return state.top; },
-      set scrollTop(value) { state.top = Math.min(Math.max(value, 0), 2500); },
+      set scrollTop(value) { state.top = Math.min(Math.max(value, 0), Math.max(0, area.scrollHeight - 500)); },
       getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500 }),
       addEventListener: (type, fn) => { handlers[type] = fn; },
       contains: () => true,
@@ -1273,33 +1274,35 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
   // list sharing the scroller. Clearing a line shifts everything below it up.
   {
     const { handlers, state, area, keep } = rig();
-    let headingShift = 0, itemShift = 0, hidden = false;
+    let headingLine = 48, itemLine = 0, hidden = false;
     const body = { style: { paddingTop: "", paddingBottom: "" }, children: [],
       contains: (el) => el === ul,
       getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
         : { top: 50 - state.top, bottom: 2000 - state.top, height: 1950 } };
     const ul = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
       parentNode: body,
-      getBoundingClientRect: () => ({ top: 180 + px(body.style.paddingTop) - state.top,
+      getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
+        : ({ top: 180 + px(body.style.paddingTop) + headingLine - state.top,
         bottom: 900 - state.top, height: 720 }) };
     const chan = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
       getBoundingClientRect: () => ({ top: -state.top, bottom: 900 - state.top, height: 900 }) };
     const heading = { parentNode: body, getAttribute: () => null,
-      getBoundingClientRect: () => { const t = 100 + px(body.style.paddingTop) + headingShift - state.top; return { top: t, bottom: t + 30 }; } };
+      getBoundingClientRect: () => { const t = 100 + px(body.style.paddingTop) + headingLine - state.top; return { top: t, bottom: t + 30 }; } };
     const item = { parentNode: ul, getAttribute: () => null,
-      getBoundingClientRect: () => { const t = 200 + px(body.style.paddingTop) + px(ul.style.paddingTop) + itemShift - state.top; return { top: t, bottom: t + 20 }; } };
+      getBoundingClientRect: () => { const t = 200 + px(body.style.paddingTop) + headingLine + px(ul.style.paddingTop) + itemLine - state.top; return { top: t, bottom: t + 20 }; } };
     let chanShift = 0;
     const chanRow = { parentNode: chan, getAttribute: () => null,
       getBoundingClientRect: () => { const t = 300 + px(chan.style.paddingTop) + chanShift - state.top; return { top: t, bottom: t + 40 }; } };
 
     // A clear at the head pads the body; the next clear, in the list below, has to
     // give back the room it drops as well as its own line, or the item jumps by 48.
-    headingShift = -48; itemShift = -48;
+    headingLine = 0;
     keep.holdRowAt(area, heading, -48);
-    assert.equal(heading.getBoundingClientRect().top, 100);
+    assert.equal(heading.getBoundingClientRect().top, 148);
     assert.equal(keep.headRoom(area), 48);
+    itemLine = 36;
     const stood = item.getBoundingClientRect().top;
-    itemShift -= 36;
+    itemLine = 0;
     keep.holdRowAt(area, item, -36);
     assert.equal(item.getBoundingClientRect().top, stood,
       "the second head room jumped the item by the room it dropped");
@@ -1323,8 +1326,7 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
     assert.equal(item.getBoundingClientRect().top, seen, "reclaiming the room moved the item");
 
     // A hidden document's room doesn't spend another view's scroll.
-    state.top = 0; headingShift -= 48; itemShift -= 48;
-    keep.holdRowAt(area, heading, -48);
+    state.top = 0; keep.holdRowAt(area, heading, -48);
     assert.equal(keep.headRoom(area), 48);
     hidden = true;
     state.top = 200;
@@ -1346,11 +1348,18 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
   // 12px, so padding releases 12px more than itself. The owner measures the row
   // rather than trusting the padding, and records the displacement it made.
   for (const [need, pad, room, scroll] of [[36, "24px", 36, 0], [2, "2px", 14, 12]]) {
-    const { state, area, keep } = rig();
-    let shift = 0;
-    const list = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
-      getBoundingClientRect: () => ({ top: 20 - state.top, bottom: 900 - state.top, height: 880 }) };
-    const row = { parentNode: list, getAttribute: () => null,
+    const { handlers, state, area, keep } = rig();
+    let shift = 0, hidden = false;
+    // The small correction stands in a list that fits the screen, as a search's
+    // substitute card can: the scroller's height follows the list and its floor,
+    // so the excess scroll has nowhere to go until a floor makes room for it.
+    const list = { style: { paddingTop: "", paddingBottom: "", minHeight: "" }, children: [],
+      contains: () => false, parentNode: area, parentElement: area,
+      getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
+        : { top: 20 - state.top, bottom: 20 + Math.max(400, px(list.style.minHeight)) - state.top,
+            height: Math.max(400, px(list.style.minHeight)) } };
+    if (need === 2) state.height = () => Math.max(500, 20 + Math.max(400, px(list.style.minHeight)));
+    const row = { parentNode: list, parentElement: list, getAttribute: () => null,
       getBoundingClientRect: () => { const p = px(list.style.paddingTop);
         const t = 100 + p + (p > 0 ? 12 : 0) + shift - state.top; return { top: t, bottom: t + 40 }; } };
     shift = -need;
@@ -1360,6 +1369,20 @@ test("`#3400 document-bookmarks`: head room accounts for the room it drops, the 
     assert.equal(list.style.paddingTop, pad);
     assert.equal(keep.headRoom(area), room, "the room recorded isn't the displacement it made");
     assert.equal(state.top, scroll);
+    if (need === 2) {
+      assert.ok(px(list.style.minHeight) > 400, "no floor made the excess scroll reachable");
+      // Hidden, the floor isn't another view's to trim or clear: its scroll and
+      // a deliberate write to its foot both used to lose the parked place.
+      const floor = list.style.minHeight;
+      hidden = true;
+      state.height = () => 3000;
+      state.top = 200;
+      handlers.scroll();
+      keep.toFoot(area);
+      keep.clearTapRooms();
+      assert.equal(list.style.minHeight, floor, "a hidden floor was trimmed or cleared away");
+      assert.equal(keep.headRoom(area), room, "a hidden head room was cleared away");
+    }
   }
 });
 
