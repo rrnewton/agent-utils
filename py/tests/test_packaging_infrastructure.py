@@ -975,6 +975,7 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_ownerless_proof_apply_refuses_a_dirty_tree",
         "test_ownerless_remote_proof_refusals_preserve_the_worktree",
         "test_ownerless_validate_batch_removes_terminal_frozen_checkout",
+        "test_pinned_batch_census_reads_only_its_own_processes",
         "test_process_entering_after_final_scan_before_path_move_is_not_deleted",
         "test_process_path_census_reports_a_live_user_while_unrelated_processes_exit_during_it",
         "test_recover_finishes_an_image_slot_removal_interrupted_at_its_fence",

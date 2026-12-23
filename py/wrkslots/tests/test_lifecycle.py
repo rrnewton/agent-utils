@@ -49,6 +49,7 @@ WRKSLOTS = PACKAGE_ROOT / "__main__.py"
 COMPATIBILITY_COMMAND = PY_ROOT / "wrkslots.py"
 sys.path.insert(0, str(PY_ROOT))
 from wrkslots import cli as wrkslots  # noqa: E402
+from wrkslots import privexec  # noqa: E402
 from wrkslots import slotimage  # noqa: E402
 from wrkslots import yamlconfig  # noqa: E402
 
@@ -8356,12 +8357,317 @@ def test_socket_orphan_namespace_unavailable_is_an_exact_classifier(
     assert _socket_orphan_namespace_unavailable(returncode, stderr) is expected
 
 
+def pin_batch_census_to_own_processes(
+    monkeypatch: pytest.MonkeyPatch, holder_pid: int,
+) -> list[tuple[Path, tuple[int, ...]]]:
+    """Pin a batch census to this user, then run its root readers as this user.
+
+    The snapshot a caller replaces isn't the census's whole world: the
+    socket proof walks ``/proc`` itself, so leaving ``_process_uids``
+    alone lets host churn and non-dumpable neighbours add gaps, a
+    privileged scan, and census time (#2806).  Only this process and
+    the holder count as same-UID here.  Every entry the census can
+    then ask about is this user's own, and the holder is its child, so
+    this user can read it; the stand-in therefore runs the real
+    trusted find, grep, gawk and cat through ``_run_same_uid_command``
+    instead of asking for the sudo a test run refuses (#2685).  The
+    root-owned-executable check, the argv bound and the shared budget
+    all stay in play.
+
+    The stand-in judges the program and every argument on its own,
+    rather than collecting whichever canonical prefixes it happens to
+    recognise, because one legitimate holder root mustn't license the
+    argument beside it.  Any argument that mentions a ``proc``
+    component must be a canonical ``/proc/<allowed>`` path, with no
+    ``.`` or ``..`` component and no ``map_files``; at least one
+    argument must be such a path, and the program mustn't name proc
+    at all.  So a neighbour spelled any of these ways -- ``//proc/1``,
+    ``/proc/self``, ``/proc/<holder>/../1`` -- and the bare
+    ``map_files`` directory all fail before anything spawns, rather
+    than quietly reading them with less privilege than production
+    would have had.
+
+    It isn't a parser for find or awk, though, and the contract stops
+    at what the spelling shows.  The census legitimately varies awk
+    scripts, ``-lname`` patterns and printf formats, so a non-proc
+    root such as ``/tmp`` beside a holder root can't be told from a
+    predicate, and a script that assembled a proc path at runtime
+    wouldn't be seen.  Today's product scripts are fixed constants
+    that name no proc path and every product root is canonical, which
+    is what makes the drift this helper was built for -- an unpinned
+    snapshot, an unpinned socket walk, the mapped case quietly taking
+    this route -- fail here.
+
+    The input ceiling is likewise the stand-in's, not quite the root
+    runner's.  ``_run_same_uid_command`` takes no limit of its own and
+    leaves the bounded runner its 1 MiB default, while the maps
+    filter asks for 16 MiB per selected tree and the Unix filter a
+    flat 16 MiB, so an input the caller would allow above 1 MiB is
+    refused here instead.  Passing
+    the limit through would mean a product signature change for a
+    test helper, and these fixtures hold a handful of inodes, but the
+    next reader shouldn't trust the bound past 1 MiB.
+    """
+
+    allowed = {os.getpid(), holder_pid}
+    real_uids = wrkslots._process_uids
+    monkeypatch.setattr(
+        wrkslots, "_process_uids",
+        lambda pid_dir: real_uids(pid_dir)
+        if pid_dir.name.isdigit() and int(pid_dir.name) in allowed else None,
+    )
+    commands: list[tuple[Path, tuple[int, ...]]] = []
+
+    def privileged_as_same_uid(
+        program: Path,
+        arguments: Sequence[str],
+        *,
+        input_data: bytes | None = None,
+        input_limit: int = 1024 * 1024,
+        budget: wrkslots._ReadOnlyCommandBudget | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        # A ``proc`` component wherever it sits -- after a doubled
+        # slash, relative, or quoted inside an awk script -- rather
+        # than a canonical prefix, so the spelling can't slip past;
+        # names that merely contain the letters (``/processing``)
+        # aren't proc at all.
+        mentions_proc = re.compile(r"(?<![\w.-])proc(?:/|$|[^A-Za-z0-9_./-])")
+        assert not mentions_proc.search(str(program)), (
+            f"root census program names proc itself: {program} {arguments!r}"
+        )
+        pids: list[int] = []
+        for argument in arguments:
+            if not mentions_proc.search(argument):
+                continue
+            match = re.fullmatch(r"/proc/([0-9]+)((?:/[^/]+)*)", argument)
+            assert match is not None and match[1] == str(int(match[1])), (
+                "root census argument mentions proc without being a "
+                f"canonical /proc/<pid> path: {argument!r} in {program} {arguments!r}"
+            )
+            components = match[2].split("/")[1:] if match[2] else []
+            assert not {".", ".."} & set(components), (
+                "root census argument walks out of its own process "
+                f"with a dot component: {argument!r} in {program} {arguments!r}"
+            )
+            assert "map_files" not in components, (
+                "following map_files needs host root, so the mapped case "
+                "must not take this stand-in; in a non-mapped kind, "
+                "check first for a spurious inode collision, since the "
+                "maps filter selects rows by inode alone and a holder "
+                "mapping on another device with a selected tree's inode "
+                "becomes an unresolved row that real sudo would have "
+                f"resolved: {argument!r} in {program} {arguments!r}"
+            )
+            pids.append(int(match[1]))
+        assert pids, f"root census command names no /proc process: {program} {arguments!r}"
+        assert set(pids) <= allowed, (
+            f"root census command left the fixture population {sorted(allowed)}: "
+            f"{program} {arguments!r}"
+        )
+        # The same-UID runner takes no input limit of its own and
+        # leaves the bounded runner its 1 MiB default, so judge the
+        # tighter of the two here.  Judging it before the record and
+        # before the budget reserves the input keeps a refusal from
+        # looking like a command that spawned.
+        effective_limit = min(input_limit, 1024 * 1024)
+        if input_data is not None and len(input_data) > effective_limit:
+            raise wrkslots.Refusal(
+                f"privileged read-only census input exceeds {effective_limit} bytes"
+            )
+        assert budget is not None
+        commands.append((program, tuple(pids)))
+        return wrkslots._run_same_uid_command(
+            program, arguments, budget=budget, input_data=input_data
+        )
+
+    monkeypatch.setattr(wrkslots, "_run_root_owned_command", privileged_as_same_uid)
+    return commands
+
+
+def _require_host_root_for_map_files() -> None:
+    """Skip by name the mapped case while the sudo guard refuses (#2685).
+
+    Following ``/proc/PID/map_files`` needs CAP_SYS_ADMIN in the initial
+    namespace, whoever asks.  I probed the holder's parent, the holder
+    itself, and mapped namespace root, and the kernel answered EPERM
+    to all three, even though each could read the link.  No stand-in
+    can therefore resolve a maps/stat device mismatch through the
+    kernel-held file, which is exactly the evidence this case exists
+    to prove; a fake find would keep the assertions and lose it.
+
+    Asking the policy with ``record=False`` writes no canary entry.
+    Wherever the policy allows host root -- the owner's
+    ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in, and an admitted gate while
+    the guard is off there -- nothing refuses and the case runs against
+    real host root exactly as it did before, so the reason names the
+    policy rather than today's gate arrangement.
+    The case name goes in the reason, or pytest folds the quarantined
+    tmpfs case and its validation-filesystem wrapper into one skip line.
+    """
+
+    refused = privexec.refusal(
+        ["/usr/bin/sudo", "-n", "-u", "root", "--", "/usr/bin/find", "-L", "/proc"],
+        "cli._run_root_owned_command",
+        record=False,
+    )
+    if refused is not None:
+        case = (
+            os.environ.get("PYTEST_CURRENT_TEST", "")
+            .split(" (")[0]
+            .rsplit("::", 1)[-1]
+            or "this case"
+        )
+        pytest.skip(
+            f"{case}: mapped hardlink coverage lost, since following "
+            "/proc/PID/map_files needs host root and the sudo guard "
+            "(#2685 wrkslots-tests-reach-real-sudo) is on in this "
+            "session; it runs unmodified wherever the policy allows "
+            "host root, including with WRKSLOTS_ALLOW_ROOT_TESTS=1"
+        )
+
+
+def test_map_files_case_skips_only_while_the_sudo_guard_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The skip must not eat gate coverage: it fires only while the
+    # policy actually refuses, names the coverage and where it still
+    # runs, and leaves no canary entry behind.
+    canary = tmp_path / "canary.jsonl"
+    monkeypatch.setenv(privexec.NO_SUDO_ENV, "1")
+    monkeypatch.delenv(privexec.ALLOW_ENV, raising=False)
+    monkeypatch.setenv(privexec.CANARY_ENV, str(canary))
+    monkeypatch.setenv(
+        "PYTEST_CURRENT_TEST",
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_batch_census_validation_filesystem_outside_hardlink_mapping (call)",
+    )
+    with pytest.raises(pytest.skip.Exception) as skipped:
+        _require_host_root_for_map_files()
+    reason = str(skipped.value)
+    assert reason.startswith(
+        "test_batch_census_validation_filesystem_outside_hardlink_mapping: "
+        "mapped hardlink coverage lost"
+    )
+    assert "following /proc/PID/map_files needs host root" in reason
+    assert "#2685 wrkslots-tests-reach-real-sudo" in reason
+    assert (
+        "it runs unmodified wherever the policy allows host root, "
+        "including with WRKSLOTS_ALLOW_ROOT_TESTS=1" in reason
+    )
+    assert not canary.exists()
+
+    # The owner's opt-in runs the case, and so does a session with no
+    # marker at all, which is what an admitted gate is while
+    # sudo_guard.py removes it there.  Catch a skip here rather than
+    # letting it skip this pin itself, which would leave a helper
+    # that always skips looking green.
+    def runs() -> None:
+        try:
+            _require_host_root_for_map_files()
+        except pytest.skip.Exception as skipped:
+            pytest.fail(f"the guard skipped the mapped case while allowed: {skipped}")
+
+    monkeypatch.setenv(privexec.ALLOW_ENV, "1")
+    runs()
+    monkeypatch.delenv(privexec.ALLOW_ENV)
+    monkeypatch.delenv(privexec.NO_SUDO_ENV)
+    runs()
+    assert not canary.exists()
+
+
+@pytest.mark.ordinary_environment
+def test_pinned_batch_census_reads_only_its_own_processes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    holder = subprocess.Popen(["sleep", "3600"], text=True)
+    try:
+        commands = pin_batch_census_to_own_processes(monkeypatch, holder.pid)
+        assert wrkslots._process_uids(Path("/proc") / str(os.getpid())) is not None
+        assert wrkslots._process_uids(Path("/proc") / str(holder.pid)) is not None
+        assert wrkslots._process_uids(Path("/proc/1")) is None
+        assert wrkslots._process_uids(Path("/proc/self")) is None
+
+        def budget() -> wrkslots._ReadOnlyCommandBudget:
+            return wrkslots._ReadOnlyCommandBudget.start(
+                timeout_seconds=22, stdout_limit=4096, stderr_limit=4096,
+            )
+
+        cwd = f"/proc/{holder.pid}/cwd"
+        # A predicate naming a tree that merely contains the letters
+        # isn't proc, so the rule doesn't eat a legitimate selection.
+        rc, out, err = wrkslots._run_root_owned_command(
+            Path("/usr/bin/find"),
+            ("-P", cwd, "-maxdepth", "0", "(", "-lname", "/processing/*",
+             "-o", "-true", ")", "-printf", "%p"),
+            budget=budget(),
+        )
+        assert (rc, out, err) == (0, cwd.encode(), b"")
+        assert commands == [(Path("/usr/bin/find"), (holder.pid,))]
+        # A neighbour, and a command with no process in it at all, both
+        # fail before anything spawns: the record doesn't grow.  The
+        # mixed shapes are the ones that matter, since the lonely ones
+        # can't tell a per-argument rule from a collection of canonical
+        # prefixes -- one legitimate holder root mustn't license the
+        # argument beside it, however that argument spells proc.
+        find = Path("/usr/bin/find")
+        for program, arguments in (
+            (find, ("-P", "/proc/1/cwd")),
+            (find, ("-P", "/tmp")),
+            (find, ("-P", "/proc/self/cwd")),
+            (find, ("-L", f"/proc/{holder.pid}/map_files/1-2")),
+            (find, ("-P", f"/proc/{holder.pid}/../1/cwd")),
+            (find, ("-P", cwd, "/proc/1/cwd")),
+            (find, ("-P", cwd, "//proc/1/cwd")),
+            (find, ("-P", cwd, "/proc/self/cwd")),
+            (find, ("-P", cwd, f"/proc/{holder.pid}/../1/cwd")),
+            (find, ("-P", cwd, f"/proc/{holder.pid}/./cwd")),
+            (find, ("-P", cwd, f"/proc/{holder.pid}//cwd")),
+            (find, ("-P", cwd, f"/proc/0{holder.pid}/cwd")),
+            (find, ("-P", cwd, "proc/1/cwd")),
+            (find, ("-P", cwd, "/proc")),
+            (find, ("-P", cwd, "/tmp/proc/1/cwd")),
+            (find, ("-L", cwd, f"/proc/{holder.pid}/map_files")),
+            (find, ("-L", cwd, f"/proc/{holder.pid}/map_files/1-2")),
+            (Path("/usr/bin/gawk"),
+             ("--", 'BEGIN { getline row < "/proc/1/maps" }',
+              f"/proc/{holder.pid}/maps")),
+            (Path("/proc/1/exe"), ("-P", cwd)),
+        ):
+            with pytest.raises(AssertionError):
+                wrkslots._run_root_owned_command(program, arguments, budget=budget())
+        # A non-mapped kind that lands here is likelier a spurious inode
+        # collision than the mapped case taking this route, so the
+        # message has to point at that explanation.
+        with pytest.raises(AssertionError, match="spurious inode collision"):
+            wrkslots._run_root_owned_command(
+                find, ("-L", cwd, f"/proc/{holder.pid}/map_files"), budget=budget(),
+            )
+        with pytest.raises(wrkslots.Refusal, match="input exceeds 3 bytes"):
+            wrkslots._run_root_owned_command(
+                Path("/usr/bin/gawk"), ("--", "{}", f"/proc/{holder.pid}/maps"),
+                input_data=b"1234", input_limit=3, budget=budget(),
+            )
+        # The caller's larger allowance doesn't widen the same-UID
+        # runner's 1 MiB ceiling, and the refusal leaves no record.
+        with pytest.raises(wrkslots.Refusal, match="input exceeds 1048576 bytes"):
+            wrkslots._run_root_owned_command(
+                Path("/usr/bin/gawk"), ("--", "{}", f"/proc/{holder.pid}/maps"),
+                input_data=b"x" * (1024 * 1024 + 1),
+                input_limit=16 * 1024 * 1024, budget=budget(),
+            )
+        assert commands == [(Path("/usr/bin/find"), (holder.pid,))]
+    finally:
+        terminate_process(holder)
+
+
 @pytest.mark.ordinary_environment
 @pytest.mark.parametrize("kind", ["cwd", "open", "hardlink", "symlink", "mapped", "socket", "socket-at", "socket-space", "socket-abstract", "socket-orphan", "eventfd"])
 @pytest.mark.load_quarantine  # #1267 wrkslots-load-robust
 def test_batch_census_isolated_real_file_alias_mapping_and_socket(
     tmp_path: Path, lsof_tmpfs_fixture: Path, monkeypatch: pytest.MonkeyPatch, kind: str,
 ) -> None:
+    if kind == "mapped":
+        _require_host_root_for_map_files()
     selected = lsof_tmpfs_fixture / "selected"
     outside = lsof_tmpfs_fixture / "outside"
     unrelated = lsof_tmpfs_fixture / "unrelated"
@@ -8449,6 +8755,10 @@ def test_batch_census_isolated_real_file_alias_mapping_and_socket(
         # Only the fixture population is selected for this semantic control.
         # The actual classifier separately exercises the normal full-host scan.
         monkeypatch.setattr(wrkslots, "_absent_validate_process_snapshot", lambda **_kw: (observation,))
+        # The mapped case keeps real host root where the guard allows
+        # it; every other kind reads only this user's own entries.
+        if kind != "mapped":
+            pin_batch_census_to_own_processes(monkeypatch, process.pid)
         cwd = os.readlink(proc / "cwd")
         if kind != "cwd":
             assert cwd == "/", "cwd must not mask an omitted file/socket match"
@@ -9343,37 +9653,7 @@ def test_batch_census_two_selected_trees_cannot_mask_socket_holder(
             assert (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino)
         observation = wrkslots._AbsentProcessObservation(process.pid, generation, "", namespace)
         monkeypatch.setattr(wrkslots, "_absent_validate_process_snapshot", lambda **_kw: (observation,))
-        # Pin the socket proof's world to this fixture too, as the
-        # proc-status socket cases do: only this process and the holder
-        # count as same-UID, so host churn and non-dumpable neighbours
-        # add no gaps, no privileged scan, and no census time (#2806).
-        real_uids = wrkslots._process_uids
-        allowed = {os.getpid(), process.pid}
-        monkeypatch.setattr(
-            wrkslots, "_process_uids",
-            lambda pid_dir: real_uids(pid_dir)
-            if pid_dir.name.isdigit() and int(pid_dir.name) in allowed else None,
-        )
-
-        def privileged_as_same_uid(
-            program: Path,
-            arguments: Sequence[str],
-            *,
-            input_data: bytes | None = None,
-            input_limit: int = 1024 * 1024,
-            budget: wrkslots._ReadOnlyCommandBudget | None = None,
-        ) -> tuple[int, bytes, bytes]:
-            # Every population above is pinned to this user's own
-            # processes, so this user can read each entry asked about;
-            # stand in for sudo, which a test run refuses (#2685), as
-            # the census-threads cases do.
-            del input_limit
-            assert budget is not None
-            return wrkslots._run_same_uid_command(
-                program, arguments, budget=budget, input_data=input_data
-            )
-
-        monkeypatch.setattr(wrkslots, "_run_root_owned_command", privileged_as_same_uid)
+        pin_batch_census_to_own_processes(monkeypatch, process.pid)
         (tmp_path / "unix.raw").write_bytes((proc / "net/unix").read_bytes())
         # Hang backstops only (#2806, as #1765): the verdict is the census
         # content, never a loaded host's census speed.  Each census gets
