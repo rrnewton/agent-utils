@@ -4655,7 +4655,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         first += 1;
       }
       if (first >= segments.length) {
+        // `#3397`: the read has ended, so its paint and its document
+        // surface end with it. A stop here couldn't say so — inside a
+        // jump's prefix the flag is still up — and telling the payload
+        // alone would leave the painted strip counting nothing.
+        jumpPaint = null;
+        if (payload !== null) clearDocumentSurface(payload);
         setReadState("ready");
+        renderReadSteer();
         deps.setStatus("That read was asked for too many times; tap it to hear it again.");
         return;
       }
@@ -5237,8 +5244,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       }
     }
     const already = from === null && ((nowPlaying !== null && nowPlaying!.id === id) || pendingRead === id);
+    // `#3397`: a seek inside the document a wait is holding isn't a
+    // read ending. Keeping its surface through this stop is the whole
+    // point of the guard — a second cell click during a reprepare or a
+    // recovery wait used to blank the navigator until takeover. The
+    // toggle-off, a message and another document still clear it.
+    const keptSurface = !already && from !== null && from.block !== null
+      && pendingDocument !== null && pendingDocument.key === key ? pendingDocument : null;
+    if (keptSurface !== null) pendingDocument = null;
     noteReadStop(already || (nowPlaying === null && pendingRead === null) ? "user_stop" : "superseded");
     stopReading();
+    if (keptSurface !== null) pendingDocument = keptSurface;
     if (already) {
       return;
     }
