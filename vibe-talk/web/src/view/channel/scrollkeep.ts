@@ -287,8 +287,20 @@ export interface ScrollKeeping {
   userMovedSinceIn(area: Element | null, mark: { readonly inputAt?: number }): boolean;
   /** The reader-input stamp alone, cheaply (`#1894`): a `{ inputAt }` mark for `userMovedSince` without a capture's layout reads. */
   inputStamp(): number;
-  /** Put the reader back where `captureScroll` found them. */
-  restoreScroll(mark: ScrollMark): void;
+  /**
+   * Put the reader back where `captureScroll` found them. False only where
+   * the mark names no row standing now, so a caller with another place in
+   * hand can use it; true where this placed the reader, or where another
+   * owner (a held composer, a following read, the reader's own later
+   * input) rightly answers for the list instead. `deliberate` is the
+   * reader's own navigation back to the mark (`#3359` review): it ends a
+   * standing gesture first — corrections queued through the fling land
+   * before anything here is measured — and never queues its own write
+   * behind that gesture, because whoever asked is about to read where
+   * the reader is. Ordinary corrections still wait for momentum
+   * (`#3302`); deliberate jumps never queued there either.
+   */
+  restoreScroll(mark: ScrollMark, options?: { deliberate?: boolean }): boolean;
   /** A turn arrived: follow it only if the reader had not scrolled away. */
   followIfPinned(pinned: boolean, turns?: number, view?: string): void;
   /**
@@ -1045,16 +1057,21 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
    * mark's top. `#2507` guard (a): never a row with no box — one the page's own filter hides, live or
    * re-found — whose top reads 0, so holding it moved the list by the old row's whole top: the row drawn
    * below it as the mark was taken is held instead, at ITS top then, so every row still on screen stays
-   * where it stood (rule 370). Null when the anchor is gone altogether, or stands boxless with nothing
-   * standing below.
+   * where it stood (rule 370). An anchor gone altogether — deleted, or a
+   * reply the view now standing doesn't draw (`#3359` review) — takes the
+   * same row below, which the guard used to reach only for a boxless one:
+   * returning before it left whatever offset another view had put in the
+   * shared scroller standing. Null when neither stands with a box.
    */
   function heldRow(mark: ScrollMark): { row: Element; top: number } | null {
     const anchor = standingNow(mark.anchor, mark.anchorId);
-    if (!anchor) return null;
-    const shown = (shownRowFor(anchor) || anchor) as Element;
-    if (hasBox(shown)) return { row: shown, top: mark.top };
+    const shown = anchor ? (shownRowFor(anchor) || anchor) as Element : null;
+    if (shown && hasBox(shown)) return { row: shown, top: mark.top };
     const below = standingNow(mark.below, mark.belowId);
-    if (below && mark.belowTop !== undefined && hasBox(below)) return { row: below, top: mark.belowTop };
+    const belowShown = below ? (shownRowFor(below) || below) as Element : null;
+    if (belowShown && mark.belowTop !== undefined && hasBox(belowShown)) {
+      return { row: belowShown, top: mark.belowTop };
+    }
     return null;
   }
 
@@ -1080,7 +1097,7 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
       : belowId && list ? ([...(list as Element).children] as Element[]).find((row) => row.getAttribute("data-id") === belowId) ?? null : null;
     if (shown && hasBox(shown)) {
       writeHold(area, shown, shown.getBoundingClientRect().top - targetTop);
-    } else if (shown && keptBelow && belowTop !== undefined && hasBox(keptBelow)) {
+    } else if (keptBelow && belowTop !== undefined && hasBox(keptBelow)) {
       writeHold(area, keptBelow, keptBelow.getBoundingClientRect().top - belowTop);
     }
     deps.renderJumpNewest();
@@ -1485,13 +1502,24 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (selection && deps.restoreSelectionIn) deps.restoreSelectionIn(area, selection);
   }
 
-  function restoreScroll(mark: ScrollMark): void {
+  function restoreScroll(mark: ScrollMark, options: { deliberate?: boolean } = {}): boolean {
     const area = el("scroll-area");
     watchInput(area);
+    // `#3359` review: a deliberate return takes the scroll over, as a
+    // glide does (`noteOwnGlide`). A fling still standing in the shared
+    // scroller — the reader flicked a transcript day and chose a label
+    // before it settled — queued this restore behind its momentum, so
+    // the returning reply and the label's filter both read the day's
+    // offset, and the queued delta landed on whatever they had made of
+    // it. Ending the gesture here flushes corrections queued through
+    // it before anything below is measured, and this write then stands
+    // where they can read it. The echo goes too: the place is about to
+    // be this owner's, not the fling's.
+    if (options.deliberate) { endHand(); echoTop = null; }
     // `#1839`: while the composer holds the view and stood in view as the change began,
     // it outranks both the newest line and the message anchor - putting either back can
     // carry the box being dictated into off screen. `mark.composerTop` is its place then.
-    if (keepComposerInView(area, typeof mark.composerTop === "number" ? mark.composerTop : null, userMovedSince(mark) && mark.scrollTop !== undefined ? area.scrollTop - mark.scrollTop : 0)) return;
+    if (keepComposerInView(area, typeof mark.composerTop === "number" ? mark.composerTop : null, userMovedSince(mark) && mark.scrollTop !== undefined ? area.scrollTop - mark.scrollTop : 0)) return true;
     // `#1880`: the reader has scrolled or touched since this mark was taken (a live
     // read landed while they were up the thread) and no composer keep answered for
     // the view: the newest line is not followed, and with no anchor there is
@@ -1499,11 +1527,11 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     // change's own displacement (`#1880b`), never the capture's place.
     if (userMovedSince(mark) && (mark.pinned || !mark.anchor)) {
       deps.renderJumpNewest();
-      return;
+      return true;
     }
     // `#1856`: while Read is following, no restore at all — neither the newest line nor
     // the captured anchor may be put back over the sentence being read.
-    if (deps.readFollowing && deps.readFollowing()) return;
+    if (deps.readFollowing && deps.readFollowing()) return true;
     // `#2076`: a user-caused change never follows the foot, even at the end of the
     // history: the anchor below is held by its top and everything below it moves.
     // Nor does a restore whose capture predates the reader's act (a read sent
@@ -1517,25 +1545,29 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     // reader is on the newest line as they were, and no row is measured (`#249`). The call
     // transcript keeps its own following contract (`#431`), as for `#2076`.
     const holdsFoot = mark.cause === "other" && deps.currentView() === "discord";
-    if (mark.pinned && holdsFoot && deps.atBottom(area, deps.restSlackPx)) return;
+    if (mark.pinned && holdsFoot && deps.atBottom(area, deps.restSlackPx)) return true;
     if (mark.pinned && !mark.userCaused && !actedSince && !holdsFoot) {
       deps.scrollToNewest();
-      return;
+      return true;
     }
     // A redraw that replaced the anchor's row has taken the held node with it: the row is
     // re-found by its message id in the list as drawn now, and held by the new node. An anchor
     // that has just joined a collapsed run of read messages is held by the run's line, where it
     // went (`#221 read-modes`). `#2507` guard (a): one with no box is never measured (`heldRow`).
-    // Only a mark whose row is gone altogether leaves the position alone, as before.
+    // A mark naming no row standing now leaves the position alone and
+    // says so: a caller coming back from another view has a wider place
+    // to fall back on (`closeTranscripts`), and an ordinary redraw has
+    // nothing better than where the list stands.
     const held = heldRow(mark);
     if (!held) {
       deps.renderJumpNewest();
-      return;
+      return false;
     }
     writeHold(area, held.row, compensatedDelta(area, { ...mark, top: held.top }, held.row.getBoundingClientRect().top));
     // Wherever that put the reader decides the jump, now: up the history it is offered, on the
     // newest line it is not. `#207 scrollback-jump`.
     deps.renderJumpNewest();
+    return true;
   }
 
   /**

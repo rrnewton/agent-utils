@@ -30,6 +30,8 @@ export interface KeyListenersDependencies<Pane extends ListenedPane> {
   /** A click in `pane`, and the focus arriving in it (`createPointerSelection`). */
   noteClickedRow(pane: Pane, node: unknown): void;
   onPaneFocus(pane: Pane, event: FocusEvent): void;
+  /** The focus arriving anywhere: a heading or a chip claims its column too (`#3359`). */
+  onColumnFocus(event: FocusEvent): void;
   /** Every pointer move and press on the page. */
   onPointerMove(event: PointerEvent): void;
   onPointerDown(event: PointerEvent): void;
@@ -69,6 +71,9 @@ export function mountKeyListeners<Pane extends ListenedPane>(deps: KeyListenersD
     listen<MouseEvent>(pane.scroller(), "click", (event) => deps.noteClickedRow(pane, event && event.target));
     listen<FocusEvent>(pane.scroller(), "focusin", (event) => deps.onPaneFocus(pane, event));
   }
+  // The heading and the chips stand outside the scrollers, so their focus is heard where
+  // it bubbles to (`#3359`); a scroller's focus has already been its pane's by then.
+  listen<FocusEvent>(document, "focusin", (event) => deps.onColumnFocus(event));
   listen<PointerEvent>(document, "pointermove", (event) => deps.onPointerMove(event));
   listen<PointerEvent>(document, "pointerdown", (event) => deps.onPointerDown(event));
   const tooltip = deps.mountKeyTooltip();

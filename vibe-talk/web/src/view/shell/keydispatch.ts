@@ -46,9 +46,11 @@ export interface KeyDispatchDependencies<Target, Pane, Column> {
   modKeyName(): string;
   /** The element holding the focus, for a key with no target. */
   activeElement(): Target;
-  /** Whether the main screen is up, where the lists stand in columns. */
-  onMain(): boolean;
-  /** The list's pane `target` is in, or null. */
+  /**
+   * The pane a key on `target` is for (`paneFor`, `#3359`): the column it stands in, else
+   * the one used last that the keys can reach, judged by the layout rather than the
+   * screen, so a key under Settings already knows which column closing it will show.
+   */
   paneFor(target: Target): Pane | null;
   /** The column of `pane`. */
   paneColumn(pane: Pane): Column;
@@ -65,7 +67,9 @@ export interface KeyDispatchDependencies<Target, Pane, Column> {
   /**
    * `#2233 vibe-talk-glossary-popup`. Whether a full-screen popup covers the page: then no key of the
    * page acts, chords heard everywhere included, since what they act on is under the popup, and the
-   * popup answers its own keys (Escape, Tab). Unwired, nothing covers the page.
+   * popup answers its own keys (Escape, Tab). Both listeners return before taking anything, so a
+   * chord the page would otherwise swallow — Ctrl+S's Save page, Ctrl+/'s default — stays the
+   * browser's there. Unwired, nothing covers the page.
    */
   pageCovered?(): boolean;
 }
@@ -75,18 +79,20 @@ export interface KeyDispatch<Target> {
   /** The keydown listener at the document: every key but the few `onEverywhereKey` takes first. */
   onPageKey(event: DispatchedKey | null | undefined): void;
   /**
-   * The chords that act whatever holds the focus: those of the bindings marked `everywhere`, today the
-   * search's Ctrl+/ (Cmd+/), `#344 search-shortcut`, and the message box's Ctrl+S (Cmd+S), `#403
-   * composer-key-global`.
+   * The chords that act whatever holds the focus: those of the six bindings marked `everywhere` —
+   * Ctrl+[ and Ctrl+] for the places, the search's Ctrl+/ (`#344 search-shortcut`), Go to message,
+   * Ctrl+g, Ctrl+8, and the message box's Ctrl+S (`#403 composer-key-global`), Cmd for Ctrl where
+   * the keymap says so.
    *
    * Registered at the WINDOW in the CAPTURE phase, which a keydown reaches first: before the document,
    * before any element's own listener and before `onPageKey`. So nothing the page adds later can keep the
    * chord from it, a listener that stops the key included. Only a window capture listener registered
-   * before it could, and the page has none; a browser extension's is out of the page's reach. The chord's
-   * default is refused at once, so it is never the browser's, even where it finds nothing to open; a held
-   * chord's repeats are refused too, and do nothing more. The key is NOT stopped: `onPageKey` still hears
-   * it, notes the keys in use, and leaves it alone as a key already taken (`defaultPrevented`), as does
-   * every element's own listener, none of which answers a Ctrl or Cmd chord with "/" or S.
+   * before it could, and the page has none; a browser extension's is out of the page's reach. Where
+   * dispatch hears the chord its default is refused at once, even where it finds nothing to open; a held
+   * chord's repeats are refused too, and do nothing more. It doesn't hear one at all while an input
+   * method composes or the full-screen glossary covers the page, though: those returns come first, so
+   * the browser keeps Ctrl+S and Ctrl+/ there. The key is NOT stopped: `onPageKey` still hears
+   * it, notes the keys in use, and leaves it alone as a key already taken (`defaultPrevented`).
    *
    * Nothing fires while an input method composes. An AltGr chord (Ctrl and Alt together, as Windows sends
    * it) matches no binding but Go to message's Ctrl+Alt+M (`#2927 goto-message`, whose AltGr
@@ -100,8 +106,8 @@ export interface KeyDispatch<Target> {
    * Apple keyboard: Ctrl and one of `MAC_FIELD_EDIT_LETTERS`, without Cmd. Such a key is the field's, never
    * a chord of the page, so in a message box on a Mac Ctrl+K deletes to the end of the line as it does
    * everywhere else there, and Cmd+K is the channel picker. Off the field, and on other keyboards, Ctrl
-   * works as Cmd does. Ctrl+S is not one of them, and goes to the message box on a Mac as it does
-   * everywhere else.
+   * works as Cmd does. Ctrl+S is not one of them, so a Mac field doesn't keep it from a message
+   * box that waits.
    */
   macFieldEditKey(event: DispatchedKey, target: Target): boolean;
 }
@@ -125,11 +131,18 @@ export function createKeyDispatch<Target, Pane, Column>(deps: KeyDispatchDepende
   const targetOf = (event: DispatchedKey): Target => (event.target || deps.activeElement()) as Target;
 
   /**
-   * `#229 desktop-two-column`. In the column of the list the key is for: the one the focus is in, else
-   * the one the keys moved last.
+   * `#229 desktop-two-column`. In the column of the list the key is for: the one the focus
+   * is in, else the one the reader used last that the keys can reach. The one dispatch
+   * every key goes through, off the main screen too (`#3359`): Settings used to drop the
+   * question and run in the left column, so Ctrl+/ over a plain thread list asked the
+   * covered left channel whether anything was in sight, heard no, and stayed in Settings
+   * — and over a right thread beside Transcripts it asked Transcripts the same. Acts that
+   * are the page's or the left bar's already come back to the left column themselves, and
+   * the rest ask the screen, so knowing the column under Settings changes only the keys
+   * that were judging the wrong one.
    */
   function inColumnOf(target: Target, act: () => void): void {
-    const pane = deps.onMain() ? deps.paneFor(target) : null;
+    const pane = deps.paneFor(target);
     deps.inColumn(pane ? deps.paneColumn(pane) : deps.mainColumn(), act);
   }
 

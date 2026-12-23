@@ -231,6 +231,24 @@ SELECTED_JS = """(list) => {
   return {id: row.getAttribute('data-id'), top: row.getBoundingClientRect().top - area.getBoundingClientRect().top};
 }"""
 
+# Resolve once selected row's top, scroller position hold for ten frames.
+SETTLE_SELECTED_JS = """async (list) => {
+  const area = document.getElementById(list === 'discord-log' ? 'scroll-area' : 'side-scroll');
+  let prior = '';
+  let frames = 0;
+  for (let attempt = 0; attempt < 600; attempt++) {
+    const row = document.querySelector(`#${list} > li[data-selected]`);
+    const now = row
+      ? [row.getAttribute('data-id'), row.getBoundingClientRect().top - area.getBoundingClientRect().top,
+         area.scrollTop].join('|')
+      : '';
+    frames = now && now === prior ? frames + 1 : 0;
+    prior = now;
+    if (frames >= 10) return now;
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  }
+  throw new Error(`selected row in ${list} never settled: ${prior}`);
+}"""
 # Row `id`'s top in its scroller, sampled at every frame until UNWATCH_JS.
 WATCH_JS = """([list, id]) => {
   const area = document.getElementById(list === 'discord-log' ? 'scroll-area' : 'side-scroll');
@@ -492,7 +510,8 @@ class Desk:
 
     def held_step(self, chord: str, list_id: str, step: str, what: str) -> None:
         """Press `chord` with the reader's row in `list_id` watched at every frame; then judge the step drawn."""
-        row, top = self.selected(list_id)
+        self.page.evaluate(SETTLE_SELECTED_JS, list_id)
+        row, _top = self.selected(list_id)
         self.page.evaluate(WATCH_JS, [list_id, row])
         self.key(chord)
         self.wait_drawn(list_id, step, what)
@@ -503,6 +522,7 @@ class Desk:
         check(len(samples) >= 10, f"{self.label} {what}: only {len(samples)} frames were sampled")
         missing = [at for at, sample in enumerate(samples) if sample is None]
         check(not missing, f"{self.label} {what}: the reader's row left the list at frames {missing[:5]}")
+        top = number(samples[0])
         worst = max(abs(number(sample) - top) for sample in samples)
         check(worst <= STILL_PX, f"{self.label} {what}: the reader's row {row} moved by up to {worst:.1f}px "
               f"in {len(samples)} frames (from {top:.1f}px: {[round(number(s), 1) for s in samples[:12]]})")

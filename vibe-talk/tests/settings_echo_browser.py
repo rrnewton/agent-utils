@@ -110,7 +110,7 @@ def to_channel_view(page: Page) -> None:
     for _ in range(3):
         if page.locator("#discord-channel").is_visible():
             break
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         try:
             page.wait_for_selector("#discord-channel", state="visible", timeout=5_000)
         except Exception:  # noqa: BLE001 - not this view yet: press again

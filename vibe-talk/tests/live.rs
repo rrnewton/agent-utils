@@ -1347,7 +1347,18 @@ async fn a_stream_attaching_after_a_change_carries_the_standing_first() {
 /// message or nothing — which is exactly the restart case M1 names.
 #[tokio::test]
 async fn a_fresh_stream_carries_the_ok_standing_first() {
-    let harness = harness();
+    // A naming summariser, since an unconfigured one now says so loudly and
+    // its standing is honestly not ok.
+    let (state, discord, _store) = vibe_talk::testing::state_with_backend(
+        &vibe_talk::testing::config_toml(),
+        Arc::new(vibe_talk::summarize::fake::FakeSummarizer::naming_threads()),
+    );
+    let harness = Harness {
+        router: router(state.clone()),
+        discord,
+        live: Arc::clone(&state.live),
+        state,
+    };
     let response = open(
         &harness,
         &format!("/api/v1/channels/{READ_CHANNEL}/stream"),

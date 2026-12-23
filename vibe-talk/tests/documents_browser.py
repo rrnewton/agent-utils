@@ -819,8 +819,8 @@ def main() -> int:
                 # 220), and Back returns to that channel and message, not to
                 # the Documents list (#1082 documents-back-chain). A doc-to-doc
                 # step joins this walk with #1081's in-reader links.
-                page.tap("#view-switch")
-                page.tap("#view-switch")
+                browser_waits.cycle_view(page, touch=True)
+                browser_waits.cycle_view(page, touch=True)
                 page.wait_for_function("() => !document.getElementById('pane-discord').hidden", timeout=HANG_BACKSTOP_MS)
                 page.wait_for_selector("#discord-log a[data-doc]", timeout=HANG_BACKSTOP_MS)
                 page.tap("#discord-log a[data-doc]")
@@ -841,7 +841,7 @@ def main() -> int:
                     }""",
                     timeout=HANG_BACKSTOP_MS)
                 # On to the list again for the row checks below.
-                page.tap("#view-switch")
+                browser_waits.cycle_view(page, touch=True)
                 page.wait_for_selector("#documents-list .doc-card", timeout=HANG_BACKSTOP_MS)
 
                 # The index document (`#1081`): its relative links render as

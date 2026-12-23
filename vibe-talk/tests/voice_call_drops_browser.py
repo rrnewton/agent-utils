@@ -432,8 +432,8 @@ def walk(page: Page, api: FakeApi, voice: FakeVoice) -> str:
     """The call, the yes, the service's close, and a hang-up. Answers a line for the summary."""
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
     # `#1781`: the call's view is two presses from the Channel sign-in lands on.
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#talk", state="visible", timeout=10_000)
 
     # 1. A spoken call that greets. Microphone frames wait across the greeting's hand-off.

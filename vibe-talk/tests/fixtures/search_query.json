@@ -1,5 +1,5 @@
 {
- "about": "#521 server-side-search: the search language's conformance corpus. src/search_query.rs (whose module documentation is the specification) and the page's web/src/core/search/ (searchFold, searchQueryParse, searchQueryMatches, searchUpstreamPlan) must both agree with every case. Trees: [\"word\", t], [\"phrase\", t], [\"from\", folded], [\"in\", \"thread\"|\"main\"], [\"before\"|\"after\", \"YYYY-MM-DD\"], [\"has\", \"link\"], [\"not\", n], [\"and\", ...], [\"or\", ...]; null is no search. A match case's message: author, author_id, text (the drawn text), links, created (RFC 3339), in_thread; days resolve at tz_offset_minutes east of UTC (0 when absent). #2425: a parse or match case may name \"today\" (YYYY-MM-DD), the reader's calendar day: with it, a relative before:/after: value (Nd, today, yesterday) resolves to the day it names and the tree shows that day; without it, the value is a word.",
+ "about": "#521 server-side-search: the search language's conformance corpus. src/search_query.rs (whose module documentation is the specification) and the page's web/src/core/search/ (searchFold, searchQueryParse, searchQueryMatches, searchUpstreamPlan) must both agree with every case. Trees: [\"word\", t], [\"phrase\", t], [\"from\", folded], [\"in\", \"thread\"|\"main\"], [\"before\"|\"after\", \"YYYY-MM-DD\"], [\"has\", \"link\"], [\"not\", n], [\"and\", ...], [\"or\", ...]; null is no search. A match case's message: author, author_id, text (the drawn text), links, created (RFC 3339), in_thread; days resolve at tz_offset_minutes east of UTC (0 when absent). #2425: a parse or match case may name \"today\" (YYYY-MM-DD), the reader's calendar day: with it, a relative before:/after: value (Nd, today, yesterday) resolves to the day it names and the tree shows that day; without it, the value is a word. #3364 search-spaces: a word or phrase in the tree may carry one space at either edge: whitespace just inside a phrase's quotes, or at the very start or end of the whole search (binding the first or last word or phrase), folded to one space. That side must sit on a word boundary when it matches (the edge of the text, or a neighbour that is not alphanumeric). Internal spaces and field values keep their old meaning; upstream terms are clean, without the spaces.",
  "fold": [
   {
    "in": "Hello World",
@@ -1248,6 +1248,247 @@
     "word",
     "before:today"
    ]
+  },
+  {
+   "query": " fused",
+   "tree": [
+    "word",
+    " fused"
+   ]
+  },
+  {
+   "query": "fused ",
+   "tree": [
+    "word",
+    "fused "
+   ]
+  },
+  {
+   "query": " fused ",
+   "tree": [
+    "word",
+    " fused "
+   ]
+  },
+  {
+   "query": "\t  fused ",
+   "tree": [
+    "word",
+    " fused "
+   ]
+  },
+  {
+   "query": "\" fused\"",
+   "tree": [
+    "phrase",
+    " fused"
+   ]
+  },
+  {
+   "query": "\"fused \"",
+   "tree": [
+    "phrase",
+    "fused "
+   ]
+  },
+  {
+   "query": "\"  fused\t gate  \"",
+   "tree": [
+    "phrase",
+    " fused gate "
+   ]
+  },
+  {
+   "query": "\" fused",
+   "tree": [
+    "phrase",
+    " fused"
+   ]
+  },
+  {
+   "query": " fused gate",
+   "tree": [
+    "and",
+    [
+     "word",
+     " fused"
+    ],
+    [
+     "word",
+     "gate"
+    ]
+   ]
+  },
+  {
+   "query": "fused gate ",
+   "tree": [
+    "and",
+    [
+     "word",
+     "fused"
+    ],
+    [
+     "word",
+     "gate "
+    ]
+   ]
+  },
+  {
+   "query": " fused gate ",
+   "tree": [
+    "and",
+    [
+     "word",
+     " fused"
+    ],
+    [
+     "word",
+     "gate "
+    ]
+   ]
+  },
+  {
+   "query": "gate \" fused\"",
+   "tree": [
+    "and",
+    [
+     "word",
+     "gate"
+    ],
+    [
+     "phrase",
+     " fused"
+    ]
+   ]
+  },
+  {
+   "query": "\"fused \" gate",
+   "tree": [
+    "and",
+    [
+     "phrase",
+     "fused "
+    ],
+    [
+     "word",
+     "gate"
+    ]
+   ]
+  },
+  {
+   "query": " from:ada fused",
+   "tree": [
+    "and",
+    [
+     "from",
+     "ada"
+    ],
+    [
+     "word",
+     " fused"
+    ]
+   ]
+  },
+  {
+   "query": "fused label:kvm ",
+   "tree": [
+    "and",
+    [
+     "word",
+     "fused "
+    ],
+    [
+     "label",
+     "kvm"
+    ]
+   ]
+  },
+  {
+   "query": " -fused",
+   "tree": [
+    "not",
+    [
+     "word",
+     " fused"
+    ]
+   ]
+  },
+  {
+   "query": "(fused OR gate) ",
+   "tree": [
+    "or",
+    [
+     "word",
+     "fused"
+    ],
+    [
+     "word",
+     "gate "
+    ]
+   ]
+  },
+  {
+   "query": " (fused OR gate)",
+   "tree": [
+    "or",
+    [
+     "word",
+     " fused"
+    ],
+    [
+     "word",
+     "gate"
+    ]
+   ]
+  },
+  {
+   "query": "from:\" ada \" fused",
+   "tree": [
+    "and",
+    [
+     "from",
+     "ada"
+    ],
+    [
+     "word",
+     "fused"
+    ]
+   ]
+  },
+  {
+   "query": " label:kvm ",
+   "tree": [
+    "label",
+    "kvm"
+   ]
+  },
+  {
+   "query": "coord andoff",
+   "tree": [
+    "and",
+    [
+     "word",
+     "coord"
+    ],
+    [
+     "word",
+     "andoff"
+    ]
+   ]
+  },
+  {
+   "query": " fused fused",
+   "tree": [
+    "and",
+    [
+     "word",
+     " fused"
+    ],
+    [
+     "word",
+     "fused"
+    ]
+   ]
   }
  ],
  "match": [
@@ -2210,6 +2451,336 @@
     "created": "2026-11-27T00:00:00Z"
    },
    "matches": false
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "the gate refused it",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "the gate fused it",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "fused",
+   "message": {
+    "author": "Ada",
+    "text": "the gate refused it",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "fused ",
+   "message": {
+    "author": "Ada",
+    "text": "fusedness everywhere",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "fused ",
+   "message": {
+    "author": "Ada",
+    "text": "it fused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused ",
+   "message": {
+    "author": "Ada",
+    "text": "(fused)",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused ",
+   "message": {
+    "author": "Ada",
+    "text": "refused, then fused.",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "9fused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "fused ",
+   "message": {
+    "author": "Ada",
+    "text": "fused9",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "re_fused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused ",
+   "message": {
+    "author": "Ada",
+    "text": "the fused-gate",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "éfused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": " cafe ",
+   "message": {
+    "author": "Ada",
+    "text": "un café ici",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Fused",
+    "text": "x",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "\" fused\"",
+   "message": {
+    "author": "Ada",
+    "text": "refused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "\"fused \"",
+   "message": {
+    "author": "Ada",
+    "text": "fusedx",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "\" fused gate \"",
+   "message": {
+    "author": "Ada",
+    "text": "a fused gate.",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "\" fused gate \"",
+   "message": {
+    "author": "Ada",
+    "text": "a refused gate",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "\" fused gate \"",
+   "message": {
+    "author": "Ada",
+    "text": "a fused gateway",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "\"hand off\"",
+   "message": {
+    "author": "Ada",
+    "text": "handy hand offx",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "aa ",
+   "message": {
+    "author": "Ada",
+    "text": "aaa",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " aa",
+   "message": {
+    "author": "Ada",
+    "text": "aaa",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "coord andoff",
+   "message": {
+    "author": "Ada",
+    "text": "the coordinator wrote the handoff",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " fused gate",
+   "message": {
+    "author": "Ada",
+    "text": "refused gateway",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": " fused gate",
+   "message": {
+    "author": "Ada",
+    "text": "fused gateway",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "fused gate ",
+   "message": {
+    "author": "Ada",
+    "text": "refused gate",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "fused gate ",
+   "message": {
+    "author": "Ada",
+    "text": "refused gateway",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "gate \" fused\"",
+   "message": {
+    "author": "Ada",
+    "text": "gate refused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "gate \" fused\"",
+   "message": {
+    "author": "Ada",
+    "text": "gate, fused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " -fused",
+   "message": {
+    "author": "Ada",
+    "text": "refused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": " -fused",
+   "message": {
+    "author": "Ada",
+    "text": "fused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": "(fused OR gate) ",
+   "message": {
+    "author": "Ada",
+    "text": "gateway refused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
+  },
+  {
+   "query": "(fused OR gate) ",
+   "message": {
+    "author": "Ada",
+    "text": "gateway alone",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": false
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "see it",
+    "created": "2026-10-24T10:00:00Z",
+    "links": [
+     "https://x.example/fused-x"
+    ]
+   },
+   "matches": true
+  },
+  {
+   "query": " fused",
+   "message": {
+    "author": "Ada",
+    "text": "see it",
+    "created": "2026-10-24T10:00:00Z",
+    "links": [
+     "https://x.example/refused"
+    ]
+   },
+   "matches": false
+  },
+  {
+   "query": "from:\" ada \" fused",
+   "message": {
+    "author": "Ada",
+    "text": "refused",
+    "created": "2026-10-24T10:00:00Z"
+   },
+   "matches": true
   }
  ],
  "upstream": [
@@ -2413,6 +2984,29 @@
    "query": "label:pinned",
    "queries": [],
    "scan": "no-term"
+  },
+  {
+   "query": " fused ",
+   "queries": [
+    [
+     "fused"
+    ]
+   ],
+   "scan": null
+  },
+  {
+   "query": "\" fused gate \"",
+   "queries": [
+    [
+     "fused gate"
+    ]
+   ],
+   "scan": null
+  },
+  {
+   "query": " xy ",
+   "queries": [],
+   "scan": "not-word-aligned"
   }
  ]
 }

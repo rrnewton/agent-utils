@@ -203,7 +203,7 @@ class Walk:
 def split_walk(walk: Walk) -> None:
     page = walk.page
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     walk.wait_for("() => !!document.querySelector('#discord-log > li')", "the channel did not open")
     walk.settled()
     rows = page.evaluate("""() => [...document.querySelectorAll('#discord-log > li')].map((li) => ({

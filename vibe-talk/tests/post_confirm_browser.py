@@ -255,8 +255,8 @@ def main() -> int:
             # A typed call, opened as the page opens one since `#241 voice-composer`: the first
             # message sent from the call's box with nothing open. (`#1781`: the call's view is
             # two presses from the Channel sign-in now lands on.)
-            page.click("#view-switch")
-            page.click("#view-switch")
+            browser_waits.cycle_view(page)
+            browser_waits.cycle_view(page)
             page.wait_for_selector("#pane-voice", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
             page.fill("#compose-text", "anything for me to post?")
             page.click("#send-text")

@@ -70,6 +70,8 @@ export interface RowKeysDependencies<Pane, Message> {
   selectionView(): string;
   /** Whether the list of the channel is the one on screen. */
   channelOnScreen(): boolean;
+  /** Whether the reader can see the channel in the column the keys are in (`#3359`). */
+  channelInSight(): boolean;
   /** Whether the reply's box is on screen. */
   replyOnScreen(): boolean;
   /** An element of the page by id, in the column the code is working in. */
@@ -246,7 +248,10 @@ export function createRowKeys<Pane, Message>(deps: RowKeysDependencies<Pane, Mes
         return true;
       }
       // The thread list shows cards, not a thread: there is none on screen to leave. `#281 view-keys`.
-      if (deps.threadListOnScreen()) return false;
+      // Nor is there one in sight under Transcripts, where ← used to leave the hidden thread
+      // and move its history (`#3359`). Two columns took the branch above, so the right
+      // column's own ← beside the view isn't touched by this.
+      if (deps.threadListOnScreen() || !deps.channelInSight()) return false;
       if (deps.screen() !== "main" || deps.view() !== "discord" || deps.selectionView() !== "thread") return false;
       leaveThread();
       return true;
