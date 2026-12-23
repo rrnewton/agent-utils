@@ -482,7 +482,11 @@ edition still has no turn object.
   including one above a queued-input block taller than the progress
   window, is working, and a screen with no composer frame stays working
   in the proof, fail-closed; a disagreeing host report is kept beside
-  the derived status. Restart uses the same verified status, not the
+  the derived status. Muse's exact settings notice, printed at an empty
+  editor's cursor and wrapped over the bottom rule, is set aside only
+  where the live frame proves it, so a finished pane holding that notice
+  reads idle instead of working (#3412 agentctl-muse-settings-notice);
+  any other editor text stays a draft. Restart uses the same verified status, not the
   raw host report, on the captured record's
   exact pane, with the pane, generation token, and harness bound on
   every poll and an empty agentctl queue required, so a move or a reused

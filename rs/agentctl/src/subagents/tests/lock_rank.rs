@@ -835,3 +835,120 @@ fn a_send_waiting_for_readiness_holds_no_lock_and_types_once_the_pane_is_idle() 
     });
     assert!(fixture.client.runs.lock().unwrap().len() > runs_before);
 }
+
+/// The incident shape: a working pane whose frame has no composer kept a
+/// plain drain's locked probes back to back, so the lifecycle lock was
+/// held for nearly the whole drain. The drain now polls a readiness
+/// signature lock-free. A competitor takes the lifecycle and delivery
+/// locks, several polls pass with no locked attempt — an expired item
+/// only housekeeping removes stays put — and the prompt types once when
+/// the pane goes idle.
+#[test]
+fn a_drain_polls_a_working_pane_without_holding_its_locks() {
+    let fixture = Fixture::new();
+    fixture.use_pane("lock-free-drain-poll");
+    fixture.start(None);
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() = Some("damaged frame, no composer".to_owned());
+    let manager = fixture.manager();
+    let _ = manager.send_identified(
+        "worker",
+        "/status",
+        DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        },
+        Some("lock-free-drain"),
+        None,
+    );
+    let queue = manager.queue("worker").unwrap();
+    let queued_before = fs::read_to_string(queue.join("inbox/lock-free-drain.json")).unwrap();
+    std::thread::scope(|scope| {
+        let drainer = scope.spawn(|| {
+            fixture.manager().drain(
+                "worker",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(300),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(300)),
+                    ..DrainOptions::default()
+                },
+            )
+        });
+        // Plant an item only a locked attempt's housekeeping removes,
+        // once the drain's first attempt has recorded the busy pane.
+        let until = std::time::Instant::now() + Duration::from_secs(180);
+        let inbox = queue.join("inbox");
+        let queued = inbox.join("lock-free-drain.json");
+        while fs::read_to_string(&queued).unwrap_or_default() == queued_before {
+            assert!(std::time::Instant::now() < until, "the drain never probed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut expired: Value =
+            serde_json::from_str(&fs::read_to_string(&queued).unwrap()).unwrap();
+        expired["id"] = json!("expired-1");
+        expired["queued_at"] = json!(1.0);
+        if let Some(document) = expired.as_object_mut() {
+            document.remove("delivery_error");
+        }
+        fs::write(
+            inbox.join("expired-1.json"),
+            serde_json::to_string(&expired).unwrap(),
+        )
+        .unwrap();
+        let polls = fixture.client.pane_info_calls.load(Ordering::Relaxed);
+        // The competitor takes both locks while the pane is still
+        // working. Brief tries cover the first attempt's tail; the
+        // condition that matters is holding them across several polls.
+        let system = agent::SystemRuntime::default();
+        let other = loop {
+            let bounded = agent::UntilRuntime::after(&system, Duration::from_millis(200));
+            match fixture.manager().lock_with_runtime("worker", &bounded) {
+                Ok(lock) => break lock,
+                Err(error) => {
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "the drain never left the lifecycle lock free: {error}"
+                    );
+                    assert!(!drainer.is_finished(), "the drain gave up");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        let delivery =
+            agent::open_private_lock(&queue.join(".delivery.lock"), "queue lock").unwrap();
+        fs2::FileExt::try_lock_exclusive(&delivery)
+            .expect("the delivery lock is free while the drain polls");
+        while fixture.client.pane_info_calls.load(Ordering::Relaxed) < polls + 4 {
+            assert!(
+                std::time::Instant::now() < until,
+                "the drain stopped polling"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            inbox.join("expired-1.json").exists(),
+            "a locked attempt ran at poll frequency"
+        );
+        assert_eq!(
+            *fixture.client.status.lock().unwrap(),
+            Some("working".to_owned())
+        );
+        drop(other);
+        drop(delivery);
+        *fixture.client.screen.lock().unwrap() = None;
+        *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+        let result = drainer
+            .join()
+            .unwrap()
+            .expect("typed once the pane is idle");
+        assert_eq!(result.delivered, vec!["lock-free-drain".to_owned()]);
+        assert!(!inbox.join("expired-1.json").exists());
+    });
+    let runs = fixture.client.runs.lock().unwrap();
+    assert_eq!(
+        runs.iter().filter(|run| run.contains("/status")).count(),
+        1,
+        "the prompt typed exactly once: {runs:?}"
+    );
+}

@@ -141,10 +141,10 @@ def _drain_beside(fake: _ContendedPane, root: Path,
 
 def _compete_at_readiness(fake: _ContendedPane,
                           competitor: _DeliveryThenPane) -> None:
-    # Pane-only target: the first check is the drain's reclassification
-    # look under delivery, the second resolves the pane to lock, and the
-    # third confirms it under the pane lock with delivery released.
-    fake.on_call = lambda call: competitor.start() if call == 3 else None
+    # Pane-only target with nothing to reclassify: the first check
+    # resolves the pane to lock, and the second confirms it under the
+    # pane lock with delivery released.
+    fake.on_call = lambda call: competitor.start() if call == 2 else None
 
 
 def test_readiness_yields_the_pane_then_rechecks_before_typing(tmp_path: Path) -> None:

@@ -3844,8 +3844,81 @@ def classify_blocked(detail: str) -> str:
     return "other"
 
 
-def _settled_screen_hash(client: HerdrClient, pane: str) -> str | None:
-    """A hash of the target's visible screen, ``"pane-missing"``, or ``None`` (#2874)."""
+def pending_retryable(detail: str) -> bool:
+    """Whether a blocked detail is a wait, not an ending, as the Rust edition judges it."""
+    return "did not become idle/done within" in detail or "stayed held for the drain" in detail
+
+
+def readiness_signature(
+    client: HerdrClient, target: Target, *, deliver_while_working: bool = False,
+) -> tuple[str, bool]:
+    """One lock-free readiness look for a managed probe loop.
+
+    The pair is a coarse signature of what readiness depends on, plus
+    whether the pane looks ready enough for a locked attempt now. This
+    edition's classifier doesn't call a working Muse pane typeable
+    without ``deliver_while_working``, and the gate keeps that judgment
+    exactly: working signatures carry the composer class, never the
+    screen text a running turn redraws constantly, while staged and
+    unknown panes carry a screen hash because a draft edit is the change
+    that matters there. The gate types nothing and proves nothing; the
+    locked attempt rechecks the recipient and screen before claiming.
+    """
+    try:
+        info = resolve_target(client, target)
+    except Exception as exc:
+        return f"error:{exc}", False
+    from agentctl.harness_tui import State, harness_tui
+
+    def screen() -> str:
+        return client.read(info.pane_id, source="visible", lines=200)
+
+    def hashed(status: str, ready: bool) -> tuple[str, bool]:
+        try:
+            return (f"{status}:{hashlib.sha256(screen().encode()).hexdigest()}", ready)
+        except Exception as exc:
+            return f"{status}:read-error:{exc}", ready
+
+    if info.status in ("idle", "done"):
+        return info.status, True
+    if info.status == "working":
+        adapter = harness_tui(info.agent)
+        if adapter is None or not adapter.working_followups:
+            return "working:unsupported", False
+        if info.agent == "claude" and deliver_while_working:
+            return "working:claude", True
+        try:
+            state = adapter.classify(screen()).state
+        except Exception as exc:
+            return f"working:read-error:{exc}", False
+        if state == State.QUESTION:
+            return "working:decision", True
+        typeable = state in (State.WORKING, State.IDLE) and (
+            deliver_while_working or info.agent == "codex")
+        return f"working:{state}", typeable
+    if info.status == "unknown" and info.agent == "codex":
+        codex_ready = getattr(client, "codex_idle_ready", None)
+        try:
+            if callable(codex_ready) and codex_ready(info):
+                return "unknown:codex-idle", True
+        except Exception:
+            pass
+        return hashed("unknown", False)
+    if info.status == "blocked":
+        return hashed("blocked", True)
+    if info.status in ("staged", "unknown"):
+        return hashed(info.status, False)
+    return info.status, False
+
+
+def _settled_screen_hash(client: HerdrClient, pane: str, detail: str = "") -> str | None:
+    """A hash of the target's visible screen, ``"pane-missing"``, or ``None`` (#2874).
+
+    Only a permanent block counts settled passes, so a busy pane isn't
+    read again under the locks for a hash ``_note_blocked`` discards.
+    """
+    if detail and classify_blocked(detail) not in _PERMANENT_BLOCKED:
+        return None
     try:
         screen = _read_visible_screen(client, pane)
     except Exception as exc:
@@ -4518,9 +4591,19 @@ def _drain(
             cancelled.extend(expire_pending(
                 root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes))
         try:
-            delivered.extend(reclassify_unproven(
-                client, resolve_target(client, target), root,
-                max_artifact_bytes=max_artifact_bytes))
+            # A queue with no possibly-submitted filing has nothing to
+            # reclassify, and resolving the pane costs several Herdr calls
+            # under the locks. The failed lane, read under delivery,
+            # decides that exactly.
+            failed_dir = os.path.join(root, "failed")
+            possibly = os.path.isdir(failed_dir) and any(
+                _load(os.path.join(failed_dir, name),
+                      max_artifact_bytes=max_artifact_bytes).get("possibly_submitted") is True
+                for name in os.listdir(failed_dir) if name.endswith(".json"))
+            if possibly:
+                delivered.extend(reclassify_unproven(
+                    client, resolve_target(client, target), root,
+                    max_artifact_bytes=max_artifact_bytes))
         except Exception:
             # Reclassification is best-effort proof work (#2874/#2875): a
             # target or screen that cannot be read leaves filings as they
@@ -4706,7 +4789,7 @@ def _drain(
                     # never files for busyness.
                     blocked_before = {field: document.get(field) for field in (
                         "blocked_reason", "blocked_passes", "blocked_screen")}
-                    screen_hash = _settled_screen_hash(client, locked_pane_id) if locked_pane_id else None
+                    screen_hash = _settled_screen_hash(client, locked_pane_id, blocked) if locked_pane_id else None
                     if _note_blocked(document, blocked, screen_hash):
                         _file_blocked(
                             root, path, document, blocked, locked_pane_id, attempts,
@@ -4866,7 +4949,7 @@ def _drain(
                         # Nothing reached the composer: undo the at-most-once barrier so the
                         # prompt stays pending. A crash before the rename still quarantines it.
                         blocked = _bounded_error(str(staged_error), max_artifact_bytes)
-                        screen_hash = _settled_screen_hash(client, info.pane_id)
+                        screen_hash = _settled_screen_hash(client, info.pane_id, blocked)
                         if _note_blocked(document, blocked, screen_hash):
                             _file_blocked(
                                 root, inflight_path, document, blocked, info.pane_id,

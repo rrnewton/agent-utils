@@ -8847,9 +8847,54 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
     }
 }
 
-/// How long a send or drain that found the pane not ready waits, holding no lock, before it
-/// takes its locks again and probes once more (#703 send-lock-free-wait).
+/// How often a send or drain that found the pane not ready looks at it
+/// again, holding no lock (#703 send-lock-free-wait). The look is only a
+/// gate: a real transition costs at most this much delivery latency, and
+/// an unchanged pane costs no locked attempt at all.
 const READINESS_PROBE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long a probe loop may go without a locked attempt while the pane's
+/// readiness signature doesn't change. Recovery, pending expiry,
+/// tombstones, and reclassification live inside the locked attempt, so a
+/// pane that stays busy for a whole budget still gets that housekeeping
+/// regularly; 30 s is far inside every bound those duties answer to (the
+/// pending bound is hours, and a crash claim is judged in minutes) while
+/// keeping locked attempts two orders of magnitude below poll frequency.
+const PROBE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The state one managed probe loop carries between locked attempts: the
+/// readiness signature the last attempt (or the first gate look after it)
+/// answered for, whether the final attempt near the budget's end has run,
+/// and how many composer-unreadable backoffs the loop has spent.
+#[derive(Default)]
+struct ProbeLoop {
+    signature: Option<String>,
+    final_attempt: bool,
+    composer_retries: usize,
+}
+
+impl ProbeLoop {
+    /// The composer-unreadable backoff `detail` earns, when it earns one:
+    /// the same delays, attempt bound, and deadline fit the drain core
+    /// applied when it slept through the backoff itself.
+    fn composer_delay(
+        &self,
+        detail: &str,
+        options: &DrainOptions,
+        started: Instant,
+        deadline: Duration,
+    ) -> Option<Duration> {
+        if !agent::composer_unreadable_detail(detail)
+            || self.composer_retries >= agent::COMPOSER_RETRY_DELAYS.len()
+            || u64::try_from(self.composer_retries + 1).unwrap_or(u64::MAX) >= options.max_attempts
+            || agent::AgentRuntime::cancelled(&agent::SystemRuntime::default())
+        {
+            return None;
+        }
+        let delay = agent::COMPOSER_RETRY_DELAYS[self.composer_retries];
+        (started.elapsed().saturating_add(delay) < deadline).then_some(delay)
+    }
+}
 
 /// Options for a new visible subagent; the working directory is always explicit.
 #[derive(Clone, Debug)]
@@ -11403,6 +11448,140 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
     }
 
+    /// One lock-free readiness look for a probe loop. The record's token
+    /// and pane ride in the signature, so a replacement or a move earns a
+    /// locked attempt (which reloads and judges it properly) instead of
+    /// being polled against a stale target. A record that can't be loaded
+    /// or a headless or cloud record looks ready for the same reason: the
+    /// locked attempt owns those answers.
+    fn readiness_gate_sample(&self, agent_name: &str, options: &DrainOptions) -> (String, bool) {
+        let Ok(record) = self.load(agent_name) else {
+            return ("record:unreadable".to_owned(), true);
+        };
+        if record.is_headless() || record.is_cloud() {
+            return (format!("record:{}:{}", record.token, record.adapter), true);
+        }
+        let Ok(target) = self.target(&record) else {
+            return (format!("record:{}:no-target", record.token), true);
+        };
+        let Ok(queue) = self.queue(&record.name) else {
+            return (format!("record:{}:no-queue", record.token), true);
+        };
+        let client = WorkspaceClient {
+            client: self.client,
+            record: &record,
+            goal_objective: Mutex::new(None),
+            custom_submission: Mutex::new(None),
+            queue: Some(&queue),
+            registry: Some(&self.registry),
+            check_prompt: true,
+            expected_workspace: self.project_workspace().ok().flatten(),
+            readback: None,
+        };
+        let (signature, ready) = agent::readiness_signature(&client, &target, options);
+        (
+            format!(
+                "record:{}:{}:{signature}",
+                record.token,
+                record.pane_id.as_deref().unwrap_or_default()
+            ),
+            ready,
+        )
+    }
+
+    /// Wait, holding no lock, until the next locked probe attempt is
+    /// worth making; `false` when the readiness budget is spent.
+    ///
+    /// A locked attempt costs several Herdr subprocesses even when it
+    /// types nothing, so repeating one at poll frequency held the
+    /// lifecycle lock for nearly a whole drain on a hot host. The loop
+    /// polls a coarse readiness signature instead and retakes the locks
+    /// only when a new ready-looking signature appears, at
+    /// housekeeping cadence, or for one final attempt near the budget's
+    /// end. The signature is never trusted for typing: the locked attempt
+    /// rechecks the recipient and screen under the target lock.
+    /// `composer` is a composer-unreadable backoff the caller already
+    /// bounded; it outranks the budget exactly as it did inside the core,
+    /// because the pane was ready and only its composer wasn't.
+    fn await_next_probe(
+        &self,
+        probe: &mut ProbeLoop,
+        agent_name: &str,
+        options: &DrainOptions,
+        started: Instant,
+        budget: Duration,
+        composer: Option<Duration>,
+        blocked: Option<&str>,
+    ) -> bool {
+        if let Some(delay) = composer {
+            probe.composer_retries += 1;
+            probe.signature = None;
+            let until = Instant::now() + delay;
+            while Instant::now() < until
+                && !agent::AgentRuntime::cancelled(&agent::SystemRuntime::default())
+            {
+                std::thread::sleep(
+                    READINESS_PROBE_INTERVAL.min(until.saturating_duration_since(Instant::now())),
+                );
+            }
+            return true;
+        }
+        if probe.final_attempt {
+            return false;
+        }
+        // Lock contention isn't a pane state: another drainer may finish
+        // at any moment, and the signature won't change when it does.
+        if blocked
+            .is_some_and(|detail| agent::classify_pending(detail) == agent::PendingReason::LockWait)
+        {
+            if started.elapsed().saturating_add(READINESS_PROBE_INTERVAL) >= budget {
+                probe.final_attempt = true;
+                return true;
+            }
+            std::thread::sleep(READINESS_PROBE_INTERVAL);
+            return true;
+        }
+        let attempt_ended = Instant::now();
+        loop {
+            if agent::AgentRuntime::cancelled(&agent::SystemRuntime::default()) {
+                return true;
+            }
+            let elapsed = started.elapsed();
+            if elapsed.saturating_add(READINESS_PROBE_INTERVAL) >= budget {
+                probe.final_attempt = true;
+                return true;
+            }
+            if attempt_ended.elapsed() >= PROBE_HOUSEKEEPING_INTERVAL {
+                return true;
+            }
+            let (signature, ready) = self.readiness_gate_sample(agent_name, options);
+            // Only a ready-looking signature earns an attempt, and each
+            // one earns exactly one: a slash behind a typeable composer
+            // looks ready to the gate and isn't, while an unknown screen
+            // that redraws every poll must not retake the locks with it.
+            // A not-ready look clears the memory, so the same ready state
+            // after a real transition is attempted again.
+            if ready {
+                if probe.signature.as_deref() != Some(&signature) {
+                    probe.signature = Some(signature);
+                    return true;
+                }
+            } else {
+                probe.signature = None;
+            }
+            let until_housekeeping =
+                PROBE_HOUSEKEEPING_INTERVAL.saturating_sub(attempt_ended.elapsed());
+            let until_final = budget
+                .saturating_sub(READINESS_PROBE_INTERVAL)
+                .saturating_sub(started.elapsed());
+            std::thread::sleep(
+                READINESS_PROBE_INTERVAL
+                    .min(until_housekeeping)
+                    .min(until_final.max(Duration::from_millis(1))),
+            );
+        }
+    }
+
     /// Queue `text` for `agent_name` and type it once its pane is ready, holding no lock while
     /// it waits (#703 send-lock-free-wait). The prompt is queued, and readiness probed once,
     /// under the locks; while the pane is not ready every lock is released for
@@ -11501,6 +11680,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
         let probe = || DrainOptions {
             ready_timeout: Duration::ZERO,
+            defer_composer_backoff: true,
             deadline: Some(
                 deadline
                     .saturating_sub(started.elapsed())
@@ -11539,18 +11719,29 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             other => return other,
         };
         let identifier = pending.message_id.clone();
+        let mut probe_loop = ProbeLoop::default();
         loop {
             let queue = self.queue(agent_name)?;
-            if !agent::pending_retryable(&pending.message)
+            let composer = probe_loop.composer_delay(&pending.message, &options, started, deadline);
+            if (!agent::pending_retryable(&pending.message) && composer.is_none())
                 || agent::pending_out_of_attempts(&queue, &identifier, options.max_attempts)
             {
                 return Err(AgentError::Pending(pending));
             }
-            if budget.is_zero() {
+            if budget.is_zero() && composer.is_none() {
                 // A zero readiness timeout asks for one probe: report it as the drain did.
+                // A composer backoff still runs, as it did inside the core.
                 return Err(AgentError::Pending(pending));
             }
-            if started.elapsed() + READINESS_PROBE_INTERVAL > budget {
+            if !self.await_next_probe(
+                &mut probe_loop,
+                agent_name,
+                &options,
+                started,
+                budget,
+                composer,
+                Some(&pending.message),
+            ) {
                 pending.message = format!(
                     "{}; gave up after {:.1}s ({bound}), holding no lock while waiting for the pane",
                     pending.message,
@@ -11558,7 +11749,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 );
                 return Err(AgentError::Pending(pending));
             }
-            std::thread::sleep(READINESS_PROBE_INTERVAL);
             let attempt = {
                 let (_lock, probe_options) =
                     self.delivery_lock(agent_name, probe(), Some(&identifier), true)?;
@@ -23964,7 +24154,7 @@ its drain would also type, so it was not queued",
         Ok(json!({"name": agent_name, "pane_id": info.pane_id, "paused": record.paused}))
     }
 
-    /// Drain only the one queued prompt `identifier`, waiting inside the call for
+    /// Drain only the one queued prompt `identifier`, waiting lock-free for
     /// its pane's boundary as an urgent send does (#804). The watcher's drain
     /// retries a working Muse or Claude Code prompt this way after its probes
     /// left it pending.
@@ -23986,12 +24176,15 @@ its drain would also type, so it was not queued",
             .deadline
             .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
         let mut total: Option<QueueResult> = None;
+        let mut probe_loop = ProbeLoop::default();
         loop {
             let probe = DrainOptions {
-                // A short in-call wait for a typeable frame (#804), bounded so
-                // one hold of the lock stays short; the loop re-checks between
-                // holds and yields to a ranked waiter at each release.
-                ready_timeout: Duration::from_secs(10),
+                // No readiness wait inside the locks (#804): the gate below
+                // polls the composer class lock-free at the probe interval,
+                // which catches a typeable frame at least as finely as the
+                // old 10 s in-call wait did once its own Herdr calls counted.
+                ready_timeout: Duration::ZERO,
+                defer_composer_backoff: true,
                 deadline: Some(
                     deadline
                         .saturating_sub(started.elapsed())
@@ -24039,13 +24232,18 @@ its drain would also type, so it was not queued",
                     earlier
                 }
             };
-            let retryable = result
+            let composer = result
+                .blocked
+                .as_deref()
+                .and_then(|detail| probe_loop.composer_delay(detail, &options, started, deadline));
+            let retryable = (result
                 .blocked
                 .as_deref()
                 .is_some_and(agent::pending_retryable)
+                || composer.is_some())
                 && !result.pending.is_empty()
                 && !agent::pending_out_of_attempts(&queue, identifier, options.max_attempts);
-            if !retryable || budget.is_zero() {
+            if !retryable || (budget.is_zero() && composer.is_none()) {
                 return Ok(result);
             }
             if self.ranked_waiter(agent_name) {
@@ -24059,7 +24257,15 @@ its drain would also type, so it was not queued",
                 result.outcome = agent::QueueOutcome::Pending;
                 return Ok(result);
             }
-            if started.elapsed() + READINESS_PROBE_INTERVAL > budget {
+            if !self.await_next_probe(
+                &mut probe_loop,
+                agent_name,
+                &options,
+                started,
+                budget,
+                composer,
+                result.blocked.as_deref(),
+            ) {
                 let mut result = result;
                 result.blocked = result.blocked.map(|blocked| {
                     format!(
@@ -24071,7 +24277,6 @@ its drain would also type, so it was not queued",
                 return Ok(result);
             }
             total = Some(result);
-            std::thread::sleep(READINESS_PROBE_INTERVAL);
         }
     }
 
@@ -24170,12 +24375,14 @@ its drain would also type, so it was not queued",
             .deadline
             .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
         let mut total: Option<QueueResult> = None;
+        let mut probe_loop = ProbeLoop::default();
         loop {
             let typed = total
                 .as_ref()
                 .map_or(0, |total| total.delivered.len() + total.quarantined.len());
             let probe = DrainOptions {
                 ready_timeout: Duration::ZERO,
+                defer_composer_backoff: true,
                 deadline: Some(
                     deadline
                         .saturating_sub(started.elapsed())
@@ -24220,16 +24427,21 @@ its drain would also type, so it was not queued",
                 }
             };
             let typed = merged.delivered.len() + merged.quarantined.len();
-            let finished = !merged
+            let composer = merged
+                .blocked
+                .as_deref()
+                .and_then(|detail| probe_loop.composer_delay(detail, &options, started, deadline));
+            let finished = (!merged
                 .blocked
                 .as_deref()
                 .is_some_and(agent::pending_retryable)
+                && composer.is_none())
                 || merged.pending.is_empty()
                 || options.max_items.is_some_and(|limit| typed >= limit)
                 || merged.pending.first().is_some_and(|identifier| {
                     agent::pending_out_of_attempts(&queue, identifier, options.max_attempts)
                 });
-            if finished || budget.is_zero() {
+            if finished || (budget.is_zero() && composer.is_none()) {
                 return Ok(merged);
             }
             // #2683, ranks #2834: a ranked waiter at or above this drain's
@@ -24244,7 +24456,15 @@ its drain would also type, so it was not queued",
                 merged.outcome = agent::QueueOutcome::Pending;
                 return Ok(merged);
             }
-            if started.elapsed() + READINESS_PROBE_INTERVAL > budget {
+            if !self.await_next_probe(
+                &mut probe_loop,
+                agent_name,
+                &options,
+                started,
+                budget,
+                composer,
+                merged.blocked.as_deref(),
+            ) {
                 merged.blocked = merged.blocked.map(|blocked| {
                     format!(
                         "{blocked}; gave up after {:.1}s ({bound}), holding no lock while \
@@ -24255,7 +24475,6 @@ its drain would also type, so it was not queued",
                 return Ok(merged);
             }
             total = Some(merged);
-            std::thread::sleep(READINESS_PROBE_INTERVAL);
         }
     }
 

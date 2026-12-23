@@ -2928,7 +2928,9 @@ def test_ordinary_followups_pass_a_goal_a_working_pane_holds(
     assert block["command"] == "/goal" and block["ordinary_behind"] == 1
     assert "head_of_line_slash_held" in str(block["reason"])
     assert "finish this task" not in str(block["reason"])
-    drained = manager.drain("worker", ready_timeout=30.0)
+    # A managed drain now waits lock-free for the held goal, as the Rust
+    # edition always did, so the test gives it a short budget to give up on.
+    drained = manager.drain("worker", ready_timeout=1.0)
     assert drained.delivered == ("followup-1",)
     assert len(drained.pending) == 1
     assert drained.blocked is not None and "head_of_line_slash_held" in drained.blocked

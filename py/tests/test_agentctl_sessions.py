@@ -4086,3 +4086,58 @@ def test_harness_verbs_name_their_harness_or_mode_first(
         code, out, err = _run_cli(capsys, arguments)
         assert (code, out) == (2, ""), arguments
         assert "implemented only by the Rust edition" in err
+
+
+def test_a_drain_polls_a_working_pane_without_holding_its_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The incident shape in this edition: a working pane with a damaged
+    # frame kept a drain inside the lifecycle lock for its whole budget.
+    # The drain now polls lock-free, so a competitor takes both locks,
+    # several polls pass with no locked attempt (an expired item only
+    # housekeeping removes stays put), and the prompt types once on idle.
+    import threading
+    import time
+
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    sessions.start_session("worker", cwd=str(tmp_path))
+    sessions.queue_only("worker", "type me once", message_id="once-1")
+    monkeypatch.setattr(fake, "read", lambda *_a, **_k: "damaged frame, no composer")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    queue = Path(sessions._queue("worker"))
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            outcome["result"] = sessions.drain("worker", ready_timeout=60.0)
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 20
+    while "delivery_error" not in json.loads(
+            (queue / "inbox" / "once-1.json").read_text()):
+        assert time.monotonic() < deadline, outcome
+        time.sleep(0.01)
+    document = json.loads((queue / "inbox" / "once-1.json").read_text())
+    expired = dict(document, id="expired-1", queued_at=1.0)
+    expired.pop("delivery_error", None)
+    (queue / "inbox" / "expired-1.json").write_text(json.dumps(expired))
+    polls = fake.pane_info_calls
+    # The competitor: lifecycle through the manager's own lock, delivery
+    # by a nonblocking flock that would refuse a held lock.
+    with sessions._lock("worker"):
+        with open(queue / ".delivery.lock", "a+") as delivery:
+            fcntl.flock(delivery, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            while fake.pane_info_calls < polls + 4:
+                assert time.monotonic() < deadline, outcome
+                time.sleep(0.01)
+            assert (queue / "inbox" / "expired-1.json").exists()
+            assert fake.submitted == []
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="idle")
+    thread.join(timeout=20)
+    assert not thread.is_alive(), outcome
+    assert "error" not in outcome, outcome
+    assert fake.submitted == ["type me once"]
+    assert not (queue / "inbox" / "expired-1.json").exists()

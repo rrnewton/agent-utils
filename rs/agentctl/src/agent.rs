@@ -1062,6 +1062,12 @@ pub struct DrainOptions {
     /// that reason written down. A raw slash command is stamped
     /// `raw` whatever this says.
     pub send_kind: SendKind,
+    /// A managed probe loop owns the composer-unreadable backoff, so one
+    /// locked attempt returns that refusal instead of sleeping through it
+    /// under the lifecycle, delivery, target, and claim locks. The loop
+    /// applies [`COMPOSER_RETRY_DELAYS`] with the same attempt and deadline
+    /// bounds this drain would have used.
+    pub(crate) defer_composer_backoff: bool,
 }
 
 impl DrainOptions {
@@ -1091,6 +1097,7 @@ impl DrainOptions {
             pacing_policy: agent_queue::pacing::Policy::default(),
             pacing_recipient_idle: false,
             send_kind: kind,
+            defer_composer_backoff: false,
         }
     }
 
@@ -3367,7 +3374,18 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // recovery had just quarantined leaves that list too, because it isn't retained
     // in failed/ any more (#1434).
     let mut reclassified = Vec::new();
-    if let Ok(info) = resolve_target(client, target) {
+    // Resolving a Muse pane costs several Herdr subprocesses, and most
+    // probes need neither result: pacing is off outside the watcher, and a
+    // queue with no possibly-submitted filing has nothing to reclassify.
+    // Reading the failed lane under the delivery lock decides that exactly,
+    // so skipping the resolve cannot skip a reclassification.
+    let needs_prelude = options.pace_messages || has_possibly_submitted(&directories);
+    let prelude = if needs_prelude {
+        resolve_target(client, target).ok()
+    } else {
+        None
+    };
+    if let Some(info) = prelude {
         // Tier0's idle gate rests on the pane this drain resolved,
         // not the watcher's earlier observation (#3131).
         options.pacing_recipient_idle = matches!(info.status.as_str(), "idle" | "done");
@@ -3831,7 +3849,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     // never files for busyness.
                     let screen_hash = locked_pane_id
                         .as_deref()
-                        .and_then(|pane| settled_screen_hash(client, pane));
+                        .and_then(|pane| settled_screen_hash(client, pane, &detail));
                     if note_blocked(&mut document, &detail, screen_hash.as_deref()) {
                         let pane = locked_pane_id.clone().unwrap_or_default();
                         file_blocked(&directories, &path, document, &detail, &pane, attempts)?;
@@ -4114,7 +4132,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                              -> AgentResult<Vec<(String, PathBuf)>> {
                                 let _ = delivered;
                                 let mut filed = Vec::new();
-                                let screen_hash = settled_screen_hash(client, &info.pane_id);
+                                let screen_hash =
+                                    settled_screen_hash(client, &info.pane_id, detail);
                                 for (index, (member, inflight)) in active.iter().enumerate() {
                                     let document = &mut documents[index];
                                     // A member retired while the batch typed is
@@ -4885,7 +4904,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     // failed, so its followers proceed in this drain (#2874); a stranded
                     // or lost paste keeps its own accounting and is never counted here.
                     if !stranded && !paste_lost {
-                        let screen_hash = settled_screen_hash(client, &info.pane_id);
+                        let screen_hash = settled_screen_hash(client, &info.pane_id, &detail);
                         if note_blocked(&mut document, &detail, screen_hash.as_deref()) {
                             file_blocked(
                                 &directories,
@@ -4925,7 +4944,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     // still delivers exactly once. Anything else, a cancelled
                     // runtime, an elapsed deadline, or the attempt budget
                     // keeps the prompt pending as before.
-                    if crate::submission::is_composer_unreadable(&detail)
+                    if !options.defer_composer_backoff
+                        && crate::submission::is_composer_unreadable(&detail)
                         && unreadable_retries < COMPOSER_RETRY_DELAYS.len()
                         && u64::try_from(unreadable_retries + 1).unwrap_or(u64::MAX)
                             < options.max_attempts
@@ -7385,6 +7405,114 @@ fn refuse_typing_into_blocked_screen<A: AgentApi + ?Sized>(
     Ok(())
 }
 
+/// Whether the failed lane holds a filing reclassification could rescue,
+/// judged by the same field `reclassify_unproven_with` filters on.
+fn has_possibly_submitted(directories: &QueueDirectories) -> bool {
+    agent_queue::queue::json_paths(&directories.failed).is_ok_and(|paths| {
+        paths.iter().any(|path| {
+            load_message(path).is_ok_and(|document| {
+                document.get("possibly_submitted") == Some(&Value::Bool(true))
+            })
+        })
+    })
+}
+
+/// Whether `detail` names a composer-unreadable refusal, alone or wrapped
+/// in a send's pending sentence.
+pub(crate) fn composer_unreadable_detail(detail: &str) -> bool {
+    detail.contains(&format!("{}:", crate::submission::COMPOSER_UNREADABLE_KIND))
+}
+
+/// One lock-free look at a pane for a managed probe loop: a coarse
+/// signature of what readiness depends on, plus whether it looks ready
+/// enough that a locked attempt is worth making now.
+///
+/// This is only a gate. It types nothing, recovers no draft, and proves
+/// nothing about the recipient; the locked attempt re-resolves the pane and
+/// re-reads its screen under the target lock before claiming anything
+/// (#2683). A working pane's signature carries its composer class rather
+/// than its screen text, because a running turn redraws constantly while
+/// its typeability rarely changes. Staged and unknown panes carry a screen
+/// hash instead, since a draft edit is exactly the change that matters and
+/// those screens are otherwise still. Errors are signatures too, so a
+/// pane that comes back is noticed without probing it under the locks at
+/// poll frequency while it's gone.
+pub(crate) fn readiness_signature<A: AgentApi + ?Sized>(
+    client: &A,
+    target: &Target,
+    options: &DrainOptions,
+) -> (String, bool) {
+    let info = match resolve_target(client, target) {
+        Ok(info) => info,
+        Err(error) => return (format!("error:{error}"), false),
+    };
+    let runtime = SystemRuntime::default();
+    let screen = || {
+        client
+            .read_with_runtime(&info.pane_id, "visible", Some(200), &runtime)
+            .map_err(|error| error.to_string())
+    };
+    match info.status.as_str() {
+        "idle" | "done" => {
+            let blocked = screen()
+                .map(|screen| screen_blocks_typing(info.agent.as_deref(), &screen))
+                .unwrap_or(true);
+            (format!("{}:blocked={blocked}", info.status), true)
+        }
+        "working" if options.idle_only => ("working:idle-only".to_owned(), false),
+        "working" => {
+            let screen = match screen() {
+                Ok(screen) => screen,
+                Err(error) => return (format!("working:read-error:{error}"), false),
+            };
+            if screen_blocks_typing(info.agent.as_deref(), &screen) {
+                // A decision screen ends the wait in the locked attempt
+                // rather than at housekeeping cadence.
+                return ("working:decision".to_owned(), true);
+            }
+            let Some(adapter) = crate::harness_tui::followup_tui(info.agent.as_deref()) else {
+                return ("working:unsupported".to_owned(), false);
+            };
+            let state = adapter.classify(&screen).state;
+            let typeable = matches!(
+                state,
+                crate::harness_tui::State::Working | crate::harness_tui::State::IdleComposer
+            ) || options.deliver_while_working;
+            (format!("working:{state:?}"), typeable)
+        }
+        "unknown" if info.agent.as_deref() == Some("codex") => {
+            let ready = client
+                .codex_idle_ready_with_runtime(&info, &runtime)
+                .unwrap_or(false);
+            if ready {
+                return ("unknown:codex-idle".to_owned(), true);
+            }
+            match screen() {
+                Ok(screen) => (
+                    format!("unknown:{:x}", Sha256::digest(screen.as_bytes())),
+                    false,
+                ),
+                Err(error) => (format!("unknown:read-error:{error}"), false),
+            }
+        }
+        "blocked" => match screen() {
+            Ok(screen) => (
+                format!("blocked:{:x}", Sha256::digest(screen.as_bytes())),
+                true,
+            ),
+            Err(error) => (format!("blocked:read-error:{error}"), true),
+        },
+        "staged" | "unknown" => match screen() {
+            Ok(screen) => (
+                format!("{}:{:x}", info.status, Sha256::digest(screen.as_bytes())),
+                false,
+            ),
+            Err(error) => (format!("{}:read-error:{error}", info.status), false),
+        },
+        _ => (info.status.clone(), false),
+    }
+}
+
 fn wait_ready<A: AgentApi + ?Sized>(
     client: &A,
     target: &Target,
@@ -7653,6 +7781,13 @@ impl From<AgentError> for Undelivered {
 /// bound is hit or the draft is not ours to flush: the drain stops and
 /// reports it instead of typing over text. Where the composer cannot be
 /// read, the gap alone paces.
+///
+/// This wait deliberately stays inside the drain's locks. It runs only
+/// between confirmed deliveries of one drain to a pane that was ready,
+/// it's bounded by [`BURST_ACCEPT_BOUND`], and releasing the pane here
+/// would let another drainer type into the composer this drain is pacing
+/// against, which is the interleaving the pace exists to prevent. A pane
+/// that never became ready never reaches it.
 fn pace_burst<A: AgentApi + ?Sized>(
     client: &A,
     pane_id: &str,
@@ -8355,7 +8490,17 @@ pub(crate) fn classify_blocked(detail: &str) -> BlockedReason {
 /// hash when the screen was read, `Some("pane-missing")` when Herdr positively reports
 /// the pane gone (a gone pane's screen is settled by definition), `None` when the screen
 /// could not be read, which settles nothing.
-fn settled_screen_hash<A: AgentApi + ?Sized>(client: &A, pane: &str) -> Option<String> {
+fn settled_screen_hash<A: AgentApi + ?Sized>(
+    client: &A,
+    pane: &str,
+    detail: &str,
+) -> Option<String> {
+    // Only a permanent block counts settled passes; `note_blocked`
+    // discards the hash for every other class, so reading the screen for a
+    // busy pane would be a Herdr call under the locks for nothing.
+    if !classify_blocked(detail).permanent() {
+        return None;
+    }
     match client.read_visible_screen(pane) {
         Ok(screen) => Some(format!("{:x}", Sha256::digest(screen.as_bytes()))),
         Err(error) => {

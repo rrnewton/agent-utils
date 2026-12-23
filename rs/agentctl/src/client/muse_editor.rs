@@ -133,7 +133,8 @@ pub(crate) fn is_muse_hint_text(text: &str) -> bool {
 /// The pane width a Muse frame shows: the char count of its last rule, or
 /// `None` when the screen holds no ruled frame.
 pub(crate) fn muse_divider_width(screen: &str) -> Option<usize> {
-    splitlines(screen)
+    let (screen, _) = muse_frame(screen);
+    splitlines(&screen)
         .into_iter()
         .rfind(|line| is_divider(line))
         .map(|line| strip(line).chars().count())
@@ -324,6 +325,12 @@ pub(crate) fn muse_ansi_composer_is_empty(screen: &str) -> Option<bool> {
         .collect::<Vec<_>>()
         .join("\n");
     muse_composer_regions(&plain, false)?;
+    // A settings notice the frame repair set aside is default-intensity
+    // text where the editor stands, so styling cannot judge it: the
+    // caller falls back to the repaired text frame.
+    if muse_frame(&plain).1 {
+        return None;
+    }
     let plain_lines = splitlines(&plain);
     let dividers: Vec<usize> = plain_lines
         .iter()
@@ -586,7 +593,8 @@ pub(crate) struct MuseFooter {
 /// returned as shown, so callers that need exact proof can refuse it by name.
 pub(crate) fn muse_verified_process_footer(screen: &str) -> Option<MuseFooter> {
     muse_composer_regions(screen, false)?;
-    let lines = splitlines(screen);
+    let (screen, _) = muse_frame(screen);
+    let lines = splitlines(&screen);
     let bottom = lines.iter().rposition(|line| is_divider(line))?;
     let mut footers = lines[bottom + 1..]
         .iter()
@@ -658,9 +666,95 @@ fn muse_footer_modes(lines: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Muse can print this settings notice to the terminal outside its own
+/// drawing, at the cursor in an empty editor. The notice then stands where
+/// the editor text would be and wraps over the bottom rule, so the frame
+/// holds one recognisable rule and reads as no composer at all (#3412
+/// agentctl-muse-settings-notice).
+const MUSE_SETTINGS_NOTICE_SUFFIX: &str = ": Permission denied (os error 13); continuing \
+    with optional network features and plugins disabled; settings changes will not be saved";
+
+/// The prompt marker and whether an exact settings notice reaches a rule
+/// tail. Only the notice Muse prints when it cannot read its settings file
+/// counts: its fixed wording, a settings path with no whitespace, and
+/// nothing after it but the part of the bottom rule the notice did not
+/// reach. Any other text in the editor is a draft and fails closed.
+fn muse_settings_notice(text: &str) -> Option<(&'static str, bool)> {
+    let text = text.trim_end_matches(is_space);
+    let core = text.trim_end_matches(['─', '━', '═']);
+    let rules = core.len() != text.len();
+    let text = core.strip_suffix(MUSE_SETTINGS_NOTICE_SUFFIX)?;
+    for marker in PROMPT_MARKERS {
+        let Some(path) = text.strip_prefix(&format!("{marker} tbh: cannot read ")) else {
+            continue;
+        };
+        return (path.len() > "/muse/settings.json".len()
+            && path.ends_with("/muse/settings.json")
+            && !path.chars().any(is_space))
+        .then_some((marker, rules));
+    }
+    None
+}
+
+/// `screen` with a live editor's exact settings notice set aside, and
+/// whether one was. The notice is repaired only where the live frame
+/// proves it: the top rule directly above it, one status footer below it,
+/// and no other rule in between except a bottom rule the notice never
+/// reached. A visible read keeps the wrapped rows apart while an unwrapped
+/// read joins them, so up to three rows may hold the one notice. A quoted
+/// capture above a real editor keeps that editor below it, so it never
+/// qualifies. The repaired editor is empty and a rule the notice wrapped
+/// over is drawn again at the top rule's width; a progress row above still
+/// says a turn is running, exactly as it does on an undamaged frame.
+fn muse_frame(screen: &str) -> (String, bool) {
+    let lines = splitlines(screen);
+    for index in 1..lines.len() {
+        if !is_divider(lines[index - 1])
+            || !PROMPT_MARKERS
+                .iter()
+                .any(|marker| lines[index].starts_with(&format!("{marker} tbh: cannot read ")))
+        {
+            continue;
+        }
+        for span in 1..=3 {
+            if index + span > lines.len() {
+                break;
+            }
+            let joined: String = lines[index..index + span]
+                .iter()
+                .map(|line| line.trim_end_matches(is_space))
+                .collect();
+            let Some((marker, rules)) = muse_settings_notice(&joined) else {
+                continue;
+            };
+            let after = &lines[index + span..];
+            let intact = after.first().is_some_and(|line| is_divider(line));
+            if intact && rules {
+                continue;
+            }
+            let footer = if intact { &after[1..] } else { after };
+            if footer.iter().any(|line| is_divider(line)) || muse_footer_modes(footer).len() != 1 {
+                continue;
+            }
+            let mut repaired: Vec<String> = lines[..index]
+                .iter()
+                .map(|line| (*line).to_owned())
+                .collect();
+            repaired.push(marker.to_owned());
+            if !intact {
+                repaired.push("─".repeat(strip(lines[index - 1]).chars().count()));
+            }
+            repaired.extend(after.iter().map(|line| (*line).to_owned()));
+            return (repaired.join("\n"), true);
+        }
+    }
+    (screen.to_owned(), false)
+}
+
 /// Split transcript/composer using Muse's ruled editor and status footer.
 fn muse_composer_regions(screen: &str, require_header: bool) -> Option<(String, String)> {
-    let lines = splitlines(screen);
+    let (screen, _) = muse_frame(screen);
+    let lines = splitlines(&screen);
     let dividers = lines
         .iter()
         .enumerate()
@@ -768,7 +862,8 @@ pub(crate) fn muse_auto_review_idle_composer(screen: &str) -> bool {
     if !muse_editor_idle_w(&transcript, &composer, muse_divider_width(screen)) {
         return false;
     }
-    let lines = splitlines(screen);
+    let (screen, _) = muse_frame(screen);
+    let lines = splitlines(&screen);
     let Some(bottom) = lines.iter().rposition(|line| is_divider(line)) else {
         return false;
     };
@@ -816,7 +911,8 @@ pub(crate) fn muse_verified_process_goal_paused(screen: &str) -> bool {
     if muse_composer_regions(screen, false).is_none() {
         return false;
     }
-    let lines = splitlines(screen);
+    let (screen, _) = muse_frame(screen);
+    let lines = splitlines(&screen);
     let Some(bottom) = lines.iter().rposition(|line| is_divider(line)) else {
         return false;
     };
@@ -2639,5 +2735,81 @@ mod tests {
         ] {
             assert!(!is_divider(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn settings_notice_over_the_bottom_rule_is_an_idle_editor() {
+        // Muse printed the notice at the cursor of an empty 152-column
+        // editor, so it wrapped over the bottom rule and the unwrapped
+        // read joined the two rows into one 304-character line. The frame
+        // held one rule, read as no composer, and the pane stayed working
+        // while its queue waited, whatever the terminal host reported.
+        let notice = "tbh: cannot read /home/user/.config/muse/settings.json: \
+                      Permission denied (os error 13); continuing with optional \
+                      network features and plugins disabled; settings changes \
+                      will not be saved";
+        let footer = "  model · xhigh · /work/project · Launch overrides";
+        let top = format!("── ctrl+o to expand {}", "─".repeat(132));
+        let joined = format!("❯ {notice}{}", "─".repeat(115));
+        assert_eq!(top.chars().count(), 152);
+        assert_eq!(joined.chars().count(), 304);
+        let idle = format!("◆ prior answer\n\n{top}\n{joined}\n{footer}\n");
+        assert_eq!(muse_verified_pane_status("done", &idle), "idle");
+        assert_eq!(muse_verified_pane_status("working", &idle), "idle");
+        assert!(muse_screen_has_composer(&idle));
+        assert_eq!(
+            muse_verified_process_editor_rows(&idle).as_deref(),
+            Some("❯")
+        );
+        assert_eq!(
+            muse_verified_process_footer(&idle).map(|footer| footer.model),
+            Some("model".to_owned())
+        );
+        // A visible read keeps the wrapped rows apart instead of joining
+        // them, styled or not: styling cannot judge default-intensity
+        // notice text, so the ANSI proof hands the frame back to the text.
+        let split: String = joined.chars().take(152).collect();
+        let rest: String = joined.chars().skip(152).collect();
+        let visible = idle.replace(&joined, &format!("{split}\n{rest}"));
+        assert_eq!(muse_verified_pane_status("done", &visible), "idle");
+        let ansi = format!("\u{1b}[0m{visible}");
+        assert_eq!(muse_ansi_composer_is_empty(&ansi), None);
+        // A pane wide enough for the notice keeps its bottom rule intact,
+        // and the notice still is not a draft, styled or not.
+        let wide = format!(
+            "◆ prior answer\n{0}\n❯ {notice}\n{0}\n{footer}\n",
+            "─".repeat(220)
+        );
+        assert_eq!(muse_verified_pane_status("done", &wide), "idle");
+        assert_eq!(
+            muse_ansi_composer_is_empty(&format!("\u{1b}[0m{wide}")),
+            None
+        );
+        // A progress row above the same damaged frame is a running turn.
+        let working = idle.replace(
+            "◆ prior answer",
+            "◈ Double checking (1m 5s · esc to interrupt)",
+        );
+        assert_eq!(muse_verified_pane_status("done", &working), "working");
+        // A draft in front of the notice, other wording, another file,
+        // text after the notice, no footer authority, and the notice
+        // quoted above a real draft all fail closed.
+        for bad in [
+            idle.replace("❯ tbh:", "❯ please review tbh:"),
+            idle.replace(
+                "Permission denied (os error 13)",
+                "No such file (os error 2)",
+            ),
+            idle.replace("/muse/settings.json", "/muse/other.json"),
+            idle.replace("will not be saved", "will not be saved today"),
+            idle.replace(footer, "  not a footer"),
+            idle.replace(footer, &format!("{footer}\n{footer}")),
+            format!("{idle}{0}\n❯ owner draft\n{0}\n{footer}\n", "─".repeat(152)),
+        ] {
+            assert_ne!(muse_verified_pane_status("done", &bad), "idle", "{bad}");
+        }
+        // The quoted capture leaves the real draft staged, never idle.
+        let quoted = format!("{idle}{0}\n❯ owner draft\n{0}\n{footer}\n", "─".repeat(152));
+        assert_eq!(muse_verified_pane_status("done", &quoted), "staged");
     }
 }
