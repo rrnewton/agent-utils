@@ -436,6 +436,16 @@ class Walk:
             route.fallback()
         self.held.clear()
 
+    def refuse(self) -> int:
+        """Refuse every around read held at the page, as a server answering an error would, and let
+        later reads through again. Returns how many were refused."""
+        self.holding = False
+        refused = len(self.held)
+        for route in self.held:
+            route.fulfill(status=500, content_type="application/json", body="{}")
+        self.held.clear()
+        return refused
+
     def landed(self) -> None:
         """Every timeline request sent has finished, and the list has settled after them."""
         pump(self.page, lambda: self.finished >= len(self.sent), f"{self.tag}: a timeline read never finished")
@@ -703,23 +713,46 @@ class Walk:
                      f"access log {len(served)} lines, all 200 ({', '.join(f'{k}={v}' for k, v in fields)}), none added by scrolling")
         self.shot("4-link-counted")
         # 4b. `#2867`: the counted seams stand in their blanks, and a tap in the blank fills without
-        # moving the row being read. Scroll the first seam to the band's middle, let any fill the
-        # scroll started land, then tap the blank's centre under the per-frame probe.
+        # moving the row being read. Scroll the first seam to the band's middle, then tap the blank's
+        # centre under the per-frame probe. The scroll's own fill must not land first, and which way
+        # it would have moved the seam is sub-pixel luck: the page fills from the side the reader
+        # stands on (`sideTowardReader` compares the seam's top with the band's middle), so a seam
+        # scrolled exactly to that middle fills from its newer side or its older one according to
+        # how the scroll position rounded. A newer fill lands below the seam and leaves it standing
+        # where it was, but an older one puts a whole page between the reader and the seam, which
+        # pushes it screens below the band and leaves nothing on screen to tap. So this leg holds
+        # the scroll's fill at the page and refuses it, the way islands_browser.py leg 1a reaches a
+        # tappable seam: the seam falls back to "tap to load", scrolling does not retry a failed
+        # fill, and the tap is the only thing that can fill it. Releasing the held read instead
+        # would not do — the click would meet a fill already out and ask nothing, so the leg would
+        # pass with no click handler at all.
         link_median = self.check_blanks("link")
         seam_box = page.evaluate(SEAM_BLANKS_JS)["seams"][0]
+        wanted_key = str(seam_box["key"])
         area_top = page.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
         band = page.evaluate("() => document.getElementById('scroll-area').clientHeight")
+        self.holding = True
         page.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - float(area_top)) - float(band) / 2)
+        pump(page, lambda: bool(self.held), f"{tag}: link: reaching the seam asked no fill to refuse")
+        refused_fills = self.refuse()
+        browser_waits.wait_until(
+            page,
+            f"""() => {{ const s = document.querySelector('#discord-log > li[data-island-gap="{wanted_key}"]');
+              return !!s && s.getAttribute('aria-busy') !== 'true' && /tap to load$/.test((s.textContent || '').trim()); }}""",
+            f"{tag}: link: the refused seam never fell back to tap to load: {self.seams()}")
         quiet(page)
         self.landed()
         seam_box = page.evaluate(SEAM_BLANKS_JS)["seams"][0]
+        check(str(seam_box["key"]) == wanted_key,
+              f"{tag}: link: the seam standing is {seam_box['key']}, not the refused {wanted_key}")
         before_count = str(seam_box["count"])
         seam_key = str(seam_box["key"])
         cx = float(seam_box["left"]) + float(seam_box["width"]) / 2
         cy = float(seam_box["top"]) + float(seam_box["height"]) / 2
         check(page.evaluate(SEAM_TAP_JS, [cx, float(seam_box["top"]) + 3]),
-              f"{tag}: link: a tap 3 px into the blank does not land on the seam's button")
-        check(page.evaluate(SEAM_TAP_JS, [cx, cy]), f"{tag}: link: a tap at the blank's centre does not land on the seam's button")
+              f"{tag}: link: a tap 3 px into the blank does not land on the seam's button: {seam_box}")
+        check(page.evaluate(SEAM_TAP_JS, [cx, cy]),
+              f"{tag}: link: a tap at the blank's centre does not land on the seam's button: {seam_box}")
         reading = page.evaluate(READING_JS)
         check(reading is not None, f"{tag}: link: no row on screen to hold through the tap fill")
         page.evaluate(ARM_JS, reading["id"])
@@ -739,6 +772,7 @@ class Walk:
         check(round(net_tap) == 0, f"{tag}: link: the tap fill left the row being read {net_tap:.2f} px from where it stood (net move is not 0)")
         self.check_blanks("link tap fill")
         notes.append(f"link blank: seams at one medium message ({link_median:.0f} px) as dashed boxes, the box its button; "
+                     f"the scroll's fill refused ({refused_fills} read(s)), so the seam stood saying tap to load, and "
                      f"a centre tap filled seam {seam_key} from {before_count} with the read row moving at most "
                      f"{worst_tap:.2f} px a frame and {net_tap:.2f} px net")
         self.shot("4b-link-tap")
