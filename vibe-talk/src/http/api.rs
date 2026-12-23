@@ -1859,7 +1859,8 @@ async fn noise_rules_view(state: &AppState) -> Option<crate::contract::NoiseRule
 #[derive(Debug, Deserialize)]
 pub struct NoiseRulesRequest {
     /// Every rule, in order. The whole list: what is not here is removed. Validated by
-    /// [`crate::noise::validate_rules`]; empty is allowed and turns the feature off.
+    /// [`crate::noise::validate_rules`]; empty is allowed and turns the owner's rules off, leaving the
+    /// built-in bridge warnings in force (`#3401 bridge-warnings-auto-read`).
     pub rules: Vec<String>,
 }
 

@@ -11904,7 +11904,12 @@ fn apply_thread_fact(
                 .filter(|reply| {
                     !marks.contains(reply.id.as_str())
                         && !reply.content.trim().is_empty()
-                        && !noise.is_noise_parts(&reply.id, &reply.content)
+                        && !noise.is_noise_parts(
+                            &reply.id,
+                            &reply.author_id,
+                            reply.author_is_bot,
+                            &reply.content,
+                        )
                 })
                 .count() as u64,
         );
@@ -12530,6 +12535,7 @@ mod tests {
                 id: crate::model::MessageId(format!("r{i}")),
                 author: format!("author-{}", i % 10),
                 author_id: crate::model::UserId(format!("U-{}", i % 10)),
+                author_is_bot: false,
                 created_ms: 1_790_812_800_000 + i * 1000,
                 content: if i == 120 {
                     "latest words here".to_owned()
@@ -12599,6 +12605,7 @@ mod tests {
                     id: crate::model::MessageId("r1".to_owned()),
                     author: "ada".to_owned(),
                     author_id: crate::model::UserId("U-ada".to_owned()),
+                    author_is_bot: false,
                     created_ms: 1_790_812_800_000,
                     content: "first".to_owned(),
                 },
@@ -12606,6 +12613,7 @@ mod tests {
                     id: crate::model::MessageId("r2".to_owned()),
                     author: "grace".to_owned(),
                     author_id: crate::model::UserId("U-grace".to_owned()),
+                    author_is_bot: false,
                     created_ms: 1_790_812_900_000,
                     content: "latest reply words".to_owned(),
                 },
@@ -12630,6 +12638,56 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_warning_among_held_replies_is_not_unread_and_a_reply_under_one_is() {
+        // `#3401 bridge-warnings-auto-read`: this is the one counting path that used to drop the
+        // author, so it gets its own case. The card judges a held reply on the evidence the
+        // thread itself uses, which is why the same warning quoted by a person still counts.
+        let warning = "[agentctl chat bridge] WARNING: _coordinator wrote a reply to your \
+                       message (reply ID 001) 7 min ago, but the bridge did not capture it, \
+                       so it was not posted. coordinator has been asked to send it again._";
+        let reply = |id: &str, author: &str, bot: bool, at: i64, content: &str| {
+            crate::cache::ThreadFactReply {
+                id: crate::model::MessageId(id.to_owned()),
+                author: author.to_owned(),
+                author_id: crate::model::UserId(format!("U-{author}")),
+                author_is_bot: bot,
+                created_ms: at,
+                content: content.to_owned(),
+            }
+        };
+        let mut summary = summary("t", "2026-10-01T00:00:00Z", 3);
+        let fact = crate::cache::ThreadFact {
+            thread_id: "t".to_owned(),
+            replies: vec![
+                reply("r1", "bridge", true, 1_790_812_800_000, warning),
+                reply("r2", "ada", false, 1_790_812_900_000, warning),
+                reply(
+                    "r3",
+                    "bridge",
+                    true,
+                    1_790_813_000_000,
+                    "[coordinator] [agentctl chat bridge] WARNING: missed when printed, \
+                     posted from the transcript 3 min later\nthe gate is green",
+                ),
+            ],
+        };
+        let noise =
+            crate::noise::NoiseFilter::new::<&str>(&[], &[]).with_bridge_accounts(&["U-bridge"]);
+        apply_thread_fact(
+            &mut summary,
+            &fact,
+            Some(&std::collections::HashSet::new()),
+            &noise,
+        );
+        assert_eq!(
+            summary.unread_count,
+            Some(2),
+            "the quotation and the real reply count; the bridge's warning doesn't"
+        );
+        assert!(summary.unread_exact);
+    }
+
+    #[test]
     fn thread_facts_are_a_floor_when_not_every_reply_is_held() {
         // Held 2 of an exact 5: the count is real but not whole, so it is not exact.
         let mut summary = summary("t", "2026-10-01T00:00:00Z", 5);
@@ -12639,6 +12697,7 @@ mod tests {
                 id: crate::model::MessageId("r1".to_owned()),
                 author: "ada".to_owned(),
                 author_id: crate::model::UserId("U-ada".to_owned()),
+                author_is_bot: false,
                 created_ms: 1_790_812_800_000,
                 content: "hi".to_owned(),
             }],
