@@ -1589,6 +1589,16 @@ def _validate() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    # Every graph these tests run is fake, so no run here may record a real
+    # one (#3367). A passing ``validate.main(["--all"])`` otherwise writes a
+    # fresh local-pass marker for the real checkout's tree -- under
+    # $AGENT_UTILS_LOCAL_PREFLIGHT_DIR when a farm sets it, and into the host's
+    # own local-validate-passes when nothing does -- which admits a later full
+    # gate for a tree that never passed anything. record_local_validate guards
+    # itself against an outer validate, but not against a solo pytest, and
+    # record_local_validate_pass has no guard at all.
+    module.record_local_validate_pass = lambda *_a, **_k: None  # type: ignore[attr-defined]
+    module.record_local_validate = lambda *_a, **_k: None  # type: ignore[attr-defined]
     return module
 
 
@@ -1860,6 +1870,25 @@ def test_validate_says_partial_when_a_passing_cross_node_skipped_checks(
         assert out.rstrip().endswith("validate: OK")
         assert "PARTIAL" not in out
     assert "::warning" not in out
+
+
+def test_a_fake_graph_pass_records_no_local_validate_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#3367: this step ran beside the gate-admission tests on a farm and
+    wrote the tip a fresh local-pass marker, so their refusal cases admitted.
+    The ambient directory a farm exports must stay empty however ``main``
+    ends, because the graph behind it never ran."""
+
+    passes = tmp_path / "local-preflight"
+    ledger = tmp_path / "local-validate.jsonl"
+    monkeypatch.setenv("AGENT_UTILS_LOCAL_PREFLIGHT_DIR", str(passes))
+    monkeypatch.setenv("AGENT_UTILS_LOCAL_VALIDATE_LEDGER", str(ledger))
+    validate, _seen = _validate_with_one_cross_node(monkeypatch, skips=0)
+
+    assert validate.main(["--all"]) == 0
+    assert not passes.exists()
+    assert not ledger.exists()
 
 
 def test_validate_cannot_confirm_a_selected_cross_node_that_left_no_record(

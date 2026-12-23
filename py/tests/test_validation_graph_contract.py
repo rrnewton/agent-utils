@@ -798,6 +798,54 @@ def test_python_source_selection_reaches_cross_package_cli_surface() -> None:
     assert "python.repository-infrastructure.test" not in selected
 
 
+def test_every_check_script_selects_the_cli_surface_guard() -> None:
+    """#3367 check-cli-help: a glob isn't a guard unless the selector plans it.
+
+    ``test_cli_surface.py`` runs ``--help`` on every ``scripts/check_*.py``,
+    but the four schema checkers had an exact empty prefix rule and no
+    component owner, so a change to one of them alone planned hygiene and
+    nothing else, and dropping its mutually exclusive group would have
+    stayed green. This composes the plan the way ``main`` does -- groups and
+    components, the labelled steps, then ``fragment_steps`` and
+    ``path_steps``, minus the disabled steps, and finally the
+    gate-exclusive partition -- because the label-only helper can't see
+    what a real plan adds or drops. The partition matters as much as the
+    rest: it drops every ``gate-exclusive`` step unless the caller opts
+    into the differentials, so labelling the guard for isolation would
+    disable it by default, and stopping before the partition would call
+    that green. The cross forcing in ``main`` only ever adds steps and
+    runs before the partition, so it can't rescue a missing guard here;
+    with the differentials off, ``keep_all`` can't change the answer
+    either, so this doesn't need the trigger logic.
+    """
+    validate = _validate_module()
+    scripts = sorted((REPO_ROOT / "scripts").glob("check_*.py"))
+    assert scripts
+    # Many checks share a selection, and each graph load starts dagrun.
+    plans: dict[tuple[frozenset[str], frozenset[str]],
+                tuple[dict[str, dict[str, object]], set[str]]] = {}
+    for script in scripts:
+        path = f"scripts/{script.name}"
+        groups, _because, components, _component_because = selection_for([path])
+        key = (groups, components)
+        if key not in plans:
+            plans[key] = validate.selected_graph(
+                groups, components, all_contract=groups == ALL_GROUPS)
+        steps, chosen = plans[key]
+        chosen = set(chosen)
+        if groups != ALL_GROUPS:
+            chosen = validate.fragment_steps(steps, [path], chosen)
+            chosen = validate.path_steps(steps, [path], chosen)
+        chosen, _dropped = validate.drop_disabled_optin(steps, chosen)
+        # The phase is explicit because the function otherwise reads the
+        # ambient cross-phase environment, which shouldn't flip a test.
+        main_phase, exclusive_phase = validate.partition_gate_exclusive(
+            steps, chosen, components=components, exclusive_phase=True)
+        assert "python.repository-infrastructure.cli-surface" in (
+            set(main_phase) | set(exclusive_phase)), (
+            path, sorted(groups), sorted(components))
+
+
 def test_tick_hub_python_tests_run_for_both_editions() -> None:
     """#2943 tick-hub-python-suite-in-dag: archived is not ungated.
 

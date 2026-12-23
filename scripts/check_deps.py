@@ -10,12 +10,24 @@ where a third-party dependency is imported at module scope and takes down `--hel
 
 It is intentionally stdlib-only so it runs in the SAME bare runtime environment where the tools are
 invoked (no mypy/pytest/PyYAML needed). ``make check-deps`` runs it; ``./setup py`` runs it too.
+It takes no arguments: the entrypoints and the invocations (``--help``,
+``--version`` and no arguments) are the tables below, so anything on the
+command line is a mistake rather than a narrower check nobody implemented
+(#3367 check-cli-help).
+
+Usage:
+    python3 scripts/check_deps.py
+
+Exit codes: 0 every invocation started cleanly, 1 one crashed, dumped a
+traceback or leaked a ``ModuleNotFoundError``, 2 a bad command line.
 """
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 # Modules behind every Python console command, including companion commands from a distribution.
@@ -71,7 +83,10 @@ def _check_one(py_dir: Path, module: str, args: list[str]) -> str | None:
     return None
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
+    argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    ).parse_args(argv)
     py_dir = _py_dir()
     failures: list[str] = []
     checked = 0

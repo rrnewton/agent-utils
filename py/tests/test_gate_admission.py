@@ -766,8 +766,25 @@ def _fake_validate(tmp_path: Path) -> Path:
     return fake
 
 
-def _local_env(tmp_path: Path) -> dict[str, str]:
-    return {**_env(tmp_path), "GATE_LOCAL_PREFLIGHT_DIR": str(tmp_path / "local-passes")}
+def _local_env(tmp_path: Path, passes: Path | None = None) -> dict[str, str]:
+    # gate.py reads AGENT_UTILS_LOCAL_PREFLIGHT_DIR first -- it's the name
+    # validate.py writes under -- so setting only GATE_LOCAL_PREFLIGHT_DIR
+    # left an ambient directory in charge. On the #3367 farm that directory
+    # held a fresh marker for the tip, written mid-run by a parallel step,
+    # and the refusal cases below admitted; the base controls had no marker
+    # for their tree, so the fresh-pass case refused instead. Both names
+    # point at the test's own directory, whichever one the caller inherits.
+    directory = str(passes if passes is not None else tmp_path / "local-passes")
+    return {**_env(tmp_path),
+            "AGENT_UTILS_LOCAL_PREFLIGHT_DIR": directory,
+            "GATE_LOCAL_PREFLIGHT_DIR": directory}
+
+
+def _write_local_pass(passes: Path, tree: str, *, age_s: float = 0) -> None:
+    passes.mkdir(parents=True, exist_ok=True)
+    finished = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age_s))
+    (passes / f"{tree}.json").write_text(
+        json.dumps({"tree": tree, "finished_utc": finished}))
 
 
 def test_a_full_gate_without_a_local_pass_is_refused(tmp_path: Path) -> None:
@@ -796,10 +813,7 @@ def test_a_full_gate_with_a_fresh_local_pass_or_the_escape_hatch_queues(tmp_path
     env = _local_env(tmp_path)
     tree = gate._working_tree_hash(gate._repo_root())
     assert tree
-    passes = tmp_path / "local-passes"
-    passes.mkdir()
-    (passes / f"{tree}.json").write_text(json.dumps(
-        {"tree": tree, "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
+    _write_local_pass(tmp_path / "local-passes", tree)
     done = subprocess.run([PY, str(GATE), "--", PY, str(fake)],
                           env=env, capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stdout
@@ -809,7 +823,7 @@ def test_a_full_gate_with_a_fresh_local_pass_or_the_escape_hatch_queues(tmp_path
 
     skipped = subprocess.run(
         [PY, str(GATE), "--no-local-preflight", "docs-only change", "--", PY, str(fake)],
-        env={**env, "GATE_LOCAL_PREFLIGHT_DIR": str(tmp_path / "empty-passes")},
+        env=_local_env(tmp_path, tmp_path / "empty-passes"),
         capture_output=True, text=True, timeout=60)
     assert skipped.returncode == 0, skipped.stdout
     rows = [json.loads(line) for line in (tmp_path / "ledger.jsonl").read_text().splitlines()]
@@ -821,13 +835,41 @@ def test_a_stale_local_pass_does_not_satisfy_the_gate(tmp_path: Path) -> None:
     gate = _gate_module()
     fake = _fake_validate(tmp_path)
     tree = gate._working_tree_hash(gate._repo_root())
-    passes = tmp_path / "local-passes"
-    passes.mkdir()
-    stale = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 48 * 3600))
-    (passes / f"{tree}.json").write_text(json.dumps({"tree": tree, "finished_utc": stale}))
+    _write_local_pass(tmp_path / "local-passes", tree, age_s=48 * 3600)
     done = subprocess.run([PY, str(GATE), "--", PY, str(fake)],
                           env=_local_env(tmp_path), capture_output=True, text=True, timeout=60)
     assert done.returncode == 65, done.stdout
+
+
+def test_an_ambient_local_pass_directory_does_not_decide_the_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1262/#3367: a farm exports AGENT_UTILS_LOCAL_PREFLIGHT_DIR, the first
+    name gate.py reads, so the directory a test owns has to win under both
+    names. A fresh ambient marker for this exact tree mustn't admit a gate
+    whose own directory is empty, and an empty ambient directory mustn't
+    refuse one whose own marker is fresh -- the farm saw the first on the
+    tip and the second on the base, from the one ambient directory."""
+    gate = _gate_module()
+    fake = _fake_validate(tmp_path)
+    tree = gate._working_tree_hash(gate._repo_root())
+    assert tree
+    ambient = tmp_path / "ambient-passes"
+    _write_local_pass(ambient, tree)
+    monkeypatch.setenv("AGENT_UTILS_LOCAL_PREFLIGHT_DIR", str(ambient))
+    refused = subprocess.run([PY, str(GATE), "--", PY, str(fake)],
+                             env=_local_env(tmp_path), capture_output=True,
+                             text=True, timeout=60)
+    assert refused.returncode == 65, refused.stdout
+    assert "local preflight FAILED" in refused.stdout
+
+    monkeypatch.setenv("AGENT_UTILS_LOCAL_PREFLIGHT_DIR", str(tmp_path / "no-passes"))
+    _write_local_pass(tmp_path / "local-passes", tree)
+    admitted = subprocess.run([PY, str(GATE), "--", PY, str(fake)],
+                              env=_local_env(tmp_path), capture_output=True,
+                              text=True, timeout=60)
+    assert admitted.returncode == 0, admitted.stdout
+    assert "local preflight passed" in admitted.stdout
 
 
 def test_a_rerun_must_name_a_few_selected_steps(tmp_path: Path) -> None:

@@ -48,6 +48,9 @@ Older changes are in the git history. If your team went down, start with the
 - farmd 0.58.0: the HTCondor launcher publishes a manifest fact on a slow thread of its own and every successful capacity-cron run advertises the claims, empty set included, while the parser believes only the foreground partitionable ad whose static identity still matches; nothing matches on a claim yet, and the disposable proof beside both startds is still owed (#3146 validate-spool-typed-request-design).
 - farmd 0.38.0: Windows gets the client, and only the client — the job verbs, health, dashboard, tray, and installer speak the reference wire over numeric loopback TCP, usually through an SSH forward, while a worker, a server, HTCondor, worker configs, and Unix sockets refuse by name; the installer's v1 transaction writes a tray launcher and a Startup stub where Linux has a unit and its enabled link, tokens are judged by their DACL instead of a mode, status still can't see Task Manager's StartupApproved switch, and no interactive shell click is proven yet (#3105 farmd-tray-dashboard).
 
+**gate**
+- The six repository checks that couldn't explain themselves now say what contract they enforce, what their flags do and what exits 0, 1 and 2 mean, and the no-Any check refuses to pass nothing — `--help` used to read as a path and report a clean check of zero files, and a typo'd path did exactly that too, while the dependency smoke ignored its command line altogether and `--self-test --write` quietly dropped the write somebody had asked for, as did the editions `--write-tsv` and the site `--stage`; every `scripts/check_*.py` help screen is guarded now, with the schema checkers owned at last so a change to one of them alone actually plans the guard, though the package and standalone checks still owe their exit codes, 75 included (#3367 check-cli-help).
+
 ## Week of 2026-12-13 (Dec 13-19)
 
 **agentctl**
