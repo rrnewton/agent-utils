@@ -1387,11 +1387,21 @@ async fn read_set(
     channel: &crate::model::ChannelId,
     messages: &[crate::model::Message],
 ) -> std::collections::HashSet<crate::model::MessageId> {
-    ops::dismissed_within(state, caller, channel, messages)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect()
+    let mut read: std::collections::HashSet<_> =
+        ops::dismissed_within(state, caller, channel, messages)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    // `#3401`: a bridge warning counts as read on every surface that labels it, without
+    // becoming a stored Done mark the page would inherit.
+    read.extend(
+        messages
+            .iter()
+            .filter(|m| m.bridge_warning)
+            .map(|m| m.id.clone()),
+    );
+    read
 }
 
 /// A boolean argument: `true` (or the text "true"), else false.
@@ -1665,7 +1675,7 @@ async fn run_digest(state: &AppState, caller: Scope, args: &Value) -> Result<Str
         body.push_str(&digest_line(
             entry,
             &owner,
-            Some(read.iter().any(|id| id.as_str() == entry.id)),
+            Some(entry.bridge_warning || read.iter().any(|id| id.as_str() == entry.id)),
         ));
     }
     Ok(format!("{header}{}", untrusted::fenced(&body)))

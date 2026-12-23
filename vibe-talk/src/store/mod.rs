@@ -2907,6 +2907,10 @@ pub trait StateStore: Send + Sync {
     /// Every classed transcript thread, for the Transcripts index.
     async fn transcript_threads(&self) -> Result<Vec<TranscriptThreadRow>, StoreError>;
 
+    /// One channel's classed transcript thread ids (`#3401`): the noise filter asks on every
+    /// read, so it doesn't scan the whole index to judge one channel.
+    async fn transcript_thread_ids(&self, channel: &ChannelId) -> Result<Vec<String>, StoreError>;
+
     /// Set one thread's explicit pin state. Idempotent.
     async fn set_thread_pin(
         &self,

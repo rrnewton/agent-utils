@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.2 — 2026-12-23
+
+Every read set and thread card agrees a bridge warning is read, so a warning-root thread folds and hides as a thread. (#3401 bridge-warnings-auto-read)
+
 ## 0.17.1 — 2026-12-23
 
 Converted Slack warnings match the shape vibe-talk stores, warnings stay available to agents labelled read instead of disappearing like placeholders, and classed transcript traces and push snippets aren't judged as warnings. (#3401 bridge-warnings-auto-read)

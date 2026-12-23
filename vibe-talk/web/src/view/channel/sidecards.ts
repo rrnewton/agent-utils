@@ -11,7 +11,7 @@
 // they are handed in. The store, the rows and the unpacked blocks are handed in too.
 
 import type { Message } from "../../contract/index.ts";
-import { THREAD_ORDERS, bindingKey, renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
+import { THREAD_ORDERS, bindingKey, isNoise, renderedHtmlOf, rawTextOf } from "../../present/rows/index.ts";
 import type { CardBinding } from "../../present/rows/index.ts";
 import { createCardsDrawn } from "./cardsdrawn.ts";
 import type { CardsDrawn } from "./cardsdrawn.ts";
@@ -201,6 +201,9 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
     // `#1986`: the server's word on the root's Done state, when a record carries it (a
     // threads page's roots are not among its messages, so the page's own marks may not say).
     // Slice 2: the root's own record first, then its summary.
+    // `#3401`: a marked root counts as read whatever the stored Done fact says, or a
+    // warning-root thread never folds or hides as a thread.
+    if (choice.root && isNoise(choice.root)) return unread === "";
     if (typeof choice.root?.thread?.root_done === "boolean") {
       return unread === "" && choice.root.thread.root_done;
     }

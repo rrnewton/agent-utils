@@ -779,3 +779,57 @@ async fn the_live_stream_judges_a_message_on_its_way_out_not_when_it_was_publish
         "the replay carried a verdict the rules no longer give: {frame}"
     );
 }
+
+/// A held-messages alarm, whole, from the bridge account the fake calls a bot.
+const WARNING: &str = "[agentctl chat bridge] WARNING: _1 of your messages to coord5 has not \
+                       reached it, the oldest sent 5 min ago (20:40 ET, \"message a\"). \
+                       Why: request remains pending. This notice is updated in place in 5 \
+                       min unless they are delivered; `agentctl chat alarm ack` silences it \
+                       until the held messages or the reason change._";
+
+#[tokio::test]
+async fn a_warning_only_window_reads_as_read_on_every_agent_surface() {
+    // `#3401`: retention alone let the first delta look finished, so these pin the rendered
+    // claims. The alarm is the channel's only message.
+    let harness = Harness::new();
+    let warning = harness.seed(AGENT, WARNING);
+    let digest = harness
+        .tool_text("digest_channel", json!({ "channel_id": READ_CHANNEL }))
+        .await;
+    assert!(
+        digest.contains(warning.as_str()) && digest.contains("| read"),
+        "{digest}"
+    );
+    assert!(!digest.contains("| unread"), "{digest}");
+    let (status, held) = harness
+        .call(
+            "GET",
+            &format!("/api/v1/channels/{READ_CHANNEL}/digest"),
+            READ_TOKEN,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(held["entries"][0]["bridge_warning"], json!(true), "{held}");
+
+    let found = harness
+        .tool_text(
+            "find_message",
+            json!({ "channel_id": READ_CHANNEL, "query": "messages to coord5 has not reached" }),
+        )
+        .await;
+    assert!(
+        found.contains(warning.as_str()) && found.contains("| read"),
+        "{found}"
+    );
+    let read = harness
+        .tool_text(
+            "read_message",
+            json!({ "channel_id": READ_CHANNEL, "message_id": warning.as_str() }),
+        )
+        .await;
+    assert!(
+        read.contains("| read") && !read.contains("| unread"),
+        "{read}"
+    );
+}

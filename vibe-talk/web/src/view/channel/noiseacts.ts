@@ -68,7 +68,7 @@ export function createNoiseActs(deps: NoiseActsDependencies): NoiseActs {
     // Every column's copies: the message's verdict is not one column's. `#229 desktop-two-column`.
     deps.eachColumn(() => copies.push(...deps.timelineRows().messages, ...[...deps.el("discord-log").children].flatMap(deps.rowMessages)));
     for (const message of copies) {
-      if (rescued.has(String(message.id))) message.noise = false;
+      if (rescued.has(String(message.id))) { message.noise = false; message.bridge_warning = false; }
     }
     if (deps.providerFacts.threading()) deps.eachColumn(() => deps.guardQuietly(deps.refreshAfterInboxChange)());
     else await deps.refreshAfterInboxChange();

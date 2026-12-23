@@ -1080,6 +1080,9 @@ pub async fn held_message(
         .into_values()
         .collect();
     stamp(state, &mut held);
+    crate::noise::filter_for(state, &channel.id)
+        .await
+        .mark(&mut held);
     Ok(held.pop())
 }
 
@@ -6723,7 +6726,8 @@ pub async fn resolve(
     // that happened to share a word with the description would be a confident wrong answer. A
     // bridge warning plainly can be the message described (`#3401`), so it stays searchable.
     let noise = crate::noise::filter_for(state, &info.id).await;
-    messages.retain(|message| !noise.is_placeholder(message));
+    noise.mark(&mut messages);
+    messages.retain(|message| !message.placeholder());
     let max_alternatives = usize::from(max_alternatives.unwrap_or(3)).min(10);
     let resolution = retrieval::resolve(state.ranker.as_ref(), &messages, query, max_alternatives);
     let searched = messages.len();
@@ -9100,10 +9104,19 @@ pub async fn catchup_fetch_filled(
     if messages.len() > target {
         messages = messages.split_off(messages.len() - target);
     }
-    let read = dismissed_within(state, caller, &channel.id, &messages)
-        .await?
-        .into_iter()
-        .collect();
+    let mut read: std::collections::HashSet<MessageId> =
+        dismissed_within(state, caller, &channel.id, &messages)
+            .await?
+            .into_iter()
+            .collect();
+    // `#3401`: the fetch's own read set carries warnings, so Discuss tools and the
+    // staleness count agree with the context builder rather than each deciding again.
+    read.extend(
+        messages
+            .iter()
+            .filter(|message| message.bridge_warning)
+            .map(|message| message.id.clone()),
+    );
     Ok(CatchupFetch {
         channel,
         messages,
@@ -10301,7 +10314,7 @@ fn assemble_recap(
     }
     let done = visible
         .iter()
-        .filter(|message| dismissed.contains(&message.id))
+        .filter(|message| dismissed.contains(&message.id) || message.bridge_warning)
         .count();
     let counts = crate::recap::RecapCounts {
         done,
@@ -12735,6 +12748,39 @@ mod tests {
         );
         assert_eq!(context.root.expect("root").id.as_str(), "1");
         assert_eq!(context.opening.len(), 1);
+        // The counts use the same predicate as the DONE tag, or a warning-only window renders
+        // DONE 0 over a DONE line.
+        let recap = assemble_recap(
+            crate::model::ChannelInfo {
+                id: crate::model::ChannelId("111".to_owned()),
+                label: "team".to_owned(),
+                writable: true,
+                alias: None,
+                added: false,
+                provider: None,
+                write_source: None,
+            },
+            0,
+            i64::MAX,
+            vec![held(
+                "1",
+                1_798_000_000_000,
+                "[agentctl chat bridge] WARNING: held",
+                true,
+            )],
+            std::collections::HashSet::new(),
+            None,
+            0,
+            false,
+            false,
+            None,
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+        );
+        assert_eq!(
+            (recap.counts.done, recap.counts.unread, recap.counts.noise),
+            (1, 0, 0)
+        );
     }
 
     #[test]

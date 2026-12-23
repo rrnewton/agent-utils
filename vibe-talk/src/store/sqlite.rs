@@ -3664,6 +3664,20 @@ impl StateStore for SqliteStore {
         .await
     }
 
+    async fn transcript_thread_ids(&self, channel: &ChannelId) -> Result<Vec<String>, StoreError> {
+        let channel = channel.as_str().to_owned();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare("SELECT thread_id FROM thread_class WHERE channel_id = ?1")
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([channel], |row| row.get::<_, String>(0))
+                .map_err(backend)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(backend)
+        })
+        .await
+    }
+
     async fn thread_pins(&self, channel: &ChannelId) -> Result<ThreadPins, StoreError> {
         let channel = channel.clone();
         self.with_connection(move |connection| {
