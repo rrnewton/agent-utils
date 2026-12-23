@@ -4,13 +4,15 @@
 cargo install pr-landing-planner
 ```
 
-Rust 1.85 or newer is required.
+Rust 1.85 or newer is required. Live collection runs `gh` from `PATH` by
+default, since this edition doesn't resolve gh-paced; a wrapper first on
+`PATH` is what covers it.
 
 Add the crate as a dependency when planning belongs inside an application:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.1"
+pr-landing-planner = "0.3"
 ```
 
 ## Rust API

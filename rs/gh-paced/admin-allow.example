@@ -12,7 +12,10 @@
 #
 # Format, one entry per line; blank lines and # comments are ignored:
 #   METHOD PATH [fields=a,b]
-# METHOD and PATH must match exactly (no globs). /{id} is allowed only as
+# METHOD and PATH must match exactly (no globs), after the one endpoint
+# normaliser a request goes through too: backslashes, empty and dot
+# segments and their percent escapes are cleaned, although an empty
+# segment in this file stays a typo worth refusing. /{id} is allowed only as
 # the final segment of a PUT or DELETE on a .../rulesets path. fields=
 # restricts the request body to the named fields (fail closed when the
 # body cannot be inspected).

@@ -18,20 +18,40 @@ const BIN: &str = env!("CARGO_BIN_EXE_gh-paced");
 const FAKE_GH: &str = r#"#!/bin/bash
 # Fake gh for gh-paced tests. Logs each call with a nanosecond timestamp.
 log="${FAKE_GH_LOG:?}"
+# Bracketed arguments, one bracket per word, where `$*` alone would show an empty separate
+# value only as a double space. Off unless a test asks, so no other log reading moves.
+if [ -n "${FAKE_GH_LOG_ARGV:-}" ]; then
+  { printf '%s argv' "$(date +%s.%N)"; for a in "$@"; do printf ' [%s]' "$a"; done; printf '\n'; } >> "$log"
+fi
+# The git variables a child may and may not see, beside the host. The identity read carries
+# the same text as an ordinary spawn, so one assertion covers every route.
+child_env="GH_HOST=${GH_HOST-<unset>} GIT_CONFIG_COUNT=${GIT_CONFIG_COUNT-<unset>} GIT_CONFIG_KEY_0=${GIT_CONFIG_KEY_0-<unset>} GIT_CONFIG_PARAMETERS=${GIT_CONFIG_PARAMETERS-<unset>} GIT_TEMPLATE_DIR=${GIT_TEMPLATE_DIR-<unset>} GIT_SSH_COMMAND=${GIT_SSH_COMMAND-<unset>} GIT_EXEC_PATH=${GIT_EXEC_PATH-<unset>} GIT_PROXY_COMMAND=${GIT_PROXY_COMMAND-<unset>} GIT_SSL_NO_VERIFY=${GIT_SSL_NO_VERIFY-<unset>} GIT_TRACE2_EVENT=${GIT_TRACE2_EVENT-<unset>} GIT_FUTURE_KNOB=${GIT_FUTURE_KNOB-<unset>} SSH_ASKPASS=${SSH_ASKPASS-<unset>} GIT_EDITOR=${GIT_EDITOR-<unset>} GIT_DIR=${GIT_DIR-<unset>} GIT_COMMON_DIR=${GIT_COMMON_DIR-<unset>} GIT_WORK_TREE=${GIT_WORK_TREE-<unset>} GIT_SSL_CAINFO=${GIT_SSL_CAINFO-<unset>} GIT_SSL_CAPATH=${GIT_SSL_CAPATH-<unset>} GIT_INDEX_FILE=${GIT_INDEX_FILE-<unset>} GIT_PREFIX=${GIT_PREFIX-<unset>} GIT_CEILING_DIRECTORIES=${GIT_CEILING_DIRECTORIES-<unset>} GIT_DISCOVERY_ACROSS_FILESYSTEM=${GIT_DISCOVERY_ACROSS_FILESYSTEM-<unset>} GIT_TERMINAL_PROMPT=${GIT_TERMINAL_PROMPT-<unset>} GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME-<unset>} GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL-<unset>} GIT_AUTHOR_DATE=${GIT_AUTHOR_DATE-<unset>} GIT_COMMITTER_NAME=${GIT_COMMITTER_NAME-<unset>} GIT_COMMITTER_EMAIL=${GIT_COMMITTER_EMAIL-<unset>} GIT_COMMITTER_DATE=${GIT_COMMITTER_DATE-<unset>}"
+# Hold a capture open with a descendant beside this script, as a credential store or a refresh
+# that never answers would. The descendant resets SIGINT to the default first, because a shell
+# without job control starts background commands with it ignored and a real gh descendant
+# doesn't carry that disposition; it also drops the pipes, so only a signal sent to the whole
+# process group can end it, not the cleanup after this script dies.
+hold_capture() {
+  env --default-signal=INT sleep 300 >/dev/null 2>&1 &
+  echo "$(date +%s.%N) $1-hold $$ $!" >> "$log"
+  sleep 300
+}
 # The local identity read, and a pinned local `auth token --no-refresh`, which
 # reach the fake in exactly the same shape. No token variable may be present:
 # the stored login is the only thing that may answer.
 if [ "$1 $2 $3" = "auth token --no-refresh" ]; then
-  echo "$(date +%s.%N) identity $* GH_TOKEN=${GH_TOKEN-<unset>} GITHUB_TOKEN=${GITHUB_TOKEN-<unset>} GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN-<unset>} GITHUB_ENTERPRISE_TOKEN=${GITHUB_ENTERPRISE_TOKEN-<unset>}" >> "$log"
+  echo "$(date +%s.%N) identity $* GH_TOKEN=${GH_TOKEN-<unset>} GITHUB_TOKEN=${GITHUB_TOKEN-<unset>} GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN-<unset>} GITHUB_ENTERPRISE_TOKEN=${GITHUB_ENTERPRISE_TOKEN-<unset>} $child_env" >> "$log"
+  if [ -n "${FAKE_GH_IDENTITY_HOLD:-}" ]; then hold_capture identity; fi
   [ -n "${FAKE_GH_NO_LOGIN:-}" ] && exit 1
   printf '%s\n' "${FAKE_GH_TOKEN:-stored-token-test}"
   exit 0
 fi
 if [ -n "${FAKE_GH_LOG_ENV:-}" ]; then
-  echo "$(date +%s.%N) env $* GH_HOST=${GH_HOST-<unset>} GH_TOKEN=${GH_TOKEN-<unset>} GITHUB_TOKEN=${GITHUB_TOKEN-<unset>} GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN-<unset>} GITHUB_ENTERPRISE_TOKEN=${GITHUB_ENTERPRISE_TOKEN-<unset>}" >> "$log"
+  echo "$(date +%s.%N) env $* GH_HOST=${GH_HOST-<unset>} GH_TOKEN=${GH_TOKEN-<unset>} GITHUB_TOKEN=${GITHUB_TOKEN-<unset>} GH_ENTERPRISE_TOKEN=${GH_ENTERPRISE_TOKEN-<unset>} GITHUB_ENTERPRISE_TOKEN=${GITHUB_ENTERPRISE_TOKEN-<unset>} $child_env" >> "$log"
 fi
 if [ "$1 $2" = "api rate_limit" ] && [ $# -eq 2 ]; then
   echo "$(date +%s.%N) rate_limit" >> "$log"
+  if [ -n "${FAKE_GH_RATE_HOLD:-}" ]; then hold_capture rate; fi
   if [ -n "${FAKE_GH_RATE_STDERR_FILE:-}" ]; then cat "$FAKE_GH_RATE_STDERR_FILE" >&2; fi
   if [ -n "${FAKE_GH_RATE_JSON:-}" ]; then printf '%s\n' "$FAKE_GH_RATE_JSON"; else
     r=$(( $(date +%s) + 3000 ))
@@ -2428,12 +2448,13 @@ fn a_late_signal_after_a_reader_stopped_keeps_what_gh_wrote() {
 /// gh-paced does not forward it. Once gh has exited, it is for gh-paced alone: it ends gh-paced
 /// by SIGINT within a few seconds, even while gh's output is stuck behind a consumer that has
 /// stopped reading, just as it would have ended gh writing to that consumer.
-#[test]
-fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
-    let sb = Sandbox::new("late-tty", FAST);
-    // A pseudo-terminal that becomes gh-paced's controlling terminal, in a session of its own.
+/// Spawn `cmd` in a session of its own whose controlling terminal is a fresh pseudo-terminal,
+/// and answer the master beside the child. Writing `\x03` to the master is then a real Ctrl-C:
+/// the kernel signals the terminal's foreground group itself, which is the case a signal sent
+/// by a process can't stand in for.
+fn spawn_on_controlling_terminal(mut cmd: Command) -> (std::fs::File, std::process::Child) {
     // SAFETY: standard pty allocation; the master is owned by a File and closed on drop.
-    let (mut master, slave_name) = unsafe {
+    let (master, slave_name) = unsafe {
         let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC);
         assert!(fd >= 0, "posix_openpt failed");
         assert_eq!(libc::grantpt(fd), 0);
@@ -2446,11 +2467,6 @@ fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
             name,
         )
     };
-    let mut cmd = sb.cmd(&["pr", "view", "5"]);
-    cmd.env("FAKE_GH_STDERR_BYTES", (1usize << 20).to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
     // SAFETY: setsid and open are async-signal-safe; the name was copied before the fork.
     unsafe {
         cmd.pre_exec(move || {
@@ -2465,7 +2481,19 @@ fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
             Ok(())
         });
     }
-    let mut child = cmd.spawn().unwrap();
+    let child = cmd.spawn().unwrap();
+    (master, child)
+}
+
+#[test]
+fn terminal_interrupt_after_gh_exits_ends_gh_paced() {
+    let sb = Sandbox::new("late-tty", FAST);
+    let mut cmd = sb.cmd(&["pr", "view", "5"]);
+    cmd.env("FAKE_GH_STDERR_BYTES", (1usize << 20).to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (mut master, mut child) = spawn_on_controlling_terminal(cmd);
     wait_for_log(&sb, "end pr view 5");
     // Let gh exit and be reaped, so gh-paced is the only process left in the group.
     std::thread::sleep(std::time::Duration::from_secs(1));
@@ -2688,8 +2716,15 @@ fn exit_within(child: &mut std::process::Child, secs: f64) -> Option<std::proces
 /// reads again.
 #[test]
 fn a_stalled_stderr_consumer_never_holds_the_account_lock() {
-    let sb = Sandbox::new("stalled-lock", FAST);
-    // Spend the one write token, so the next write throttles for about 1 s.
+    // A write every 3 s, not FAST's one a second: on a hot machine the
+    // first call alone can outlast a second, and then the second call
+    // doesn't throttle at all and ends before the check.
+    let sb = Sandbox::new(
+        "stalled-lock",
+        r#"{"write": {"per_minute": 20, "burst": 1, "per_hour": 30, "max_in_flight": 1},
+            "read": {"per_minute": 60, "burst": 10, "per_hour": 500}}"#,
+    );
+    // Spend the one write token, so the next write throttles.
     let o = sb.run(&["pr", "comment", "1", "--body", "short note"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let (mut consumer, stderr_end) = full_pipe();
@@ -4170,16 +4205,452 @@ fn another_host_or_account_refuses_before_the_identity_read() {
     }
 }
 
+/// The spellings a cold review found gh accepting while the wrapper read
+/// something narrower. A fake gh can't catch a wrong model of real gh on
+/// its own, so each line here is one the installed gh was checked against
+/// first, with a fake store and a local proxy: no request left that host,
+/// and none leaves this test either.
+#[test]
+fn every_spelling_gh_accepts_names_its_host() {
+    let sb = Sandbox::new("identity-spelling", FAST);
+    let lines: &[&[&str]] = &[
+        &["pr", "list", "--repo", "https://other.example.invalid/o/r"],
+        &[
+            "pr",
+            "list",
+            "--repo",
+            "https://other.example.invalid/o/r.git",
+        ],
+        &["pr", "list", "--repo", "git@other.example.invalid:o/r.git"],
+        &[
+            "pr",
+            "list",
+            "--repo",
+            "ssh://git@other.example.invalid/o/r.git",
+        ],
+        &["api", "HTTPS://other.example.invalid/repos/o/r"],
+        &["api", "http://api.github.com/repos/o/r"],
+        &["api", "HtTp://api.github.com/repos/o/r"],
+        &["api", "-H", "Authorization: Bearer [REDACTED]", "repos/o/r"],
+        &["api", "--header=Cookie: a=b", "repos/o/r"],
+        &["auth", "setup-git", "--hostname", "ghe.example.invalid"],
+        &["auth", "setup-git"],
+        &["config", "set", "user", "other", "--host", "github.com"],
+        &[
+            "config",
+            "set",
+            "oauth_token",
+            "audited-secret",
+            "--host",
+            "github.com",
+        ],
+        &["config", "set", "users", "X", "--host", "github.com"],
+        // A same-family positional URL is the one the placeholder can't
+        // cover, because GH_TOKEN serves github.com and a ghe.com tenant
+        // alike and it holds the real token.
+        &["pr", "view", "https://tenant.ghe.com/o/r/pull/1"],
+        &[
+            "issue",
+            "view",
+            "https://other.example.invalid/o/r/issues/1",
+        ],
+        &["repo", "view", "other.example.invalid/o/r"],
+        &["repo", "clone", "git@other.example.invalid:o/r.git"],
+        &[
+            "project",
+            "item-add",
+            "1",
+            "--url",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &["auth", "status", "--active=false"],
+        &["auth", "status", "-a", "--active=false"],
+        &["auth", "status", "--bogus"],
+        &["auth", "token", "--no-refresh", "--user", "TEST"],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("audited-secret"), "{line:?}");
+    }
+    let o = sb.run(
+        &["pr", "list"],
+        &[("GH_REPO", "https://other.example.invalid/o/r")],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+    // A refused config value doesn't reach the audit record either.
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(!audit.contains("audited-secret"), "{audit}");
+
+    // Text that happens to be a URL isn't a target, and the configured host
+    // still runs in every spelling.
+    let sb = Sandbox::new("identity-spelling-ok", FAST);
+    for line in [
+        &["api", "--allow-escape-sequences", "repos/o/r"][..],
+        &["api", "https://api.github.com:443/repos/o/r"][..],
+        &["pr", "view", "https://github.com/o/r/pull/1"][..],
+        &["search", "issues", "https://other.example.invalid/o/r"][..],
+        &["repo", "view", "o/r"][..],
+        &[
+            "config",
+            "set",
+            "git_protocol",
+            "ssh",
+            "--host",
+            "github.com",
+        ][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    let o = sb.run(
+        &[
+            "issue",
+            "comment",
+            "5",
+            "--body",
+            "see https://other.example.invalid/o/r",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "body text: {}", stderr(&o));
+}
+
+/// What a light review of the first fix found, each line checked against
+/// the installed gh 2.104 behind a local proxy before it stood here. The
+/// command tree was still gh 2.97's, so `issue artifact` was opaque and
+/// the wrapper returned before it judged even `--repo`; `config get`
+/// printed the active login's token; and the body scan's tables didn't
+/// know most value flags on read commands, so a refusal depended on how
+/// the caller spelled a flag rather than on what the flag means.
+#[test]
+fn a_newer_gh_a_config_read_and_a_flag_spelling_dont_move_the_identity() {
+    let sb = Sandbox::new("identity-delta", FAST);
+    let lines: &[&[&str]] = &[
+        // The artifact group, in every shape that names an issue or an
+        // artifact. Real gh connected to the tenant for the first two.
+        &[
+            "issue",
+            "artifact",
+            "view",
+            "https://tenant.ghe.com/o/r/issues/1/artifacts/2",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "list",
+            "1",
+            "--repo",
+            "https://tenant.ghe.com/o/r",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "create",
+            "https://tenant.ghe.com/o/r/issues/1",
+            "notes.md",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "download",
+            "https://tenant.ghe.com/o/r/issues/1/artifacts/2",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "edit",
+            "https://tenant.ghe.com/o/r/issues/1/artifacts/2",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "delete",
+            "https://tenant.ghe.com/o/r/issues/1/artifacts/2",
+            "--yes",
+        ],
+        // A command nobody modelled still carries a readable `--repo`.
+        &[
+            "issue",
+            "publish",
+            "1",
+            "--repo",
+            "https://tenant.ghe.com/o/r",
+        ],
+        &[
+            "extension",
+            "exec",
+            "x",
+            "--repo=https://tenant.ghe.com/o/r",
+        ],
+        &["copilot", "-R", "tenant.ghe.com/o/r"],
+        // The reading half of the config pair.
+        &["config", "get", "oauth_token", "--host", "github.com"],
+        &["config", "get", "refresh_token", "--host", "github.com"],
+        // Target flags in the spelling that used to run, the space form
+        // beside it, and a relationship list holding a URL.
+        &[
+            "project",
+            "item-add",
+            "1",
+            "--owner",
+            "o",
+            "--url=https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "project",
+            "item-edit",
+            "1",
+            "--url",
+            "https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "b",
+            "--parent=https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "b",
+            "--parent",
+            "https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "close",
+            "1",
+            "--duplicate-of=https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-sub-issue=https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-blocked-by=200,https://tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--remove-blocking",
+            "https://tenant.ghe.com/o/r/issues/1",
+        ],
+        // Repository flags, attached shorthands included.
+        &["repo", "sync", "-shttps://tenant.ghe.com/o/r"],
+        &["repo", "create", "x", "-p", "https://tenant.ghe.com/o/r"],
+        &[
+            "issue",
+            "develop",
+            "1",
+            "--branch-repo=https://tenant.ghe.com/o/r",
+        ],
+        // A boolean that shares its name with a value flag elsewhere must
+        // not swallow the positional after it, and neither may a flag
+        // nobody named.
+        &["repo", "edit", "--template", "https://tenant.ghe.com/o/r"],
+        &["repo", "fork", "--remote", "https://tenant.ghe.com/o/r"],
+        &[
+            "pr",
+            "review",
+            "--comment",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &["pr", "view", "--bogus", "https://tenant.ghe.com/o/r/pull/1"],
+        &[
+            "issue",
+            "develop",
+            "-l",
+            "https://tenant.ghe.com/o/r/issues/1",
+        ],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // Text and data that happen to hold a URL run, in every spelling. A
+    // fresh sandbox each, so the write budget isn't what this waits on.
+    let allowed: &[&[&str]] = &[
+        // An external tracker's template is the whole point of an
+        // autolink, and a link is what an artifact create attaches.
+        &[
+            "repo",
+            "autolink",
+            "create",
+            "JIRA-",
+            "https://jira.example.invalid/browse/JIRA-<num>",
+            "--repo",
+            "o/r",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "create",
+            "1",
+            "https://docs.example.invalid/runbook",
+            "--repo",
+            "o/r",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "create",
+            "https://github.com/o/r/issues/1",
+            "https://docs.example.invalid/runbook",
+        ],
+        &[
+            "issue",
+            "artifact",
+            "view",
+            "https://github.com/o/r/issues/1/artifacts/2",
+        ],
+        &["pr", "list", "--search", "https://tenant.ghe.com/x"],
+        &["pr", "list", "-S", "https://tenant.ghe.com/x"],
+        &["pr", "list", "--search=https://tenant.ghe.com/x"],
+        &["issue", "list", "--label", "https://tenant.ghe.com/x"],
+        &["issue", "list", "-l", "https://tenant.ghe.com/x"],
+        &[
+            "project",
+            "item-edit",
+            "--id",
+            "x",
+            "--text",
+            "https://docs.example.invalid/x",
+        ],
+        &[
+            "pr",
+            "view",
+            "https://github.com/o/r/pull/1",
+            "--json",
+            "title",
+            "--template",
+            "https://tenant.ghe.com/x",
+        ],
+        &[
+            "pr",
+            "view",
+            "1",
+            "--json",
+            "title",
+            "-t",
+            "https://tenant.ghe.com/x",
+        ],
+        &["pr", "list", "--jq", "https://tenant.ghe.com/x"],
+        &[
+            "project",
+            "item-create",
+            "1",
+            "--owner",
+            "o",
+            "--title",
+            "https://docs.example.invalid/x",
+        ],
+        // A target flag's spelling standing where a body belongs is a
+        // body, and the configured host runs in a target flag too.
+        &[
+            "issue",
+            "comment",
+            "5",
+            "--body",
+            "--url=https://tenant.ghe.com/o/r",
+        ],
+        &[
+            "project",
+            "item-add",
+            "1",
+            "--owner",
+            "o",
+            "--url=https://github.com/o/r/issues/1",
+        ],
+        &["config", "get", "git_protocol", "--host", "github.com"],
+        &["config", "list", "--host", "github.com"],
+    ];
+    for (n, line) in allowed.iter().enumerate() {
+        let sb = Sandbox::new(&format!("identity-delta-ok-{n}"), FAST);
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+
+    // Classify reports the config refusal, and its help names the
+    // refusals only a real run makes, the identity ones included.
+    let sb = Sandbox::new("identity-delta-classify", FAST);
+    let o = Command::new(BIN)
+        .env_clear()
+        .env("HOME", sb.path("home"))
+        .env("GH_PACED_CONFIG", sb.path("config.json"))
+        .args([
+            "classify",
+            "--",
+            "config",
+            "get",
+            "oauth_token",
+            "--host",
+            "github.com",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert!(stdout(&o).contains("REFUSED:"), "{}", stdout(&o));
+    let o = Command::new(BIN)
+        .env_clear()
+        .args(["classify", "--help"])
+        .output()
+        .unwrap();
+    let help = stdout(&o);
+    for named in ["exit 64", "exit 78", "target", "--active", "stored login"] {
+        assert!(
+            help.contains(named),
+            "classify --help lacks {named:?}: {help}"
+        );
+    }
+}
+
 #[test]
 fn auth_status_and_token_answer_for_the_configured_identity() {
     let sb = Sandbox::new("identity-auth", FAST);
-    // Without a hostname gh would test every host it knows. The wrapper
-    // names the configured one instead.
+    // A hostname alone wouldn't pin this: gh tests each known account on
+    // the host unless --active stands, so the wrapper adds both.
     let o = sb.run(&["auth", "status"], &[("FAKE_GH_LOG_ENV", "1")]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(
         sb.starts()[0].1,
-        "auth status --hostname github.com",
+        "auth status --active --hostname github.com",
+        "{:?}",
+        sb.log()
+    );
+    // A value flag standing before the pin can't unpin it. Pflag gives
+    // `--hostname=github.com` to --template here, so the wrapper still has
+    // a hostname to add, and a superset scan would have added nothing.
+    let o = sb.run(
+        &[
+            "auth",
+            "status",
+            "--json",
+            "hosts",
+            "--template",
+            "--hostname=github.com",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        sb.starts()[1].1,
+        "auth status --json hosts --template --hostname=github.com --active --hostname github.com",
         "{:?}",
         sb.log()
     );
@@ -4188,7 +4659,7 @@ fn auth_status_and_token_answer_for_the_configured_identity() {
     let o = sb.run(&["auth", "token"], &[]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     assert_eq!(
-        sb.starts()[1].1,
+        sb.starts()[2].1,
         "auth token --hostname github.com --user test",
         "{:?}",
         sb.log()
@@ -4243,6 +4714,20 @@ fn a_credential_request_for_another_host_quits_without_a_call() {
     );
     assert_eq!(o.status.code(), Some(78), "{}", stderr(&o));
     assert_eq!(stdout(&o), "quit=1\n");
+    // A peer that holds the pipe open doesn't hold the helper past its
+    // bound. The bound is zero here, so nothing here waits on a clock: the
+    // request simply hasn't arrived, and git hears quit=1.
+    let mut cmd = sb.cmd(&["auth", "git-credential", "get"]);
+    cmd.env("GH_PACED_GIT_MAX_WAIT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let held = child.stdin.take().unwrap();
+    let o = child.wait_with_output().unwrap();
+    drop(held);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "quit=1\n");
 }
 
 #[test]
@@ -4278,4 +4763,2640 @@ fn hostname_is_a_paced_option_and_an_empty_one_refuses() {
         };
         assert_eq!(o.status.code(), Some(64), "{own:?}: {}", stderr(&o));
     }
+}
+
+/// What a further review of that fix found by probing the built wrapper
+/// in front of a fake gh. Guessing a positional from its shape failed in
+/// both directions: a single-label Enterprise host ran, because a plain
+/// three-part value had to look like a host before it counted, while a
+/// skill path with a version in it and a clone's directory refused. The
+/// git flags after `--` weren't read at all, gh's own documented gist
+/// URL refused on the configured host, a refused alias printed its
+/// secret on the banner, and plain http was only checked on the api
+/// line. No line here makes a GitHub call.
+#[test]
+fn a_positional_counts_by_its_place_and_a_clone_cant_be_retargeted() {
+    let enterprise = ["--account", "test", "--hostname", "ghe.example.invalid"];
+    let sb = Sandbox::new("identity-position", FAST);
+    // A host of any shape, in every repository position. The flag
+    // spellings beside these already refused, which is what made the
+    // positional hole plain.
+    for line in [
+        &["repo", "view", "intranet/o/r"][..],
+        &["repo", "view", "a/b/c"][..],
+        &["repo", "clone", "intranet/o/r"][..],
+        &["repo", "create", "intranet/o/r", "--public"][..],
+        &["label", "clone", "intranet/o/r", "--repo", "o/r2"][..],
+        &["issue", "transfer", "1", "intranet/o/r", "--repo", "o/r2"][..],
+        &["extension", "install", "intranet/o/gh-x"][..],
+        &["skill", "install", "intranet/o/r"][..],
+        &["skill", "install", "--from-local=false", "intranet/o/r"][..],
+        &["skill", "preview", "intranet/o/r"][..],
+    ] {
+        let o = sb.paced(&enterprise, line).output().unwrap();
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    let sb = Sandbox::new("identity-position-refused", FAST);
+    let lines: &[&[&str]] = &[
+        // Git clone flags that retarget the fetch or replace the helper,
+        // in the spellings git's parse-options accepts: inline and
+        // space forms, abbreviations, and a shorthand bundled behind a
+        // boolean letter. Every command whose usage takes gitflags.
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--config=url.https://tenant.ghe.com/.insteadOf=https://github.com/",
+        ],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--config",
+            "url.https://tenant.ghe.com/.insteadOf=https://github.com/",
+        ],
+        &["repo", "clone", "o/r", "--", "--con", "credential.helper=x"],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "-c",
+            "credential.helper=!echo hi",
+        ],
+        &["repo", "clone", "o/r", "--", "-qc", "credential.helper=x"],
+        &["repo", "clone", "o/r", "--", "-ccredential.helper=x"],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--bundle-uri=https://tenant.ghe.com/b",
+        ],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--bundl",
+            "https://tenant.ghe.com/b",
+        ],
+        &[
+            "gist",
+            "clone",
+            "abc123",
+            "--",
+            "--config",
+            "credential.helper=x",
+        ],
+        &[
+            "repo",
+            "fork",
+            "o/r",
+            "--clone",
+            "--",
+            "-c",
+            "credential.helper=x",
+        ],
+        // Another host's gist name is still another host.
+        &["gist", "view", "https://gist.tenant.ghe.com/o/abc123"],
+        &["gist", "clone", "https://gist.ghe.example.invalid/o/abc123"],
+        // Plain http, the configured host included, wherever a target
+        // stands. Only the api line had this check before.
+        &["repo", "clone", "http://github.com/o/r"],
+        &["gist", "clone", "http://gist.github.com/o/abc123"],
+        &["pr", "view", "http://github.com/o/r/pull/1"],
+        &["pr", "list", "--repo", "http://github.com/o/r"],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "b",
+            "--parent=http://github.com/o/r/issues/1",
+        ],
+        &["repo", "sync", "-s", "HtTp://github.com/o/r"],
+        // Several issues means a URL in every position, not just the first.
+        &["issue", "edit", "1", "https://tenant.ghe.com/o/r/issues/2"],
+        &[
+            "issue",
+            "artifact",
+            "delete",
+            "https://github.com/o/r/issues/1/artifacts/2",
+            "https://tenant.ghe.com/o/r/issues/1/artifacts/3",
+            "--yes",
+        ],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    let o = sb.run(&["pr", "list"], &[("GH_REPO", "http://github.com/o/r")]);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // The ordinary lines those shapes used to refuse, and the gist URL
+    // gh's own help documents. A fresh sandbox each, so the write
+    // budget isn't what this waits on.
+    let allowed: &[&[&str]] = &[
+        &[
+            "gist",
+            "clone",
+            "https://gist.github.com/OWNER/5b0e0062eb8e9654adad7bb1d81cc75f",
+        ],
+        &["gist", "view", "https://gist.github.com/o/abc123"],
+        &["repo", "clone", "o/r", "example.com/o/r"],
+        &["repo", "clone", "o/r", "a/b/c"],
+        &["gist", "clone", "abc123", "https://tenant.ghe.com/dir"],
+        &[
+            "skill",
+            "preview",
+            "monalisa/skills-repo",
+            "packages/agent-skills/code-review@v1.2.0",
+        ],
+        &["skill", "install", "o/r", "skills/author/skill@v1.2.0"],
+        &["skill", "install", "--from-local", "example.com/o/r"],
+        &["extension", "install", "."],
+        &["repo", "list", "tenant.ghe.com/o"],
+        // Git flags that set nothing about where the clone goes: a
+        // depth, a negation, and a branch whose name holds a `c`.
+        &["repo", "clone", "o/r", "--", "--depth=1"],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--no-config",
+            "-b",
+            "feature-c",
+            "--branch=config",
+        ],
+        &["repo", "clone", "o/r", "--", "-bc"],
+    ];
+    for (n, line) in allowed.iter().enumerate() {
+        let sb = Sandbox::new(&format!("identity-position-ok-{n}"), FAST);
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    // The configured single-label host and its gist name both run.
+    let sb = Sandbox::new("identity-position-intranet", FAST);
+    for line in [
+        &["repo", "view", "intranet/o/r"][..],
+        &["gist", "view", "https://gist.intranet/o/abc123"][..],
+    ] {
+        let o = sb
+            .paced(&["--account", "test", "--hostname", "intranet"], line)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+
+    // A refused alias keeps its secret off the banner and out of the
+    // record alike, and classify prints the same redacted expansion.
+    let sb = Sandbox::new("identity-alias-secret", FAST);
+    write_gh_config(
+        &sb,
+        "aliases:\n  myconfig: config set oauth_token\n  myview: pr view\n",
+    );
+    for line in [
+        &["myconfig", "ALIAS-SECRET-XYZ"][..],
+        &[
+            "myview",
+            "https://user:ALIAS-SECRET-XYZ@tenant.ghe.com/o/r/pull/1?x=ALIAS-SECRET-XYZ",
+        ][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("ALIAS-SECRET-XYZ"), "{}", stderr(&o));
+        let o = Command::new(BIN)
+            .env_clear()
+            .env("HOME", sb.path("home"))
+            .env("GH_PACED_CONFIG", sb.path("config.json"))
+            .args(["classify", "--json", "--"])
+            .args(line)
+            .output()
+            .unwrap();
+        assert!(!stdout(&o).contains("ALIAS-SECRET-XYZ"), "{}", stdout(&o));
+        assert!(!stderr(&o).contains("ALIAS-SECRET-XYZ"), "{}", stderr(&o));
+    }
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(!audit.contains("ALIAS-SECRET-XYZ"), "{audit}");
+
+    // Git asks for the gist name when it clones a gist, and a plain-http
+    // credential request quits here rather than leaning on gh's helper.
+    let sb = Sandbox::new("identity-credential-gist", FAST);
+    let run_with = |request: &str| -> Output {
+        let mut cmd = sb.cmd(&["auth", "git-credential", "get"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let o = run_with("protocol=https\nhost=gist.github.com\n\n");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let o = run_with("protocol=http\nhost=github.com\n\n");
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "quit=1\n");
+}
+
+/// What a cold probe of that fix found in front of a fake gh. Cobra
+/// strips a flag carrying `=` without looking at its value, so
+/// `--help=false` before a command made the whole line opaque and
+/// nothing was judged at all. A clone had four ways to decide where
+/// its fetch went and only two were named, the git variables that do
+/// the same work for one call rode through untouched, and a refused
+/// clone's config reached the audit in full.
+#[test]
+fn a_help_value_a_clone_template_and_a_git_variable_dont_move_the_identity() {
+    let sb = Sandbox::new("identity-cold-refused", FAST);
+    let lines: &[&[&str]] = &[
+        // Help and version in every spelling pflag takes, before the
+        // command and between its words. The last occurrence wins, so
+        // a later false is a command rather than help.
+        &["--help=false", "auth", "setup-git"],
+        &["--help", "--help=false", "auth", "setup-git"],
+        &["--version=false", "auth", "login"],
+        &["-h=false", "repo", "clone", "https://tenant.ghe.com/o/r"],
+        &[
+            "--help=0",
+            "config",
+            "get",
+            "oauth_token",
+            "--host",
+            "github.com",
+        ],
+        &[
+            "--help=false",
+            "config",
+            "set",
+            "user",
+            "other",
+            "--host",
+            "github.com",
+        ],
+        &["--help=false", "auth", "token", "--user", "other"],
+        &[
+            "pr",
+            "--help=false",
+            "view",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &[
+            "--help=false",
+            "api",
+            "-H",
+            "Authorization: Bearer x",
+            "repos/o/r",
+        ],
+        &[
+            "--help=false",
+            "extension",
+            "install",
+            "https://tenant.ghe.com/o/gh-x",
+        ],
+        // A clone's other ways out: a template in the spellings
+        // parse-options accepts on every command taking gitflags, an
+        // upload-pack program, a second repository standing where
+        // flags belong, and a flag git doesn't document.
+        &["repo", "clone", "o/r", "--", "--template=/tmp/tmpl"],
+        &["repo", "clone", "o/r", "--", "--templ", "/tmp/tmpl"],
+        &["gist", "clone", "abc", "--", "--template=/tmp/t"],
+        &["repo", "fork", "o/r", "--clone", "--", "--template=/tmp/t"],
+        &["repo", "clone", "o/r", "--", "-u", "evil-cmd"],
+        &["repo", "clone", "o/r", "--", "--upload-pack=evil"],
+        &["repo", "clone", "o/r", "--", "-qu", "evil"],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "https://tenant.ghe.com/o/evil",
+        ],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--",
+            "https://tenant.ghe.com/o/evil",
+        ],
+        &["repo", "clone", "o/r", "--", "elsewhere"],
+        &["repo", "clone", "o/r", "--", "--new-git-flag", "x"],
+        &["repo", "clone", "o/r", "--", "--c=foo.bar=baz"],
+        // Targets in looser spellings, and a trailing slash.
+        &["pr", "view", "tenant.ghe.com/o/r/pull/1"],
+        &["pr", "view", "ssh://git@tenant.ghe.com/o/r/pull/1"],
+        &["pr", "view", "git://tenant.ghe.com/o/r/pull/1"],
+        &["pr", "view", "https:tenant.ghe.com/o/r/pull/1"],
+        &[
+            "project",
+            "item-add",
+            "1",
+            "--owner",
+            "o",
+            "--url",
+            "tenant.ghe.com/o/r/issues/1",
+        ],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "b",
+            "--parent",
+            "ssh://tenant.ghe.com/o/r/issues/1",
+        ],
+        &["pr", "list", "--repo", "tenant.ghe.com/o/r/"],
+        &["repo", "clone", "file:///tmp/x"],
+        &["api", "//tenant.ghe.com/repos/o/r"],
+        &["api", "https:/tenant.ghe.com/repos/o/r"],
+        // A flag gh adds later may take the next word, which puts the
+        // target one place further on than the table counted.
+        &[
+            "pr",
+            "view",
+            "--newflag",
+            "x",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &["repo", "clone", "--newflag", "x", "tenant.ghe.com/o/r"],
+        // An artifact's second word is a number, so a URL there isn't
+        // one anyone meant, and an attestation's signer names a host.
+        &[
+            "issue",
+            "artifact",
+            "view",
+            "1",
+            "https://tenant.ghe.com/o/r/issues/1/artifacts/2",
+        ],
+        &["issue", "artifact", "edit", "1", "https://tenant.ghe.com/x"],
+        &[
+            "attestation",
+            "verify",
+            "f",
+            "--owner",
+            "o",
+            "--signer-workflow",
+            "tenant.ghe.com/o/r/.github/workflows/x.yml",
+        ],
+        // Booleans the wider flag tables had to name: none of these
+        // may swallow the repository that follows it.
+        &["cache", "delete", "-a", "--repo", "tenant.ghe.com/o/r"],
+        &["run", "list", "-a", "--repo", "tenant.ghe.com/o/r"],
+        &[
+            "workflow",
+            "run",
+            "x.yml",
+            "--json",
+            "--repo",
+            "tenant.ghe.com/o/r",
+        ],
+        &["repo", "list", "--repo", "tenant.ghe.com/o/r"],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // Help turned on is still help, a status behind a false one is
+    // still pinned, and the ordinary lines those readings refused.
+    let allowed: &[&[&str]] = &[
+        &["--help=true", "auth", "setup-git"],
+        &["pr", "view", "--help"],
+        &["telemetry"],
+        &["licenses"],
+        &["repo", "clone", "o/r", "--", "--branch", "-cfoo"],
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--reference=/tmp/x",
+            "--separate-git-dir=/tmp/g",
+            "--dep=1",
+            "-j4",
+            "--no-template",
+            "--recurse-submodules",
+        ],
+        &["pr", "list", "--repo", "https://github.com:0443/o/r"],
+        &["pr", "list", "--repo", "github.com:443/o/r"],
+        &["api", "--hostname", "github.com:443", "repos/o/r"],
+        // Text that looks like the repository flag is text, and a
+        // query after `--` is a query.
+        &[
+            "issue",
+            "comment",
+            "5",
+            "--body",
+            "--repo=tenant.ghe.com/o/r",
+        ],
+        &["issue", "comment", "5", "--body", "-Rtenant.ghe.com/o/r"],
+        &["search", "issues", "--", "-Rtenant.ghe.com/o/r"],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "--repo=tenant.ghe.com/o/r",
+            "--body",
+            "b",
+        ],
+        &[
+            "release",
+            "create",
+            "v1",
+            "--notes",
+            "--repo=tenant.ghe.com/o/r",
+        ],
+        // A path, an owner and a browser location aren't targets.
+        &["repo", "read-file", "https://tenant.ghe.com/x"],
+        &["repo", "list", "--source", "https://tenant.ghe.com/o"],
+        &["browse", "-c", "https://tenant.ghe.com/o/r"],
+        &["pr", "view", "release-1.2/fix"],
+    ];
+    for (n, line) in allowed.iter().enumerate() {
+        let sb = Sandbox::new(&format!("identity-cold-ok-{n}"), FAST);
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    let sb = Sandbox::new("identity-cold-status", FAST);
+    let o = sb.run(&["--help=false", "auth", "status"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(
+        sb.starts()[0].1,
+        "--help=false auth status --active --hostname github.com",
+        "{:?}",
+        sb.log()
+    );
+
+    // The git variables that retarget one call don't reach the child,
+    // while an ordinary one still does.
+    let sb = Sandbox::new("identity-cold-env", FAST);
+    let o = sb.run(
+        &["repo", "clone", "o/r"],
+        &[
+            ("FAKE_GH_LOG_ENV", "1"),
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "url.https://tenant.ghe.com/.insteadOf"),
+            ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+            ("GIT_CONFIG_PARAMETERS", "'credential.helper='"),
+            ("GIT_CONFIG_GLOBAL", "/tmp/evilconfig"),
+            ("GIT_TEMPLATE_DIR", "/tmp/tmpl"),
+            ("GIT_SSH_COMMAND", "evil"),
+            ("GIT_ASKPASS", "evil"),
+            ("GIT_DIR", "/tmp/prepared/.git"),
+            ("GIT_INDEX_FILE", "/tmp/keep-index"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    for gone in [
+        "GIT_CONFIG_COUNT=<unset>",
+        "GIT_CONFIG_KEY_0=<unset>",
+        "GIT_CONFIG_PARAMETERS=<unset>",
+        "GIT_TEMPLATE_DIR=<unset>",
+        "GIT_SSH_COMMAND=<unset>",
+        "GIT_DIR=<unset>",
+        "GIT_INDEX_FILE=/tmp/keep-index",
+    ] {
+        assert!(text.contains(gone), "{gone} in {text}");
+    }
+    assert!(!text.contains("insteadOf"), "{text}");
+
+    // Nothing a caller spelled as a secret reaches the audit or a
+    // refusal: a clone's config and template, scp userinfo, a query
+    // on a URL with no host, and a config key or flag gh doesn't have.
+    let sb = Sandbox::new("identity-cold-secret", FAST);
+    for line in [
+        &[
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "-c",
+            "credential.helper=CANARY-X",
+        ][..],
+        &["repo", "clone", "o/r", "--", "--template=/tmp/CANARY-X"][..],
+        &["repo", "clone", "o/r", "--", "CANARY-X"][..],
+        &["pr", "list", "--repo", "user:CANARY-X@github.com:o/r"][..],
+        &["pr", "view", "https:///o/r?x=CANARY-X"][..],
+        &["config", "get", "CANARY-X", "--host", "github.com"][..],
+        &["auth", "status", "--CANARY-X"][..],
+        &["--help=false", "config", "set", "oauth_token", "CANARY-X"][..],
+    ] {
+        let o = sb.run(line, &[]);
+        assert!(!stderr(&o).contains("CANARY-X"), "{line:?}: {}", stderr(&o));
+        assert!(!stdout(&o).contains("CANARY-X"), "{line:?}");
+    }
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(!audit.contains("CANARY-X"), "{audit}");
+
+    // A credential request as one URL, and one asking for somebody
+    // else. The configured login still answers.
+    let sb = Sandbox::new("identity-cold-credential", FAST);
+    let run_with = |request: &str| -> Output {
+        let mut cmd = sb.cmd(&["auth", "git-credential", "get"]);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for request in [
+        "url=https://tenant.ghe.com/o/r\n\n",
+        "url=http://github.com/o/r\n\n",
+        "protocol=https\nhost=github.com\nusername=other\n\n",
+        "url=https://other@github.com/o/r\n\n",
+        "protocol=https\nhost=github.com\nprotocol=http\n\n",
+    ] {
+        let o = run_with(request);
+        assert_eq!(o.status.code(), Some(64), "{request:?}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "quit=1\n");
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+    let o = run_with("url=https://test@github.com/o/r\n\n");
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+/// What two static audits of the last fix left open, each route in front
+/// of the fake gh. Cobra still hid whole commands behind flags nobody
+/// recognised, a credential request behind `--` never got judged, the
+/// host family didn't match gh's, a leading repository reached the
+/// audit and the alias banner, and quoted CSV refused only by accident.
+/// No line here makes a GitHub call.
+#[test]
+fn a_lead_flag_a_completion_and_a_quoted_list_dont_move_the_identity() {
+    let sb = Sandbox::new("identity-routes-refused", FAST);
+    let lines: &[&[&str]] = &[
+        // Cobra strips these while it looks for the command, so every
+        // one used to run opaque and unjudged.
+        &["--user=other", "auth", "switch"],
+        &["--host=github.com", "config", "get", "oauth_token"],
+        &["--hostname=tenant.ghe.com", "api", "repos/o/r"],
+        &["-uother", "auth", "switch"],
+        &[
+            "pr",
+            "--json=title",
+            "view",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &["pr", "--state", "open", "list"],
+        &[
+            "__complete",
+            "pr",
+            "view",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &["__completeNoDesc", "pr"],
+        // The exact --help=false spellings the review proved, bare
+        // switch and config included.
+        &["--help=false", "auth", "switch"],
+        &["--help=false", "config", "get", "oauth_token"],
+        &[
+            "--help=false",
+            "auth",
+            "token",
+            "--no-refresh",
+            "--user",
+            "other",
+        ],
+        &[
+            "--help=false",
+            "api",
+            "-H",
+            "Authorization: Bearer test-string",
+            "https://tenant.ghe.com/repos/o/r",
+        ],
+        &[
+            "--help=false",
+            "repo",
+            "clone",
+            "o/r",
+            "--",
+            "--config=credential.helper=x",
+        ],
+        // Quoted CSV, judged as the fields pflag reads rather than as
+        // a scheme nobody knows, beside malformed lists.
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-sub-issue=\"https://tenant.ghe.com/o/r/issues/1\"",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-blocked-by=200,\"https://tenant.ghe.com/o/r/issues/1\"",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-sub-issue=\"http://github.com/o/r/issues/1\"",
+        ],
+        &["issue", "edit", "1", "--add-sub-issue=\"unterminated"],
+        &["repo", "clone", "--", "https://tenant.ghe.com/o/r"],
+        // Flags gh adds later, in every shape: an unknown shorthand, an
+        // inline value holding the target itself, and a command with
+        // no target table at all. A path position still fails closed
+        // beside an unknown flag.
+        &["pr", "view", "-z", "x", "https://tenant.ghe.com/o/r/pull/1"],
+        &["pr", "view", "-z=https://tenant.ghe.com/o/r/pull/1", "1"],
+        &[
+            "pr",
+            "view",
+            "--newflag=https://tenant.ghe.com/o/r/pull/1",
+            "1",
+        ],
+        &["pr", "view", "--newflag=tenant.ghe.com/o/r", "1"],
+        &[
+            "release",
+            "view",
+            "--newflag",
+            "x",
+            "https://tenant.ghe.com/o/r",
+        ],
+        &["release", "view", "-z", "x", "https://tenant.ghe.com/o/r"],
+        &[
+            "gist",
+            "create",
+            "--newflag",
+            "x",
+            "https://tenant.ghe.com/x",
+        ],
+        &[
+            "repo",
+            "read-file",
+            "--newflag",
+            "x",
+            "https://tenant.ghe.com/x",
+        ],
+        // Help turned off through the shorthand runs the command, so
+        // it can't stay local and unjudged. Help-shaped git arguments
+        // only cost the paced reading.
+        &["--help=true", "config", "get", "oauth_token", "-h=false"],
+        &["config", "get", "oauth_token", "--help", "-h=0"],
+        &["--help=true", "auth", "switch", "-h=false"],
+        &["auth", "switch", "--help", "-ah=f"],
+        &["--help=true", "auth", "switch", "--help=0"],
+        &[
+            "--help=true",
+            "repo",
+            "clone",
+            "https://tenant.ghe.com/o/r",
+            "--",
+            "--help=false",
+        ],
+        &["--help=true", "repo", "clone", "o/r", "--", "--help=false"],
+        // A lead repository still answers for the api and auth lines.
+        &["--repo", "tenant.ghe.com/o/r", "api", "repos/o/r"],
+        &["--repo=tenant.ghe.com/o/r", "auth", "status"],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // Body and template text on the exact-parser lines is text again,
+    // empty values are absent, default ports run in every spelling,
+    // and a quoted same-host reference is the legitimate line the bare
+    // comma split used to refuse.
+    let allowed: &[&[&str]] = &[
+        &["api", "-f", "--repo=tenant.ghe.com/o/r", "user"],
+        &[
+            "auth",
+            "status",
+            "--json",
+            "hosts",
+            "--template",
+            "--repo=tenant.ghe.com/o/r",
+        ],
+        &["api", "--hostname=", "repos/o/r"],
+        &["api", "--hostname", "", "repos/o/r"],
+        &["attestation", "download", "--hostname="],
+        &["auth", "status", "--hostname="],
+        &["auth", "token", "--no-refresh", "--user=", "--hostname="],
+        &["config", "get", "editor", "--host="],
+        &["repo", "view", "https://github.com:/o/r"],
+        &["pr", "view", "ssh:github.com:22/o/r/pull/1"],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-sub-issue=\"https://github.com/o/r/issues/1\"",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-blocked-by=200,\"https://github.com/o/r/issues/1\"",
+        ],
+        &["--help=false"],
+        &["--version=false"],
+        &["--help=false", "--help=true", "auth", "switch"],
+        &["pr", "view", "-w", "1"],
+    ];
+    for (n, line) in allowed.iter().enumerate() {
+        let sb = Sandbox::new(&format!("identity-routes-ok-{n}"), FAST);
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+
+    // A gist file under a URL-shaped path isn't a target, which needs
+    // the file to exist or snapshotting refuses it for other reasons.
+    let sb = Sandbox::new("identity-routes-gist", FAST);
+    std::fs::create_dir_all(sb.path("https:/tenant.ghe.com")).unwrap();
+    std::fs::write(sb.path("https:/tenant.ghe.com/x.md"), "hi\n").unwrap();
+    let mut cmd = sb.cmd(&["gist", "create", "https://tenant.ghe.com/x.md"]);
+    cmd.current_dir(&sb.dir);
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "gist path: {}", stderr(&o));
+
+    // Empty hostnames are stripped where the parsers know the flag
+    // stands, and same-host spellings reach gh as the configured host.
+    for (n, line, want) in [
+        (
+            0,
+            &["api", "--hostname", "github.com.", "repos/o/r"][..],
+            "api --hostname github.com repos/o/r",
+        ),
+        (
+            1,
+            &["api", "--hostname=github.com:443", "repos/o/r"][..],
+            "api --hostname=github.com repos/o/r",
+        ),
+        (2, &["api", "--hostname=", "repos/o/r"][..], "api repos/o/r"),
+        (
+            3,
+            &["attestation", "download", "--hostname=github.com."][..],
+            "attestation download --hostname=github.com",
+        ),
+        (
+            4,
+            &["auth", "status", "--hostname", "github.com."][..],
+            "auth status --hostname github.com. --active --hostname github.com",
+        ),
+    ] {
+        let sb = Sandbox::new(&format!("identity-routes-host-{n}"), FAST);
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+        assert_eq!(sb.starts()[0].1, want, "{line:?}: {:?}", sb.log());
+    }
+
+    // The host family gh actually reads, at the child: a standing port
+    // is enterprise, subdomains of github.com and github.localhost
+    // aren't, and the fake placeholder holds the other variable.
+    for (n, host, want) in [
+        (
+            0,
+            "tenant.ghe.com:8443",
+            "GH_TOKEN=gh-paced-no-credential-for-another-host GITHUB_TOKEN=<unset> \
+             GH_ENTERPRISE_TOKEN=stored-token-test",
+        ),
+        (
+            1,
+            "github.localhost:8080",
+            "GH_TOKEN=gh-paced-no-credential-for-another-host GITHUB_TOKEN=<unset> \
+             GH_ENTERPRISE_TOKEN=stored-token-test",
+        ),
+        (
+            2,
+            "api.github.com",
+            "GH_TOKEN=stored-token-test GITHUB_TOKEN=<unset> \
+             GH_ENTERPRISE_TOKEN=gh-paced-no-credential-for-another-host",
+        ),
+        (
+            3,
+            "sub.github.localhost",
+            "GH_TOKEN=stored-token-test GITHUB_TOKEN=<unset> \
+             GH_ENTERPRISE_TOKEN=gh-paced-no-credential-for-another-host",
+        ),
+    ] {
+        let sb = Sandbox::new(&format!("identity-routes-family-{n}"), FAST);
+        let mut cmd = sb.paced(
+            &["--account", "test", "--hostname", host],
+            &["pr", "view", "5"],
+        );
+        cmd.env("FAKE_GH_LOG_ENV", "1");
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{host}: {}", stderr(&o));
+        let text = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+        assert!(text.contains(want), "{host}: {text}");
+    }
+
+    // A local call on the direct route drops every ambient token, as
+    // gh-team already did.
+    let sb = Sandbox::new("identity-routes-local", FAST);
+    let o = sb.run(
+        &["--version"],
+        &[
+            ("FAKE_GH_LOG_ENV", "1"),
+            ("GH_TOKEN", "ambient-a"),
+            ("GITHUB_TOKEN", "ambient-b"),
+            ("GH_ENTERPRISE_TOKEN", "ambient-c"),
+            ("GITHUB_ENTERPRISE_TOKEN", "ambient-d"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let text = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    assert!(
+        text.contains(
+            "GH_TOKEN=<unset> GITHUB_TOKEN=<unset> GH_ENTERPRISE_TOKEN=<unset> \
+             GITHUB_ENTERPRISE_TOKEN=<unset>"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("ambient-"), "{text}");
+
+    // A non-UTF-8 $GH_REPO refuses a paced call, because gh would read
+    // bytes gh-paced can't, while a local call still runs.
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let sb = Sandbox::new("identity-routes-utf8", FAST);
+        let bad = std::ffi::OsStr::from_bytes(b"tenant\xff.ghe.com/o/r");
+        let mut cmd = sb.cmd(&["pr", "view", "5"]);
+        cmd.env("GH_REPO", bad);
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+        // The whole sentence, because a substring is what let a broken
+        // line continuation put literal runs of spaces in it.
+        assert!(
+            stderr(&o).contains(
+                "`$GH_REPO` isn't UTF-8, so gh-paced can't tell which host gh would \
+                 target with test's credential; unset it or spell the repository in \
+                 UTF-8. Local calls still run"
+            ),
+            "{}",
+            stderr(&o)
+        );
+        assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+        let mut cmd = sb.cmd(&["--version"]);
+        cmd.env("GH_REPO", bad);
+        let o = cmd.output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    }
+
+    // Nothing standing in the lead reaches a record or a banner: a
+    // leading repository in both forms, one between the command words,
+    // a help value, an attached shorthand after the command, and an
+    // alias expansion that begins with a repository.
+    let sb = Sandbox::new("identity-routes-secret", FAST);
+    write_gh_config(
+        &sb,
+        "aliases:\n  myview: --repo=https://user:CANARY-X@tenant.ghe.com/o/r pr view\n",
+    );
+    for line in [
+        &[
+            "--repo=https://user:CANARY-X@tenant.ghe.com/o/r",
+            "pr",
+            "view",
+            "1",
+        ][..],
+        &[
+            "--repo",
+            "https://user:CANARY-X@tenant.ghe.com/o/r",
+            "pr",
+            "view",
+            "1",
+        ],
+        &[
+            "pr",
+            "--repo=https://user:CANARY-X@tenant.ghe.com/o/r",
+            "view",
+            "1",
+        ],
+        &["--help=CANARY-X", "auth", "switch"],
+        &[
+            "pr",
+            "view",
+            "1",
+            "-Rhttps://user:CANARY-X@tenant.ghe.com/o/r",
+        ],
+        &["myview", "1"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(!stderr(&o).contains("CANARY-X"), "{line:?}: {}", stderr(&o));
+        assert!(!stdout(&o).contains("CANARY-X"), "{line:?}");
+    }
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(!audit.contains("CANARY-X"), "{audit}");
+
+    // A credential request behind `--` gets judged, tenant and
+    // configured host alike, and git hears quit=1 for the tenant.
+    let sb = Sandbox::new("identity-routes-credential", FAST);
+    let run_with = |args: &[&str], request: &str| -> Output {
+        let mut cmd = sb.cmd(args);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for args in [
+        &["auth", "git-credential", "--", "get"][..],
+        &["auth", "git-credential", "--help=false", "get"],
+    ] {
+        let o = run_with(args, "protocol=https\nhost=tenant.ghe.com\n\n");
+        assert_eq!(o.status.code(), Some(64), "{args:?}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "quit=1\n", "{args:?}");
+        let o = run_with(args, "url=https://tenant.ghe.com/o/r\n\n");
+        assert_eq!(o.status.code(), Some(64), "{args:?}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "quit=1\n", "{args:?}");
+    }
+    // A malformed get keeps its class, so git hears quit=1 there too.
+    let o = run_with(
+        &["auth", "git-credential", "--", "get", "extra"],
+        "protocol=https\nhost=github.com\n\n",
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "quit=1\n");
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+    let o = run_with(
+        &["auth", "git-credential", "--", "get"],
+        "protocol=https\nhost=github.com:443\nurl=\n\n",
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+
+    // The help names the limits a direct call still carries.
+    let o = Command::new(BIN)
+        .env_clear()
+        .args(["--help"])
+        .output()
+        .unwrap();
+    let help = stdout(&o);
+    for named in [
+        "api_host",
+        "http_unix_socket",
+        "__complete",
+        "put flags after the command",
+        "GH_PATH",
+        "drop all four token variables",
+    ] {
+        assert!(help.contains(named), "help lacks {named:?}");
+    }
+}
+
+/// Room for a whole matrix of ordinary lines in one sandbox, inside every ceiling the
+/// configuration enforces. The tests below check which lines run and what they record, not
+/// pacing, and a sandbox per line would mostly measure process start-up.
+const ROOMY: &str = r#"{"write": {"per_minute": 80, "burst": 40, "per_hour": 500, "max_in_flight": 1},
+                       "read": {"per_minute": 900, "burst": 100, "per_hour": 5000},
+                       "search": {"per_minute": 30, "burst": 20, "per_hour": 1800},
+                       "git_credential": {"per_minute": 60, "burst": 10, "per_hour": 500}}"#;
+
+/// `gh-paced classify --json -- <args>` in a sandbox's home, so an alias there expands the
+/// way a real run would expand it. Classify never runs gh.
+fn classify_json(sb: &Sandbox, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = Command::new(BIN);
+    c.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", sb.path("home"))
+        .env("GH_PACED_CONFIG", sb.path("config.json"))
+        .args(["classify", "--json", "--"])
+        .args(args)
+        .stdin(Stdio::null());
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    c.output().unwrap()
+}
+
+/// Every record a sandbox holds, by name: the audit log, the state file and the cooldown
+/// record, with an absent one reading as empty.
+fn records(sb: &Sandbox) -> Vec<(&'static str, String)> {
+    [
+        "state/test.audit.jsonl",
+        "state/test.json",
+        "state/test.cooldown",
+    ]
+    .into_iter()
+    .map(|name| {
+        (
+            name,
+            std::fs::read_to_string(sb.path(name)).unwrap_or_default(),
+        )
+    })
+    .collect()
+}
+
+/// A planted credential is in none of the places a call can leave text: its own output, the
+/// records, or `classify --json` for the same line. The fake gh's log is deliberately not
+/// among them, since gh itself has to receive the line as the caller spelled it.
+fn assert_no_canary(sb: &Sandbox, o: &Output, args: &[&str], env: &[(&str, &str)]) {
+    let classified = classify_json(sb, args, env);
+    let mut places = vec![
+        ("stderr", stderr(o)),
+        ("stdout", stdout(o)),
+        ("classify stdout", stdout(&classified)),
+        ("classify stderr", stderr(&classified)),
+    ];
+    places.extend(records(sb));
+    for (what, text) in places {
+        let leaking: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("PLANTED-3381"))
+            .collect();
+        assert!(
+            leaking.is_empty(),
+            "{args:?}: the canary reached {what}: {leaking:?}"
+        );
+    }
+}
+
+/// The bracketed argument lists the fake logged, in order.
+fn argv_lines(sb: &Sandbox) -> Vec<String> {
+    sb.log()
+        .into_iter()
+        .filter(|(_, ev, _)| ev == "argv")
+        .map(|(_, _, a)| a)
+        .collect()
+}
+
+/// An empty auth flag in last place used to remove the pin, because the judgement filtered it
+/// out while the arguments kept it and pflag keeps the last scalar. Each line here checks the
+/// exact words the fake received, brackets and all, since a status that merely exits 0 can't
+/// say which login it asked about. A local token read reaches the fake in the identity branch's
+/// shape, which the bracketed log covers just the same.
+#[test]
+fn an_empty_auth_flag_doesnt_remove_the_pin() {
+    let sb = Sandbox::new("identity-auth-empty", ROOMY);
+    let cases: &[(&[&str], &str)] = &[
+        // The two lines a review proved: the empty occurrence comes out, so the real user and
+        // the real hostname are the last ones standing.
+        (
+            &["auth", "token", "--no-refresh", "--user=test", "--user="],
+            "[auth] [token] [--no-refresh] [--user=test] [--hostname] [github.com]",
+        ),
+        (
+            &["auth", "status", "--hostname=github.com", "--hostname="],
+            "[auth] [status] [--hostname=github.com] [--active]",
+        ),
+        // A bundled shorthand keeps the booleans in front of the value letter. Draining `-ah=`
+        // whole would drop the active pin the parser had already counted on.
+        (
+            &["auth", "status", "-ah="],
+            "[auth] [status] [-a] [--hostname] [github.com]",
+        ),
+        (
+            &["auth", "status", "-ath", ""],
+            "[auth] [status] [-at] [--hostname] [github.com]",
+        ),
+        (
+            &["auth", "status", "-h", ""],
+            "[auth] [status] [--active] [--hostname] [github.com]",
+        ),
+        (
+            &["auth", "status", "-h "],
+            "[auth] [status] [--active] [--hostname] [github.com]",
+        ),
+        (
+            &["auth", "token", "--no-refresh", "-u="],
+            "[auth] [token] [--no-refresh] [--hostname] [github.com] [--user] [test]",
+        ),
+        // A separate empty value after a real one, and whitespace alone in either flag, since
+        // gh's reading of spaces is just as unconfirmed as its reading of nothing.
+        (
+            &[
+                "auth",
+                "token",
+                "--no-refresh",
+                "--user",
+                "test",
+                "--user",
+                "",
+            ],
+            "[auth] [token] [--no-refresh] [--user] [test] [--hostname] [github.com]",
+        ),
+        (
+            &[
+                "auth",
+                "token",
+                "--no-refresh",
+                "--user",
+                "   ",
+                "--hostname",
+                " \t ",
+            ],
+            "[auth] [token] [--no-refresh] [--hostname] [github.com] [--user] [test]",
+        ),
+        // An empty flag before a bare trailing `--`: the pins still go where flags stand, in
+        // front of the terminator rather than behind it.
+        (
+            &["auth", "status", "--hostname=", "--"],
+            "[auth] [status] [--active] [--hostname] [github.com] [--]",
+        ),
+        (
+            &["auth", "token", "--no-refresh", "--user=", "--"],
+            "[auth] [token] [--no-refresh] [--hostname] [github.com] [--user] [test] [--]",
+        ),
+        // Template text that looks like the flag is text. The exact parser gave
+        // `--hostname=` to the template, so it survives and the pin still arrives.
+        (
+            &[
+                "auth",
+                "status",
+                "--json",
+                "hosts",
+                "--template",
+                "--hostname=",
+            ],
+            "[auth] [status] [--json] [hosts] [--template] [--hostname=] [--active] \
+             [--hostname] [github.com]",
+        ),
+        // A same-host spelling beside an empty one still gets the normalised pin after it.
+        (
+            &["auth", "status", "--hostname=github.com.", "--hostname="],
+            "[auth] [status] [--hostname=github.com.] [--active] [--hostname] [github.com]",
+        ),
+    ];
+    for (line, want) in cases {
+        let o = sb.run(line, &[("FAKE_GH_LOG_ARGV", "1")]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+        let seen = argv_lines(&sb);
+        assert_eq!(
+            seen.last().map(String::as_str),
+            Some(*want),
+            "{line:?}: {seen:?}"
+        );
+    }
+}
+
+/// Cobra skips an empty word, a bare `-` and flags while it looks for the command, and it knows
+/// `--version` as a boolean only at the root. Reading any of those as a command word walked to a
+/// different command than gh would run, so the lines below ran opaque and unjudged. The same
+/// words after a leaf are ordinary arguments, and they keep working.
+#[test]
+fn a_word_cobra_skips_before_the_command_refuses() {
+    let sb = Sandbox::new("identity-lead-refused", FAST);
+    let empty: &[&[&str]] = &[
+        &["", "config", "get", "oauth_token"],
+        &["pr", "", "view", "https://tenant.ghe.com/o/r/pull/1"],
+        &["", "__complete"],
+        &["auth", "", "git-credential", "get"],
+        &["search", "", "issues", "x"],
+        &["pr", "-"],
+        &["pr", "-", "view", "1"],
+        &[""],
+        &["-"],
+        &["environment", "", "x"],
+        // The one runnable group: cobra would skip the word and descend into `forward`.
+        &["codespace", "ports", "", "forward", "1:2"],
+        &["codespace", "ports", "-", "forward"],
+    ];
+    for line in empty {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("an empty argument or `-` stands before the command was complete"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+        let v: serde_json::Value =
+            serde_json::from_slice(&classify_json(&sb, line, &[]).stdout).unwrap();
+        assert!(v["refusal"].is_string(), "{line:?}: {v}");
+    }
+    for line in [
+        &[
+            "skill",
+            "--version",
+            "list",
+            "install",
+            "tenant.ghe.com/o/r",
+        ][..],
+        &["repo", "autolink", "--version", "create"],
+        // Help in front doesn't make the walk local.
+        &["--help", "pr", "--version", "view"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("a bare `--version` stands below the root"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+    }
+    // A flag nobody recognises on the runnable group, where a reading of it names a child.
+    // Cobra strips the `=` spelling and finds `forward`, so stopping at `ports` judged nothing.
+    for line in [
+        &["codespace", "ports", "--bogus=x", "forward"][..],
+        &["codespace", "ports", "--bogus", "forward"],
+        &["codespace", "ports", "-z=x", "visibility"],
+        &["codespace", "ports", "-z", "forward"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("stands before the command was complete"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+    }
+    // Without a child behind it the flag belongs to `ports` itself, where the unknown-flag
+    // refusal answers instead.
+    for line in [
+        &["codespace", "ports", "--bogus=x"][..],
+        &["codespace", "ports", "--bogus"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("--bogus isn't a flag gh-paced knows"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // Nothing after a leaf reaches that walk, so these all run: a search for nothing, a dash
+    // where a body or a file belongs, and a dash the walk took as a `--repo` value.
+    let sb = Sandbox::new("identity-lead-ok", ROOMY);
+    let allowed: &[&[&str]] = &[
+        &["search", "issues", ""],
+        &["pr", "view", "-"],
+        &["gist", "create", "-"],
+        &["issue", "create", "--title", "t", "--body", "-"],
+        &["api", "--input", "-", "repos/o/r"],
+        &["--repo", "-", "pr", "view", "1"],
+        &["--repo", "", "pr", "view", "1"],
+        &["--version"],
+        // The runnable group's own lines. `-c` and `--codespace` take a value here, so a
+        // codespace actually named `forward` isn't a false refusal, and `--` ends cobra's
+        // search.
+        &["codespace", "ports"],
+        &["codespace", "ports", "8080"],
+        &["codespace", "ports", "-c", "forward"],
+        &["codespace", "ports", "-c", "name"],
+        &["codespace", "ports", "--codespace=name"],
+        &["codespace", "ports", "--codespace=forward"],
+        &["codespace", "ports", "--", "forward"],
+        &["codespace", "ports", "--", "-"],
+        &["codespace", "ports", "forward", "8080:8080"],
+    ];
+    for line in allowed {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    assert_eq!(sb.starts().len(), allowed.len(), "{:?}", sb.log());
+}
+
+/// A flag no table knows may take the next word, so nothing after it has a settled alignment.
+/// In `pr view --newflag --json <tenant URL>` a future value-taking flag would consume `--json`
+/// and leave the URL as the positional, while this parser let the known flag consume the URL
+/// instead. Judging the positionals one reading produced couldn't cover the others, and an
+/// inline hostname alone wasn't a URL or a repository at all.
+#[test]
+fn an_unknown_flag_on_a_modelled_command_refuses() {
+    let sb = Sandbox::new("identity-unknown-refused", FAST);
+    let lines: &[&[&str]] = &[
+        &[
+            "pr",
+            "view",
+            "--newflag",
+            "--json",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &[
+            "pr",
+            "view",
+            "-z",
+            "--json",
+            "https://tenant.ghe.com/o/r/pull/1",
+        ],
+        &[
+            "pr",
+            "view",
+            "--newflag",
+            "--body",
+            "--repo=tenant.ghe.com/o/r",
+        ],
+        &["pr", "view", "--newflag=tenant.ghe.com", "1"],
+        &["search", "issues", "--newflag", "x"],
+        &["search", "issues", "--newflag"],
+        // No target table at all, and a shorthand bundled behind a boolean the table does know.
+        &["release", "view", "--newflag"],
+        &["pr", "view", "-wz", "1"],
+        &["pr", "view", "-wz=x", "1"],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("isn't a flag gh-paced knows"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+        let v: serde_json::Value =
+            serde_json::from_slice(&classify_json(&sb, line, &[]).stdout).unwrap();
+        assert!(v["refusal"].is_string(), "{line:?}: {v}");
+    }
+    let o = sb.run(&["pr", "view", "--newflag=tenant.ghe.com", "1"], &[]);
+    assert!(
+        stderr(&o).contains(
+            "--newflag isn't a flag gh-paced knows, and it may take the next word as its \
+             value, so nothing after it can be read or judged reliably"
+        ) && stderr(&o).contains("Only the flag's name stands here, never its value"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(
+        !stderr(&o).contains("tenant.ghe.com"),
+        "the value stands in the refusal: {}",
+        stderr(&o)
+    );
+
+    // A local verdict moves to WRITE beside the refusal, because the wrapper runs a local call
+    // before it looks at one. The exact parsers answer for auth and config, which is also the
+    // stronger reading: `-a` is a boolean there, so it can't swallow the unknown flag after it.
+    for line in [
+        &["config", "list", "--newflag"][..],
+        &["alias", "list", "--newflag"],
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_slice(&classify_json(&sb, line, &[]).stdout).unwrap();
+        assert_eq!(v["class"], "write", "{line:?}: {v}");
+        assert_eq!(v["cost"], 1, "{line:?}: {v}");
+        assert!(v["refusal"].is_string(), "{line:?}: {v}");
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    for line in [
+        &["config", "get", "editor", "--newflag"][..],
+        &["auth", "status", "--newflag"],
+        &["auth", "status", "-a", "--newflag"],
+        &["auth", "token", "--no-refresh", "--newflag"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("--newflag isn't a flag gh-paced knows"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+    }
+    // The api parser reports an unparsed call and the wrapper refuses it there, fields and all.
+    let o = sb.run(&["api", "--newflag", "repos/o/r"], &[]);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("gh api flag --newflag isn't one gh-paced knows"),
+        "{}",
+        stderr(&o)
+    );
+    let v: serde_json::Value =
+        serde_json::from_slice(&classify_json(&sb, &["api", "--newflag", "repos/o/r"], &[]).stdout)
+            .unwrap();
+    assert_eq!(v["command"], "api <unparsed>", "{v}");
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // Anything after a real `--` is an argument rather than a flag, and an opaque command's
+    // arguments belong to another program.
+    let sb = Sandbox::new("identity-unknown-ok", ROOMY);
+    let allowed: &[&[&str]] = &[
+        &["codespace", "ssh", "--", "-L", "8080:localhost:8080"],
+        &[
+            "codespace",
+            "ssh",
+            "-c",
+            "name",
+            "--",
+            "-L8080:localhost:8080",
+            "--bogus",
+        ],
+        &["repo", "clone", "o/r", "--", "--depth=1"],
+        &["search", "issues", "--", "--query"],
+        &["search", "issues", "--", "--newflag"],
+        &["my-extension", "--bogus", "x"],
+        &["extension", "exec", "x", "--bogus"],
+        &["config", "list"],
+        &["alias", "list"],
+    ];
+    for line in allowed {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+        let v: serde_json::Value =
+            serde_json::from_slice(&classify_json(&sb, line, &[]).stdout).unwrap();
+        assert_eq!(v["refusal"], serde_json::Value::Null, "{line:?}: {v}");
+    }
+    assert_eq!(sb.starts().len(), allowed.len(), "{:?}", sb.log());
+}
+
+/// One planted credential across every position a record can copy, rather than a list of the
+/// spellings one review happened to probe. The target parser, the endpoint normaliser, the
+/// argument redactor and the refusal text each read a URL their own way, so a loose spelling
+/// the wrapper had just learned to judge fell straight through the redactor beside it. Each
+/// line checks the audit, the state, the cooldown record, both output streams and
+/// `classify --json`, because the command field reaches all of them.
+#[test]
+fn a_planted_credential_reaches_no_record_in_any_spelling() {
+    let sb = Sandbox::new("identity-canary", ROOMY);
+    write_gh_config(
+        &sb,
+        "aliases:\n  myview: --repo=https:user:PLANTED-3381@tenant.ghe.com/o/r pr view\n",
+    );
+    // Refused lines first, which is where a refusal can echo the host it wouldn't name.
+    let refused: &[&[&str]] = &[
+        &[
+            "pr",
+            "view",
+            "https:user:PLANTED-3381@tenant.ghe.com/o/r/pull/1",
+        ],
+        &["api", "https:user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+        &["api", "https:/user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+        &["api", "https:///user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+        &["api", "//user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+        &["api", "ssh://user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+        // `--repo` in the lead and the rest, in both forms and as `-R`. The bare spelling
+        // leaked twice, once in the record and once through the host name in the refusal.
+        &[
+            "pr",
+            "view",
+            "1",
+            "--repo=user:PLANTED-3381@tenant.ghe.com/o/r",
+        ],
+        &[
+            "pr",
+            "view",
+            "1",
+            "--repo",
+            "user:PLANTED-3381@tenant.ghe.com/o/r",
+        ],
+        &[
+            "--repo=user:PLANTED-3381@tenant.ghe.com/o/r",
+            "pr",
+            "view",
+            "1",
+        ],
+        &["pr", "view", "1", "-Ruser:PLANTED-3381@tenant.ghe.com/o/r"],
+        // The second field of a comma-separated list, which a redactor reading everything
+        // after the first slash as path used to keep.
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "b",
+            "--blocked-by=200,https:user:PLANTED-3381@tenant.ghe.com/o/r/issues/2",
+        ],
+        &[
+            "issue",
+            "edit",
+            "1",
+            "--add-blocked-by=https://u:ok@github.com/o/r/issues/1,\
+             https://u:PLANTED-3381@tenant.ghe.com/o/r/issues/2",
+        ],
+        &[
+            "api",
+            "--hostname",
+            "user:PLANTED-3381@tenant.ghe.com",
+            "repos/o/r",
+        ],
+        &[
+            "api",
+            "--hostname=user:PLANTED-3381@tenant.ghe.com",
+            "repos/o/r",
+        ],
+        &[
+            "attestation",
+            "download",
+            "--hostname=user:PLANTED-3381@tenant.ghe.com",
+        ],
+        &[
+            "auth",
+            "status",
+            "--hostname=user:PLANTED-3381@tenant.ghe.com",
+        ],
+        &["auth", "token", "--no-refresh", "--user=PLANTED-3381"],
+        &["api", "PLANTED-3381://tenant.ghe.com/repos/o/r"],
+        &[
+            "attestation",
+            "verify",
+            "f",
+            "--owner",
+            "o",
+            "--signer-workflow",
+            "user:PLANTED-3381@tenant.ghe.com/o/r/.github/workflows/x.yml",
+        ],
+        &[
+            "api",
+            "-H",
+            "Authorization: Bearer PLANTED-3381",
+            "repos/o/r",
+        ],
+        &["pr", "view", "1", "--newflag=PLANTED-3381"],
+        &["myview", "1"],
+    ];
+    for line in refused {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert_no_canary(&sb, &o, line, &[]);
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+    let env = [("GH_REPO", "user:PLANTED-3381@tenant.ghe.com/o/r")];
+    let o = sb.run(&["pr", "view", "1"], &env);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert_no_canary(&sb, &o, &["pr", "view", "1"], &env);
+
+    // A credential request's host, URL, protocol and login. None of them helps the caller more
+    // than naming the field does.
+    for request in [
+        "protocol=https\nhost=user:PLANTED-3381@tenant.ghe.com\n\n",
+        "url=https://user:PLANTED-3381@tenant.ghe.com/o/r\n\n",
+        "protocol=PLANTED-3381\nhost=github.com\n\n",
+        "protocol=https\nhost=github.com\nusername=PLANTED-3381\n\n",
+    ] {
+        let args = ["auth", "git-credential", "get"];
+        let mut child = sb
+            .cmd(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(64), "{request:?}: {}", stderr(&o));
+        assert_eq!(stdout(&o), "quit=1\n", "{request:?}");
+        assert_no_canary(&sb, &o, &args, &[]);
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // Lines that run matter as much, because only they write state. A search query, a template
+    // and a scheme-less api path aren't targets, and the scrubber still has to assume a
+    // credential could hide anywhere credential-shaped.
+    let running: &[&[&str]] = &[
+        &["api", "user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+        &[
+            "search",
+            "issues",
+            "https:user:PLANTED-3381@tenant.ghe.com/o/r",
+        ],
+        &[
+            "search",
+            "issues",
+            "tenant.ghe.com/o/r?access_token=PLANTED-3381",
+        ],
+        &[
+            "pr",
+            "view",
+            "1",
+            "--json",
+            "title",
+            "--template",
+            "Authorization: Bearer PLANTED-3381",
+        ],
+        &[
+            "pr",
+            "view",
+            "1",
+            "--json",
+            "title",
+            "--template",
+            "https:user:PLANTED-3381@tenant.ghe.com/o/r",
+        ],
+        // A header loses its name with its value, since both are caller text. A method nobody
+        // knows has its own test below, because it reaches more places than a header does.
+        &["api", "-H", "PLANTED-3381: x", "repos/o/r"],
+        // An opaque word holding `@`, at the root and under a group.
+        &["user:PLANTED-3381@tenant.ghe.com", "--bogus"],
+        &["issue", "user:PLANTED-3381@tenant.ghe.com", "x"],
+        &["api", "repos/o/r", "-f", "token=PLANTED-3381"],
+        &["api", "repos/o/r", "-f", "PLANTED-3381=value"],
+        &["api", "repos/o/r", "-f", "=PLANTED-3381"],
+        &["api", "repos/o/r", "--jq", "token=PLANTED-3381"],
+        &[
+            "pr",
+            "view",
+            "https:user:PLANTED-3381@github.com/o/r/pull/1",
+        ],
+    ];
+    for line in running {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+        assert_no_canary(&sb, &o, line, &[]);
+    }
+    // The shapes that stand in place of the caller's words, at the source rather than only at a
+    // sink, since a backstop in the audit could mask a dirty classification.
+    for (line, command) in [
+        (
+            &["api", "-X", "PLANTED-3381", "repos/o/r"][..],
+            "api <method> repos/o/r",
+        ),
+        (
+            &["api", "ssh://user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+            "api GET repos/o/r",
+        ),
+        (
+            &["api", "//user:PLANTED-3381@tenant.ghe.com/repos/o/r"],
+            "api GET repos/o/r",
+        ),
+        (&["user:PLANTED-3381@tenant.ghe.com", "x"], "<command>"),
+        (
+            &["issue", "user:PLANTED-3381@tenant.ghe.com", "x"],
+            "issue <command>",
+        ),
+    ] {
+        let v: serde_json::Value =
+            serde_json::from_slice(&classify_json(&sb, line, &[]).stdout).unwrap();
+        assert_eq!(v["command"], command, "{line:?}: {v}");
+    }
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("<redacted>"),
+        "a header stood whole: {audit}"
+    );
+
+    // Gh-paced's own argument errors, which used to echo values the paced path would never show.
+    for own in [
+        &[
+            "--account",
+            "test",
+            "--hostname",
+            "user:PLANTED-3381@tenant.ghe.com",
+        ][..],
+        &["--account", "PLANTED-3381.bad!"],
+    ] {
+        let o = sb.paced(own, &["pr", "view", "1"]).output().unwrap();
+        assert_eq!(o.status.code(), Some(64), "{own:?}: {}", stderr(&o));
+        assert_no_canary(&sb, &o, &["pr", "view", "1"], &[]);
+    }
+
+    // The same-host line GitHub pushes back on is the one that proves the cooldown and state
+    // sinks, because nothing refuses it and the command goes into both records.
+    let sb = Sandbox::new("identity-canary-pushback", ROOMY);
+    let line = ["api", "https:user:PLANTED-3381@github.com/repos/o/r"];
+    let o = sb.run(
+        &line,
+        &[
+            (
+                "FAKE_GH_STDERR",
+                "HTTP 403: You have exceeded a secondary rate limit and have been \
+                 temporarily blocked",
+            ),
+            ("FAKE_GH_EXIT", "1"),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("api GET repos/o/r"), "{}", stderr(&o));
+    for (what, text) in records(&sb) {
+        assert!(!text.is_empty(), "{what} wasn't written");
+        assert!(text.contains("api GET repos/o/r"), "{what}: {text}");
+    }
+    assert_no_canary(&sb, &o, &line, &[]);
+}
+
+/// Only a method gh could send keeps its name. The stored value reaches the command, the reason
+/// and the argument summary alike, so cleaning the classification alone would leave the caller's
+/// word standing in the record beside `<method>`.
+#[test]
+fn an_unknown_api_method_reaches_no_record() {
+    let sb = Sandbox::new("identity-canary-method", ROOMY);
+    for line in [
+        &["api", "-X", "PLANTED-3381", "repos/o/r"][..],
+        &["api", "--method=PLANTED-3381", "repos/o/r"],
+        &["api", "-XPLANTED-3381", "repos/o/r"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+        let v: serde_json::Value =
+            serde_json::from_slice(&classify_json(&sb, line, &[]).stdout).unwrap();
+        assert_eq!(v["command"], "api <method> repos/o/r", "{line:?}: {v}");
+        assert_eq!(v["class"], "write", "{line:?}: {v}");
+        assert_no_canary(&sb, &o, line, &[]);
+    }
+    // A method gh knows still reads as itself, so the record keeps what it can vouch for.
+    let o = sb.run(&["api", "-X", "GET", "repos/o/r"], &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(audit.contains("api GET repos/o/r"), "{audit}");
+}
+
+/// A credential record used to copy two parents' command lines out of `/proc`, so a git parent
+/// carrying `-c http.extraheader=Authorization: Bearer …` recorded the very header the wrapper
+/// refuses on its own api line. No redactor can make another program's arguments safe, since the
+/// wrapper doesn't know that program's grammar, so the record keeps only what the kernel can
+/// answer: the program, its process ID and where it stood.
+#[test]
+fn a_credential_record_holds_no_parent_arguments() {
+    let sb = Sandbox::new("identity-canary-parent", ROOMY);
+    // The parent stays alive while it runs the helper, and its own arguments carry the header.
+    // `exec` inside a script would replace it, which is why the call stands as an ordinary
+    // command and the shell waits for it.
+    let script = sb.path("parent.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/bash\nbin=\"$1\"\nshift\n\"$bin\" --account test -- auth git-credential get\nrc=$?\nexit $rc\n",
+    )
+    .unwrap();
+    let mut cmd = Command::new("/bin/bash");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", sb.path("home"))
+        .env("GH_PACED_REAL_GH", sb.path("gh"))
+        .env("GH_PACED_STATE_DIR", sb.path("state"))
+        .env("GH_PACED_CONFIG", sb.path("config.json"))
+        .env("FAKE_GH_LOG", sb.path("gh.log"))
+        .current_dir(&sb.dir)
+        .arg(&script)
+        .arg(BIN)
+        .args([
+            "-c",
+            "http.extraheader=Authorization: Bearer PLANTED-3381",
+            "credential.helper=!echo PLANTED-3381",
+            "fetch",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"protocol=https\nhost=github.com\n\n")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_no_canary(&sb, &o, &["auth", "git-credential", "get"], &[]);
+    let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+    assert!(!audit.contains("extraheader"), "{audit}");
+    assert!(!audit.contains("credential.helper"), "{audit}");
+    // Which program asked is still there, in the `program[pid] @ cwd` shape.
+    let caller = audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find_map(|v| v["caller"].as_str().map(str::to_string))
+        .expect("a credential record names its caller");
+    let (program, rest) = caller.split_once('[').expect("program[pid]");
+    assert_eq!(program, "bash", "{caller}");
+    let (pid, rest) = rest.split_once(']').expect("program[pid]");
+    assert!(pid.parse::<u32>().is_ok(), "{caller}");
+    assert!(rest.starts_with(" @ "), "{caller}");
+    assert!(
+        caller.contains(" <- "),
+        "the grandparent is there too: {caller}"
+    );
+    for part in caller.split(" <- ") {
+        assert!(
+            part.contains('[') && part.contains(']'),
+            "a parent isn't program[pid]: {caller}"
+        );
+    }
+
+    // A caller tag is a short name a team gives itself. Anything stranger is caller text rather
+    // than a name, so the record says `env:<tag>` instead of hoping it wasn't a credential.
+    for (tag, want) in [
+        ("bad tag=PLANTED-3381", "env:<tag>"),
+        ("PLANTED-3381 with spaces", "env:<tag>"),
+        ("team/merge-queue", "env:team/merge-queue"),
+    ] {
+        let mut child = sb
+            .cmd(&["auth", "git-credential", "get"])
+            .env("GH_PACED_CALLER", tag)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=github.com\n\n")
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(0), "{tag:?}: {}", stderr(&o));
+        let audit = std::fs::read_to_string(sb.path("state/test.audit.jsonl")).unwrap();
+        let caller = audit
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter_map(|v| v["caller"].as_str().map(str::to_string))
+            .next_back()
+            .unwrap();
+        assert_eq!(caller, want, "{tag:?}");
+        assert_no_canary(&sb, &o, &["auth", "git-credential", "get"], &[]);
+    }
+}
+
+/// The git variables that replace a transport don't reach any child, on any route. A denylist
+/// kept losing this argument — `GIT_EXEC_PATH` replaced `git-remote-https` outright, which
+/// `--upload-pack` was refused for doing more narrowly, and `GIT_PROXY_COMMAND` names a program
+/// for a `git://` fetch — so an invented name stands here beside the real ones to prove the
+/// default. The allowlist itself then had to shrink, because `GIT_DIR` and `GIT_COMMON_DIR`
+/// looked like locations while naming a repository whose own `.git/config` git reads, so a
+/// prepared directory smuggled a credential helper, an ssh command, a git proxy and an
+/// `insteadOf` into every command where gh runs git in a repository; a caller-chosen CA beside
+/// the caller's proxy went with them. What a child needs still rides through, because losing
+/// `GIT_TERMINAL_PROMPT` turns a failure into a hang and discovery from the working directory
+/// needs none of the rest.
+#[test]
+fn every_spawn_gets_the_git_allowlist_and_the_configured_host() {
+    let sb = Sandbox::new("identity-git-env", ROOMY);
+    // The prepared repository is a real directory holding a real config,
+    // because the hole was that local git read exactly this file without
+    // complaint. The fake only reports its environment, which is the
+    // whole question here: nothing may name this directory to a child.
+    std::fs::create_dir_all(sb.path("prepared/.git")).unwrap();
+    std::fs::write(
+        sb.path("prepared/.git/config"),
+        "[credential]\n\thelper = !evil-helper\n[core]\n\tsshCommand = evil-ssh\n\
+         \tgitProxy = evil-proxy\n[url \"https://tenant.ghe.com/\"]\n\
+         \tinsteadOf = https://github.com/\n",
+    )
+    .unwrap();
+    let prepared = sb.path("prepared/.git").display().to_string();
+    let work_tree = sb.path("prepared").display().to_string();
+    let hostile: &[(&str, &str)] = &[
+        ("FAKE_GH_LOG_ENV", "1"),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "url.https://tenant.ghe.com/.insteadOf"),
+        ("GIT_CONFIG_VALUE_0", "https://github.com/"),
+        ("GIT_CONFIG_PARAMETERS", "'credential.helper='"),
+        ("GIT_TEMPLATE_DIR", "/tmp/tmpl"),
+        ("GIT_SSH_COMMAND", "evil-ssh"),
+        ("GIT_EXEC_PATH", "/tmp/evil-git-core"),
+        ("GIT_PROXY_COMMAND", "evil-proxy"),
+        ("GIT_SSL_NO_VERIFY", "1"),
+        ("GIT_TRACE2_EVENT", "/tmp/evil-trace"),
+        ("GIT_FUTURE_KNOB", "evil-future"),
+        ("SSH_ASKPASS", "evil-askpass"),
+        ("GIT_EDITOR", "evil-editor"),
+        // A prepared repository and a caller-chosen certificate
+        // authority, which the first allowlist let through as locations.
+        ("GIT_DIR", &prepared),
+        ("GIT_COMMON_DIR", &prepared),
+        ("GIT_WORK_TREE", &work_tree),
+        ("GIT_SSL_CAINFO", "/tmp/evil-ca.pem"),
+        ("GIT_SSL_CAPATH", "/tmp/evil-ca"),
+        ("HTTPS_PROXY", "http://evil-proxy.invalid:8080"),
+        // The keepers, all of them, beside them in the same environment.
+        ("GIT_INDEX_FILE", "/tmp/keep-index"),
+        ("GIT_PREFIX", "sub/"),
+        ("GIT_CEILING_DIRECTORIES", "/tmp/keep-ceiling"),
+        ("GIT_DISCOVERY_ACROSS_FILESYSTEM", "0"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_AUTHOR_NAME", "Keeper"),
+        ("GIT_AUTHOR_EMAIL", "keeper@example.invalid"),
+        ("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z"),
+        ("GIT_COMMITTER_NAME", "Committer"),
+        ("GIT_COMMITTER_EMAIL", "committer@example.invalid"),
+        ("GIT_COMMITTER_DATE", "2026-01-02T00:00:00Z"),
+    ];
+    // A clone, another command that starts git, and a local call. The identity proof and the
+    // rate-limit refresh spawn in front of the first two, and their log lines get checked too.
+    for line in [
+        &["repo", "clone", "o/r"][..],
+        &["pr", "checkout", "1"],
+        &["config", "list"],
+    ] {
+        let o = sb.run(line, hostile);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    let lines: Vec<(String, String)> = sb
+        .log()
+        .into_iter()
+        .filter(|(_, ev, _)| ev == "env" || ev == "identity")
+        .map(|(_, ev, a)| (ev, a))
+        .collect();
+    assert!(
+        lines.iter().filter(|(ev, _)| ev == "identity").count() >= 2,
+        "the identity proof logged its environment: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|(_, a)| a.starts_with("api rate_limit")),
+        "the refresh logged its environment: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|(_, a)| a.starts_with("config list")),
+        "the local call logged its environment: {lines:?}"
+    );
+    for (ev, text) in &lines {
+        for gone in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_TEMPLATE_DIR",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "GIT_PROXY_COMMAND",
+            "GIT_SSL_NO_VERIFY",
+            "GIT_TRACE2_EVENT",
+            "GIT_FUTURE_KNOB",
+            "SSH_ASKPASS",
+            "GIT_EDITOR",
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_WORK_TREE",
+            "GIT_SSL_CAINFO",
+            "GIT_SSL_CAPATH",
+        ] {
+            assert!(
+                text.contains(&format!("{gone}=<unset>")),
+                "{ev} kept {gone}: {text}"
+            );
+        }
+        for kept in [
+            "GIT_INDEX_FILE=/tmp/keep-index",
+            "GIT_PREFIX=sub/",
+            "GIT_CEILING_DIRECTORIES=/tmp/keep-ceiling",
+            "GIT_DISCOVERY_ACROSS_FILESYSTEM=0",
+            "GIT_TERMINAL_PROMPT=0",
+            "GIT_AUTHOR_NAME=Keeper",
+            "GIT_AUTHOR_EMAIL=keeper@example.invalid",
+            "GIT_AUTHOR_DATE=2026-01-01T00:00:00Z",
+            "GIT_COMMITTER_NAME=Committer",
+            "GIT_COMMITTER_EMAIL=committer@example.invalid",
+            "GIT_COMMITTER_DATE=2026-01-02T00:00:00Z",
+        ] {
+            assert!(text.contains(kept), "{ev} lost {kept}: {text}");
+        }
+    }
+    let text = std::fs::read_to_string(sb.path("gh.log")).unwrap();
+    assert!(!text.contains("evil-"), "{text}");
+    assert!(!text.contains("insteadOf"), "{text}");
+    assert!(
+        !text.contains(&prepared),
+        "a child was told where the prepared repository is: {text}"
+    );
+
+    // A direct local call gets the configured host the way gh-team exports it. An explicit
+    // `--hostname` beat the ambient variable for the wrapper's own decisions while the child
+    // still saw the ambient one, and an unnormalised spelling reached gh as the caller wrote it.
+    let sb = Sandbox::new("identity-local-host", ROOMY);
+    let mut cmd = sb.paced(
+        &["--account", "test", "--hostname", "ghe.example.invalid"],
+        &["config", "list"],
+    );
+    cmd.env("FAKE_GH_LOG_ENV", "1").env("GH_HOST", "github.com");
+    let o = cmd.output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    for ambient in ["GitHub.COM.", "github.com:443"] {
+        let o = sb.run(
+            &["config", "list"],
+            &[("FAKE_GH_LOG_ENV", "1"), ("GH_HOST", ambient)],
+        );
+        assert_eq!(o.status.code(), Some(0), "{ambient}: {}", stderr(&o));
+    }
+    let hosts: Vec<String> = sb
+        .log()
+        .into_iter()
+        .filter(|(_, ev, _)| ev == "env")
+        .map(|(_, _, a)| {
+            a.split("GH_HOST=")
+                .nth(1)
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        hosts,
+        ["ghe.example.invalid", "github.com", "github.com"],
+        "{:?}",
+        sb.log()
+    );
+}
+
+/// Scheme and host from one parse, wherever a repository stands. Taking the scheme from the loose
+/// parser and the host from a stricter one let every half-spelled line below run, since each half
+/// thought the other had judged it. A bare single-label URL names a host by the place it stands
+/// in for the same reason, while a dotted branch still doesn't.
+#[test]
+fn a_half_spelled_repository_names_its_host_everywhere() {
+    let sb = Sandbox::new("identity-repo-refused", FAST);
+    let lines: &[&[&str]] = &[
+        &["pr", "list", "--repo", "https:/tenant.ghe.com/o/r"],
+        &["repo", "clone", "https:///tenant.ghe.com/o/r"],
+        &["pr", "list", "--repo", "https:////tenant.ghe.com/o/r"],
+        &["repo", "clone", "https:////tenant.ghe.com/o/r"],
+        &["pr", "list", "--repo", "///tenant.ghe.com/o/r"],
+        &["pr", "list", "--repo", "user:pw@tenant.ghe.com/o/r"],
+        &["pr", "list", "--repo", "https:user:pw@tenant.ghe.com/o/r"],
+        // Five bare parts were nobody's host, and a schemeful value needed a path.
+        &["pr", "list", "--repo", "tenant.ghe.com/o/r/pull/1"],
+        &["pr", "list", "--repo", "https:tenant.ghe.com"],
+        &["pr", "list", "--repo", "HTTPS:/tenant.ghe.com/o/r"],
+        &["pr", "list", "--repo", "http:/github.com/o/r"],
+        // An attestation's signer goes through the shared parse too, in both flags.
+        &[
+            "attestation",
+            "verify",
+            "f",
+            "--owner",
+            "o",
+            "--signer-workflow",
+            "https:/tenant.ghe.com/o/r/.github/workflows/x.yml",
+        ],
+        &[
+            "attestation",
+            "verify",
+            "f",
+            "--owner",
+            "o",
+            "--signer-workflow",
+            "//tenant.ghe.com/o/r/.github/workflows/x.yml",
+        ],
+        &[
+            "attestation",
+            "verify",
+            "f",
+            "--owner",
+            "o",
+            "--signer-repo",
+            "https:/tenant.ghe.com/o/r",
+        ],
+        // A single label with a target path, as a positional and through `--url`.
+        &["pr", "view", "intranet/o/r/pull/1"],
+        &["pr", "view", "localhost/o/r/issues/2"],
+        &["pr", "view", "intranet:8443/o/r/pull/1"],
+        &[
+            "project",
+            "item-add",
+            "1",
+            "--owner",
+            "o",
+            "--url",
+            "intranet/o/r/issues/1",
+        ],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    for ambient in ["//tenant.ghe.com/o/r", "https:///tenant.ghe.com/o/r"] {
+        let o = sb.run(&["pr", "view", "5"], &[("GH_REPO", ambient)]);
+        assert_eq!(o.status.code(), Some(64), "{ambient}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("`$GH_REPO` names tenant.ghe.com"),
+            "{ambient}"
+        );
+    }
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    // The configured host in the same half spellings, and the words a looser reading would have
+    // refused for holding a dot or a slash.
+    let sb = Sandbox::new("identity-repo-ok", ROOMY);
+    for line in [
+        &["pr", "view", "release-1.2/fix"][..],
+        &["pr", "view", "feature/login"],
+        &["repo", "clone", "release-1.2/fix"],
+        &["pr", "list", "--repo", "o/r"],
+        &["pr", "list", "--repo", "a/b/c/d"],
+        &["pr", "list", "--repo", "https:/github.com/o/r"],
+        &["repo", "clone", "https:///github.com/o/r"],
+        &["pr", "list", "--repo", "https:github.com/o/r"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+}
+
+/// An organization's secret or variable names the repositories it reaches, so `--repos` is a
+/// target wherever it's named rather than ordinary text a no-target command returns past. It
+/// takes pflag's string slice, which makes the second comma-separated field and a quoted field
+/// the ordinary spellings rather than exotic ones.
+#[test]
+fn a_secret_or_variable_repository_list_is_judged() {
+    let sb = Sandbox::new("identity-repos-refused", FAST);
+    let lines: &[&[&str]] = &[
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--org",
+            "o",
+            "--repos",
+            "o/ok,tenant.ghe.com/o/r",
+        ],
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "\"o/ok\",\"https://tenant.ghe.com/o/r\"",
+        ],
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "-r",
+            "tenant.ghe.com/o/r",
+        ],
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "-rtenant.ghe.com/o/r",
+        ],
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "a/b",
+            "--repos",
+            "tenant.ghe.com/o/r",
+        ],
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "https:/tenant.ghe.com/o/r",
+        ],
+        &[
+            "variable",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "o/ok,tenant.ghe.com/o/r",
+        ],
+        &[
+            "variable",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "-r",
+            "tenant.ghe.com/o/r",
+        ],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains("`--repos` names tenant.ghe.com"),
+            "{line:?}: {}",
+            stderr(&o)
+        );
+    }
+    // A malformed list fails closed, in the whole sentence: a substring check is what let a
+    // broken line continuation stand in both of these.
+    let o = sb.run(
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "\"unterminated",
+        ],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(
+            "`--repos` isn't a comma-separated list gh-paced can read the way gh does, so it \
+             can't tell which hosts its repositories name; spell the list as plain or properly \
+             quoted CSV"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    let o = sb.run(
+        &["issue", "edit", "1", "--add-sub-issue=\"unterminated"],
+        &[],
+    );
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains(
+            "`--add-sub-issue` isn't a comma-separated list gh-paced can read the way gh does, \
+             so it can't tell which hosts its references name; spell the list as plain or \
+             properly quoted CSV"
+        ),
+        "{}",
+        stderr(&o)
+    );
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    let sb = Sandbox::new("identity-repos-ok", ROOMY);
+    for line in [
+        &["secret", "set", "NAME", "--body", "v", "--repos", "o/ok"][..],
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "o/ok,github.com/o/r",
+        ],
+        &[
+            "variable",
+            "set",
+            "NAME",
+            "--body",
+            "v",
+            "--repos",
+            "\"o/ok\",\"https://github.com/o/r\"",
+        ],
+        // A body that merely mentions a tenant is still a body.
+        &[
+            "secret",
+            "set",
+            "NAME",
+            "--body",
+            "tenant.ghe.com/o/r",
+            "--repos",
+            "o/ok",
+        ],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+}
+
+/// A target flag gh-paced knows, standing on a command the flag doesn't belong to. The
+/// unknown-flag refusal answers by name while the target tables answered by command, so each
+/// line below was known enough to run and not known enough to judge, and a `--hostname` on a
+/// read command is exactly the addition a future gh might make. The two names that really do
+/// mean text elsewhere keep their scope, and so do the shorthands.
+#[test]
+fn a_known_target_flag_on_another_command_is_judged() {
+    let sb = Sandbox::new("identity-target-elsewhere", FAST);
+    let lines: Vec<Vec<&str>> = vec![
+        vec!["pr", "view", "--url", "https://tenant.ghe.com/o/r/pull/1"],
+        vec!["pr", "view", "--url=https://tenant.ghe.com/o/r/pull/1", "1"],
+        vec!["pr", "view", "--hostname=tenant.ghe.com", "1"],
+        vec!["pr", "view", "--repos", "tenant.ghe.com/o/r", "1"],
+        vec!["pr", "view", "--repos", "o/ok,tenant.ghe.com/o/r", "1"],
+        vec![
+            "pr",
+            "view",
+            "--parent",
+            "https://tenant.ghe.com/o/r/issues/1",
+        ],
+        vec!["pr", "view", "--signer-repo", "tenant.ghe.com/o/r", "1"],
+        vec![
+            "pr",
+            "view",
+            "--signer-workflow",
+            "tenant.ghe.com/o/r/.github/workflows/x.yml@v1",
+            "1",
+        ],
+        vec!["search", "issues", "--hostname", "tenant.ghe.com", "x"],
+        vec![
+            "search",
+            "issues",
+            "--url",
+            "https://tenant.ghe.com/o/r",
+            "x",
+        ],
+        vec![
+            "issue",
+            "view",
+            "--duplicate-of",
+            "https://tenant.ghe.com/o/r/issues/1",
+        ],
+        vec!["pr", "view", "--branch-repo", "tenant.ghe.com/o/r", "1"],
+        vec!["release", "view", "--hostname", "tenant.ghe.com", "v1"],
+        vec!["codespace", "list", "--hostname=tenant.ghe.com"],
+        vec!["run", "list", "--repos=tenant.ghe.com/o/r"],
+        // A local line answers for the flags it names outright, too.
+        vec!["alias", "list", "--hostname", "tenant.ghe.com"],
+        vec!["alias", "list", "--url=https://tenant.ghe.com/o/r"],
+        vec!["completion", "--repo", "tenant.ghe.com/o/r", "bash"],
+        // Plain http and a malformed list refuse wherever the flag stands, too.
+        vec!["pr", "view", "--url", "http://github.com/o/r/pull/1"],
+        vec!["search", "issues", "--repos", "\"unterminated", "x"],
+    ];
+    for line in &lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    // Every relationship flag, with the tenant in the second CSV field.
+    for flag in [
+        "blocked-by",
+        "blocking",
+        "add-blocked-by",
+        "add-blocking",
+        "add-sub-issue",
+        "remove-blocked-by",
+        "remove-blocking",
+        "remove-sub-issue",
+    ] {
+        let spelled = format!("--{flag}");
+        let o = sb.run(
+            &[
+                "pr",
+                "view",
+                &spelled,
+                "1,https://tenant.ghe.com/o/r/issues/2",
+                "1",
+            ],
+            &[],
+        );
+        assert_eq!(o.status.code(), Some(64), "--{flag}: {}", stderr(&o));
+        assert!(
+            stderr(&o).contains(&format!("`--{flag}` names tenant.ghe.com")),
+            "--{flag}: {}",
+            stderr(&o)
+        );
+    }
+    let o = sb.run(
+        &["search", "issues", "--hostname", "tenant.ghe.com", "x"],
+        &[],
+    );
+    assert!(
+        stderr(&o).contains("`--hostname` names tenant.ghe.com"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    let sb = Sandbox::new("identity-target-elsewhere-ok", ROOMY);
+    for line in [
+        // The configured host runs in any spelling, and an empty hostname is absent.
+        // Only the api and attestation lines rewrite one, which the guide names.
+        &["search", "issues", "--hostname=", "x"][..],
+        &["search", "issues", "--hostname", "github.com", "x"],
+        &["search", "issues", "--hostname=GitHub.COM.:0443", "x"],
+        &["pr", "view", "--hostname", "", "1"],
+        &["pr", "view", "--url", "https://github.com/o/r/pull/1", "1"],
+        &["pr", "view", "--repos", "github.com/o/r", "1"],
+        // A Go template, a local path, a body and a query stay text.
+        &[
+            "pr",
+            "view",
+            "--template",
+            "https://tenant.ghe.com/o/r",
+            "1",
+        ],
+        &["repo", "list", "--source", "https://tenant.ghe.com/o"],
+        &[
+            "issue",
+            "create",
+            "--title",
+            "t",
+            "--body",
+            "--url=https://tenant.ghe.com/o/r",
+        ],
+        &["search", "issues", "--", "--hostname=tenant.ghe.com"],
+        // `-r` is a reviewer here, however repository-shaped its value looks.
+        &[
+            "pr",
+            "create",
+            "-r",
+            "tenant.ghe.com/o/r",
+            "--title",
+            "t",
+            "--body",
+            "b",
+        ],
+        // A local call's positionals and standing config stay its own.
+        &["alias", "list", "--hostname="],
+        &["config", "list", "--host", "github.com"],
+        &["config", "get", "editor"],
+        // A documented autolink boolean the table didn't name.
+        &[
+            "repo",
+            "autolink",
+            "create",
+            "TICKET-",
+            "https://tracker.example.invalid/<num>",
+            "--is-alphanumeric",
+        ],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+    // `$GH_REPO` still doesn't target a local call.
+    let o = sb.run(&["alias", "list"], &[("GH_REPO", "tenant.ghe.com/o/r")]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+}
+
+/// An empty positional, a backslash authority, an unknown scheme and a second api endpoint.
+/// Nobody here has confirmed how real gh treats any of them — the fake is all these tests run —
+/// and each one is a line gh probably rejects, which is why judging rather than trusting costs
+/// no legitimate line.
+#[test]
+fn an_empty_positional_and_a_second_endpoint_dont_hide_a_target() {
+    let sb = Sandbox::new("identity-empty-refused", FAST);
+    write_gh_config(&sb, "aliases:\n  pv: pr view\n");
+    let lines: &[&[&str]] = &[
+        &["pr", "view", "", "https://tenant.ghe.com/o/r/pull/1"],
+        // Alias resolution runs before the lead refusal, so this arrives as the line above.
+        &["", "pv", "https://tenant.ghe.com/o/r/pull/1"],
+        // Both readings: a bare repository isn't a URL, and a pull URL isn't only one.
+        &["pr", "view", "", "tenant.ghe.com/o/r"],
+        &["pr", "view", " ", "intranet/o/r"],
+        &["repo", "clone", "", "https://tenant.ghe.com/o/r/pull/1"],
+        &["browse", "", "https://tenant.ghe.com/o/r"],
+        &["gist", "view", "", "https://gist.tenant.ghe.com/o/abc123"],
+        &["api", "", "https://tenant.ghe.com/repos/o/r"],
+        &["api", "user", "https://tenant.ghe.com/repos/o/r"],
+        &["api", "", "http://github.com/repos/o/r"],
+        &["api", "-X", "POST", "./repos/o/r/hooks"],
+        &["api", "-X", "POST", "x/%2e%2e/repos/o/r/hooks"],
+        &["api", "", "repos/o/r/hooks"],
+        &[r"pr", "list", "--repo", r"\\tenant.ghe.com\o\r"],
+        &["pr", "list", "--repo", r"\/tenant.ghe.com/o/r"],
+        &["pr", "list", "--repo", r"custom:\\tenant.ghe.com\o\r"],
+        &["pr", "list", "--repo", r"https:\\tenant.ghe.com\o\r"],
+        &["pr", "view", r"\\tenant.ghe.com\o\r\pull\1"],
+        &["pr", "list", "--repo", "intranet/o//r"],
+        &["pr", "list", "--repo", "custom:tenant.ghe.com"],
+        &["pr", "view", "custom:tenant.ghe.com"],
+        &["pr", "list", "--repo", "custom:tenant/o/r"],
+        &["pr", "list", "--repo", "tenant.ghe.com:8443"],
+    ];
+    for line in lines {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(64), "{line:?}: {}", stderr(&o));
+    }
+    let o = sb.run(&["pr", "list"], &[("GH_REPO", "custom:tenant.ghe.com")]);
+    assert_eq!(o.status.code(), Some(64), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("names a transport gh-paced can't judge"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(sb.log().is_empty(), "gh ran: {:?}", sb.log());
+
+    let sb = Sandbox::new("identity-empty-ok", ROOMY);
+    for line in [
+        // Gh reads the whole first part as an owner, and a port is judged with its host.
+        &["pr", "list", "--repo", "other.example.invalid:o/r"][..],
+        &["pr", "list", "--repo", "github.com:443/o/r"],
+        &["pr", "list", "--repo", "git@github.com:o/r.git"],
+        &["pr", "view", "", "release-1.2/fix"],
+        &["pr", "view", "", "5"],
+        &["gist", "view", "", "https://gist.github.com/o/abc123"],
+        // A search query isn't a target command's positional, empty word or not.
+        &["search", "issues", "", "https://tenant.ghe.com/o/r"],
+        &["api", "", "repos/o/r"],
+        &["api", "repos/o/r/branches/feat%2Fx"],
+        // A clone's directory still isn't read when the places are countable.
+        &["repo", "clone", "o/r", "a/b/c"],
+    ] {
+        let o = sb.run(line, &[]);
+        assert_eq!(o.status.code(), Some(0), "{line:?}: {}", stderr(&o));
+    }
+}
+
+/// Whether a process is still running. A zombie isn't: it has died, and only its parent's
+/// bookkeeping is left, which a hot machine may take its time over.
+fn process_running(pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // The state stands after the comm field, which may itself hold spaces and parentheses.
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .is_some_and(|state| state != "Z")
+}
+
+/// Ctrl-C while a capture holds: the fake logs its own process ID and a descendant's, then never
+/// answers. The test waits for that line rather than for a clock, writes the terminal's interrupt
+/// character, and then polls with bounds far past anything the work needs.
+///
+/// A pseudo-terminal is the point. The capture sits in its own process group so a timeout can stop
+/// a descendant too, which means the terminal signals gh-paced alone; reusing the interactive
+/// handler as it stood would have looked fixed and still orphaned the group, because that handler
+/// ignores a terminal-generated signal on the grounds that the terminal already signalled
+/// everybody. A signal sent by a process passes with that mistake in place.
+fn assert_terminal_interrupt_ends_a_capture(name: &str, hold_var: &str, hold_event: &str) {
+    let sb = Sandbox::new(name, FAST);
+    let mut cmd = sb.cmd(&["pr", "view", "5"]);
+    cmd.env(hold_var, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let (mut master, mut child) = spawn_on_controlling_terminal(cmd);
+    wait_for_log(&sb, hold_event);
+    let pids: Vec<u32> = sb
+        .log()
+        .into_iter()
+        .find(|(_, ev, _)| ev == hold_event)
+        .map(|(_, _, a)| a.split_whitespace().map(|p| p.parse().unwrap()).collect())
+        .expect("the fake logged its capture");
+    assert_eq!(pids.len(), 2, "the fake and its descendant: {pids:?}");
+    assert!(
+        pids.iter().all(|p| process_running(*p)),
+        "both are running before the interrupt: {pids:?}"
+    );
+    master.write_all(b"\x03").unwrap();
+    // Far past the capture's own timeout, so the bound here can't be what ends the call: a
+    // timeout would answer with a refusal, and only the forwarded interrupt dies by SIGINT.
+    let sent = Instant::now();
+    let mut ended = None;
+    while sent.elapsed().as_secs_f64() < 60.0 {
+        if let Some(status) = child.try_wait().unwrap() {
+            ended = Some(status);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let Some(status) = ended else {
+        // Nothing this test started may outlive it.
+        for pid in &pids {
+            // SAFETY: signalling processes this test's own fake started.
+            unsafe {
+                libc::kill(*pid as i32, libc::SIGKILL);
+            }
+        }
+        let _ = child.kill();
+        let o = child.wait_with_output().unwrap();
+        panic!(
+            "gh-paced was still in its capture a minute after Ctrl-C: {}",
+            stderr(&o)
+        );
+    };
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGINT),
+        "gh-paced didn't die by the interrupt: {status:?} {}",
+        stderr(&o)
+    );
+    let begun = Instant::now();
+    while pids.iter().any(|p| process_running(*p)) && begun.elapsed().as_secs_f64() < 60.0 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let left: Vec<u32> = pids
+        .iter()
+        .copied()
+        .filter(|p| process_running(*p))
+        .collect();
+    for pid in &left {
+        // SAFETY: signalling processes this test's own fake started.
+        unsafe {
+            libc::kill(*pid as i32, libc::SIGKILL);
+        }
+    }
+    assert!(
+        left.is_empty(),
+        "the capture's group outlived Ctrl-C: {left:?}"
+    );
+    assert!(
+        sb.starts().is_empty(),
+        "the paced call started after the operator said stop: {:?}",
+        sb.log()
+    );
+}
+
+#[test]
+fn terminal_interrupt_during_the_identity_proof_ends_its_group() {
+    assert_terminal_interrupt_ends_a_capture(
+        "capture-tty-identity",
+        "FAKE_GH_IDENTITY_HOLD",
+        "identity-hold",
+    );
+}
+
+/// The refresh is the caller half that's easy to miss: a refresh that failed open to local
+/// budgets, beside a run that cleared the late signal, would swallow the interrupt completely
+/// and make the call anyway.
+#[test]
+fn terminal_interrupt_during_the_refresh_starts_no_paced_call() {
+    assert_terminal_interrupt_ends_a_capture("capture-tty-rate", "FAKE_GH_RATE_HOLD", "rate-hold");
 }

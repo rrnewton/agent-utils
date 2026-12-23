@@ -113,7 +113,9 @@ fn identity_answer(inv: &Invocation<'_>) -> Option<Captured> {
             "replay"
         ]
     );
-    assert_eq!(inv.env_remove.len(), 4, "every ambient token removed");
+    for token in gh_paced::identity::TOKEN_VARIABLES {
+        assert!(inv.env_remove.iter().any(|n| n == token), "{token}");
+    }
     Some(Captured {
         exit: Exit::Code(0),
         stdout: b"stored-token-replay\n".to_vec(),
@@ -121,6 +123,7 @@ fn identity_answer(inv: &Invocation<'_>) -> Option<Captured> {
         timed_out: false,
         stdout_cut: false,
         stderr_cut: false,
+        interrupted: None,
     })
 }
 
@@ -135,7 +138,16 @@ impl Runner for FakeGh<'_> {
                 inv.args,
                 inv.env
             );
-            assert_eq!(inv.env_remove.len(), 4);
+            // Every ambient token, beside however many git variables
+            // this host happens to carry that could retarget a clone.
+            for token in [
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+                "GH_ENTERPRISE_TOKEN",
+                "GITHUB_ENTERPRISE_TOKEN",
+            ] {
+                assert!(inv.env_remove.iter().any(|n| n == token), "{token}");
+            }
         }
         self.runs.lock().unwrap().push(Call {
             at: self.clock.now(),
@@ -197,6 +209,7 @@ fn rate_limit_answer(remaining: u64, reset: f64, now: f64) -> Captured {
         timed_out: false,
         stdout_cut: false,
         stderr_cut: false,
+        interrupted: None,
     }
 }
 
@@ -243,12 +256,13 @@ fn gh_on(
         real_gh: PathBuf::from("/fake/gh"),
         github_host: "github.com".into(),
         ambient_repo: None,
+        ambient_repo_unreadable: false,
         identity_token: None,
         echo: false,
         messages: Vec::new(),
         printed: 0,
         stdin_is_tty: true,
-        stdin_reader: Box::new(|_| Ok(Vec::new())),
+        stdin_reader: Box::new(|_, _| Ok(Vec::new())),
         chain: Vec::new(),
         depth: 0,
         alive: &alive,
@@ -1064,12 +1078,13 @@ fn in_flight_wait_warns_on_every_poll() {
         real_gh: PathBuf::from("/fake/gh"),
         github_host: "github.com".into(),
         ambient_repo: None,
+        ambient_repo_unreadable: false,
         identity_token: None,
         echo: false,
         messages: Vec::new(),
         printed: 0,
         stdin_is_tty: true,
-        stdin_reader: Box::new(|_| Ok(Vec::new())),
+        stdin_reader: Box::new(|_, _| Ok(Vec::new())),
         chain: Vec::new(),
         depth: 0,
         alive: &alive,
@@ -1530,10 +1545,11 @@ fn credential_get_does_not_sleep_once_its_bound_has_passed() {
     };
     let (outcome, _, _) = gh_on(&clock, &fake, &dir, &cfg, &credential_get());
     assert_eq!(outcome, Outcome::Exit(0));
-    // Monotonic readings 1-3 are the call's start, its lock wait (the lock is free) and its
-    // stay when it decides to sleep; reading 4 is the one just before the sleep.
+    // Monotonic readings 1-5 are the call's start, what's left for its credential request
+    // and for the local identity read, its lock wait (the lock is free) and its stay when it
+    // decides to sleep; reading 6 is the one just before the sleep.
     let stepping = StepClock {
-        at: 4,
+        at: 6,
         jump: 11.0,
         ..StepClock::new(&clock)
     };
@@ -2004,9 +2020,9 @@ fn credential_get_stops_waiting_for_the_lock_once_its_bound_passes() {
         git_credential_max_wait_secs: 10.0,
         ..Config::default()
     };
-    // Reading 3 is the first look after a failed try (see `StepClock`); reading 6 comes after
+    // Reading 5 is the first look after a failed try (see `StepClock`); reading 8 comes after
     // three more failed tries.
-    for at in [3, 6] {
+    for at in [5, 8] {
         let dir = scratch(&format!("cred-lock-bound-passes-{at}"));
         let paths = Paths::new(dir.clone(), "replay");
         let clock = FakeClock::new(T0);
@@ -2067,8 +2083,9 @@ fn credential_get_stops_waiting_for_the_lock_once_its_bound_passes() {
 /// would hold it, moves `jump` seconds forward and sets its wall time back `rewind` seconds; at
 /// its first wall-time reading it moves `jump_on_now` seconds forward.
 ///
-/// A credential call reads the monotonic clock when it starts and when it works out how long to
-/// wait for the state lock, and then once after every failed try for the lock, so reading 3 is
+/// A credential call reads the monotonic clock when it starts, when it works out what's left
+/// for its credential request and for the local identity read, and when it works out how long
+/// to wait for the state lock, and then once after every failed try for the lock, so reading 5 is
 /// its first look at its bound after another process was found holding the lock. It reads the
 /// wall time first once it holds the lock. A test that depends on this asserts the lock wait
 /// the call worked out, so a change in the order of readings fails it.
@@ -2141,7 +2158,7 @@ fn credential_get_that_gets_the_lock_past_its_bound_is_refused() {
         ..Config::default()
     };
     let stepping = StepClock {
-        at: 3,
+        at: 5,
         held: Mutex::new(Some(state::lock_within(&paths, 5.0).unwrap())),
         jump_on_now: Mutex::new(Some(11.0)),
         ..StepClock::new(&clock)
@@ -2234,7 +2251,7 @@ fn credential_get_bound_is_measured_on_the_monotonic_clock() {
     let fake = FakeGh::new(&clock);
     let guard = state::lock_within(&paths2, 5.0).unwrap();
     let stepping = StepClock {
-        at: 3,
+        at: 5,
         jump: 11.0,
         rewind: 131.0,
         ..StepClock::new(&clock)

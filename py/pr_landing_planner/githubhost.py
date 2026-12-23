@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 from pr_landing_planner.classify import parse_rollup
-from pr_landing_planner.gh_resolve import GhResolveError, resolve_gh
+from pr_landing_planner.gh_resolve import GhCommand, GhResolveError, resolve_gh
 from pr_landing_planner.landing_context import (
     ALLOWED_RETIREMENT_PERMISSIONS,
     retirement_record,
@@ -139,9 +139,15 @@ def _light_pr_entries(stdout: str) -> tuple[dict[str, object], ...]:
 
 
 def _run(
-    cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,)
+    cmd: Sequence[str],
+    cwd: str | None,
+    allowed: tuple[int, ...] = (0,),
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(list(cmd), cwd=cwd, capture_output=True, text=True)
+    proc = subprocess.run(
+        list(cmd), cwd=cwd, capture_output=True, text=True,
+        env=None if env is None else dict(env),
+    )
     if proc.returncode not in allowed:
         raise HostCommandError(cmd, proc.returncode, proc.stderr)
     return proc
@@ -473,14 +479,20 @@ class GitHubHost:
         self._remote = remote
         self._wrapper = tuple(net_wrapper)
         self._gh_cmd = gh_cmd
-        self._gh_prefix: list[str] | None = None
+        self._gh_prefix: GhCommand | None = None
 
-    def _gh(self) -> list[str]:
-        """The GitHub CLI command: ``gh_cmd`` when given, else gh_resolve's choice
-        (the gh-paced pacing wrapper when built or installed, else ``gh`` on PATH)."""
+    def _gh(self) -> GhCommand:
+        """The GitHub CLI command: ``gh_cmd`` when given, else gh_resolve's choice,
+        which refuses a plain ``gh`` when an account is configured without gh-paced.
+
+        ``gh_cmd`` bypasses the resolver completely, so it can run a
+        configured account unpaced and unproved. That's the explicit-choice
+        bargain ``AGENT_UTILS_GH`` makes too, and it carries no added
+        environment.
+        """
         if self._gh_prefix is None:
             if self._gh_cmd is not None:
-                self._gh_prefix = [self._gh_cmd]
+                self._gh_prefix = GhCommand([self._gh_cmd])
             else:
                 try:
                     self._gh_prefix = resolve_gh()
@@ -491,16 +503,28 @@ class GitHubHost:
     def _net(self, cmd: Sequence[str]) -> list[str]:
         return [*self._wrapper, *cmd]
 
+    def _run_gh(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        """Run gh through the net wrapper, with the resolver's identity environment.
+
+        The prefix, the wrapper and the environment live together here so no
+        gh site can forget one of them — and so the git fetch, which shares
+        ``_net``, doesn't inherit gh's merged identity pairs by accident.
+        Git keeps only this process's ambient environment, credential helper
+        included, because networked git authenticates however git's
+        configuration says.
+        """
+
+        command = self._gh()
+        return _run(
+            self._net([*command.argv, *args]), cwd=None, env=command.environment()
+        )
+
     def _retirement_permission(self, repo: str, author: str) -> str:
-        proc = _run(
-            self._net(
-                [
-                    *self._gh(),
-                    "api",
-                    f"repos/{repo}/collaborators/{author}/permission",
-                ]
-            ),
-            cwd=None,
+        proc = self._run_gh(
+            [
+                "api",
+                f"repos/{repo}/collaborators/{author}/permission",
+            ]
         )
         raw: object = json.loads(proc.stdout) if proc.stdout.strip() else None
         return _repository_permission(raw, author)
@@ -560,17 +584,14 @@ class GitHubHost:
         """List open pull requests and attach each request's latest check rollup."""
 
         # One cheap list for the light metadata (no rollup -> no GraphQL 504 on a large open set)...
-        proc = _run(
-            self._net(
-                [
-                    *self._gh(), "pr", "list",
-                    "--repo", repo,
-                    "--state", "open",
-                    "--limit", str(_PR_LIST_LIMIT),
-                    "--json", ",".join(LIGHT_FIELDS),
-                ]
-            ),
-            cwd=None,
+        proc = self._run_gh(
+            [
+                "pr", "list",
+                "--repo", repo,
+                "--state", "open",
+                "--limit", str(_PR_LIST_LIMIT),
+                "--json", ",".join(LIGHT_FIELDS),
+            ]
         )
         entries = _light_pr_entries(proc.stdout)
         # ...then enrich each PR's rollup with a small per-PR ``gh pr view``, in parallel.
@@ -621,17 +642,13 @@ class GitHubHost:
         failed: list[int] = []
 
         def inline_comments(number: int) -> tuple[object, ...]:
-            proc = _run(
-                self._net(
-                    [
-                        *self._gh(),
-                        "api",
-                        "--paginate",
-                        "--slurp",
-                        f"repos/{repo}/pulls/{number}/comments?per_page=100",
-                    ]
-                ),
-                cwd=None,
+            proc = self._run_gh(
+                [
+                    "api",
+                    "--paginate",
+                    "--slurp",
+                    f"repos/{repo}/pulls/{number}/comments?per_page=100",
+                ]
             )
             raw: object = json.loads(proc.stdout) if proc.stdout.strip() else []
             if not isinstance(raw, list) or not raw:
@@ -653,25 +670,21 @@ class GitHubHost:
             repo_parts = repo.split("/")
             if len(repo_parts) < 2 or not repo_parts[-2] or not repo_parts[-1]:
                 raise ValueError(f"repository {repo!r} lacks owner/name")
-            proc = _run(
-                self._net(
-                    [
-                        *self._gh(),
-                        "api",
-                        "graphql",
-                        "--paginate",
-                        "--slurp",
-                        "-f",
-                        f"query={query}",
-                        "-F",
-                        f"owner={repo_parts[-2]}",
-                        "-F",
-                        f"name={repo_parts[-1]}",
-                        "-F",
-                        f"number={number}",
-                    ]
-                ),
-                cwd=None,
+            proc = self._run_gh(
+                [
+                    "api",
+                    "graphql",
+                    "--paginate",
+                    "--slurp",
+                    "-f",
+                    f"query={query}",
+                    "-F",
+                    f"owner={repo_parts[-2]}",
+                    "-F",
+                    f"name={repo_parts[-1]}",
+                    "-F",
+                    f"number={number}",
+                ]
             )
             raw: object = json.loads(proc.stdout) if proc.stdout.strip() else []
             return _graphql_connection_from_slurp(
@@ -680,16 +693,13 @@ class GitHubHost:
 
         def one(number: int) -> tuple[int, _Enrichment | None]:
             try:
-                proc = _run(
-                    self._net(
-                        [
-                            *self._gh(), "pr", "view", str(number),
-                            "--repo", repo,
-                            "--json",
-                            "number,headRefOid,reviewDecision,statusCheckRollup",
-                        ]
-                    ),
-                    cwd=None,
+                proc = self._run_gh(
+                    [
+                        "pr", "view", str(number),
+                        "--repo", repo,
+                        "--json",
+                        "number,headRefOid,reviewDecision,statusCheckRollup",
+                    ]
                 )
                 obj = json.loads(proc.stdout) if proc.stdout.strip() else {}
                 if not isinstance(obj, dict):

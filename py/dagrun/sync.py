@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from dagrun import summary as summarylib
-from dagrun.gh_resolve import GhResolveError, resolve_gh
+from dagrun.gh_resolve import GhCommand, GhResolveError, resolve_gh
 from dagrun.perflog import _profile_file_lock
 from dagrun.summary import (
     DEFAULT_MAX_BUCKETS,
@@ -378,8 +378,14 @@ class GitHubArtifactsBackend:
         """Return the local upload-staging path for one identity's summary."""
         return self.staging_dir / summary_object_name(machine_id, container_class)
 
-    def _gh_command(self) -> list[str]:
-        """The GitHub CLI command (gh_resolve: the gh-paced pacing wrapper, else gh on PATH)."""
+    def _gh_command(self) -> GhCommand:
+        """The GitHub CLI command gh_resolve chooses, refusing a plain gh for a configured account.
+
+        The command carries its own environment, and both spawns below merge
+        it over this process's. The git backend in this module doesn't get
+        those pairs: networked git authenticates however git's configuration
+        says, and dressing it in gh's identity wouldn't change that.
+        """
         try:
             return resolve_gh()
         except GhResolveError as exc:
@@ -389,11 +395,12 @@ class GitHubArtifactsBackend:
         command = self._gh_command()
         try:
             return subprocess.run(
-                [*command, *args],
+                [*command.argv, *args],
                 capture_output=True,
                 text=True,
                 timeout=self.timeout,
                 check=False,
+                env=command.environment(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SyncError(f"github-artifacts backend: `gh {' '.join(args)}` failed: {exc}") from exc
@@ -405,11 +412,12 @@ class GitHubArtifactsBackend:
         try:
             with open(dest, "wb") as out:
                 proc = subprocess.run(
-                    [*command, "api", api_path],
+                    [*command.argv, "api", api_path],
                     stdout=out,
                     stderr=subprocess.PIPE,
                     timeout=self.timeout,
                     check=False,
+                    env=command.environment(),
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SyncError(f"github-artifacts backend: `gh api {api_path}` failed: {exc}") from exc

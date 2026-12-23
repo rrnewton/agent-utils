@@ -9,13 +9,14 @@ use std::process::{Command, Output, Stdio};
 
 const PACED: &str = env!("CARGO_BIN_EXE_gh-paced");
 
-/// A fake real gh: the pacer's local identity read for team-account prints a stored token, and
-/// only when no ambient token variable is present; any other call logs its arguments, host, and
-/// token.
+/// A fake real gh: the pacer's local identity read for team-account prints a stored token, on
+/// github.com or on a tenant, and only when no ambient token variable is present; any other call
+/// logs its arguments, hosts, and token.
 const FAKE_GH: &str = r#"#!/bin/bash
 if [ "$1 $2 $3" = "auth token --no-refresh" ]; then
   echo "identity $*" >> "${FAKE_GH_LOG:?}"
-  [ "$4 $5 $6 $7" = "--hostname github.com --user team-account" ] \
+  [ "$4" = "--hostname" ] && [ "$6 $7" = "--user team-account" ] \
+    && { [ "$5" = "github.com" ] || [ "$5" = "tenant.ghe.com" ] || [ "$5" = "tenant.ghe.com:8443" ]; } \
     && [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ] \
     && echo stored-token && exit 0
   exit 1
@@ -25,7 +26,7 @@ if [ "$1 $2" = "api rate_limit" ]; then
   printf '{"resources":{"core":{"limit":5000,"used":1,"remaining":4999,"reset":%s},"graphql":{"limit":5000,"used":0,"remaining":5000,"reset":%s},"search":{"limit":30,"used":0,"remaining":30,"reset":%s}}}\n' "$r" "$r" "$r"
   exit 0
 fi
-echo "call $* host=$GH_HOST token=$GH_TOKEN" >> "${FAKE_GH_LOG:?}"
+echo "call $* host=$GH_HOST team=${GH_TEAM_HOST:-<unset>} token=$GH_TOKEN gh_path=${GH_PATH:-<unset>}" >> "${FAKE_GH_LOG:?}"
 echo "real gh ran"
 "#;
 
@@ -95,10 +96,14 @@ fn runs_the_real_gh_as_the_team_account_through_gh_paced() {
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(String::from_utf8_lossy(&output.stdout), "real gh ran\n");
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
     assert_eq!(
         team.log(),
-        "identity auth token --no-refresh --hostname github.com --user team-account\n\
-         call pr view 5 host=github.com token=stored-token\n"
+        format!(
+            "identity auth token --no-refresh --hostname github.com --user team-account\n\
+             call pr view 5 host=github.com team=github.com token=stored-token gh_path={}\n",
+            wrapper.display()
+        )
     );
     // gh-paced kept this call on the team account's budget.
     assert!(team.dir.join("state").read_dir().unwrap().next().is_some());
@@ -124,7 +129,7 @@ fn refuses_without_an_account_and_never_falls_back_to_another() {
 #[test]
 fn refuses_shared_state_auth_commands_and_recursion() {
     let team = Team::new("guards");
-    for verb in ["login", "logout", "refresh", "switch"] {
+    for verb in ["login", "logout", "refresh", "switch", "setup-git"] {
         let output = team.run(&["auth", verb], &[("GH_PACED_ACCOUNT", "team-account")]);
         assert_eq!(output.status.code(), Some(64), "{verb}");
         assert!(stderr(&output).contains("refusing shared-state command"));
@@ -158,5 +163,167 @@ fn a_local_call_needs_no_login_and_carries_no_ambient_token() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     // The fake logs the token it saw, which is empty: the wrapper dropped
     // the ambient one and the pacer had no identity to select.
-    assert_eq!(team.log(), "call --version host=github.com token=\n");
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
+    assert_eq!(
+        team.log(),
+        format!(
+            "call --version host=github.com team=github.com token= gh_path={}\n",
+            wrapper.display()
+        )
+    );
+}
+
+#[test]
+fn gh_path_points_at_the_wrapper_whatever_the_caller_had_ambient() {
+    // Gh hands an extension GH_PATH as the way to call back, beside the
+    // proved token, and supplies its own absolute path when nobody sets
+    // it. The wrapper pins it to itself, so that callback re-proves the
+    // login and counts against the nesting depth.
+    let team = Team::new("gh-path");
+    let output = team.run(
+        &["pr", "view", "5"],
+        &[
+            ("GH_PACED_ACCOUNT", "team-account"),
+            ("GH_PATH", "/somewhere/else/gh"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let wrapper = Path::new(env!("CARGO_MANIFEST_DIR")).join("gh-team");
+    assert!(
+        team.log()
+            .contains(&format!("gh_path={}", wrapper.display())),
+        "{}",
+        team.log()
+    );
+    assert!(!team.log().contains("/somewhere/else"), "{}", team.log());
+}
+
+#[test]
+fn one_host_rule_covers_direct_path_callers() {
+    // Rust dagrun, the Rust planner, local-ci-hub and minibeads all reach
+    // this wrapper through PATH with no resolver in between, so a GH_HOST
+    // the wrapper ignored ran the same login name on github.com.
+    for (name, env, host) in [
+        (
+            "gh-host",
+            vec![("GH_HOST", "tenant.ghe.com")],
+            "tenant.ghe.com",
+        ),
+        (
+            "team-host",
+            vec![("GH_TEAM_HOST", "tenant.ghe.com")],
+            "tenant.ghe.com",
+        ),
+        (
+            "agreeing",
+            vec![
+                ("GH_HOST", "GitHub.COM.:0443"),
+                ("GH_TEAM_HOST", "github.com"),
+            ],
+            "github.com",
+        ),
+        (
+            "port",
+            vec![("GH_HOST", "tenant.ghe.com:8443")],
+            "tenant.ghe.com:8443",
+        ),
+        (
+            "blanks",
+            vec![("GH_HOST", "  "), ("GH_TEAM_HOST", "")],
+            "github.com",
+        ),
+        (
+            "trimmed",
+            vec![("GH_HOST", " tenant.ghe.com. ")],
+            "tenant.ghe.com",
+        ),
+    ] {
+        let team = Team::new(name);
+        let mut env = env;
+        env.push(("GH_PACED_ACCOUNT", " team-account "));
+        let output = team.run(&["pr", "view", "5"], &env);
+        assert_eq!(output.status.code(), Some(0), "{name}: {}", stderr(&output));
+        let log = team.log();
+        assert!(
+            log.contains(&format!(
+                "identity auth token --no-refresh --hostname {host} --user team-account"
+            )),
+            "{name}: {log}"
+        );
+        assert!(
+            log.contains(&format!("call pr view 5 host={host} team={host} ")),
+            "{name}: {log}"
+        );
+    }
+}
+
+#[test]
+fn conflicting_hosts_refuse_at_78_with_nothing_run() {
+    let team = Team::new("conflict");
+    let output = team.run(
+        &["pr", "view", "5"],
+        &[
+            ("GH_PACED_ACCOUNT", "team-account"),
+            ("GH_HOST", "tenant.ghe.com"),
+            ("GH_TEAM_HOST", "other.ghe.com:8443"),
+        ],
+    );
+    assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("GH_HOST and GH_TEAM_HOST"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("tenant.ghe.com"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).contains("other.ghe.com:8443"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(team.log(), "");
+    // The resolvers' hostile hosts, here too: direct callers meet this
+    // wrapper first, so its conflict error can't be the one that echoes
+    // userinfo or a port spelled with thousands of digits. A huge port
+    // alone doesn't crash the shell either; gh-paced refuses the host.
+    let huge = format!("tenant.ghe.com:{}", "9".repeat(5000));
+    for hostile in [
+        "user:PLANTED9X7@tenant.ghe.com",
+        "https://user:PLANTED9X7@tenant.ghe.com/repos",
+        "tenant.ghe.com/repos?token=PLANTED9X7",
+        &huge,
+        "tenant.ghe.com:0",
+        "tenant.ghe.com:65536",
+        "-tenant.ghe.com",
+    ] {
+        let output = team.run(
+            &["pr", "view", "5"],
+            &[
+                ("GH_PACED_ACCOUNT", "team-account"),
+                ("GH_HOST", hostile),
+                ("GH_TEAM_HOST", "other.ghe.com"),
+            ],
+        );
+        assert_eq!(output.status.code(), Some(78), "{}", stderr(&output));
+        assert!(
+            !stderr(&output).contains("PLANTED9X7"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("<invalid host> and other.ghe.com"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(stderr(&output).len() < 500, "{}", stderr(&output).len());
+    }
+    assert_eq!(team.log(), "");
+    // A whitespace account is no account, the resolver's reading too.
+    let blank = team.run(&["pr", "list"], &[("GH_PACED_ACCOUNT", "   ")]);
+    assert_eq!(blank.status.code(), Some(78));
+    assert!(stderr(&blank).contains("GH_PACED_ACCOUNT is not set"));
+    assert_eq!(team.log(), "");
 }

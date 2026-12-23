@@ -19,7 +19,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from wrkviz.archive import JsonValue, read_json, write_json_if_changed
-from wrkviz.gh_resolve import GhResolveError, resolve_gh
+from wrkviz.gh_resolve import GhCommand, GhResolveError, resolve_gh
 
 
 SCHEMA_VERSION = 1
@@ -294,8 +294,10 @@ class GhApiTransport:
     """GitHub transport through the ``gh`` command line, never a direct connection.
 
     Every request runs ``gh api`` through the command :func:`resolve_gh`
-    chooses (the gh-paced pacing wrapper when built or installed, else
-    ``gh`` on PATH), with that gh's own login. This module used to open its own HTTPS
+    chooses: gh-paced when built or installed, a declared gh-paced wrapper
+    when an account is configured without it, a refusal rather than a
+    plain ``gh`` in that case, and plain ``gh`` only when nobody configured
+    an account. This module used to open its own HTTPS
     connection with a token from the environment, which spent the account's
     API budget where a pacing wrapper could neither see nor pace it. ``gh``
     supplies the credential, so an ``Authorization`` header is refused rather
@@ -303,8 +305,10 @@ class GhApiTransport:
     """
 
     def __init__(self, gh: str | Sequence[str] | None = None) -> None:
-        self.gh: list[str] | None = [gh] if isinstance(gh, str) else (
-            list(gh) if gh is not None else None
+        # An explicit command carries no added environment, the same bargain
+        # the resolver's AGENT_UTILS_GH route makes.
+        self.gh: GhCommand | None = (
+            None if gh is None else GhCommand([gh] if isinstance(gh, str) else list(gh))
         )
 
     def get(
@@ -317,17 +321,29 @@ class GhApiTransport:
             command = self.gh if self.gh is not None else resolve_gh()
         except GhResolveError as error:
             raise GitHubMetadataError(str(error)) from error
-        argv = [*command, "api", "--include", "--method", "GET"]
+        # The hostname stands in the line because this module only ever
+        # means github.com: it validated an api.github.com URL above and
+        # strips it to a path here. Without the pin, a stray GH_HOST in the
+        # environment would retarget that path at another host instead of
+        # refusing, since the resolver travels it into gh-paced.
+        argv = [*command.argv, "api", "--hostname", "github.com", "--include", "--method", "GET"]
         for name, value in headers.items():
-            if name.lower() == "authorization":
+            if name.lower() in ("authorization", "cookie", "host"):
                 raise GitHubMetadataError(
                     "gh supplies the GitHub credential; refusing to forward a bearer token"
                 )
             argv += ["-H", f"{name}: {value}"]
         argv.append(path.lstrip("/"))
         try:
+            # The resolver's environment goes to this child and no other:
+            # without it a wrapper branch would drop a configured host and
+            # run the same login name on github.com.
             completed = subprocess.run(
-                argv, capture_output=True, timeout=timeout_seconds, check=False
+                argv,
+                capture_output=True,
+                timeout=timeout_seconds,
+                check=False,
+                env=command.environment(),
             )
         except subprocess.TimeoutExpired as error:
             raise GitHubMetadataError("gh api timed out") from error

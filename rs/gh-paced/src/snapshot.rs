@@ -148,9 +148,10 @@ pub fn take(
         let SourceKind::File(path) = &s.kind else {
             continue;
         };
+        let shown = crate::identity::strip_credentials(path);
         let Some(loc) = &s.location else {
             return Err(format!(
-                "{} names file {path}, but its place in the command line is unknown, so it \
+                "{} names file {shown}, but its place in the command line is unknown, so it \
                  cannot be copied for inspection",
                 s.flag
             ));
@@ -158,7 +159,7 @@ pub fn take(
         let expected = format!("{}{path}", loc.prefix);
         if rest.get(loc.index) != Some(&expected) {
             return Err(format!(
-                "{} names file {path}, but argument {} is not `{expected}`",
+                "{} names file {shown}, but its argument {} isn't where the parser said",
                 s.flag, loc.index
             ));
         }
@@ -182,7 +183,7 @@ pub fn take(
             .map(|n| n.to_os_string())
             .unwrap_or_else(|| "body".into());
         let copy = sub.join(name);
-        copy_capped(Path::new(path), &copy).map_err(|e| format!("{} file {path}: {e}", s.flag))?;
+        copy_capped(Path::new(path), &copy).map_err(|e| format!("{} file {shown}: {e}", s.flag))?;
         snap.files += 1;
         out[loc.index] = format!("{}{}", loc.prefix, copy.display());
     }

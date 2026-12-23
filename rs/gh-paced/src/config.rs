@@ -598,11 +598,9 @@ fn env_number(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<Option
             let value: f64 = raw
                 .trim()
                 .parse()
-                .map_err(|_| format!("{name}={raw:?} is not a number"))?;
+                .map_err(|_| format!("{name} is not a number"))?;
             if !value.is_finite() || value < 0.0 {
-                return Err(format!(
-                    "{name}={raw:?} must be a finite non-negative number"
-                ));
+                return Err(format!("{name} must be a finite non-negative number"));
             }
             Ok(Some(value))
         }
@@ -613,7 +611,7 @@ fn env_flag(env: &dyn Fn(&str) -> Option<String>, name: &str) -> Result<bool, St
     match env(name).as_deref().map(str::trim) {
         None | Some("") | Some("0") => Ok(false),
         Some("1") => Ok(true),
-        Some(other) => Err(format!("{name}={other:?} must be 1 or 0")),
+        Some(_) => Err(format!("{name} must be 1 or 0")),
     }
 }
 
@@ -713,11 +711,7 @@ fn apply_env(
         None | Some("") => {}
         Some("US-Eastern") => c.display_tz = DisplayTz::UsEastern,
         Some("UTC") => c.display_tz = DisplayTz::Utc,
-        Some(other) => {
-            return Err(format!(
-                "GH_PACED_DISPLAY_TZ={other:?} must be US-Eastern or UTC"
-            ))
-        }
+        Some(_) => return Err("GH_PACED_DISPLAY_TZ must be US-Eastern or UTC".to_string()),
     }
     c.allow_large_body = env_flag(env, "GH_PACED_ALLOW_LARGE_BODY")?;
     c.allow_fast_watch = env_flag(env, "GH_PACED_ALLOW_FAST_WATCH")?;

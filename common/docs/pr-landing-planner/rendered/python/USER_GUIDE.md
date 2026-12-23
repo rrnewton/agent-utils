@@ -13,7 +13,20 @@ python3 -m pip install pr-landing-planner
 
 Python 3.10 or newer is required. Installation provides the console command,
 the typed `pr_landing_planner` package, fixtures, and this guide as package
-data. Live collection also requires `gh` and `git` on `PATH`.
+data. Live collection also requires `git`, beside a GitHub command the shared
+resolver chooses; `gh` itself doesn't have to be on `PATH`, since gh-paced can
+wrap `/usr/bin/gh`. An explicit `$AGENT_UTILS_GH` wins outright. Otherwise
+gh-paced built in the checkout or installed in a nonempty `PATH` entry proves
+the account configured in `$GH_PACED_ACCOUNT`, under one rule for `$GH_HOST`
+and `$GH_TEAM_HOST` — each normalized, a disagreement refusing, neither
+meaning github.com — and with an account configured but no gh-paced anywhere,
+`gh` answers only when the first one in a nonempty entry declares the
+`# gh-paced-wrapper/v1` contract. A plain `gh` refuses there rather than
+quietly running as whichever login is active, while without an account it
+still answers, neither paced nor identity-proved. `--gh-cmd` bypasses all of
+that, and the flag table says so. The gh sites share one helper that owns the
+prefix, the network wrapper and the identity environment, so the git fetch
+keeps this process's ambient environment instead of inheriting gh's pairs.
 
 ```python
 from pr_landing_planner import FakeHost, assemble_result, collect_graph, render_json
@@ -80,8 +93,8 @@ Common collection flags include:
 | `--remote NAME` | Remote to fetch; default `origin`. |
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
-| `--net-wrapper PREFIX` | Optional command prefix for host commands. |
-| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper. |
+| `--net-wrapper PREFIX` | Optional command prefix for gh and the git fetch. |
+| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. It bypasses the default GitHub command selection completely, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment. |
 
 Content-identity checks fail closed if the fetched head differs from host
 metadata or caller evidence names a different fetched head. A recorded base

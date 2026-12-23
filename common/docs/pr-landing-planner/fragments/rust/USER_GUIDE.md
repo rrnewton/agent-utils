@@ -4,13 +4,15 @@
 cargo install pr-landing-planner
 ```
 
-Rust 1.85 or newer is required. Live collection also requires `gh` and `git` on
-`PATH`. For library use, declare the dependency and import it as
+Rust 1.85 or newer is required. Live collection also requires `git`, and it
+runs `gh` from `PATH` by default: this edition doesn't resolve gh-paced, so a
+declared wrapper such as `gh-team` first on `PATH` is what covers it, unless
+`--gh-cmd` names something else. For library use, declare the dependency and import it as
 `pr_landing_planner`:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.1"
+pr-landing-planner = "0.3"
 ```
 
 The crate exports `FakeHost`, `GitHubHost`, the `VcsHost` trait, collection

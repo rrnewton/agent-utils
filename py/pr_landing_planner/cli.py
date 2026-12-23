@@ -427,8 +427,12 @@ def _add_collect_flags(sp: argparse.ArgumentParser) -> None:
         "--gh-cmd",
         default=None,
         help=(
-            "gh executable or wrapper command (default: $AGENT_UTILS_GH, else the gh-paced "
-            "pacing wrapper when built or installed, else gh on PATH)"
+            "gh executable or wrapper, used as the whole prefix and bypassing the shared "
+            "resolver completely, so it can run a configured account unpaced and unproved "
+            "(default: $AGENT_UTILS_GH, else gh-paced built or installed proving "
+            "$GH_PACED_ACCOUNT on $GH_HOST/$GH_TEAM_HOST, else a declared "
+            "gh-paced-wrapper/v1 script, refusing a plain gh for a configured account; "
+            "plain gh only when no account is configured)"
         ),
     )
     sp.add_argument(

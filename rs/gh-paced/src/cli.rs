@@ -49,23 +49,82 @@ gh-paced reads the configured account's stored token for the configured host
 from gh's local credential store, with --no-refresh so the read can't contact
 GitHub, and refuses (exit 78) when there's no such login. gh then gets that
 credential and no other real one: ambient token variables are removed, the
-other host family's variable holds a plainly fake placeholder so a target gh
-infers can't fall back to a stored login, and a hostname, repository, api URL
-or git credential request naming another host refuses first (exit 64).
-Identity is never discovered from GitHub, and the active account never
-answers for a configured one. `auth login`, `logout`, `refresh` and `switch`
-refuse, because they move shared stored state; `auth status` and `auth token`
-are pinned to the configured host and account, and a token read without
---no-refresh is paced as a WRITE, since gh may refresh it over the network.
-Local calls keep the caller's environment.
+other host family's variable holds a plainly fake placeholder. That covers
+nothing in the configured family, so a hostname, a repository in any spelling
+gh accepts, an api or positional URL, or a git credential request naming
+another host refuses first (exit 64) - a gist name counts as the host
+beside it, and a positional counts by the place it stands in, so a
+clone's directory or a skill path isn't a target, unless an empty
+positional uncounts the places, when every positional answers in both
+readings and every api positional counts as an endpoint. An
+unambiguous target flag is judged wherever it stands on a modelled
+command, so `search issues --hostname tenant.ghe.com` refuses; only
+--template and --source keep their scope, since a Go template and a
+local path share those names. Plain http refuses
+wherever a target stands, as do a clone's git --config/-c,
+--template, --upload-pack/-u or --bundle-uri and a second repository
+where its flags belong, which can retarget the fetch or replace what
+runs for it, and a credential header, which gh would let win over the
+environment. A flag gh-paced doesn't recognise before the command is
+complete refuses too, because cobra strips it while it looks for the
+command (put flags after the command); so does an unknown flag on a
+modelled command, which may take the next word and shift every place
+after it, and an empty word, a bare - or a bare --version below the
+root before the command is complete. A newer gh flag stays unusable
+until the tables name it, while extensions keep their own flags.
+`codespace ports -c name forward 8080` refuses too, since ports is the
+one runnable group; put the child first and its flag after it. One
+endpoint normaliser cleans backslashes, empty and dot segments and
+their percent escapes before the admin check or any record sees one.
+Every spawn drops GIT_* apart from a short exact allowlist for the
+index, prefix, discovery bounds, terminal prompting and commit
+identity, SSH_ASKPASS included in the drop, so no per-call variable can
+choose a transport, credential program, config, certificate authority
+or repository, and a prepared .git/config can't arrive through
+GIT_DIR. Discovery therefore comes from the working directory alone:
+a hook exporting GIT_DIR, and a bare repository named only that way,
+won't find its repository here, and the traces don't reach a clone.
+HOME and
+XDG_CONFIG_HOME stay, so the standing config they choose is the
+caller's own. Cobra's __complete and
+__completeNoDesc refuse as well, since their dynamic completion
+callbacks may call the API on the words embedded in them. What isn't
+on the command line isn't judged:
+an api_host or http_unix_socket already standing in gh's own config,
+which gh-paced doesn't check, an installed extension's or skill's
+recorded source, submodule remotes, an attestation --tuf-url or oci://
+image, and ssh flags after a codespace's -- (see Limitations in the user
+guide). GH_PATH is another limit of a direct call: gh-team pins it to
+itself, so an extension calling back through it is paced and judged
+again, while gh-paced alone isn't a gh-shaped entry point and can't, so
+direct callers should set GH_PATH to their account wrapper. A same-host
+URL spelled with a trailing dot or a default port in a positional, or
+a --hostname like it outside api and attestation, may also receive the
+placeholder rather than the real token, since only those two commands'
+hostname values are rewritten. Identity is
+never discovered from GitHub, the active account never answers for a
+configured one, and the login has to be a non-expiring one, since nothing
+here refreshes it. `auth login`, `logout`, `refresh`, `switch` and
+`setup-git` refuse, as does a `config get` or `config set` that reaches
+identity state (`config get oauth_token` prints the active login's token),
+because they print, move or rewire shared stored state;
+`auth status` gains --active beside the configured host (without it gh tests
+every known account), `auth token` gains the host and account, and a token
+read without --no-refresh is paced as a WRITE.
+Local calls drop all four token variables, as gh-team already did, so a
+direct call means what a wrapped one does.
 
 gh's output passes through unchanged, including anything gh prints that
 contains a credential (`gh auth token`, `gh auth status --show-token`, the git
 credential helper). stderr, and stdout for `gh api --include`, are scanned for
 GitHub's refusals as they stream. The audit log records a short summary of
 each call (class, cost, command, and arguments with inline bodies replaced by
-their sizes and header values redacted); it holds no request bodies and no
-environment. Output that a process started by gh writes after gh exits is
+their sizes, headers and credentials carried in URLs dropped); it
+holds no request bodies and no environment, although free text such
+as a query, label, branch, path or caller tag inside its charset is
+recorded as spelled, so don't put a credential in one. Everything after
+`--` arrives exactly apart from five named exceptions in the guide, a
+shell alias's flags moving after its name among them. Output that a process started by gh writes after gh exits is
 delivered by a separate `gh-paced --drain` process, so gh-paced exits when gh
 does. `--edit-guard` and `--drain` are run by gh and gh-paced themselves.
 
@@ -218,7 +277,8 @@ EXIT STATUS
       GH_PACED_ALLOW_WATCH=1, a watch interval under 30 s, or one that is not
       a plain positive whole number of seconds, or an admin-only `gh api`
       endpoint with neither GH_PACED_ALLOW_ADMIN_API=1 nor an exact
-      admin-allowlist match, a shared-state `auth` command, or a target
+      admin-allowlist match, a shared-state `auth` or identity `config`
+      command, or a target
       naming another host or account than the configured one)
   70  internal error: pacing state cannot be read or written, or its lock was
       not obtained within GH_PACED_LOCK_WAIT (within what is left of
@@ -294,9 +354,20 @@ expands them; the expansion is shown on an `alias:` line (an `alias` key with
 --json). REFUSED shows only the refusals decided from the command line, the
 configuration and gh's aliases: a watch without GH_PACED_ALLOW_WATCH=1, an
 unreadable or too-short --interval on a watch, an alias gh-paced cannot
-resolve, and every command when gh's config.yml cannot be read (a real run
-refuses that with exit 78). A real run can still refuse what classify accepts:
-a body the content guard rejects (exit 65), and a cost larger than the bucket
+resolve, a gh api endpoint that needs admin rights, a shared-state auth or
+identity config command (`config get oauth_token` included), a flag
+gh-paced doesn't recognise before the command is complete, cobra's
+__complete and __completeNoDesc, a malformed git-credential operation,
+and every command when gh's config.yml cannot be read (a real run
+refuses that with exit 78). Classify takes no account, so it can't judge a
+call against a configured identity, and a real run can still refuse what it
+accepts as an ordinary read or write: a target naming another host or
+account, plain http wherever a target stands, a credential-carrying api
+call, a clone's git config, template, upload-pack, bundle URI or
+second repository, or an auth line the
+pin can't hold (`auth status --active=false` among them) at exit 64, no
+usable stored login for the configured account at exit 78, a body the
+content guard rejects (exit 65), and a cost larger than the bucket
 or a wait beyond GH_PACED_MAX_WAIT (exit 75).
 
 EXAMPLES
@@ -399,10 +470,26 @@ fn command_in_argv(argv: &[OsString]) -> Option<&'static str> {
     }
 }
 
+/// An unknown argument as an error may show it: a plausible flag name
+/// and nothing else, because the value a caller spelled there may
+/// itself be a credential.
+fn shown_argument(a: &str) -> String {
+    if let Some(long) = a.strip_prefix("--") {
+        format!(
+            "--{}",
+            crate::guard::shown_flag(long.split('=').next().unwrap_or(""))
+        )
+    } else if a.len() > 1 && a.starts_with('-') && a.as_bytes()[1].is_ascii_alphanumeric() {
+        a.chars().take(2).collect()
+    } else {
+        "<argument>".to_string()
+    }
+}
+
 fn to_strings(args: impl Iterator<Item = OsString>) -> Result<Vec<String>, String> {
     args.map(|a| {
         a.into_string()
-            .map_err(|a| format!("argument {a:?} is not valid UTF-8; gh-paced cannot classify it"))
+            .map_err(|_| "an argument is not valid UTF-8; gh-paced cannot classify it".to_string())
     })
     .collect()
 }
@@ -439,9 +526,8 @@ fn account_from(opt: Option<String>) -> Result<String, (i32, String)> {
     if !state::valid_account(&account) {
         return Err((
             EXIT_USAGE,
-            format!(
-                "account {account:?} is not a valid GitHub login (letters, digits, hyphens; at most 39)"
-            ),
+            "the account is not a valid GitHub login (letters, digits, hyphens; at most 39)"
+                .to_string(),
         ));
     }
     Ok(account)
@@ -467,9 +553,7 @@ fn hostname_from(opt: Option<String>) -> Result<String, (i32, String)> {
     if !crate::identity::valid_hostname(host) {
         return Err((
             EXIT_USAGE,
-            format!(
-                "hostname {host:?} isn't a hostname (a host name with an optional port, and no scheme, path or userinfo)"
-            ),
+            "the hostname isn't a hostname (a host name with an optional port, and no scheme, path or userinfo)".to_string(),
         ));
     }
     Ok(crate::identity::normalize_hostname(host))
@@ -492,13 +576,19 @@ pub fn resolve_real_gh(
             if !p.is_absolute() {
                 return Err((
                     EXIT_CONFIG,
-                    format!("{source} must be an absolute path, got {}", p.display()),
+                    format!(
+                        "{source} must be an absolute path, got {}",
+                        crate::identity::strip_credentials(&p.display().to_string())
+                    ),
                 ));
             }
             if !p.is_file() {
                 return Err((
                     EXIT_NO_GH,
-                    format!("{source} {} does not exist or is not a file", p.display()),
+                    format!(
+                        "{source} {} does not exist or is not a file",
+                        crate::identity::strip_credentials(&p.display().to_string())
+                    ),
                 ));
             }
             p
@@ -549,12 +639,70 @@ fn short_host() -> String {
     full.split('.').next().unwrap_or("unknown").to_string()
 }
 
-fn read_stdin_capped(limit: usize) -> std::io::Result<Vec<u8>> {
+fn read_stdin_capped(limit: usize, within_secs: Option<f64>) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::io::AsRawFd as _;
+    let Some(within) = within_secs else {
+        let mut buf = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(u64::try_from(limit).unwrap_or(u64::MAX))
+            .read_to_end(&mut buf)?;
+        return Ok(buf);
+    };
+    // A git credential request, read inside what's left of its wait bound.
+    // Reading it to end of file with no clock on it held the helper past
+    // that bound whenever a peer kept the pipe open, and git then never
+    // heard `quit=1`. Polling also covers a terminal, which used to skip
+    // the host judgement entirely: git pipes the request, but a person
+    // testing the helper by hand types it, and gh answers a same-family
+    // host from the environment token either way.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(within.max(0.0));
+    let fd = std::io::stdin().as_raw_fd();
     let mut buf = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(u64::try_from(limit).unwrap_or(u64::MAX))
-        .read_to_end(&mut buf)?;
+    while buf.len() < limit {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, valid for the call.
+        let rc = unsafe {
+            libc::poll(
+                &mut pollfd,
+                1,
+                i32::try_from(left.as_millis()).unwrap_or(i32::MAX),
+            )
+        };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the request didn't arrive within the git credential wait bound",
+            ));
+        }
+        let mut chunk = [0u8; 8192];
+        let want = chunk.len().min(limit - buf.len());
+        // SAFETY: chunk is valid for `want` bytes.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), want) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..usize::try_from(n).unwrap_or(0)]);
+    }
     Ok(buf)
 }
 
@@ -672,6 +820,7 @@ fn paced_outcome(
         real_gh,
         github_host,
         ambient_repo: env_var("GH_REPO").filter(|v| !v.trim().is_empty()),
+        ambient_repo_unreadable: env_os("GH_REPO").is_some_and(|v| v.to_str().is_none()),
         identity_token: None,
         echo: true,
         messages: Vec::new(),
@@ -790,7 +939,10 @@ fn run_status(args: &[String], json: bool) -> i32 {
                         json,
                         Some("status"),
                         EXIT_USAGE,
-                        &format!("status: unknown argument {other:?} (see gh-paced status --help)"),
+                        &format!(
+                            "status: unknown argument {} (see gh-paced status --help)",
+                            shown_argument(other)
+                        ),
                     );
                 }
             }
@@ -932,7 +1084,8 @@ fn run_classify(args: &[String], json: bool) -> i32 {
                         Some("classify"),
                         EXIT_USAGE,
                         &format!(
-                            "classify: unknown argument {other:?}; put gh arguments after `--`"
+                            "classify: unknown argument {}; put gh arguments after `--`",
+                            shown_argument(other)
                         ),
                     );
                 }
@@ -978,17 +1131,20 @@ fn run_classify(args: &[String], json: bool) -> i32 {
     match crate::alias::GhAliases::load_checked(&env_var, &env_os).resolve(&gh_args) {
         crate::alias::Resolution::NotAlias => {}
         crate::alias::Resolution::Expanded { argv, chain } => {
+            // Redacted as a message may show it: classify prints what
+            // it was given, and an expansion can hold a body or a token.
+            let c = classify(&argv, &cfg);
             alias_note = Some(format!(
                 "`{}` -> `{}`",
-                chain.join("` -> `"),
-                argv.join(" ")
+                crate::identity::strip_credentials(&chain.join("` -> `")),
+                crate::guard::redacted_line(&c, &argv).join(" ")
             ));
             gh_args = argv;
         }
         crate::alias::Resolution::Shell { argv, chain } => {
             alias_note = Some(format!(
                 "shell alias `{}`, which gh runs with `sh -c`",
-                chain.join("` -> `")
+                crate::identity::strip_credentials(&chain.join("` -> `"))
             ));
             gh_args = argv;
         }
@@ -998,6 +1154,19 @@ fn run_classify(args: &[String], json: bool) -> i32 {
     if let Some(r) = alias_refusal {
         c.refusal = Some(r);
     }
+    // The classification is cleaned at its source; this is only the
+    // backstop the audit append also applies.
+    c.command = crate::identity::strip_credentials(&c.command);
+    c.reason = crate::identity::strip_credentials(&c.reason);
+    c.warnings = c
+        .warnings
+        .iter()
+        .map(|w| crate::identity::strip_credentials(w))
+        .collect();
+    c.refusal = c.refusal.as_deref().map(crate::identity::strip_credentials);
+    let alias_note = alias_note
+        .as_deref()
+        .map(crate::identity::strip_credentials);
     if json {
         let v = serde_json::json!({
             "class": c.class.name(),
@@ -1105,7 +1274,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
                     json,
                     Some("help"),
                     EXIT_USAGE,
-                    &format!("unknown argument {a:?} after --help; try `gh-paced help status`"),
+                    &format!(
+                        "unknown argument {} after --help; try `gh-paced help status`",
+                        shown_argument(&a)
+                    ),
                 );
             }
             print!("{HELP}");
@@ -1117,7 +1289,7 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
                     json,
                     Some("version"),
                     EXIT_USAGE,
-                    &format!("unknown argument {a:?} after --version"),
+                    &format!("unknown argument {} after --version", shown_argument(&a)),
                 );
             }
             println!(
@@ -1231,7 +1403,8 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
                         None,
                         EXIT_USAGE,
                         &format!(
-                            "unknown argument {a:?}; gh arguments go after `--` (gh-paced --account NAME -- <gh args>)"
+                            "unknown argument {}; gh arguments go after `--` (gh-paced --account NAME -- <gh args>)",
+                            shown_argument(a)
                         ),
                     );
                 }

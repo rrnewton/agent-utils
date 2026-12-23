@@ -9,6 +9,7 @@
 
 use crate::classify::{normalize_endpoint, Classification};
 use crate::config::Config;
+use crate::identity::{shown_field_name, strip_credentials};
 use std::io::Read;
 
 /// How a body source supplies its content.
@@ -451,9 +452,13 @@ pub fn file_sources(c: &Classification, rest: &[String]) -> Vec<BodySource> {
         .collect()
 }
 
-/// Replace inline body text in `rest` with `<N bytes>` markers, `gh api` header values with
+/// Replace inline body text in `rest` with `<N bytes>` markers, a `gh api` header with
 /// `<redacted>`, and a `gh api` endpoint with its normalised form (no host, userinfo, query or
-/// fragment), for audit records and messages. File paths are kept. For an alias, extension or
+/// fragment), for audit records and messages. Every token that remains then goes through
+/// [`strip_credentials`], because a token the body scan had no reason to touch — a search query,
+/// a template, the second URL in a comma-separated list — can still carry userinfo or a named
+/// credential, and the redactor this replaced knew only `://` and the scp-like form. File paths
+/// are kept, scrubbed the same way. For an alias, extension or
 /// unknown command, and for a `gh api` call with a flag the parser does not know, every argument
 /// that is not a flag name becomes `<arg>`: the unknown flag may take a value, and that value
 /// may be a credential. On other commands, the value of an unknown `--flag=value` (other than a
@@ -461,8 +466,12 @@ pub fn file_sources(c: &Classification, rest: &[String]) -> Vec<BodySource> {
 /// shorthand letters (`-tTOKEN`) are dropped too.
 pub fn redact(c: &Classification, rest: &[String]) -> Vec<String> {
     if crate::classify::is_unknown_command(c)
+        || c.family == "config"
+        || c.command.starts_with("auth git-credential")
         || (c.family == "api" && crate::classify::parse_api(rest).unknown.is_some())
     {
+        // A refused `config set` is audited, and its value may be the very
+        // token the refusal exists to protect.
         return redact_unknown(rest);
     }
     let mut out: Vec<String> = rest.to_vec();
@@ -471,7 +480,151 @@ pub fn redact(c: &Classification, rest: &[String]) -> Vec<String> {
             *slot = replacement;
         }
     }
+    // What stands after a clone's `--` is git's, and the body scan
+    // leaves it as positionals, so `-c credential.helper=SECRET` and a
+    // template path were audited in full beside a body dropped to its
+    // byte count. Git's own parser says which of those words are flag
+    // values, and no value there is worth recording.
+    if takes_gitflags(&c.command) {
+        let parsed = target_args(c, rest);
+        if let Some(start) = parsed.gitflags_start {
+            for (n, shown) in redact_gitflags(&rest[start..]).into_iter().enumerate() {
+                out[start + n] = shown;
+            }
+        }
+    }
+    out.iter()
+        .map(|t| match t.strip_prefix("--") {
+            Some(long) if !long.is_empty() => {
+                let (name, _) = long.split_once('=').map_or((long, ""), |(n, v)| (n, v));
+                if shown_flag(name) == name {
+                    strip_credentials(t)
+                } else if long.contains('=') {
+                    "--<flag>=<arg>".to_string()
+                } else {
+                    "--<flag>".to_string()
+                }
+            }
+            _ => strip_credentials(t),
+        })
+        .collect()
+}
+
+/// A flag name as a message or an audit record may show it. Gh's flag
+/// names are short and lower case, so anything else standing where one
+/// belongs may itself be a secret a caller spelled there, and it stays
+/// out: saying which flag wasn't known is worth less than not recording
+/// what it was.
+pub(crate) fn shown_flag(name: &str) -> &str {
+    let plausible = !name.is_empty()
+        && name.len() <= 48
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if plausible {
+        name
+    } else {
+        "<flag>"
+    }
+}
+
+/// One shorthand letter as a message may show it. A shorthand is a
+/// single ASCII letter or digit in every table gh documents, so a
+/// control character or anything longer standing there isn't one.
+pub(crate) fn shown_short(ch: char) -> String {
+    if ch.is_ascii_alphanumeric() {
+        ch.to_string()
+    } else {
+        "<flag>".to_string()
+    }
+}
+
+/// A bundle of shorthand letters as a record may show it. Gh bundles a
+/// few booleans at most, so a longer run standing in front of a value
+/// letter is more likely a secret glued to the flag (`-SECRETb<bytes>`)
+/// than a bundle, and the byte count beside it doesn't excuse it.
+fn shown_shorts(chars: &[char]) -> String {
+    if !chars.is_empty() && chars.len() <= 4 && chars.iter().all(|c| c.is_ascii_alphanumeric()) {
+        chars.iter().collect()
+    } else {
+        "<flag>".to_string()
+    }
+}
+
+/// The part of a line before its rest, walked with the lead's own
+/// grammar rather than copied. Copying it verbatim put a leading
+/// `--repo=https://user:SECRET@...` (either spelling, between the
+/// command words too), a `--help=SECRET` and an alias expansion that
+/// began the same way straight into the audit record and the alias
+/// banner. Repository values go through [`strip_credentials`], a help or
+/// version flag keeps only a boolean literal, and any other flag keeps
+/// only its name. Bare words are the command words themselves, so they
+/// get the scrubber rather than a shape check — an extension called
+/// `user:pass@example` loses its userinfo while `my-alias` reads as it
+/// did — except an unmodelled word where a git-credential operation
+/// belongs, which isn't a command word at all.
+fn redact_prefix(prefix: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut bare: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < prefix.len() {
+        let t = prefix[i].as_str();
+        i += 1;
+        if t == "-R" || t == "--repo" {
+            out.push(t.to_string());
+            if let Some(v) = prefix.get(i) {
+                out.push(strip_credentials(v));
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(v) = t.strip_prefix("--repo=") {
+            out.push(format!("--repo={}", strip_credentials(v)));
+            continue;
+        }
+        if t.starts_with("-R") && t.len() > 2 {
+            let v = &t[2..];
+            out.push(match v.strip_prefix('=') {
+                Some(v) => format!("-R={}", strip_credentials(v)),
+                None => format!("-R{}", strip_credentials(v)),
+            });
+            continue;
+        }
+        if let Some((_, value)) = crate::classify::lead_bool(t) {
+            out.push(match (t.split_once('='), value) {
+                (Some((flag, _)), None) => format!("{flag}=<arg>"),
+                _ => t.to_string(),
+            });
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            out.push(crate::classify::flag_name(t));
+            continue;
+        }
+        let credential = bare.ends_with(&["auth".to_string(), "git-credential".to_string()]);
+        if credential && !matches!(t, "get" | "store" | "erase") {
+            out.push("<arg>".to_string());
+        } else {
+            out.push(strip_credentials(t));
+        }
+        bare.push(t.to_string());
+    }
     out
+}
+
+/// A whole command line as a message may show it: the command words as
+/// they stand, everything after them through [`redact`]. The words are
+/// found outright, because a local call reports the end of the line as
+/// its rest. An alias expansion needs this as much as an audit record
+/// does: `myconfig SECRET` expanding to `config set oauth_token SECRET`
+/// was refused and then printed in full on the refusal banner, beside a
+/// URL whose userinfo the audit record had carefully dropped.
+pub(crate) fn redacted_line(c: &Classification, args: &[String]) -> Vec<String> {
+    let split = crate::classify::command_rest(args);
+    let mut shown = redact_prefix(&args[..split]);
+    shown.extend(redact(c, &args[split..]));
+    shown
 }
 
 /// Flag names only: `--name=value` and `-xvalue` lose their values, everything else is `<arg>`.
@@ -481,9 +634,9 @@ pub fn redact_unknown(rest: &[String]) -> Vec<String> {
             if t == "--" {
                 t.clone()
             } else if let Some(long) = t.strip_prefix("--") {
-                format!("--{}", long.split('=').next().unwrap_or(""))
+                format!("--{}", shown_flag(long.split('=').next().unwrap_or("")))
             } else if t.len() > 1 && t.starts_with('-') {
-                t.chars().take(2).collect()
+                format!("-{}", shown_short(t[1..].chars().next().unwrap_or('-')))
             } else {
                 "<arg>".to_string()
             }
@@ -495,11 +648,17 @@ fn inline_marker(kind: Kind, value: &str) -> Option<String> {
     match kind {
         Kind::Text => Some(format!("<{} bytes>", value.len())),
         Kind::RawField | Kind::TypedField => {
+            // The key is caller text beside a value dropped to its byte
+            // count, so only a plausible field name stands in the
+            // record. An implausible key loses even a `@file` value's
+            // path, because leaving the token alone there would keep
+            // the key itself.
             let (key, v) = value.split_once('=').unwrap_or(("", value));
-            if kind == Kind::TypedField && v.starts_with('@') {
+            let shown = shown_field_name(key);
+            if kind == Kind::TypedField && v.starts_with('@') && shown != "<field>" {
                 return None;
             }
-            Some(format!("{key}=<{} bytes>", v.len()))
+            Some(format!("{shown}=<{} bytes>", v.len()))
         }
         Kind::File | Kind::Input | Kind::JsonStdin => None,
     }
@@ -655,12 +814,23 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                         }
                     }
                 }
-                if is_api && name == "header" {
+                if is_api && (name == "header" || name == "method") {
+                    // A header goes whole, and a method keeps only a
+                    // name gh could send: cleaning the classification
+                    // alone left `-X PLANTED` standing in the summary
+                    // beside `api <method>`.
+                    let clean = |v: &str| {
+                        if name == "header" {
+                            redact_header(v)
+                        } else {
+                            crate::classify::shown_method(v)
+                        }
+                    };
                     match inline {
-                        Some(v) => red.push((at, format!("--header={}", redact_header(v)))),
+                        Some(v) => red.push((at, format!("--{name}={}", clean(v)))),
                         None => {
                             if let Some(v) = rest.get(i) {
-                                red.push((i, redact_header(v)));
+                                red.push((i, clean(v)));
                             }
                         }
                     }
@@ -674,7 +844,9 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                 flags.push((name.to_string(), value));
                 match inline {
                     // Not a boolean literal: possibly a credential handed to an unknown flag.
-                    Some(_) if value.is_none() => red.push((at, format!("--{name}=<arg>"))),
+                    Some(_) if value.is_none() => {
+                        red.push((at, format!("--{}=<arg>", shown_flag(name))))
+                    }
                     Some(_) => {}
                     None => after_unknown = true,
                 }
@@ -710,7 +882,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     } else {
                         let v = attached.strip_prefix('=').unwrap_or(&attached).to_string();
                         if let Some(m) = inline_marker(kind, &v) {
-                            let prefix: String = chars[..=j].iter().collect();
+                            let prefix = shown_shorts(&chars[..=j]);
                             red.push((at, format!("-{prefix}{m}")));
                         }
                         (v, at)
@@ -726,14 +898,21 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                             out.push(generic_text(v));
                         }
                     }
-                    if is_api && *ch == 'H' {
+                    if is_api && matches!(*ch, 'H' | 'X') {
+                        let clean = |v: &str| {
+                            if *ch == 'H' {
+                                redact_header(v)
+                            } else {
+                                crate::classify::shown_method(v.strip_prefix('=').unwrap_or(v))
+                            }
+                        };
                         if attached.is_empty() {
                             if let Some(v) = rest.get(i) {
-                                red.push((i, redact_header(v)));
+                                red.push((i, clean(v)));
                             }
                         } else {
-                            let prefix: String = chars[..=j].iter().collect();
-                            red.push((at, format!("-{prefix}{}", redact_header(&attached))));
+                            let prefix = shown_shorts(&chars[..=j]);
+                            red.push((at, format!("-{prefix}{}", clean(&attached))));
                         }
                     }
                     if attached.is_empty() {
@@ -749,7 +928,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     let value = parse_go_bool(&v);
                     flags.push((format!("-{ch}"), value));
                     if value.is_none() {
-                        let prefix: String = chars[..=j].iter().collect();
+                        let prefix = shown_shorts(&chars[..=j]);
                         red.push((at, format!("-{prefix}=<arg>")));
                     }
                     break;
@@ -762,7 +941,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             if bool_letters > 3 && !red.iter().any(|(idx, _)| *idx == at) {
                 // A long run of letters no table knows is more likely a value glued to an
                 // unknown shorthand (`-tTOKEN`) than a group of booleans.
-                red.push((at, format!("-{}<arg>", chars[0])));
+                red.push((at, format!("-{}<arg>", shown_short(chars[0]))));
             }
             if generic && !consumed_body {
                 out.push(generic_text(t));
@@ -796,6 +975,1221 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
         flags,
         positionals,
     }
+}
+
+/// What the identity check may judge on one modelled command: its
+/// positionals, the values of its URL-reference flags, and the values of
+/// its repository flags that aren't `--repo`. Flag names stand beside the
+/// values so a refusal can name the flag the caller spelled.
+pub(crate) struct TargetArgs {
+    pub(crate) positionals: Vec<String>,
+    pub(crate) urls: Vec<(&'static str, String)>,
+    pub(crate) repos: Vec<(&'static str, String)>,
+    /// What stands after `--` on a command whose usage spells it
+    /// `[-- <gitflags>...]` (`repo clone`, `gist clone`, `repo fork`).
+    /// Those words are git clone's arguments, not gh positionals, so a
+    /// `--depth=1` never reads as a directory and a config flag can be
+    /// judged as what it is.
+    pub(crate) gitflags: Vec<String>,
+    /// Whether `skill install --from-local` is on, read the way pflag
+    /// reads it, so the local directory it names isn't judged as a
+    /// repository and `--from-local=false` doesn't excuse one.
+    pub(crate) from_local: bool,
+    /// Every `-R`/`--repo` value in these arguments, read where pflag
+    /// would read one. A superset scan of the whole line used to find
+    /// them, and it also found a body or a title that merely looked
+    /// like the flag, and a search query standing after `--`.
+    pub(crate) repo_flags: Vec<String>,
+    /// Named values the identity check judges beside the targets
+    /// above, an attestation's hostname and signer among them.
+    pub(crate) named: Vec<(&'static str, String)>,
+    /// The first flag here that no command documents, long or shorthand,
+    /// as a refusal may show it: `--name` through [`shown_flag`], or `-z`
+    /// for a shorthand letter. The name is all a caller learns, because
+    /// the value may be anything and nothing after the flag has a settled
+    /// alignment to judge in the first place.
+    pub(crate) unknown_flag: Option<String>,
+    /// Where each present `--hostname` stands in the parsed slice, as
+    /// `(start, end, value)`, for the wrapper's rewrite.
+    pub(crate) hostname_spans: Vec<(usize, usize, String)>,
+    /// Where a clone's git flags begin in the parsed slice.
+    pub(crate) gitflags_start: Option<usize>,
+}
+
+/// Whether gh hands what stands after `--` on this command to
+/// `git clone`. The usages spell it out, and only these three do.
+fn takes_gitflags(command: &str) -> bool {
+    matches!(command, "repo clone" | "gist clone" | "repo fork")
+}
+
+/// One `git clone` long flag, as git 2.53's own help lists it.
+struct GitFlag {
+    name: &'static str,
+    /// How its value stands: a separate word or inline, inline only,
+    /// or no value at all.
+    value: GitValue,
+    /// Whether the flag itself can retarget the clone or name a program.
+    refused: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitValue {
+    None,
+    Taken,
+    InlineOnly,
+}
+
+const fn git_bool(name: &'static str) -> GitFlag {
+    GitFlag {
+        name,
+        value: GitValue::None,
+        refused: false,
+    }
+}
+const fn git_value(name: &'static str) -> GitFlag {
+    GitFlag {
+        name,
+        value: GitValue::Taken,
+        refused: false,
+    }
+}
+const fn git_refused(name: &'static str) -> GitFlag {
+    GitFlag {
+        name,
+        value: GitValue::Taken,
+        refused: true,
+    }
+}
+
+/// Every long flag `git clone` takes, negations included, because
+/// parse-options resolves an abbreviation against the whole set and a
+/// value flag takes the next word whatever it looks like. The four
+/// refused ones are the flags that decide where the clone goes or what
+/// program runs for it.
+const GIT_CLONE_FLAGS: &[GitFlag] = &[
+    git_bool("verbose"),
+    git_bool("quiet"),
+    git_bool("progress"),
+    git_bool("reject-shallow"),
+    git_bool("no-checkout"),
+    git_bool("checkout"),
+    git_bool("bare"),
+    git_bool("mirror"),
+    git_bool("local"),
+    git_bool("no-hardlinks"),
+    git_bool("hardlinks"),
+    git_bool("shared"),
+    GitFlag {
+        name: "recurse-submodules",
+        value: GitValue::InlineOnly,
+        refused: false,
+    },
+    GitFlag {
+        name: "recursive",
+        value: GitValue::InlineOnly,
+        refused: false,
+    },
+    git_value("jobs"),
+    git_refused("template"),
+    git_value("reference"),
+    git_value("reference-if-able"),
+    git_bool("dissociate"),
+    git_value("origin"),
+    git_value("branch"),
+    git_value("revision"),
+    git_refused("upload-pack"),
+    git_value("depth"),
+    git_value("shallow-since"),
+    git_value("shallow-exclude"),
+    git_bool("single-branch"),
+    git_bool("tags"),
+    git_bool("shallow-submodules"),
+    git_value("separate-git-dir"),
+    git_value("ref-format"),
+    git_refused("config"),
+    git_value("server-option"),
+    git_bool("ipv4"),
+    git_bool("ipv6"),
+    git_value("filter"),
+    git_bool("also-filter-submodules"),
+    git_bool("remote-submodules"),
+    git_bool("sparse"),
+    git_refused("bundle-uri"),
+];
+
+/// Resolve a long git flag the way parse-options does: an exact name,
+/// a `no-` negation of one, or an abbreviation that fits exactly one
+/// of those. Returns the flag and whether the caller negated it, and
+/// `None` when the name is unknown or ambiguous, as `--c` and `--b`
+/// are to git itself.
+fn git_long(name: &str) -> Option<(&'static GitFlag, bool)> {
+    let spellings = || {
+        GIT_CLONE_FLAGS.iter().flat_map(|f| {
+            // Git spells these negations as flags of their own, so
+            // `--no-no-checkout` isn't a form it takes.
+            let plain = (f.name.to_string(), f, false);
+            if f.name.starts_with("no-")
+                || matches!(f.name, "checkout" | "hardlinks" | "ipv4" | "ipv6")
+            {
+                vec![plain]
+            } else {
+                vec![plain, (format!("no-{}", f.name), f, true)]
+            }
+        })
+    };
+    if let Some((_, f, negated)) = spellings().find(|(spelled, _, _)| spelled == name) {
+        return Some((f, negated));
+    }
+    let mut fits = spellings().filter(|(spelled, _, _)| spelled.starts_with(name));
+    let (_, flag, negated) = fits.next()?;
+    fits.next().is_none().then_some((flag, negated))
+}
+
+/// What one walk over a clone's git flags found: why they can't run,
+/// when they can't, and each word as an audit record may show it.
+struct GitFlags {
+    refusal: Option<String>,
+    shown: Vec<String>,
+}
+
+/// Read what stands after a clone's `--` the way `git clone` reads it.
+///
+/// Naming two dangerous flags wasn't enough, because git clone has
+/// four ways to decide where a fetch goes. `--config`/`-c` writes
+/// config into the new repository, where a `url.<other>.insteadOf=`
+/// sends the fetch itself to another host and `credential.helper=`
+/// replaces the helper. A `--template` does both of those from a
+/// directory, since the template's own config file is copied in before
+/// the fetch — checked against local git, a template clone of one
+/// repository fetched another and ran the template's `post-checkout`
+/// hook — and `--upload-pack`/`-u` names the program git runs for the
+/// transport. `--bundle-uri` fetches bundles from a URI the caller
+/// names before origin is consulted. None of that is a target gh-paced
+/// can judge by name, so those flags refuse rather than their values
+/// being guessed at.
+///
+/// A word that isn't a flag value refuses too. Gh hands these words to
+/// git beside the repository it chose, and git takes its first
+/// positional as the repository, so `-- https://tenant/o/evil` is a
+/// second repository rather than a depth, however gh happens to order
+/// them today. An unrecognised or ambiguous flag is in the same place:
+/// a flag nobody named may take the next word, so what follows it can't
+/// be read. Everything git documents beside those runs as it stands,
+/// `--depth=1`, `--branch -cfoo` and `--reference` included, because a
+/// value flag takes the next word here exactly as git takes it, and an
+/// earlier scan refused that branch for holding a `c`.
+fn read_gitflags(gitflags: &[String]) -> GitFlags {
+    let mut shown = Vec::new();
+    let mut refusal: Option<String> = None;
+    let note = |refusal: &mut Option<String>, why: String| {
+        if refusal.is_none() {
+            *refusal = Some(why);
+        }
+    };
+    let refused_flag = |flag: &str| {
+        format!(
+            "the git clone flag `{flag}` after `--` can retarget the clone or replace what \
+             runs for it — a `url...insteadOf` or `credential.helper` in a config value or \
+             a template's config, a template's hooks, an upload-pack program of the caller's \
+             choosing, or a bundle fetched from a URI they name — and gh-paced can't judge \
+             arbitrary git config by name"
+        )
+    };
+    let mut i = 0;
+    let mut positional = false;
+    while i < gitflags.len() {
+        let t = gitflags[i].as_str();
+        i += 1;
+        if positional {
+            shown.push("<arg>".to_string());
+            note(&mut refusal, "a word after a clone's `--` isn't a git flag, and git takes its first positional as the repository, so a second repository can stand where gh-paced read flags".to_string());
+            continue;
+        }
+        if t == "--" {
+            shown.push(t.to_string());
+            positional = true;
+            continue;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, _)) => (n, true),
+                None => (long, false),
+            };
+            let Some((flag, negated)) = git_long(name) else {
+                shown.push(if inline {
+                    "--<flag>=<arg>".into()
+                } else {
+                    "--<flag>".into()
+                });
+                note(&mut refusal, format!("the git clone flag `--{}` after `--` isn't one `git clone` documents unambiguously, so gh-paced can't tell whether it takes the next word as its value", shown_flag(name)));
+                continue;
+            };
+            // A negation sets nothing and takes no value, whatever the
+            // flag it negates does. The flag itself refuses even beside
+            // a later negation, because which one git honours for the
+            // fetch isn't worth depending on.
+            if flag.refused && !negated {
+                note(&mut refusal, refused_flag(&format!("--{}", flag.name)));
+            }
+            let takes = !negated && flag.value == GitValue::Taken;
+            // `name` resolved against git's own table above, so it's a
+            // prefix of a documented flag rather than caller text; an
+            // unresolved name already went through `shown_flag`.
+            shown.push(if inline {
+                format!("--{name}=<arg>")
+            } else {
+                format!("--{name}")
+            });
+            if inline && (negated || flag.value == GitValue::None) {
+                // Git rejects a value here, so nothing later can be read
+                // as the line git would run; the refusal only matters
+                // when an earlier word didn't already make one.
+                note(&mut refusal, format!("the git clone flag `--{name}` after `--` takes no value, so gh-paced can't read the rest of the line the way git would"));
+            }
+            if takes && !inline {
+                if i < gitflags.len() {
+                    shown.push("<arg>".to_string());
+                    i += 1;
+                } else {
+                    note(
+                        &mut refusal,
+                        format!("the git clone flag `--{name}` after `--` needs a value"),
+                    );
+                }
+            }
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let chars: Vec<char> = t[1..].chars().collect();
+            let mut display = String::from("-");
+            let mut consumed_next = false;
+            let mut bad = false;
+            for (j, ch) in chars.iter().enumerate() {
+                match ch {
+                    // Boolean shorthands bundle freely.
+                    'v' | 'q' | 'n' | 'l' | 's' | '4' | '6' | 'h' => display.push(*ch),
+                    'j' | 'o' | 'b' | 'c' | 'u' => {
+                        if matches!(ch, 'c' | 'u') {
+                            note(&mut refusal, refused_flag(&format!("-{ch}")));
+                        }
+                        display.push(*ch);
+                        // The rest of the token is this flag's value, or
+                        // the next word is, whatever it looks like.
+                        if j + 1 < chars.len() {
+                            display.push_str("<arg>");
+                        } else if i < gitflags.len() {
+                            consumed_next = true;
+                        } else {
+                            note(
+                                &mut refusal,
+                                format!("the git clone flag `-{ch}` after `--` needs a value"),
+                            );
+                        }
+                        break;
+                    }
+                    _ => {
+                        bad = true;
+                        note(&mut refusal, "a git clone shorthand after `--` isn't one `git clone` documents, so gh-paced can't tell whether it takes the next word as its value".to_string());
+                        break;
+                    }
+                }
+            }
+            shown.push(if bad { "-<flag>".to_string() } else { display });
+            if consumed_next {
+                shown.push("<arg>".to_string());
+                i += 1;
+            }
+            continue;
+        }
+        shown.push("<arg>".to_string());
+        note(&mut refusal, "a word after a clone's `--` isn't a git flag, and git takes its first positional as the repository, so a second repository can stand where gh-paced read flags".to_string());
+    }
+    GitFlags { refusal, shown }
+}
+
+/// Why a clone's git flags can't run, when they can't.
+pub(crate) fn gitflag_refusal(gitflags: &[String]) -> Option<String> {
+    read_gitflags(gitflags).refusal
+}
+
+/// A clone's git flags with every value dropped, for an audit record.
+fn redact_gitflags(gitflags: &[String]) -> Vec<String> {
+    let shown = read_gitflags(gitflags).shown;
+    // The walk always accounts for each word; a short answer would
+    // leave a raw word standing, so it can't be trusted quietly.
+    if shown.len() == gitflags.len() {
+        shown
+    } else {
+        gitflags.iter().map(|_| "<arg>".to_string()).collect()
+    }
+}
+
+/// Long flags whose value is an issue or pull-request URL (or a
+/// comma-separated list holding one), wherever one stands on a modelled
+/// command. Gh resolves these references through the configured API
+/// today — checked behind a local proxy, each one connected to the
+/// configured host only — but a URL naming another host is still a
+/// target the caller named outright, and judging it by meaning is what
+/// keeps `--url <url>` and `--url=<url>` from answering differently.
+///
+/// By name rather than by command is the point. The tables answered by
+/// command before, while the unknown-flag refusal answers by name, so a
+/// known target flag standing on another command was known enough to
+/// run and not known enough to judge: `pr view --url
+/// https://tenant.ghe.com/o/r/pull/1` and `pr view --parent …` both ran.
+/// Real gh presumably rejects those lines today, but that's the same
+/// future-gh bargain the unknown-flag refusal exists for, and
+/// `--hostname` on a read command is a plausible addition. None of
+/// these names means text anywhere gh uses it — a `--url` is never a
+/// template and a `--parent` is never a label — so judging the name
+/// wherever it stands costs no legitimate line.
+const TARGET_URL_FLAGS: &[&str] = &[
+    "url",
+    "duplicate-of",
+    "parent",
+    "blocked-by",
+    "blocking",
+    "add-blocked-by",
+    "add-blocking",
+    "add-sub-issue",
+    "remove-blocked-by",
+    "remove-blocking",
+    "remove-sub-issue",
+];
+
+/// Repository flags that aren't `--repo` and mean a repository wherever
+/// they stand, for [`TARGET_URL_FLAGS`]' reason. An organization's
+/// secret or variable names the repositories it reaches in `--repos`,
+/// which used to be consumed silently as ordinary text, and
+/// `--branch-repo` names where a branch is made. Their shorthands stay
+/// scoped in [`target_args`], because `-r` is a reviewer or a reason on
+/// other commands and only the long name is unambiguous.
+const TARGET_REPO_FLAGS: &[&str] = &["repos", "branch-repo"];
+
+/// The repository flags that stay command-scoped, because their names
+/// really do mean something else elsewhere. A template on another host
+/// aims the whole create there, while `--template` elsewhere is a Go
+/// template or a template name and a Go template holding a tenant URL
+/// is text; `--source` is a repository only on `repo sync`, a local path
+/// on `repo create` and a filter on `repo list`. Judging those names
+/// wherever they stand would refuse lines gh runs, so they don't get
+/// [`TARGET_URL_FLAGS`]' treatment, and the guide names the limit
+/// plainly: gh giving either name a repository meaning on a third
+/// command wouldn't be judged until this table says so.
+fn scoped_repo_flags(command: &str) -> &'static [&'static str] {
+    match command {
+        "repo create" => &["template"],
+        "repo sync" => &["source"],
+        _ => &[],
+    }
+}
+
+/// The named targets the wrapper judges each in its own way, wherever
+/// one stands: a `--hostname` names a host outright, and an
+/// attestation's signer names a repository or a workflow path. These
+/// were captured on every command already and then judged only on an
+/// attestation, which is how `search issues --hostname tenant.ghe.com`
+/// ran.
+const NAMED_TARGET_FLAGS: &[&str] = &["hostname", "signer-repo", "signer-workflow"];
+
+/// The value-taking long flags gh 2.104 gives the modelled commands:
+/// searches, labels, bodies, titles, Go templates, field text, owners,
+/// branches, file paths and the targets judged by name. The list
+/// covers every modelled command rather than only the ones taking a
+/// positional target, because `--repo` stands on all of them and a
+/// value flag nobody named would leave its value where a `--repo` scan
+/// could read it. It's by name rather than by command, because a flag
+/// a command doesn't have is gh's to reject before it runs, so
+/// consuming its value here can't hide a target gh would ever use. The
+/// names that are a value on one command and a boolean on another
+/// stand in [`long_takes_value`], `browse --commit` included, whose
+/// value is optional and only ever inline.
+const TEXT_VALUE_LONGS: &[&str] = &[
+    "add",
+    "add-assignee",
+    "add-blocked-by",
+    "add-blocking",
+    "add-label",
+    "add-project",
+    "add-reviewer",
+    "add-sub-issue",
+    "add-topic",
+    "after",
+    "agent",
+    "app",
+    "archive",
+    "assignee",
+    "attach",
+    "attempt",
+    "author",
+    "author-date",
+    "author-email",
+    "author-name",
+    "base",
+    "blocked-by",
+    "blocking",
+    "body",
+    "body-file",
+    "branch",
+    "branch-repo",
+    "bundle",
+    "category",
+    "cert-identity",
+    "cert-identity-regex",
+    "cert-oidc-issuer",
+    "checks",
+    "closed",
+    "codespace",
+    "color",
+    "comment",
+    "commenter",
+    "comments",
+    "commit",
+    "committer",
+    "committer-date",
+    "committer-email",
+    "committer-name",
+    "created",
+    "custom-agent",
+    "custom-trusted-root",
+    "data-type",
+    "date",
+    "days",
+    "debug-file",
+    "default-branch",
+    "desc",
+    "description",
+    "devcontainer-path",
+    "digest-alg",
+    "dir",
+    "discussion-category",
+    "display-name",
+    "duplicate-of",
+    "env",
+    "env-file",
+    "event",
+    "exclude",
+    "extension",
+    "field",
+    "field-id",
+    "filename",
+    "filter",
+    "followers",
+    "fork-name",
+    "forks",
+    "format",
+    "from-file",
+    "gitignore",
+    "good-first-issues",
+    "hash",
+    "head",
+    "help-wanted-issues",
+    "homepage",
+    "hostname",
+    "id",
+    "idle-timeout",
+    "include-forks",
+    "interactions",
+    "interval",
+    "involves",
+    "iteration-id",
+    "job",
+    "jq",
+    "json",
+    "key",
+    "label",
+    "language",
+    "license",
+    "limit",
+    "location",
+    "machine",
+    "match",
+    "match-head-commit",
+    "mention",
+    "mentions",
+    "merged-at",
+    "milestone",
+    "name",
+    "notes",
+    "notes-file",
+    "notes-start-tag",
+    "number",
+    "number-topics",
+    "order",
+    "org",
+    "output",
+    "owner",
+    "page",
+    "parent",
+    "pattern",
+    "pin",
+    "precompiled",
+    "predicate-type",
+    "profile",
+    "project",
+    "project-id",
+    "query",
+    "raw-field",
+    "reactions",
+    "readme",
+    "reason",
+    "recover",
+    "ref",
+    "remote",
+    "remote-name",
+    "remove",
+    "remove-assignee",
+    "remove-blocked-by",
+    "remove-blocking",
+    "remove-label",
+    "remove-project",
+    "remove-reviewer",
+    "remove-sub-issue",
+    "remove-topic",
+    "repo",
+    "repo-owner",
+    "repos",
+    "restore-version",
+    "retention-period",
+    "review",
+    "review-requested",
+    "reviewed-by",
+    "reviewer",
+    "scope",
+    "search",
+    "search-type",
+    "server-port",
+    "shell",
+    "signer-digest",
+    "signer-repo",
+    "signer-workflow",
+    "single-select-option-id",
+    "single-select-options",
+    "size",
+    "sort",
+    "source",
+    "source-digest",
+    "source-owner",
+    "source-ref",
+    "squash-merge-commit-message",
+    "stars",
+    "state",
+    "status",
+    "subject",
+    "tag",
+    "target",
+    "target-owner",
+    "team",
+    "team-mentions",
+    "template",
+    "text",
+    "title",
+    "topic",
+    "tree",
+    "tuf-root",
+    "tuf-url",
+    "type",
+    "updated",
+    "upstream-remote-name",
+    "url",
+    "user",
+    "value",
+    "version",
+    "visibility",
+    "workflow",
+    "worktree",
+];
+
+/// The boolean long flags of the same commands, the local ones included.
+/// They're named so that a flag nobody named can be told from one that
+/// simply takes no value, because that distinction now decides whether
+/// a line runs at all: a flag gh adds later may take the next word, which
+/// moves every positional after it one place, so the classifier refuses
+/// an unknown name outright rather than trusting places it can no longer
+/// count. A documented name missing here therefore refuses a legitimate
+/// line, which is how `completion --shell bash` and its
+/// `--no-descriptions` came to matter.
+const BOOL_LONGS: &[&str] = &[
+    "accept-cascading-deletion-of-private-forks",
+    "accept-visibility-change-consequences",
+    "actions",
+    "add-readme",
+    "admin",
+    "all",
+    "all-interfaces",
+    "allow-escape-sequences",
+    "allow-forking",
+    "allow-hidden-dirs",
+    "allow-update-branch",
+    "allow-write",
+    "answered",
+    "approve",
+    "archived",
+    "auto",
+    "blame",
+    "bundle-from-oci",
+    "checkout",
+    "cleanup-tag",
+    "clear",
+    "clobber",
+    "clone",
+    "compact",
+    "config",
+    "conflict-status",
+    "create-if-none",
+    "debug",
+    "default",
+    "default-branch-only",
+    "default-permissions",
+    "delete",
+    "delete-branch",
+    "delete-branch-on-merge",
+    "delete-last",
+    "deny-self-hosted-runners",
+    "detach",
+    "disable-auto",
+    "disable-issues",
+    "disable-wiki",
+    "draft",
+    "drafts",
+    "dry-run",
+    "edit",
+    "edit-last",
+    "editor",
+    "enable-advanced-security",
+    "enable-auto-merge",
+    "enable-discussions",
+    "enable-issues",
+    "enable-merge-commit",
+    "enable-projects",
+    "enable-rebase-merge",
+    "enable-secret-scanning",
+    "enable-secret-scanning-push-protection",
+    "enable-squash-merge",
+    "enable-wiki",
+    "exclude-drafts",
+    "exclude-pre-releases",
+    "exit-status",
+    "expand",
+    "fail-fast",
+    "fail-on-no-commits",
+    "failed",
+    "files",
+    "fill",
+    "fill-first",
+    "fill-verbose",
+    "fix",
+    "follow",
+    "force",
+    "fork",
+    "from-local",
+    "full",
+    "generate-notes",
+    "help",
+    "include-all-branches",
+    "include-content",
+    "include-prs",
+    "insiders",
+    "internal",
+    // `repo autolink create --is-alphanumeric`, beside `--numeric`
+    // below: a review probe found it refusing as unknown, and nobody
+    // here ran real gh to confirm which spelling gh takes, so the
+    // table names both rather than refusing a documented line for its
+    // own omission. A boolean can't swallow the word after it either
+    // way, which is the only thing the table has to get right.
+    "is-alphanumeric",
+    "latest",
+    "list",
+    "locked",
+    "log",
+    "log-failed",
+    "merge",
+    "merged",
+    "name-only",
+    "no-archived",
+    "no-assignee",
+    "no-browser",
+    "no-descriptions",
+    "no-label",
+    "no-maintainer-edit",
+    "no-milestone",
+    "no-project",
+    "no-public-good",
+    "no-repos-selected",
+    "no-store",
+    "no-upstream",
+    "notes-from-tag",
+    "numeric",
+    "parents",
+    "patch",
+    "prerelease",
+    "private",
+    "projects",
+    "public",
+    "push",
+    "raw",
+    "rebase",
+    "recurse-submodules",
+    "recursive",
+    "releases",
+    "remove-milestone",
+    "remove-parent",
+    "remove-type",
+    "request-changes",
+    "required",
+    "secret",
+    "settings",
+    "single-column",
+    "skip-existing",
+    "squash",
+    "succeed-on-no-caches",
+    "undo",
+    "unpin",
+    "unset",
+    "upstream",
+    "verbose",
+    "verify-only",
+    "verify-tag",
+    "view",
+    "watch",
+    "web",
+    "wiki",
+    "yaml",
+    "yes",
+];
+
+fn long_takes_value(command: &str, name: &str) -> bool {
+    // A value on most commands and a boolean on one: the boolean reading
+    // must not swallow the positional that follows it.
+    !matches!(
+        (command, name),
+        ("repo edit", "template")
+            | ("pr review", "comment")
+            | ("repo fork", "remote")
+            | ("repo list", "source")
+            | ("project list", "closed")
+            | ("discussion view" | "issue view" | "pr view", "comments")
+            | ("workflow run", "json")
+            | ("codespace create", "status")
+            | ("secret delete" | "secret list" | "secret set", "user")
+            | ("browse", "commit")
+            // `completion --shell bash` names a shell; `alias set
+            // --shell` only says the expansion is one, and the alias
+            // name after it mustn't be swallowed.
+            | ("alias set", "shell")
+    ) && TEXT_VALUE_LONGS.contains(&name)
+}
+
+/// Whether a long flag is one gh 2.104 documents at all, in either
+/// reading. A name a command doesn't have still counts as known here,
+/// since gh rejects it before it runs; what matters is a name no
+/// command has, which is what a flag gh adds later looks like.
+fn known_long(name: &str) -> bool {
+    name == "help" || TEXT_VALUE_LONGS.contains(&name) || BOOL_LONGS.contains(&name)
+}
+
+/// Whether a shorthand takes a value on this command, from gh 2.104's
+/// reference for the commands the identity check reads. Letters gh uses
+/// for one thing everywhere answer outright; the rest name the commands
+/// where the letter carries a value, because `-c` is a category on a
+/// discussion and `--comments` on a view, and only one of those may
+/// swallow the next word. A letter a command doesn't have is gh's to
+/// reject before it runs, as with the long flags.
+fn short_takes_value(c: &Classification, ch: char) -> bool {
+    let cmd = c.command.as_str();
+    match ch {
+        'A' | 'B' | 'D' | 'F' | 'H' | 'L' | 'O' | 'R' | 'S' | 'T' | 'b' | 'g' | 'i' | 'j' | 'k'
+        | 'o' | 'q' | 't' => true,
+        'a' => !matches!(
+            cmd,
+            "browse" | "cache delete" | "pr review" | "run list" | "workflow list"
+        ),
+        'c' => {
+            c.family == "codespace"
+                || matches!(
+                    cmd,
+                    "discussion create"
+                        | "discussion edit"
+                        | "discussion list"
+                        | "issue close"
+                        | "issue reopen"
+                        | "label create"
+                        | "label edit"
+                        | "pr close"
+                        | "pr reopen"
+                        | "run list"
+                )
+        }
+        'd' => {
+            c.family == "gist"
+                || matches!(
+                    cmd,
+                    "attestation download"
+                        | "attestation verify"
+                        | "codespace create"
+                        | "codespace edit"
+                        | "label create"
+                        | "label edit"
+                        | "project edit"
+                        | "repo create"
+                        | "repo edit"
+                )
+        }
+        'e' => matches!(
+            cmd,
+            "pr diff"
+                | "run list"
+                | "secret delete"
+                | "secret list"
+                | "secret set"
+                | "status"
+                | "variable delete"
+                | "variable get"
+                | "variable list"
+                | "variable set"
+        ),
+        'f' => c.family == "gist" || matches!(cmd, "secret set" | "variable set" | "workflow run"),
+        'h' => matches!(cmd, "repo create" | "repo edit"),
+        'l' => cmd != "issue develop",
+        'm' => cmd != "pr merge",
+        'n' => matches!(
+            cmd,
+            "issue develop" | "label edit" | "release create" | "release edit" | "run download"
+        ),
+        'p' => matches!(
+            cmd,
+            "codespace cp"
+                | "issue create"
+                | "pr create"
+                | "release download"
+                | "repo create"
+                | "run download"
+        ),
+        'r' => matches!(
+            cmd,
+            "cache delete"
+                | "cache list"
+                | "gist edit"
+                | "issue close"
+                | "issue lock"
+                | "pr create"
+                | "pr lock"
+                | "repo create"
+                | "secret set"
+                | "variable set"
+                | "workflow run"
+                | "workflow view"
+        ),
+        's' => matches!(
+            cmd,
+            "completion"
+                | "discussion list"
+                | "issue list"
+                | "pr list"
+                | "repo create"
+                | "repo sync"
+                | "run list"
+        ),
+        'u' => matches!(
+            cmd,
+            "codespace delete" | "codespace list" | "codespace stop" | "repo clone" | "run list"
+        ),
+        'v' => matches!(cmd, "secret set" | "variable set"),
+        'w' => cmd == "run list",
+        _ => false,
+    }
+}
+
+/// Whether any modelled command documents this shorthand at all, as a
+/// value on one command or a boolean on another (`-w` is a workflow on
+/// `run list` and the web on a view, `-c` a category and `--comments`).
+/// The letters are exactly the ones [`short_takes_value`] can answer
+/// for, help's `-h` included, so an ordinary `-w` never looks
+/// suspicious while a shorthand gh adds later (`-z`) does.
+fn known_short(ch: char) -> bool {
+    matches!(
+        ch,
+        'A' | 'B'
+            | 'D'
+            | 'F'
+            | 'H'
+            | 'L'
+            | 'O'
+            | 'R'
+            | 'S'
+            | 'T'
+            | 'a'
+            | 'b'
+            | 'c'
+            | 'd'
+            | 'e'
+            | 'f'
+            | 'g'
+            | 'h'
+            | 'i'
+            | 'j'
+            | 'k'
+            | 'l'
+            | 'm'
+            | 'n'
+            | 'o'
+            | 'p'
+            | 'q'
+            | 'r'
+            | 's'
+            | 't'
+            | 'u'
+            | 'v'
+            | 'w'
+    )
+}
+
+/// One pflag string-slice value, parsed as the CSV record pflag reads
+/// it as (Go's `encoding/csv`): a field may stand in double quotes, a
+/// doubled quote inside one is a quote, and a quote anywhere else is
+/// malformed. Splitting on a bare comma left the quotes attached, so a
+/// tenant URL refused only because `"https` isn't a scheme, and a
+/// legitimate quoted URL on the configured host refused with it. An
+/// empty value is no fields, as pflag leaves it; a line break outside
+/// quotes ends a record nobody spelled, so it fails closed too.
+pub(crate) fn parse_string_slice(value: &str) -> Result<Vec<String>, ()> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chars: Vec<char> = value.chars().collect();
+    let mut fields = Vec::new();
+    let mut i = 0;
+    loop {
+        let mut field = String::new();
+        if chars.get(i) == Some(&'"') {
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return Err(()),
+                    Some('"') if chars.get(i + 1) == Some(&'"') => {
+                        field.push('"');
+                        i += 2;
+                    }
+                    Some('"') => {
+                        i += 1;
+                        break;
+                    }
+                    Some('\r') if chars.get(i + 1) == Some(&'\n') => {
+                        field.push('\n');
+                        i += 2;
+                    }
+                    Some(&c) => {
+                        field.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            // Only a comma or the end may follow a closing quote.
+            if !matches!(chars.get(i), None | Some(',')) {
+                return Err(());
+            }
+        } else {
+            while let Some(&c) = chars.get(i) {
+                if c == ',' {
+                    break;
+                }
+                if matches!(c, '"' | '\n' | '\r') {
+                    return Err(());
+                }
+                field.push(c);
+                i += 1;
+            }
+        }
+        fields.push(field);
+        match chars.get(i) {
+            None => return Ok(fields),
+            Some(',') => {
+                i += 1;
+                if i == chars.len() {
+                    // A trailing comma is one more empty field.
+                    fields.push(String::new());
+                    return Ok(fields);
+                }
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
+/// Whether a target flag takes a pflag string slice: the relationship
+/// flags, whose value is a comma-separated list of references, and
+/// `--repos`, whose list holds repositories. A `--url` or a `--parent`
+/// is one reference, so its commas are its own.
+pub(crate) fn is_slice_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "repos"
+            | "blocked-by"
+            | "blocking"
+            | "add-blocked-by"
+            | "add-blocking"
+            | "add-sub-issue"
+            | "remove-blocked-by"
+            | "remove-blocking"
+            | "remove-sub-issue"
+    )
+}
+
+/// A modelled command's arguments read the way pflag reads the flags
+/// named above, for the identity check.
+///
+/// This replaces a scan built for bodies, whose tables didn't know most
+/// value flags on read commands. That made a refusal depend on the
+/// spelling: `--url <url>` left the URL where a positional would stand
+/// and refused, `--url=<url>` ran, and a search query, a label, project
+/// text or a Go template holding a URL all refused although the guides
+/// said they wouldn't. Here a named target flag is judged in every
+/// spelling, a named text flag takes its value whatever it looks like,
+/// and `--` ends the flags only when no flag took it. A flag nobody
+/// named still doesn't take the next word here, and the caller is told
+/// its name, because a flag gh adds later may take a value and
+/// everything after it then stands one place further on than this
+/// reading counted. Judging the positionals one reading produced can't
+/// cover the others — `pr view --newflag --json <url>` lets the known
+/// flag eat the URL — so the classifier refuses the name instead of the
+/// wrapper guessing at alignments. Body guarding and audit redaction
+/// keep the older scan, whose tables answer a different question.
+pub(crate) fn target_args(c: &Classification, rest: &[String]) -> TargetArgs {
+    let cmd = c.command.as_str();
+    let mut out = TargetArgs {
+        positionals: Vec::new(),
+        urls: Vec::new(),
+        repos: Vec::new(),
+        gitflags: Vec::new(),
+        from_local: false,
+        repo_flags: Vec::new(),
+        named: Vec::new(),
+        unknown_flag: None,
+        hostname_spans: Vec::new(),
+        gitflags_start: None,
+    };
+    let mut i = 0;
+    while i < rest.len() {
+        let t = rest[i].as_str();
+        i += 1;
+        if t == "--" {
+            if takes_gitflags(cmd) {
+                out.gitflags_start = Some(i);
+                out.gitflags.extend(rest[i..].iter().cloned());
+            } else {
+                out.positionals.extend(rest[i..].iter().cloned());
+            }
+            break;
+        }
+        if let Some(long) = t.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (long, None),
+            };
+            if cmd == "skill install" && name == "from-local" {
+                // Last occurrence wins, and a value gh can't parse as a
+                // boolean is gh's to reject, so it excuses nothing here.
+                out.from_local = inline
+                    .as_deref()
+                    .is_none_or(|v| parse_go_bool(v) == Some(true));
+            }
+            if !known_long(name) && out.unknown_flag.is_none() {
+                out.unknown_flag = Some(format!("--{}", shown_flag(name)));
+            }
+            let at = i - 1;
+            let url_flag = TARGET_URL_FLAGS.iter().find(|n| **n == name);
+            let repo_flag = TARGET_REPO_FLAGS
+                .iter()
+                .chain(scoped_repo_flags(cmd))
+                .find(|n| **n == name);
+            if url_flag.is_some() || repo_flag.is_some() || long_takes_value(cmd, name) {
+                let value = match inline {
+                    Some(v) => Some(v),
+                    None => {
+                        let v = rest.get(i).cloned();
+                        i += usize::from(v.is_some());
+                        v
+                    }
+                };
+                if let Some(value) = value {
+                    if name == "hostname" {
+                        out.hostname_spans.push((at, i, value.clone()));
+                    }
+                    if name == "repo" {
+                        out.repo_flags.push(value);
+                    } else if let Some(flag) = url_flag {
+                        out.urls.push((flag, value));
+                    } else if let Some(flag) = repo_flag {
+                        out.repos.push((flag, value));
+                    } else if let Some(flag) = NAMED_TARGET_FLAGS.iter().find(|n| **n == name) {
+                        out.named.push((flag, value));
+                    }
+                }
+            }
+            continue;
+        }
+        if t.len() > 1 && t.starts_with('-') {
+            let chars: Vec<char> = t[1..].chars().collect();
+            for (j, ch) in chars.iter().enumerate() {
+                if cmd == "browse" && *ch == 'c' {
+                    // `--commit` takes a value only inline or attached,
+                    // so the rest of the token is its value and the next
+                    // word is still a positional.
+                    break;
+                }
+                // Shorthands stay scoped where the long names don't,
+                // because a letter means several things: `-r` is the
+                // repositories on a secret or variable and a reviewer, a
+                // reason or a ref elsewhere, `-p` a project or a
+                // protocol, and `-s` a search or a state.
+                let repo_flag = match (cmd, *ch) {
+                    ("repo create", 'p') => Some("template"),
+                    ("repo sync", 's') => Some("source"),
+                    // `-r` is a value on both commands already, but the
+                    // target name is what makes this path consume it as
+                    // repositories rather than as ordinary text.
+                    ("secret set" | "variable set", 'r') => Some("repos"),
+                    _ => None,
+                };
+                if repo_flag.is_some() || short_takes_value(c, *ch) {
+                    let attached: String = chars[j + 1..].iter().collect();
+                    let value = if attached.is_empty() {
+                        let v = rest.get(i).cloned();
+                        i += usize::from(v.is_some());
+                        v
+                    } else {
+                        Some(attached.strip_prefix('=').unwrap_or(&attached).to_string())
+                    };
+                    if *ch == 'R' {
+                        if let Some(value) = value {
+                            out.repo_flags.push(value);
+                        }
+                    } else if let (Some(flag), Some(value)) = (repo_flag, value) {
+                        out.repos.push((flag, value));
+                    }
+                    break;
+                }
+                if !known_short(*ch) {
+                    // A shorthand no command documents may take the next
+                    // word, exactly as an unknown long flag may:
+                    // `pr view -z x <url>` left the URL in second place,
+                    // where nothing judged it. Only the letter stands in
+                    // the refusal, never what followed it in its token.
+                    if out.unknown_flag.is_none() {
+                        out.unknown_flag = Some(format!("-{}", shown_short(*ch)));
+                    }
+                    break;
+                }
+                if chars.get(j + 1) == Some(&'=') {
+                    // A boolean with an inline value, as pflag reads it.
+                    break;
+                }
+            }
+            continue;
+        }
+        out.positionals.push(t.to_string());
+    }
+    out
 }
 
 /// A write whose body gh composes itself after this guard has run cannot be inspected: an
@@ -905,12 +2299,12 @@ pub fn uninspectable(c: &Classification, rest: &[String], stdin_is_tty: bool) ->
     None
 }
 
-/// Keep a header's name and drop its value (it may carry a credential).
-fn redact_header(h: &str) -> String {
-    match h.split_once(':') {
-        Some((name, _)) => format!("{}: <redacted>", name.trim()),
-        None => "<redacted>".to_string(),
-    }
+/// A header with neither its name nor its value left. The name was the
+/// half that looked harmless, but an arbitrary one is caller text like
+/// any other — `-H "SECRET: x"` recorded it in full — and knowing which
+/// header stood there isn't worth an allowlist to maintain.
+fn redact_header(_h: &str) -> String {
+    "<redacted>".to_string()
 }
 
 /// Characters of the standard and URL-safe base64 alphabets, plus padding.
@@ -1038,13 +2432,14 @@ pub enum Verdict {
 
 /// Read at most `limit + 1` bytes of a file, returning the bytes and the file's full size.
 fn read_capped(path: &str, limit: usize) -> Result<(Vec<u8>, u64), String> {
+    let shown = strip_credentials(path);
     let file =
-        std::fs::File::open(path).map_err(|e| format!("cannot read body file {path}: {e}"))?;
+        std::fs::File::open(path).map_err(|e| format!("cannot read body file {shown}: {e}"))?;
     let size = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut buf = Vec::new();
     file.take(limit as u64 + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("cannot read body file {path}: {e}"))?;
+        .map_err(|e| format!("cannot read body file {shown}: {e}"))?;
     let full = size.max(buf.len() as u64);
     Ok((buf, full))
 }
@@ -1709,11 +3104,11 @@ mod tests {
     }
 
     fn redacted(line: &[&str]) -> Vec<String> {
+        // The whole-line redactor itself: a helper that copies the
+        // prefix can't catch a secret standing in it.
         let args = argv(line);
         let c = classify(&args, &Config::default());
-        let mut out = args[..c.rest_start].to_vec();
-        out.extend(redact(&c, &args[c.rest_start..]));
-        out
+        redacted_line(&c, &args)
     }
 
     #[test]
@@ -1724,7 +3119,7 @@ mod tests {
         );
         assert_eq!(
             redacted(&["api", "x", "-H", "Authorization: token SECRET"]),
-            argv(&["api", "x", "-H", "Authorization: <redacted>"])
+            argv(&["api", "x", "-H", "<redacted>"])
         );
         let r = redacted(&[
             "api",
@@ -1733,6 +3128,47 @@ mod tests {
         assert_eq!(r, argv(&["api", "repos/o/r/issues"]));
         let r = redacted(&["api", "repos/o/r/issues?access_token=github_pat_CANARY"]);
         assert_eq!(r, argv(&["api", "repos/o/r/issues"]));
+        // A header loses its name too, and a field key stands only when
+        // it looks like one: both were caller text beside a value the
+        // record had carefully dropped.
+        for line in [
+            &["api", "x", "-H", "CANARY-X: x"][..],
+            &["api", "x", "-H", "Accept: application/json"],
+            &["api", "repos/o/r", "-f", "CANARY-X=value"],
+            &["api", "repos/o/r", "-f", "=CANARY-X"],
+            &["api", "repos/o/r", "-F", "CANARY-X=@file.md"],
+            &[
+                "api",
+                "repos/o/r",
+                "--template",
+                "Authorization: Bearer CANARY-X",
+            ],
+            &["api", "repos/o/r", "--jq", "token=CANARY-X"],
+            &["pr", "view", "https:user:CANARY-X@tenant/o/r/pull/1"],
+            &["pr", "view", "1", "--repo=user:CANARY-X@tenant.ghe.com/o/r"],
+            &[
+                "pr",
+                "view",
+                "https://github.com/o/r/pull/1,https://user:CANARY-X@tenant/o/r/pull/2",
+            ],
+            &["search", "issues", "https:user:CANARY-X@tenant/o/r"],
+            &["pr", "comment", "1", "-PLANTEDbsecret"],
+            &["pr", "view", "-PLANTED=x"],
+            &["user:PLANTED@tenant", "x"],
+        ] {
+            let r = redacted(line);
+            assert!(
+                !r.iter()
+                    .any(|a| a.contains("CANARY-X") || a.contains("PLANTED")),
+                "{line:?} -> {r:?}"
+            );
+        }
+        assert_eq!(
+            redacted(&["api", "x", "-H", "Accept: application/json"]),
+            argv(&["api", "x", "-H", "<redacted>"])
+        );
+        let r = redacted(&["api", "repos/o/r", "-f", "default_branch=main"]);
+        assert!(r.iter().any(|a| a == "default_branch=<4 bytes>"), "{r:?}");
     }
 
     /// A flag the parser does not know may take a value, and the value may be a credential.
@@ -1800,6 +3236,364 @@ mod tests {
         // An unrecognised flag before any command word.
         let r = redacted(&["--weird", "SECRET"]);
         assert_eq!(r, argv(&["--weird", "<arg>"]));
+    }
+
+    /// The prefix before the rest goes through the same redactor as the
+    /// rest, so a leading repository or a help value can't reach a
+    /// record the body scan carefully cleaned.
+    #[test]
+    fn the_lead_prefix_is_redacted_like_the_rest() {
+        for line in [
+            &[
+                "--repo=https://user:CANARY-X@tenant.ghe.com/o/r",
+                "pr",
+                "view",
+                "1",
+            ][..],
+            &[
+                "--repo",
+                "https://user:CANARY-X@tenant.ghe.com/o/r",
+                "pr",
+                "view",
+                "1",
+            ],
+            &[
+                "-Rhttps://user:CANARY-X@tenant.ghe.com/o/r",
+                "pr",
+                "view",
+                "1",
+            ],
+            &[
+                "-R",
+                "https://user:CANARY-X@tenant.ghe.com/o/r",
+                "pr",
+                "view",
+                "1",
+            ],
+            &[
+                "pr",
+                "--repo=https://user:CANARY-X@tenant.ghe.com/o/r",
+                "view",
+                "1",
+            ],
+            &["--help=CANARY-X", "auth", "switch"],
+            &["--version=CANARY-X"],
+            &[
+                "pr",
+                "view",
+                "1",
+                "-Rhttps://user:CANARY-X@tenant.ghe.com/o/r",
+            ],
+            &["auth", "git-credential", "CANARY-X"],
+            &["auth", "git-credential", "--", "get", "CANARY-X"],
+        ] {
+            let r = redacted(line);
+            assert!(
+                !r.iter().any(|a| a.contains("CANARY-X")),
+                "{line:?} -> {r:?}"
+            );
+        }
+        // The target itself survives, and a boolean literal with it.
+        assert_eq!(
+            redacted(&[
+                "--help=false",
+                "--repo=https://user:pw@tenant.ghe.com/o/r",
+                "pr",
+                "view",
+                "1"
+            ]),
+            argv(&[
+                "--help=false",
+                "--repo=https://tenant.ghe.com/o/r",
+                "pr",
+                "view",
+                "1"
+            ])
+        );
+    }
+
+    #[test]
+    fn a_string_slice_reads_as_csv() {
+        let fields = |v: &str| parse_string_slice(v).unwrap();
+        assert_eq!(fields(""), Vec::<String>::new());
+        assert_eq!(fields("1,2"), ["1", "2"]);
+        assert_eq!(
+            fields("\"https://github.com/o/r/issues/1\""),
+            ["https://github.com/o/r/issues/1"]
+        );
+        assert_eq!(
+            fields("200,\"https://tenant.ghe.com/o/r/issues/1\"").len(),
+            2
+        );
+        assert_eq!(fields("\"a,b\",c"), ["a,b", "c"]);
+        assert_eq!(fields("\"a\"\"b\""), ["a\"b"]);
+        assert_eq!(fields("1,"), ["1", ""]);
+        assert_eq!(fields(" a ,b"), [" a ", "b"]);
+        for bad in ["\"unterminated", "a\"b", "\"a\"b", "\"a\" b", "a\nb", "\"a"] {
+            assert!(parse_string_slice(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A flag nobody documents is reported by name alone, because
+    /// nothing after it has a settled alignment to judge. The letters
+    /// gh uses somewhere stay ordinary.
+    #[test]
+    fn an_unknown_flag_records_only_its_name() {
+        let args = argv(&["pr", "view"]);
+        let c = classify(&args, &Config::default());
+        for (rest, shown) in [
+            (&["-z", "x"][..], "-z"),
+            (&["-z=https://tenant.ghe.com/o/r"][..], "-z"),
+            (&["-zhttps://tenant.ghe.com/o/r"][..], "-z"),
+            (&["-zCANARY-X", "1"][..], "-z"),
+            (&["-wz", "1"][..], "-z"),
+            (&["--newflag=https://tenant.ghe.com/o/r"][..], "--newflag"),
+            // The alignment the old fallback couldn't cover: a future
+            // value flag would eat `--json` and leave the URL standing.
+            (
+                &["--newflag", "--json", "https://tenant.ghe.com/o/r/pull/1"][..],
+                "--newflag",
+            ),
+            (&["--newflag=CANARY-X", "1"][..], "--newflag"),
+            // Only the first one, and only in a shape a flag has.
+            (&["--newflag", "--otherflag", "-z"][..], "--newflag"),
+            (&["-z", "--newflag"][..], "-z"),
+            (&["--PLANTED=x"][..], "--<flag>"),
+            (&["-\u{e9}", "x"][..], "-<flag>"),
+            (&["-=x"][..], "-<flag>"),
+        ] {
+            let parsed = target_args(&c, &argv(rest));
+            assert_eq!(parsed.unknown_flag.as_deref(), Some(shown), "{rest:?}");
+            assert!(!shown.contains("CANARY"), "{rest:?}");
+        }
+        for rest in [
+            &["-w", "1"][..],
+            &["-c", "1"],
+            &["--web", "1"],
+            &["-h=false", "1"],
+            &["--json", "title", "1"],
+            // After a real `--` these are arguments, not flags.
+            &["--", "--bogus", "-z"],
+        ] {
+            assert_eq!(target_args(&c, &argv(rest)).unknown_flag, None, "{rest:?}");
+        }
+    }
+
+    /// An organization's secret or variable names the repositories it
+    /// reaches, so `--repos` is a target in every spelling rather than
+    /// text the tables happened to know.
+    #[test]
+    fn repos_is_a_repository_target() {
+        for command in [&["secret", "set"][..], &["variable", "set"]] {
+            let args = argv(command);
+            let c = classify(&args, &Config::default());
+            for rest in [
+                &["NAME", "--repos", "o/ok,tenant.ghe.com/o/r"][..],
+                &["NAME", "--repos=\"o/ok\",\"https://tenant.ghe.com/o/r\""],
+                &["NAME", "-r", "tenant.ghe.com/o/r"],
+                &["NAME", "-rtenant.ghe.com/o/r"],
+                &["NAME", "-r=tenant.ghe.com/o/r"],
+            ] {
+                let parsed = target_args(&c, &argv(rest));
+                assert_eq!(parsed.repos.len(), 1, "{command:?} {rest:?}");
+                assert_eq!(parsed.repos[0].0, "repos", "{command:?} {rest:?}");
+                assert!(parsed.repos[0].1.contains("tenant.ghe.com"), "{rest:?}");
+                assert_eq!(parsed.unknown_flag, None, "{rest:?}");
+            }
+            let parsed = target_args(
+                &c,
+                &argv(&["NAME", "--repos", "a/b", "--repos", "tenant.ghe.com/o/r"]),
+            );
+            assert_eq!(parsed.repos.len(), 2, "{command:?}");
+            // A body that merely mentions a tenant stays text.
+            let parsed = target_args(&c, &argv(&["NAME", "--body", "tenant.ghe.com/o/r"]));
+            assert!(parsed.repos.is_empty(), "{command:?}");
+        }
+        assert!(is_slice_flag("repos"));
+        assert!(!is_slice_flag("repo"));
+        // `-r` is a reviewer elsewhere, not a repository.
+        let args = argv(&["pr", "create"]);
+        let c = classify(&args, &Config::default());
+        assert!(target_args(&c, &argv(&["-r", "someone"])).repos.is_empty());
+    }
+
+    /// A known target flag standing on another command was known enough
+    /// to run and not known enough to judge, because the unknown-flag
+    /// refusal answers by name while these tables answered by command.
+    /// Every unambiguous name is captured on every modelled command now,
+    /// a search included, while `--template` and `--source` keep their
+    /// scope and the shorthands keep theirs.
+    #[test]
+    fn an_unambiguous_target_flag_is_captured_wherever_it_stands() {
+        for command in [
+            &["pr", "view"][..],
+            &["search", "issues"],
+            &["release", "view"],
+            &["codespace", "list"],
+        ] {
+            let c = classify(&argv(command), &Config::default());
+            for flag in TARGET_URL_FLAGS {
+                for rest in [
+                    vec![format!("--{flag}"), "https://tenant.ghe.com/o/r".into()],
+                    vec![format!("--{flag}=https://tenant.ghe.com/o/r")],
+                ] {
+                    let parsed = target_args(&c, &rest);
+                    assert_eq!(
+                        parsed.urls.len(),
+                        1,
+                        "{command:?} {rest:?} captured {:?}",
+                        parsed.urls
+                    );
+                    assert_eq!(parsed.urls[0].0, *flag, "{command:?}");
+                    assert_eq!(parsed.unknown_flag, None, "{command:?} {rest:?}");
+                    assert!(parsed.positionals.is_empty(), "{command:?} {rest:?}");
+                }
+            }
+            for flag in TARGET_REPO_FLAGS {
+                let parsed = target_args(&c, &argv(&[&format!("--{flag}"), "tenant.ghe.com/o/r"]));
+                assert_eq!(parsed.repos.len(), 1, "{command:?} --{flag}");
+                assert_eq!(parsed.repos[0].0, *flag, "{command:?}");
+            }
+            for flag in NAMED_TARGET_FLAGS {
+                let parsed = target_args(&c, &argv(&[&format!("--{flag}=tenant.ghe.com")]));
+                assert_eq!(parsed.named.len(), 1, "{command:?} --{flag}");
+                assert_eq!(parsed.named[0].0, *flag, "{command:?}");
+            }
+            // A Go template and a local path share these names, so they
+            // aren't targets here, and neither is a text flag holding a
+            // URL. The value is still consumed, which is what keeps it
+            // out of the positionals.
+            for rest in [
+                &["--template", "https://tenant.ghe.com/o/r"][..],
+                &["--source", "tenant.ghe.com/o/r"],
+                &["--body", "--url=https://tenant.ghe.com/o/r"],
+            ] {
+                let parsed = target_args(&c, &argv(rest));
+                assert!(
+                    parsed.urls.is_empty() && parsed.repos.is_empty() && parsed.named.is_empty(),
+                    "{command:?} {rest:?}"
+                );
+                assert!(parsed.positionals.is_empty(), "{command:?} {rest:?}");
+            }
+            // After a real `--` a target flag is an argument, as a search
+            // query spelling one has to stay.
+            let parsed = target_args(&c, &argv(&["--", "--hostname=tenant.ghe.com"]));
+            assert!(parsed.named.is_empty(), "{command:?}");
+        }
+        // The scoped pair still answers where gh means a repository,
+        // shorthands included, and nowhere else.
+        let c = classify(&argv(&["repo", "create"]), &Config::default());
+        assert_eq!(
+            target_args(&c, &argv(&["--template", "tenant.ghe.com/o/r"]))
+                .repos
+                .len(),
+            1
+        );
+        assert_eq!(
+            target_args(&c, &argv(&["-p", "tenant.ghe.com/o/r"]))
+                .repos
+                .len(),
+            1
+        );
+        assert!(target_args(&c, &argv(&["--source", "/tmp/local"]))
+            .repos
+            .is_empty());
+        let c = classify(&argv(&["repo", "sync"]), &Config::default());
+        assert_eq!(
+            target_args(&c, &argv(&["--source", "tenant.ghe.com/o/r"]))
+                .repos
+                .len(),
+            1
+        );
+        // `-r` stays a reviewer, a reason and a ref outside a secret or
+        // a variable, however repository-shaped its value looks.
+        for command in [
+            &["pr", "create"][..],
+            &["issue", "close"],
+            &["workflow", "run"],
+        ] {
+            let c = classify(&argv(command), &Config::default());
+            assert!(
+                target_args(&c, &argv(&["-r", "tenant.ghe.com/o/r"]))
+                    .repos
+                    .is_empty(),
+                "{command:?}"
+            );
+        }
+    }
+
+    /// A documented boolean missing from the table refuses a legitimate
+    /// line, and it mustn't swallow the word after it either.
+    #[test]
+    fn an_autolink_boolean_is_known() {
+        let c = classify(&argv(&["repo", "autolink", "create"]), &Config::default());
+        for rest in [
+            &[
+                "TICKET-",
+                "https://tracker.example.invalid/<num>",
+                "--is-alphanumeric",
+            ][..],
+            &[
+                "--is-alphanumeric",
+                "TICKET-",
+                "https://tracker.example.invalid/<num>",
+            ],
+            &["--is-alphanumeric=false", "TICKET-"],
+            &["--numeric", "TICKET-"],
+        ] {
+            let parsed = target_args(&c, &argv(rest));
+            assert_eq!(parsed.unknown_flag, None, "{rest:?}");
+            assert!(
+                parsed.positionals.iter().any(|p| p == "TICKET-"),
+                "{rest:?}: {:?}",
+                parsed.positionals
+            );
+        }
+    }
+
+    /// The local commands' documented flags are named, because an
+    /// unknown name now refuses the line: `completion --shell bash`
+    /// mustn't become a refusal for a table's omission, and the same
+    /// name is a boolean on `alias set`.
+    #[test]
+    fn local_flags_are_known_in_their_own_arity() {
+        let args = argv(&["completion"]);
+        let c = classify(&args, &Config::default());
+        for rest in [
+            &["--shell", "bash"][..],
+            &["--shell=bash"],
+            &["-s", "bash"],
+            &["-sbash"],
+            &["--no-descriptions"],
+            &["bash", "--no-descriptions"],
+        ] {
+            let parsed = target_args(&c, &argv(rest));
+            assert_eq!(parsed.unknown_flag, None, "{rest:?}");
+        }
+        assert!(target_args(&c, &argv(&["--shell", "bash"]))
+            .positionals
+            .is_empty());
+        assert!(target_args(&c, &argv(&["-s", "bash"]))
+            .positionals
+            .is_empty());
+        let args = argv(&["alias", "set"]);
+        let c = classify(&args, &Config::default());
+        let parsed = target_args(&c, &argv(&["--shell", "co", "pr checkout"]));
+        assert_eq!(parsed.unknown_flag, None);
+        assert_eq!(parsed.positionals, argv(&["co", "pr checkout"]));
+        for (command, rest) in [
+            (&["alias", "import"][..], &["--clobber", "aliases.yml"][..]),
+            (&["alias", "delete"], &["--all"]),
+            (&["alias", "list"], &[]),
+        ] {
+            let args = argv(command);
+            let c = classify(&args, &Config::default());
+            assert_eq!(
+                target_args(&c, &argv(rest)).unknown_flag,
+                None,
+                "{command:?}"
+            );
+        }
     }
 
     #[test]

@@ -62,8 +62,36 @@ refresh has to run as the configured account too. It reads the stored token
 with `auth token --no-refresh --hostname HOST --user NAME`, refuses a missing
 login instead of falling back, removes every ambient token variable, and
 gives gh that credential beside a fake placeholder for the other host family.
-Targets it can read — hostnames, repositories, api URLs, git credential
-requests — refuse when they name another host. Identity is never discovered
+Targets it can read — hostnames, repositories in every spelling gh accepts,
+api, positional and named flag URLs, git credential requests — refuse when
+they name another host, because the placeholder covers nothing in the
+configured family. A cold review of the first cut found the narrower reading,
+and a light review of that fix found what a stale model still missed: the
+command tree was gh 2.97's, so `issue artifact` ran opaque and unjudged,
+`config get oauth_token` printed the active login's token, and a body scan
+reused for targets made refusals depend on flag spelling. The tree now
+matches gh 2.104's reference, `--repo` is judged even on an opaque line,
+identity config reads refuse beside the writes, and the identity check names
+its target and text flags outright. A further probe showed positionals
+still guessed from shape — a single-label host ran, a skill path and a
+clone's directory refused, and so did gh's documented gist URL — while a
+clone's git `--config` could retarget the fetch outright, so positionals
+count by place, a gist name maps to its host, those git flags refuse, and
+the guide names the targets that aren't on the command line. A last review
+of the whole stack then found a flag nobody knew before the command words,
+cobra's completion commands, `auth git-credential -- get` and quoted list
+values still getting through, host families that stripped the port gh judges
+first, and an extension receiving the real gh's absolute path in `GH_PATH`;
+those refuse or get read the way gh reads them now, local calls drop the
+caller's tokens, and `gh-team` pins `GH_PATH` to itself where a direct caller
+has to set it. It also found the resolver handing back a plain `gh` for a
+configured account when gh-paced was missing, which now refuses unless the
+first `gh` on `PATH` is a readable wrapper script, and a plain-`gh` inventory
+that missed the `$FLEET_REAL_GH` callers and vibe-talk's own HTTP client. The
+fixes were checked against the
+installed gh with a fake store and a local proxy rather than against a fake
+gh alone. An omission can still cost identity protection for a command's own
+URL, which the guide now says plainly; a WRITE charge doesn't cover it. Identity is never discovered
 from GitHub. The sanctioned account for this repository is the owner's own,
 `rrnewton`; the suspended bot stays unnamed, here as everywhere else. gh-paced runs the
 real gh as a child and returns its exit status (or dies by its signal). stdin,

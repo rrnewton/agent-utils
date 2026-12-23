@@ -11,13 +11,15 @@ it performs no repository-host mutations.
 cargo install pr-landing-planner
 ```
 
-Rust 1.85 or newer is required. Live collection also requires `gh` and `git` on
-`PATH`. For library use, declare the dependency and import it as
+Rust 1.85 or newer is required. Live collection also requires `git`, and it
+runs `gh` from `PATH` by default: this edition doesn't resolve gh-paced, so a
+declared wrapper such as `gh-team` first on `PATH` is what covers it, unless
+`--gh-cmd` names something else. For library use, declare the dependency and import it as
 `pr_landing_planner`:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.1"
+pr-landing-planner = "0.3"
 ```
 
 The crate exports `FakeHost`, `GitHubHost`, the `VcsHost` trait, collection
@@ -76,8 +78,8 @@ Common collection flags include:
 | `--remote NAME` | Remote to fetch; default `origin`. |
 | `--conflict-detector merge-tree` | Exact merge conflict detection; the default. |
 | `--conflict-detector file-overlap` | Faster conservative fallback. |
-| `--net-wrapper PREFIX` | Optional command prefix for host commands. |
-| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper. |
+| `--net-wrapper PREFIX` | Optional command prefix for gh and the git fetch. |
+| `--gh-cmd COMMAND` | Alternate `gh` executable or wrapper, used as the whole prefix. It bypasses the default GitHub command selection completely, resolver included where one runs, so it can run a configured account unpaced and unproved, and it carries no added identity environment. |
 
 Content-identity checks fail closed if the fetched head differs from host
 metadata or caller evidence names a different fetched head. A recorded base

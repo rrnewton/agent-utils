@@ -254,6 +254,10 @@ def test_default_fetch_runs_gh_api_and_parses_its_included_response(
     # so the resolver's last branch, gh on PATH, is the one exercised.
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.delenv("AGENT_UTILS_GH", raising=False)
+    # No account either: with one configured, that last branch now refuses a
+    # plain gh, which the resolver's own tests cover.
+    monkeypatch.delenv("GH_PACED_ACCOUNT", raising=False)
+    monkeypatch.delenv("GH_TEAM_HOST", raising=False)
     monkeypatch.setattr("wrkviz.gh_resolve.source_root", lambda: None)
     monkeypatch.setenv("GH_TOKEN", "must-not-be-read")
 
@@ -262,7 +266,7 @@ def test_default_fetch_runs_gh_api_and_parses_its_included_response(
     assert not result.not_modified
     assert result.metadata.etag == '"fresh"'
     argv = json.loads(calls.read_text())
-    assert argv[:4] == ["api", "--include", "--method", "GET"]
+    assert argv[:6] == ["api", "--hostname", "github.com", "--include", "--method", "GET"]
     assert argv[-1] == "repos/sched-ext/scx/pulls/3668"
     assert "If-None-Match: W/\"cached\"" in argv
     assert not any("must-not-be-read" in arg or "Authorization" in arg for arg in argv)
@@ -287,7 +291,11 @@ def test_default_fetch_goes_through_gh_paced_when_it_is_installed(
     monkeypatch.delenv("AGENT_UTILS_GH", raising=False)
     monkeypatch.setenv("GH_PACED_ACCOUNT", "example-user")
     monkeypatch.delenv("GH_PACED_REAL_GH", raising=False)
-    monkeypatch.delenv("GH_HOST", raising=False)
+    # A stray Enterprise host travels into gh-paced, and the api line's own
+    # pin is what makes the real pacer refuse it rather than retarget a
+    # github.com path. The stand-in records both names.
+    monkeypatch.setenv("GH_HOST", "ghe.example.invalid")
+    monkeypatch.delenv("GH_TEAM_HOST", raising=False)
     monkeypatch.setattr("wrkviz.gh_resolve.source_root", lambda: None)
 
     result = fetch_pull_request(_key(), fetched_at="2026-08-05T12:00:00Z")
@@ -295,10 +303,10 @@ def test_default_fetch_goes_through_gh_paced_when_it_is_installed(
     assert result.metadata.etag == '"fresh"'
     argv = json.loads(calls.read_text())
     assert argv[:7] == [
-        "--account", "example-user", "--hostname", "github.com",
+        "--account", "example-user", "--hostname", "ghe.example.invalid",
         "--real-gh", str((real_dir / "gh").resolve()), "--",
     ]
-    assert argv[7:11] == ["api", "--include", "--method", "GET"]
+    assert argv[7:13] == ["api", "--hostname", "github.com", "--include", "--method", "GET"]
 
 
 def test_gh_transport_returns_a_not_modified_response(tmp_path: Path) -> None:

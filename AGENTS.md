@@ -21,26 +21,64 @@ working: `git pull --rebase` and push again. Never force-push, never rewind,
 never amend shared history, and never reach for `--no-verify` to get past a
 refusal.
 
-**Agents are authorized to use networked `git` and `gh` through Herdr.** If the
-current process cannot reach GitHub, run them in a Herdr command pane:
+**Agents are authorized to use networked `git` and paced `gh` through Herdr.**
+If the current process cannot reach GitHub, run them through herdr-run, where
+the allowlisted `gh` has to be the `gh-team` wrapper linked under that name
+and first on the pane's `PATH`, with `GH_PACED_ACCOUNT=rrnewton` in the team
+environment. That route covers a draft pull request on the occasions a pull
+request is warranted, and it keeps herdr-run's gh subcommand policy in force;
+allowlisting `gh-paced` itself wouldn't, since its gh arguments stand after
+`--` and `--real-gh` names the program it runs. If you don't know the pane's
+`gh` is the wrapper, stop and ask whoever owns the host setup. A bare `gh`,
+and any probe to see who it would act as, stay refused:
 
 ```bash
-herdr pane run <pane-id> "with-proxy git pull --rebase origin main"
-herdr pane run <pane-id> "with-proxy gh pr list"
+herdr-run run 'with-proxy git pull --rebase origin main'
+herdr-run run 'with-proxy gh pr create --draft --title t --body-file note.md'
 ```
 
 **Agents act on GitHub as `rrnewton`, the owner's own account, and as nobody
 else.** The shared bot account this work used to run under is suspended, and
 its issues, pull requests and comments are hidden; the owner's account is what
-remains, which is exactly why every call is paced. Configure that identity
-outright (`GH_PACED_ACCOUNT=rrnewton`, with `GH_HOST` unset or `github.com`)
-and let `gh-paced` prove the stored login locally before it admits a call,
-the rate-limit refresh included. Don't discover an identity instead: no
-`gh api user`, no `gh auth status` probe, no active-login fallback, and no
-switching the machine-wide active account to make a call work. A missing or
-refused login is a stop, not a reason to try another account or another
-route. The bot stays unnamed here, as it is in the gh-paced design note, while
-the owner account is already the public name of this repository.
+remains, which is exactly why the calls that go through the pacer are paced.
+Configure that identity outright (`GH_PACED_ACCOUNT=rrnewton`, with `GH_HOST`
+unset or `github.com`) and let `gh-paced` prove the stored login locally
+before it admits a call, the rate-limit refresh included. Don't discover an
+identity instead: no `gh api user`, no `gh auth status` probe, no
+active-login fallback, and no switching the machine-wide active account to
+make a call work. A missing or refused login is a stop, not a reason to try
+another account or another route. The bot stays unnamed here, as it is in the
+gh-paced design note, while the owner account is already the public name of
+this repository.
+
+That guarantee covers the sanctioned routes, and it's worth knowing where it
+stops rather than assuming it doesn't. The shared resolver won't hand a
+configured account to a plain `gh`, because it accepts `gh` only when the
+first one in a nonempty `PATH` entry declares the `# gh-paced-wrapper/v1`
+contract, and it hands the configured account and host to that child in its
+environment under one rule for `GH_HOST` and `GH_TEAM_HOST`, which `gh-team`
+follows for direct callers too. `gh-team` proves and paces everything that
+reaches it, extensions calling back through `GH_PATH` included where gh
+honours a pre-set value. A tool an agent invokes can still get there another
+way, though. Rust dagrun's artifacts, the Rust planner's default, Python
+local-ci-hub's remote provider (which dispatches workflows, so it writes) and
+the minibeads submodule run `gh` from `PATH`, so the wrapper covers them only
+where a host actually put it first — and minibeads' `--token` loses its
+meaning there, since the wrapper drops it and a bot-attributed call goes out
+as the configured account. The Python planner's `--gh-cmd` bypasses the
+resolver completely. Networked git is a class of its own: the merge queue
+lands by pushing beside its fetches and `ls-remote` reads, and anything that
+fetches, pushes, clones or runs `ls-remote` authenticates however git's
+configuration says, so a wrapper reaches it only when the credential helper
+happens to be the wrapper. The merge queue and wrkslots' credential helper
+prefer `FLEET_REAL_GH`, the real CLI by design, and vibe-talk makes its own
+bearer-authenticated HTTP requests for documents and pull-request names, with
+one token file, per-owner token files or a token command, so no arrangement
+of `PATH` covers those; the gh-paced user guide has the whole inventory. Closing them is host
+work, not something an agent improvises mid-task: configure the merge queue
+with an explicit wrapper command, decide what wrkslots should use instead of
+that variable, and leave vibe-talk's token source to its owners. Until a host
+says it's set up, an agent that needs one of those routes stops and asks.
 
 **Keep `main` linear.** Rebase; do not merge. `git pull --rebase` (not a bare
 `git pull`) is the habit that makes this automatic — a merge commit on `main`

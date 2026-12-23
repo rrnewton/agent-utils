@@ -25,7 +25,7 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::classify::builtin_child;
+use crate::classify::{builtin_child, shown_command_word};
 
 /// Deepest chain of aliases followed (an alias whose expansion starts with another alias).
 pub const MAX_ALIAS_DEPTH: usize = 5;
@@ -42,6 +42,19 @@ const LATE_ROOT_COMMANDS: &[&str] = &["help", "__complete", "__completeNoDesc"];
 
 /// The variables gh finds its configuration file and extensions directory through.
 const LOOKUP_VARS: [&str; 4] = ["GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME"];
+
+/// An alias name as a refusal or the audit may show it. The name comes
+/// from gh's configuration file or the caller's line, and neither is a
+/// place a credential-shaped word may ride through: each word keeps
+/// only a plausible command shape, exactly as an opaque command does.
+fn shown_alias_name(name: &str) -> String {
+    let shown: Vec<&str> = name.split_whitespace().map(shown_command_word).collect();
+    if shown.is_empty() {
+        "<command>".to_string()
+    } else {
+        shown.join(" ")
+    }
+}
 
 /// gh's configuration file: `$GH_CONFIG_DIR/config.yml`, else
 /// `$XDG_CONFIG_HOME/gh/config.yml`, else `$HOME/.config/gh/config.yml`, as gh looks it up. With
@@ -137,7 +150,7 @@ fn list_extensions(dir: &Path) -> Option<Extensions> {
 
 /// Read gh's configuration file: `Ok(None)` when it does not exist.
 fn read_config(path: &Path) -> Result<Option<String>, String> {
-    let shown = path.display();
+    let shown = crate::identity::strip_credentials(&path.display().to_string());
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -232,7 +245,15 @@ enum Arity {
 /// flag is boolean, and a value flag with at most one token after it ends the search; any other
 /// token starting with `-`, and the empty token, are skipped; the first other token is the word).
 /// `None` stands for "no word". A flag whose arity is not known yields both readings.
-fn first_words(tokens: &[String], at_root: bool) -> Vec<Option<usize>> {
+/// `value_flags` names exact flag tokens (besides `--repo`/`-R`) that the
+/// caller knows take a value at this node: `-c`/`--codespace` on
+/// `codespace ports`, where a codespace actually named `forward` must not
+/// read as the subcommand. The alias walk, which knows no node, passes none.
+pub(crate) fn first_words(
+    tokens: &[String],
+    at_root: bool,
+    value_flags: &[&str],
+) -> Vec<Option<usize>> {
     let arity = |t: &str| -> Option<Arity> {
         if let Some(name) = t.strip_prefix("--") {
             if t.contains('=') {
@@ -242,11 +263,12 @@ fn first_words(tokens: &[String], at_root: bool) -> Vec<Option<usize>> {
                 "help" => Arity::Bool,
                 "version" if at_root => Arity::Bool,
                 "repo" => Arity::Value,
+                _ if value_flags.contains(&t) => Arity::Value,
                 _ => Arity::Maybe,
             });
         }
         if t.len() == 2 && t.starts_with('-') && !t.contains('=') {
-            return Some(if t == "-R" {
+            return Some(if t == "-R" || value_flags.contains(&t) {
                 Arity::Value
             } else {
                 Arity::Maybe
@@ -323,7 +345,12 @@ impl GhAliases {
         let path = config_file(env).unwrap_or_default();
         let parsed = read_config(&path).and_then(|text| match text {
             None => Ok(default_pairs()),
-            Some(t) => parse_aliases(&t).map_err(|e| format!("{}: {e}", path.display())),
+            Some(t) => parse_aliases(&t).map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    crate::identity::strip_credentials(&path.display().to_string())
+                )
+            }),
         });
         match parsed {
             Ok(pairs) => GhAliases::place(pairs, listed),
@@ -410,14 +437,17 @@ impl GhAliases {
                 }
             }
             let clash = format!(
-                "the name `{full}` makes gh add a second command named `{word}`, and which of \
-                 the two cobra finds first is not known"
+                "the name `{}` makes gh add a second command named `{}`, and which of \
+                 the two cobra finds first is not known",
+                shown_alias_name(full),
+                shown_command_word(&word)
             );
             let mut doubt = None;
             if parent.is_empty() && LATE_ROOT_COMMANDS.contains(&word.as_str()) {
                 doubt = Some(format!(
-                    "cobra adds its own `{word}` command after gh loads aliases, so which of the \
-                     two runs is not known"
+                    "cobra adds its own `{}` command after gh loads aliases, so which of the \
+                     two runs is not known",
+                    shown_command_word(&word)
                 ));
             } else if builtin_child(&parent, &word).is_some() {
                 if !renamed {
@@ -444,9 +474,10 @@ impl GhAliases {
                             clash
                         } else {
                             format!(
-                                "an extension is also named `{word}`, and gh registers no \
+                                "an extension is also named `{}`, and gh registers no \
                                  extension at all when one entry of its extensions directory \
-                                 cannot be read, which gh-paced does not check"
+                                 cannot be read, which gh-paced does not check",
+                                shown_command_word(&word)
                             )
                         });
                     }
@@ -507,12 +538,14 @@ impl GhAliases {
                         "aliases nest more than {MAX_ALIAS_DEPTH} deep (`{}` -> `{}`), which \
                          gh-paced does not follow",
                         chain.join("` -> `"),
-                        alias.name
+                        shown_alias_name(&alias.name)
                     ),
                     config: false,
                 };
             }
-            chain.push(alias.name.clone());
+            // The chain is only ever shown, so it carries the shown
+            // form from the start rather than trusting each sink.
+            chain.push(shown_alias_name(&alias.name));
             if alias.expansion.starts_with('!') {
                 let mut argv: Vec<String> = path.iter().map(|p| p.to_string()).collect();
                 argv.push(alias.word.clone());
@@ -528,7 +561,7 @@ impl GhAliases {
                         reason: format!(
                             "gh would refuse the alias `{}` with these arguments: a `$N` in its \
                              expansion has no argument, or a quote is left open",
-                            alias.name
+                            shown_alias_name(&alias.name)
                         ),
                         config: false,
                     };
@@ -586,7 +619,7 @@ impl GhAliases {
                 out.push(h);
             }
         };
-        for cand in first_words(&tokens, path.is_empty()) {
+        for cand in first_words(&tokens, path.is_empty(), &[]) {
             let Some(i) = cand else {
                 push(Hit::None, out);
                 continue;
@@ -601,8 +634,9 @@ impl GhAliases {
                 push(
                     Hit::Doubt {
                         reason: format!(
-                            "gh's configuration cannot be read ({why}), so whether `{w}` runs as \
-                             itself or as an alias of that name is not known"
+                            "gh's configuration cannot be read ({why}), so whether `{}` runs as \
+                             itself or as an alias of that name is not known",
+                            shown_command_word(w)
                         ),
                         config: true,
                     },
@@ -621,7 +655,11 @@ impl GhAliases {
                 let why = a.doubt.as_deref().unwrap_or_default();
                 push(
                     Hit::Doubt {
-                        reason: format!("`{w}` is the alias `{}`, but {why}", a.name),
+                        reason: format!(
+                            "`{}` is the alias `{}`, but {why}",
+                            shown_command_word(w),
+                            shown_alias_name(&a.name)
+                        ),
                         config: false,
                     },
                     out,
@@ -649,8 +687,9 @@ impl GhAliases {
                     push(
                         Hit::Doubt {
                             reason: format!(
-                                "several aliases are named `{w}`, and gh picks one of them at \
-                                 random"
+                                "several aliases are named `{}`, and gh picks one of them at \
+                                 random",
+                                shown_command_word(w)
                             ),
                             config: false,
                         },
@@ -684,8 +723,10 @@ impl GhAliases {
                 push(
                     Hit::Doubt {
                         reason: format!(
-                            "`{w}` is not a gh command gh-paced knows, and the alias `{name}` \
-                             would sit beneath it if gh knows it"
+                            "`{}` is not a gh command gh-paced knows, and the alias `{}` \
+                             would sit beneath it if gh knows it",
+                            shown_command_word(w),
+                            shown_alias_name(name)
                         ),
                         config: false,
                     },
@@ -715,15 +756,17 @@ fn expansion_may_be_valid(
     if tokens.is_empty() {
         return false;
     }
-    first_words(&tokens, true).into_iter().any(|c| match c {
-        None => true,
-        Some(i) => {
-            let w = &tokens[i];
-            builtin_child(&[], w).is_some()
-                || root_words.contains(w)
-                || extensions.as_ref().is_none_or(|e| e.contains(w))
-        }
-    })
+    first_words(&tokens, true, &[])
+        .into_iter()
+        .any(|c| match c {
+            None => true,
+            Some(i) => {
+                let w = &tokens[i];
+                builtin_child(&[], w).is_some()
+                    || root_words.contains(w)
+                    || extensions.as_ref().is_none_or(|e| e.contains(w))
+            }
+        })
 }
 
 fn default_pairs() -> Vec<(String, String)> {
@@ -839,7 +882,7 @@ pub fn parse_aliases(text: &str) -> Result<Vec<(String, String)>, String> {
         }
         let (key, rest) = block_key(&y, line)?;
         if !keys.insert(key.clone()) {
-            return Err(at(&format!("`{key}` is set twice")));
+            return Err(at(&format!("`{}` is set twice", shown_alias_name(&key))));
         }
         if key == "aliases" {
             let (pairs, next) = aliases_value(&y, k, rest)?;
@@ -1054,7 +1097,10 @@ fn block_map(y: &Yaml, mut k: usize) -> Result<(Vec<(String, String)>, usize), S
         }
         let (key, rest) = block_key(y, &line[ind..])?;
         if out.iter().any(|(name, _)| *name == key) {
-            return Err(at(&format!("the alias `{key}` is set twice")));
+            return Err(at(&format!(
+                "the alias `{}` is set twice",
+                shown_alias_name(&key)
+            )));
         }
         let (value, next) = block_value(y, k, n, rest)?;
         out.push((key, value));
@@ -1504,7 +1550,10 @@ fn flow_map(y: &Yaml, mut p: usize) -> Result<(Vec<(String, String)>, usize), St
             }
         }
         if out.iter().any(|(name, _)| *name == key) {
-            return Err(y.at(key_at, &format!("the alias `{key}` is set twice")));
+            return Err(y.at(
+                key_at,
+                &format!("the alias `{}` is set twice", shown_alias_name(&key)),
+            ));
         }
         out.push((key, value));
         match b[p] {
@@ -2035,7 +2084,7 @@ http_unix_socket:
 
     #[test]
     fn finds_the_command_word_like_cobra() {
-        let fw = |s: &str, root: bool| first_words(&argv(s), root);
+        let fw = |s: &str, root: bool| first_words(&argv(s), root, &[]);
         assert_eq!(fw("upload 7", true), vec![Some(0)]);
         assert_eq!(fw("-R o/r upload", true), vec![Some(2)]);
         assert_eq!(fw("--repo o/r upload", false), vec![Some(2)]);
@@ -2118,6 +2167,18 @@ http_unix_socket:
         assert!(refused(&a.resolve(&argv("issue --flag upload x"))));
         // After `--`, cobra stops looking: `upload` is an argument of `issue`.
         assert_eq!(a.resolve(&argv("issue -- upload")), Resolution::NotAlias);
+        // A shell alias is named right after its command path so gh
+        // finds exactly it, which moves a flag that stood before its
+        // name to after it. The guide counts that among the exceptions
+        // to passing a line through exactly.
+        let sh = aliases(&[("issue sh1", "!echo hi")]);
+        assert_eq!(
+            sh.resolve(&argv("issue -R o/r sh1 x")),
+            Resolution::Shell {
+                argv: argv("issue sh1 -R o/r x"),
+                chain: vec!["issue sh1".to_string()],
+            }
+        );
         // A group's cobra alias reaches the same place.
         let cs = aliases(&[("codespace mine", "codespace list")]);
         assert_eq!(
@@ -2164,6 +2225,14 @@ http_unix_socket:
         // cobra adds `help` after aliases load.
         let help = aliases(&[("help", "pr list")]);
         assert!(refused(&help.resolve(&argv("help"))));
+        // The completion commands stand in the command tree now, and
+        // that mustn't settle the same doubt for an alias of either
+        // name: the late-root check answers before the tree does.
+        for name in ["__complete", "__completeNoDesc"] {
+            let a = aliases(&[(name, "pr list")]);
+            assert!(refused(&a.resolve(&argv(name))), "{name}");
+            assert_eq!(aliases(&[]).resolve(&argv(name)), Resolution::NotAlias);
+        }
         // A parent word gh-paced does not know as a gh command.
         let odd = aliases(&[("newcmd up", "pr list")]);
         assert!(refused(&odd.resolve(&argv("newcmd up"))));
@@ -2300,5 +2369,49 @@ http_unix_socket:
         std::fs::write(dir.join("cfg/config.yml"), b"aliases:\n  up: \xff\n").unwrap();
         assert!(GhAliases::load(&env).unreadable().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// An alias name comes from gh's configuration and a command word
+    /// from the caller's line, so neither may carry a credential into
+    /// a refusal or the chain the audit records.
+    #[test]
+    fn an_alias_name_carries_no_credential() {
+        assert_eq!(shown_alias_name("issue publish"), "issue publish");
+        assert_eq!(shown_alias_name("user:PLANTED@tenant"), "<command>");
+        assert_eq!(
+            shown_alias_name("issue user:PLANTED@tenant"),
+            "issue <command>"
+        );
+        let a = GhAliases {
+            unreadable: Some("bad YAML".to_string()),
+            ..GhAliases::default()
+        };
+        match a.resolve(&argv("user:PLANTED@tenant.ghe.com/o/r")) {
+            Resolution::Refused { reason, .. } => {
+                assert!(!reason.contains("PLANTED"), "{reason}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let a = aliases(&[("user:PLANTED@tenant", "pr list")]);
+        match a.resolve(&argv("user:PLANTED@tenant")) {
+            Resolution::Expanded { chain, .. } => assert_eq!(chain, ["<command>"]),
+            other => panic!("expected an expansion, got {other:?}"),
+        }
+    }
+
+    /// A node that knows one of its flags takes a value says so, so
+    /// the value doesn't read as the subcommand cobra would find.
+    #[test]
+    fn first_words_knows_a_nodes_value_flags() {
+        let ports = |s: &str| first_words(&argv(s), false, &["-c", "--codespace"]);
+        assert_eq!(ports("-c forward"), vec![None]);
+        assert_eq!(ports("--codespace forward"), vec![None]);
+        assert_eq!(ports("-c name forward"), vec![Some(2)]);
+        assert_eq!(ports("--bogus=x forward"), vec![Some(1)]);
+        assert_eq!(ports("-- forward"), vec![None]);
+        // Without the node, both readings stand.
+        assert_eq!(
+            first_words(&argv("-c forward"), false, &[]),
+            vec![None, Some(1)]
+        );
     }
 }

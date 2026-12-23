@@ -74,8 +74,23 @@ pub enum Outcome {
     Signal(i32),
 }
 
-/// Reads up to `n` bytes of stdin (until EOF or `n`).
-pub type StdinReader<'a> = Box<dyn FnMut(usize) -> std::io::Result<Vec<u8>> + 'a>;
+/// Why the identity proof didn't produce a token.
+enum ProveError {
+    /// A refusal to print and audit, with its exit status.
+    Refuse(i32, String),
+    /// The caller interrupted the capture; gh-paced dies by it.
+    Signal(i32),
+}
+
+/// Why a rate-limit refresh didn't finish ordinarily.
+enum RefreshError {
+    Internal(String),
+    Signal(i32),
+}
+
+/// Reads up to `n` bytes of stdin (until EOF or `n`), within that many
+/// seconds when a bound stands.
+pub type StdinReader<'a> = Box<dyn FnMut(usize, Option<f64>) -> std::io::Result<Vec<u8>> + 'a>;
 
 /// Everything one invocation needs. Tests build it with a fake clock and runner.
 pub struct Wrapper<'a> {
@@ -100,6 +115,10 @@ pub struct Wrapper<'a> {
     /// another host refuses a paced call, because gh would target that host
     /// however the command line reads.
     pub ambient_repo: Option<String>,
+    /// `$GH_REPO` held bytes that aren't UTF-8. Gh would read them and
+    /// gh-paced can't, so a non-local call refuses rather than treating
+    /// the variable as unset; `--version` and other local calls still run.
+    pub ambient_repo_unreadable: bool,
     /// Construct with `None`. The configured account's stored token, read
     /// from gh's local credential store before admission (see
     /// [`crate::identity`]). It rides only in the child's environment: no
@@ -474,18 +493,26 @@ impl Wrapper<'_> {
         env
     }
 
-    /// Token variables a paced child must not inherit. Empty until the
-    /// identity is proved, which covers exactly the local calls: those keep
-    /// the caller's environment, as they always have.
+    /// Variables a paced child must not inherit: the ambient tokens,
+    /// and every git variable that can retarget a subprocess gh starts
+    /// or replace what runs for it (see
+    /// [`identity::retargeting_git_variable`]). The git names come from
+    /// this process's own environment, because the numbered
+    /// `GIT_CONFIG_KEY_n` pairs can't be listed ahead of time. Every
+    /// spawn gets the same removal — local, proof, refresh and paced —
+    /// because no route needs a git transport or credential program
+    /// chosen for it, and reasoning per route is how one gets missed.
     fn child_env_remove(&self) -> Vec<String> {
-        if self.identity_token.is_some() {
-            identity::TOKEN_VARIABLES
-                .iter()
-                .map(|v| v.to_string())
-                .collect()
-        } else {
-            Vec::new()
-        }
+        let mut names: Vec<String> = identity::TOKEN_VARIABLES
+            .iter()
+            .map(|v| v.to_string())
+            .collect();
+        names.extend(
+            std::env::vars_os()
+                .filter_map(|(name, _)| name.into_string().ok())
+                .filter(|name| identity::retargeting_git_variable(name)),
+        );
+        names
     }
 
     /// Print and audit a refusal decided before gh starts, then answer its
@@ -518,19 +545,92 @@ impl Wrapper<'_> {
 
     /// Pin `auth status` and `auth token` to the configured host and account.
     ///
-    /// Without `--hostname`, `auth status` tests every host gh knows, which
-    /// is an identity probe of logins this call was never configured for, and
-    /// `auth token` prints whichever login happens to be active. The wrapper
-    /// adds the missing names outright and refuses different ones, so both
-    /// commands answer for the configured identity or for nobody. The names
-    /// go before a `--`, where flags still stand.
+    /// A hostname alone doesn't pin the status. The command has no `--user`,
+    /// and its help says it tests each known account on the host, refreshing
+    /// any expired token, so `--hostname` by itself is an identity probe of
+    /// logins nobody configured — three connects for a store with two
+    /// accounts, charged as one READ, checked against a fake store
+    /// and a local proxy. With `--active` beside the configured host the
+    /// same line made exactly one connect, for the environment token this
+    /// wrapper proved, so that's the pin: the wrapper adds it, refuses a
+    /// line that turns it off, and refuses a flag it doesn't know, since
+    /// that flag may take a pin as its value. The line is read by an exact
+    /// parser for the same reason. A superset scan finds a hostname in
+    /// `--template --hostname=github.com` that pflag gave to `--template`,
+    /// and an emptiness test built on it skips a pin gh then doesn't see.
+    ///
+    /// The token takes `--user` outright, matched exactly, because gh's
+    /// store lookup is exact and a case-only difference is a different
+    /// spelling of a login gh won't find. The names go before a real `--`,
+    /// where flags still stand.
     fn pin_auth(&self, args: &mut Vec<String>, c: &Classification) -> Result<(), String> {
-        if c.family != "auth" || !matches!(c.sub.as_deref(), Some("status" | "token")) {
+        let Some(sub @ ("status" | "token")) = c.sub.as_deref() else {
+            return Ok(());
+        };
+        if c.family != "auth" {
             return Ok(());
         }
         let account = &self.paths.account;
+        let (rest, parsed) = crate::classify::parse_auth(args, sub).map_err(|why| {
+            format!(
+                "{why}, so the configured identity can't be pinned to it; spell the call \
+                 with gh's documented `auth {sub}` flags"
+            )
+        })?;
+        // An empty or whitespace-only occurrence comes out before any
+        // pin goes in. Filtering it from the judgement alone left it in
+        // last place, where pflag keeps it: `auth token --user=acct
+        // --user=` then ran with no user pin after the empty one, on an
+        // unconfirmed reading of an empty value. The spans come from
+        // the exact parser, so body or template text that looks like
+        // the flag stays text, and a bundled `-ah=` keeps its `-a`.
+        let mut empties: Vec<(usize, usize, String, Option<String>)> = parsed
+            .value_spans("hostname")
+            .into_iter()
+            .chain(parsed.value_spans("user"))
+            .filter(|(_, _, v, _)| v.trim().is_empty())
+            .collect();
+        empties.sort_by_key(|(start, _, _, _)| std::cmp::Reverse(*start));
+        let mut removed = 0usize;
+        for (start, end, _, keep) in empties {
+            match keep {
+                Some(keep) => {
+                    args[rest + start] = keep;
+                    args.drain(rest + start + 1..rest + end);
+                    removed += end - start - 1;
+                }
+                None => {
+                    args.drain(rest + start..rest + end);
+                    removed += end - start;
+                }
+            }
+        }
         let mut additions: Vec<String> = Vec::new();
-        let hosts = flag_values(args, Some('h'), "--hostname");
+        if sub == "status" {
+            match parsed.bool_of("active") {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(format!(
+                        "`gh auth status` without --active tests every known account on \
+                         {}, logins this call wasn't configured for; gh-paced only runs it \
+                         for the configured account, {account}",
+                        self.github_host
+                    ))
+                }
+                None => additions.push("--active".to_string()),
+            }
+        }
+        // An empty value is absent. A same-host spelling that isn't the
+        // configured one (`github.com.`, `github.com:443`) counts as
+        // absent for the pin too, because gh can read a different token
+        // variable for it than the one holding the proved token; the
+        // pin appended after it wins in pflag, so gh only ever acts on
+        // the normalized configured host.
+        let hosts: Vec<&str> = parsed
+            .values_of("hostname")
+            .into_iter()
+            .filter(|h| !h.trim().is_empty())
+            .collect();
         for host in &hosts {
             if let Some(why) =
                 identity::other_host_refusal("`--hostname`", host, &self.github_host, account)
@@ -538,17 +638,23 @@ impl Wrapper<'_> {
                 return Err(why);
             }
         }
-        if hosts.is_empty() {
+        if !hosts.iter().all(|h| *h == self.github_host) || hosts.is_empty() {
             additions.push("--hostname".to_string());
             additions.push(self.github_host.clone());
         }
-        if c.sub.as_deref() == Some("token") {
-            let users = flag_values(args, Some('u'), "--user");
+        if sub == "token" {
+            let users: Vec<&str> = parsed
+                .values_of("user")
+                .into_iter()
+                .filter(|u| !u.trim().is_empty())
+                .collect();
             for user in &users {
-                if !user.eq_ignore_ascii_case(account) {
+                if *user != account {
                     return Err(format!(
-                        "`--user` names {user}, while this call is configured for {account} \
-                         on {}; gh-paced won't print or refresh another account's token",
+                        "`--user` names another account, while this call is configured for {account} \
+                         on {}; gh-paced won't print or refresh another account's token, \
+                         and gh's store lookup is exact, so even a case-only difference \
+                         names no login it holds",
                         self.github_host
                     ));
                 }
@@ -558,28 +664,93 @@ impl Wrapper<'_> {
                 additions.push(account.clone());
             }
         }
-        let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+        let at = rest + parsed.flags_end - removed;
         for (n, word) in additions.into_iter().enumerate() {
             args.insert(at + n, word);
         }
         Ok(())
     }
 
+    /// Strip empty `--hostname` occurrences and rewrite same-host
+    /// spellings to the configured host, on the two lines whose exact
+    /// parsers report where the flag stands (`api`, `attestation`).
+    ///
+    /// An empty value is absent, although merely skipping its judgement
+    /// would lean on gh reading an empty hostname as unset, which nobody
+    /// has confirmed; removing the occurrence doesn't. A same-host
+    /// spelling like `github.com.` or `github.com:443` isn't absent, but
+    /// gh can read a different token variable for it than the one holding
+    /// the proved token, so the caller would get the fake placeholder
+    /// for a host this call is configured for. Rewriting the value in
+    /// place is safe here, because the spans come from parsers that know
+    /// a body or template value merely looking like the flag isn't one.
+    /// A URL standing in a positional or a repository value gets no such
+    /// rewrite, and neither does a `--hostname` standing on any other
+    /// modelled command, although the target check judges one wherever
+    /// it stands: the same host spelled `github.com.` runs there and may
+    /// still receive the placeholder, which fails authentication rather
+    /// than sending the real token, and an empty one counts as absent
+    /// while staying on the line gh rejects or ignores today. The guide
+    /// names that limit. Another host is left exactly as spelled, for
+    /// the target check to refuse by name.
+    fn rewrite_hostname_flags(&self, args: &mut Vec<String>, c: &Classification) {
+        if c.opaque {
+            return;
+        }
+        let rest = crate::classify::command_rest(args);
+        let spans: Vec<(usize, usize, String)> = match c.family.as_str() {
+            "api" => parse_api(&args[rest..]).hostname_spans,
+            "attestation" => guard::target_args(c, &args[rest..]).hostname_spans,
+            _ => return,
+        };
+        for (start, end, value) in spans.into_iter().rev() {
+            let (start, end) = (rest + start, rest + end);
+            if value.trim().is_empty() {
+                args.drain(start..end);
+            } else if identity::same_hostname(&value, &self.github_host)
+                && value != self.github_host
+            {
+                if end - start == 1 {
+                    args[start] = format!("--hostname={}", self.github_host);
+                } else {
+                    args[start + 1] = self.github_host.clone();
+                }
+            }
+        }
+    }
+
     /// Why a paced call can't run under the configured identity, when a
     /// target the wrapper can read names another host.
     ///
-    /// The readable targets are `$GH_REPO`, every `--repo` value (the flag
-    /// may stand before the command words, so the whole line is scanned, and
-    /// a body value that merely looks like the flag can only add a candidate,
-    /// as with the cost flags), a `gh api` hostname or full URL, an
-    /// attestation hostname, and the host a git credential request names.
+    /// The readable targets are `$GH_REPO`, every `--repo` value, a
+    /// `gh api` hostname or full URL in any positional, a `--hostname`
+    /// or signer wherever one stands on a modelled command, a clone's
+    /// git flags, and the host a git credential request names. The flag may stand before the command words, and
+    /// the lead walk keeps the values it skipped, so a modelled line
+    /// needs no superset scan: one used to run here, and it read a body
+    /// or a title that looked like `--repo=...` as a repository, and a
+    /// search query after `--` as one too, although the guide said
+    /// text stayed text.
     /// An unrecognised `gh api` flag refuses too, because it may take the
-    /// endpoint as its value and the target then can't be proved. An opaque
-    /// command's arguments belong to another program, so they aren't read as
-    /// gh flags; what gh infers from a repository remote or a positional URL
-    /// meets the fake placeholder in the other host family's token variable
-    /// instead, and fails authentication rather than running as a stored
-    /// login nobody configured.
+    /// endpoint as its value and the target then can't be proved. The
+    /// `--repo` scan stands above the opaque return, too: a repository
+    /// naming another host doesn't become safe because the command carrying
+    /// it wasn't modelled, which is how a built-in the command tree hadn't
+    /// caught up with reached another host. The rest of an opaque command's
+    /// arguments belong to another program, or to a command nobody modelled,
+    /// so they aren't read as gh flags. A standalone URL or repository gh
+    /// takes as a positional, and the named URL and repository flags, are
+    /// judged too, because the fake placeholder only covers the other host
+    /// family. What remains is a target gh infers from a repository remote,
+    /// where `GH_HOST` already makes gh refuse a remote that doesn't
+    /// correspond to it, an extension's or shell alias's own arguments
+    /// beyond `--repo`, the same for a gh built-in newer than the tree, and
+    /// what isn't on the command line at all: an installed extension's or
+    /// skill's recorded source, submodule remotes, an attestation
+    /// `--tuf-url` or `oci://` image, ssh flags after a codespace's
+    /// `--`, and a global git config the owner keeps. The git variables
+    /// that could do the same work for one call don't reach the child
+    /// at all. The guide's Limitations say so beside this comment.
     fn target_refusal(
         &self,
         args: &[String],
@@ -590,17 +761,89 @@ impl Wrapper<'_> {
         let judge = |what: &str, host: Option<String>| {
             host.and_then(|h| identity::other_host_refusal(what, &h, &self.github_host, account))
         };
-        if let Some(why) = judge(
-            "`$GH_REPO`",
-            self.ambient_repo
-                .as_deref()
-                .and_then(identity::repository_host),
-        ) {
-            return Some(why);
+        // Plain http refuses whatever host it names, the configured one
+        // included: `repo clone http://github.com/o/r` ran before this,
+        // and the credential helper would have been asked for a token to
+        // send unencrypted. A scheme gh doesn't clone or read over
+        // refuses beside it, since `file://` and `ext::` name a local
+        // path or a program rather than a GitHub host. An `ssh://` or
+        // `git://` target on the configured host still runs; one on
+        // another host names that host, which an https-only reading
+        // waved through.
+        let transport = |what: &str, found: Option<String>, value: &str| -> Option<String> {
+            match found.as_deref() {
+                Some("http") => Some(format!(
+                    "{what} uses plain http, and gh would send {account}'s stored token \
+                     over it unencrypted; spell it with https, or drop the scheme and \
+                     let gh choose the protocol"
+                )),
+                Some("https" | "ssh" | "git") | None if !value.contains("::") => None,
+                _ => Some(format!(
+                    "{what} names a transport gh-paced can't judge as a GitHub host, so it \
+                     won't hand {account}'s credential to it; spell the target with https, \
+                     ssh or git, or as a plain repository"
+                )),
+            }
+        };
+        let scheme = |what: &str, value: &str| -> Option<String> {
+            // An unknown scheme with no authority comes first, since
+            // the bare reading of `custom:tenant/o/r/pull/1` would
+            // otherwise call `custom:tenant` a host and https its
+            // scheme. `other.example.invalid:o/r` and a port keep their
+            // colons, as `unknown_scheme_target` explains.
+            let found = identity::unknown_scheme_target(value)
+                .or_else(|| identity::target_url_host(value).map(|(s, _)| s))
+                .or_else(|| value.split_once("://").map(|(s, _)| s.to_ascii_lowercase()));
+            transport(what, found, value)
+        };
+        let url = |what: &str, value: &str| -> Option<String> {
+            scheme(what, value)
+                .or_else(|| judge(what, identity::target_url_host(value).map(|(_, host)| host)))
+        };
+        // Scheme and host from one parse. Taking the scheme from the
+        // loose parser and the host from a stricter one let
+        // `https:/tenant/o/r`, `https:///tenant/o/r` and
+        // `//tenant/o/r` run, since each half thought the other had
+        // judged it.
+        let repository = |what: &str, value: &str| -> Option<String> {
+            let target = identity::repository_target(value);
+            let found = identity::unknown_scheme_target(value)
+                .or_else(|| target.as_ref().and_then(|(s, _)| s.clone()))
+                .or_else(|| identity::split_authority(value).and_then(|a| a.scheme))
+                .or_else(|| {
+                    value
+                        .split_once(":://")
+                        .map(|(s, _)| s.to_ascii_lowercase())
+                })
+                .or_else(|| value.split_once("://").map(|(s, _)| s.to_ascii_lowercase()));
+            transport(what, found, value).or_else(|| judge(what, target.map(|(_, host)| host)))
+        };
+        // A local line answers for the target flags it names outright,
+        // and for nothing else here. `$GH_REPO` and its positionals stay
+        // unread, because a local call needs no login and gh doesn't
+        // target one, while `alias list --hostname tenant.ghe.com` is
+        // the same asymmetry as `search issues --hostname …`: a name the
+        // tables know, on a command modelled as local today, which the
+        // unknown-flag refusal would have caught under any other name.
+        let local = c.class == Class::Local;
+        if self.ambient_repo_unreadable && !local {
+            return Some(format!(
+                "`$GH_REPO` isn't UTF-8, so gh-paced can't tell which host gh would \
+                 target with {account}'s credential; unset it or spell the repository \
+                 in UTF-8. Local calls still run"
+            ));
+        }
+        if let Some(repo) = self.ambient_repo.as_deref().filter(|_| !local) {
+            if let Some(why) = repository("`$GH_REPO`", repo) {
+                return Some(why);
+            }
         }
         if let Some(request) = credential {
-            match identity::credential_host(request) {
+            match identity::credential_host(request, account) {
                 Ok(host) => {
+                    // Git asks for gist.github.com when it clones a gist,
+                    // and that name belongs to the configured host.
+                    let host = host.filter(|h| !identity::gist_host_of(h, &self.github_host));
                     if let Some(why) = judge("the git credential request", host) {
                         return Some(why);
                     }
@@ -608,43 +851,398 @@ impl Wrapper<'_> {
                 Err(why) => return Some(why),
             }
         }
+        // A local classification reports the end of the line as its rest,
+        // so the command words are found outright there, as the auth pin
+        // already does for a local token read.
+        let rest = if local {
+            &args[crate::classify::command_rest(args)..]
+        } else {
+            &args[c.rest_start.min(args.len())..]
+        };
+        // An opaque command's flags belong to another program, so
+        // `--repo` is still a superset scan there: a repository naming
+        // another host doesn't become safe because nobody modelled its
+        // command. The api and auth lines left that scan, because their
+        // exact parsers refuse an unknown `--repo` standing on the leaf
+        // and know which words are body or template text; only the lead
+        // values the walk itself skipped are judged there, so
+        // `api -f --repo=tenant.ghe.com/o/r user` stays a field. Every
+        // other modelled command is read the way pflag reads it, which
+        // is what keeps a body, a title or a search query that merely
+        // looks like `--repo=...` as text, and a query standing after
+        // `--` as a query.
+        let parsed = if c.opaque {
+            for repo in flag_values(args, Some('R'), "--repo") {
+                if let Some(why) = repository("`--repo`", repo) {
+                    return Some(why);
+                }
+            }
+            None
+        } else if matches!(c.family.as_str(), "api" | "auth") {
+            for repo in crate::classify::lead_repo_values(args) {
+                if let Some(why) = repository("`--repo`", &repo) {
+                    return Some(why);
+                }
+            }
+            None
+        } else {
+            let parsed = guard::target_args(c, rest);
+            for repo in crate::classify::lead_repo_values(args)
+                .iter()
+                .chain(&parsed.repo_flags)
+            {
+                if let Some(why) = repository("`--repo`", repo) {
+                    return Some(why);
+                }
+            }
+            Some(parsed)
+        };
         if c.opaque {
             return None;
         }
-        for repo in flag_values(args, Some('R'), "--repo") {
-            if let Some(why) = judge("`--repo`", identity::repository_host(repo)) {
-                return Some(why);
-            }
-        }
-        let rest = &args[c.rest_start.min(args.len())..];
         if c.family == "api" {
             let a = parse_api(rest);
             if let Some(flag) = &a.unknown {
+                let shown = match flag.strip_prefix("--") {
+                    Some(long) => format!(
+                        "--{}",
+                        guard::shown_flag(long.split('=').next().unwrap_or(""))
+                    ),
+                    None => flag.chars().take(2).collect(),
+                };
                 return Some(format!(
-                    "gh api flag {} isn't one gh-paced knows, so it may take the endpoint or \
+                    "gh api flag {shown} isn't one gh-paced knows, so it may take the endpoint or \
                      the hostname as its value and the target can't be proved; spell the call \
-                     with gh's documented api flags",
-                    flag.split('=').next().unwrap_or(flag)
+                     with gh's documented api flags"
                 ));
             }
-            for host in &a.hostnames {
+            for header in &a.headers {
+                if let Some(name) = identity::credential_header(header) {
+                    return Some(format!(
+                        "a `gh api` {name} header would win over the credential gh-paced \
+                         proved for {account} on {}; the configured login is the only one \
+                         this call may run as, so drop the header",
+                        self.github_host
+                    ));
+                }
+            }
+            // Every positional, as the classifier reads them: gh takes
+            // one endpoint and presumably rejects a second, which nobody
+            // here has confirmed, so `api "" https://tenant.ghe.com/…`
+            // and a plain-http URL in second place answer as the same
+            // line with the endpoint first does.
+            for endpoint in &a.positionals {
+                if let Some(scheme) = identity::split_authority(endpoint).and_then(|a| a.scheme) {
+                    if scheme != "https" {
+                        // Only a known scheme is named; an arbitrary one
+                        // may itself be a credential somebody spelled there.
+                        let shown =
+                            if matches!(scheme.as_str(), "http" | "ssh" | "git" | "ftp" | "file") {
+                                scheme.as_str()
+                            } else {
+                                "another scheme"
+                            };
+                        return Some(format!(
+                            "the api URL uses {shown}, and gh would send {account}'s stored \
+                             token over it; gh-paced accepts an https api URL or a plain \
+                             endpoint path, nothing else"
+                        ));
+                    }
+                }
+            }
+            for host in a.hostnames.iter().filter(|h| !h.trim().is_empty()) {
                 if let Some(why) = judge("`--hostname`", Some(host.clone())) {
                     return Some(why);
                 }
             }
-            if let Some(why) = judge(
-                "the api URL",
-                a.positionals
-                    .first()
-                    .and_then(|e| identity::api_url_host(e)),
-            ) {
-                return Some(why);
+            for endpoint in &a.positionals {
+                if let Some(why) = judge("the api URL", identity::api_url_host(endpoint)) {
+                    return Some(why);
+                }
+            }
+            return None;
+        }
+        let parsed = parsed?;
+        // A `--hostname` and a signer are judged wherever they stand on
+        // a modelled command, not only on an attestation. The guard
+        // captured them on every command already, so gating the
+        // judgement on the family is all that let `search issues
+        // --hostname tenant.ghe.com x` and `pr view --signer-repo
+        // tenant.ghe.com/o/r` run. An empty hostname is absent and the
+        // configured host runs, in any spelling; only the api and
+        // attestation lines rewrite one, which `rewrite_hostname_flags`
+        // explains.
+        for (flag, value) in &parsed.named {
+            let why = match *flag {
+                "hostname" if value.trim().is_empty() => None,
+                "hostname" => judge("`--hostname`", Some(value.clone())),
+                "signer-repo" => repository("`--signer-repo`", value),
+                // `[host/]owner/repo/.github/workflows/<file>@<ref>`:
+                // the host is there only when `.github` stands fourth.
+                // A schemeful or protocol-relative spelling goes
+                // through the shared authority parser, so a
+                // half-spelled one can't slip past the bare count, and
+                // the bare count collapses empty parts and reads
+                // backslashes the way every other bare target does.
+                _ => {
+                    let parts: Vec<&str> = value
+                        .split(['/', '\\'])
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    let host = identity::split_authority(value)
+                        .map(|a| a.host)
+                        .or_else(|| {
+                            (parts.len() >= 6 && parts[3] == ".github").then(|| {
+                                identity::normalize_hostname(
+                                    parts[0].rsplit_once('@').map_or(parts[0], |(_, h)| h),
+                                )
+                            })
+                        });
+                    scheme("`--signer-workflow`", value)
+                        .or_else(|| judge("`--signer-workflow`", host))
+                }
+            };
+            if why.is_some() {
+                return why;
             }
         }
-        if c.family == "attestation" {
-            for host in flag_values(rest, None, "--hostname") {
-                if let Some(why) = judge("`--hostname`", Some(host.to_string())) {
+        // A target gh takes as a positional, or as the value of a named URL
+        // or repository flag. The placeholder can't cover these on its
+        // own: one variable serves a whole host family and it holds the
+        // real token, so a same-family URL receives the configured
+        // credential before authentication fails, and "fails authentication"
+        // skips the disclosure that precedes it. Body text still isn't
+        // scanned, and neither are the other named text flags, so a search
+        // query, a label name, project text or a Go template that happens
+        // to hold a URL stays text in every spelling. Positionals are judged
+        // by the place they stand in, below, because flags alone can't say
+        // what a word means there either.
+        let sub = c.sub.as_deref();
+        let url_target = matches!(
+            c.family.as_str(),
+            "browse" | "pr" | "issue" | "discussion" | "gist" | "project" | "repo"
+        ) || (c.family == "agent-task" && sub == Some("view"))
+            || (c.family == "label" && sub == Some("clone"))
+            || (c.family == "extension" && sub == Some("install"))
+            || (c.family == "skill" && matches!(sub, Some("install" | "preview")));
+        let repo_target = (c.family == "repo"
+            && matches!(
+                sub,
+                Some(
+                    "archive"
+                        | "clone"
+                        | "create"
+                        | "delete"
+                        | "edit"
+                        | "fork"
+                        | "set-default"
+                        | "sync"
+                        | "unarchive"
+                        | "view"
+                )
+            ))
+            || (c.family == "issue" && sub == Some("transfer"))
+            || (c.family == "label" && sub == Some("clone"))
+            || (c.family == "extension" && sub == Some("install"))
+            || (c.family == "skill" && matches!(sub, Some("install" | "preview")));
+        // An unknown flag on a modelled command refused in the
+        // classifier, so nothing here guesses at the alignments one
+        // could produce. Named targets stand above the no-target
+        // return, and the sentence is finally true as written: an
+        // unambiguous target flag is judged wherever it's named on a
+        // modelled command, which is how `secret set --repos` reaches
+        // judgement at all and why `pr view --url <tenant>` refuses
+        // beside it. `--template` and `--source` are the two the guard
+        // keeps command-scoped, since a Go template and a local path
+        // share those names.
+        for (flag, value) in &parsed.urls {
+            // A relationship flag takes pflag's string slice, so each
+            // CSV field is a reference of its own, quoted forms included.
+            // A malformed list fails closed rather than guessing where
+            // its references end.
+            let pieces = if guard::is_slice_flag(flag) {
+                match guard::parse_string_slice(value) {
+                    Ok(pieces) => pieces,
+                    Err(()) => {
+                        return Some(format!(
+                            "`--{flag}` isn't a comma-separated list gh-paced can read \
+                             the way gh does, so it can't tell which hosts its references \
+                             name; spell the list as plain or properly quoted CSV"
+                        ));
+                    }
+                }
+            } else {
+                vec![value.clone()]
+            };
+            for piece in &pieces {
+                if let Some(why) = url(&format!("`--{flag}`"), piece) {
                     return Some(why);
+                }
+            }
+        }
+        for (flag, repo) in &parsed.repos {
+            let pieces = if guard::is_slice_flag(flag) {
+                match guard::parse_string_slice(repo) {
+                    Ok(pieces) => pieces,
+                    Err(()) => {
+                        return Some(format!(
+                            "`--{flag}` isn't a comma-separated list gh-paced can read \
+                             the way gh does, so it can't tell which hosts its repositories \
+                             name; spell the list as plain or properly quoted CSV"
+                        ));
+                    }
+                }
+            } else {
+                vec![repo.clone()]
+            };
+            for piece in &pieces {
+                if let Some(why) = repository(&format!("`--{flag}`"), piece) {
+                    return Some(why);
+                }
+            }
+        }
+        if local {
+            return None;
+        }
+        // What stands after `--` on a clone is git's, and several of
+        // its flags undo everything above. The guard reads them the
+        // way git reads them, and the rest (`--depth=1` and its kin)
+        // run as they stand, since they were never gh positionals.
+        if let Some(why) = guard::gitflag_refusal(&parsed.gitflags) {
+            return Some(format!(
+                "{why}, so it won't hand {account}'s credential to a clone that carries \
+                 one; clone without it and set the config afterwards"
+            ));
+        }
+        if !(url_target || repo_target) {
+            return None;
+        }
+        // By position, from gh 2.104's usages. Guessing from shape
+        // failed in both directions at once: a plain three-part
+        // value had to look like a host before it counted, so
+        // `repo view intranet/o/r` ran on a single-label Enterprise
+        // host while `skill preview o/r packages/agent-skills/x@v1`
+        // refused, because a skill path with a version in it has a
+        // dot where a host would. A clone's directory and a gist's
+        // fared no better. The place a word stands in says what it
+        // is, so the repository position takes a host of any shape.
+        // A command whose positional is a number, a path, an owner or
+        // a filename has no target there at all, and reading one
+        // refused `repo read-file` and `gist create` for holding a
+        // URL where a path belongs. An autolink's template is an
+        // external tracker's address by design and an artifact
+        // create's later words are files or links, a local skill
+        // directory is a path, and the commands that take several
+        // issues or artifacts take a URL in every position, the
+        // artifact view and edit included, whose second word is a
+        // number and so can't be a URL anyone meant. A gist name
+        // maps back to the host beside it, which is how gh's own
+        // documented `https://gist.github.com/OWNER/ID` runs on
+        // github.com while a tenant's gist name still refuses.
+        #[derive(Clone, Copy)]
+        enum Pos {
+            Url,
+            Repo,
+            Gist,
+        }
+        let no_target = matches!(
+            c.command.as_str(),
+            "browse"
+                | "discussion create"
+                | "discussion list"
+                | "gist create"
+                | "gist list"
+                | "issue create"
+                | "issue list"
+                | "issue status"
+                | "pr create"
+                | "pr list"
+                | "pr status"
+                | "repo autolink create"
+                | "repo gitignore list"
+                | "repo gitignore view"
+                | "repo license list"
+                | "repo license view"
+                | "repo list"
+                | "repo read-dir"
+                | "repo read-file"
+                | "repo rename"
+        ) || c.family == "project"
+            || c.command.starts_with("repo autolink")
+            || c.command.starts_with("repo deploy-key");
+        let judged: Vec<(usize, Pos)> = if no_target {
+            Vec::new()
+        } else {
+            match c.command.as_str() {
+                "issue transfer" => vec![(0, Pos::Url), (1, Pos::Repo)],
+                "issue edit"
+                | "issue artifact download"
+                | "issue artifact delete"
+                | "issue artifact view"
+                | "issue artifact edit" => (0..parsed.positionals.len())
+                    .map(|n| (n, Pos::Url))
+                    .collect(),
+                "skill install" if parsed.from_local => Vec::new(),
+                _ if c.family == "gist" => vec![(0, Pos::Gist)],
+                _ if repo_target => vec![(0, Pos::Repo)],
+                _ => vec![(0, Pos::Url)],
+            }
+        };
+        let check = |arg: &str, kind: Pos| -> Option<String> {
+            match kind {
+                Pos::Url => url("a positional URL", arg),
+                Pos::Repo => repository("a positional repository", arg),
+                Pos::Gist => scheme("a positional gist URL", arg).or_else(|| {
+                    let host = identity::target_url_host(arg)
+                        .map(|(_, host)| host)
+                        .or_else(|| {
+                            arg.contains('@')
+                                .then(|| identity::repository_host(arg))
+                                .flatten()
+                        })
+                        .filter(|h| !identity::gist_host_of(h, &self.github_host));
+                    judge("a positional gist URL", host)
+                }),
+            }
+        };
+        for (at, kind) in judged {
+            if let Some(arg) = parsed.positionals.get(at) {
+                if let Some(why) = check(arg, kind) {
+                    return Some(why);
+                }
+            }
+        }
+        // An empty positional uncounts the places. Alias resolution
+        // runs before the lead refusal, so `"" pv <tenant URL>`
+        // expanded to `pr view "" <tenant URL>` and ran, as the direct
+        // spelling did, because only the first positional was judged
+        // and it named nothing. Real gh likely rejects the extra
+        // argument, which nobody here has confirmed, and a line carrying
+        // an empty positional isn't a line anyone meant either way. So
+        // every positional then answers in both readings, URL and
+        // repository, since which place a word would have stood in is
+        // exactly what's no longer known. That holds on the commands
+        // above with no target in their ordinary places too, because an
+        // empty word is what took the ordinary places away; a search
+        // query isn't in this code at all and stays text. A gist keeps
+        // its mapping in both readings, so the documented gist URL
+        // doesn't become another host for standing second.
+        if parsed.positionals.iter().any(|p| p.trim().is_empty()) {
+            for arg in parsed.positionals.iter().filter(|p| !p.trim().is_empty()) {
+                let why = if c.family == "gist" {
+                    check(arg, Pos::Gist).or_else(|| {
+                        judge(
+                            "a positional repository",
+                            identity::repository_host(arg)
+                                .filter(|h| !identity::gist_host_of(h, &self.github_host)),
+                        )
+                    })
+                } else {
+                    url("a positional URL", arg)
+                        .or_else(|| repository("a positional repository", arg))
+                };
+                if why.is_some() {
+                    return why;
                 }
             }
         }
@@ -661,7 +1259,7 @@ impl Wrapper<'_> {
     /// an expired token, the update notifiers are off, and every ambient
     /// token variable is removed, so `--user` can only answer from the
     /// credential store. Nothing here asks GitHub who the caller is.
-    fn prove_identity(&mut self) -> Result<(), (i32, String)> {
+    fn prove_identity(&mut self) -> Result<(), ProveError> {
         let account = self.paths.account.clone();
         let host = self.github_host.clone();
         let args = vec![
@@ -673,11 +1271,15 @@ impl Wrapper<'_> {
             "--user".to_string(),
             account.clone(),
         ];
-        let timeout = self
-            .credential_left()
-            .map_or(identity::IDENTITY_TIMEOUT_SECS, |left| {
-                left.clamp(0.1, identity::IDENTITY_TIMEOUT_SECS)
-            });
+        // The proof is the call's own work, not a wait: admission
+        // admits a credential call that waited for nothing however
+        // long its own work took, the gh run itself isn't bounded by
+        // GH_PACED_GIT_MAX_WAIT either, and a bound of 0 is documented
+        // to still run. Capping this read by what's left of the wait
+        // bound needed a floor to keep that true, and the floor was
+        // both an overshoot and too short for a hot machine. The
+        // capture deadline itself is absolute, grace included.
+        let timeout = identity::IDENTITY_TIMEOUT_SECS;
         let real_gh = self.real_gh.clone();
         let captured = self
             .runner
@@ -695,10 +1297,7 @@ impl Wrapper<'_> {
                         ),
                         ("DO_NOT_TRACK".to_string(), "1".to_string()),
                     ],
-                    env_remove: identity::TOKEN_VARIABLES
-                        .iter()
-                        .map(|v| v.to_string())
-                        .collect(),
+                    env_remove: self.child_env_remove(),
                     deadline_secs: None,
                     keep_fds: Vec::new(),
                     scan_stdout: false,
@@ -708,9 +1307,9 @@ impl Wrapper<'_> {
                 },
                 timeout,
             )
-            .map_err(|e| (EXIT_NO_GH, e))?;
+            .map_err(|e| ProveError::Refuse(EXIT_NO_GH, e))?;
         let missing = |why: String| {
-            (
+            ProveError::Refuse(
                 EXIT_CONFIG,
                 format!(
                     "no usable stored login for {account} on {host} ({why}); repair that \
@@ -719,6 +1318,9 @@ impl Wrapper<'_> {
                 ),
             )
         };
+        if let Some(sig) = captured.interrupted {
+            return Err(ProveError::Signal(sig));
+        }
         if captured.timed_out {
             return Err(missing(
                 "gh's credential store didn't answer in time".to_string(),
@@ -766,33 +1368,36 @@ impl Wrapper<'_> {
         let (mut args, via) = match self.gh_aliases.resolve(args) {
             Resolution::NotAlias => (args.to_vec(), None),
             Resolution::Expanded { argv, chain } => {
+                // The expansion is shown the way the audit record shows
+                // a line, since a caller's secret can stand in it: a
+                // refused `config set oauth_token SECRET` reached the
+                // banner in full while the record kept `<arg>`.
+                let c = classify(&argv, &self.cfg);
                 let note = format!(
                     "gh alias `{}` -> `{}`",
-                    chain.join("` -> `"),
-                    argv.join(" ")
+                    identity::strip_credentials(&chain.join("` -> `")),
+                    guard::redacted_line(&c, &argv).join(" ")
                 );
                 (argv, Some(note))
             }
             Resolution::Shell { argv, chain } => {
                 let note = format!(
                     "gh shell alias `{}`, which gh runs with `sh -c`",
-                    chain.join("` -> `")
+                    identity::strip_credentials(&chain.join("` -> `"))
                 );
                 (argv, Some(note))
             }
             Resolution::Refused { reason, config } => {
                 let code = if config { EXIT_CONFIG } else { EXIT_USAGE };
                 let c = classify(args, &self.cfg);
+                let shown = guard::redacted_line(&c, args);
                 self.banner(
                     "REFUSED",
                     &[
                         reason.clone(),
-                        format!("not running `{}` (exit {code})", args.join(" ")),
+                        format!("not running `{}` (exit {code})", shown.join(" ")),
                     ],
                 );
-                let split = c.rest_start.min(args.len());
-                let mut shown: Vec<String> = args[..split].to_vec();
-                shown.extend(guard::redact(&c, &args[split..]));
                 let mut r = self.record("refuse", &c, &audit::summarize(&shown));
                 r.rc = Some(code);
                 r.detail = format!("gh alias: {reason}");
@@ -814,17 +1419,30 @@ impl Wrapper<'_> {
         // account before anything else reads the line, local or not, so
         // neither can probe or print a login nobody configured.
         if let Err(why) = self.pin_auth(&mut args, &c0) {
-            let summary = audit::summarize(&args);
+            // The same redaction every later summary gets. A local token
+            // read reports the end of the line as its rest, so the command
+            // words are found outright here.
+            let summary = audit::summarize(&guard::redacted_line(&c0, &args));
             return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE));
         }
+        self.rewrite_hostname_flags(&mut args, &c0);
         let args = args.as_slice();
         if c0.class == Class::Local {
+            // The target flags a local line names outright, before it
+            // runs: `--hostname` on `alias list` is the same known name
+            // as on a search, and only `$GH_REPO` and the positionals
+            // stay unread there.
+            if let Some(why) = self.target_refusal(args, &c0, None) {
+                let summary = audit::summarize(&guard::redacted_line(&c0, args));
+                return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, EXIT_USAGE));
+            }
             return self.spawn(args, None, &c0, Vec::new()).0;
         }
         let split = c0.rest_start.min(args.len());
-        let mut shown: Vec<String> = args[..split].to_vec();
-        shown.extend(guard::redact(&c0, &args[split..]));
-        let summary = audit::summarize(&shown);
+        // One redactor for the whole line: this summary used to copy the
+        // prefix verbatim on its own, beside the same mistake in the
+        // guard, so fixing one site wouldn't have closed the record.
+        let summary = audit::summarize(&guard::redacted_line(&c0, args));
         // A line the classifier already refuses needs no identity, no file
         // copies and no stdin: judging it here keeps a usage error a usage
         // error, whatever the credential store or a body file would say.
@@ -841,10 +1459,13 @@ impl Wrapper<'_> {
             None
         };
         // Git names the host it wants a credential for on stdin, so the
-        // request is read, judged and replayed byte for byte. A terminal
-        // isn't git, and reading one would wait for a person.
-        let credential_stdin = if c0.class == Class::GitCredential && !self.stdin_is_tty {
-            match (self.stdin_reader)(64 * 1024 + 1) {
+        // request is read, judged and replayed byte for byte — inside
+        // what's left of the call's wait bound, terminal included, because
+        // an unbounded read hangs the helper past that bound and a skipped
+        // one lets gh answer a same-family host from the environment.
+        let credential_stdin = if c0.class == Class::GitCredential {
+            let within = self.credential_left().map(|left| left.max(0.0));
+            match (self.stdin_reader)(64 * 1024 + 1, within) {
                 Ok(buf) if buf.len() <= 64 * 1024 => Some(buf),
                 Ok(_) => {
                     let why = "the git credential request is implausibly long";
@@ -865,8 +1486,12 @@ impl Wrapper<'_> {
         // `GET /rate_limit`, and that call has to run as the configured
         // account too. No budget has been charged yet, so a refusal here
         // costs the account nothing.
-        if let Err((code, why)) = self.prove_identity() {
-            return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, code));
+        match self.prove_identity() {
+            Ok(()) => {}
+            Err(ProveError::Signal(sig)) => return Outcome::Signal(sig),
+            Err(ProveError::Refuse(code, why)) => {
+                return Outcome::Exit(self.refuse_before_gh(&c0, &summary, &why, code));
+            }
         }
         // Remove snapshot directories whose invocation has ended (see `snapshot::sweep`).
         snapshot::sweep(&self.paths.dir);
@@ -935,7 +1560,7 @@ impl Wrapper<'_> {
         };
         let admitted = match self.admit(&c, &summary) {
             Ok(a) => a,
-            Err(code) => return Outcome::Exit(code),
+            Err(outcome) => return outcome,
         };
         let keep_fds: Vec<RawFd> = admitted
             .lease
@@ -1019,7 +1644,14 @@ impl Wrapper<'_> {
             Scanner::new()
         };
         let local = c.class == Class::Local;
-        let mut env = if local { Vec::new() } else { self.child_env() };
+        let mut env = if local {
+            // The configured host, normalised, as gh-team exports it:
+            // an ambient GH_HOST (or its unnormalised spelling) mustn't
+            // aim a direct local call somewhere the wrapper didn't settle on.
+            vec![("GH_HOST".to_string(), self.github_host.clone())]
+        } else {
+            self.child_env()
+        };
         if c.class == Class::Write && !self.cfg.allow_large_body {
             env.extend(self.editor_guard_env.iter().cloned());
             env.push((
@@ -1061,11 +1693,10 @@ impl Wrapper<'_> {
             args,
             stdin,
             env,
-            env_remove: if local {
-                Vec::new()
-            } else {
-                self.child_env_remove()
-            },
+            // A local call drops every ambient token too, so a direct
+            // call means what a gh-team one does; the stored login the
+            // pins name is then the only thing that may answer.
+            env_remove: self.child_env_remove(),
             deadline_secs: if local { None } else { c.deadline_secs },
             keep_fds,
             scan_stdout: !local && c.api.as_ref().is_some_and(|a| a.include),
@@ -1168,7 +1799,7 @@ impl Wrapper<'_> {
         let mut stdin_buf = None;
         if sources.iter().any(guard::BodySource::is_stdin) {
             self.flush();
-            match (self.stdin_reader)(self.cfg.max_body_bytes + 1) {
+            match (self.stdin_reader)(self.cfg.max_body_bytes + 1, None) {
                 Ok(buf) => stdin_buf = Some(buf),
                 Err(e) => {
                     self.loud(
@@ -1247,7 +1878,7 @@ impl Wrapper<'_> {
     }
 
     /// Run the claimed refresh (outside the lock), then record its result under the lock.
-    fn run_refresh(&mut self) -> Result<(), String> {
+    fn run_refresh(&mut self) -> Result<(), RefreshError> {
         self.flush();
         let args = vec!["api".to_string(), "rate_limit".to_string()];
         let real_gh = self.real_gh.clone();
@@ -1267,7 +1898,8 @@ impl Wrapper<'_> {
             },
             self.cfg.rate_limit_timeout_secs,
         );
-        let (_guard, mut st, now, _) = self.open_state()?;
+        let interrupted = result.as_ref().ok().and_then(|c| c.interrupted);
+        let (_guard, mut st, now, _) = self.open_state().map_err(RefreshError::Internal)?;
         if st
             .refresh_claim
             .as_ref()
@@ -1313,7 +1945,9 @@ impl Wrapper<'_> {
                 if let Some(note) = &cut_note {
                     self.loud("WARNING", &format!("rate-limit refresh: {note}"));
                 }
-                if let Some(pb) = sc.verdict(&self.cfg) {
+                if let Some(sig) = cap.interrupted {
+                    r.detail = format!("interrupted by signal {sig}");
+                } else if let Some(pb) = sc.verdict(&self.cfg) {
                     self.apply_pushback(&mut st, &pb, "api GET rate_limit (gh-paced refresh)", now);
                     r.detail = format!("pushback: {}", pb.reason);
                 } else if cap.exit == Exit::Code(0) && !cap.timed_out {
@@ -1373,7 +2007,14 @@ impl Wrapper<'_> {
             }
         }
         self.write_audit(&r);
-        state::save(&self.paths, &st)
+        state::save(&self.paths, &st).map_err(RefreshError::Internal)?;
+        // The claim is cleared and saved above, but an interrupt isn't
+        // a failed refresh to pave over with local budgets: the caller
+        // asked to stop, and the paced call must never start.
+        match interrupted {
+            Some(sig) => Err(RefreshError::Signal(sig)),
+            None => Ok(()),
+        }
     }
 
     /// Whether this call waits [`Config::unknown_403_backoff_secs`] before it returns: gh ran
@@ -1526,7 +2167,7 @@ impl Wrapper<'_> {
     /// Wait until the call fits every budget, then charge it. A WRITE also takes the in-flight
     /// slot and its lease. Each pass takes the lock, reads the clock, refreshes the account
     /// snapshot first when that is due, and either admits or sleeps for the longest wait.
-    fn admit(&mut self, c: &Classification, summary: &str) -> Result<Admitted, i32> {
+    fn admit(&mut self, c: &Classification, summary: &str) -> Result<Admitted, Outcome> {
         let class = c.class;
         let base = self.cfg.limits(class);
         let (max_wait, max_wait_var) = self.cfg.max_wait(class);
@@ -1547,7 +2188,7 @@ impl Wrapper<'_> {
                 Ok(x) => x,
                 Err(e) => {
                     self.internal_error("cannot open pacing state", &e);
-                    return Err(EXIT_INTERNAL);
+                    return Err(Outcome::Exit(EXIT_INTERNAL));
                 }
             };
             lock_waited |= contended;
@@ -1557,9 +2198,21 @@ impl Wrapper<'_> {
                 RefreshStep::Run => {
                     let saved = state::save(&self.paths, &st);
                     drop(guard);
-                    if let Err(e) = saved.and_then(|()| self.run_refresh()) {
-                        self.internal_error("cannot refresh the rate-limit snapshot", &e);
-                        return Err(EXIT_INTERNAL);
+                    match saved {
+                        Err(e) => {
+                            self.internal_error("cannot refresh the rate-limit snapshot", &e);
+                            return Err(Outcome::Exit(EXIT_INTERNAL));
+                        }
+                        Ok(()) => match self.run_refresh() {
+                            Ok(()) => {}
+                            Err(RefreshError::Signal(sig)) => {
+                                return Err(Outcome::Signal(sig));
+                            }
+                            Err(RefreshError::Internal(e)) => {
+                                self.internal_error("cannot refresh the rate-limit snapshot", &e);
+                                return Err(Outcome::Exit(EXIT_INTERNAL));
+                            }
+                        },
                     }
                     continue;
                 }
@@ -1616,7 +2269,7 @@ impl Wrapper<'_> {
                 if let Err(e) = state::save(&self.paths, &st) {
                     drop(guard);
                     self.internal_error("cannot save pacing state", &e);
-                    return Err(EXIT_INTERNAL);
+                    return Err(Outcome::Exit(EXIT_INTERNAL));
                 }
                 let text = format!(
                     "`{}` costs {} {} tokens, more than the {} burst of {}{}: one gh call makes \
@@ -1649,7 +2302,7 @@ impl Wrapper<'_> {
                 r.waited_secs = waited;
                 r.detail = text;
                 self.write_audit(&r);
-                return Err(EXIT_REFUSED);
+                return Err(Outcome::Exit(EXIT_REFUSED));
             }
             if let Some(cd) = &st.cooldown {
                 if cd.until > now {
@@ -1762,7 +2415,7 @@ impl Wrapper<'_> {
                     if let Err(e) = state::save(&self.paths, &st) {
                         drop(guard);
                         self.internal_error("cannot save pacing state", &e);
-                        return Err(EXIT_INTERNAL);
+                        return Err(Outcome::Exit(EXIT_INTERNAL));
                     }
                     let text = format!(
                         "`{}` became admissible {} s after it started, beyond {max_wait_var}={} s",
@@ -1782,7 +2435,7 @@ impl Wrapper<'_> {
                     r.waited_secs = waited;
                     r.detail = text;
                     self.write_audit(&r);
-                    return Err(EXIT_REFUSED);
+                    return Err(Outcome::Exit(EXIT_REFUSED));
                 }
                 let lease = if class == Class::Write {
                     match state::create_lease(&self.paths, &self.nonce) {
@@ -1790,7 +2443,7 @@ impl Wrapper<'_> {
                         Err(e) => {
                             drop(guard);
                             self.internal_error("cannot take the write lease", &e);
-                            return Err(EXIT_INTERNAL);
+                            return Err(Outcome::Exit(EXIT_INTERNAL));
                         }
                     }
                 } else {
@@ -1810,7 +2463,7 @@ impl Wrapper<'_> {
                     }
                     drop(guard);
                     self.internal_error("cannot save pacing state", &e);
-                    return Err(EXIT_INTERNAL);
+                    return Err(Outcome::Exit(EXIT_INTERNAL));
                 }
                 let mut r = self.record("admit", c, summary);
                 r.waited_secs = waited;
@@ -1820,7 +2473,7 @@ impl Wrapper<'_> {
             if let Err(e) = state::save(&self.paths, &st) {
                 drop(guard);
                 self.internal_error("cannot save pacing state", &e);
-                return Err(EXIT_INTERNAL);
+                return Err(Outcome::Exit(EXIT_INTERNAL));
             }
             if class == Class::GitCredential {
                 // A GIT_CREDENTIAL call never waits out a cooldown, however little of it is
@@ -1828,7 +2481,9 @@ impl Wrapper<'_> {
                 // locks for as long as the helper sleeps.
                 if let Some(cd) = waits.iter().find(|x| x.kind == WaitKind::Cooldown) {
                     let cd = cd.clone();
-                    return Err(self.refuse_credential_in_cooldown(c, summary, &cd, now, waited));
+                    return Err(Outcome::Exit(
+                        self.refuse_credential_in_cooldown(c, summary, &cd, now, waited),
+                    ));
                 }
             }
             if !w.secs.is_finite() {
@@ -1858,7 +2513,7 @@ impl Wrapper<'_> {
                 r.waited_secs = waited;
                 r.detail = text;
                 self.write_audit(&r);
-                return Err(EXIT_REFUSED);
+                return Err(Outcome::Exit(EXIT_REFUSED));
             }
             // A GIT_CREDENTIAL call also counts time spent waiting for the state lock, so the
             // helper's whole stay stays near its short bound.
@@ -1901,7 +2556,7 @@ impl Wrapper<'_> {
                 r.waited_secs = waited;
                 r.detail = w.text.clone();
                 self.write_audit(&r);
-                return Err(EXIT_REFUSED);
+                return Err(Outcome::Exit(EXIT_REFUSED));
             }
             let text = if w.kind.polled() {
                 format!(
@@ -1943,7 +2598,7 @@ impl Wrapper<'_> {
                             format!("not running `{}` (exit {EXIT_INTERNAL})", c.command),
                         ],
                     );
-                    return Err(EXIT_INTERNAL);
+                    return Err(Outcome::Exit(EXIT_INTERNAL));
                 }
                 waited += (until - from).max(0.0);
             } else {

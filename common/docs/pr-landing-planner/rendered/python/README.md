@@ -22,7 +22,10 @@ python3 -m pip install pr-landing-planner
 
 Python 3.10 or newer is required. Installation provides the
 `pr-landing-planner` console command, the typed `pr_landing_planner` package,
-and deterministic example fixtures.
+and deterministic example fixtures. Live collection resolves its GitHub
+command through gh-paced when it's available, proving `$GH_PACED_ACCOUNT`,
+and refuses a plain `gh` for a configured account; `gh` doesn't have to be on
+`PATH` when gh-paced wraps it by absolute path.
 
 ## Python API
 
@@ -56,8 +59,9 @@ pr-landing-planner plan \
   --git-dir /path/to/clone
 ```
 
-Live collection requires `gh` and `git` on `PATH`. Fixture planning requires no
-network access.
+Live collection requires `git` and a GitHub command, which the distribution
+notes above describe for each edition. Fixture planning requires no network
+access.
 
 Discover the complete interface with:
 

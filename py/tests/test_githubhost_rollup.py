@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import pytest
 
@@ -19,7 +19,8 @@ from pr_landing_planner.githubhost import GitHubHost, HostCommandError
 from pr_landing_planner.landing_context import review_evidence_digest
 
 _FakeRun = Callable[
-    [Sequence[str], "str | None", tuple[int, ...]], subprocess.CompletedProcess[str]
+    [Sequence[str], "str | None", tuple[int, ...], "Mapping[str, str] | None"],
+    subprocess.CompletedProcess[str],
 ]
 
 
@@ -46,7 +47,8 @@ def _fake_run_factory(
     """Build a fake ``_run`` that answers the light list and each per-PR ``gh pr view``."""
 
     def fake_run(
-        cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,)
+        cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,),
+        env: Mapping[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         parts = list(cmd)
         if "list" in parts:
@@ -244,7 +246,8 @@ def test_live_list_refuses_when_pr_availability_is_unknown(
     monkeypatch: pytest.MonkeyPatch, stdout: str, message: str
 ) -> None:
     def list_only(
-        cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,)
+        cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,),
+        env: Mapping[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         assert "list" in cmd
         return _completed(stdout)
@@ -476,12 +479,13 @@ def test_unavailable_retirement_permission_keeps_snapshot_without_authority(
     )
 
     def counting_run(
-        cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,)
+        cmd: Sequence[str], cwd: str | None, allowed: tuple[int, ...] = (0,),
+        env: Mapping[str, str] | None = None
     ) -> subprocess.CompletedProcess[str]:
         nonlocal permission_calls
         if "/collaborators/" in cmd[-1]:
             permission_calls += 1
-        return fake_run(cmd, cwd, allowed)
+        return fake_run(cmd, cwd, allowed, env)
 
     monkeypatch.setattr(githubhost, "_run", counting_run)
     prs = GitHubHost().list_open_prs("owner/repo", "main")

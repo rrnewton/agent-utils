@@ -1010,9 +1010,25 @@ wrkviz github-metadata \
 ```
 
 This scans only evidenced pull links, conditionally fetches their title, state, branches, author,
-and a bounded body excerpt, then rebuilds the detail JSON. Each request runs `gh api`, so it uses
-the `gh` on PATH (including a rate-limiting wrapper) and that `gh`'s login; wrkviz reads no token and
-opens no connection of its own, and nothing about the credential enters the cache. ETags make unchanged
+and a bounded body excerpt, then rebuilds the detail JSON. Each request runs
+`gh api` through the shared GitHub resolver, in both editions, rather than
+through whatever `gh` and login PATH happens to offer. An explicit
+`$AGENT_UTILS_GH` wins outright; otherwise gh-paced built in the checkout or
+installed in a nonempty PATH entry proves the account configured in
+`$GH_PACED_ACCOUNT`, and with an account configured but no gh-paced
+anywhere, `gh` answers only when the first one in a nonempty entry declares
+the `# gh-paced-wrapper/v1` contract, as a linked `gh-team` does. A plain
+binary or an unmarked script refuses instead of quietly running as
+whichever login is active, while without an account plain `gh` still answers,
+neither paced nor identity-proved. One rule covers `$GH_HOST` and
+`$GH_TEAM_HOST` — each normalized, a disagreement refusing, neither meaning
+github.com — and the resolver hands that identity to the gh child in its
+environment. That last part matters here, because wrkviz pins
+`--hostname github.com` in its api line, github.com being the only host its
+validated URLs ever mean: a configured tenant therefore refuses in gh-paced
+instead of quietly answering on github.com as the same login name. Wrkviz
+reads no token and opens no connection of its own, and nothing about the
+credential enters the cache. ETags make unchanged
 reruns byte-stable. `refresh --github-metadata` performs the same optional step after its normal
 build. Successful records are saved individually, so a rate limit or unavailable repository cannot
 discard metadata already fetched.

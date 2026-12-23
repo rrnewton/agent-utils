@@ -16,9 +16,10 @@
 //! ```
 //!
 //! * `METHOD` is an HTTP method (`PATCH`, `POST`, ...), case-insensitive.
-//! * The path is an exact API path with no scheme, host, leading slash or query. It is
-//!   normalised the same way `classify::normalize_endpoint` normalises a request
-//!   (leading slash and any `api/v3/` prefix dropped) and compared exactly. No globs:
+//! * The path is an exact API path with no scheme, host, leading slash or query. It goes
+//!   through `classify::normalize_endpoint`, the one normaliser a request goes through
+//!   too (backslashes, empty and dot segments and their percent escapes cleaned, then
+//!   any `api/v3/` prefix dropped here), and it's compared exactly. No globs:
 //!   `*`, `?` and any `{...}` other than the single ruleset form below are malformed.
 //! * `/{id}` is allowed only as the final segment of a `PUT` or `DELETE` on a
 //!   `.../rulesets` path; it matches exactly one further non-empty segment.
@@ -31,7 +32,8 @@
 //! non-regular, symlinked, wrongly-owned or wrongly-moded file yields no entries and a
 //! stored error that refuses every admin call; non-admin calls are unaffected.
 
-use crate::classify::{ApiArgs, MAX_INSPECT_BYTES};
+use crate::classify::{normalize_endpoint, ApiArgs, MAX_INSPECT_BYTES};
+use crate::identity::{shown_field_name, strip_credentials};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -61,12 +63,16 @@ fn is_false(b: &bool) -> bool {
 impl AllowEntry {
     /// Display form (`METHOD path[/{id}][ fields=...]`).
     pub fn display(&self) -> String {
-        let mut s = format!("{} {}", self.method, self.path);
+        // The method came from the parser's own list, but the path and
+        // the field names are file text, so they get the same scrubbing
+        // and shape check a caller's would.
+        let mut s = format!("{} {}", self.method, strip_credentials(&self.path));
         if self.is_ruleset_id {
             s.push_str("/{id}");
         }
         if let Some(f) = &self.fields {
-            s.push_str(&format!(" fields={}", f.join(",")));
+            let shown: Vec<String> = f.iter().map(|n| shown_field_name(n)).collect();
+            s.push_str(&format!(" fields={}", shown.join(",")));
         }
         s
     }
@@ -135,30 +141,33 @@ pub fn normalize_for_match(raw: &str) -> String {
     normalize_display(raw).to_ascii_lowercase()
 }
 
-/// Normalise for display: drop scheme/host, leading slashes, query/fragment and any
-/// `api/v3/` prefix, preserving case.
+/// Normalise for display: the one endpoint normaliser, plus any
+/// `api/v3/` prefix dropped and case preserved.
+///
+/// There was a copy here, and it cleaned a different amount from the
+/// classifier's each time either one learned something. First this one
+/// knew only `https://` and `http://`, so an `ssh://` or half-spelled
+/// endpoint reached the admin check — and the refusal that prints this
+/// path — with its userinfo standing. Then this copy turned a plain
+/// path's backslashes into slashes while the classifier's didn't, and
+/// neither resolved a dot segment, so `./repos/o/r/hooks` walked past
+/// the check that was supposed to refuse it. An entry and a request now
+/// go through [`normalize_endpoint`] alike, which is what makes an
+/// exact match exact, and only the Enterprise prefix — which the
+/// classifier keeps, since its own admin check drops it — is handled
+/// here.
 pub fn normalize_display(raw: &str) -> String {
-    let mut e = raw.trim();
-    for scheme in ["https://", "http://"] {
-        if let Some(after) = e.strip_prefix(scheme) {
-            e = after.find('/').map(|i| &after[i..]).unwrap_or("");
-            break;
-        }
-    }
-    let e = e.trim_start_matches('/');
-    let e = e.split(['?', '#']).next().unwrap_or("");
-    let trimmed = e.trim_end_matches('/');
+    let path = normalize_endpoint(raw);
     // Drop an api/v3/ prefix (matched case-insensitively, as in `admin_only`).
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase();
     if lower == "api/v3" {
-        return String::new();
+        String::new()
+    } else if let Some(rest) = lower.strip_prefix("api/v3/") {
+        // Preserve the case of the remainder from the normalised string.
+        path[path.len() - rest.len()..].to_string()
+    } else {
+        path
     }
-    if let Some(rest) = lower.strip_prefix("api/v3/") {
-        // Preserve the case of the remainder from the original string.
-        let orig_rest = &trimmed[trimmed.len() - rest.len()..];
-        return orig_rest.trim_end_matches('/').to_string();
-    }
-    trimmed.to_string()
 }
 
 fn valid_field_name(name: &str) -> bool {
@@ -170,6 +179,7 @@ fn valid_field_name(name: &str) -> bool {
 
 /// Parse allowlist contents. `source` names the file in error messages.
 pub fn parse_contents(text: &str, source: &str) -> Result<Vec<AllowEntry>, String> {
+    let source = strip_credentials(source);
     let mut entries = Vec::new();
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
@@ -177,7 +187,11 @@ pub fn parse_contents(text: &str, source: &str) -> Result<Vec<AllowEntry>, Strin
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let bad = |msg: &str| format!("{source}:{line_no}: {msg}: {line:?}");
+        // The line number locates the problem on its own. Quoting the
+        // line put whatever the file held — a path, a field name, a
+        // credential somebody pasted there by mistake — into a refusal
+        // and the audit detail beside it.
+        let bad = |msg: &str| format!("{source}:{line_no}: {msg}");
         let tokens: Vec<&str> = line.split_whitespace().collect();
         if tokens.len() < 2 || tokens.len() > 3 {
             return Err(bad("expected `METHOD PATH [fields=a,b]`"));
@@ -209,15 +223,16 @@ pub fn parse_contents(text: &str, source: &str) -> Result<Vec<AllowEntry>, Strin
         if raw_path.contains(['?', '#', ':']) {
             return Err(bad("path must not carry a scheme, host or query"));
         }
+        // An entry is the owner's own file, so an empty segment in one
+        // is a typo worth naming rather than a spelling to clean away
+        // silently. A request gets no such courtesy: it collapses, and
+        // the admin check sees the endpoint it spells.
         if base_raw.contains("//") {
             return Err(bad("path must not contain empty segments"));
         }
         let display = normalize_display(base_raw);
         if display.is_empty() {
             return Err(bad("empty path"));
-        }
-        if display.split('/').any(|s| s.is_empty()) {
-            return Err(bad("path must not contain empty segments"));
         }
         let path = display.to_ascii_lowercase();
         if is_ruleset_id {
@@ -258,7 +273,7 @@ pub fn parse_contents(text: &str, source: &str) -> Result<Vec<AllowEntry>, Strin
 /// Load and validate the allowlist at `path` (permissions, ownership, then contents).
 /// Any failure is an error string that refuses every admin call (fail closed).
 pub fn load_file(path: &Path) -> Result<Vec<AllowEntry>, String> {
-    let shown = path.display().to_string();
+    let shown = strip_credentials(&path.display().to_string());
     let link_meta =
         std::fs::symlink_metadata(path).map_err(|e| format!("admin allowlist {shown}: {e}"))?;
     if link_meta.file_type().is_symlink() {
@@ -284,7 +299,7 @@ fn check_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<(), String
         if mode != 0o600 && mode != 0o644 {
             return Err(format!(
                 "admin allowlist {} has mode {:03o}; it must be 0600 or 0644",
-                path.display(),
+                strip_credentials(&path.display().to_string()),
                 mode
             ));
         }
@@ -293,7 +308,7 @@ fn check_permissions(path: &Path, meta: &std::fs::Metadata) -> Result<(), String
         if meta.uid() != euid {
             return Err(format!(
                 "admin allowlist {} is owned by uid {}, not by the current user (uid {euid})",
-                path.display(),
+                strip_credentials(&path.display().to_string()),
                 meta.uid()
             ));
         }
@@ -330,7 +345,9 @@ pub fn extract_fields(a: &ApiArgs) -> FieldSet {
     for pair in a.raw_fields.iter().chain(a.typed_fields.iter()) {
         let key = field_key(pair);
         if key.is_empty() {
-            return FieldSet::Unknown(format!("field {pair:?} has an empty key"));
+            // The pair is `=value` here, so quoting it would quote the
+            // value itself.
+            return FieldSet::Unknown("a body field has an empty key".to_string());
         }
         fields.push(key.to_string());
     }
@@ -338,16 +355,17 @@ pub fn extract_fields(a: &ApiArgs) -> FieldSet {
         if input == "-" {
             return FieldSet::Unknown("the request body is on stdin (--input -)".to_string());
         }
+        let shown = strip_credentials(input);
         let Some(text) = read_small_text(input) else {
             return FieldSet::Unknown(format!(
-                "the --input file {input:?} cannot be read for inspection"
+                "the --input file {shown:?} cannot be read for inspection"
             ));
         };
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
-            return FieldSet::Unknown(format!("the --input file {input:?} is not valid JSON"));
+            return FieldSet::Unknown(format!("the --input file {shown:?} is not valid JSON"));
         };
         let Some(obj) = value.as_object() else {
-            return FieldSet::Unknown(format!("the --input file {input:?} is not a JSON object"));
+            return FieldSet::Unknown(format!("the --input file {shown:?} is not a JSON object"));
         };
         for key in obj.keys() {
             fields.push(key.clone());
@@ -368,7 +386,14 @@ pub fn check(
     if let Some(e) = load_error {
         return Err(format!("the admin allowlist cannot be used: {e}"));
     }
-    let method_up = method.to_ascii_uppercase();
+    // An unrecognised method is caller text and matches no entry either
+    // way, so it isn't worth printing back.
+    let method_up = match method.to_ascii_uppercase().as_str() {
+        "GET" | "POST" | "PATCH" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" => {
+            method.to_ascii_uppercase()
+        }
+        _ => "<method>".to_string(),
+    };
     let normalized = normalize_for_match(endpoint);
     let display = normalize_display(endpoint);
     let Some(entry) = entries.iter().find(|e| e.matches(&method_up, &normalized)) else {
@@ -377,20 +402,22 @@ pub fn check(
         ));
     };
     if let Some(allowed) = &entry.fields {
+        let shown_allowed: Vec<String> = allowed.iter().map(|n| shown_field_name(n)).collect();
         match fields {
             FieldSet::Unknown(why) => {
                 return Err(format!(
                     "entry `{}` restricts the body to fields={}, but {why}, so the fields cannot be checked",
                     entry.display(),
-                    allowed.join(",")
+                    shown_allowed.join(",")
                 ));
             }
             FieldSet::Known(sent) => {
                 for f in sent {
                     if !allowed.contains(f) {
                         return Err(format!(
-                            "field {f:?} is not in the allowlisted fields={} for {} {}",
-                            allowed.join(","),
+                            "field {:?} is not in the allowlisted fields={} for {} {}",
+                            shown_field_name(f),
+                            shown_allowed.join(","),
                             method_up,
                             display
                         ));
@@ -399,7 +426,17 @@ pub fn check(
             }
         }
     }
-    let sent = fields.sorted_unique().unwrap_or_default();
+    // Field names reach the audit and `classify --json` from here, so an
+    // implausible one becomes `<field>` even when no entry restricted
+    // the body and nothing refused it.
+    let mut sent: Vec<String> = fields
+        .sorted_unique()
+        .unwrap_or_default()
+        .iter()
+        .map(|n| shown_field_name(n))
+        .collect();
+    sent.sort();
+    sent.dedup();
     Ok(AdminAllow {
         method: method_up,
         path: display,
@@ -529,5 +566,84 @@ mod tests {
     fn load_error_refuses_everything() {
         let es = entries("PATCH repos/o/r fields=default_branch\n");
         assert!(check(&es, Some("bad file"), "PATCH", "repos/o/r", &known(&[])).is_err());
+    }
+
+    #[test]
+    fn every_endpoint_spelling_normalises_the_same_way() {
+        for raw in [
+            "https://api.github.com/repos/o/r/hooks",
+            "https:api.github.com/repos/o/r/hooks",
+            "https:///api.github.com/repos/o/r/hooks",
+            "//api.github.com/repos/o/r/hooks",
+            "ssh://user:CANARY-X@tenant/repos/o/r/hooks",
+            "custom://tenant/repos/o/r/hooks",
+            "/api/v3/repos/o/r/hooks",
+            "repos\\o\\r\\hooks?access_token=CANARY-X",
+            "repos/o/r/hooks/",
+            // The dot, empty and escaped spellings, which this copy used
+            // to clean differently from the classifier's.
+            "./repos/o/r/hooks",
+            "repos/./o/r/hooks",
+            "x/../repos/o/r/hooks",
+            "x/%2e%2e/repos/o/r/hooks",
+            "repos//o/r/hooks",
+            "repos%2fo%2fr%2fhooks",
+            "api/./v3/repos/o/r/hooks",
+            r"\\api.github.com\repos\o\r\hooks",
+        ] {
+            assert_eq!(normalize_display(raw), "repos/o/r/hooks", "{raw:?}");
+        }
+        // A plain path can carry userinfo too, and it doesn't survive.
+        assert_eq!(
+            normalize_display("user:CANARY-X@tenant/repos/o/r"),
+            "tenant/repos/o/r"
+        );
+        // Which means a half-spelled endpoint reaches the check in the
+        // shape an entry names, rather than missing it.
+        let es = entries("PATCH repos/o/r fields=default_branch\n");
+        assert!(check(
+            &es,
+            None,
+            "PATCH",
+            "https:api.github.com/repos/o/r",
+            &known(&["default_branch"])
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn a_refusal_echoes_no_caller_or_file_text() {
+        let es = entries("PATCH repos/o/r fields=default_branch\n");
+        let why = check(&es, None, "PATCH", "repos/o/r", &known(&["CANARY-X"])).unwrap_err();
+        assert!(!why.contains("CANARY"), "{why}");
+        assert!(why.contains("<field>"), "{why}");
+        let why = check(&es, None, "CANARY-X", "repos/o/r", &known(&[])).unwrap_err();
+        assert!(!why.contains("CANARY"), "{why}");
+        assert!(why.contains("<method>"), "{why}");
+        // An empty key makes the pair itself the value.
+        let a = ApiArgs {
+            raw_fields: vec!["=CANARY-X".into()],
+            ..ApiArgs::default()
+        };
+        let FieldSet::Unknown(why) = extract_fields(&a) else {
+            panic!("an empty key isn't a known field set");
+        };
+        assert!(!why.contains("CANARY"), "{why}");
+        // The offending line stays in the file; the number locates it.
+        let why = parse_contents("# note\nFLY repos/CANARY-X/r\n", "t").unwrap_err();
+        assert!(why.starts_with("t:2:"), "{why}");
+        assert!(!why.contains("CANARY"), "{why}");
+        // An unrestricted entry still doesn't put an implausible field
+        // name in the admitted call.
+        let es = entries("POST repos/o/r/rulesets\n");
+        let ok = check(
+            &es,
+            None,
+            "POST",
+            "repos/o/r/rulesets",
+            &known(&["CANARY-X"]),
+        )
+        .unwrap();
+        assert_eq!(ok.fields, ["<field>"]);
     }
 }

@@ -20,13 +20,15 @@ or non-landable predecessors cannot enter a batch.
 cargo install pr-landing-planner
 ```
 
-Rust 1.85 or newer is required.
+Rust 1.85 or newer is required. Live collection runs `gh` from `PATH` by
+default, since this edition doesn't resolve gh-paced; a wrapper first on
+`PATH` is what covers it.
 
 Add the crate as a dependency when planning belongs inside an application:
 
 ```toml
 [dependencies]
-pr-landing-planner = "0.1"
+pr-landing-planner = "0.3"
 ```
 
 ## Rust API
@@ -55,8 +57,9 @@ pr-landing-planner plan \
   --git-dir /path/to/clone
 ```
 
-Live collection requires `gh` and `git` on `PATH`. Fixture planning requires no
-network access.
+Live collection requires `git` and a GitHub command, which the distribution
+notes above describe for each edition. Fixture planning requires no network
+access.
 
 Discover the complete interface with:
 

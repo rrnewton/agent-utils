@@ -1,11 +1,20 @@
 //! Append-only audit log: one JSON line per decision, per account.
 //!
 //! Records hold the time (UTC and US Eastern), host, process ID, class, cost, command, a short
-//! argument summary with every inline body replaced by `<N bytes>` and header values redacted,
-//! the event, and for completed calls the exit status and time waited. They never contain
-//! request bodies, tokens or environment variables. The log is rotated to `.1` past 10 MiB;
-//! write it only while holding the account lock so rotation cannot race.
+//! argument summary with every inline body replaced by `<N bytes>` and headers dropped whole,
+//! the event, and for completed calls the exit status and time waited.
+//!
+//! The claim about secrets is deliberately narrower than "never a token", because no scrubber
+//! could keep that one. Bodies, headers, credentials a URL or a named key carries, a parent
+//! process's arguments and the environment don't reach a record, and [`append`] scrubs the
+//! command, detail, caller and argument summary again as the last line behind the callers that
+//! already cleaned them. Free text is different: a search query, a label name, a branch, a
+//! file path and a plausible extension name are recorded as the caller spelled them, since a
+//! bare token in one of those places looks exactly like a query and dropping free text would
+//! cost the diagnostic value the log exists for. The log is rotated to `.1` past 10 MiB; write
+//! it only while holding the account lock so rotation cannot race.
 
+use crate::identity::strip_credentials;
 use crate::timefmt::{eastern_stamp, rfc3339_utc};
 use serde::Serialize;
 use std::io::Write;
@@ -44,9 +53,10 @@ pub struct Record {
     /// Signal that killed the child, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
-    /// Who asked, for git-credential events: a `GH_PACED_CALLER` env tag
-    /// when the caller set one, else the parent chain (the git process and
-    /// the process that launched it, with its cwd). Empty for other classes.
+    /// Who asked, for git-credential events: a validated `GH_PACED_CALLER`
+    /// env tag when the caller set one, else the parent chain as program
+    /// names, process IDs and working directories, never their arguments.
+    /// Empty for other classes.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub caller: String,
     /// Seconds this invocation slept before it was admitted or refused.
@@ -78,30 +88,57 @@ impl Record {
     }
 }
 
-/// Longest caller command line kept, characters.
+/// Longest parent working directory kept, characters. The program name
+/// and the process ID beside it are short by construction.
 pub const CALLER_CHARS: usize = 160;
 
-/// Flatten a process command line for the audit log: NULs and control
-/// characters become spaces, and the result is clipped. Never an argument
-/// body or environment content, only the invoking command line itself.
-pub fn flatten_cmdline(raw: &[u8]) -> String {
-    let text: String = raw
-        .iter()
-        .map(|&b| if b == 0 || b < 0x20 { ' ' } else { b as char })
-        .collect();
-    let text = text.trim();
-    let mut out = String::new();
-    for word in text.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-        if out.chars().count() > CALLER_CHARS {
-            let clipped: String = out.chars().take(CALLER_CHARS).collect();
-            return format!("{clipped}...");
-        }
+/// A caller tag a record may hold, or `None`.
+///
+/// A tag is a short name a team gives itself — letters, digits and
+/// `._/-`, starting with a letter or a digit — and anything longer or
+/// stranger is caller text rather than a name, so the record says
+/// `env:<tag>` instead. The shape is all this can judge: a bare token
+/// and `team/<token>` both fit the charset and are recorded as spelled,
+/// exactly as a label that happens to be a token is, and the guide says
+/// not to put a credential there rather than promising one can't fit.
+fn caller_tag(raw: &str) -> Option<&str> {
+    let tag = raw.trim();
+    (!tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')))
+    .then_some(tag)
+}
+
+/// A program name a record may hold, from an executable's base name, or
+/// `<process>`.
+///
+/// `/proc/<pid>/exe` names the file the kernel ran, which `exec -a` can't
+/// forge the way it forges an argument list or a `comm`, but a base name
+/// is still a string somebody chose. A program name starts with a letter
+/// or a digit and holds letters, digits and `._+-` (`git`,
+/// `git-remote-https`, `python3.11`, `g++`); anything else isn't shown.
+fn shown_process(base: &str) -> String {
+    let name = base.strip_suffix(" (deleted)").unwrap_or(base);
+    if !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+    {
+        name.to_string()
+    } else {
+        "<process>".to_string()
     }
-    out
 }
 
 /// The parent pid from a `/proc/<pid>/stat` body (the comm field may itself
@@ -117,31 +154,60 @@ fn parent_pid(pid: u32) -> Option<u32> {
     parent_pid_of_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
+/// One parent as a record may show it: the program the kernel ran, its
+/// process ID, and its scrubbed working directory when that can be read.
+fn parent_summary(pid: u32) -> String {
+    let program = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map_or_else(|| "<process>".to_string(), shown_process);
+    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .map(|p| strip_credentials(&p.display().to_string()))
+        .unwrap_or_default();
+    if cwd.is_empty() {
+        return format!("{program}[{pid}]");
+    }
+    let cwd: String = if cwd.chars().count() > CALLER_CHARS {
+        format!("{}...", cwd.chars().take(CALLER_CHARS).collect::<String>())
+    } else {
+        cwd
+    };
+    format!("{program}[{pid}] @ {cwd}")
+}
+
 /// Identify who invoked a git-credential call: the `GH_PACED_CALLER` env
-/// tag when set, else the parent chain (git, then the process that
-/// launched git) as `cmd @ cwd <- cmd @ cwd`. Best-effort: any unreadable
+/// tag when the caller set one that looks like a tag, else the parent
+/// chain (git, then the process that launched git) as
+/// `program[pid] @ cwd <- program[pid] @ cwd`. Best-effort: any unreadable
 /// step just shortens the chain.
+///
+/// A parent's arguments aren't read at all, and no redactor could make
+/// them safe to read. A git parent can carry
+/// `-c http.extraheader=Authorization: Bearer …`, a
+/// `credential.helper='!echo …'`, an `env GH_TOKEN=… git fetch`, a header
+/// split across two tokens, base64, or a bare positional, and the wrapper
+/// doesn't know that program's grammar — it refused the very header on its
+/// own api line and then copied it out of `/proc` into the record. What the
+/// diagnostic actually needs is which program asked, from where, and that
+/// much the kernel can answer without an argument list.
 pub fn caller_identity() -> String {
-    if let Ok(tag) = std::env::var("GH_PACED_CALLER") {
-        let tag = flatten_cmdline(tag.as_bytes());
-        if !tag.is_empty() {
-            return format!("env:{tag}");
+    if let Ok(raw) = std::env::var("GH_PACED_CALLER") {
+        if !raw.trim().is_empty() {
+            return match caller_tag(&raw) {
+                Some(tag) => format!("env:{tag}"),
+                None => "env:<tag>".to_string(),
+            };
         }
     }
     let mut parts: Vec<String> = Vec::new();
     let mut pid = std::process::id();
     for _ in 0..2 {
-        let Some(ppid) = parent_pid(pid) else { break };
-        let cmd = std::fs::read(format!("/proc/{ppid}/cmdline"))
-            .map(|raw| flatten_cmdline(&raw))
-            .unwrap_or_default();
-        let cwd = std::fs::read_link(format!("/proc/{ppid}/cwd"))
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        if cmd.is_empty() && cwd.is_empty() {
+        let Some(ppid) = parent_pid(pid).filter(|p| *p != 0) else {
             break;
-        }
-        parts.push(format!("{cmd} @ {cwd}"));
+        };
+        parts.push(parent_summary(ppid));
         pid = ppid;
     }
     parts.join(" <- ")
@@ -172,7 +238,20 @@ pub fn summarize(args: &[String]) -> String {
 
 /// Append one record, rotating first when the log is too large. Errors are returned for the
 /// caller to report; they never stop a call.
+///
+/// The command, detail, caller and argument summary get the scrubber once
+/// more here, on a clone, as the last line behind the callers that already
+/// cleaned each one at its source. The scrubber is idempotent, so a clean
+/// record reads exactly as it did; what this costs is the words after a
+/// named credential in a joined summary, which the per-token pass had
+/// already stopped being able to vouch for.
 pub fn append(path: &Path, record: &Record) -> Result<(), String> {
+    let mut record = record.clone();
+    record.command = strip_credentials(&record.command);
+    record.detail = strip_credentials(&record.detail);
+    record.caller = strip_credentials(&record.caller);
+    record.argv = strip_credentials(&record.argv);
+    let record = &record;
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > ROTATE_BYTES {
             let mut rotated = path.as_os_str().to_owned();
@@ -187,9 +266,18 @@ pub fn append(path: &Path, record: &Record) -> Result<(), String> {
         .append(true)
         .mode(0o600)
         .open(path)
-        .map_err(|e| format!("cannot open audit log {}: {e}", path.display()))?;
-    file.write_all(&line)
-        .map_err(|e| format!("cannot write audit log {}: {e}", path.display()))
+        .map_err(|e| {
+            format!(
+                "cannot open audit log {}: {e}",
+                strip_credentials(&path.display().to_string())
+            )
+        })?;
+    file.write_all(&line).map_err(|e| {
+        format!(
+            "cannot write audit log {}: {e}",
+            strip_credentials(&path.display().to_string())
+        )
+    })
 }
 
 /// The last `n` records of a log (unparseable lines are skipped).
@@ -224,15 +312,45 @@ mod tests {
         assert!(summarize(&many).chars().count() <= SUMMARY_CHARS + 3);
     }
 
+    /// A parent's arguments aren't read at all, so what's left to check
+    /// is the shape of the two names a record does hold.
     #[test]
-    fn caller_cmdline_is_flattened_and_clipped() {
-        let raw = b"git\0-C\0/some/repo\tfetch\norigin";
-        assert_eq!(flatten_cmdline(raw), "git -C /some/repo fetch origin");
-        let long = vec![b'x'; 500];
-        let flat = flatten_cmdline(&long);
-        assert!(flat.chars().count() <= CALLER_CHARS + 3);
-        assert!(flat.ends_with("..."));
-        assert_eq!(flatten_cmdline(b""), "");
+    fn a_caller_is_a_tag_or_a_program_name() {
+        for tag in ["merge-queue", "team/123", "a.b_c-1", "x"] {
+            assert_eq!(caller_tag(tag), Some(tag), "{tag:?}");
+        }
+        assert_eq!(caller_tag(" merge-queue "), Some("merge-queue"));
+        // The named limit, pinned rather than smoothed over: a bare
+        // token fits the charset, so the shape check isn't a promise
+        // that a credential can't stand here.
+        assert_eq!(caller_tag("PLANTED9X7"), Some("PLANTED9X7"));
+        assert_eq!(caller_tag("team/PLANTED9X7"), Some("team/PLANTED9X7"));
+        for tag in ["", "a b", "token=CANARY-X", "-x", "/x", "a:b", "a@b"] {
+            assert_eq!(caller_tag(tag), None, "{tag:?}");
+        }
+        assert_eq!(caller_tag(&"x".repeat(65)), None);
+        for name in ["git", "git-remote-https", "python3.11", "g++"] {
+            assert_eq!(shown_process(name), name, "{name:?}");
+        }
+        assert_eq!(shown_process("git (deleted)"), "git");
+        for name in [
+            "",
+            "a b",
+            "user:PLANTED@x",
+            "-git",
+            "a/b",
+            "Authorization: x",
+        ] {
+            assert_eq!(shown_process(name), "<process>", "{name:?}");
+        }
+        assert_eq!(shown_process(&"x".repeat(65)), "<process>");
+        // This process stands in for a parent: program, pid and cwd, with
+        // no argument list anywhere in the answer.
+        let summary = parent_summary(std::process::id());
+        assert!(
+            summary.contains(&format!("[{}]", std::process::id())),
+            "{summary}"
+        );
     }
 
     #[test]
@@ -253,8 +371,21 @@ mod tests {
             r.class = "read".into();
             append(&path, &r).expect("append");
         }
+        // The backstop, behind callers that already cleaned each field:
+        // a dirty command, detail, caller and summary all lose the
+        // canary, while a mention and a placeholder read as they did.
+        let mut r = Record::at(1_790_000_001.0, "host", "refuse");
+        r.command = "api GET ssh://user:CANARY-X@tenant/repos/o/r".into();
+        r.detail = "Authorization: Bearer CANARY-X".into();
+        r.caller = "git[1] @ /repo token=CANARY-X".into();
+        r.argv = "pr view https:user:CANARY-X@tenant/o/r @mention <arg>".into();
+        append(&path, &r).expect("append");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("CANARY-X"), "{text}");
+        assert!(text.contains("repos/o/r"), "{text}");
+        assert!(text.contains("@mention <arg>"), "{text}");
         let t = tail(&path, 5);
-        assert_eq!(t.len(), 2);
+        assert_eq!(t.len(), 3);
         assert_eq!(t[1]["event"], "exit");
         let _ = std::fs::remove_dir_all(&dir);
     }

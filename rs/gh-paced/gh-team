@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# gh-paced-wrapper/v1
 # gh-team: run the GitHub CLI as the account a team configures, paced by gh-paced.
 #
 # Link it into a team's own tool directory under the name `gh`
@@ -10,11 +11,26 @@
 #   GH_PACED_ACCOUNT   required: the stored gh account to act as (set it in the team env file)
 #   GH_PACED_REAL_GH   the real gh; default /usr/bin/gh, then /usr/local/bin/gh (never PATH)
 #   GH_PACED           the gh-paced executable; default this checkout's release build (rs/target/release/gh-paced)
-#   GH_TEAM_HOST       GitHub host; default github.com
+#   GH_HOST            GitHub host
+#   GH_TEAM_HOST       GitHub host, the older spelling
+#
+# One host rule covers both host variables here and in the tools' resolver, because direct PATH
+# callers reach this wrapper without any resolver in between. Each nonempty value is normalized
+# the way gh-paced normalizes a host (lower case, no trailing dot, a default :443 dropped, any
+# other port kept), two different normalized hosts refuse rather than let either win silently,
+# one host wins, and neither variable means github.com. The account and both hosts are trimmed,
+# and the settled identity goes back into the environment so an extension calling back through
+# GH_PATH meets the same one.
+#
+# The marker on the second line declares the v1 wrapper contract the resolver checks for: read
+# the account and the host from the environment rather than hard-coding them, apply that host
+# rule, drop the ambient token variables, pin GH_PATH to itself, exec gh-paced, and don't
+# dispatch on argv[0] (the resolver executes the canonical target, so argv[0] says gh-team
+# however the link was named).
 #
 # Safety rules: it never looks up gh on PATH, so it cannot recurse into itself, and it refuses
-# `gh auth login|logout|refresh|switch`, which change stored credentials every shell and agent on
-# the machine shares. The wrapper itself reads no credential. It drops every ambient token
+# `gh auth login|logout|refresh|switch|setup-git`, which change stored credentials (or, for
+# setup-git, git's credential helper) every shell and agent on the machine shares. The wrapper itself reads no credential. It drops every ambient token
 # variable and names the account and host outright, and gh-paced then proves that login from gh's
 # local credential store before any non-local call, refusing when there isn't one. One proof in
 # one place is the point: an earlier wrapper selected a token here while a direct gh-paced call
@@ -23,12 +39,80 @@ set -euo pipefail
 
 say() { printf 'gh-team: %s\n' "$*" >&2; }
 
-account="${GH_PACED_ACCOUNT:-}"
+trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    printf '%s' "$value"
+}
+
+# The host in the form gh-paced compares (normalize_hostname in src/identity.rs, mirrored in
+# common/gh_resolve and the Rust wrkviz resolver): lower case, no trailing dot, an empty port is
+# no port, :443 and :0443 are the bare host, another port keeps its number, and a port too large
+# for gh-paced's parser stays exactly as spelled for gh-paced to refuse.
+normalize_host() {
+    local host name port digits
+    host="$(trim "$1")"
+    host="${host,,}"
+    host="${host%:}"
+    if [[ "$host" == *:* ]]; then
+        port="${host##*:}"
+        name="${host%:*}"
+        if [[ "$port" =~ ^[0-9]+$ ]]; then
+            name="${name%.}"
+            digits="$port"
+            while [[ "$digits" == 0?* ]]; do digits="${digits#0}"; done
+            if (( ${#digits} > 10 )) || { (( ${#digits} == 10 )) && [[ "$digits" > 4294967295 ]]; }; then
+                printf '%s:%s' "$name" "$port"
+                return
+            fi
+            if [[ "$digits" == 443 ]]; then
+                printf '%s' "$name"
+            else
+                printf '%s:%s' "$name" "$digits"
+            fi
+            return
+        fi
+    fi
+    printf '%s' "${host%.}"
+}
+
+# A normalized host as a refusal may show it. Only a hostname keeps its spelling, here and in
+# both resolvers, because GH_HOST=user:secret@tenant used to put the secret in the conflict
+# error and a port spelled with thousands of digits put the whole thing there too. The display
+# is all this judges: an invalid host nobody disagrees with still travels to gh-paced, which
+# owns the refusal itself.
+shown_host() {
+    local host="$1" name="$1" port=""
+    if [[ "$host" == *:* && "${host##*:}" =~ ^[0-9]+$ ]]; then
+        name="${host%:*}"; port="${host##*:}"
+    fi
+    if [[ -n "$port" ]] && { (( ${#port} > 5 )) || (( 10#$port < 1 || 10#$port > 65535 )); }; then
+        printf '<invalid host>'; return
+    fi
+    if (( ${#name} > 253 )) || [[ ! "$name" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$ ]]; then
+        printf '<invalid host>'; return
+    fi
+    printf '%s' "$host"
+}
+
+account="$(trim "${GH_PACED_ACCOUNT:-}")"
 if [[ -z "$account" ]]; then
     say "GH_PACED_ACCOUNT is not set; the team env file should name the account this team's gh acts as"
     exit 78
 fi
-host="${GH_TEAM_HOST:-github.com}"
+host=""
+for variable in GH_HOST GH_TEAM_HOST; do
+    value="$(trim "${!variable:-}")"
+    [[ -z "$value" ]] && continue
+    value="$(normalize_host "$value")"
+    if [[ -n "$host" && "$host" != "$value" ]]; then
+        say "GH_HOST and GH_TEAM_HOST name different GitHub hosts ($(shown_host "$host") and $(shown_host "$value")), so nothing here can say which one $account runs on; set them to the same host or unset one"
+        exit 78
+    fi
+    host="$value"
+done
+host="${host:-github.com}"
 
 self="$(readlink -f "${BASH_SOURCE[0]}")"
 real_gh="${GH_PACED_REAL_GH:-}"
@@ -51,7 +135,7 @@ fi
 
 if [[ "${1:-}" == "auth" ]]; then
     case "${2:-}" in
-        login | logout | refresh | switch)
+        login | logout | refresh | switch | setup-git)
             say "refusing shared-state command: gh auth $2"
             say "run $real_gh directly, and only when you mean to change the stored credentials"
             exit 64
@@ -69,5 +153,12 @@ fi
 # these again for a paced child and sets the configured account's stored
 # token, so this line is what keeps a local `auth token` honest too.
 unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+# Gh hands an extension GH_PATH as the way to call back, and supplies its
+# own absolute path when nobody sets it. Pinning it here forces that
+# callback back through this wrapper, where it'll re-prove the login and
+# count against the nesting depth, whatever the caller had ambient.
+export GH_PATH="$self"
+export GH_PACED_ACCOUNT="$account"
 export GH_HOST="$host"
+export GH_TEAM_HOST="$host"
 exec "$paced" --account "$account" --hostname "$host" --real-gh "$real_gh" -- "$@"

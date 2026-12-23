@@ -111,6 +111,8 @@ const LOCAL_FAMILIES: &[&str] = &[
     "formatting",
     "mintty",
     "reference",
+    "telemetry",
+    "licenses",
 ];
 
 /// Families whose second word is an argument, not a subcommand.
@@ -130,6 +132,8 @@ const NO_SUB_FAMILIES: &[&str] = &[
     "formatting",
     "mintty",
     "reference",
+    "telemetry",
+    "licenses",
 ];
 
 fn normalize_sub(sub: &str) -> &str {
@@ -187,6 +191,33 @@ fn is_known_family(family: &str) -> bool {
 
 fn is_flag(token: &str) -> bool {
     token.len() > 1 && token.starts_with('-')
+}
+
+/// A command word as anything shown or stored may carry it: the word
+/// itself when it has the shape of one (letters, digits, `-`, `_` and
+/// `.`, the last for an extension named like a domain), and
+/// `<command>` otherwise. An opaque word is whatever the caller
+/// spelled where a command belongs, and an alias name is whatever
+/// gh's configuration holds, so a word carrying `@`, `/`, `:` or `=`
+/// could be a credential in a URL rather than a command at all. The
+/// command field reaches the audit, the state file, a cooldown, the
+/// drainer's own command line and most refusal banners, which is why
+/// it's cleaned here at its source instead of at one of those sinks.
+pub(crate) fn shown_command_word(word: &str) -> &str {
+    let plausible = !word.is_empty()
+        && word.len() <= 64
+        && word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if plausible {
+        word
+    } else {
+        "<command>"
+    }
 }
 
 /// How a node of gh's command tree treats the word that follows it.
@@ -255,11 +286,15 @@ const fn topic(name: &'static str, aliases: &'static [&'static str]) -> Node {
 const LS: &[&str] = &["ls"];
 const NEW: &[&str] = &["new"];
 
-/// gh 2.97.0's built-in command tree, with cobra's own aliases (`ls`, `co`, `new`, `cs`, ...).
+/// gh 2.104.0's built-in command tree, with cobra's own aliases (`ls`, `co`, `new`, `cs`, ...).
 /// Taken from `gh help reference` and gh's hidden commands. A command that is missing here is
-/// treated as opaque (WRITE, every argument inspected and redacted), so an omission costs a
-/// token, never protection; but a group listed as a runnable command would let an alias beneath
-/// it pass as that command's argument, so every command with subcommands is a group.
+/// treated as opaque (WRITE, every argument inspected and redacted), which covers its pacing
+/// and not its identity: the wrapper can judge `$GH_REPO` and a `--repo` value on an opaque
+/// line, while the command's own positional or flag URL naming a same-family host would still
+/// reach gh with the configured token. An omission can therefore cost protection, which is
+/// what `issue artifact` did before it stood here, so this tree has to keep up with gh. A group
+/// listed as a runnable command would let an alias beneath it pass as that command's argument,
+/// so every command with subcommands is a group.
 const ROOT: &[Node] = &[
     group(
         "agent-task",
@@ -381,6 +416,18 @@ const ROOT: &[Node] = &[
         "issue",
         &[],
         &[
+            group(
+                "artifact",
+                &[],
+                &[
+                    leaf_a("create", NEW),
+                    leaf("delete"),
+                    leaf("download"),
+                    leaf("edit"),
+                    leaf_a("list", LS),
+                    leaf("view"),
+                ],
+            ),
             leaf("close"),
             leaf("comment"),
             leaf_a("create", NEW),
@@ -591,10 +638,14 @@ const ROOT: &[Node] = &[
             leaf("view"),
         ],
     ),
-    // Hidden runnable commands.
+    // Hidden runnable commands. Cobra adds the two completion commands
+    // after gh loads aliases; alias.rs keeps its doubt for an alias of
+    // either name before it consults this tree.
     leaf("credits"),
     leaf("version"),
     leaf("help"),
+    leaf("__complete"),
+    leaf("__completeNoDesc"),
     // Help topics.
     topic("accessibility", &["a11y"]),
     topic("actions", &[]),
@@ -603,6 +654,7 @@ const ROOT: &[Node] = &[
     topic("formatting", &[]),
     topic("mintty", &[]),
     topic("reference", &[]),
+    topic("telemetry", &[]),
 ];
 
 /// The command words at the front of a `gh` argument vector, found by walking [`ROOT`].
@@ -623,10 +675,128 @@ struct Lead {
     opaque_word: Option<String>,
     /// The walk ended on a command group without choosing a subcommand (gh prints help).
     bare_group: bool,
+    /// Every `-R`/`--repo` value standing before the command was complete,
+    /// where the walk had to skip the flag to find the command words.
+    repo_values: Vec<String>,
+    /// Why the lead can't run: a help or version value isn't a boolean
+    /// gh can parse, an empty token or `-` stands before the command was
+    /// complete (cobra skips both while it looks for the command), or a
+    /// bare `--version` stands below the root, where cobra may give it
+    /// the next word as a value. A caller value never stands here.
+    refusal: Option<String>,
+    /// What the last valid help flag in the lead said, read where the walk
+    /// itself found it, so a `--repo -h` value isn't mistaken for one.
+    help: Option<bool>,
+    /// Why an `auth git-credential` operation can't run, when its
+    /// arguments didn't read as one operation and nothing else.
+    credential_refusal: Option<String>,
+}
+
+/// A boolean flag cobra adds around the command words, in every spelling
+/// pflag accepts: `--help`, `--help=false`, `-h=0`, and the root's
+/// `--version[=true|false]` beside them. Returns the name and what pflag
+/// would read, where `None` is a value gh can't parse. A shorthand only
+/// counts with `-h`, and a value flag's `=` form never lands here.
+pub(crate) fn lead_bool(t: &str) -> Option<(&'static str, Option<bool>)> {
+    for (name, spellings) in [
+        ("help", &["--help", "-h"][..]),
+        ("version", &["--version"][..]),
+    ] {
+        for spelling in spellings {
+            if t == *spelling {
+                return Some((name, Some(true)));
+            }
+            if let Some(v) = t
+                .strip_prefix(spelling)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                return Some((name, crate::guard::parse_go_bool(v)));
+            }
+        }
+    }
+    None
+}
+
+/// The operation of `auth git-credential`, read the way pflag reads its
+/// arguments: valid help booleans and a real `--` may stand around it, and
+/// the first positional is the operation. Accepting only an immediate
+/// non-flag word made `auth git-credential -- get` an ordinary WRITE, so
+/// git's request on stdin never got judged at all. An unknown flag, an
+/// unparsable help value, a missing or unknown operation, and any extra
+/// positional refuse instead, without naming a value nobody modelled.
+/// Returns a known operation, where the arguments after it begin in
+/// `rest`, the refusal when there is one, and what its last valid help
+/// flag said, since that flag stands inside the lead's rest and a later
+/// false there must cancel an earlier true.
+fn credential_operation(rest: &[String]) -> (Option<String>, usize, Option<String>, Option<bool>) {
+    let mut positionals: Vec<(usize, &str)> = Vec::new();
+    let mut refusal: Option<String> = None;
+    let mut flags_end = false;
+    let mut help = None;
+    for (n, t) in rest.iter().enumerate() {
+        let t = t.as_str();
+        if !flags_end && t == "--" {
+            flags_end = true;
+            continue;
+        }
+        if !flags_end && is_flag(t) {
+            match lead_bool(t) {
+                Some(("help", Some(on))) => help = Some(on),
+                Some(("help", None)) => {
+                    refusal.get_or_insert(
+                        "`gh auth git-credential`: --help takes true or false, so gh-paced \
+                         can't tell which operation it would run"
+                            .to_string(),
+                    );
+                }
+                _ => {
+                    refusal.get_or_insert(format!(
+                        "`gh auth git-credential`: {} isn't a flag gh-paced knows for this \
+                         command, so it can't tell which operation it would run",
+                        flag_name(t)
+                    ));
+                }
+            }
+            continue;
+        }
+        positionals.push((n, t));
+    }
+    if positionals.len() > 1 {
+        refusal.get_or_insert(
+            "`gh auth git-credential` takes one operation and no other arguments, so \
+             gh-paced won't guess which word git meant"
+                .to_string(),
+        );
+    }
+    let Some((at, op)) = positionals.first().copied() else {
+        refusal.get_or_insert(
+            "`gh auth git-credential` needs an operation (get, store or erase)".to_string(),
+        );
+        return (None, 0, refusal, help);
+    };
+    if matches!(op, "get" | "store" | "erase") {
+        (Some(op.to_string()), at + 1, refusal, help)
+    } else {
+        refusal.get_or_insert(
+            "`gh auth git-credential` names an operation gh-paced doesn't know; it only \
+             answers get, store and erase"
+                .to_string(),
+        );
+        (None, at + 1, refusal, help)
+    }
 }
 
 /// Walk gh's command tree the way cobra's `Find` does, skipping the flags gh-paced knows can
 /// appear before the command words (`-R/--repo VALUE`, `--help`, `-h`, `--version`).
+///
+/// Cobra strips a flag carrying `=` without looking at its value, so
+/// `--help=false auth setup-git` finds `auth setup-git` exactly as the
+/// bare line does, and `-h=false`, `--help=0` and `pr --help=false view`
+/// behave the same. Matching only the exact tokens made every one of
+/// those lines opaque: nothing was judged, and the setup-git, the
+/// identity `config get` and the same-family clone all reached gh with
+/// the proved credential. The alias walk already stripped them this way;
+/// this one now agrees with it.
 fn lead(args: &[String]) -> Lead {
     let mut words: Vec<String> = Vec::new();
     let mut children: &[Node] = ROOT;
@@ -636,24 +806,109 @@ fn lead(args: &[String]) -> Lead {
     let mut unknown_flag = None;
     let mut opaque = false;
     let mut opaque_word = None;
+    let mut repo_values = Vec::new();
+    let mut refusal = None;
+    let mut help = None;
+    let mut credential_refusal = None;
     while i < args.len() {
         let t = args[i].as_str();
+        // Every iteration runs before the command is complete, because
+        // a leaf and a passthrough both break at once. Cobra's
+        // stripFlags skips the empty token and anything starting with
+        // `-`, and treats `--version` as a boolean only at the root
+        // (see alias::first_words), so reading any of these as a
+        // command word, or skipping `--version` below the root, walks
+        // to a different command than gh would run:
+        // `pr "" view <tenant>` and `skill --version list install ...`
+        // both ran unjudged that way. Refusing is the bargain the
+        // unknown-flag refusal already makes. Nothing after a leaf
+        // reaches this loop, so `--body -`, `gist create -` and a
+        // search for `""` keep working, and a `-` the walk took as a
+        // `--repo` value was consumed below before it could stand here.
+        if t.is_empty() || t == "-" {
+            refusal.get_or_insert(
+                "an empty argument or `-` stands before the command was complete, and \
+                 cobra skips it while it looks for the command, so gh-paced can't tell \
+                 which command gh would run or judge its targets; put it after the \
+                 command, where gh-paced reads it as an argument"
+                    .to_string(),
+            );
+            break;
+        }
+        if t == "--version" && !words.is_empty() {
+            refusal.get_or_insert(
+                "a bare `--version` stands below the root, where cobra doesn't know it \
+                 as a boolean and may give it the next word as a value, so gh-paced \
+                 can't tell which command gh would run; put `--version` after the \
+                 command, or run `gh --version` on its own"
+                    .to_string(),
+            );
+            break;
+        }
         if is_flag(t) {
             if t == "-R" || t == "--repo" {
+                if let Some(v) = args.get(i + 1) {
+                    repo_values.push(v.clone());
+                }
                 i += 2;
                 continue;
             }
-            if t.starts_with("--repo=") || (t.starts_with("-R") && t.len() > 2) {
+            if let Some(v) = t.strip_prefix("--repo=") {
+                repo_values.push(v.to_string());
                 i += 1;
                 continue;
             }
-            if matches!(t, "--help" | "-h" | "--version") {
+            if t.starts_with("-R") && t.len() > 2 {
+                let v = &t[2..];
+                repo_values.push(v.strip_prefix('=').unwrap_or(v).to_string());
                 i += 1;
                 continue;
             }
-            if kind != NodeKind::RunnableGroup {
-                // Before the command is complete, an unknown flag may take the next word as its
-                // value, so what follows cannot be read as command words.
+            if let Some((name, value)) = lead_bool(t) {
+                match value {
+                    Some(on) => {
+                        if name == "help" {
+                            help = Some(on);
+                        }
+                    }
+                    None => {
+                        // Cobra strips the token while it looks for the
+                        // command, and pflag then rejects the value. The
+                        // value may be a secret somebody spelled there,
+                        // so only the flag's name stands in the refusal.
+                        refusal.get_or_insert(format!(
+                            "--{name} takes true or false, so gh-paced can't tell what \
+                             gh would run; spell it --{name}, --{name}=true or \
+                             --{name}=false"
+                        ));
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            // Before the command is complete, an unknown flag may take
+            // the next word as its value, so what follows cannot be
+            // read as command words. A runnable group needs one more
+            // question first, because the flag may belong to the group
+            // itself (`codespace ports -c name`): cobra's own model
+            // says which word it could take next, and only a reading
+            // that names a child (`ports --bogus=x forward`, where
+            // cobra strips the `=` flag and finds `forward`) makes the
+            // line one this walk didn't find. `-c`/`--codespace` take
+            // a value here, so a codespace actually named `forward`
+            // isn't a false refusal, and `--` ends cobra's search, so
+            // `ports -- forward` still runs as `ports`.
+            let descends = kind != NodeKind::RunnableGroup
+                || crate::alias::first_words(&args[i..], false, &["-c", "--codespace"])
+                    .into_iter()
+                    .flatten()
+                    .any(|at| {
+                        let w = args[i + at].as_str();
+                        children
+                            .iter()
+                            .any(|n| n.name == w || n.aliases.contains(&w))
+                    });
+            if descends {
                 unknown_flag = Some(t.to_string());
                 opaque = true;
             }
@@ -675,10 +930,15 @@ fn lead(args: &[String]) -> Lead {
                     }
                     NodeKind::Leaf => {
                         if words == ["auth", "git-credential"] {
-                            if let Some(op) = args.get(i).filter(|w| !is_flag(w)) {
-                                words.push(op.clone());
-                                i += 1;
+                            let (op, after, why, said) = credential_operation(&args[i..]);
+                            credential_refusal = why;
+                            if said.is_some() {
+                                help = said;
                             }
+                            if let Some(op) = op {
+                                words.push(op);
+                            }
+                            i += after;
                         }
                         break;
                     }
@@ -702,7 +962,16 @@ fn lead(args: &[String]) -> Lead {
         unknown_flag,
         opaque,
         opaque_word,
+        repo_values,
+        refusal,
+        help,
+        credential_refusal,
     }
+}
+
+/// Every `--repo` value standing before the command was complete.
+pub(crate) fn lead_repo_values(args: &[String]) -> Vec<String> {
+    lead(args).repo_values
 }
 
 /// The built-in command named `word` beneath the built-in command path `path` (canonical names,
@@ -721,12 +990,85 @@ pub fn builtin_child(path: &[&str], word: &str) -> Option<(&'static str, bool)> 
         .map(|n| (n.name, matches!(n.kind, NodeKind::Group | NodeKind::Topic)))
 }
 
-/// `--help` as the first flag, or `-h` as the last token, after nothing but bare words.
-fn is_help_request(args: &[String]) -> bool {
-    match args.iter().position(|t| is_flag(t)) {
-        Some(idx) => args[idx] == "--help" || (args[idx] == "-h" && idx + 1 == args.len()),
+/// Help turned on in the lead, or as the first flag after nothing but
+/// bare words, with nothing later turning it off.
+///
+/// Pflag's last occurrence wins. In the lead the walk knows exactly
+/// which tokens were help flags, because it skipped every `--repo`
+/// value itself, so the last of them decides there:
+/// `--help=false --help=true auth switch` prints help, while
+/// `--help --help=false auth setup-git` runs the command. Past the
+/// command help turned off may still stand anywhere flags stand, so
+/// any such token that isn't plainly on cancels the reading: one
+/// standing where a body belongs only costs the caller a charged
+/// call gh then answers with help, while the other reading would let a
+/// refused command run local and unjudged. Help turned on only in the
+/// rest (`auth status --active --help`) still doesn't count, for the
+/// same reason. Turning it on through the shorthand is narrower,
+/// because `-h` is also a hostname on a leaf: a bare `-h` counts only
+/// as the last token, and `-h=true` only before the command was
+/// complete. Turning it off can't be that narrow. On a command where
+/// `-h` is cobra's help rather than a value, `--help=true auth switch
+/// -h=false` runs the switch, and reading only `--help=` in the rest
+/// called that local and judged nothing. So `-h=` with anything but a
+/// true literal cancels too, bundled behind other letters or not, and
+/// a hostname spelled `-h=false` merely pays for a paced call.
+fn cancels_help(t: &str) -> bool {
+    if let Some(v) = t.strip_prefix("--help=") {
+        return crate::guard::parse_go_bool(v) != Some(true);
+    }
+    let Some(short) = t.strip_prefix('-') else {
+        return false;
+    };
+    if short.starts_with('-') {
+        return false;
+    }
+    // Pflag reads a shorthand group letter by letter and gives what
+    // follows `=` to the last of them, so `-ah=0` is a help value
+    // exactly as `-h=0` is. An earlier value letter would take the
+    // rest instead (`-Rh=false` is a repository), but the walk can't
+    // tell those apart here and cancelling is the safe reading.
+    match short.split_once('=') {
+        Some((letters, v)) => {
+            letters.ends_with('h')
+                && letters.chars().all(|c| c.is_ascii_alphanumeric())
+                && crate::guard::parse_go_bool(v) != Some(true)
+        }
         None => false,
     }
+}
+
+fn is_help_request(args: &[String], lead: &Lead) -> bool {
+    let lead_rest = lead.rest;
+    match lead.help {
+        Some(true) => {
+            return !args[lead_rest.min(args.len())..]
+                .iter()
+                .any(|t| cancels_help(t));
+        }
+        Some(false) => return false,
+        None => {}
+    }
+    let Some(idx) = args.iter().position(|t| is_flag(t)) else {
+        return false;
+    };
+    let first = args[idx].as_str();
+    let on = first == "--help"
+        || first
+            .strip_prefix("--help=")
+            .is_some_and(|v| crate::guard::parse_go_bool(v) == Some(true))
+        || (first == "-h" && idx + 1 == args.len())
+        || (idx < lead_rest
+            && first
+                .strip_prefix("-h=")
+                .is_some_and(|v| crate::guard::parse_go_bool(v) == Some(true)));
+    // The same cancellation as the lead branch, wherever the token
+    // stands: `config get oauth_token --help -h=false` had the same
+    // gap, with the help merely spelled after the command words.
+    on && !args
+        .iter()
+        .enumerate()
+        .any(|(n, t)| n != idx && cancels_help(t))
 }
 
 /// Every value of a flag given as `-X v`, `-Xv`, `-X=v`, `--long v` or `--long=v`, in order,
@@ -816,61 +1158,339 @@ fn short_group_value(group: &str, target: char) -> GroupValue<'_> {
     GroupValue::Absent
 }
 
-/// Whether `auth token` certainly stays in the credential store.
+/// One flag of a command whose flags gh-paced knows outright.
+struct FlagSpec {
+    long: &'static str,
+    short: Option<char>,
+    value: bool,
+}
+
+const fn value_flag(long: &'static str, short: Option<char>) -> FlagSpec {
+    FlagSpec {
+        long,
+        short,
+        value: true,
+    }
+}
+const fn bool_flag(long: &'static str, short: Option<char>) -> FlagSpec {
+    FlagSpec {
+        long,
+        short,
+        value: false,
+    }
+}
+
+/// `gh auth status`, from its own help. There's no `--user`: gh tests each
+/// known account on a host unless `--active` stands, which is why the
+/// wrapper has to read this line exactly rather than scan it.
+const AUTH_STATUS_FLAGS: &[FlagSpec] = &[
+    bool_flag("active", Some('a')),
+    value_flag("hostname", Some('h')),
+    value_flag("jq", None),
+    value_flag("json", None),
+    bool_flag("no-refresh", None),
+    bool_flag("show-token", Some('t')),
+    value_flag("template", None),
+    bool_flag("help", None),
+];
+const AUTH_TOKEN_FLAGS: &[FlagSpec] = &[
+    value_flag("hostname", Some('h')),
+    bool_flag("no-refresh", None),
+    value_flag("user", Some('u')),
+    bool_flag("help", None),
+];
+/// `config get` and `config set` take the same flags.
+const CONFIG_FLAGS: &[FlagSpec] = &[value_flag("host", Some('h')), bool_flag("help", None)];
+
+/// One value occurrence: the flag, its value, where it stands in the
+/// parsed slice as `(start, end)` with `end` exclusive (the flag token
+/// alone, or the flag and the separate value after it), and the token
+/// that has to stay behind when the occurrence comes out. A bundled
+/// boolean prefix is the reason for that last part: `-ah=` sets
+/// `--active` and an empty hostname in one token, so draining the
+/// token whole would drop a boolean somebody counted on, while
+/// replacing it with `-a` preserves the line exactly. The booleans
+/// before a value letter are always bare trues, since a boolean
+/// followed by `=` ends the group.
+#[derive(Debug)]
+struct ValueOccurrence {
+    long: &'static str,
+    value: String,
+    start: usize,
+    end: usize,
+    keep: Option<String>,
+}
+
+/// A command line read the way pflag reads it: every value and boolean
+/// occurrence in order, the positionals, and where flags end.
+#[derive(Debug, Default)]
+pub(crate) struct ParsedFlags {
+    values: Vec<ValueOccurrence>,
+    bools: Vec<(&'static str, bool)>,
+    pub(crate) positionals: Vec<String>,
+    /// Index in the parsed slice of a real `--`, or its length. Pins go
+    /// here, where flags still stand.
+    pub(crate) flags_end: usize,
+}
+
+impl ParsedFlags {
+    pub(crate) fn values_of(&self, long: &str) -> Vec<&str> {
+        self.values
+            .iter()
+            .filter(|o| o.long == long)
+            .map(|o| o.value.as_str())
+            .collect()
+    }
+    /// Every occurrence of `long`, in order, as `(start, end, value,
+    /// keep)`: indices into the parsed slice with `end` exclusive, and
+    /// the bundled-boolean token that replaces the first of them when
+    /// a caller removes the occurrence (the rest of the span is then
+    /// drained). The spans come from the exact parser, so text that
+    /// merely looks like the flag (`--template --hostname=`) has no
+    /// span here and stays text.
+    pub(crate) fn value_spans(&self, long: &str) -> Vec<(usize, usize, String, Option<String>)> {
+        self.values
+            .iter()
+            .filter(|o| o.long == long)
+            .map(|o| (o.start, o.end, o.value.clone(), o.keep.clone()))
+            .collect()
+    }
+    /// A boolean as pflag leaves it: the last occurrence wins.
+    pub(crate) fn bool_of(&self, long: &str) -> Option<bool> {
+        self.bools
+            .iter()
+            .rev()
+            .find(|(n, _)| *n == long)
+            .map(|(_, v)| *v)
+    }
+}
+
+/// Read `rest` with pflag semantics for a command whose flags are all known.
 ///
-/// gh refreshes an expired or near-expiry token over the network unless
-/// `--no-refresh` is on, so the bare command isn't local however local it
-/// looks. This scan knows the command's two value flags, because
-/// `--user --no-refresh` makes the second word a login name rather than the
-/// flag, and it follows pflag's last-wins rule for the boolean itself. An
-/// unrecognised argument leaves the answer no: gh will reject it, and
-/// charging a WRITE for a line that never reaches GitHub costs nothing real.
-fn auth_token_is_local(rest: &[String]) -> bool {
-    let mut no_refresh = false;
+/// This is the opposite bargain to [`flag_values`]. That scan is a superset,
+/// which is safe where a caller refuses on candidates and unsafe where a
+/// caller decides something is absent: `--template --hostname=github.com`
+/// gives the scan a hostname pflag gave to `--template`, so an emptiness
+/// test built on it skips a pin gh then doesn't see. Here a value flag takes
+/// the next word whatever it looks like, `--` ends the flags only when no
+/// flag took it, an unrecognised flag or a value gh can't read as a boolean
+/// is an error rather than a guess, and shorthand groups work as pflag's do.
+fn parse_flags(rest: &[String], specs: &[FlagSpec]) -> Result<ParsedFlags, String> {
+    let mut out = ParsedFlags {
+        flags_end: rest.len(),
+        ..ParsedFlags::default()
+    };
     let mut i = 0;
     while i < rest.len() {
         let t = rest[i].as_str();
         i += 1;
         if t == "--" {
+            out.flags_end = i - 1;
+            out.positionals.extend(rest[i..].iter().cloned());
             break;
         }
         if let Some(long) = t.strip_prefix("--") {
             let (name, inline) = match long.split_once('=') {
-                Some((n, v)) => (n, Some(v)),
+                Some((n, v)) => (n, Some(v.to_string())),
                 None => (long, None),
             };
-            match name {
-                "hostname" | "user" => {
-                    if inline.is_none() {
+            let Some(spec) = specs.iter().find(|s| s.long == name) else {
+                return Err(format!(
+                    "--{} isn't a flag gh-paced knows for this command",
+                    crate::guard::shown_flag(name)
+                ));
+            };
+            if spec.value {
+                let start = i - 1;
+                let value = match inline {
+                    Some(v) => v,
+                    None => {
+                        let v = rest
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| format!("--{name} needs a value"))?;
                         i += 1;
+                        v
                     }
-                }
-                "no-refresh" => {
-                    no_refresh =
-                        inline.is_none_or(|v| crate::guard::parse_go_bool(v) != Some(false));
-                }
-                "help" => {}
-                _ => return false,
+                };
+                out.values.push(ValueOccurrence {
+                    long: spec.long,
+                    value,
+                    start,
+                    end: i,
+                    keep: None,
+                });
+            } else {
+                let on = match &inline {
+                    None => true,
+                    Some(v) => crate::guard::parse_go_bool(v)
+                        .ok_or_else(|| format!("--{name} takes true or false"))?,
+                };
+                out.bools.push((spec.long, on));
             }
             continue;
         }
         if is_flag(t) {
-            // -h and -u take a value, attached or as the next word. Anything
-            // else here is a flag this scan doesn't know.
-            let mut chars = t[1..].chars();
-            match chars.next() {
-                Some('h' | 'u') => {
-                    if chars.as_str().is_empty() {
+            let chars: Vec<char> = t[1..].chars().collect();
+            let mut j = 0;
+            while j < chars.len() {
+                let c = chars[j];
+                let Some(spec) = specs.iter().find(|s| s.short == Some(c)) else {
+                    return Err(format!("-{c} isn't a flag gh-paced knows for this command"));
+                };
+                let attached: String = chars[j + 1..].iter().collect();
+                if spec.value {
+                    let start = i - 1;
+                    let value = if attached.is_empty() {
+                        let v = rest
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| format!("--{} needs a value", spec.long))?;
                         i += 1;
-                    }
+                        v
+                    } else {
+                        attached.strip_prefix('=').unwrap_or(&attached).to_string()
+                    };
+                    out.values.push(ValueOccurrence {
+                        long: spec.long,
+                        value,
+                        start,
+                        end: i,
+                        keep: (j > 0)
+                            .then(|| format!("-{}", chars[..j].iter().collect::<String>())),
+                    });
+                    break;
                 }
-                _ => return false,
+                if let Some(v) = attached.strip_prefix('=') {
+                    let on = crate::guard::parse_go_bool(v)
+                        .ok_or_else(|| format!("--{} takes true or false", spec.long))?;
+                    out.bools.push((spec.long, on));
+                    break;
+                }
+                out.bools.push((spec.long, true));
+                j += 1;
             }
             continue;
         }
-        return false;
+        out.positionals.push(t.to_string());
     }
-    no_refresh
+    Ok(out)
+}
+
+/// `auth status` or `auth token` read exactly, beside where its arguments
+/// begin in `args`. The classification can't supply that index, because a
+/// local token read reports the end of the line.
+pub(crate) fn parse_auth(args: &[String], sub: &str) -> Result<(usize, ParsedFlags), String> {
+    let rest = lead(args).rest.min(args.len());
+    let specs = if sub == "status" {
+        AUTH_STATUS_FLAGS
+    } else {
+        AUTH_TOKEN_FLAGS
+    };
+    let parsed = parse_flags(&args[rest..], specs)?;
+    if !parsed.positionals.is_empty() {
+        // The word itself stays out: a refusal is audited, and an argument
+        // nobody modelled may be a credential.
+        return Err(format!(
+            "`gh auth {sub}` takes no arguments, only its flags"
+        ));
+    }
+    Ok((rest, parsed))
+}
+
+/// Where the arguments after the command words begin, local calls included.
+pub(crate) fn command_rest(args: &[String]) -> usize {
+    lead(args).rest.min(args.len())
+}
+
+/// Whether `auth token` certainly stays in the credential store.
+///
+/// gh refreshes an expired or near-expiry token over the network unless
+/// `--no-refresh` is on, so the bare command isn't local however local it
+/// looks. The exact parser answers it, because `--user --no-refresh` makes
+/// the second word a login name rather than the flag, and it follows pflag's
+/// last-wins rule for the boolean itself. An unrecognised argument leaves
+/// the answer no: the wrapper refuses it by name a moment later.
+fn auth_token_is_local(rest: &[String]) -> bool {
+    parse_flags(rest, AUTH_TOKEN_FLAGS)
+        .is_ok_and(|p| p.positionals.is_empty() && p.bool_of("no-refresh") == Some(true))
+}
+/// Why a `config get` or `config set` can't run through the pacer, when it
+/// reaches shared identity state.
+///
+/// Both are local and mostly harmless, but checked against copies of a fake
+/// store, gh reads and writes whatever key it's given. A per-host `user`
+/// moves the active login on a write, `oauth_token` overwrites the stored
+/// token, `users` replaces a host's whole login table with a string, and
+/// `api_host` sends authenticated requests for that host somewhere else.
+/// The reading half matters as much: `config get oauth_token --host ...`
+/// prints whichever login happens to be active, not the configured one,
+/// and `refresh_token` answers the same way, while `config list` shows
+/// neither. Only `git_protocol` is a per-host setting a wrapper should
+/// touch, so every other per-host key refuses in either direction rather
+/// than trusting a list to stay complete. Without `--host`, the identity
+/// keys and `http_unix_socket` (which routes the HTTP connection itself)
+/// refuse the same way. An agent with a shell can edit hosts.yml directly,
+/// so this isn't a sandbox; it keeps the paced route from printing the
+/// active login's token, or from undoing the identity it just proved.
+fn config_identity_refusal(rest: &[String], verb: &str) -> Option<String> {
+    let parsed = match parse_flags(rest, CONFIG_FLAGS) {
+        Ok(p) => p,
+        Err(why) => {
+            return Some(format!(
+                "`gh config {verb}`: {why}, so gh-paced can't tell which key it would {}",
+                if verb == "get" { "read" } else { "write" }
+            ))
+        }
+    };
+    let key = parsed.positionals.first().map(String::as_str)?;
+    // An empty host is absent, as an empty $GH_REPO already was.
+    let per_host = parsed
+        .values_of("host")
+        .iter()
+        .any(|h| !h.trim().is_empty());
+    let identity_key = matches!(
+        key,
+        "user" | "users" | "oauth_token" | "refresh_token" | "api_host" | "http_unix_socket"
+    );
+    if (per_host && key != "git_protocol") || identity_key {
+        // A refusal is audited, so only a key gh actually has is named;
+        // anything else the caller spelled there may itself be a secret.
+        let key = if identity_key
+            || matches!(
+                key,
+                "git_protocol"
+                    | "editor"
+                    | "browser"
+                    | "pager"
+                    | "aliases"
+                    | "color_labels"
+                    | "accessible_colors"
+                    | "accessible_prompter"
+                    | "spinner"
+            ) {
+            key
+        } else {
+            "<key>"
+        };
+        return Some(if verb == "get" {
+            format!(
+                "`gh config get {key}` reads shared identity state, and a token key prints \
+                 whichever login happens to be active rather than the configured one; run \
+                 the real gh directly, and only when you mean to maintain that login. A \
+                 paced call selects its configured account outright, so the active account \
+                 never answers for it"
+            )
+        } else {
+            format!(
+                "`gh config set {key}` writes shared identity state every shell and agent on \
+                 this machine uses; run the real gh directly, and only when you mean to \
+                 maintain that login. A paced call selects its configured account outright \
+                 and never needs the store moved under it"
+            )
+        });
+    }
+    None
 }
 
 /// Whether a boolean long flag (`--watch`, `--watch=false`) may be on, as gh would read it: the
@@ -967,10 +1587,83 @@ fn local(family: &str, sub: Option<String>, command: String, reason: &str) -> Cl
     }
 }
 
+/// Refuse a flag no table knows, on a command gh-paced models.
+///
+/// A bare unknown flag may take the next word as its value, so nothing
+/// after it has a settled alignment: in `pr view --newflag --json
+/// <tenant URL>` a future value-taking flag would consume `--json`
+/// and leave the URL as the positional, while this parser lets the
+/// known flag consume the URL instead. Judging the positionals one
+/// reading produced doesn't cover the others, and an inline
+/// `--newflag=tenant.ghe.com` names a host alone, which neither the
+/// URL nor the repository reading catches. Every exact parser in the
+/// tree already made this bargain, and the cost is close to zero
+/// today, since the tables answer by name across all modelled
+/// commands: a name they don't know is one gh itself would reject, and
+/// a flag gh adds later stays unusable until the tables name it.
+///
+/// It lives here rather than in the wrapper's target check so a local
+/// call, a paced one and `classify --json` all answer the same way,
+/// and a local verdict moves to WRITE beside the refusal, because
+/// the wrapper runs a local call before it looks at one. What it
+/// doesn't touch: an opaque line (its arguments belong to another
+/// program), `gh api` (its exact parser reports an unparsed call and
+/// the wrapper refuses it there, fields and all), a line that
+/// already refuses, and anything after a real `--`, where ssh flags,
+/// git clone flags and a search query are arguments rather than
+/// flags. `auth status`/`token` and `config` go through their exact
+/// parsers instead of the guard's tables, which don't name `--host`
+/// or `--active` at all; the exact reading is also the stronger one,
+/// since it knows `-a` is a boolean there and won't let it swallow
+/// the unknown flag after it as a value.
+fn refuse_unknown_flag(args: &[String], lead: &Lead, c: &mut Classification) {
+    if c.opaque || c.refusal.is_some() || c.family == "api" {
+        return;
+    }
+    let words: Vec<&str> = lead.words.iter().map(String::as_str).collect();
+    let rest = &args[lead.rest.min(args.len())..];
+    let refusal = match words.as_slice() {
+        ["auth", "git-credential", ..] => None,
+        ["auth", "status"] | ["auth", "token"] | ["config", _] => {
+            let specs = match words.as_slice() {
+                ["auth", "status"] => AUTH_STATUS_FLAGS,
+                ["auth", "token"] => AUTH_TOKEN_FLAGS,
+                _ => CONFIG_FLAGS,
+            };
+            parse_flags(rest, specs).err().map(|why| {
+                format!(
+                    "`gh {}`: {why}, so gh-paced can't tell what gh would run or judge \
+                     its targets; spell the call with the flags gh documents for it, and \
+                     if gh has added one since, gh-paced's tables need updating before \
+                     it can run paced",
+                    words.join(" ")
+                )
+            })
+        }
+        _ => crate::guard::target_args(c, rest).unknown_flag.map(|flag| {
+            format!(
+                "{flag} isn't a flag gh-paced knows, and it may take the next word \
+                     as its value, so nothing after it can be read or judged reliably; \
+                     if gh has added it since gh-paced's tables were written, those \
+                     tables need updating before the flag can run paced. Only the \
+                     flag's name stands here, never its value"
+            )
+        }),
+    };
+    if let Some(why) = refusal {
+        c.refusal = Some(why);
+        if c.class == Class::Local {
+            c.class = Class::Write;
+            c.cost = 1;
+        }
+    }
+}
+
 /// Classify a `gh` argument vector (without the `gh` program name).
 pub fn classify(args: &[String], cfg: &Config) -> Classification {
     let lead = lead(args);
     let mut c = classify_inner(args, &lead, cfg);
+    refuse_unknown_flag(args, &lead, &mut c);
     // For an alias or extension, everything after its name is its own argument list, which may
     // carry body text, so none of it is treated as a command word.
     c.rest_start = if c.class == Class::Local {
@@ -985,7 +1678,13 @@ pub fn classify(args: &[String], cfg: &Config) -> Classification {
 /// [`Lead::opaque`]): WRITE, with every later argument opaque.
 fn opaque_command(lead: &Lead) -> Classification {
     let path = lead.words.join(" ");
-    let mut c = match (&lead.opaque_word, lead.words.first()) {
+    // Only the shown form leaves this function, in the family, the
+    // subcommand, the command and the reason alike.
+    let shown = lead
+        .opaque_word
+        .as_deref()
+        .map(|w| shown_command_word(w).to_string());
+    let mut c = match (&shown, lead.words.first()) {
         (Some(word), None) => fail_safe(
             word,
             None,
@@ -994,7 +1693,7 @@ fn opaque_command(lead: &Lead) -> Classification {
         ),
         (Some(word), Some(family)) => {
             let mut sub: Vec<&str> = lead.words[1..].iter().map(String::as_str).collect();
-            sub.push(word);
+            sub.push(word.as_str());
             fail_safe(
                 family,
                 Some(sub.join(" ")),
@@ -1030,6 +1729,22 @@ fn opaque_command(lead: &Lead) -> Classification {
         ),
     };
     c.opaque = true;
+    if let Some(flag) = &lead.unknown_flag {
+        // Cobra strips `--flag=value` and longer shorthands while it
+        // looks for the command, so `--user=other auth switch`,
+        // `-uother auth switch` and `pr --json=title view <url>` all
+        // reach a modelled command this walk never found. Merely
+        // skipping the flag wouldn't help either, because the exact
+        // parsers only see what stands after the command. Only the
+        // flag's name stands here; its value may be a credential.
+        c.refusal = Some(format!(
+            "{} stands before the command was complete, and cobra strips a flag like \
+             it while it looks for the command, so gh-paced can't tell which command \
+             gh would run or judge its targets; put flags after the command, where \
+             gh-paced reads them",
+            flag_name(flag)
+        ));
+    }
     c
 }
 
@@ -1037,13 +1752,30 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
     if args.is_empty() {
         return local("", None, "gh".into(), "bare gh prints help");
     }
-    if args.len() == 1 && (args[0] == "--version" || args[0] == "version") {
+    if args.len() == 1
+        && (args[0] == "version" || matches!(lead_bool(&args[0]), Some(("version", Some(true)))))
+    {
         return local(
             "version",
             None,
             "version".into(),
             "prints the local version",
         );
+    }
+    if let Some(refusal) = &lead.refusal {
+        let mut c = fail_safe(
+            lead.words.first().map_or("", String::as_str),
+            lead.words.get(1).cloned(),
+            if lead.words.is_empty() {
+                "gh".into()
+            } else {
+                lead.words.join(" ")
+            },
+            "a command walk gh-paced can't read the way cobra reads it",
+        );
+        c.refusal = Some(refusal.clone());
+        c.opaque = lead.opaque;
+        return c;
     }
     // Checked before help and before the local families: `gh issue publish --help`,
     // `gh config publish` and `gh --help publish` run a user alias named `publish`, which receives
@@ -1053,7 +1785,29 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
         return opaque_command(lead);
     }
     let words = &lead.words;
-    if is_help_request(args) {
+    if let Some(family @ ("__complete" | "__completeNoDesc")) = words.first().map(String::as_str) {
+        // Cobra's dynamic completion hands the embedded words to gh's
+        // own completion callbacks, and nobody has modelled which of
+        // those call the API or what targets they accept. Making it
+        // local would be a guess, and pacing it as an opaque WRITE
+        // would judge nothing it carries, so it refuses outright,
+        // help spellings included.
+        let mut c = fail_safe(
+            family,
+            None,
+            family.to_string(),
+            "cobra's dynamic completion, whose callbacks may call the API",
+        );
+        c.refusal = Some(format!(
+            "`gh {family}` runs gh's dynamic completion callbacks on the words embedded \
+             in it, and gh-paced hasn't modelled which of those call the API or which \
+             hosts they accept, so it won't hand them the configured credential; run \
+             the real gh directly for shell completion, or spell the finished command \
+             here"
+        ));
+        return c;
+    }
+    if is_help_request(args, lead) {
         // The whole command path is one of gh's own commands, which print help for `--help`.
         return local(
             words.first().map_or("", String::as_str),
@@ -1064,6 +1818,15 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
     }
     let rest = &args[lead.rest..];
     let Some(family) = words.first().map(String::as_str) else {
+        // Root-only help and version spellings name no command, so gh
+        // prints help or its version and contacts nobody. `--help=false`
+        // and `--version=false` alone used to pace as a WRITE.
+        if args
+            .iter()
+            .all(|t| matches!(lead_bool(t), Some((_, Some(_)))))
+        {
+            return local("", None, "gh".into(), "no command; gh prints help");
+        }
         return fail_safe("", None, "gh".into(), "no command");
     };
     if lead.bare_group {
@@ -1073,6 +1836,20 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
             words.join(" "),
             "a command group without a subcommand prints help",
         );
+    }
+    if family == "config" {
+        if let Some(verb @ ("get" | "set")) = words.get(1).map(String::as_str) {
+            if let Some(refusal) = config_identity_refusal(rest, verb) {
+                let mut c = fail_safe(
+                    family,
+                    Some(verb.to_string()),
+                    format!("config {verb}"),
+                    "config command that reaches shared identity state",
+                );
+                c.refusal = Some(refusal);
+                return c;
+            }
+        }
     }
     if LOCAL_FAMILIES.contains(&family) {
         return local(
@@ -1169,29 +1946,67 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
                 "gh refreshes an expired or near-expiry token over the network unless \
                  --no-refresh is on",
             ),
-            "setup-git" => local(family, sub_owned, command, "local credential store only"),
-            "git-credential" => match words.get(2).map(String::as_str) {
-                Some("get") => paced(
-                    Class::GitCredential,
-                    1,
+            "setup-git" => {
+                // Not a store read. Against a fake home it cleared git's
+                // credential helper for the host and wrote the real gh in
+                // by absolute path, for every authenticated host when none
+                // is named, so git fetch and push would then take the
+                // active login unpaced — the exact route the guide sends
+                // through this wrapper. Gh's own documentation suggests
+                // the command, which is what makes it likely rather than
+                // exotic.
+                let mut c = fail_safe(
                     family,
                     sub_owned,
-                    "auth git-credential get".into(),
-                    "git asks for a credential before each network operation",
-                ),
-                Some(op @ ("store" | "erase")) => local(
-                    family,
-                    sub_owned,
-                    format!("auth git-credential {op}"),
-                    "gh ignores store and erase",
-                ),
-                _ => fail_safe(
-                    family,
-                    sub_owned,
-                    command,
-                    "unknown git-credential operation",
-                ),
-            },
+                    command.clone(),
+                    "auth operation that rewires git around the pacer",
+                );
+                c.refusal = Some(
+                    "`gh auth setup-git` rewrites git's credential helper to name the real \
+                     gh by absolute path, so git fetch and push would take the active \
+                     login unpaced; point git at the gh-paced wrapper instead \
+                     (`!gh auth git-credential` through gh-team), or run the real gh \
+                     directly when you really mean to rewire git"
+                        .to_string(),
+                );
+                c
+            }
+            "git-credential" => {
+                // A refused `get` keeps its class, so git still hears
+                // `quit=1` rather than prompting; a refused store or
+                // erase can't stay local, because the wrapper runs a
+                // local call before it looks at a refusal.
+                let mut c = match words.get(2).map(String::as_str) {
+                    Some("get") => paced(
+                        Class::GitCredential,
+                        1,
+                        family,
+                        sub_owned,
+                        "auth git-credential get".into(),
+                        "git asks for a credential before each network operation",
+                    ),
+                    Some(op @ ("store" | "erase")) if lead.credential_refusal.is_none() => local(
+                        family,
+                        sub_owned,
+                        format!("auth git-credential {op}"),
+                        "gh ignores store and erase",
+                    ),
+                    Some(op @ ("store" | "erase")) => fail_safe(
+                        family,
+                        sub_owned,
+                        format!("auth git-credential {op}"),
+                        "a git-credential operation gh-paced can't read exactly",
+                    ),
+                    _ => fail_safe(
+                        family,
+                        sub_owned,
+                        command,
+                        "unknown git-credential operation",
+                    ),
+                };
+                c.refusal = lead.credential_refusal.clone();
+                c
+            }
             _ => fail_safe(
                 family,
                 sub_owned,
@@ -1216,6 +2031,28 @@ fn classify_inner(args: &[String], lead: &Lead, cfg: &Config) -> Classification 
         );
         apply_limit_cost(&mut c, rest);
         return c;
+    }
+    if family == "issue" && sub == "artifact" {
+        // Gh 2.104's preview group. Leaving it opaque charged a WRITE and
+        // judged nothing, so an artifact URL on a same-family host reached
+        // gh with the configured token and gh connected to that host,
+        // checked behind a local proxy. Downloads read, as a run or
+        // release download does, and a list takes `--limit`.
+        let third = words.get(2).map(|w| normalize_sub(w)).unwrap_or("");
+        let command = format!("{family} {sub} {third}").trim().to_string();
+        if matches!(third, "list" | "view" | "download") {
+            let mut c = paced(
+                Class::Read,
+                1,
+                family,
+                sub_owned,
+                command,
+                "lists, views or downloads issue artifacts",
+            );
+            apply_limit_cost(&mut c, rest);
+            return c;
+        }
+        return fail_safe(family, sub_owned, command, "changes issue artifacts");
     }
     if family == "repo" && (sub == "autolink" || sub == "deploy-key") {
         let third = words.get(2).map(|w| normalize_sub(w)).unwrap_or("");
@@ -1354,9 +2191,12 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
     // single non-positive or unreadable value anywhere is refused, and the smallest valid value
     // sets the pace.
     let values = flag_values(rest, Some('i'), "--interval");
-    if let Some(bad) = values.iter().find(|v| parse_interval(v).is_none()) {
+    if values.iter().any(|v| parse_interval(v).is_none()) {
+        // The value itself stays out: a refusal is audited, and an
+        // interval nobody can parse may be a credential somebody
+        // spelled there.
         c.refusal = Some(format!(
-            "{} has --interval {bad:?}, which is not a positive whole number of seconds; gh would poll without sleeping or reject it. Pass `--interval {}`",
+            "{} has an --interval that is not a positive whole number of seconds; gh would poll without sleeping or reject it. Pass `--interval {}`",
             c.command, cfg.min_watch_interval_secs
         ));
         return;
@@ -1395,17 +2235,91 @@ fn apply_watch(c: &mut Classification, rest: &[String], cfg: &Config) {
     }
 }
 
-/// Normalise an API endpoint: drop scheme and host, the leading slash, and the query string.
+/// Normalise an API endpoint: drop any scheme and authority, the
+/// leading slash, and the query string, clean the path itself, then
+/// scrub credentials from what's left. This is the one normaliser: the
+/// admin check, the admin allowlist and everything that shows an
+/// endpoint all read its answer, because copies that cleaned different
+/// amounts are how a spelling reached one of them in a shape it
+/// couldn't recognise.
+///
+/// Dropping an authority only for `http`/`https` left
+/// `ssh://user:PLANTED@tenant/repos/o/r` standing whole in the
+/// command field, which nothing redacts afterwards, and it left a
+/// protocol-relative or half-spelled endpoint (`//api.github.com/
+/// repos/o/r/hooks`, `https:api.github.com/...`) in a shape
+/// [`admin_only`] never recognised. The shared authority parser
+/// answers for every spelling at once. The scrubber still runs over
+/// the remainder, because a plain path can carry userinfo too
+/// (`user:PLANTED@tenant/repos/o/r`), and a second authority can
+/// hide inside a real one's path.
+///
+/// Cleaning the path is the same argument one layer in. Whether
+/// GitHub's front end resolves dot segments is exactly the habit the
+/// half-spelling work refused to depend on, while `./repos/o/r/hooks`,
+/// `repos/./o/r/hooks`, `x/../repos/o/r/hooks` and
+/// `https://api.github.com/./repos/o/r/hooks` all ran past the admin
+/// check because the dots stood where they were spelled. So
+/// backslashes become slashes (a plain path's included, which only the
+/// allowlist's old copy did), empty segments collapse, a `.` segment
+/// goes and a `..` segment takes the segment before it with it,
+/// stopping at the root rather than climbing past it. The three
+/// percent escapes that spell those characters — `%2e`, `%2f` and
+/// `%5c`, in either case — are decoded before any of that, since
+/// `x/%2e%2e/repos/o/r/hooks` is the dot spelling with its dots
+/// escaped and cleaning first would leave it standing. No other escape
+/// is touched, and the decoding runs once: `%252e` is an escaped
+/// percent, not a dot this function may invent. An escaped slash
+/// inside a name (`branches/feat%2Fx`) does become a separator in the
+/// shown endpoint, which costs a little fidelity in a record and
+/// nothing in the classification, since the segments it produces are
+/// the ones a front end that decodes would route on.
 pub fn normalize_endpoint(endpoint: &str) -> String {
-    let mut e = endpoint.trim();
-    for scheme in ["https://", "http://"] {
-        if let Some(after) = e.strip_prefix(scheme) {
-            e = after.find('/').map(|i| &after[i..]).unwrap_or("");
+    let e = endpoint.trim();
+    let path = match crate::identity::split_authority(e) {
+        Some(authority) => authority.path,
+        None => e.split(['?', '#']).next().unwrap_or("").to_string(),
+    };
+    crate::identity::strip_credentials(&clean_endpoint_path(&path))
+}
+
+/// One endpoint path with its separator escapes decoded and its segments
+/// cleaned, as [`normalize_endpoint`] describes.
+fn clean_endpoint_path(path: &str) -> String {
+    let mut decoded = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(at) = rest.find('%') {
+        decoded.push_str(&rest[..at]);
+        // Only the three escapes that spell a separator or a dot, in
+        // either case. Anything else keeps its percent and moves on by
+        // one character, so `%2` at the end and `%zz` stand as spelled.
+        match rest[at..].get(..3) {
+            Some(escape) if escape.eq_ignore_ascii_case("%2e") => decoded.push('.'),
+            Some(escape) if escape.eq_ignore_ascii_case("%2f") => decoded.push('/'),
+            Some(escape) if escape.eq_ignore_ascii_case("%5c") => decoded.push('\\'),
+            _ => {
+                decoded.push('%');
+                rest = &rest[at + 1..];
+                continue;
+            }
+        }
+        rest = &rest[at + 3..];
+    }
+    decoded.push_str(rest);
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in decoded.split(['/', '\\']) {
+        match segment {
+            "" | "." => {}
+            // Clamped at the root: `../repos/o/r/hooks` is the hooks
+            // endpoint or it's a line GitHub rejects, and neither may
+            // run unjudged for climbing one segment too far.
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
         }
     }
-    let e = e.trim_start_matches('/');
-    let e = e.split(['?', '#']).next().unwrap_or("");
-    e.to_string()
+    segments.join("/")
 }
 
 /// Parsed `gh api` arguments.
@@ -1419,10 +2333,18 @@ pub struct ApiArgs {
     pub typed_fields: Vec<String>,
     /// `--input FILE` (`-` = stdin).
     pub input: Option<String>,
+    /// Every `-H/--header` value, in order. The wrapper refuses a credential
+    /// header outright, because gh lets one win over the environment.
+    pub headers: Vec<String>,
     /// Every `--hostname` value, in order. gh honours the last one, while the
     /// wrapper judges them all, so a line naming two hosts can't depend on
     /// which occurrence a reader thinks won.
     pub hostnames: Vec<String>,
+    /// Where each present `--hostname` stands in the parsed slice, as
+    /// `(start, end, value)`, so the wrapper can strip an empty one or
+    /// rewrite a same-host spelling without touching body text that
+    /// merely looks like the flag.
+    pub hostname_spans: Vec<(usize, usize, String)>,
     /// `--paginate`, as gh resolves it (`--paginate=false` and a later false value turn it off).
     pub paginate: bool,
     /// `--slurp`, resolved the same way.
@@ -1449,14 +2371,44 @@ const API_VALUE_LONG: &[&str] = &[
     "cache",
     "hostname",
 ];
-const API_BOOL_LONG: &[&str] = &["include", "paginate", "silent", "slurp", "verbose", "help"];
+// Checked against `gh api --help` of gh 2.104.0. A missing boolean here
+// doesn't just mischarge the call: an unrecognised api flag refuses, so a
+// stale table rejects a documented line and blames the caller.
+const API_BOOL_LONG: &[&str] = &[
+    "allow-escape-sequences",
+    "include",
+    "paginate",
+    "silent",
+    "slurp",
+    "verbose",
+    "help",
+];
+
+/// An api method as anything shown or stored may carry it: only a
+/// method gh could send keeps its name, upper-case. The value reaches
+/// the command, the reason, `ApiCall` and the argument summary, so
+/// `-X PLANTED` mustn't put a caller word in any of them; an
+/// unrecognised method already classified as a write, and `<method>`
+/// keeps it one.
+pub(crate) fn shown_method(value: &str) -> String {
+    let upper = value.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" | "PATCH" | "DELETE" | "TRACE" | "CONNECT"
+    ) {
+        upper
+    } else {
+        "<method>".to_string()
+    }
+}
 
 fn api_store(a: &mut ApiArgs, name: &str, value: String) {
     match name {
-        "X" | "method" => a.method = Some(value.to_ascii_uppercase()),
+        "X" | "method" => a.method = Some(shown_method(&value)),
         "f" | "raw-field" => a.raw_fields.push(value),
         "F" | "field" => a.typed_fields.push(value),
         "input" => a.input = Some(value),
+        "H" | "header" => a.headers.push(value),
         "hostname" => a.hostnames.push(value),
         _ => {}
     }
@@ -1481,6 +2433,8 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                 None => (long, None),
             };
             if API_VALUE_LONG.contains(&name) {
+                let at = i - 1;
+                let present = inline.is_some() || rest.get(i).is_some();
                 let value = match inline {
                     Some(v) => v,
                     None => {
@@ -1489,6 +2443,10 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
                         v
                     }
                 };
+                if name == "hostname" && present {
+                    a.hostname_spans
+                        .push((at, i.min(rest.len()), value.clone()));
+                }
                 api_store(&mut a, name, value);
             } else if API_BOOL_LONG.contains(&name) {
                 // pflag: `--flag` is true, `--flag=VALUE` is VALUE, and the last one wins. A
@@ -1553,9 +2511,15 @@ pub fn parse_api(rest: &[String]) -> ApiArgs {
 }
 
 /// A flag's name without its value: `--token=X` is `--token`, `-tX` is `-t`.
-fn flag_name(flag: &str) -> String {
+pub(crate) fn flag_name(flag: &str) -> String {
+    if flag == "--" {
+        return "--".to_string();
+    }
     if let Some(long) = flag.strip_prefix("--") {
-        format!("--{}", long.split('=').next().unwrap_or(""))
+        format!(
+            "--{}",
+            crate::guard::shown_flag(long.split('=').next().unwrap_or(""))
+        )
     } else {
         flag.chars().take(2).collect()
     }
@@ -1654,7 +2618,21 @@ fn is_graphql(endpoint: &str) -> bool {
 
 fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     let a = parse_api(rest);
-    let endpoint = normalize_endpoint(a.positionals.first().map(String::as_str).unwrap_or(""));
+    // Every positional is an endpoint here, not just the first. Gh takes
+    // one and presumably rejects a second, but nobody here has confirmed
+    // that against a real gh, and reading only the first let
+    // `api "" <tenant URL>` and an admin endpoint in second place run
+    // unjudged. The shown endpoint is the first one that names anything,
+    // normalised, while the class and the admin check answer for all of
+    // them; the wrapper judges every positional's scheme and host the
+    // same way.
+    let endpoints: Vec<String> = a
+        .positionals
+        .iter()
+        .map(|p| normalize_endpoint(p))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let endpoint = endpoints.first().cloned().unwrap_or_default();
     let has_body = !a.raw_fields.is_empty() || !a.typed_fields.is_empty() || a.input.is_some();
     let method = a.method.clone().unwrap_or_else(|| {
         if has_body {
@@ -1697,7 +2675,11 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     let mut c = paced(Class::Write, 1, "api", None, command, "");
     c.api = Some(api);
     let read_method = matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS");
-    if is_graphql(&endpoint) {
+    if method == "<method>" {
+        // A GraphQL query without a mutation would otherwise read as
+        // a READ beside a method nobody recognises.
+        c.reason = "explicit <method> request, which isn't a method gh-paced knows".into();
+    } else if endpoints.iter().any(|e| is_graphql(e)) {
         // Inspected for every method: `-X GET graphql -f query=mutation{...}` is still a
         // mutation as far as this wrapper is concerned.
         match graphql_documents(&a) {
@@ -1717,10 +2699,10 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
             }
         }
     } else if read_method {
-        if endpoint.starts_with("search/") {
+        if endpoints.iter().any(|e| e.starts_with("search/")) {
             c.class = Class::Search;
             c.reason = format!("{method} on the search API");
-        } else if endpoint == "rate_limit" {
+        } else if endpoints == ["rate_limit"] {
             c.class = Class::Read;
             c.reason =
                 "GET /rate_limit (free on the primary limit, counted by secondary limits)".into();
@@ -1735,18 +2717,26 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
     }
     charge_pagination(&mut c, paginate, cfg);
     if !cfg.allow_admin_api {
-        if let Some(what) = admin_only(&method, &endpoint) {
+        // Every endpoint, so an allowlisted one in first place can't
+        // cover an admin endpoint standing behind it.
+        for endpoint in &endpoints {
+            let Some(what) = admin_only(&method, endpoint) else {
+                continue;
+            };
             let fields = crate::admin_allow::extract_fields(&a);
             match crate::admin_allow::check(
                 &cfg.admin_allow_entries,
                 cfg.admin_allow_error.as_deref(),
                 &method,
-                &endpoint,
+                endpoint,
                 &fields,
             ) {
                 Ok(allowed) => {
-                    c.reason = format!("{} (admin allowlist entry `{}`)", c.reason, allowed.entry);
-                    c.admin_allow = Some(allowed);
+                    if c.admin_allow.is_none() {
+                        c.reason =
+                            format!("{} (admin allowlist entry `{}`)", c.reason, allowed.entry);
+                        c.admin_allow = Some(allowed);
+                    }
                 }
                 Err(detail) => {
                     let allow_hint = match &cfg.admin_allow_path {
@@ -1765,6 +2755,8 @@ fn classify_api(rest: &[String], cfg: &Config) -> Classification {
                          call",
                         c.command
                     ));
+                    c.admin_allow = None;
+                    break;
                 }
             }
         }
@@ -1876,7 +2868,8 @@ mod tests {
             "alias set co 'pr checkout'",
             "auth token --no-refresh",
             "auth token --no-refresh=true --user someone",
-            "auth setup-git",
+            "config set git_protocol ssh --host github.com",
+            "config set editor vim -- editor",
             "auth git-credential store",
             "auth git-credential erase",
             "environment",
@@ -2160,6 +3153,181 @@ mod tests {
         );
     }
 
+    /// Cobra strips any `--flag=value` and longer shorthands while it
+    /// looks for the command, so a flag this walk doesn't recognise in
+    /// the lead can hide a modelled command whole. Those lines refuse
+    /// by the flag's name alone, and dynamic completion refuses beside
+    /// them.
+    #[test]
+    fn an_unknown_lead_flag_and_dynamic_completion_refuse() {
+        for (line, named) in [
+            ("--user=other auth switch", "--user"),
+            ("--host=github.com config get oauth_token", "--host"),
+            ("--hostname=tenant.ghe.com api repos/o/r", "--hostname"),
+            ("-uother auth switch", "-u"),
+            (
+                "pr --json=title view https://tenant.ghe.com/o/r/pull/1",
+                "--json",
+            ),
+            ("pr --state open list", "--state"),
+            ("--unknown pr view", "--unknown"),
+            ("--token=CANARY-X pr view 1", "--token"),
+            ("-zCANARY-X pr view 1", "-z"),
+        ] {
+            let c = cls(line);
+            let why = c.refusal.as_deref().unwrap_or_default();
+            assert!(
+                why.contains(named) && why.contains("put flags after the command"),
+                "{line:?}: {c:?}"
+            );
+            assert!(!why.contains("CANARY-X"), "{line:?}: {why}");
+            assert_eq!(c.class, Class::Write, "{line:?}");
+        }
+        // An unparsable help or version value refuses without echoing it,
+        // wherever in the lead it stands.
+        for line in [
+            "--help=CANARY-X auth switch",
+            "--version=CANARY-X",
+            "-h=CANARY-X pr view 1",
+            "pr --help=CANARY-X view 1",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert!(!format!("{c:?}").contains("CANARY-X"), "{line:?}: {c:?}");
+        }
+        // Root-only spellings name no command, and the last help flag in
+        // the lead wins, because the walk knows it wasn't a repo value.
+        for line in [
+            "--help=false",
+            "--version=false",
+            "-h=false",
+            "--help=false --version=false",
+            "--help=false --help=true auth switch",
+            "--help --help=false --help auth setup-git",
+            "--repo o/r --help=true pr view 1",
+        ] {
+            assert_eq!(class_of(line), Class::Local, "{line:?}");
+        }
+        assert!(cls("--repo -h pr view 1").class != Class::Local);
+        assert!(cls("--help=true --help=false auth switch")
+            .refusal
+            .is_some());
+        // Help turned on only in the rest still doesn't count.
+        assert_ne!(class_of("auth status --active --help"), Class::Local);
+        // Help turned off in the rest cancels it in every spelling,
+        // whichever side of the command words the true stood on. The
+        // shorthand matters most: where `-h` is cobra's help rather
+        // than a value, these run the command, and reading only
+        // `--help=` called them local and judged nothing.
+        for line in [
+            "--help=true config get oauth_token -h=false",
+            "--help=true config get oauth_token -h=0",
+            "--help=true auth switch -h=false",
+            "--help=true auth switch -h=f",
+            "--help=true auth switch -h=CANARY-X",
+            "--help=true auth switch --help=0",
+            "--help=true auth switch --help=f",
+            "--help=true auth switch -ah=false",
+            "--help auth switch -h=false",
+            "config get oauth_token --help -h=false",
+            "config get oauth_token --help -h=0",
+            "auth switch --help -h=false",
+            "auth switch --help -ah=0",
+            "auth switch --help --help=f",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert_ne!(c.class, Class::Local, "{line:?}");
+            assert!(!format!("{c:?}").contains("CANARY-X"), "{line:?}: {c:?}");
+        }
+        // A true literal in the rest cancels nothing, and help-shaped
+        // git arguments after a clone's `--` only cost the paced
+        // reading, never a bypass.
+        for line in [
+            "--help=true auth switch -h=true",
+            "--help=true auth switch --help=1",
+            "auth switch --help -h=T",
+        ] {
+            assert_eq!(class_of(line), Class::Local, "{line:?}");
+        }
+        for line in [
+            "--help=true repo clone https://tenant.ghe.com/o/r -- --help=false",
+            "repo clone --help https://tenant.ghe.com/o/r -- -h=false",
+            "--help=true repo clone o/r -- --help=false",
+        ] {
+            assert_ne!(class_of(line), Class::Local, "{line:?}");
+        }
+        for line in [
+            "__complete",
+            "__complete pr view https://tenant.ghe.com/o/r/pull/1",
+            "__completeNoDesc pr",
+            "__complete --help",
+            "--help=false __complete pr",
+        ] {
+            let c = cls(line);
+            assert!(!c.opaque, "{line:?}: {c:?}");
+            assert!(
+                c.refusal
+                    .as_deref()
+                    .is_some_and(|r| r.contains("completion")),
+                "{line:?}: {c:?}"
+            );
+        }
+        // An empty config host is absent, while an identity key still
+        // refuses beside it.
+        assert_eq!(class_of("config get editor --host="), Class::Local);
+        assert_eq!(class_of("config get editor --host= "), Class::Local);
+        assert!(cls("config get oauth_token --host=").refusal.is_some());
+    }
+
+    /// The credential operation reads the way pflag reads it, so a
+    /// `-- get` request gets judged instead of running as a WRITE.
+    #[test]
+    fn a_credential_operation_reads_like_pflag() {
+        for line in [
+            "auth git-credential get",
+            "auth git-credential -- get",
+            "auth git-credential --help=false get",
+            "auth git-credential get --help=false",
+            "auth git-credential -h=false -- get",
+        ] {
+            let c = cls(line);
+            assert_eq!(c.class, Class::GitCredential, "{line:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        assert_eq!(class_of("auth git-credential -- store"), Class::Local);
+        assert_eq!(class_of("auth git-credential --help"), Class::Local);
+        for line in [
+            "auth git-credential",
+            "auth git-credential --help=false",
+            "auth git-credential frobnicate",
+            "auth git-credential -- frobnicate",
+            "auth git-credential get extra",
+            "auth git-credential -- get extra",
+            "auth git-credential store extra",
+            "auth git-credential --bogus get",
+            "auth git-credential -zCANARY-X get",
+            "auth git-credential --help=CANARY-X get",
+            "auth git-credential CANARY-X",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert_ne!(c.class, Class::Local, "{line:?}");
+            assert!(!format!("{c:?}").contains("CANARY-X"), "{line:?}: {c:?}");
+        }
+        // A refused get keeps its class, so git hears quit=1.
+        assert_eq!(
+            class_of("auth git-credential -- get extra"),
+            Class::GitCredential
+        );
+        // A later false inside the credential arguments cancels an
+        // earlier true in the lead.
+        assert_eq!(
+            class_of("--help=true auth git-credential --help=false get"),
+            Class::GitCredential
+        );
+    }
+
     #[test]
     fn shared_state_auth_refuses_and_a_token_refresh_is_not_local() {
         for line in ["auth login", "auth logout", "auth refresh", "auth switch"] {
@@ -2177,12 +3345,133 @@ mod tests {
             class_of("auth token --hostname ghe.example.invalid -u octocat"),
             Class::Write
         );
+        // Setup-git rewires git's helper to the real gh, and a per-host
+        // config key moves the login itself. Neither is local any more,
+        // however local the write looks.
+        for line in [
+            "auth setup-git",
+            "auth setup-git --hostname ghe.example.invalid",
+            "config set user other --host github.com",
+            "config set oauth_token X --host github.com",
+            "config set users X --host github.com",
+            "config set api_host other.example.invalid --host github.com",
+            "config set -hgithub.com user other",
+            "config set oauth_token X",
+            "config set http_unix_socket /tmp/x",
+            "config set --bogus user other",
+            // The reading half of the pair: a token key prints whichever
+            // login is active, checked against a fake store whose active
+            // login wasn't the configured one.
+            "config get oauth_token --host github.com",
+            "config get refresh_token --host github.com",
+            "config get user --host github.com",
+            "config get users --host github.com",
+            "config get -hgithub.com oauth_token",
+            "config get --host=github.com api_host",
+            "config get oauth_token",
+            "config get http_unix_socket",
+            "config get --bogus oauth_token",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line}: {c:?}");
+            assert_ne!(c.class, Class::Local, "{line}");
+        }
+        assert!(
+            !cls("auth setup-git").refusal.unwrap().contains("  "),
+            "a refusal classify prints carries no runs of spaces"
+        );
+        assert_eq!(class_of("config set editor vim"), Class::Local);
+        assert_eq!(class_of("config get editor"), Class::Local);
+        assert_eq!(class_of("config list --host github.com"), Class::Local);
+        assert_eq!(
+            class_of("config get git_protocol --host github.com"),
+            Class::Local
+        );
+        assert_eq!(
+            class_of("config set git_protocol ssh --host github.com"),
+            Class::Local
+        );
+        // The exact parser: a value flag takes the next word, so a hostname
+        // standing where a template belongs isn't a hostname at all.
         let args = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+        let (_, p) = parse_auth(
+            &args("auth status --json hosts --template --hostname=github.com"),
+            "status",
+        )
+        .unwrap();
+        assert!(p.values_of("hostname").is_empty());
+        assert_eq!(p.values_of("template"), ["--hostname=github.com"]);
+        let (_, p) = parse_auth(&args("auth status -at --active=false"), "status").unwrap();
+        assert_eq!(p.bool_of("active"), Some(false));
+        assert_eq!(p.bool_of("show-token"), Some(true));
+        assert!(
+            parse_auth(&args("auth status --json hosts -- --active"), "status").is_err(),
+            "a word after -- isn't a flag"
+        );
+        assert!(parse_auth(&args("auth status --bogus"), "status").is_err());
+        assert!(parse_auth(&args("auth token --user"), "token").is_err());
+        assert!(parse_auth(&args("auth status --active=maybe"), "status").is_err());
+        // Gh's documented api boolean, which a stale table used to reject.
+        assert!(parse_api(&args("--allow-escape-sequences repos/o/r"))
+            .unknown
+            .is_none());
+        let a = parse_api(&args("-H Authorization:Bearer --header=Cookie:x repos/o/r"));
+        assert_eq!(a.headers.len(), 2);
         let a = parse_api(&args(
             "--hostname ghe.example.invalid --hostname=github.com -f body=--hostname repos/o/r",
         ));
         assert_eq!(a.hostnames, ["ghe.example.invalid", "github.com"]);
         assert_eq!(a.positionals, ["repos/o/r"]);
+    }
+
+    #[test]
+    fn issue_artifacts_are_modelled_rather_than_opaque() {
+        for (line, class, command) in [
+            ("issue artifact list 1", Class::Read, "issue artifact list"),
+            ("issue artifact ls 1", Class::Read, "issue artifact list"),
+            (
+                "issue artifact view 1 2",
+                Class::Read,
+                "issue artifact view",
+            ),
+            (
+                "issue artifact download 1",
+                Class::Read,
+                "issue artifact download",
+            ),
+            (
+                "issue artifact create 1 notes.md",
+                Class::Write,
+                "issue artifact create",
+            ),
+            (
+                "issue artifact new 1 notes.md",
+                Class::Write,
+                "issue artifact create",
+            ),
+            (
+                "issue artifact edit 1 2",
+                Class::Write,
+                "issue artifact edit",
+            ),
+            (
+                "issue artifact delete 1 2 --yes",
+                Class::Write,
+                "issue artifact delete",
+            ),
+        ] {
+            let c = cls(line);
+            assert_eq!((c.class, c.command.as_str()), (class, command), "{line}");
+            assert!(!c.opaque, "{line}: {c:?}");
+            assert_eq!(c.sub.as_deref(), Some("artifact"), "{line}");
+        }
+        assert_eq!(class_of("issue artifact"), Class::Local);
+        assert_eq!(class_of("issue artifact view --help"), Class::Local);
+        // A list's limit costs what any other list's does.
+        assert_eq!(cls("issue artifact list 1 -L 1000").cost, 10);
+        // An unknown word beneath the group still names an alias, or a
+        // built-in newer than this tree.
+        assert!(cls("issue artifact publish 1").opaque);
     }
 
     #[test]
@@ -2640,6 +3929,132 @@ mod tests {
         }
     }
 
+    /// Dot segments walked an admin endpoint past the admin check, in
+    /// every spelling a review tried and several it didn't. One
+    /// normaliser cleans the path now, so the check, the allowlist and
+    /// the shown endpoint all read the same answer, and ordinary
+    /// endpoints keep their classes through it.
+    #[test]
+    fn a_cleaned_endpoint_still_names_the_call_it_spells() {
+        for (raw, want) in [
+            ("./repos/o/r/hooks", "repos/o/r/hooks"),
+            ("repos/./o/r/hooks", "repos/o/r/hooks"),
+            ("x/../repos/o/r/hooks", "repos/o/r/hooks"),
+            ("../repos/o/r/hooks", "repos/o/r/hooks"),
+            ("a/b/../../repos/o/r/hooks", "repos/o/r/hooks"),
+            (
+                "https://api.github.com/./repos/o/r/hooks",
+                "repos/o/r/hooks",
+            ),
+            ("repos//o/r/hooks", "repos/o/r/hooks"),
+            ("repos/o//r//hooks/", "repos/o/r/hooks"),
+            (r"repos\o\r\hooks", "repos/o/r/hooks"),
+            (r".\repos\o\r\hooks", "repos/o/r/hooks"),
+            ("x/%2e%2e/repos/o/r/hooks", "repos/o/r/hooks"),
+            ("x/%2E%2e/repos/o/r/hooks", "repos/o/r/hooks"),
+            ("repos/%2e/o/r/hooks", "repos/o/r/hooks"),
+            ("repos%2fo%2Fr%2fhooks", "repos/o/r/hooks"),
+            ("repos%5co%5Cr%5chooks", "repos/o/r/hooks"),
+            ("x%2f..%2frepos/o/r/hooks", "repos/o/r/hooks"),
+            (r"\\api.github.com\repos\o\r\hooks", "repos/o/r/hooks"),
+            // No other escape is touched, and the decoding runs once.
+            ("repos/o/r%252ehooks", "repos/o/r%252ehooks"),
+            ("repos/o/r/contents/a%20b", "repos/o/r/contents/a%20b"),
+            ("repos/o/r/contents/%zz%2", "repos/o/r/contents/%zz%2"),
+            ("repos/{owner}/{repo}/issues", "repos/{owner}/{repo}/issues"),
+            ("graphql", "graphql"),
+            ("./graphql", "graphql"),
+            ("api/v3/repos/o/r", "api/v3/repos/o/r"),
+            ("", ""),
+            ("./", ""),
+            ("..", ""),
+        ] {
+            assert_eq!(normalize_endpoint(raw), want, "{raw:?}");
+        }
+        for line in [
+            "api -X POST ./repos/o/r/hooks -f name=web",
+            "api -X POST repos/./o/r/hooks -f name=web",
+            "api -X POST x/../repos/o/r/hooks -f name=web",
+            "api -X POST https://api.github.com/./repos/o/r/hooks -f name=web",
+            "api -X POST repos//o/r/hooks -f name=web",
+            "api -X POST x/%2e%2e/repos/o/r/hooks -f name=web",
+            "api -X PATCH x/../repos/o/r -f description=x",
+            "api -X PUT repos/o/r/./branches/main/protection --input p.json",
+            "api api/./v3/repos/o/r/hooks",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?} must be refused: {c:?}");
+            // The endpoint a record shows is the cleaned one, so a log
+            // doesn't hold a spelling the check never read.
+            assert!(
+                !c.command.contains("/./") && !c.command.contains(".."),
+                "{line:?}: {}",
+                c.command
+            );
+        }
+        assert_eq!(
+            cls("api -X POST x/../repos/o/r/hooks").command,
+            "api POST repos/o/r/hooks"
+        );
+        // Ordinary work keeps its class through the cleaning: GraphQL
+        // in both shapes, search, the free rate limit, placeholders, a
+        // branch with a slash in it and a read the admin list leaves
+        // alone.
+        for (line, class) in [
+            ("api graphql -f query={viewer{login}}", Class::Read),
+            ("api ./graphql -f query={viewer{login}}", Class::Read),
+            ("api x/../graphql -f query=mutation{x}", Class::Write),
+            ("api search/issues?q=x", Class::Search),
+            ("api ./search//issues", Class::Search),
+            ("api rate_limit", Class::Read),
+            ("api repos/{owner}/{repo}/issues", Class::Read),
+            ("api repos/o/r/branches/feat%2Fx", Class::Read),
+            ("api repos/o/r/rulesets", Class::Read),
+            ("api -X POST repos/o/r/issues -f title=t", Class::Write),
+            ("api user", Class::Read),
+        ] {
+            let c = cls(line);
+            assert_eq!(c.class, class, "{line:?}: {c:?}");
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        assert_eq!(
+            cls("api ./rate_limit").api.expect("api").endpoint,
+            "rate_limit"
+        );
+    }
+
+    /// Every api positional is an endpoint, since gh rejecting a second
+    /// one is a habit nobody here has confirmed.
+    #[test]
+    fn every_api_positional_counts() {
+        let argv = |args: &[&str]| {
+            classify(
+                &args.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+                &Config::default(),
+            )
+        };
+        for args in [
+            &["api", "", "repos/o/r/hooks"][..],
+            &["api", "user", "repos/o/r/hooks"],
+            &["api", "-X", "POST", "", "x/../repos/o/r/hooks"],
+            &["api", "repos/o/r", "./repos/o/r/hooks"],
+        ] {
+            assert!(argv(args).refusal.is_some(), "{args:?} must be refused");
+        }
+        // The shown endpoint is the first one that names anything.
+        assert_eq!(argv(&["api", "", "repos/o/r"]).command, "api GET repos/o/r");
+        assert_eq!(
+            argv(&["api", "", "graphql", "-f", "query=mutation{x}"]).class,
+            Class::Write
+        );
+        assert_eq!(argv(&["api", "user", "search/issues"]).class, Class::Search);
+        // A rate limit beside anything else isn't the free call.
+        assert!(!argv(&["api", "rate_limit", "user"])
+            .reason
+            .contains("free on the primary limit"));
+        assert!(argv(&["api", "", "repos/o/r"]).refusal.is_none());
+    }
+
     fn cfg_allow(text: &str) -> Config {
         Config {
             admin_allow_entries: crate::admin_allow::parse_contents(text, "test-allow").unwrap(),
@@ -2738,5 +4153,341 @@ mod tests {
         let c = cls_allow("api -X PATCH repos/OWNER/REPO -f anything=1", &over);
         assert!(c.refusal.is_none());
         assert!(c.admin_allow.is_none());
+        // One normaliser on both sides: a cleaned spelling of a listed
+        // call matches it exactly, and a listed call in first place
+        // doesn't cover an admin endpoint standing behind it.
+        for line in [
+            "api -X PATCH ./repos/OWNER/REPO -f default_branch=main",
+            "api -X PATCH x/%2e%2e/repos/OWNER/REPO -f default_branch=main",
+            "api -X PUT repos/OWNER/REPO//rulesets/42 --input r.json",
+        ] {
+            assert!(cls_allow(line, &cfg).refusal.is_none(), "{line:?}");
+        }
+        let c = cls_allow(
+            "api -X PATCH repos/OWNER/REPO repos/OWNER/REPO/hooks -f default_branch=main",
+            &cfg,
+        );
+        assert!(c.refusal.is_some(), "{c:?}");
+        assert!(c.admin_allow.is_none(), "{c:?}");
+    }
+    fn cls_argv(args: &[&str]) -> Classification {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        classify(&args, &Config::default())
+    }
+
+    /// Cobra skips the empty token and `-`, and it knows `--version`
+    /// as a boolean only at the root. Reading any of them the other
+    /// way walked to a different command than gh would run, so the
+    /// credential read, the completion callbacks and the tenant URL
+    /// all went unjudged.
+    #[test]
+    fn an_empty_dash_or_version_in_the_lead_refuses() {
+        for args in [
+            &["", "config", "get", "oauth_token"][..],
+            &["pr", "", "view", "https://tenant.ghe.com/o/r/pull/1"][..],
+            &["", "__complete"][..],
+            &["auth", "", "git-credential", "get"][..],
+            &["search", "", "issues", "x"][..],
+            &["pr", "-"][..],
+            &[""][..],
+            &["-"][..],
+            &["environment", "", "x"][..],
+            &["codespace", "ports", "", "forward", "1:2"][..],
+            &["codespace", "ports", "-", "forward"][..],
+            &["--help", "pr", "--version", "view"][..],
+            &[
+                "skill",
+                "--version",
+                "list",
+                "install",
+                "tenant.ghe.com/o/r",
+            ][..],
+            &["repo", "autolink", "--version", "create"][..],
+            &["pr", "--version", "view"][..],
+            &["environment", "--version"][..],
+        ] {
+            let c = cls_argv(args);
+            assert!(c.refusal.is_some(), "{args:?}: {c:?}");
+            assert_ne!(c.class, Class::Local, "{args:?}");
+        }
+        // An `=` flag is stripped without consuming the next word, so
+        // the walk stays aligned and only an unparsable value refuses,
+        // without the value standing in the refusal.
+        assert!(cls("pr --version=false view 1").refusal.is_none());
+        let c = cls("pr --version=CANARY-X view 1");
+        assert!(c.refusal.is_some(), "{c:?}");
+        assert!(!format!("{c:?}").contains("CANARY-X"), "{c:?}");
+        // Nothing after a leaf reaches the walk, and a `-` the walk
+        // took as a `--repo` value was consumed as one.
+        for args in [
+            &["issue", "create", "--body", "-"][..],
+            &["issue", "create", "--body-file", "-"][..],
+            &["gist", "create", "-"][..],
+            &["api", "--input", "-", "repos/o/r"][..],
+            &["pr", "view", "-"][..],
+            &["search", "issues", ""][..],
+            &["codespace", "ports", "--", "-"][..],
+            &["--repo", "-", "pr", "view", "1"][..],
+            &["--repo", "", "pr", "view", "1"][..],
+            &["skill", "list", "--version", "1.2"][..],
+            &["--version"][..],
+            &["--repo", "o/r", "--version"][..],
+        ] {
+            let c = cls_argv(args);
+            assert!(c.refusal.is_none(), "{args:?}: {c:?}");
+        }
+        assert_eq!(class_of("--version"), Class::Local);
+    }
+
+    /// `codespace ports` is the one runnable group, so a flag there
+    /// may belong to `ports` itself or hide the subcommand cobra
+    /// would find after stripping it. Cobra's own model decides.
+    #[test]
+    fn a_flag_on_the_runnable_group_that_hides_a_child_refuses() {
+        for line in [
+            "codespace ports --bogus=x forward",
+            "codespace ports --bogus forward",
+            "codespace ports -z=x visibility",
+            "codespace ports -z visibility",
+            "codespace ports -c name forward 1:2",
+            "codespace ports -cname forward 8080",
+            "codespace ports --codespace=name forward",
+            "codespace ports --codespace name visibility 8080:private",
+            // No child in reach, so the unknown-flag refusal below the
+            // command is the one that catches these.
+            "codespace ports --bogus=x",
+            "codespace ports --bogus=x 8080",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+        }
+        // The first kind never found the command cobra would run.
+        assert!(cls("codespace ports --bogus=x forward").opaque);
+        for line in [
+            "codespace ports",
+            "codespace ports 8080",
+            "codespace ports -c name",
+            // A codespace actually named `forward` is a value, not
+            // the subcommand.
+            "codespace ports -c forward",
+            "codespace ports --codespace=name",
+            "codespace ports --codespace forward",
+            "codespace ports -- forward",
+            "codespace ports forward 1:2",
+            // The remedy the guide names for the refused `-c` lines
+            // above: the child first, then its flag.
+            "codespace ports forward -c name 8080",
+            "codespace ports visibility --codespace=name 8080:private",
+            "codespace ports visibility 8080:private",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+            assert!(!c.opaque, "{line:?}: {c:?}");
+        }
+    }
+
+    /// A flag no table knows may take the next word, so nothing after
+    /// it has a settled alignment to judge. The refusal lives in the
+    /// classifier, so local calls and `classify --json` answer the
+    /// same way a paced call does.
+    #[test]
+    fn an_unknown_flag_on_a_modelled_command_refuses() {
+        for line in [
+            "pr view --newflag --json https://tenant.ghe.com/o/r/pull/1",
+            "pr view -z --json https://tenant.ghe.com/o/r/pull/1",
+            "pr view --newflag=tenant.ghe.com",
+            "pr view -wz",
+            "search issues --newflag x",
+            "config list --bogus",
+            "config clear-cache --bogus",
+            // The exact parser, not the guard's tables: `-a` is a
+            // boolean here and can't swallow what follows it.
+            "auth status -a --bogus",
+            "auth token --no-refresh --bogus",
+            "completion bash --bogus",
+            "alias list --bogus",
+            "help pr view --bogus",
+            "pr view --help --bogus",
+            "browse --bogus",
+            "credits --bogus",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_some(), "{line:?}: {c:?}");
+            assert_ne!(c.class, Class::Local, "{line:?}");
+        }
+        // The name stands in the refusal and the value never does.
+        for (line, named) in [
+            ("pr view --newflag=CANARY-X 1", "--newflag"),
+            ("pr view -zCANARY-X 1", "-z"),
+            ("config list --bogus=CANARY-X", "--bogus"),
+        ] {
+            let c = cls(line);
+            let why = c.refusal.as_deref().unwrap_or_default();
+            assert!(why.contains(named), "{line:?}: {why}");
+            assert!(!format!("{c:?}").contains("CANARY-X"), "{line:?}: {c:?}");
+        }
+        for line in [
+            "pr view --json title 1",
+            // Text stays text, whichever flag it stands behind.
+            "issue create --body --bogus",
+            "issue create --title --newflag",
+            "auth status --template --bogus",
+            // After a real `--` these are arguments, not flags.
+            "search issues -- --bogus",
+            "codespace ssh -- -L 8080:localhost:8080",
+            "repo clone o/r -- --depth 1",
+            // Documented names the guard's tables don't carry, read by
+            // the exact parsers instead.
+            "config list --host github.com",
+            "auth status --active --show-token",
+            "auth token --no-refresh",
+            // An opaque line's arguments belong to another program.
+            "publish --bogus",
+            "extension exec x --bogus",
+            "copilot --bogus",
+        ] {
+            let c = cls(line);
+            assert!(c.refusal.is_none(), "{line:?}: {c:?}");
+        }
+        // `gh api` keeps its own exact reading: the call stays
+        // unparsed here and the wrapper refuses it there.
+        assert_eq!(cls("api --bogus repos/o/r").command, "api <unparsed>");
+    }
+
+    /// The command field reaches the audit, the state file, a cooldown
+    /// and the drainer's own command line, so it's cleaned at its
+    /// source rather than at one of those sinks.
+    #[test]
+    fn the_command_carries_no_credential() {
+        for line in [
+            "api ssh://user:PLANTED@tenant/repos/o/r",
+            "api https:user:PLANTED@tenant/repos/o/r",
+            "api //user:PLANTED@tenant/repos/o/r",
+            "api ftp://user:PLANTED@tenant/repos/o/r",
+            "api user:PLANTED@tenant/repos/o/r",
+            "api -X PLANTED repos/o/r",
+            "api -X PLANTED graphql -f query=query{viewer{login}}",
+            "run watch 99 --interval PLANTED",
+        ] {
+            let c = cls(line);
+            assert!(!format!("{c:?}").contains("PLANTED"), "{line:?}: {c:?}");
+        }
+        for line in [
+            "api ssh://user:PLANTED@tenant/repos/o/r",
+            "api https:user:PLANTED@tenant/repos/o/r",
+            "api //user:PLANTED@tenant/repos/o/r",
+        ] {
+            assert_eq!(
+                cls(line).api.expect("api").endpoint,
+                "repos/o/r",
+                "{line:?}"
+            );
+        }
+        // A half-spelled admin endpoint reaches `admin_only` in the
+        // shape it recognises, which it didn't before.
+        for line in [
+            "api //api.github.com/repos/o/r/hooks",
+            "api https:api.github.com/repos/o/r/hooks",
+            "api ssh://api.github.com/repos/o/r/hooks",
+        ] {
+            assert!(cls(line).refusal.is_some(), "{line:?}");
+        }
+        let c = cls("api -X PLANTED graphql -f query=query{viewer{login}}");
+        assert_eq!(c.class, Class::Write);
+        assert_eq!(c.api.expect("api").method, "<method>");
+        assert_eq!(
+            cls("api -X post repos/o/r").api.expect("api").method,
+            "POST"
+        );
+        // A word standing where a command belongs keeps only a
+        // command's shape, in every field at once.
+        for args in [
+            &["user:PLANTED@tenant.ghe.com/o/r"][..],
+            &["issue", "user:PLANTED@tenant"][..],
+            &["PLANTED=1"][..],
+        ] {
+            let c = cls_argv(args);
+            assert!(!format!("{c:?}").contains("PLANTED"), "{args:?}: {c:?}");
+        }
+        assert_eq!(cls_argv(&["user:PLANTED@tenant/o/r"]).command, "<command>");
+        assert_eq!(cls_argv(&["user:PLANTED@tenant/o/r"]).family, "<command>");
+        assert_eq!(
+            cls_argv(&["issue", "user:PLANTED@tenant"]).command,
+            "issue <command>"
+        );
+        // Ordinary names are unchanged.
+        for (line, command) in [
+            ("my-ext x", "my-ext"),
+            ("my_ext x", "my_ext"),
+            ("a.b x", "a.b"),
+            ("issue publish x", "issue publish"),
+        ] {
+            assert_eq!(cls(line).command, command, "{line:?}");
+        }
+    }
+
+    /// Every value occurrence reports where it stands, so a caller can
+    /// take an empty one out of the line instead of leaving it in last
+    /// place where pflag keeps it.
+    #[test]
+    fn parsed_flags_report_value_spans() {
+        let auth = |args: &[&str], sub: &str| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            parse_auth(&args, sub).expect("exact").1
+        };
+        // A bundled boolean prefix stays behind as its own token.
+        let p = auth(&["auth", "status", "-ah="], "status");
+        assert_eq!(
+            p.value_spans("hostname"),
+            [(0, 1, String::new(), Some("-a".into()))]
+        );
+        assert_eq!(p.bool_of("active"), Some(true));
+        let p = auth(&["auth", "status", "-ath", ""], "status");
+        assert_eq!(
+            p.value_spans("hostname"),
+            [(0, 2, String::new(), Some("-at".into()))]
+        );
+        for args in [
+            &["auth", "status", "--hostname", ""][..],
+            &["auth", "status", "-h", ""][..],
+        ] {
+            assert_eq!(
+                auth(args, "status").value_spans("hostname"),
+                [(0, 2, String::new(), None)],
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["auth", "status", "--hostname=github.com"][..],
+            &["auth", "status", "-hgithub.com"][..],
+            &["auth", "status", "-h=github.com"][..],
+        ] {
+            assert_eq!(
+                auth(args, "status").value_spans("hostname"),
+                [(0, 1, "github.com".into(), None)],
+                "{args:?}"
+            );
+        }
+        // The review's line: the empty occurrence is the last one, and
+        // it has a span of its own.
+        let p = auth(&["auth", "token", "--user=acct", "--user="], "token");
+        assert_eq!(
+            p.value_spans("user"),
+            [(0, 1, "acct".into(), None), (1, 2, String::new(), None)]
+        );
+        assert_eq!(
+            auth(&["auth", "token", "-u", ""], "token").value_spans("user"),
+            [(0, 2, String::new(), None)]
+        );
+        // Text stays text, and a trailing `--` bounds where pins go.
+        let p = auth(&["auth", "status", "--template", "--hostname="], "status");
+        assert!(p.value_spans("hostname").is_empty());
+        assert_eq!(
+            p.value_spans("template"),
+            [(0, 2, "--hostname=".into(), None)]
+        );
+        let p = auth(&["auth", "status", "--hostname=", "--"], "status");
+        assert_eq!(p.flags_end, 1);
+        assert_eq!(p.value_spans("hostname"), [(0, 1, String::new(), None)]);
     }
 }

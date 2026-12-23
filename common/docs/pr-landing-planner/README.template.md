@@ -35,8 +35,9 @@ pr-landing-planner plan \
   --git-dir /path/to/clone
 ```
 
-Live collection requires `gh` and `git` on `PATH`. Fixture planning requires no
-network access.
+Live collection requires `git` and a GitHub command, which the distribution
+notes above describe for each edition. Fixture planning requires no network
+access.
 
 Discover the complete interface with:
 
