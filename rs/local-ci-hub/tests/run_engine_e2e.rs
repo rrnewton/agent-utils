@@ -609,6 +609,21 @@ fn poll_handle_contains(fx: &Fixture, run_id: &str, needle: &str) {
     }
 }
 
+/// SIGKILL a whole process group through `kill(1)`, capturing
+/// its output. The `--` is load-bearing, not style: given a
+/// bare `-<pgid>` after `-KILL`, procps `kill` (what Ubuntu
+/// ships) delivers the signal but reports the outcome
+/// backwards and prints nothing either way — exit 1 for a
+/// group it just killed, exit 0 for one that doesn't exist.
+/// util-linux `kill` reads the bare form correctly, which
+/// is why this only ever failed hosted. After `--`, both
+/// kill the group, exit 0, and name a missing group on stderr.
+fn kill_group(pgid: u32) -> std::io::Result<Output> {
+    Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pgid}")])
+        .output()
+}
+
 #[test]
 fn detached_start_returns_and_finishes() {
     // The validator blocks on a release file, so a returned
@@ -783,9 +798,10 @@ fn detached_run_survives_caller_group_kill() {
     struct KillGroupOnDrop(u32);
     impl Drop for KillGroupOnDrop {
         fn drop(&mut self) {
-            let _ = Command::new("kill")
-                .args(["-KILL", &format!("-{}", self.0)])
-                .status();
+            // Best effort, and quiet: on the passing path the
+            // group is already gone, and kill_group captures
+            // the "No such process" that earns.
+            let _ = kill_group(self.0);
         }
     }
     let _wrapper_guard = KillGroupOnDrop(wrapper_pgid);
@@ -827,13 +843,22 @@ fn detached_run_survives_caller_group_kill() {
         "supervisor is not a session leader"
     );
     // Kill the caller's whole group; the supervisor is in its
-    // own session and must be untouched.
-    let killed = Command::new("kill")
-        .args(["-KILL", &format!("-{wrapper_pgid}")])
-        .status()
-        .expect("kill runs");
-    assert!(killed.success());
-    let _ = wrapper.wait();
+    // own session and must be untouched. Keep kill's own
+    // words in the assertion: a bare status once left a
+    // hosted red with nothing beside it to read.
+    let killed = kill_group(wrapper_pgid).expect("kill runs");
+    assert!(
+        killed.status.success(),
+        "kill -KILL -- -{wrapper_pgid}: {} {}",
+        killed.status,
+        String::from_utf8_lossy(&killed.stderr).trim()
+    );
+    let wrapper_status = wrapper.wait().expect("wrapper reaped");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&wrapper_status),
+        Some(libc::SIGKILL),
+        "the caller group didn't die by the kill: {wrapper_status}"
+    );
     let status = hub(&fx, "block", &["run", "status", "run-grpkill"]);
     assert!(
         stdout(&status).contains("liveness=live"),
