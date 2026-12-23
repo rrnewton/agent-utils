@@ -1,0 +1,29 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-899255880928cce7526b3b246cb2e2783220845b18c1f9528a34e9de5b3a28c6",
+  "op_id": "op-coreeval-harvest",
+  "op_fingerprint": "c3602baa22ccd6c460547203f01dea2e465aa0e77d7a43fb1c9b2ae6809354c3",
+  "assignment_id": "suite10-coreeval",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 12,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T18:03:25.513689050Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-925c4f6ccd8a",
+        "kind": "harvest",
+        "reference": "round2-coreeval/handoff.md",
+        "text": "Eval reran independently exit 0; 5 findings 7 not-covered"
+      }
+    }
+  },
+  "hash": "e7ef1faa57755ec909e35cf5abf55f040d366a8e946ed63516a5a5b0335d20eb"
+}

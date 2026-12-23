@@ -1,0 +1,29 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-86c0de99496ebbedfb9e5224e879c001d01c358f4a981612354b1fe283f54b69",
+  "op_id": "op-journal2-validation",
+  "op_fingerprint": "00402fa5b7f47c3ab6cb95d0eec387c1a525cb9f0e4afec4ea22c3696ddd0fba",
+  "assignment_id": "suite10-journal2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 16,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-journal2-worker",
+    "agent_generation_digest": "sha256:journal2-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:05:32.538190380Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "validation",
+        "kind": "gate",
+        "reference": "~/agent_scratch/mu-suite10/round2-journal2/handoff.md",
+        "text": "cargo test --locked --offline --lib 134 passed; --test assignment_cli 8; --test regressions 28; fmt clean; clippy --all-targets no code warnings; canonical tests also passed with serde_json/preserve_order enabled"
+      }
+    }
+  },
+  "hash": "d765e7ca0ed86f0ee0ea8352ae3b35f326248d879b5812af983b5e2beead93ed"
+}

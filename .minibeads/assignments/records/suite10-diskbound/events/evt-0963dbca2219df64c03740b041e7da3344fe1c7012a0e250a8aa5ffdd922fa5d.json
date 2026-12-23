@@ -1,0 +1,36 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-0963dbca2219df64c03740b041e7da3344fe1c7012a0e250a8aa5ffdd922fa5d",
+  "op_id": "op-diskbound-check",
+  "op_fingerprint": "199ca06cce1693cdf2b8844b566fd8ed2f14e2c50334c7927586cdd9fa27aa76",
+  "assignment_id": "suite10-diskbound",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 24,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-diskbound-worker",
+    "agent_generation_digest": "sha256:diskbound-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:15:33.349451471Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "writable-set-checked",
+    "payload": {
+      "paths": [
+        "ext/minibeads/src/assignments/README.md",
+        "ext/minibeads/src/assignments/build.rs",
+        "ext/minibeads/src/assignments/fold.rs",
+        "ext/minibeads/src/assignments/mod.rs",
+        "ext/minibeads/src/assignments/store.rs",
+        "ext/minibeads/src/assignments/tests.rs",
+        "ext/minibeads/src/main.rs",
+        "ext/minibeads/tests/assignment_cli.rs"
+      ],
+      "violations": [],
+      "byte_total": 767310,
+      "passed": true
+    }
+  },
+  "hash": "8c015ec7b3a276385443d6545bf0f442622a27d081346f364a85431d8fa99b39"
+}
