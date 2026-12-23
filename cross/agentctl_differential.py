@@ -3225,10 +3225,22 @@ def _muse14_status(harness: Harness, report: Report) -> None:
     headed = "Muse Code 1.4.0\n" + paused.replace("YOLO", "Auto-review")
     headed_staged = "Muse Code 1.4.0\n" + staged.replace("YOLO", "Auto-review")
     collapsed = idle.replace(divider, "── ctrl+o to expand " + "─" * 20 + "\n", 1)
+    # A settings notice printed at an empty editor's cursor wraps over the
+    # bottom rule (#3412 agentctl-muse-settings-notice): one rule is left,
+    # and both editions must still read the finished pane as idle.
+    notice = ("tbh: cannot read /home/user/.config/muse/settings.json: Permission "
+              "denied (os error 13); continuing with optional network features and "
+              "plugins disabled; settings changes will not be saved")
+    joined = f"❯ {notice}" + "─" * 115
+    settings_notice = ("old transcript\n" + "── ctrl+o to expand " + "─" * 132
+                       + f"\n{joined}\n" + footer)
+    settings_split = settings_notice.replace(joined, joined[:152] + "\n" + joined[152:])
     frames = (("idle", "done", idle, "idle"), ("staged", "done", staged, "staged"),
               ("paused", "done", paused, "idle"), ("echo", "done", "Goal (paused)\n" + idle, "idle"),
               ("busy-headerless", "working", paused, "idle"), ("busy-headed", "working", headed, "idle"),
-              ("headed-paused", "done", headed, "idle"), ("headed-staged", "idle", headed_staged, "staged"), ("collapsed-rule", "done", collapsed, "idle"))
+              ("headed-paused", "done", headed, "idle"), ("headed-staged", "idle", headed_staged, "staged"), ("collapsed-rule", "done", collapsed, "idle"),
+              ("settings-notice", "done", settings_notice, "idle"),
+              ("settings-notice-split", "working", settings_split, "idle"))
     for label, status, screen, expected in frames:
         _change(case, {"status": status, "screen": screen})
         outcomes = _pair(harness, report, case, f"primary/muse14/{label}/status",

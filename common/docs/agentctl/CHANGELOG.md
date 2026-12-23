@@ -7,6 +7,29 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.6] - 2026-12-23
+
+### Fixed
+
+- A finished Muse pane holding Muse's settings notice reads idle
+  again, and a managed drain waiting on an unready pane no longer
+  holds its locks for nearly the whole poll cycle (#3412
+  agentctl-muse-settings-notice). The notice is printed at an empty
+  editor's cursor and wraps over the bottom rule, so the frame held
+  one rule and the parser found no composer; both editions now set
+  the exact notice aside only where the live frame proves it, while
+  any other editor text stays a draft and a quoted capture above a
+  real draft stays staged. Managed sends and drains poll a coarse
+  readiness signature lock-free and retake the locks only for a new
+  ready-looking state, housekeeping, or one final attempt, with the
+  locked attempt still rechecking the recipient and screen before
+  it claims anything. The composer-unreadable backoff is slept
+  lock-free too, a no-op prelude resolve and a busy settled hash
+  are skipped, and Python gains the probe loop it didn't have.
+  Goal, start briefs, bridge drains with a configured wait, direct
+  legacy and foreign paths still wait inside one lock hold; the
+  issue names them with their bounds as follow-up.
+
 ## [0.49.5] - 2026-12-21
 
 ### Fixed

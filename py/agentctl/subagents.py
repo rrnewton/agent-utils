@@ -58,7 +58,7 @@ from agentctl.client import (
     relay_trust_prompt,
 )
 from agentctl.errors import (
-    AgentDeliveryError, AgentRefused, HerdrRunError, HerdrUnavailable, InputExpectationFailed,
+    AgentDeliveryError, AgentPending, AgentRefused, HerdrRunError, HerdrUnavailable, InputExpectationFailed,
     MisrouteRecovered, ProbableMisroute, RecipientChanged, RecoveryAction, _with_recovery,
     launch_failure_class,
 )
@@ -9551,26 +9551,150 @@ class ManagedAgents:
         except Exception:
             pass
 
-    def send(self, name: str, text: str, *, message_id: str | None = None, expected_token: str | None = None, **options: object) -> agent.QueueResult:
-        """Serialize against stop, then use the existing durable submission transport."""
-        self._auto_repin_resumed(name)
-        with self._lock(name):
-            record = self._load_expected(name, expected_token)
-            self._assert_relay_sender_current()
-            self._require_automation(record)
-            client = cast(HerdrClient, _WorkspaceClient(
-                self.client, record, queue=self._queue(record.name),
-                expected_workspace=self._project_workspace(),
-                peer_panes=self._peer_panes(record.name), claims=self._peer_claims(record.name),
+    # How often a probe loop looks at a not-ready pane lock-free, and how
+    # long it may go without a locked attempt while nothing changes.
+    # Recovery, pending expiry, tombstones, and reclassification live in
+    # the locked attempt; 30 s is far inside every bound those duties
+    # answer to while keeping locked attempts far below poll frequency.
+    _PROBE_INTERVAL = 0.5
+    _PROBE_HOUSEKEEPING = 30.0
+
+    def _delivery_client(self, record: AgentRecord) -> HerdrClient:
+        return cast(HerdrClient, _WorkspaceClient(
+            self.client, record, queue=self._queue(record.name),
+            expected_workspace=self._project_workspace(),
+            peer_panes=self._peer_panes(record.name),
+            claims=self._peer_claims(record.name),
+        ))
+
+    def _await_next_probe(
+        self, name: str, state: dict[str, object], *, options: dict[str, object],
+        started: float, budget: float, blocked: str | None,
+    ) -> bool:
+        """Wait lock-free until a locked probe attempt is worth making.
+
+        A locked attempt costs several Herdr calls even when it types
+        nothing, so repeating one at poll frequency held the lifecycle
+        lock for nearly a whole drain on a hot host. The loop polls a
+        coarse readiness signature instead and retakes the locks only
+        when a new ready-looking signature appears, at housekeeping
+        cadence, or for one final attempt near the budget's end. The
+        locked attempt rechecks everything before claiming. Lock
+        contention isn't a pane state, so it retries at poll cadence.
+        """
+        if state.get("final"):
+            return False
+        monotonic = cast("Callable[[], float]", options.get("monotonic", time.monotonic))
+        sleep = cast("Callable[[float], None]", options.get("sleep", time.sleep))
+        if blocked and "stayed held for the drain" in blocked:
+            if monotonic() - started + self._PROBE_INTERVAL >= budget:
+                state["final"] = True
+                return True
+            sleep(self._PROBE_INTERVAL)
+            return True
+        attempt_ended = monotonic()
+        while True:
+            if monotonic() - started + self._PROBE_INTERVAL >= budget:
+                state["final"] = True
+                return True
+            if monotonic() - attempt_ended >= self._PROBE_HOUSEKEEPING:
+                return True
+            try:
+                record = self._load(name)
+                signature, ready = agent.readiness_signature(
+                    self._delivery_client(record), self._target(record),
+                    deliver_while_working=bool(options.get("deliver_while_working")))
+                signature = f"record:{record.token}:{record.pane_id or ''}:{signature}"
+            except Exception:
+                signature, ready = "record:unreadable", True
+            # Only a ready-looking signature earns an attempt, and each
+            # one earns exactly one: a slash behind a typeable composer
+            # looks ready to the gate and isn't, while an unknown screen
+            # that redraws every poll must not retake the locks with it.
+            # A not-ready look clears the memory, so the same ready state
+            # after a real transition is attempted again.
+            if ready:
+                if state.get("signature") != signature:
+                    state["signature"] = signature
+                    return True
+            else:
+                state["signature"] = None
+            sleep(min(
+                self._PROBE_INTERVAL,
+                max(0.001, self._PROBE_HOUSEKEEPING - (monotonic() - attempt_ended)),
+                max(0.001, budget - self._PROBE_INTERVAL - (monotonic() - started)),
             ))
-            options.setdefault("pending_expiry", self._pending_expiry())
-            return agent.send(
-                client, self._target(record), self._queue(name), text,
-                message_id=message_id,
-                allow_legacy_workspace_binding=True,
-                recipient_agent=record.name, recipient_token=record.token,
-                **options,
-            )
+
+    @staticmethod
+    def _probe_budget(options: dict[str, object]) -> tuple[float, float | None, str]:
+        ready = float(cast(float, options.pop("ready_timeout", 900.0)))
+        deadline_value = options.pop("deadline", None)
+        deadline = None if deadline_value is None else float(cast(float, deadline_value))
+        if deadline is not None and deadline <= ready:
+            return deadline, deadline, (
+                "the send deadline: --deadline, or send_deadline_seconds in "
+                "the registry's settings.json, default 600 s")
+        return ready, deadline, "--ready-timeout"
+
+    def _attempt_options(
+        self, options: dict[str, object], started: float, deadline: float | None,
+    ) -> dict[str, object]:
+        monotonic = cast("Callable[[], float]", options.get("monotonic", time.monotonic))
+        attempt = dict(options)
+        attempt["ready_timeout"] = 0.0
+        if deadline is not None:
+            attempt["deadline"] = max(0.001, deadline - (monotonic() - started))
+        return attempt
+
+
+    def send(self, name: str, text: str, *, message_id: str | None = None, expected_token: str | None = None, **options: object) -> agent.QueueResult:
+        """Queue, then type once the pane is ready, holding no lock while waiting."""
+        self._auto_repin_resumed(name)
+        options.setdefault("pending_expiry", self._pending_expiry())
+        budget, deadline, bound = self._probe_budget(options)
+        monotonic = cast("Callable[[], float]", options.get("monotonic", time.monotonic))
+        started = monotonic()
+        supersede = {"supersede_key": options.pop("supersede_key")} if "supersede_key" in options else {}
+        try:
+            with self._lock(name):
+                record = self._load_expected(name, expected_token)
+                self._assert_relay_sender_current()
+                self._require_automation(record)
+                return agent.send(
+                    self._delivery_client(record), self._target(record), self._queue(name), text,
+                    message_id=message_id, allow_legacy_workspace_binding=True,
+                    recipient_agent=record.name, recipient_token=record.token,
+                    **supersede, **self._attempt_options(options, started, deadline),
+                )
+        except AgentPending as first:
+            pending, identifier = first, first.message_id
+        state: dict[str, object] = {}
+        while True:
+            if not agent.pending_retryable(str(pending)) or budget <= 0:
+                raise pending
+            if not self._await_next_probe(
+                    name, state, options=options, started=started,
+                    budget=budget, blocked=str(pending)):
+                raise AgentPending(
+                    f"{pending}; gave up after {budget:.1f}s ({bound}), holding no "
+                    "lock while waiting for the pane",
+                    message_id=identifier, artifact=pending.artifact,
+                    still_queued=pending.still_queued) from pending
+            try:
+                with self._lock(name):
+                    record = self._load_expected(name, expected_token)
+                    self._assert_relay_sender_current()
+                    self._require_automation(record)
+                    result = agent.drain(
+                        self._delivery_client(record), self._target(record), self._queue(name),
+                        allow_legacy_workspace_binding=True,
+                        **self._attempt_options(options, started, deadline),  # type: ignore[arg-type]
+                    )
+                    return agent._send_outcome(
+                        self._queue(name), identifier, result,
+                        max_artifact_bytes=cast("int | None", options.get("max_artifact_bytes")))
+            except AgentPending as later:
+                pending = later
 
     def queue_only(self, name: str, text: str, *, message_id: str | None = None, supersede_key: str | None = None, expected_token: str | None = None) -> agent.QueueResult:
         """Queue a prompt and return at once, without waiting for the pane (#746)."""
@@ -9618,21 +9742,45 @@ class ManagedAgents:
             )
 
     def drain(self, name: str, **options: object) -> agent.QueueResult:
-        """Retry only messages that the shared queue knows were never submitted."""
-        with self._lock(name):
-            record = self._load(name)
-            self._require_automation(record)
-            client = cast(HerdrClient, _WorkspaceClient(
-                self.client, record, queue=self._queue(record.name),
-                expected_workspace=self._project_workspace(),
-                peer_panes=self._peer_panes(record.name), claims=self._peer_claims(record.name),
-            ))
-            options.setdefault("pending_expiry", self._pending_expiry())
-            return agent.drain(
-                client, self._target(record), self._queue(name),
-                allow_legacy_workspace_binding=True,
-                **options,  # type: ignore[arg-type]
-            )
+        """Retry never-submitted messages, holding no lock while the pane isn't ready."""
+        options.setdefault("pending_expiry", self._pending_expiry())
+        budget, deadline, bound = self._probe_budget(options)
+        monotonic = cast("Callable[[], float]", options.get("monotonic", time.monotonic))
+        started = monotonic()
+        state: dict[str, object] = {}
+        total: agent.QueueResult | None = None
+        while True:
+            with self._lock(name):
+                record = self._load(name)
+                self._require_automation(record)
+                result = agent.drain(
+                    self._delivery_client(record), self._target(record), self._queue(name),
+                    allow_legacy_workspace_binding=True,
+                    **self._attempt_options(options, started, deadline),  # type: ignore[arg-type]
+                )
+            if total is not None:
+                result = agent.QueueResult(
+                    result.message_id,
+                    total.delivered + tuple(i for i in result.delivered if i not in total.delivered),
+                    total.quarantined + tuple(
+                        i for i in result.quarantined if i not in total.quarantined),
+                    result.pending, result.blocked, result.outcome,
+                    superseded=total.superseded + result.superseded,
+                    cancelled=total.cancelled + tuple(
+                        i for i in result.cancelled if i not in total.cancelled),
+                    unknown=result.unknown)
+                if result.blocked is not None or result.pending:
+                    result = replace(result, outcome="pending")
+            if (not result.pending or budget <= 0 or result.blocked is None
+                    or not agent.pending_retryable(result.blocked)):
+                return result
+            if not self._await_next_probe(
+                    name, state, options=options, started=started,
+                    budget=budget, blocked=result.blocked):
+                return replace(result, blocked=(
+                    f"{result.blocked}; gave up after {budget:.1f}s ({bound}), "
+                    "holding no lock while waiting for the pane"))
+            total = result
 
     def read(self, name: str, *, lines: int = 500) -> str:
         """Read human and coordinator turns together; persist the latest bounded snapshot."""

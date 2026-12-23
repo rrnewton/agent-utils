@@ -644,7 +644,7 @@ def _muse_divider_width(screen: str) -> int | None:
     """The frame's rule width in chars, or `None` without a ruled frame."""
     widths = [
         len(line.strip())
-        for line in screen.splitlines()
+        for line in _muse_frame(screen).splitlines()
         if _muse_is_divider(line)
     ]
     return widths[-1] if widths else None
@@ -755,7 +755,7 @@ def muse_auto_review_idle_composer(screen: str) -> bool:
             _muse_composer_regions(screen, require_header=True),
             _muse_divider_width(screen)):
         return False
-    lines = screen.splitlines()
+    lines = _muse_frame(screen).splitlines()
     dividers = [
         index for index, line in enumerate(lines)
         if _muse_is_divider(line)
@@ -807,7 +807,7 @@ def muse_verified_process_goal_paused(screen: str) -> bool:
     """Recognize Muse's explicit paused-goal state in a verified UI frame."""
     if _muse_composer_regions(screen, require_header=False) is None:
         return False
-    lines = screen.splitlines()
+    lines = _muse_frame(screen).splitlines()
     bottom = max(
         index for index, line in enumerate(lines)
         if _muse_is_divider(line)
@@ -838,11 +838,95 @@ def muse_screen_has_composer(screen: str) -> bool:
     return _muse_composer_regions(screen, require_header=False) is not None
 
 
+# Muse can print this settings notice to the terminal outside its own
+# drawing, at the cursor in an empty editor. The notice then stands where
+# the editor text would be and wraps over the bottom rule, so the frame
+# holds one recognisable rule and reads as no composer at all (#3412
+# agentctl-muse-settings-notice).
+_MUSE_SETTINGS_NOTICE_SUFFIX = (
+    ": Permission denied (os error 13); continuing with optional network "
+    "features and plugins disabled; settings changes will not be saved"
+)
+
+
+def _muse_settings_notice(text: str) -> tuple[str, str] | None:
+    """The prompt marker and overwritten rule tail of an exact settings notice.
+
+    Only the notice Muse prints when it cannot read its settings file
+    counts: its fixed wording, a settings path with no whitespace, and
+    nothing after it but the part of the bottom rule the notice did not
+    reach. Any other text in the editor is a draft and fails closed.
+    """
+    text = text.rstrip()
+    rules = ""
+    while text and text[-1] in "─━═":
+        rules = text[-1] + rules
+        text = text[:-1]
+    if not text.endswith(_MUSE_SETTINGS_NOTICE_SUFFIX):
+        return None
+    text = text[: -len(_MUSE_SETTINGS_NOTICE_SUFFIX)]
+    for marker in ("❯", "›"):
+        prefix = f"{marker} tbh: cannot read "
+        if text.startswith(prefix):
+            path = text[len(prefix):]
+            if (
+                path.endswith("/muse/settings.json")
+                and len(path) > len("/muse/settings.json")
+                and not any(character.isspace() for character in path)
+            ):
+                return marker, rules
+            return None
+    return None
+
+
+def _muse_frame(screen: str) -> str:
+    """`screen` with a live editor's exact settings notice set aside.
+
+    The notice is repaired only where the live frame proves it: the top
+    rule directly above it, one status footer below it, and no other rule
+    in between except a bottom rule the notice never reached. A visible
+    read keeps the wrapped rows apart while an unwrapped read joins them,
+    so up to three rows may hold the one notice. A quoted capture above a
+    real editor keeps that editor below it, so it never qualifies. The
+    repaired editor is empty and a rule the notice wrapped over is drawn
+    again at the top rule's width; a progress row above still says a turn
+    is running, exactly as it does on an undamaged frame.
+    """
+    lines = screen.splitlines()
+    for index in range(1, len(lines)):
+        if not _muse_is_divider(lines[index - 1]):
+            continue
+        if not lines[index].startswith(("❯ tbh: cannot read ", "› tbh: cannot read ")):
+            continue
+        for span in (1, 2, 3):
+            if index + span > len(lines):
+                break
+            joined = "".join(line.rstrip() for line in lines[index:index + span])
+            notice = _muse_settings_notice(joined)
+            if notice is None:
+                continue
+            marker, rules = notice
+            after = lines[index + span:]
+            intact = bool(after) and _muse_is_divider(after[0])
+            if intact and rules:
+                continue
+            footer = after[1:] if intact else after
+            if any(_muse_is_divider(line) for line in footer):
+                continue
+            if len(_muse_footer_modes(footer)) != 1:
+                continue
+            repaired = lines[:index] + [marker]
+            if not intact:
+                repaired.append("─" * len(lines[index - 1].strip()))
+            return "\n".join(repaired + after)
+    return screen
+
+
 def _muse_composer_regions(
     screen: str, *, require_header: bool = True,
 ) -> tuple[str, str] | None:
     """Split transcript/composer using Muse's ruled editor and status footer."""
-    lines = screen.splitlines()
+    lines = _muse_frame(screen).splitlines()
     dividers = [
         index for index, line in enumerate(lines)
         if _muse_is_divider(line)
