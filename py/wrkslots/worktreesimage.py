@@ -214,7 +214,7 @@ WORKTREES_IMAGE_DOCS: dict[str, str] = {
         "When set, create --eden accepts only a configured name or its resolved "
         "in-image path and refuses anything else, so Eden metadata stays in "
         "the image. Seed each with `wrkslots worktrees-image seed-eden-backing`; "
-        "absent keeps caller-supplied backing paths. The list and map forms "
+        "absent keeps caller-supplied backing paths, and a bare name then resolves only from a local backing an Eden slot on this machine already records, never from the working directory. The list and map forms "
         "need every wrkslots reader on the host to include #1804: older readers "
         "refuse a non-string value."
     ),
@@ -523,6 +523,21 @@ def _parse_eden_backing(value: object) -> tuple[EdenBacking, ...]:
             )
         entries.append(EdenBacking(name=name, path=suffix))
     return tuple(entries)
+
+
+def eden_backing_name_accepted(name: str) -> bool:
+    """Whether ``eden_backing_repo`` would accept ``name`` as an entry.
+
+    The string form is the test, since it judges the name as both
+    the name and its path under ``.eden-backing/``: a spaced name,
+    ``validate`` and a backslash each fail one side or the other.
+    """
+
+    try:
+        _parse_eden_backing(name)
+    except WorktreesImageError:
+        return False
+    return True
 
 
 def classify_mount(

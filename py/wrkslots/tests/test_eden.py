@@ -4505,6 +4505,369 @@ def test_create_eden_selects_among_configured_backings(tmp_path: Path) -> None:
         wrkslots_cli._eden_create_plan(config, args)
 
 
+# --------------------- Bare Eden backing names (#3383)
+
+
+def _recorded_eden_states(
+    config: wrkslots_cli.Config,
+    *backings: str,
+    machine: str = "node-a",
+    record_machine: str | None = None,
+) -> tuple[wrkslots_cli.ActiveState, ...]:
+    records = tuple(
+        dataclasses.replace(
+            _eden_validate_record(config, backing, slot=f"recorded-{index}"),
+            machine=record_machine or machine,
+        )
+        for index, backing in enumerate(backings)
+    )
+    return (wrkslots_cli.ActiveState(machine=machine, revision=1, slots=records),)
+
+
+def test_create_eden_bare_name_resolves_from_a_recorded_local_backing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No image: a second slot clones the backing the first recorded."""
+
+    root = _eden_project(tmp_path)
+    (root / ".wrkslots.yml").write_text(
+        (root / ".wrkslots.yml").read_text().replace(
+            "eden_host_cap: 10", "eden_host_cap: 1000"
+        )
+    )
+    backing = _fake_backing(
+        tmp_path / "local" / "source-repo", default="remote:source-repo"
+    )
+    daemon = _StubEdenDaemon([])
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+
+    assert wrkslots_cli._cmd_create(
+        _eden_create_args(root, eden=[f"main={backing}"])
+    ) == 0
+    assert wrkslots_cli._cmd_create(
+        _eden_create_args(
+            root, slot="eden-b", agent="agent-eden-b", eden=["main=source-repo"]
+        )
+    ) == 0
+
+    clones = [call for call in daemon.calls if len(call) > 3 and call[3] == "clone"]
+    assert [call[4] for call in clones] == [str(backing), str(backing)]
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    state = wrkslots_cli._load_active(config)
+    assert [r.checkouts[0].repository for r in state.slots] == [str(backing)] * 2
+    assert sorted(config.control.glob("CREATE.*.journal")) == []
+
+
+def test_create_eden_unknown_bare_name_refuses_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A directory of that name under the cwd doesn't answer for it."""
+
+    root = _eden_project(tmp_path)
+    decoy = tmp_path / "cwd" / "source-repo"
+    decoy.mkdir(parents=True)
+    monkeypatch.chdir(decoy.parent)
+    daemon = _StubEdenDaemon([])
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        wrkslots_cli._cmd_create(
+            _eden_create_args(root, eden=["tree=source-repo"])
+        )
+
+    message = str(caught.value)
+    assert "no Eden slot on this machine records" in message
+    assert "--eden tree=/absolute/path/to/source-repo" in message
+    assert "seed-eden-backing" not in message
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    assert not wrkslots_cli._slot_directory(config, "eden-a", "agent").exists()
+    assert sorted(config.control.glob("CREATE.*.journal")) == []
+    assert not [c for c in daemon.calls if len(c) > 3 and c[3] == "clone"]
+
+
+def test_bare_eden_backing_matches_upstream_and_ignores_other_machines(
+    tmp_path: Path,
+) -> None:
+    config = _direct_config(tmp_path)
+    store = _fake_backing(
+        tmp_path / "local" / "shared-store",
+        default="https://example.invalid/team/source-repo.git",
+    )
+    args = argparse.Namespace(eden=["main=source-repo"], eden_rev=[])
+    states = (
+        *_recorded_eden_states(config, str(store), machine="node-b"),
+        *_recorded_eden_states(
+            config, str(tmp_path / "elsewhere" / "source-repo"),
+            record_machine="node-b",
+        ),
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="no Eden slot on this machine"):
+        wrkslots_cli._eden_create_plan(config, args, states)
+
+    plan = wrkslots_cli._eden_create_plan(
+        config, args, _recorded_eden_states(config, str(store))
+    )
+    assert plan == ("main", str(store), None)
+
+
+def test_bare_eden_backing_refuses_ambiguity_and_a_gone_record(
+    tmp_path: Path,
+) -> None:
+    config = _direct_config(tmp_path)
+    one = _fake_backing(tmp_path / "a" / "source-repo", default="remote:source-repo")
+    two = _fake_backing(tmp_path / "b" / "source-repo", default="remote:source-repo")
+    args = argparse.Namespace(eden=["main=source-repo"], eden_rev=[])
+    # An alias of one directory isn't a second backing.
+    alias = tmp_path / "alias" / "source-repo"
+    alias.parent.mkdir()
+    alias.symlink_to(one, target_is_directory=True)
+    plan = wrkslots_cli._eden_create_plan(
+        config, args, _recorded_eden_states(config, str(alias), str(one))
+    )
+    assert plan[1] == str(one)
+
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        wrkslots_cli._eden_create_plan(
+            config, args, _recorded_eden_states(config, str(one), str(two))
+        )
+    assert "more than one local backing" in str(caught.value)
+    assert str(one) in str(caught.value) and str(two) in str(caught.value)
+    assert "--eden main=/absolute/path/to/source-repo" in str(caught.value)
+
+    gone = tmp_path / "gone" / "source-repo"
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        wrkslots_cli._eden_create_plan(
+            config, args, _recorded_eden_states(config, str(gone))
+        )
+    assert str(gone) in str(caught.value)
+    assert "isn't a directory any more" in str(caught.value)
+    # A gone namesake doesn't settle the name onto the present one:
+    # the gone backing may be the one the caller meant.
+    plain_file = tmp_path / "file" / "source-repo"
+    plain_file.parent.mkdir()
+    plain_file.write_text("not a backing")
+    for unusable in (gone, plain_file):
+        with pytest.raises(wrkslots_cli.Refusal) as caught:
+            wrkslots_cli._eden_create_plan(
+                config, args, _recorded_eden_states(config, str(one), str(unusable))
+            )
+        assert "more than one local backing" in str(caught.value)
+        assert str(one) in str(caught.value)
+        assert str(unusable) in str(caught.value)
+        assert "no longer a directory" in str(caught.value)
+
+
+def test_bare_eden_backing_ignores_records_that_never_named_a_path(
+    tmp_path: Path,
+) -> None:
+    # A slot an older create recorded from a cwd-relative spelling
+    # proves no absolute path, and a Git checkout's repository isn't
+    # an Eden backing however it's named.
+    config = _direct_config(tmp_path)
+    store = _fake_backing(
+        tmp_path / "local" / "source-repo", default="remote:source-repo"
+    )
+    git_record = _eden_validate_record(config, str(store), slot="git-row")
+    git_record = dataclasses.replace(
+        git_record,
+        checkouts=(dataclasses.replace(git_record.checkouts[0], vcs="git"),),
+    )
+    states = (
+        wrkslots_cli.ActiveState(
+            machine="node-a",
+            revision=1,
+            slots=(
+                _eden_validate_record(config, "source-repo", slot="bare-row"),
+                _eden_validate_record(
+                    config, "team/source-repo", slot="relative-row"
+                ),
+                _eden_validate_record(
+                    config, "remote:source-repo", slot="url-row"
+                ),
+                git_record,
+            ),
+        ),
+    )
+    args = argparse.Namespace(eden=["main=source-repo"], eden_rev=[])
+    with pytest.raises(wrkslots_cli.Refusal, match="no Eden slot on this machine"):
+        wrkslots_cli._eden_create_plan(config, args, states)
+
+
+def test_path_like_eden_backings_stand_as_spelled_without_an_image(
+    tmp_path: Path,
+) -> None:
+    config = _direct_config(tmp_path)
+    for given in (
+        "/backing/source-repo",
+        "team/source-repo",
+        "./source-repo",
+        "../source-repo",
+        "remote:source-repo",
+    ):
+        args = argparse.Namespace(eden=[f"main={given}"], eden_rev=[])
+        assert wrkslots_cli._eden_create_plan(config, args)[1] == given
+    # A space or a backslash is an ordinary directory-name character,
+    # not a path separator: those names resolve or refuse, and never
+    # reach the clone as words under the working directory.
+    spaced = _fake_backing(
+        tmp_path / "local" / "my repo", default="remote:other"
+    )
+    args = argparse.Namespace(eden=["main=my repo"], eden_rev=[])
+    assert wrkslots_cli._eden_create_plan(
+        config, args, _recorded_eden_states(config, str(spaced))
+    )[1] == str(spaced)
+    for given in ("my repo", "source-repo ", "repo\\name"):
+        args = argparse.Namespace(eden=[f"tree={given}"], eden_rev=[])
+        with pytest.raises(wrkslots_cli.Refusal, match="is a bare name"):
+            wrkslots_cli._eden_create_plan(config, args)
+
+
+def test_bare_eden_backing_reads_the_upstream_sapling_reads(
+    tmp_path: Path,
+) -> None:
+    """A retargeted store answers to its current name, never its old one.
+
+    Sapling reads an hgrc last-wins, an empty value or ``%unset``
+    really unsets, and a ``%include`` after the last local default
+    can override it without this parser seeing how. That last shape
+    leaves the upstream unknown for identity rather than guessed,
+    while the directory name still resolves.
+    """
+
+    config = _direct_config(tmp_path)
+    store = _fake_backing(
+        tmp_path / "local" / "shared-store", default="remote:old-repo"
+    )
+    (store / ".hg" / "included.rc").write_text(
+        "[paths]\ndefault = remote:included-repo\n"
+    )
+    states = _recorded_eden_states(config, str(store))
+
+    def plan(given: str) -> str:
+        args = argparse.Namespace(eden=[f"main={given}"], eden_rev=[])
+        return wrkslots_cli._eden_create_plan(config, args, states)[1]
+
+    def refuses(given: str) -> None:
+        with pytest.raises(wrkslots_cli.Refusal, match="no Eden slot"):
+            plan(given)
+
+    retargeted = (
+        # A duplicate in one section, and the same split across two.
+        "[paths]\ndefault = remote:old-repo\ndefault = remote:new-repo\n",
+        "[paths]\ndefault = remote:old-repo\n"
+        "[paths]\ndefault = remote:new-repo\n",
+        # An unset, then a real default.
+        "[paths]\ndefault =\ndefault = remote:new-repo\n",
+        "[paths]\ndefault = remote:old-repo\n%unset default\n"
+        "default = remote:new-repo\n",
+        # A local default after an include overrides the included one.
+        "%include included.rc\n[paths]\ndefault = remote:new-repo\n",
+    )
+    for hgrc in retargeted:
+        (store / ".hg" / "hgrc").write_text(hgrc)
+        assert eden.backing_facts(store)["default_path"] == "remote:new-repo"
+        assert plan("new-repo") == str(store)
+        refuses("old-repo")
+        refuses("included-repo")
+
+    for hgrc in (
+        "[paths]\ndefault = remote:old-repo\ndefault =\n",
+        "[paths]\ndefault = remote:old-repo\n[paths]\ndefault =\n",
+        "[paths]\ndefault = remote:old-repo\n%unset default\n",
+    ):
+        (store / ".hg" / "hgrc").write_text(hgrc)
+        assert eden.backing_facts(store)["default_path"] is None
+        refuses("old-repo")
+        assert plan("shared-store") == str(store)
+
+    # An include after the last local default could name anything,
+    # so identity doesn't trust either spelling. Seed reports keep
+    # reading the local value, though: an unrelated include after
+    # the default is common, and refusing to seed those sources
+    # would cost more than it protects.
+    (store / ".hg" / "hgrc").write_text(
+        "[paths]\ndefault = remote:old-repo\n%include included.rc\n"
+    )
+    assert eden.backing_facts(store)["default_path"] == "remote:old-repo"
+    refuses("old-repo")
+    refuses("included-repo")
+    assert plan("shared-store") == str(store)
+
+
+def test_bare_eden_backing_with_an_image_naming_no_backing(tmp_path: Path) -> None:
+    config = _image_config(tmp_path)
+    backing = _fake_backing(
+        tmp_path / "local" / "source-repo", default="remote:source-repo"
+    )
+    args = argparse.Namespace(eden=["main=source-repo"], eden_rev=[])
+    plan = wrkslots_cli._eden_create_plan(
+        config, args, _recorded_eden_states(config, str(backing))
+    )
+    assert plan[1] == str(backing)
+
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        wrkslots_cli._eden_create_plan(config, args)
+    message = str(caught.value)
+    assert "configures no eden_backing_repo" in message
+    assert "--eden main=/absolute/path/to/source-repo" in message
+    assert "seed-eden-backing --name=source-repo" in message
+    # The seed route appears only for a name the image would accept:
+    # a spaced name, a trailing-space typo, "validate" and a
+    # backslash would each be refused again by the config parser,
+    # so those refusals name the absolute spelling alone.
+    for given in ("my repo", "source-repo ", "validate", "repo\\name"):
+        args = argparse.Namespace(eden=[f"main={given}"], eden_rev=[])
+        with pytest.raises(wrkslots_cli.Refusal) as caught:
+            wrkslots_cli._eden_create_plan(config, args)
+        assert "/absolute/path/to/" in str(caught.value)
+        assert "seed-eden-backing" not in str(caught.value)
+    # A leading dash still seeds, because --name= carries it as a
+    # value rather than leaving argparse to read it as a flag.
+    args = argparse.Namespace(eden=["main=--rev"], eden_rev=[])
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        wrkslots_cli._eden_create_plan(config, args)
+    assert "seed-eden-backing --name=--rev" in str(caught.value)
+
+
+def test_configured_in_image_backing_wins_over_recorded_local_ones(
+    tmp_path: Path,
+) -> None:
+    from wrkslots import worktreesimage
+
+    entry = worktreesimage.EdenBacking("source-repo", "source-repo")
+    config = _image_config(
+        tmp_path,
+        worktrees_image=worktreesimage.WorktreesImageSettings(
+            relative_path="worktrees.img",
+            size_bytes=1024**3,
+            eden_backing_repos=(entry,),
+        ),
+    )
+    assert config.worktrees_image is not None
+    seeded = _fake_backing(
+        worktreesimage.eden_backing_path(
+            config.worktrees_image.mount_point(config.control, config.worktrees),
+            entry,
+        ),
+        default="remote:source-repo",
+    )
+    local = _fake_backing(
+        tmp_path / "local" / "source-repo", default="remote:source-repo"
+    )
+    other = _fake_backing(tmp_path / "local" / "gamma", default="remote:gamma")
+    states = _recorded_eden_states(config, str(local), str(other))
+
+    args = argparse.Namespace(eden=["main=source-repo"], eden_rev=[])
+    assert wrkslots_cli._eden_create_plan(config, args, states)[1] == str(seeded)
+    # A recorded local backing doesn't widen what the image allows.
+    args = argparse.Namespace(eden=["tree=gamma"], eden_rev=[])
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        wrkslots_cli._eden_create_plan(config, args, states)
+    assert "tree=<a configured name" in str(caught.value)
+    assert str(other) not in str(caught.value)
+
+
 # ------------------------- Eden mount outside the project (#1730)
 
 def _eden_project_with_mount(tmp_path: Path) -> tuple[Path, Path]:

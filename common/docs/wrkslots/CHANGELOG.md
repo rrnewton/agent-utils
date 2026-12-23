@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-23
+
+### Added
+
+- A bare Eden backing name works without a worktrees image now
+  (#3383 eden-bare-backing). Where no in-image backing is
+  configured, `create --eden main=source-repo` resolves the name
+  from the Eden slots this machine already records — the recorded
+  path's last component or the repository its upstream names, with
+  aliases counting once and no daemon asked — instead of handing
+  the bare word to `eden clone`, where it read as a path under the
+  caller's working directory. No recorded backing, a gone one or
+  several distinct ones each refuse before the journal and name
+  the absolute spelling to pass, so the first slot on a machine
+  still takes the path, and later ones can use the name once a
+  slot records that local backing.
+  Breaking, as a minor below 1.0: a bare name that used to clone a
+  directory under the working directory now refuses unless a slot
+  records it. Configured in-image backings still win outright, a
+  recorded local backing never widens what an image allows, and
+  paths and URLs stand as spelled. The hgrc default behind that
+  upstream match now reads last-wins, as Sapling reads it, which
+  also stops a lazy seed from cloning a stale upstream; a
+  `%include` after the last local default leaves the upstream
+  unknown for identity, so the store teaches only its directory
+  name, and the refusal offers the seed route only for a name the
+  image would accept.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

@@ -61826,19 +61826,190 @@ def _edenfs_unit_name(config_dir: str) -> str:
     return eden.unit_name(config_dir)
 
 
-def _resolve_eden_backing(config: Config, given: str) -> str:
+def _bare_eden_backing_name(given: str) -> bool:
+    """Whether ``given`` is a plain name rather than a path or a URL.
+
+    A slash or a colon makes it path-like (``team/repo``, ``./repo``,
+    ``remote:repo``), as do ``.`` and ``..``, and those forms keep
+    standing exactly as the caller spelled them. Everything else is
+    a bare name, a space or a backslash included, since neither is a
+    path separator here. Only a bare name needs resolving, because
+    handing one to ``eden clone`` would judge it against the caller's
+    working directory (#3383).
+    """
+
+    return (
+        bool(given)
+        and given not in {".", ".."}
+        and "/" not in given
+        and ":" not in given
+    )
+
+
+def _eden_upstream_names(path: Path) -> tuple[str, ...]:
+    """Repository names a backing's ``[paths] default`` answers to.
+
+    The last component, with and without a trailing ``.git``:
+    ``remote:source-repo`` and ``https://host/team/source-repo.git``
+    both name ``source-repo``. Filesystem only, and no daemon is
+    asked. Only a settled reading counts: the hgrc is read
+    last-wins as Sapling reads it, and a ``%include`` after the
+    last local default leaves the upstream unknown rather than
+    letting a retargeted store answer to its old name.
+    """
+
+    default = eden.settled_default_path(path)
+    if default is None:
+        return ()
+    last = re.split(r"[/:]", default.strip().rstrip("/"))[-1]
+    names = (last, last.removesuffix(".git"))
+    return tuple(dict.fromkeys(name for name in names if name))
+
+
+def _resolve_recorded_eden_backing(
+    config: Config,
+    checkout_name: str,
+    given: str,
+    states: Sequence[ActiveState],
+) -> str:
+    """Resolve a bare backing name from this machine's Eden slot records.
+
+    Where no in-image backing is configured, an existing Eden slot
+    that cloned from a local backing on this machine already records
+    it as a canonical absolute path; a row that cloned from a URL or
+    a relative spelling proves no such path and doesn't count.
+    A bare name matches that path's last component or the repository its upstream names, so
+    a store kept under another directory name still answers to the
+    repository it holds. The recorded spelling stands, aliases of
+    one directory count once, and the directory must still be
+    there. Nothing looser is guessed: no record, a recorded path
+    that's gone, or several distinct backings each refuse before
+    the journal, naming the exact absolute spelling to pass. A gone
+    namesake beside a present one refuses too, since the gone
+    backing may be the one the caller meant.
+    """
+
+    recorded: dict[str, Path] = {}
+    for state in states:
+        if state.machine != config.machine:
+            continue
+        for record in state.slots:
+            if record.machine != config.machine:
+                continue
+            for checkout in record.checkouts:
+                if checkout.vcs != "eden":
+                    continue
+                try:
+                    candidate = _eden_backing_repository(checkout.repository)
+                except Refusal:
+                    continue
+                recorded[str(candidate)] = candidate
+    matched = [
+        candidate
+        for candidate in recorded.values()
+        if candidate.name == given
+        or (candidate.is_dir() and given in _eden_upstream_names(candidate))
+    ]
+    # One directory reached through several spellings is one backing.
+    present: dict[tuple[int, int], list[Path]] = {}
+    unusable: list[Path] = []
+    for candidate in matched:
+        try:
+            facts = candidate.stat()
+        except OSError:
+            unusable.append(candidate)
+            continue
+        if stat.S_ISDIR(facts.st_mode):
+            present.setdefault((facts.st_dev, facts.st_ino), []).append(candidate)
+        else:
+            unusable.append(candidate)
+
+    def preferred(paths: list[Path]) -> Path:
+        return sorted(paths, key=lambda path: (path.is_symlink(), str(path)))[0]
+
+    if len(present) == 1 and not unusable:
+        return str(preferred(next(iter(present.values()))))
+    exact = f"--eden {shlex.quote(f'{checkout_name}=/absolute/path/to/{given}')}"
+    if present:
+        choices = ", ".join(
+            sorted(str(preferred(paths)) for paths in present.values())
+            + [
+                f"{candidate} (no longer a directory)"
+                for candidate in sorted(unusable)
+            ]
+        )
+        raise Refusal(
+            f"create --eden backing {given!r} is a bare name, and Eden slots "
+            f"on this machine record more than one local backing for it: "
+            f"{choices}; pass the absolute path you mean, as {exact}"
+        )
+    settings = config.worktrees_image
+    # Seeding an image is a route only where an image is already in
+    # force, and only for a name the image would accept. A host the
+    # image doesn't include shouldn't be told to build one to clone
+    # a backing it already has, and a spaced name or "validate"
+    # would only meet the config parser's refusal at the end of the
+    # route, so those refusals name the absolute spelling alone.
+    image_route = (
+        ""
+        if settings is None
+        or not worktreesimage.eden_backing_name_accepted(given)
+        else "; or name it in configuration.worktrees_image.eden_backing_repo "
+        "and seed it with 'wrkslots worktrees-image seed-eden-backing "
+        f"--name={shlex.quote(given)} --from <host backing repo>'"
+    )
+    where = (
+        "no worktrees image is in force on this machine"
+        if settings is None
+        else "the worktrees image configures no eden_backing_repo"
+    )
+    if matched:
+        gone = ", ".join(str(candidate) for candidate in sorted(matched))
+        raise Refusal(
+            f"create --eden backing {given!r} is a bare name; Eden slots on "
+            f"this machine record it at {gone}, but that isn't a directory "
+            f"any more, and {where}; pass the backing by absolute path, as "
+            f"{exact}{image_route}"
+        )
+    raise Refusal(
+        f"create --eden backing {given!r} is a bare name, no Eden slot on "
+        f"this machine records a local backing for it, and {where}; a bare "
+        "name isn't judged against the working directory, so pass the "
+        f"backing by absolute path, as {exact} -- once a slot records it, "
+        f"the bare name resolves on this machine{image_route}"
+    )
+
+
+def _resolve_eden_backing(
+    config: Config,
+    checkout_name: str,
+    given: str,
+    states: Sequence[ActiveState] = (),
+) -> str:
     """Resolve a create --eden backing against the in-image rule (#1567).
 
-    Unconfigured: the caller-supplied path stands. Configured: the
-    given name or its resolved in-image path is accepted and
-    normalised to the resolved path; anything else refuses before
-    anything is written (validate, never silently override: a
-    switched backing would orphan local-store-only commits). Create
-    never seeds; an unseeded backing refuses naming the seed verb.
+    Configured in-image backings win outright: the given name or
+    its resolved in-image path is accepted and normalised to the
+    resolved path, and anything else refuses before anything is
+    written, a recorded local backing included (validate, never
+    silently override: a switched backing would orphan
+    local-store-only commits). Create never seeds; an unseeded
+    backing refuses naming the seed verb.
+
+    Unconfigured -- no worktrees image in force on this machine, or
+    an image naming no backing -- a path or URL stands as spelled,
+    while a bare name resolves from this machine's Eden slot
+    records or refuses naming the absolute spelling (#3383). The
+    bare word never reaches ``eden clone``, where it would read as
+    a path under the caller's working directory.
     """
 
     settings = config.worktrees_image
     if settings is None or not settings.eden_backing_repos:
+        if _bare_eden_backing_name(given):
+            return _resolve_recorded_eden_backing(
+                config, checkout_name, given, states
+            )
         return given
     if config.worktrees_image_state != worktreesimage.MOUNTED:
         raise Refusal(
@@ -61864,7 +62035,7 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
         raise Refusal(
             f"create --eden backing {given!r} does not match any "
             "configuration.worktrees_image.eden_backing_repo entry; "
-            f"configured: {configured}; pass main=<a configured name or "
+            f"configured: {configured}; pass {checkout_name}=<a configured name or "
             "its in-image path>, or unset eden_backing_repo to use an "
             "external backing"
         )
@@ -61881,8 +62052,14 @@ def _resolve_eden_backing(config: Config, given: str) -> str:
 def _eden_create_plan(
     config: Config,
     args: argparse.Namespace,
+    states: Sequence[ActiveState] = (),
 ) -> tuple[str, str, str | None]:
-    """Validate the single --eden assignment; writes nothing."""
+    """Validate the single --eden assignment; writes nothing.
+
+    ``states`` are the registry rows the create already validated
+    for this create, which is where a bare backing name finds the
+    local backing this machine's Eden slots record (#3383).
+    """
 
     eden_map = _assignments(args.eden, "Eden checkout")
     rev_map = _assignments(args.eden_rev, "Eden revision")
@@ -61893,7 +62070,7 @@ def _eden_create_plan(
     unknown = sorted(set(rev_map) - set(eden_map))
     if unknown:
         raise Refusal(f"Eden revision supplied for unknown checkout: {', '.join(unknown)}")
-    return name, _resolve_eden_backing(config, backing), rev_map.get(name)
+    return name, _resolve_eden_backing(config, name, backing, states), rev_map.get(name)
 
 
 def _assert_eden_host_cap(config: Config) -> None:
@@ -62783,19 +62960,24 @@ def _provision_eden_slot(
     config: Config,
     args: argparse.Namespace,
     slot_path: Path,
+    *,
+    plan: tuple[str, str, str | None] | None = None,
 ) -> tuple[Checkout, tuple[str, ...], tuple[str, ...]]:
     """Clone the Eden checkout for a create; roll back on any failure (#1558).
 
     The caller has already validated the assignment, checked the host
-    cap, and written the create journal.  Every failure after the slot
-    directory is made stops this slot's own daemon (only ever through
+    cap, and written the create journal, and ``plan`` carries the
+    backing that journal names, so provisioning never resolves a
+    name a second time against rows or a filesystem that may have
+    moved (#3383). Without one, the assignment is planned here.
+    Every failure after the slot directory is made stops this slot's own daemon (only ever through
     its own ``--config-dir``), verifies the mount gone, and removes the
     storage this create made; the outcome rides on
     :class:`_EdenProvisionFailure` so the caller can clear or keep the
     journal.
     """
 
-    name, backing, requested_rev = _eden_create_plan(config, args)
+    name, backing, requested_rev = plan or _eden_create_plan(config, args)
     config_dir = slot_path / ".eden-state"
     mount = _eden_mount_path(config, args.slot, args.slot_type)
     in_slot_targets: list[str] = []
@@ -63262,7 +63444,9 @@ def _cmd_create(args: argparse.Namespace) -> int:
         if getattr(args, "eden", None):
             if getattr(args, "repo", None) or getattr(args, "branch", None):
                 raise Refusal("create --eden cannot combine with --repo/--branch")
-            checkout_name, backing, requested_rev = _eden_create_plan(config, args)
+            checkout_name, backing, requested_rev = _eden_create_plan(
+                config, args, states
+            )
             _assert_eden_host_cap(config)
             created_at = _utc_now()
             operation_id = uuid.uuid4().hex
@@ -63296,7 +63480,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
             )
             try:
                 checkout, made_in_slot, made_derived = _provision_eden_slot(
-                    config, args, slot_path
+                    config,
+                    args,
+                    slot_path,
+                    plan=(checkout_name, backing, requested_rev),
                 )
             except _EdenProvisionFailure as failure:
                 if failure.cleaned:
@@ -131623,7 +131810,11 @@ usage or audit gate unknown, 3 fail-closed refusal.
         metavar="NAME=BACKING",
         help=(
             "create one Eden checkout instead of git worktrees: NAME labels it and "
-            "BACKING is the backing repository path passed to eden clone. Mutually "
+            "BACKING is the backing repository passed to eden clone: a path or "
+            "URL as spelled, a configured in-image name, or -- with no "
+            "configured backing -- a bare name an Eden slot on this machine "
+            "already records a local backing for, refused with the absolute "
+            "spelling to pass when none does. Mutually "
             "exclusive with --repo/--branch and with --representation image and its "
             "ceiling flags (#1408); the mount lands at <slot>/checkout with "
             "its daemon state inside the slot"

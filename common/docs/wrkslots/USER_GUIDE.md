@@ -4082,6 +4082,39 @@ need every wrkslots reader on the host to include the multi-backing
 change: an older reader refuses a non-string `eden_backing_repo`
 value, so upgrade all readers before using them.
 
+A bare name also works where no in-image backing is configured,
+which covers a host the worktrees image doesn't include and an
+image that names no backing. `create --eden main=source-repo`
+resolves the name from the Eden slots this machine already
+records: a row that cloned from a local backing names it by
+absolute path, and the name matches either that path's last
+component or the repository its upstream names, so a store kept
+under another directory name still answers. Aliases of one
+directory count once, the directory must still be there, and no
+daemon is asked, so held rows and rows a reboot left unmounted
+teach the name exactly as live ones do. The first slot on a
+machine still takes the absolute path (`--eden
+main=/absolute/path/to/source-repo`), and so does every case
+wrkslots can't settle itself -- no recorded backing, a recorded
+one that's gone, or several distinct ones, a gone namesake beside
+a present one included -- because the refusal lists what it found
+and names that spelling instead of guessing. A row that cloned
+from a URL or a relative spelling proves no local path, so it
+doesn't teach the name. The upstream is the one Sapling reads --
+the last local default, with an unset really unsetting it -- so a
+store someone retargeted answers to its current name rather than
+its old one. A `%include` after that default could override it
+from another file, and wrkslots doesn't resolve includes, so such
+a store teaches only its directory name.
+A bare name never reaches `eden clone` unresolved, since there
+it would read as a path under the caller's working directory;
+paths and URLs (`/backing/source-repo`, `team/source-repo`,
+`remote:source-repo`) keep standing as spelled. Configured
+in-image backings still win outright, and a recorded local
+backing doesn't widen what an image allows. Archived rows don't
+count, because a path nothing has cloned from lately is exactly
+the stale answer this shouldn't give.
+
 Clones live at the mount under `eden_mount_root`;
 measure the disk with `df` on that filesystem, never with `du` or
 `find` over the mount (walking a mount fetches the whole repository

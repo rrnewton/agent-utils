@@ -876,24 +876,94 @@ def backing_repo_problem(path: Path) -> str | None:
     return None
 
 
-def _hgrc_default_path(hgrc: Path) -> str | None:
-    """The ``[paths] default`` value in an hgrc, tolerating %include lines."""
+def _hgrc_default(hgrc: Path) -> tuple[str | None, bool]:
+    """The local ``[paths] default``, and whether it's settled.
+
+    Sapling reads an hgrc last-wins, so a store someone retargeted
+    by appending to its hgrc names the new repository, and an empty
+    value or ``%unset default`` really unsets. A ``%include`` after
+    the last local assignment can override it from a file this
+    parser doesn't resolve, and a continued value or a line Sapling
+    wouldn't parse leaves the reading just as doubtful, so those
+    shapes answer ``settled=False``. A local assignment after an
+    include settles it again, because Sapling applies the include
+    where it stands and the later line wins.
+    """
 
     try:
         lines = hgrc.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return None, True
+    value: str | None = None
     in_paths = False
+    included = False
+    continued = False
+    malformed = False
+    last_was_default = False
+    last_was_assignment = False
     for raw in lines:
         line = raw.strip()
-        if line.startswith("["):
-            in_paths = line == "[paths]"
+        if raw[:1] in (" ", "\t") and line:
+            # Indented lines continue the value above them; one
+            # with no assignment above it doesn't parse at all.
+            if last_was_default:
+                continued = True
+            elif not last_was_assignment:
+                malformed = True
             continue
-        if in_paths and "=" in line:
-            key, _, value = line.partition("=")
+        last_was_default = last_was_assignment = False
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("["):
+            section = re.fullmatch(r"\[([^\]]+)\]", line)
+            if section is None:
+                malformed = True
+                in_paths = False
+            else:
+                in_paths = section.group(1).strip() == "paths"
+            continue
+        if line.startswith("%"):
+            if re.match(r"%include\s+\S", line):
+                included = True
+            elif in_paths and re.fullmatch(r"%unset\s+default", line):
+                value = None
+                included = continued = False
+            elif not re.match(r"%unset\s+\S", line):
+                malformed = True
+            continue
+        if "=" not in line:
+            malformed = True
+            continue
+        last_was_assignment = True
+        if in_paths:
+            key, _, given = line.partition("=")
             if key.strip() == "default":
-                return value.strip() or None
-    return None
+                value = given.strip() or None
+                included = continued = False
+                last_was_default = True
+    return value, not (included or continued or malformed)
+
+
+def _hgrc_default_path(hgrc: Path) -> str | None:
+    """The ``[paths] default`` value in an hgrc, read last-wins."""
+
+    return _hgrc_default(hgrc)[0]
+
+
+def settled_default_path(path: Path) -> str | None:
+    """A backing's upstream where the local hgrc settles it, else None.
+
+    Identity needs more than a report does. Seed reports keep the
+    local last-wins value from :func:`backing_facts`, because an
+    unrelated ``%include`` after the default is common and refusing
+    to seed those sources would cost more than it protects. Naming
+    the repository a store holds is stronger: a later include could
+    have retargeted it, so an unsettled reading names nothing and
+    the caller falls back to spellings it can prove (#3383).
+    """
+
+    value, settled = _hgrc_default(path / ".hg" / "hgrc")
+    return value if settled else None
 
 
 def backing_facts(path: Path) -> dict[str, object]:
