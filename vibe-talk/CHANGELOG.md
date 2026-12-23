@@ -18,9 +18,13 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.18.2 — 2026-12-23
+
+The room a bookmark clear holds a block with now accounts for itself wherever it stands. A second clear on a different parent — a synced line arriving below what you're reading, say — gives back the earlier room instead of jumping the block by it, the room stays while it's still on screen and goes unseen once it isn't, and a room left in a hidden reader spends neither the documents list's scroll nor a gap over the next document you open. Thread cards get the same measured room, since their gap seam was releasing a margin the correction had already counted. (#3400 document-bookmarks)
+
 ## 0.18.1 — 2026-12-23
 
-Clearing a bookmark before a list's first item no longer drops that item a few pixels. The item's top margin only ever collapsed through the list, so the room the reader adds to hold the item at the head was counting it a second time; the first item carries no top margin now, and a document standing still doesn't move at all. (#3400 document-bookmarks)
+Clearing a bookmark before a list's first item no longer drops that item a few pixels. The item's top margin only ever collapsed through the list, so the room the reader adds to hold the item at the head was counting it a second time; the first item carries no top margin now, and a document standing still keeps its tops. (#3400 document-bookmarks)
 
 ## 0.18.0 — 2026-12-23
 

@@ -59,7 +59,10 @@ reflow shows the hold the press left standing, a short document
 clamps against the floor's raised maximum without breaking that hold,
 and a real wheel still breaks it. A list item cleared at the head
 stands beside them, since the room that holds it goes inside the list
-and only a picture can say how that reads.
+and only a picture can say how that reads, and two rooms in a row on
+different parents close the geometry: the second clear owes the room
+it drops, the room stays while it shows and goes unseen, and a hidden
+room spends neither the list's scroll nor the next open.
 
 The strip legs run on the device voice, at 400ms a character, because
 nothing ends a block by itself there and every move is one the walk
@@ -213,6 +216,31 @@ def list_head_document() -> str:
         "scrolls well past the room a clear leaves inside the list."
         for number in range(8))
     return f"{items}\n\n{after}\n"
+
+
+def rooms_document() -> str:
+    """One paragraph, then a list, with enough after both to scroll away.
+
+    The paragraph is what lets two head rooms stand on different parents
+    in a row: a clear at the head pads the body, and the list stands
+    close enough below it that its first item can take the line without
+    the reader scrolling the body's room off the top first.
+    """
+    items = "\n".join(
+        f"- Rooms item {number} carries its own plain words about the harbour "
+        "wall and the morning cart, so the walk can name it."
+        for number in range(8))
+    after = "\n\n".join(
+        f"Rooms paragraph {number} stands after the list with enough ordinary "
+        "detail about the ledgers and the counting of crates that the document "
+        "scrolls well past any room a clear leaves standing in it."
+        for number in range(8))
+    opening = (
+        "Rooms opening stands before the list with a few plain sentences of "
+        "its own about the quay and the morning cart, tall enough that its "
+        "start leaves the band while the list's first item is still near "
+        "the head of the screen and the room over it still shows.")
+    return f"{opening}\n\n{items}\n\n{after}\n"
 
 
 def nested_document() -> str:
@@ -1678,6 +1706,135 @@ def list_head_leg(page: Page, shape: Shape, shots: Path | None, notes: list[str]
 
 
 
+def rooms_leg(page: Page, shape: Shape, notes: list[str]) -> None:
+    """Two head rooms in a row, on different parents, and where they go.
+
+    One head room stands for the page, and a document is the first
+    caller that can ask for it on several parents in turn — the body
+    for a paragraph, a list for an item. The second clear therefore
+    owes the room it drops as well as its own line, or the item jumps
+    by the whole earlier room, which a synced bookmark arriving below
+    a held block would do to anybody. The same leg judges the room's
+    life after that, since the list-head leg's cleanup only tidied past
+    it: scrolling past the room's height isn't scrolling past the
+    room, a hidden reader's room doesn't spend the list's scroll, and
+    a document opening doesn't inherit its predecessor's gap.
+    """
+    what = "ends rooms"
+
+    def standing() -> dict[str, float]:
+        return cast(dict[str, float], page.evaluate(
+            """() => {
+              const pad = (node) => node
+                ? Number.parseFloat(getComputedStyle(node).paddingTop) : 0;
+              return { body: pad(document.getElementById('doc-body')),
+                       list: pad(document.querySelector('#doc-body ul')) };
+            }"""))
+
+    def line_before_item() -> None:
+        browser_waits.wait_until(
+            page,
+            """() => {
+                  const items = [...document.querySelectorAll('#doc-body li')];
+                  const lines = [...document.querySelectorAll('#doc-body .doc-bookmark-line')];
+                  return lines.length === 1 && lines[0].nextElementSibling === items[0];
+                }""",
+            f"{what}: one line before the first item")
+
+    scroll_to(page, "0")
+    press(page, shape, "#doc-bookmark", "the bar's bookmark")
+    wait_line(page, 0, what)
+    scroll_to(page, "0")
+    held_through(
+        page, 0,
+        lambda: press(page, shape, "#doc-body .doc-bookmark-clear", "the line's X"),
+        lambda: wait_line(page, None, what), f"{what}, the body's room arriving")
+    body_room = standing()["body"]
+    check(body_room > 10,
+          f"{what}: the premise, the body carries {body_room:.1f}px of head room, "
+          "so there's no earlier room for the next clear to drop")
+    # The item takes the line next, through the strip: scrolling it to
+    # the head would reclaim the body's room by construction, since
+    # that room ends where the opening starts, so a read standing on
+    # the item is the local shape of a line arriving under a held block.
+    blocks = cast(list[str], page.evaluate(
+        "() => [...document.querySelectorAll('#doc-body > p, #doc-body li')]"
+        ".map((one) => one.textContent.trim())"))
+    check(len(blocks) == 17 and blocks[1].startswith("Rooms item 0"),
+          f"{what}: the premise, the document drew {len(blocks)} blocks "
+          f"with {blocks[1][:24]!r} second")
+    start_held_read(page, shape, blocks, what)
+    jump_read(page, shape, blocks, 1)
+    check(standing()["body"] > 10,
+          f"{what}: the premise, the jump to the item reclaimed the body's room")
+    press(page, shape, "#read-bookmark", "the strip's bookmark")
+    line_before_item()
+    scroll_to(page, "0")
+    check(standing()["body"] > 10,
+          f"{what}: the premise, the body's room went before the second clear")
+    worst = held_through(
+        page, 0,
+        lambda: press(page, shape, "#doc-body .doc-bookmark-clear", "the line's X"),
+        lambda: wait_line(page, None, what),
+        f"{what}, the X dropping one room for another", selector="#doc-body li")
+    rooms = standing()
+    held_item = cast(Nested, page.evaluate(NESTED_JS))["items"][0]["top"]
+    check(measure(page)["band"]["scroll_top"] == 0 and rooms["body"] <= 0.5,
+          f"{what}: the reader or the old room still stands after the clear: {rooms}")
+    check(rooms["list"] > body_room + 20,
+          f"{what}: the list carries {rooms['list']:.1f}px where the body held "
+          f"{body_room:.1f}px, so the new room didn't take the dropped one in")
+    act(page, shape, "#read-aloud-stop")
+    harness.wait_stopped(page)
+    harness.settle_reader(page)
+    opening_top = measure(page)["blocks"][0]["top"]
+    held_item = cast(Nested, page.evaluate(NESTED_JS))["items"][0]["top"]
+    # Past the room's height, with the room itself still on screen.
+    early = int(rooms["list"] + 10)
+    scroll_to(page, str(early))
+    check(abs(standing()["list"] - rooms["list"]) <= 0.5,
+          f"{what}: scrolling {early}px reclaimed {rooms['list']:.1f}px of room "
+          "that still shows inside the list")
+    moved = opening_top - measure(page)["blocks"][0]["top"]
+    check(abs(moved - early) <= 1.5,
+          f"{what}: the opening moved {moved:.1f}px for a {early}px scroll, "
+          "so reclaiming the room jumped what stands above it")
+    # Wholly off the top, the room goes and the item rides the scroll alone.
+    found = scroll_to(page, "600")
+    check(standing()["list"] <= 0.5,
+          f"{what}: the room still stands after scrolling wholly past it: {standing()}")
+    item_top = cast(Nested, page.evaluate(NESTED_JS))["items"][0]["top"]
+    check(abs((held_item - item_top) - 600) <= 2,
+          f"{what}: the item moved {held_item - item_top:.1f}px for a 600px scroll, "
+          "so the reclaim didn't give back exactly what the room had moved")
+    # A room again, then Back: the list's own scroll isn't the reader's to spend.
+    scroll_to(page, "0")
+    press(page, shape, "#doc-bookmark", "the bar's bookmark")
+    wait_line(page, 0, what)
+    scroll_to(page, "0")
+    held_through(
+        page, 0,
+        lambda: press(page, shape, "#doc-body .doc-bookmark-clear", "the line's X"),
+        lambda: wait_line(page, None, what), f"{what}, a room to leave behind")
+    check(standing()["body"] > 10, f"{what}: no room stands to leave behind: {standing()}")
+    back_to_list(page, shape)
+    found = measure(page)
+    check(found["band"]["scroll_height"] - found["band"]["client_height"] > 250,
+          f"{what}: the premise, the list barely scrolls, so a hidden room "
+          f"spending its place wouldn't show: {found['band']}")
+    found = scroll_to(page, "200")
+    check(found["band"]["scroll_top"] >= 190,
+          f"{what}: the list stands at {found['band']['scroll_top']:.0f} for a 200px "
+          "scroll, so the hidden reader's room subtracted itself from it")
+    open_document(page, shape, "ends-rooms", "Rooms paragraph 7")
+    check(max(standing().values()) <= 0.5,
+          f"{what}: the reopened document inherited its predecessor's room: {standing()}")
+    notes.append(f"ends: a second clear on a different parent held the item to "
+                 f"{worst:.2f}px a frame with {rooms['list']:.0f}px standing in the "
+                 f"list, the room stayed while it showed and went unseen, and a "
+                 f"hidden room spent neither the list's scroll nor the next open")
+
+
 def geometry_legs(page: Page, shape: Shape, shots: Path | None, notes: list[str]) -> None:
     """The ends and the nested list, once, in the desk walk's context.
 
@@ -1702,6 +1859,9 @@ def geometry_legs(page: Page, shape: Shape, shots: Path | None, notes: list[str]
     back_to_list(page, shape)
     open_document(page, shape, "between-short", between_short_paragraphs()[0][:32])
     between_short_leg(page, shape, notes)
+    back_to_list(page, shape)
+    open_document(page, shape, "ends-rooms", "Rooms paragraph 7")
+    rooms_leg(page, shape, notes)
     back_to_list(page, shape)
 
 
@@ -1987,6 +2147,7 @@ def main() -> int:
         (work / "ends-long").write_text("\n\n".join(ends_paragraphs()) + "\n")
         (work / "ends-nested").write_text(nested_document())
         (work / "ends-list-head").write_text(list_head_document())
+        (work / "ends-rooms").write_text(rooms_document())
         # The ends words again, in a document of this leg's alone: the
         # foot leg left its line in ends-long, and the device voice
         # caches nothing for a second document to trip over.
@@ -2015,7 +2176,7 @@ def main() -> int:
                 server, lambda: call(base, "GET", "/healthz", READ_TOKEN), server_log)
             names = [name for shape in SHAPES for name in (shape.main, shape.huge, shape.other)]
             names += [NARROW.main, "ends-short", "ends-long", "ends-nested", "ends-list-head",
-                      "between-long", "between-short"]
+                      "between-long", "between-short", "ends-rooms"]
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": "Docs: " + " and ".join(f"https://paste.example/{name}" for name in names)})
             docs: list[dict[str, object]] = []

@@ -49,6 +49,9 @@ export interface DocumentsReaderDependencies {
    * moving the block a plain nudge asked to keep put.
    */
   holdRowAt?(area: HTMLElement, row: HTMLElement, delta: number): void;
+  /** Take away the scroll owner's rooms that belong to the body (`#3400`), where a
+   * document opens: its predecessor's room would stand as a gap over it. */
+  clearRoomsIn?(root: HTMLElement): void;
   byId(id: string): HTMLElement;
   /**
    * Read one document aloud through the page's shared read-aloud owner
@@ -2826,6 +2829,16 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     stopWatching();
     renderNavigator();
     drawStarFor(undefined);
+    // Nor does the room its bookmark held (`#3400`): the body itself
+    // survives the open, so room on it would stand as a blank gap over
+    // this document, and clearing a line here would then jump a block
+    // by that gap. Scoped to the body, since a channel list sharing
+    // this scroller may hold room of its own.
+    try {
+      deps.clearRoomsIn?.(deps.byId("doc-body"));
+    } catch {
+      // A host without the body keeps whatever room it had.
+    }
     // Nothing of the previous document stands under this key: the key
     // itself, no invented address, and the fetching state.
     drawTitle(key, undefined);

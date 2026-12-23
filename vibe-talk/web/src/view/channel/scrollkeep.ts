@@ -255,6 +255,9 @@ export interface ScrollKeeping {
    * and the floor under the content): for a keeper that places the reader right after (a filter
    * change), never a bare call. */
   clearTapRooms(): number;
+  /** Take away only the rooms that belong to `root` (`#3400`): for a document opening in a
+   * scroller it shares with a channel list, whose own room isn't the reader's to spend. */
+  clearRoomsIn(root: HTMLElement): void;
   /** The room above the rows of the list standing in `area`, else 0 (`#2285`). */
   headRoom(area: HTMLElement): number;
   /**
@@ -389,9 +392,13 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
   let roomList: HTMLElement | null = null;
   let roomPadding = "";
   /** The room above the rows held so a tapped row keeps its top where the list
-   * cannot scroll far enough up (`#2285`): its height, the list it stands in, and
-   * that list's own top padding as it was before the room. */
+   * cannot scroll far enough up (`#2285`): how far it moved the rows, the list
+   * it stands in, and that list's own top padding as it was before the room.
+   * The displacement and the padding are kept apart, because padding can stop
+   * a first row's margin collapsing through the list and move the rows by
+   * more than itself (`#3400`; the thread lists' gap seam does this today). */
   let headPx = 0;
+  let headPadPx = 0;
   let headList: HTMLElement | null = null;
   let headPadding = "";
   /** The list's own top padding in px when the room was added: the room stands on top of it. */
@@ -555,18 +562,66 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return floorBox !== null && floorPx > 0 && typeof area.contains === "function" && area.contains(floorBox);
   }
 
-  /** Give `list` `px` more room above its first row (`#2285`), on the list element itself. */
-  function addHeadRoom(list: HTMLElement, px: number): void {
-    if (typeof list.style !== "object" || px <= 0) return;
+  /** An element's drawn top, or null where this host lays nothing out for it. */
+  function measuredTop(element: Element): number | null {
+    if (typeof element.getBoundingClientRect !== "function") return null;
+    try {
+      const rect = element.getBoundingClientRect();
+      if (!rect || !Number.isFinite(rect.top)) return null;
+      return rect.top === 0 && rect.bottom === 0 ? null : rect.top;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Give `list` room above its first row until `row` has really moved `px`
+   * down (`#2285`, `#3400`), on the list element itself, and answer how far
+   * past `px` it had to go. The padding is measured rather than trusted:
+   * where it stops a first row's margin collapsing through the list, the
+   * rows move by the margin as well, so the padding settles smaller than
+   * the room it makes. A room smaller than that margin can't be landed by
+   * padding at all — any padding releases the whole margin — so the excess
+   * goes back to the caller, whose scroll absorbs it. `headPx` records the
+   * displacement either way, since that's what reclaiming the room undoes.
+   * A host whose rects don't follow its padding keeps the old arithmetic.
+   */
+  function addHeadRoom(list: HTMLElement, row: Element, px: number): number {
+    if (typeof list.style !== "object" || px <= 0) return 0;
     if (headList !== list) {
       clearHeadRoom();
       headList = list;
       headPadding = list.style.paddingTop || "";
       headBase = typeof getComputedStyle === "function" ? parseFloat(getComputedStyle(list).paddingTop) || 0 : 0;
       headPx = 0;
+      headPadPx = 0;
     }
-    headPx += px;
-    list.style.paddingTop = `${headBase + headPx}px`;
+    const setPad = (pad: number): void => {
+      headPadPx = pad;
+      list.style.paddingTop = `${headBase + pad}px`;
+    };
+    const before = measuredTop(row);
+    setPad(headPadPx + px);
+    if (before === null) {
+      headPx += px;
+      return 0;
+    }
+    let after = measuredTop(row);
+    if (after === null || after - before <= 0) {
+      headPx += px;
+      return 0;
+    }
+    let moved = after - before;
+    for (let tries = 0; tries < 2 && Math.abs(moved - px) > 0.01; tries += 1) {
+      const wantedPad = headPadPx + (px - moved);
+      if (wantedPad <= 0) break;
+      setPad(wantedPad);
+      after = measuredTop(row);
+      if (after === null) break;
+      moved = after - before;
+    }
+    headPx += moved;
+    return moved - px;
   }
 
   /** Take the rooms a tap held away (`#2285`): the room above the rows, whose height it
@@ -576,16 +631,35 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return clearHeadRoom();
   }
 
-  /** Take the held room above the rows away and answer its height (`#2285`). */
+  /** Take the held room above the rows away and answer how far it had moved them (`#2285`). */
   function clearHeadRoom(): number {
     if (headList === null) return 0;
     const px = headPx;
     headList.style.paddingTop = headPadding;
     headList = null;
     headPx = 0;
+    headPadPx = 0;
     headPadding = "";
     headBase = 0;
     return px;
+  }
+
+  /**
+   * Take away only the rooms that belong to `root` (`#3400`): the head and
+   * foot room standing in it, and the floor under the pane that holds it.
+   * A document opening asks for this, since the room its predecessor's
+   * bookmark held would otherwise stand as a blank gap over the new
+   * document, while a channel list's room in the same scroller isn't the
+   * reader's to spend.
+   */
+  function clearRoomsIn(root: HTMLElement): void {
+    const belongs = (element: HTMLElement | null): boolean => element !== null
+      && (element === root
+        || (typeof root.contains === "function" && root.contains(element))
+        || (typeof element.contains === "function" && element.contains(root)));
+    if (belongs(headList)) clearHeadRoom();
+    if (belongs(roomList)) clearFootRoom();
+    if (belongs(floorBox)) clearFloor();
   }
 
   /** The room held above the rows of the list standing in `area`, else 0 (`#2285`). */
@@ -595,12 +669,31 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
 
   /**
    * Reclaim the room above the rows once it is scrolled wholly off the top (`#2285`): the
-   * room goes and the place moves up by its height in the same task, so no frame shows
-   * the rows move. Where some of it still shows, it stays.
+   * room goes and the place moves up by how far the room had moved the rows, in the same
+   * task, so no frame shows anything below it move. The room's own place is what says
+   * it's off the top, not the scroll offset (`#3400`): a document's room can stand well
+   * below the scroller's head, inside a list under two paragraphs, and reclaiming it at
+   * a scroll of its height held the rows while jumping everything above the room down by
+   * that height. A room nobody can see isn't reclaimed at all, since another view
+   * scrolling in the shared scroller shouldn't spend its place on a hidden document. A
+   * host that draws no boxes keeps the scroll-offset test alone.
    */
   function reclaimHeadRoom(area: HTMLElement): void {
     const px = headRoom(area);
-    if (px <= 0 || area.scrollTop < px) return;
+    if (px <= 0 || headList === null || area.scrollTop < px) return;
+    if (typeof headList.getBoundingClientRect === "function"
+      && typeof area.getBoundingClientRect === "function") {
+      const listTop = measuredTop(headList);
+      let areaTop: number | null = null;
+      try {
+        const rect = area.getBoundingClientRect();
+        areaTop = rect && Number.isFinite(rect.top) ? rect.top : null;
+      } catch {
+        areaTop = null;
+      }
+      if (listTop === null || areaTop === null) return;
+      if (listTop + px > areaTop + 0.5) return;
+    }
     const top = area.scrollTop;
     clearHeadRoom();
     noteOwnWrite();
@@ -691,10 +784,24 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     }
     const list = row.parentNode as HTMLElement | null;
     if (!list) return;
-    addHeadRoom(list, -wanted);
-    if (area.scrollTop !== 0) {
+    // One head room stands for the page, and a document can ask for it on
+    // several parents in turn — the body for a paragraph, a list for an
+    // item (`#3400`). Dropping the old room moves the row by its whole
+    // height where it stood above, and the delta was measured while it
+    // still stood, so what the drop did joins what the new room owes
+    // rather than jumping the row by the earlier room.
+    let need = -wanted;
+    if (headList !== null && headList !== list) {
+      const before = measuredTop(row);
+      clearHeadRoom();
+      const after = measuredTop(row);
+      if (before !== null && after !== null) need += before - after;
+    }
+    const excess = need > 0 ? addHeadRoom(list, row, need) : -need;
+    const place = Math.max(0, excess);
+    if (area.scrollTop !== place) {
       noteOwnWrite();
-      area.scrollTop = 0;
+      area.scrollTop = place;
       noteWritten(area);
     }
   }
@@ -1633,6 +1740,6 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return onScreen;
   }
 
-  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, userMovedSinceIn, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
+  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, userMovedSinceIn, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, clearRoomsIn, headRoom,
     heldComposerTop: composerBefore, keepComposer: (area: HTMLElement, beforeTop: number) => keepComposerInView(area, beforeTop) };
 }

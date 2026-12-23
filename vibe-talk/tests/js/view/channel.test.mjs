@@ -1242,6 +1242,127 @@ test("`#2285 vibe-talk-labels-browser-tapped-message-jumps`: a tapped row keeps 
   assert.equal(row.getBoundingClientRect().top, seen, "reclaiming the room moved the row");
 });
 
+test("`#3400 document-bookmarks`: head room accounts for the room it drops, the margin its padding releases, and where it really stands", () => {
+  const { createScrollKeeping } = CHANNEL_VIEW;
+  const px = (value) => parseFloat(value) || 0;
+  // A scroller with boxes: unlike the `#2285` fake above, rects follow the padding and
+  // the scroll, a list can stand well below the head, and a hidden list draws nothing.
+  // The fake with one list at the top is what hid all three faults here.
+  const rig = () => {
+    const handlers = {};
+    const state = { top: 0 };
+    const area = {
+      clientHeight: 500, scrollHeight: 3000,
+      get scrollTop() { return state.top; },
+      set scrollTop(value) { state.top = Math.min(Math.max(value, 0), 2500); },
+      getBoundingClientRect: () => ({ top: 0, bottom: 500, height: 500 }),
+      addEventListener: (type, fn) => { handlers[type] = fn; },
+      contains: () => true,
+    };
+    const els = { "discord-log": { children: [] }, "pinned-log": { children: [] }, "scroll-area": area,
+      "load-older": { hidden: true, getBoundingClientRect: () => ({ top: 0, bottom: 0 }) }, transcript: { children: [] } };
+    const keep = createScrollKeeping({
+      el: (id) => els[id], onMain: () => true, currentView: () => "discord", channelView: () => "main", pinnedOnly: () => false,
+      heldFilterRow: () => null, searchWalk: () => null, atBottom: () => false,
+      scrollToNewest: () => {}, renderJumpNewest: () => {}, setJumpNewest: () => {},
+    });
+    return { handlers, state, area, keep };
+  };
+
+  // A document: a heading on the body, an item in a list below it, and a channel
+  // list sharing the scroller. Clearing a line shifts everything below it up.
+  {
+    const { handlers, state, area, keep } = rig();
+    let headingShift = 0, itemShift = 0, hidden = false;
+    const body = { style: { paddingTop: "", paddingBottom: "" }, children: [],
+      contains: (el) => el === ul,
+      getBoundingClientRect: () => hidden ? { top: 0, bottom: 0, height: 0 }
+        : { top: 50 - state.top, bottom: 2000 - state.top, height: 1950 } };
+    const ul = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
+      parentNode: body,
+      getBoundingClientRect: () => ({ top: 180 + px(body.style.paddingTop) - state.top,
+        bottom: 900 - state.top, height: 720 }) };
+    const chan = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
+      getBoundingClientRect: () => ({ top: -state.top, bottom: 900 - state.top, height: 900 }) };
+    const heading = { parentNode: body, getAttribute: () => null,
+      getBoundingClientRect: () => { const t = 100 + px(body.style.paddingTop) + headingShift - state.top; return { top: t, bottom: t + 30 }; } };
+    const item = { parentNode: ul, getAttribute: () => null,
+      getBoundingClientRect: () => { const t = 200 + px(body.style.paddingTop) + px(ul.style.paddingTop) + itemShift - state.top; return { top: t, bottom: t + 20 }; } };
+    let chanShift = 0;
+    const chanRow = { parentNode: chan, getAttribute: () => null,
+      getBoundingClientRect: () => { const t = 300 + px(chan.style.paddingTop) + chanShift - state.top; return { top: t, bottom: t + 40 }; } };
+
+    // A clear at the head pads the body; the next clear, in the list below, has to
+    // give back the room it drops as well as its own line, or the item jumps by 48.
+    headingShift = -48; itemShift = -48;
+    keep.holdRowAt(area, heading, -48);
+    assert.equal(heading.getBoundingClientRect().top, 100);
+    assert.equal(keep.headRoom(area), 48);
+    const stood = item.getBoundingClientRect().top;
+    itemShift -= 36;
+    keep.holdRowAt(area, item, -36);
+    assert.equal(item.getBoundingClientRect().top, stood,
+      "the second head room jumped the item by the room it dropped");
+    assert.equal(body.style.paddingTop, "", "the old room still stands on the body");
+    assert.equal(keep.headRoom(area), 84, "the new room is not the line plus the dropped room");
+    assert.equal(state.top, 0);
+
+    // Scrolling past the room's height isn't scrolling past the room: it stands
+    // inside a list below the heading, and reclaiming it here would jump the
+    // heading down by its height while holding the item.
+    state.top = 100;
+    handlers.scroll();
+    assert.equal(keep.headRoom(area), 84, "room still on screen was reclaimed by its height alone");
+    assert.equal(state.top, 100);
+    // Wholly off the top, it goes, and nothing below it moves.
+    state.top = 400;
+    const seen = item.getBoundingClientRect().top;
+    handlers.scroll();
+    assert.equal(keep.headRoom(area), 0, "room scrolled wholly off the top was not reclaimed");
+    assert.equal(state.top, 316);
+    assert.equal(item.getBoundingClientRect().top, seen, "reclaiming the room moved the item");
+
+    // A hidden document's room doesn't spend another view's scroll.
+    state.top = 0; headingShift -= 48; itemShift -= 48;
+    keep.holdRowAt(area, heading, -48);
+    assert.equal(keep.headRoom(area), 48);
+    hidden = true;
+    state.top = 200;
+    handlers.scroll();
+    assert.equal(state.top, 200, "a hidden room subtracted itself from another view's scroll");
+    assert.equal(keep.headRoom(area), 48);
+    hidden = false;
+
+    // Opening a document takes its predecessor's room, and only that room.
+    keep.clearRoomsIn(body);
+    assert.equal(keep.headRoom(area), 0, "the predecessor's room still stands over the document");
+    state.top = 0; chanShift = -30;
+    keep.holdRowAt(area, chanRow, -30);
+    keep.clearRoomsIn(body);
+    assert.equal(keep.headRoom(area), 30, "the reader spent a channel list's room");
+  }
+
+  // The thread lists: a first card's 36px gap seam collapses with the list's own
+  // 12px, so padding releases 12px more than itself. The owner measures the row
+  // rather than trusting the padding, and records the displacement it made.
+  for (const [need, pad, room, scroll] of [[36, "24px", 36, 0], [2, "2px", 14, 12]]) {
+    const { state, area, keep } = rig();
+    let shift = 0;
+    const list = { style: { paddingTop: "", paddingBottom: "" }, children: [], contains: () => false,
+      getBoundingClientRect: () => ({ top: 20 - state.top, bottom: 900 - state.top, height: 880 }) };
+    const row = { parentNode: list, getAttribute: () => null,
+      getBoundingClientRect: () => { const p = px(list.style.paddingTop);
+        const t = 100 + p + (p > 0 ? 12 : 0) + shift - state.top; return { top: t, bottom: t + 40 }; } };
+    shift = -need;
+    keep.holdRowAt(area, row, -need);
+    assert.equal(row.getBoundingClientRect().top, 100,
+      `a ${need}px room didn't hold a card whose margin the padding releases`);
+    assert.equal(list.style.paddingTop, pad);
+    assert.equal(keep.headRoom(area), room, "the room recorded isn't the displacement it made");
+    assert.equal(state.top, scroll);
+  }
+});
+
 test("`#1251 scroll-single-owner`: a redraw that replaces the anchor row is held by the row re-found by id", () => {
   const { createScrollKeeping } = CHANNEL_VIEW;
   let shift = 0;

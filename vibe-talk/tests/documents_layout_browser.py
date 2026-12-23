@@ -121,8 +121,10 @@ def check_reader_layout(page: Page, *, desktop: bool) -> None:
             h2Rule: rule(body.querySelector('h2')),
             listMarginTop: parseFloat(
               getComputedStyle(body.querySelector('ul')).marginTop),
+            /* The second item: the first carries no top margin at all
+               (#3400), so measuring it says nothing about dense items. */
             itemMarginTop: parseFloat(
-              getComputedStyle(body.querySelector('li')).marginTop),
+              getComputedStyle(body.querySelectorAll('li')[1]).marginTop),
             h1Size: size(body.querySelector('h1')),
             h2Size: size(body.querySelector('h2')),
             h3Size: size(body.querySelector('h3')),

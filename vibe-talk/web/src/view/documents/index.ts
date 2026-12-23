@@ -41,6 +41,8 @@ export interface DocumentsViewDependencies {
   nudge(scroller: HTMLElement, delta: number): void;
   /** `#3400`: the scroll owner's room-holding write, for the bookmark line. */
   holdRowAt?(area: HTMLElement, row: HTMLElement, delta: number): void;
+  /** `#3400`: the scroll owner's scoped room clear, for a document opening. */
+  clearRoomsIn?(root: HTMLElement): void;
   toPosition(scroller: HTMLElement, top: number): void;
   toFoot(scroller: HTMLElement): void;
   byId(id: string): HTMLElement;
@@ -286,6 +288,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     intoView: deps.intoView,
     nudge: deps.nudge,
     holdRowAt: deps.holdRowAt,
+    clearRoomsIn: deps.clearRoomsIn,
     readDocument: deps.readDocument,
     stopSpeaking: deps.stopSpeaking,
     star: {

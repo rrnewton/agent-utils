@@ -1561,6 +1561,7 @@ const documentsView = createDocumentsView({
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),
   nudge: (scroller, delta) => scrollKeeping.nudge(scroller, delta),
   holdRowAt: (area, row, delta) => scrollKeeping.holdRowAt(area, row, delta),
+  clearRoomsIn: (root) => scrollKeeping.clearRoomsIn(root),
   toPosition: (scroller, top) => scrollKeeping.toPosition(scroller, top),
   toFoot: (scroller) => scrollKeeping.toFoot(scroller),
   api: (path, options) => api(path, options),
