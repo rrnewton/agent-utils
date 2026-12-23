@@ -284,11 +284,19 @@ class Walk:
     def ask(self, question: str) -> None:
         self.page.fill("#discuss-followup", question)
         self.page.click("#discuss-send")
+        # `#3319`: the question stands at once, as an optimistic paragraph in the Latest
+        # block, and Send comes back when the follow-up POST resolves — both before the
+        # record read draws the new pair, so the block's text can't say the answer is
+        # here. The drawn pair's header can: drawing it replaces the block's children,
+        # which takes the optimistic paragraph away and puts this question in the
+        # sticky header (the whole-plan run of 2026-12-22 read the previous question
+        # there while the record was still in flight).
         self.page.wait_for_function(
-            f"() => !document.getElementById('discuss-latest').hidden"
-            f" && document.getElementById('discuss-latest').textContent.includes({json.dumps(question)})"
-            # `#3319`: the question stands at once, so wait for the answer too.
-            " && !document.getElementById('discuss-send').disabled")
+            "() => { const latest = document.getElementById('discuss-latest');"
+            " const head = latest.querySelector('.discuss-qa > summary');"
+            f" return !latest.hidden && head !== null && head.textContent.includes({json.dumps(question)})"
+            " && latest.querySelector('.discuss-sending') === null"
+            " && !document.getElementById('discuss-send').disabled; }")
 
     def drag_head(self, dy: float) -> None:
         """Drag the timeline's header row (the boundary) by `dy` px: a finger on the phone, the mouse on the desk."""
