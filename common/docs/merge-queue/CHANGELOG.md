@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.2.1] - 2026-12-23
+
+### Fixed
+
+- A same-commit rerun handle goes only to a culprit-search probe rerunning
+  tests the red run failed. A batch, remainder or widening run at an
+  already validated commit keeps its whole
+  selection, and a green, refused or cancelled run no longer replaces the
+  red run's handle (#3253 hosted-flake-conditions).
+
 ## [0.2.0] - 2026-12-16
 
 ### Changed

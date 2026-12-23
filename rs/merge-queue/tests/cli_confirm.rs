@@ -61,8 +61,15 @@ fn setup(tag: &str, validator: &str, extra: &[&str]) -> Fixture {
 
 /// `run --json` with `$RERUNS` set; the report and the `$RERUNS` path.
 fn run(fx: &Fixture) -> (Value, PathBuf) {
+    run_with(fx, &[])
+}
+
+/// [`run`], with more environment for the queue process.
+fn run_with(fx: &Fixture, extra: &[(&str, &str)]) -> (Value, PathBuf) {
     let reruns = fx.root.join("reruns");
-    let out = fx.mq_env(&["run", "--json"], &[("RERUNS", reruns.to_str().unwrap())]);
+    let mut env = vec![("RERUNS", reruns.to_str().unwrap())];
+    env.extend_from_slice(extra);
+    let out = fx.mq_env(&["run", "--json"], &env);
     let report = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap_or_else(|e| {
         panic!(
             "bad report JSON ({e}): {}",
@@ -363,8 +370,20 @@ exit $rc"#,
 }
 
 /// Like [`RUNNER`], and a test file that says FLAKY fails unless the run is a same-commit rerun.
+/// A handed handle is recorded with the purpose that got it. The batch holding `b` without
+/// `c` waits until a batch holding all three changes starts a second time, which is #3 validating
+/// speculatively on top of #2 after #1 lands; without the wait, whether #3 starts before #2 is
+/// decided is a coin toss on who finishes first.
 const FLAKY_RUNNER: &str = r#"echo "run-$$" > "$MQ_HANDLE_FILE"
-[ -n "$MQ_RERUN_FROM" ] && echo "$MQ_RERUN_FROM" >> "$RERUNS"
+d=$(dirname "$RERUNS")
+[ -n "$MQ_RERUN_FROM" ] && echo "$MQ_PURPOSE $MQ_RERUN_FROM" >> "$RERUNS"
+if [ -f tests/b ] && [ -f tests/c ]; then
+  if [ -e "$d/all-three-once" ]; then touch "$d/all-three-again"; else touch "$d/all-three-once"; fi
+fi
+if [ "$MQ_SELECTION" = all ] && [ -f tests/b ] && [ ! -f tests/c ]; then
+  i=0; while [ ! -e "$d/all-three-again" ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done
+  [ -e "$d/all-three-again" ] || exit 1
+fi
 if [ "$MQ_SELECTION" = tests ]; then set -- $MQ_TESTS; else set -- $(ls tests); fi
 rc=0
 for t in "$@"; do
@@ -394,7 +413,10 @@ fn split_red_batches_splits_a_red_batch_and_confirms_each_single_before_ejecting
     for (pr, head) in [("1", "a"), ("2", "b"), ("3", "c")] {
         fx.mq_ok(&["submit", pr, "--head", head]);
     }
-    let (report, reruns) = run(&fx);
+    // Pin the committer date, so rebuilding #2 and then #3 on top of it reproduces the red
+    // batch's exact commit. Unpinned, the rebuild only lands on that commit when it happens
+    // in the same second as the first build, which is how the hosted run met it.
+    let (report, reruns) = run_with(&fx, &[("GIT_COMMITTER_DATE", "1767225600 +0000")]);
     // Split, not searched: every probe is a single's same-commit rerun (the base is trusted, so
     // it is never probed), none a prefix of several changes of the red batch.
     let validations = report["validations"].as_array().unwrap();
@@ -418,11 +440,28 @@ fn split_red_batches_splits_a_red_batch_and_confirms_each_single_before_ejecting
     // #3 failed once and passed on its rerun: it lands, its failure recorded as flaky.
     let landed: Vec<i64> = landed(&report).into_iter().flatten().collect();
     assert!(landed.contains(&1) && landed.contains(&3), "{report}");
-    // Each single was confirmed by one rerun of the same commit, handed the red run's handle.
+    // #3 really did validate speculatively at the red batch's own commit, as a batch of its
+    // own with the whole suite selected. That run is no rerun of anything, so a handle handed
+    // to it would tell a runner that reruns only an earlier run's failures to skip the rest
+    // of the suite it was asked for, and its FLAKY test would pass unconfirmed.
+    assert!(
+        validations.iter().any(|v| v["purpose"] == "batch"
+            && v["prs"] == serde_json::json!([3])
+            && v["commit"] == validations[0]["commit"]),
+        "no speculative batch at the red batch's commit: {report}"
+    );
+    // Each single was confirmed by one rerun of the same commit, handed the red run's handle,
+    // and those probes are the only runs handed one.
     let handed: Vec<String> = std::fs::read_to_string(&reruns)
         .unwrap_or_default()
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(handed.len(), 2, "{handed:?}");
+    assert_eq!(handed.len(), 2, "{handed:?}: {report}");
+    assert!(
+        handed
+            .iter()
+            .all(|line| line.starts_with("candidate-probe ")),
+        "{handed:?}: {report}"
+    );
 }

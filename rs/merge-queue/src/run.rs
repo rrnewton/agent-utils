@@ -38,7 +38,7 @@
 //! flight, so a free slot does not wait for the run to end.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -742,6 +742,58 @@ struct Job {
     /// The batch was built on the base itself as a disjoint root (see [`Flight::rooted`]);
     /// carried to the donor job so the stale sweeps can keep it under `keep_stale_roots`.
     rooted: bool,
+}
+
+/// The handle a red validation left for a rerun of its own failures, with
+/// what that validation actually failed. The queue keeps the latest one per
+/// commit, because a green, refused or cancelled run has no failures for a
+/// runner to rerun and must not replace the red run a probe is confirming.
+struct RerunHandle {
+    handle: String,
+    dir: PathBuf,
+    /// The selection the red run was asked for. An unattributed search can
+    /// only rerun that exact selection, so it is what such a handle serves.
+    selection: Selection,
+    failed: BTreeSet<TestId>,
+    unattributed: bool,
+}
+
+impl RerunHandle {
+    fn of(selection: &Selection, ran: &Ran, dir: &Path) -> Option<Self> {
+        if !ran.reproduces() {
+            return None;
+        }
+        Some(Self {
+            handle: ran.handle.clone()?,
+            dir: dir.to_owned(),
+            selection: selection.clone(),
+            failed: ran.failed(),
+            unattributed: ran.results.unattributed,
+        })
+    }
+
+    /// Whether `job`, at this handle's commit, is a rerun of the failures
+    /// the handle names. Only a culprit-search probe ever is: a batch, a
+    /// remainder and a widening run each owe the selection they were asked
+    /// for, and a runner handed a handle may run only the earlier run's
+    /// failures instead. Those jobs do reach an already validated commit:
+    /// a change validating speculatively on top of a red batch's singles
+    /// rebuilds that batch's tip when the rebuild lands in the same second,
+    /// and a widening run revalidates the base itself. A probe asking for a
+    /// test this run didn't fail gets no handle either, since that test
+    /// isn't in the failures a rerun would run.
+    fn serves(&self, job: &Job) -> bool {
+        if job.purpose != "probe" {
+            return false;
+        }
+        if self.unattributed {
+            return job.selection == self.selection;
+        }
+        let failed = Selection::of(self.failed.iter().cloned());
+        job.selection
+            .tests()
+            .is_some_and(|tests| !tests.is_empty() && tests.iter().all(|test| failed.covers(test)))
+    }
 }
 
 /// A batch's place in the speculation window.
@@ -1487,9 +1539,9 @@ pub struct Runner<'a> {
     started: Instant,
     report: Mutex<RunReport>,
     events: Mutex<std::fs::File>,
-    /// Latest runner handle and validation directory per validated commit, for same-commit
-    /// reruns (`MQ_RERUN_FROM`, `MQ_RERUN_OF`).
-    handles: Mutex<BTreeMap<String, (String, PathBuf)>>,
+    /// Latest red run's handle per validated commit, for same-commit reruns
+    /// (`MQ_RERUN_FROM`, `MQ_RERUN_OF`; see [`RerunHandle`]).
+    handles: Mutex<BTreeMap<String, RerunHandle>>,
     /// Budgeted hosting client, when landed pull requests are to be closed.
     hosting: Option<crate::github::Hosting>,
     /// Donor validators, when `validator.offload` is not off.
@@ -4479,16 +4531,17 @@ impl<'a> Runner<'a> {
                 job.policy
             ),
         );
-        // A rerun at a commit already validated gets that run's handle, so a runner that can
-        // rerun only the failed parts of an earlier run (at the same commit) can do so. Only
-        // with same-commit confirmation on: off, the queue asks for no rerun.
+        // A probe rerunning an earlier red run's failures at the same commit gets that run's
+        // handle, so a runner that can rerun only the failed parts can do so. Nothing else at
+        // that commit is a rerun (see `RerunHandle::serves`). Only with same-commit
+        // confirmation on: off, the queue asks for no rerun.
         let mut extra: Vec<(String, String)> = lock(&self.handles)
             .get(&job.commit)
-            .filter(|_| self.config.validator.confirm_reruns)
-            .map(|(handle, previous)| {
+            .filter(|previous| self.config.validator.confirm_reruns && previous.serves(&job))
+            .map(|previous| {
                 vec![
-                    ("MQ_RERUN_FROM".to_owned(), handle.clone()),
-                    ("MQ_RERUN_OF".to_owned(), previous.display().to_string()),
+                    ("MQ_RERUN_FROM".to_owned(), previous.handle.clone()),
+                    ("MQ_RERUN_OF".to_owned(), previous.dir.display().to_string()),
                 ]
             })
             .unwrap_or_default();
@@ -4578,8 +4631,8 @@ impl<'a> Runner<'a> {
             ran.results
                 .require(&Selection::of(job.extra.iter().cloned()));
         }
-        if let Some(handle) = &ran.handle {
-            lock(&self.handles).insert(job.commit.clone(), (handle.clone(), dir.clone()));
+        if let Some(handle) = RerunHandle::of(&job.selection, &ran, &dir) {
+            lock(&self.handles).insert(job.commit.clone(), handle);
         }
         let failed: Vec<TestId> = if ran.cancelled {
             Vec::new()
@@ -11893,6 +11946,82 @@ mod unit {
         assert_eq!(probe_mq_purpose(1, 3), "probe");
         assert_eq!(probe_mq_purpose(2, 3), "probe");
         assert_eq!(probe_mq_purpose(3, 3), "candidate-probe");
+    }
+
+    #[test]
+    fn a_rerun_handle_serves_only_a_probe_of_the_tests_that_failed() {
+        // #3253 hosted-flake-conditions: the documented runner answers a
+        // handle by rerunning only that run's failures, so handing one to
+        // any other job at the commit would shrink what that job runs.
+        let job = |purpose: &'static str, selection: Selection| Job {
+            purpose,
+            mq_purpose: purpose,
+            prs: vec![7],
+            commit: "c".repeat(40),
+            parent: "b".repeat(40),
+            base: "b".repeat(40),
+            speculation: None,
+            selection,
+            policy: "all".to_owned(),
+            extra: BTreeSet::new(),
+            peripheral: false,
+            rooted: false,
+        };
+        let tests = |ids: &[&str]| Selection::of(ids.iter().map(|id| TestId::parse(id).unwrap()));
+        let dir = PathBuf::from("validations/0001-batch");
+        let mut red = probe_ran(Some("b"));
+        red.results.record(TestResult {
+            id: TestId::step("c"),
+            outcome: Outcome::Fail,
+            duration_ms: None,
+            log: None,
+        });
+        red.handle = Some("run-1".to_owned());
+        let handle = RerunHandle::of(&Selection::All, &red, &dir).unwrap();
+        assert!(handle.serves(&job("probe", tests(&["b", "c"]))));
+        assert!(handle.serves(&job("probe", tests(&["b"]))));
+        // A failed whole step covers a case inside it.
+        assert!(handle.serves(&job("probe", tests(&["b::case"]))));
+        // The same commit as a batch, a remainder or a widening run still
+        // owes its whole selection.
+        for purpose in ["batch", "remainder", "widen"] {
+            assert!(!handle.serves(&job(purpose, Selection::All)), "{purpose}");
+            assert!(!handle.serves(&job(purpose, tests(&["b"]))), "{purpose}");
+        }
+        // A probe of more than this run failed would lose the rest.
+        assert!(!handle.serves(&job("probe", Selection::All)));
+        assert!(!handle.serves(&job("probe", tests(&["b", "d"]))));
+        assert!(!handle.serves(&job("probe", tests(&[]))));
+
+        // Nothing but a red run leaves a handle, so a later green or a
+        // cancelled speculative run can't replace the one being confirmed.
+        let mut green = probe_ran(None);
+        green.handle = Some("run-2".to_owned());
+        assert!(RerunHandle::of(&Selection::All, &green, &dir).is_none());
+        for spoil in [
+            |ran: &mut Ran| ran.cancelled = true,
+            |ran: &mut Ran| ran.refused = true,
+            |ran: &mut Ran| ran.handle = None,
+        ] {
+            let mut ran = probe_ran(Some("b"));
+            ran.handle = Some("run-3".to_owned());
+            spoil(&mut ran);
+            assert!(RerunHandle::of(&Selection::All, &ran, &dir).is_none());
+        }
+
+        // An unattributed red names no failed test, and its search reruns
+        // the selection it was asked for: that exact probe, and no other.
+        let mut unattributed = probe_ran(None);
+        unattributed.exit = Some(1);
+        unattributed.results.unattributed = true;
+        unattributed.handle = Some("run-4".to_owned());
+        let handle = RerunHandle::of(&Selection::All, &unattributed, &dir).unwrap();
+        assert!(handle.serves(&job("probe", Selection::All)));
+        assert!(!handle.serves(&job("probe", tests(&["b"]))));
+        assert!(!handle.serves(&job("batch", Selection::All)));
+        let handle = RerunHandle::of(&tests(&["b", "c"]), &unattributed, &dir).unwrap();
+        assert!(handle.serves(&job("probe", tests(&["b", "c"]))));
+        assert!(!handle.serves(&job("probe", tests(&["b"]))));
     }
 
     #[test]
