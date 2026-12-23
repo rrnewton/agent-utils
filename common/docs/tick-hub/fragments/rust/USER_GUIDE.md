@@ -64,3 +64,9 @@ release manifest at `dist_url` (default `https://static.rust-lang.org/dist`),
 and relays `HEALTH:` plus `ACTION: rust-toolchain-age` when the lag exceeds
 `max_lag_days` (default `90`). Unpinned channels or unreadable manifests exit
 75 (`NO_RESULT`).
+
+`plan --json` prints one `tick-hub-plan/v1` document carrying the config path,
+the clock it judged at and the due headers in config order, while
+`history --json` keeps every field it already had and gains the
+`tick-hub-history/v1` schema beside them. A reader or tick whose report would
+not write returns 1, without persisting cadence.

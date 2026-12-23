@@ -244,6 +244,7 @@ pub fn render_history_json(
     let dry_count = runs.iter().filter(|r| r.mode == "dry-run").count();
     let with_actions = runs.iter().filter(|r| r.actions_emitted > 0).count();
     let mut root = Map::new();
+    root.insert("schema".into(), Value::String("tick-hub-history/v1".into()));
     root.insert("hours".into(), Value::Number(hours.into()));
     root.insert("now".into(), Value::Number(now.into()));
     root.insert("total".into(), Value::Number((runs.len() as u64).into()));

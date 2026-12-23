@@ -192,7 +192,7 @@ impl OpsState {
             .map_err(|error| StateError(format!("cannot serialize YAML: {error}")))
     }
 
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         let mut root = serde_json::Map::new();
         root.insert("enabled".into(), Value::Bool(self.enabled));
         root.insert(

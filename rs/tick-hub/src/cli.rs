@@ -1,4 +1,10 @@
 //! Command-line frontend for the tick engine.
+//!
+//! The readers (`plan`, `history`, `state`, `list`) answer `--json` with one
+//! versioned document, and a refused line that asked for it answers one
+//! error document. `tick` refuses the flag: its line protocol streams and
+//! flushes as gates finish, so a single document at the end would lose
+//! exactly what a killed tick had determined.
 
 use std::env;
 use std::ffi::OsString;
@@ -73,7 +79,7 @@ automation to dispatch. Common host checks activate by name; reminders and gates
 
 fn root_help(c: Palette) -> String {
     format!(
-        "usage: {PROG} [-h] [--version] [--userguide] <command> ...\n\n\
+        "usage: {PROG} [-h] [--version] <command> ...\n\n\
 {}\n\n\
 positional arguments:\n\
   <command>\n\
@@ -85,12 +91,11 @@ positional arguments:\n\
     json        re-emit the config as canonical JSON\n\
     yaml        re-emit the config as YAML\n\
     catalog     list the common health checks you can activate by name\n\
-    quickstart  print a self-contained getting-started guide\n\n\
+    quickstart  print a self-contained getting-started guide\n\
+    userguide   print the full embedded user guide (the complete reference)\n\n\
 options:\n\
   -h, --help    show this help message and exit\n\
-  --version     show program's version number and exit\n\
-  --userguide   print the full embedded user guide (the complete reference)\n\
-                and exit\n\n\
+  --version     show program's version number and exit\n\n\
 {}\n\
   {}                          {}\n\
   {}              {}\n\
@@ -115,7 +120,7 @@ options:\n\
         c.cyan("tick-hub state --state host.yaml"),
         c.dim("# validate + show the ops-state lines"),
         c.dim("The fired-state (cadence epochs + reserved retry diagnostics) lives at ./.tick-hub/state by"),
-        c.dim("default (override with --fired-state or $TICK_HUB_STATE); it is written only on --flush.")
+        c.dim("default (override with --fired-state or $TICK_HUB_STATE); it is written only on --flush.\nNothing is discovered: --config always names the reminder set, because each manager\nowns its own and tick runs the shell gates that file declares. plan, history, list and\nstate answer --json; tick streams lines instead. Exit 0 ran or printed, 1 could not\nwrite the report, 2 bad line or input.")
     )
 }
 
@@ -208,7 +213,7 @@ fn quickstart(c: Palette) -> String {
   ./.tick-hub/state by default. The file is written\n\
   only with {}; a dry run mutates nothing. {} lists due reminder headers without\n\
   running gates or health checks and never writes state, so it refuses {}.\n\n\
-{}  0 = tick or plan ran | 2 = bad usage / bad config or state file",
+{}  0 = tick ran or a reader printed | 1 = report would not write |\n  2 = bad line, config or state. plan, history, list and state answer --json; a tick\n  streams lines instead, and tick-hub userguide has the full contract.",
         banner(c),
         c.bold("The idea"),
         c.dim("- one heartbeat, many cadenced reminders, machine-readable output"),
@@ -237,7 +242,7 @@ fn command_help(command: &str) -> String {
         "tick" => format!(
             "usage: {PROG} tick --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\
                     [--current-tick-min N] [--driver NAME] [--driver-window-secs N]\n\
-                    [--run-log FILE] [--flush] [--report-pending] [--no-header]\n\n\
+                    [--run-log FILE] [--flush] [--report-pending] [--no-header] [--json]\n\n\
 options:\n\
   -h, --help                 show this help message and exit\n\
   --config FILE              reminder-set config; .yaml/.yml load as YAML, else JSON\n\
@@ -251,7 +256,12 @@ options:\n\
   --run-log FILE             append a JSONL run record to FILE (or ${RUN_LOG_ENV})\n\
   --flush                    persist the advanced fired-state\n\
   --report-pending           print CLEAN/SUPPRESSED verdicts for due reminders\n\
-  --no-header                suppress the explanatory stderr banner"
+  --no-header                suppress the explanatory stderr banner\n\
+  --json                     refused: tick streams its line protocol (see the guide)\n\n\
+Gates are shell commands from the config and they run here, so a tick can take\n\
+minutes; each line flushes as it is produced. Exit 0 means the tick ran, ERROR\n\
+lines included, 1 means the report would not write, and 2 is a bad line,\n\
+config or state, or a fired-state that would not persist."
         ),
         "history" => format!(
             "usage: {PROG} history [--run-log FILE] [--hours N] [--limit N] [--now EPOCH] [--json]\n\n\
@@ -261,38 +271,46 @@ options:\n\
   --hours N         lookback window in hours (default {DEFAULT_HISTORY_HOURS})\n\
   --limit N         maximum recent runs to print (default {DEFAULT_HISTORY_LIMIT})\n\
   --now EPOCH       override the clock for deterministic queries\n\
-  --json            emit machine-readable JSON instead of text"
+  --json            print one tick-hub-history/v1 document instead of text"
         ),
         "plan" => format!(
-            "usage: {PROG} plan --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\n\
+            "usage: {PROG} plan --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH] [--json]\n\n\
 options:\n\
   -h, --help            show this help message and exit\n\
   --config FILE         reminder-set config; .yaml/.yml load as YAML, else JSON\n\
   --state FILE          optional per-host ops-state YAML\n\
   --fired-state FILE    cadence and reserved retry-diagnostic state file (read only)\n\
-  --now EPOCH           override the clock for deterministic runs\n\n\
+  --now EPOCH           override the clock for deterministic runs\n\
+  --json                print one tick-hub-plan/v1 document instead of the headers\n\n\
 Print the header of every reminder due and runnable at that clock, one per line, in\n\
-config order, and nothing else. No gate or health check runs and no state is written;\n\
+config order (or, with --json, one document carrying them). No gate or health check runs and no state is written;\n\
 a disabled ops-state prints nothing, and a reminder whose required flags are not set\n\
 is excluded. A missing fired-state means nothing has fired, so every cadence is due.\n\
 --flush is refused: plan never persists."
         ),
         "state" => format!(
-            "usage: {PROG} state --state FILE [--current-tick-min N]\n\n\
+            "usage: {PROG} state --state FILE [--current-tick-min N] [--json]\n\n\
 options:\n  -h, --help            show this help message and exit\n\
   --state FILE          ops-state YAML file\n\
-  --current-tick-min N  actually-running tick cadence in minutes"
+  --current-tick-min N  actually-running tick cadence in minutes\n\
+  --json                print one tick-hub-state/v1 document instead of the lines"
         ),
-        "list" | "json" | "yaml" => format!(
-            "usage: {PROG} {command} --config FILE\n\n\
+        "list" => format!(
+            "usage: {PROG} list --config FILE [--json]\n\n\
 options:\n  -h, --help     show this help message and exit\n\
-  --config FILE  config file; .yaml/.yml load as YAML, else JSON"
+  --config FILE  config file; .yaml/.yml load as YAML, else JSON\n\
+  --json         print one tick-hub-list/v1 document instead of text"
         ),
-        "catalog" => format!(
-            "usage: {PROG} catalog [-h]\n\noptions:\n  -h, --help  show this help message and exit"
+        "json" | "yaml" => format!(
+            "usage: {PROG} {command} --config FILE [--json]\n\n\
+options:\n  -h, --help     show this help message and exit\n\
+  --config FILE  config file; .yaml/.yml load as YAML, else JSON\n\
+  --json         refused: this command already prints one encoding (see the guide)"
         ),
-        "quickstart" => format!(
-            "usage: {PROG} quickstart [-h]\n\noptions:\n  -h, --help  show this help message and exit"
+        "catalog" | "quickstart" | "userguide" => format!(
+            "usage: {PROG} {command} [--json]\n\n\
+options:\n  -h, --help  show this help message and exit\n\
+  --json      refused: this is text to read or copy, not a report"
         ),
         _ => String::new(),
     }
@@ -311,6 +329,171 @@ struct TickArgs {
     flush: bool,
     report_pending: bool,
     no_header: bool,
+    json: bool,
+}
+
+/// Every command this edition registers.
+const COMMANDS: &[&str] = &[
+    "tick",
+    "plan",
+    "history",
+    "state",
+    "list",
+    "json",
+    "yaml",
+    "catalog",
+    "quickstart",
+    "userguide",
+];
+
+/// Each command's flags that carry one value. The prescan skips a value
+/// only for a flag the named command itself takes, so a path spelled
+/// `--json` or `--help` can't ask for a document or blame a guide, while a
+/// flag that belongs elsewhere can't hide the word behind it either. The
+/// bare top level and an unknown command take no value flags at all.
+/// `plan` names only its own inputs, even though its parser recognises
+/// the tick-only flags in order to refuse them by name.
+fn value_flags(command: Option<&str>) -> &'static [&'static str] {
+    match command {
+        Some("tick") => &[
+            "--config",
+            "--state",
+            "--fired-state",
+            "--now",
+            "--current-tick-min",
+            "--driver",
+            "--driver-window-secs",
+            "--run-log",
+        ],
+        Some("plan") => &["--config", "--state", "--fired-state", "--now"],
+        Some("history") => &["--run-log", "--hours", "--limit", "--now"],
+        Some("state") => &["--state", "--current-tick-min"],
+        Some("list" | "json" | "yaml") => &["--config"],
+        _ => &[],
+    }
+}
+
+fn flag_command(name: &str) -> Option<&'static str> {
+    match name {
+        "--help" | "-h" => Some("help"),
+        "--version" => Some("version"),
+        "--userguide" => Some("userguide"),
+        _ => None,
+    }
+}
+
+/// Whether a broken line asked for JSON, what it names, its standalone flag.
+///
+/// Only the exact `--json` before `--` counts, and the value of a flag the
+/// named command itself takes is skipped, so `--json=true`,
+/// `tick --config --json` and anything behind the separator stay text. A
+/// value flag that belongs to another command isn't a value position
+/// for this command and consumes nothing here, so
+/// `list --state --help` still shows the scan a help standing beside
+/// something and `history --config --json` a line that asked for JSON. The
+/// bare top level and an unknown command take no value flags.
+/// Abbreviations don't exist here, which is what keeps the scan this
+/// small. The command is the first word when it names one, or the flag a
+/// line opens with; anything else blames no command rather than guessing.
+/// A short cluster starting with `-h` names help, and a value attached to
+/// a standalone flag still names that flag.
+fn scan_argv(args: &[String]) -> (bool, Option<&'static str>, Option<String>) {
+    let mut wanted = false;
+    let scoped = args
+        .first()
+        .and_then(|first| COMMANDS.iter().copied().find(|name| *name == first));
+    let command = scoped.or_else(|| {
+        args.first().and_then(|first| {
+            let head = first.split('=').next().unwrap_or(first);
+            flag_command(head).or(if head.starts_with("-h") && !head.starts_with("--") {
+                Some("help")
+            } else {
+                None
+            })
+        })
+    });
+    let flags = value_flags(scoped);
+    let mut standalone = None;
+    let mut index = 0;
+    while index < args.len() {
+        let word = &args[index];
+        if word == "--" {
+            break;
+        }
+        let (name, attached) = match word.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (word.as_str(), false),
+        };
+        if flags.contains(&name) {
+            if !attached {
+                index += 1;
+            }
+        } else if word == "--json" {
+            wanted = true;
+        } else if (flag_command(name).is_some()
+            || (word.starts_with("-h") && !word.starts_with("--")))
+            && standalone.is_none()
+        {
+            standalone = Some(if flag_command(name).is_some() {
+                name.to_string()
+            } else {
+                "-h".to_string()
+            });
+        }
+        index += 1;
+    }
+    (wanted, command, standalone)
+}
+
+fn error_document(stdout: &mut dyn Write, command: Option<&str>, message: &str) {
+    let document = serde_json::json!({
+        "schema": "tick-hub-error/v1",
+        "command": command,
+        "error": message,
+        "exit_code": 2,
+    });
+    let text = serde_json::to_string_pretty(&document).expect("a document of strings serializes");
+    let _ = writeln!(stdout, "{text}");
+}
+
+/// Print a refusal: the error document first when the line asked, words always.
+fn refuse(
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    args: &[String],
+    command: Option<&str>,
+    message: &str,
+) -> i32 {
+    if scan_argv(args).0 {
+        error_document(stdout, command, message);
+    }
+    let _ = writeln!(stderr, "{PROG}: {message}");
+    2
+}
+
+/// Why `--json` isn't a report for these commands. A refused line still
+/// answers the error document; these refusals happen before any gate runs.
+fn json_refusal(command: &str) -> Option<&'static str> {
+    match command {
+        "tick" => Some(
+            "--json is not valid for tick: a tick streams its line protocol and flushes \
+             each line as gates finish, so one document at the end would lose what a killed \
+             tick had already determined; parse the lines, or ask plan, history, list or \
+             state for JSON",
+        ),
+        "json" => Some(
+            "--json is not valid for json: the command already prints the canonical \
+             config, and list --json wraps that same config in a versioned document",
+        ),
+        "yaml" => Some(
+            "--json is not valid for yaml: the command prints YAML; \
+             list --json wraps the canonical config in a versioned document",
+        ),
+        "catalog" => Some("--json is not valid for catalog: the catalog is copy-paste config text"),
+        "quickstart" => Some("--json is not valid for quickstart: a guide is text"),
+        "userguide" => Some("--json is not valid for userguide: a guide is text"),
+        _ => None,
+    }
 }
 
 struct HistoryArgs {
@@ -401,17 +584,24 @@ fn parse_positive_i64(value: String, option: &str) -> Result<i64, String> {
     Ok(value)
 }
 
+fn path_value(value: String, option: &str) -> Result<String, String> {
+    if value.is_empty() {
+        return Err(format!("argument {option}: a path must not be empty"));
+    }
+    Ok(value)
+}
+
 fn parse_tick(args: &[String]) -> Result<TickArgs, String> {
     let mut out = TickArgs::default();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         if let Some(value) = option_value(args, &mut index, arg, "--config") {
-            out.config = Some(value?);
+            out.config = Some(path_value(value?, "--config")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--state") {
-            out.state = Some(value?);
+            out.state = Some(path_value(value?, "--state")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--fired-state") {
-            out.fired_state = Some(value?);
+            out.fired_state = Some(path_value(value?, "--fired-state")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--now") {
             out.now = Some(parse_nonnegative_i64(value?, "--now")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--current-tick-min") {
@@ -427,13 +617,15 @@ fn parse_tick(args: &[String]) -> Result<TickArgs, String> {
         } else if let Some(value) = option_value(args, &mut index, arg, "--driver-window-secs") {
             out.driver_window_secs = Some(parse_positive_i64(value?, "--driver-window-secs")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--run-log") {
-            out.run_log = Some(value?);
+            out.run_log = Some(path_value(value?, "--run-log")?);
         } else if arg == "--flush" {
             out.flush = true;
         } else if arg == "--report-pending" {
             out.report_pending = true;
         } else if arg == "--no-header" {
             out.no_header = true;
+        } else if arg == "--json" {
+            out.json = true;
         } else {
             return Err(format!("unrecognized arguments: {arg}"));
         }
@@ -480,7 +672,7 @@ fn parse_history(args: &[String]) -> Result<HistoryArgs, String> {
     while index < args.len() {
         let arg = &args[index];
         if let Some(value) = option_value(args, &mut index, arg, "--run-log") {
-            out.run_log = Some(value?);
+            out.run_log = Some(path_value(value?, "--run-log")?);
         } else if let Some(value) = option_value(args, &mut index, arg, "--hours") {
             out.hours = parse_positive_i64(value?, "--hours")?;
         } else if let Some(value) = option_value(args, &mut index, arg, "--limit") {
@@ -518,14 +710,17 @@ fn parse_named_options(
     args: &[String],
     required: &str,
     allow_current_tick: bool,
-) -> Result<(String, Option<i64>), String> {
+) -> Result<(String, Option<i64>, bool), String> {
     let mut path = None;
     let mut current = None;
+    let mut json = false;
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
         if let Some(value) = option_value(args, &mut index, arg, required) {
-            path = Some(value?);
+            path = Some(path_value(value?, required)?);
+        } else if arg == "--json" {
+            json = true;
         } else if allow_current_tick {
             if let Some(value) = option_value(args, &mut index, arg, "--current-tick-min") {
                 current = Some(parse_positive_i64(value?, "--current-tick-min")?);
@@ -537,12 +732,12 @@ fn parse_named_options(
         }
         index += 1;
     }
-    path.map(|path| (path, current))
+    path.map(|path| (path, current, json))
         .ok_or_else(|| format!("the following arguments are required: {required}"))
 }
 
 fn load_config(path: &Path) -> Result<TickConfig, String> {
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let text = fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let is_yaml = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -635,7 +830,17 @@ pub fn render_list(config: &TickConfig, color: bool) -> String {
     lines.join("\n")
 }
 
-fn report_parse_error(stderr: &mut dyn Write, command: &str, error: &str) -> i32 {
+fn report_parse_error(
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+    args: &[String],
+    command: &str,
+    error: &str,
+) -> i32 {
+    let (wanted, named, _) = scan_argv(args);
+    if wanted {
+        error_document(stdout, named, error);
+    }
     let _ = writeln!(stderr, "usage: {PROG} {command} ...");
     let _ = writeln!(stderr, "{PROG}: error: {error}");
     2
@@ -801,13 +1006,15 @@ fn run_tick_command(
 /// gate runner or file-age probe is constructed, and there is no persist
 /// path at all — a missing fired-state file stays missing, and an
 /// existing one keeps its exact bytes.
-fn run_plan_command(args: TickArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+fn run_plan_command(
+    args: TickArgs,
+    all: &[String],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
     let (config, state, state_note) = match load_tick_inputs(&args) {
         Ok(inputs) => inputs,
-        Err(error) => {
-            let _ = writeln!(stderr, "{PROG}: {error}");
-            return 2;
-        }
+        Err(error) => return refuse(stdout, stderr, all, Some("plan"), &error),
     };
     // A named ops-state file that was not there is worth a stderr note;
     // headers remain the only stdout. No --state at all needs none.
@@ -817,12 +1024,23 @@ fn run_plan_command(args: TickArgs, stdout: &mut dyn Write, stderr: &mut dyn Wri
         }
     }
     let fired = load_fired_state(&fired_path(args.fired_state.as_deref()));
-    for header in plan_due(
-        &config,
-        &state,
-        args.now.unwrap_or_else(wall_clock_now),
-        &fired,
-    ) {
+    let now = args.now.unwrap_or_else(wall_clock_now);
+    let due = plan_due(&config, &state, now, &fired);
+    if args.json {
+        let document = serde_json::json!({
+            "schema": "tick-hub-plan/v1",
+            "config_path": args.config.as_deref().expect("validated by parser"),
+            "now": now,
+            "due": due,
+        });
+        let text = serde_json::to_string_pretty(&document).expect("a plan document serializes");
+        if let Err(error) = writeln!(stdout, "{text}").and_then(|()| stdout.flush()) {
+            let _ = writeln!(stderr, "{PROG}: could not write plan: {error}");
+            return 1;
+        }
+        return 0;
+    }
+    for header in due {
         if let Err(error) = writeln!(stdout, "{header}").and_then(|()| stdout.flush()) {
             let _ = writeln!(stderr, "{PROG}: could not write plan: {error}");
             return 1;
@@ -849,11 +1067,37 @@ fn run_history_command(args: HistoryArgs, stdout: &mut dyn Write, stderr: &mut d
 
 fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let c = Palette { enabled: color };
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+    // Help, version and the --userguide alias stand alone. The parser used
+    // to answer them the moment it met them, so `--version tick`,
+    // `tick --help --bogus` and `--userguide tick --config ops.yaml` all
+    // succeeded on half a line.
+    let (_, scanned, standalone) = scan_argv(args);
+    let alone = matches!(
+        args,
+        [only] if matches!(only.as_str(), "-h" | "--help" | "--version" | "--userguide")
+    ) || matches!(
+        args,
+        [command, help] if COMMANDS.contains(&command.as_str()) && matches!(help.as_str(), "-h" | "--help")
+    );
+    if let Some(flag) = standalone {
+        if !alone {
+            return refuse(
+                stdout,
+                stderr,
+                args,
+                scanned,
+                &format!(
+                    "{flag} stands alone: nothing may stand beside it, \
+                     because half a command line shouldn't succeed"
+                ),
+            );
+        }
+    }
+    if args.is_empty() || (args.len() == 1 && matches!(args[0].as_str(), "-h" | "--help")) {
         let _ = writeln!(stdout, "{}", root_help(c));
         return 0;
     }
-    if args[0] == "--version" {
+    if args.len() == 1 && args[0] == "--version" {
         let _ = writeln!(
             stdout,
             "{PROG} {VERSION}\ncommit {}",
@@ -864,119 +1108,201 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         );
         return 0;
     }
-    if args[0] == "--userguide" {
+    if args.len() == 1 && args[0] == "--userguide" {
         let _ = write!(stdout, "{USER_GUIDE}");
         return 0;
     }
     let command = args[0].as_str();
     let rest = &args[1..];
-    if rest
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
-        && matches!(
-            command,
-            "tick"
-                | "plan"
-                | "history"
-                | "state"
-                | "list"
-                | "json"
-                | "yaml"
-                | "quickstart"
-                | "catalog"
-        )
+    if rest.len() == 1 && matches!(rest[0].as_str(), "-h" | "--help") && COMMANDS.contains(&command)
     {
         let _ = writeln!(stdout, "{}", command_help(command));
         return 0;
     }
     match command {
-        "catalog" => {
+        "catalog" | "quickstart" | "userguide" => {
+            // A repeated --json is still the same refused flag, so the
+            // refusal names the reason; anything else beside it stays an
+            // unrecognized argument.
+            if !rest.is_empty() && rest.iter().all(|arg| arg == "--json") {
+                return refuse(
+                    stdout,
+                    stderr,
+                    args,
+                    Some(command),
+                    json_refusal(command).expect("text command"),
+                );
+            }
             if !rest.is_empty() {
                 return report_parse_error(
+                    stdout,
                     stderr,
+                    args,
                     command,
                     &format!("unrecognized arguments: {}", rest.join(" ")),
                 );
             }
-            let _ = write!(stdout, "{CATALOG}");
-            0
-        }
-        "quickstart" => {
-            if !rest.is_empty() {
-                return report_parse_error(
-                    stderr,
-                    command,
-                    &format!("unrecognized arguments: {}", rest.join(" ")),
-                );
+            match command {
+                "catalog" => {
+                    let _ = write!(stdout, "{CATALOG}");
+                }
+                "quickstart" => {
+                    let _ = writeln!(stdout, "{}", quickstart(c));
+                }
+                _ => {
+                    let _ = write!(stdout, "{USER_GUIDE}");
+                }
             }
-            let _ = writeln!(stdout, "{}", quickstart(c));
             0
         }
         "tick" => match parse_tick(rest) {
+            Ok(parsed) if parsed.json => refuse(
+                stdout,
+                stderr,
+                args,
+                Some(command),
+                json_refusal("tick").expect("tick"),
+            ),
             Ok(parsed) => run_tick_command(parsed, c, stdout, stderr),
-            Err(error) => report_parse_error(stderr, command, &error),
+            Err(error) => report_parse_error(stdout, stderr, args, command, &error),
         },
         "plan" => match parse_plan(rest) {
-            Ok(parsed) => run_plan_command(parsed, stdout, stderr),
-            Err(error) => report_parse_error(stderr, command, &error),
+            Ok(parsed) => run_plan_command(parsed, args, stdout, stderr),
+            Err(error) => report_parse_error(stdout, stderr, args, command, &error),
         },
         "history" => match parse_history(rest) {
             Ok(parsed) => run_history_command(parsed, stdout, stderr),
-            Err(error) => report_parse_error(stderr, command, &error),
+            Err(error) => report_parse_error(stdout, stderr, args, command, &error),
         },
         "state" => match parse_named_options(rest, "--state", true) {
-            Err(error) => report_parse_error(stderr, command, &error),
-            Ok((path, current)) => match OpsState::load(&path) {
-                Err(error) => {
-                    let _ = writeln!(stderr, "{PROG}: invalid ops-state {path}: {error}");
-                    2
-                }
+            Err(error) => report_parse_error(stdout, stderr, args, command, &error),
+            Ok((path, current, json)) => match OpsState::load(&path) {
+                Err(error) => refuse(
+                    stdout,
+                    stderr,
+                    args,
+                    Some(command),
+                    &format!("invalid ops-state {path}: {error}"),
+                ),
                 Ok(state) => {
-                    for line in state_lines(&state, current) {
-                        let _ = writeln!(stdout, "{line}");
+                    let lines = state_lines(&state, current);
+                    let output = if json {
+                        // The protocol lines ride along exactly as text
+                        // prints them, so an actualize ACTION can't be
+                        // re-derived differently by the document's reader.
+                        let document = serde_json::json!({
+                            "schema": "tick-hub-state/v1",
+                            "state_path": path,
+                            "state": state.to_value(),
+                            "current_tick_min": current,
+                            "lines": lines,
+                        });
+                        serde_json::to_string_pretty(&document)
+                            .expect("a state document serializes")
+                    } else {
+                        lines.join("\n")
+                    };
+                    if let Err(error) = writeln!(stdout, "{output}").and_then(|()| stdout.flush()) {
+                        let _ = writeln!(stderr, "{PROG}: could not write state: {error}");
+                        return 1;
                     }
                     0
                 }
             },
         },
         "list" | "json" | "yaml" => match parse_named_options(rest, "--config", false) {
-            Err(error) => report_parse_error(stderr, command, &error),
-            Ok((path, _)) => match load_config(Path::new(&path)) {
-                Err(error) => {
-                    let _ = writeln!(stderr, "{PROG}: {error}");
-                    2
-                }
+            Err(error) => report_parse_error(stdout, stderr, args, command, &error),
+            Ok((_, _, true)) if command != "list" => refuse(
+                stdout,
+                stderr,
+                args,
+                Some(command),
+                json_refusal(command).expect("encoding command"),
+            ),
+            Ok((path, _, json)) => match load_config(Path::new(&path)) {
+                Err(error) => refuse(stdout, stderr, args, Some(command), &error),
                 Ok(config) => {
-                    match command {
-                        "list" => {
-                            let _ = writeln!(stdout, "{}", render_list(&config, color));
-                        }
-                        "json" => match config_to_json(&config) {
+                    let output = match command {
+                        "list" if json => match config_to_json(&config) {
                             Ok(text) => {
-                                let _ = writeln!(stdout, "{text}");
+                                // From the canonical serializer the json
+                                // command prints, parsed back rather than
+                                // re-described, so it can't drift.
+                                let config_value: serde_json::Value = serde_json::from_str(&text)
+                                    .expect("canonical config JSON parses");
+                                let document = serde_json::json!({
+                                    "schema": "tick-hub-list/v1",
+                                    "config_path": path,
+                                    "config": config_value,
+                                });
+                                Some(
+                                    serde_json::to_string_pretty(&document)
+                                        .expect("a list document serializes"),
+                                )
                             }
                             Err(error) => {
-                                let _ = writeln!(stderr, "{PROG}: {error}");
-                                return 2;
+                                return refuse(
+                                    stdout,
+                                    stderr,
+                                    args,
+                                    Some(command),
+                                    &error.to_string(),
+                                );
+                            }
+                        },
+                        "list" => Some(render_list(&config, color)),
+                        "json" => match config_to_json(&config) {
+                            Ok(text) => Some(text),
+                            Err(error) => {
+                                return refuse(
+                                    stdout,
+                                    stderr,
+                                    args,
+                                    Some(command),
+                                    &error.to_string(),
+                                );
                             }
                         },
                         "yaml" => match config_to_yaml(&config) {
+                            // YAML carries its own final newline.
                             Ok(text) => {
-                                let _ = write!(stdout, "{text}");
+                                if let Err(error) =
+                                    write!(stdout, "{text}").and_then(|()| stdout.flush())
+                                {
+                                    let _ =
+                                        writeln!(stderr, "{PROG}: could not write yaml: {error}");
+                                    return 1;
+                                }
+                                None
                             }
                             Err(error) => {
-                                let _ = writeln!(stderr, "{PROG}: {error}");
-                                return 2;
+                                return refuse(
+                                    stdout,
+                                    stderr,
+                                    args,
+                                    Some(command),
+                                    &error.to_string(),
+                                );
                             }
                         },
                         _ => unreachable!(),
+                    };
+                    if let Some(output) = output {
+                        if let Err(error) =
+                            writeln!(stdout, "{output}").and_then(|()| stdout.flush())
+                        {
+                            let _ = writeln!(stderr, "{PROG}: could not write {command}: {error}");
+                            return 1;
+                        }
                     }
                     0
                 }
             },
         },
         _ => report_parse_error(
+            stdout,
             stderr,
+            args,
             "",
             &format!("argument <command>: invalid choice: '{command}'"),
         ),
@@ -1050,9 +1376,12 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.16.0\n"));
+        assert!(version.starts_with("tick-hub 0.17.0\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
+        let (code, command_guide, _) = invoke(&["userguide"]);
+        assert_eq!(code, 0);
+        assert_eq!(command_guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).
         assert!(guide.len() > 500, "guide too short: {}", guide.len());
         assert!(guide.to_lowercase().contains("tick-hub"));
@@ -1077,7 +1406,9 @@ mod tests {
             "json",
             "yaml",
             "quickstart",
-            "--userguide",
+            "userguide",
+            "Nothing is discovered",
+            "--json",
         ] {
             assert!(top.contains(token), "top --help missing {token}");
         }
@@ -1099,10 +1430,12 @@ mod tests {
                 "plan",
                 &["--config", "--state", "--fired-state", "--now", "--flush"],
             ),
-            ("state", &["--state", "--current-tick-min"]),
-            ("list", &["--config"]),
-            ("json", &["--config"]),
-            ("yaml", &["--config"]),
+            ("state", &["--state", "--current-tick-min", "--json"]),
+            ("list", &["--config", "--json"]),
+            ("json", &["--config", "--json"]),
+            ("yaml", &["--config", "--json"]),
+            ("catalog", &["--json"]),
+            ("userguide", &["--json"]),
         ];
         for (cmd, flags) in cases {
             let (code, help, _) = invoke(&[cmd, "--help"]);
@@ -2044,5 +2377,400 @@ mod tests {
         let _ = fs::remove_file(config);
         let _ = fs::remove_file(fired);
         let _ = fs::remove_file(run_log);
+    }
+
+    fn error_doc(stdout: &str, command: Option<&str>, needle: &str) {
+        let doc: serde_json::Value = serde_json::from_str(stdout).unwrap();
+        let object = doc.as_object().unwrap();
+        let mut keys: Vec<_> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["command", "error", "exit_code", "schema"]);
+        assert_eq!(doc["schema"], "tick-hub-error/v1");
+        match command {
+            Some(name) => assert_eq!(doc["command"], name),
+            None => assert!(doc["command"].is_null()),
+        }
+        assert_eq!(doc["exit_code"], 2);
+        assert!(doc["error"].as_str().unwrap().contains(needle), "{doc}");
+    }
+
+    #[test]
+    fn help_version_and_the_alias_stand_alone() {
+        for args in [
+            vec!["--version", "tick"],
+            vec!["-h", "tick"],
+            vec!["-hx"],
+            vec!["--help=tick"],
+            vec!["--userguide", "tick", "--config", "ops.yaml"],
+            vec!["tick", "--help", "--bogus"],
+            vec!["tick", "--config", "x.yaml", "--help"],
+            vec!["list", "--version"],
+        ] {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}");
+            assert_eq!(stdout, "", "{args:?}");
+            assert!(stderr.contains("stands alone"), "{args:?}: {stderr}");
+        }
+        // A help flag beside --json still answers the document.
+        let (code, stdout, _) = invoke(&["tick", "--help", "--json"]);
+        assert_eq!(code, 2);
+        error_doc(&stdout, Some("tick"), "stands alone");
+    }
+
+    #[test]
+    fn a_value_flag_from_another_command_cannot_hide_the_word_behind_it() {
+        // The scan skips a value only for a flag the named command takes.
+        // A foreign flag isn't a value position, and neither are the bare
+        // top level or an unknown command, so a standalone flag behind one
+        // still stands beside something. `plan` counts the tick-only flags
+        // as foreign even though its parser recognises them to refuse them
+        // by name.
+        for (args, flag) in [
+            (vec!["--config", "--help"], "--help"),
+            (vec!["--config", "--version"], "--version"),
+            (vec!["--now", "--userguide"], "--userguide"),
+            (vec!["list", "--state", "--help"], "--help"),
+            (vec!["list", "--state", "--version"], "--version"),
+            (vec!["list", "--hours", "--userguide"], "--userguide"),
+            (vec!["list", "--state", "-hx"], "-h"),
+            (vec!["list", "--state", "--help=tick"], "--help"),
+            (vec!["state", "--config", "--help"], "--help"),
+            (vec!["history", "--config", "--help"], "--help"),
+            (vec!["history", "--config", "--version"], "--version"),
+            (vec!["plan", "--driver", "--help"], "--help"),
+            (vec!["plan", "--run-log", "--version"], "--version"),
+            (vec!["plan", "--current-tick-min", "--help"], "--help"),
+            (vec!["tick", "--hours", "--help"], "--help"),
+            (vec!["tick", "--limit", "--version"], "--version"),
+            (vec!["catalog", "--config", "--help"], "--help"),
+            (vec!["json", "--state", "--help"], "--help"),
+            (vec!["yaml", "--run-log", "--version"], "--version"),
+            (vec!["bogus", "--config", "--help"], "--help"),
+            (vec!["bogus", "--config", "--version"], "--version"),
+        ] {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}");
+            assert_eq!(stdout, "", "{args:?}");
+            assert!(
+                stderr.contains(&format!("{flag} stands alone")),
+                "{args:?}: {stderr}"
+            );
+        }
+        // The same lines asking for JSON answer the error document, with
+        // the refusal the real parser gives.
+        let cases: Vec<(Vec<&str>, Option<&str>, &str)> = vec![
+            (
+                vec!["--config", "--json"],
+                None,
+                "invalid choice: '--config'",
+            ),
+            (
+                vec!["bogus", "--config", "--json"],
+                None,
+                "invalid choice: 'bogus'",
+            ),
+            (
+                vec!["list", "--state", "--json"],
+                Some("list"),
+                "unrecognized arguments: --state",
+            ),
+            (
+                vec!["state", "--config", "--json"],
+                Some("state"),
+                "unrecognized arguments: --config",
+            ),
+            (
+                vec!["history", "--config", "--json"],
+                Some("history"),
+                "unrecognized arguments: --config",
+            ),
+            (
+                vec!["plan", "--driver", "--json"],
+                Some("plan"),
+                "argument --driver: expected one argument",
+            ),
+            (
+                vec!["plan", "--run-log", "--json"],
+                Some("plan"),
+                "argument --run-log: expected one argument",
+            ),
+            (
+                vec!["plan", "--config", "x", "--driver", "d", "--json"],
+                Some("plan"),
+                "--driver is not valid for plan",
+            ),
+            (
+                vec!["plan", "--config", "x", "--run-log", "r", "--json"],
+                Some("plan"),
+                "--run-log is not valid for plan",
+            ),
+            (
+                vec!["tick", "--hours", "--json"],
+                Some("tick"),
+                "unrecognized arguments: --hours",
+            ),
+            (
+                vec!["catalog", "--config", "--json"],
+                Some("catalog"),
+                "unrecognized arguments: --config",
+            ),
+            (
+                vec!["json", "--state", "--json"],
+                Some("json"),
+                "unrecognized arguments: --state",
+            ),
+            (
+                vec!["yaml", "--fired-state", "--json"],
+                Some("yaml"),
+                "unrecognized arguments: --fired-state",
+            ),
+            (
+                vec!["quickstart", "--now", "--json"],
+                Some("quickstart"),
+                "unrecognized arguments: --now",
+            ),
+            (
+                vec!["userguide", "--now", "--json"],
+                Some("userguide"),
+                "unrecognized arguments: --now",
+            ),
+        ];
+        for (args, command, needle) in cases {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}: {stderr}");
+            error_doc(&stdout, command, needle);
+            assert!(stderr.contains(needle), "{args:?}: {stderr}");
+        }
+        // A command's own value position still stays text: the parser
+        // itself refuses the missing value at 2, and a value attached to a
+        // foreign flag isn't a word of its own either.
+        for args in [
+            vec!["tick", "--config", "--json"],
+            vec!["tick", "--config", "--help"],
+            vec!["tick", "--config", "x", "--driver", "--json"],
+            vec!["tick", "--config", "x", "--run-log", "--help"],
+            vec!["plan", "--config", "--json"],
+            vec!["plan", "--config", "x", "--now", "--help"],
+            vec!["history", "--hours", "--json"],
+            vec!["history", "--run-log", "--help"],
+            vec!["state", "--current-tick-min", "--json"],
+            vec!["list", "--config", "--version"],
+            vec!["catalog", "--config=--json"],
+            vec!["catalog", "--config=--help"],
+        ] {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}: {stderr}");
+            assert_eq!(stdout, "", "{args:?}");
+            assert!(!stderr.contains("stands alone"), "{args:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_json_flag_still_names_the_text_refusal() {
+        for (command, needle) in [
+            ("catalog", "copy-paste"),
+            ("quickstart", "a guide is text"),
+            ("userguide", "a guide is text"),
+        ] {
+            let (code, stdout, stderr) = invoke(&[command, "--json", "--json"]);
+            assert_eq!(code, 2, "{command}: {stderr}");
+            error_doc(&stdout, Some(command), needle);
+            assert!(stderr.contains(needle), "{command}: {stderr}");
+            // Anything else beside the flag stays an unrecognized argument.
+            let (code, stdout, _) = invoke(&[command, "--json", "bogus"]);
+            assert_eq!(code, 2, "{command}");
+            error_doc(&stdout, Some(command), "unrecognized arguments:");
+        }
+    }
+
+    #[test]
+    fn readers_answer_one_json_document_and_tick_streams() {
+        let config = temp_file("json-cfg.json", "{}");
+        let marker = config.with_extension("marker");
+        let body = r#"{"reminders":[{"name":"due","cadence_secs":3600,"gate":{"cmd":"touch __MARKER__","when":"always"},"emit":{"kind":"note","title":"d"}}]}"#
+            .replace("__MARKER__", &marker.display().to_string());
+        fs::write(&config, body).unwrap();
+        let state = temp_file(
+            "json-state.yaml",
+            "enabled: true\ntick_frequency_min: 30\nlabel: h\nflags:\n  on: true\n",
+        );
+        let cfg = config.to_string_lossy();
+        let st = state.to_string_lossy();
+        let fired = config.with_extension("state");
+        let fired_text = fired.to_string_lossy();
+
+        let (code, stdout, stderr) = invoke(&["list", "--config", &cfg, "--json"]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stderr, "");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["schema"], "tick-hub-list/v1");
+        assert_eq!(doc["config_path"], &*cfg);
+        let (_, canonical, _) = invoke(&["json", "--config", &cfg]);
+        let canonical: serde_json::Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(doc["config"], canonical, "the json command's own config");
+
+        let (code, stdout, stderr) = invoke(&[
+            "state",
+            "--state",
+            &st,
+            "--current-tick-min",
+            "60",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["schema"], "tick-hub-state/v1");
+        assert_eq!(doc["state"]["tick_frequency_min"], 30);
+        assert_eq!(doc["state"]["flags"]["on"], true);
+        assert_eq!(doc["current_tick_min"], 60);
+        let (_, text, _) = invoke(&["state", "--state", &st, "--current-tick-min", "60"]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(doc["lines"], serde_json::json!(lines));
+
+        let (code, stdout, stderr) = invoke(&[
+            "plan",
+            "--config",
+            &cfg,
+            "--state",
+            &st,
+            "--fired-state",
+            &fired_text,
+            "--now",
+            "3600",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["schema"], "tick-hub-plan/v1");
+        assert_eq!(doc["now"], 3600);
+        assert_eq!(
+            doc["due"],
+            serde_json::json!(["[tick-hub: due · every 3600s]"])
+        );
+        assert!(!marker.exists(), "plan ran no gate");
+        assert!(!fired.exists(), "plan wrote no state");
+
+        // History's document gains a schema and keeps every older field.
+        let (code, stdout, stderr) = invoke(&[
+            "history",
+            "--run-log",
+            &fired_text,
+            "--now",
+            "3600",
+            "--json",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        let doc: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(doc["schema"], "tick-hub-history/v1");
+        assert_eq!(doc["total"], 0);
+        assert_eq!(doc["runs"], serde_json::json!([]));
+
+        // Tick refuses before any gate or state, with the document.
+        let (code, stdout, stderr) = invoke(&[
+            "tick",
+            "--config",
+            &cfg,
+            "--fired-state",
+            &fired_text,
+            "--flush",
+            "--json",
+        ]);
+        assert_eq!(code, 2);
+        error_doc(&stdout, Some("tick"), "streams its line protocol");
+        assert!(stderr.contains("streams its line protocol"));
+        assert!(!marker.exists() && !fired.exists());
+        let _ = fs::remove_file(config);
+        let _ = fs::remove_file(state);
+    }
+
+    #[test]
+    fn refused_json_lines_answer_the_error_document() {
+        let config = temp_file("json-err.json", r#"{"reminders":[]}"#);
+        let cfg = config.to_string_lossy();
+        let cases: Vec<(Vec<&str>, Option<&str>, &str)> = vec![
+            (vec!["bogus", "--json"], None, "invalid choice"),
+            (vec!["--json", "list"], None, "invalid choice"),
+            (vec!["list", "--json"], Some("list"), "required: --config"),
+            (
+                vec!["list", "--config", "/nonexistent/nope.yaml", "--json"],
+                Some("list"),
+                "nope.yaml",
+            ),
+            (
+                vec!["plan", "--config", "/nonexistent/nope.yaml", "--json"],
+                Some("plan"),
+                "nope.yaml",
+            ),
+            (
+                vec!["state", "--state", "/nonexistent/nope.yaml", "--json"],
+                Some("state"),
+                "invalid ops-state",
+            ),
+            (vec!["catalog", "--json"], Some("catalog"), "copy-paste"),
+            (
+                vec!["quickstart", "--json"],
+                Some("quickstart"),
+                "a guide is text",
+            ),
+            (
+                vec!["userguide", "--json"],
+                Some("userguide"),
+                "a guide is text",
+            ),
+            (
+                vec!["json", "--config", &cfg, "--json"],
+                Some("json"),
+                "already prints the canonical",
+            ),
+            (
+                vec!["tick", "--config=", "--json"],
+                Some("tick"),
+                "a path must not be empty",
+            ),
+            (
+                vec!["history", "--hours", "0", "--json"],
+                Some("history"),
+                "must be positive",
+            ),
+        ];
+        for (args, command, needle) in cases {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}: {stderr}");
+            error_doc(&stdout, command, needle);
+        }
+        // Only the exact flag earns one, and a plain refusal leaves stdout empty.
+        for args in [
+            vec!["list", "--config", &cfg, "--json=true"],
+            vec!["list", "--config", "--json"],
+            vec!["list", "--config", &cfg, "--", "--json"],
+            vec!["bogus"],
+            vec!["tick", "--config", &cfg, "--fired-state="],
+            vec!["tick", "--config", &cfg, "--state="],
+            vec!["tick", "--config", &cfg, "--run-log="],
+            vec!["history", "--run-log="],
+        ] {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}: {stderr}");
+            assert_eq!(stdout, "", "{args:?}");
+        }
+        let _ = fs::remove_file(config);
+    }
+
+    #[test]
+    fn a_reader_that_cannot_write_returns_one() {
+        let config = temp_file("json-write.json", r#"{"reminders":[]}"#);
+        let cfg = config.to_string_lossy().into_owned();
+        for args in [
+            vec!["list".to_string(), "--config".into(), cfg.clone()],
+            vec!["list".to_string(), "--config".into(), cfg, "--json".into()],
+        ] {
+            let mut stderr = Vec::new();
+            let code = run(&args, &mut FailedWriter, &mut stderr);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(String::from_utf8(stderr)
+                .unwrap()
+                .contains("could not write"));
+        }
+        let _ = fs::remove_file(config);
     }
 }

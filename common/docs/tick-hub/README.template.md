@@ -40,7 +40,7 @@ Explore the complete interface with:
 ```sh
 tick-hub quickstart
 tick-hub --help
-tick-hub --userguide
+tick-hub userguide
 ```
 
 ## Output contract
@@ -55,7 +55,8 @@ tick-hub --userguide
   or an ordering prerequisite). It does not consume cadence.
 
 The prefix is the record type. Consumers should parse that prefix and treat the
-remaining fields as line-oriented data.
+remaining fields as line-oriented data. The readers answer `--json` with one
+versioned document; a tick streams lines instead, for reasons the guide gives.
 
 ## License
 

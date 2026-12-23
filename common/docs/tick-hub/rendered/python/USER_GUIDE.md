@@ -358,6 +358,40 @@ tick-hub yaml --config ops.json > ops.yaml
 Both encodings map to the same validated model. The conversion commands are
 useful for validation and canonicalization.
 
+## JSON, and where it isn't
+
+`list --json` and `state --json` print one versioned document on standard
+output and nothing else. The list document (`tick-hub-list/v1`) carries the
+config path as given beside the canonical config the `json` command prints,
+taken from that serializer rather than re-described. The state document
+(`tick-hub-state/v1`) carries the typed state, the running cadence you
+passed, and the protocol lines exactly as text prints them, so an
+`actualize-tick-frequency` action can't be re-derived differently by whoever
+reads it. Text output didn't move anywhere.
+
+A refused line that asked for `--json` answers one `tick-hub-error/v1`
+document at exit 2, with the words still on standard error, whether the
+parser refused the line or an input did. Only the exact flag counts: a path
+spelled `--json`, `--json=true` and anything behind `--` stay text, and the
+flag stands after the command.
+
+`tick` itself refuses `--json` before any gate runs, and that's deliberate.
+A tick streams its line protocol and flushes each line as gates finish,
+because callers run it under a time bound that kills it; one document at the
+end would lose exactly what a killed tick had already determined. Parse the
+lines, which are the stable contract, and ask the readers for JSON. The
+conversion commands already print one encoding, and the catalog and guides
+are text to read or copy, so they refuse the flag by name too.
+
+Nothing is discovered, either. `--config` always names the reminder set,
+because each manager owns its own and a tick runs the shell gates that file
+declares, so walking up from the current directory could let a checkout
+choose whose gates run. An empty path refuses rather than meaning a default:
+`--fired-state=` used to persist to the default state, and `--state=` used to
+read as no state at all. Help, `--version` and the hidden `--userguide` alias
+stand alone, since half a command line shouldn't succeed; `userguide` is the
+command to type.
+
 ## Command summary
 
 | Command | Purpose |
@@ -368,10 +402,14 @@ useful for validation and canonicalization.
 | `state` | Validate and render a per-host state file. |
 | `list` | List configured reminders and health checks. |
 | `json` / `yaml` | Validate and convert configuration. |
+| `catalog` | List the common health checks you can activate by name. |
 | `quickstart` | Print a runnable introduction. |
+| `userguide` | Print this guide. |
 
-All commands support `--help`; the top level supports `--version` and
-`--userguide`.
+Every command's `--help` stands alone beside its command, and the top level
+supports `--version`. Exit 0 means a tick ran (its `ERROR:` lines included)
+or a reader printed, and 2 is a bad line, config or state, or a fired-state
+that would not persist.
 
 ## Operational guidance
 

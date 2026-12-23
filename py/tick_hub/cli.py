@@ -6,8 +6,14 @@ Subcommands:
   json   --config FILE                  re-emit the config as canonical JSON
   yaml   --config FILE                  re-emit the config as YAML
   state  --state FILE                   validate + show the ops-state's own lines
-  quickstart                            print a self-contained getting-started guide
-  --userguide                           print the full embedded user guide (the complete reference)
+  catalog     list the common health checks you can activate by name
+  quickstart  print a self-contained getting-started guide
+  userguide   print the full embedded user guide (the complete reference)
+
+``list`` and ``state`` answer ``--json`` with one versioned document, and a
+refused line that asked for it answers one error document. ``tick`` refuses
+the flag: its line protocol streams and flushes as gates finish, so a single
+document at the end would lose exactly what a killed tick had determined.
 
 A config is a JSON or YAML file (see `quickstart` for the schema + a runnable example). `--config`
 auto-detects the format by extension: `.yaml`/`.yml` load as YAML, everything else as JSON.
@@ -28,6 +34,7 @@ def _build_commit(env: str) -> str:
     except Exception: return "unknown"
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -57,6 +64,116 @@ STATE_FILE_ENV = "TICK_HUB_STATE"
 #: Default fired-state file, RELATIVE TO THE CURRENT WORKING DIRECTORY, used when neither
 #: ``--fired-state`` nor ``$TICK_HUB_STATE`` is set. Created on demand.
 DEFAULT_FIRED_STATE = os.path.join(".tick-hub", "state")
+
+#: Every command this edition registers. ``plan`` and ``history`` live only in
+#: the other edition, so naming one here is an invalid choice, not a guess.
+_COMMANDS = ("tick", "state", "list", "json", "yaml", "catalog", "quickstart", "userguide")
+
+#: Each command's flags that carry one value. The prescan skips a value only
+#: for a flag the named command itself takes, so a path spelled ``--json``
+#: or ``--help`` can't ask for a document or blame a guide, while a flag
+#: that belongs elsewhere can't hide the word behind it either. The bare
+#: top level and an unknown command take no value flags at all.
+_VALUE_FLAGS: dict[str, frozenset[str]] = {
+    "tick": frozenset(
+        {"--config", "--state", "--fired-state", "--now", "--current-tick-min"}
+    ),
+    "state": frozenset({"--state", "--current-tick-min"}),
+    "list": frozenset({"--config"}),
+    "json": frozenset({"--config"}),
+    "yaml": frozenset({"--config"}),
+    "catalog": frozenset(),
+    "quickstart": frozenset(),
+    "userguide": frozenset(),
+}
+
+#: What the error document calls the flags that stand alone.
+_FLAG_COMMANDS = {"--help": "help", "-h": "help", "--version": "version",
+                  "--userguide": "userguide"}
+
+
+def _scan_argv(argv: Sequence[str]) -> tuple[bool, str | None, str | None]:
+    """Whether a broken line asked for JSON, what it names, its standalone flag.
+
+    Only the exact ``--json`` before ``--`` counts, and the value of a flag
+    the named command itself takes is skipped, so ``--json=true``,
+    ``tick --config --json`` and anything behind the separator stay text.
+    A value flag that belongs to another command consumes nothing here,
+    exactly as it consumes nothing in the parser: argparse defers the
+    unrecognized flag, so ``list --state --help`` must still show the scan
+    a help standing beside something, and ``list --state --json`` a line
+    that asked for JSON. The bare top level and an unknown command take no
+    value flags. Abbreviations don't exist here (``allow_abbrev=False``),
+    which is what keeps the scan this small. The command is the first word
+    when it names one, or the flag a line opens with; anything else blames
+    no command rather than guessing. A short cluster starting with ``-h``
+    names help, since argparse parses the ``h`` before it refuses the
+    rest, and a value attached to a standalone flag still names that flag.
+    """
+
+    words = list(argv)
+    wanted = False
+    scoped = words[0] if words and words[0] in _COMMANDS else None
+    command: str | None = scoped
+    if command is None and words:
+        head = words[0].partition("=")[0]
+        command = _FLAG_COMMANDS.get(head)
+        if command is None and head.startswith("-h") and not head.startswith("--"):
+            command = "help"
+    value_flags = _VALUE_FLAGS[scoped] if scoped is not None else frozenset()
+    standalone: str | None = None
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == "--":
+            break
+        name, separator, _ = word.partition("=")
+        if name in value_flags:
+            if not separator:
+                index += 1
+        elif word == "--json":
+            wanted = True
+        elif name in _FLAG_COMMANDS or (word.startswith("-h") and not word.startswith("--")):
+            if standalone is None:
+                standalone = name if name in _FLAG_COMMANDS else "-h"
+        index += 1
+    return wanted, command, standalone
+
+
+def _error_document(command: str | None, message: str, exit_code: int = 2) -> None:
+    print(
+        json.dumps(
+            {
+                "schema": "tick-hub-error/v1",
+                "command": command,
+                "error": message,
+                "exit_code": exit_code,
+            },
+            indent=1,
+            sort_keys=True,
+        )
+    )
+
+
+def _refuse(argv: Sequence[str], command: str | None, message: str) -> int:
+    """Print a refusal: the error document first when the line asked, words always."""
+
+    if _scan_argv(argv)[0]:
+        _error_document(command, message)
+    print(f"{PROG}: {message}", file=sys.stderr)
+    return 2
+
+
+class _Parser(argparse.ArgumentParser):
+    """Argparse, except a --json caller gets the error document too."""
+
+    json_argv: Sequence[str] = ()
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        wanted, command, _ = _scan_argv(self.json_argv)
+        if wanted:
+            _error_document(command, message)
+        super().error(message)
 
 
 # --------------------------------------------------------------------------- colors
@@ -116,7 +233,10 @@ def _epilog(c: Palette) -> str:
         f"  {ex(f'{PROG} list --config ops.yaml')}              {c.dim('# reminders + health checks')}\n"
         f"  {ex(f'{PROG} state --state host.yaml')}             {c.dim('# validate + show the ops-state lines')}\n\n"
         f"{c.dim('The fired-state (cadence epochs + reserved retry diagnostics) lives at ./.tick-hub/state by')}\n"
-        f"{c.dim(f'default (override with --fired-state or ${STATE_FILE_ENV}); it is written only on --flush.')}"
+        f"{c.dim(f'default (override with --fired-state or ${STATE_FILE_ENV}); it is written only on --flush.')}\n"
+        f"{c.dim('Nothing is discovered: --config always names the reminder set, because each manager')}\n"
+        f"{c.dim('owns its own and tick runs the shell gates that file declares. list and state answer')}\n"
+        f"{c.dim('--json; tick streams lines instead. Exit 0 ran or printed, 2 bad line or input.')}"
     )
 
 
@@ -194,7 +314,9 @@ def _quickstart(c: Palette) -> str:
     {k('./.tick-hub/state')}   {c.dim('(created on demand; override with --fired-state or $' + STATE_FILE_ENV + ')')}
   It is written ONLY on {k('--flush')}; the default dry-run mutates nothing.
 
-{h('Exit codes')}  0 = tick ran | 2 = bad usage / bad config or state file
+{h('Exit codes')}  0 = tick ran or a reader printed | 2 = bad line, config or state
+  list and state answer --json with one versioned document; a tick streams lines instead,
+  and tick-hub userguide has the full contract. Nothing is discovered: --config names the set.
 """
 
 
@@ -286,10 +408,20 @@ def _positive_i64_arg(value: str) -> int:
     return parsed
 
 
-def build_parser() -> argparse.ArgumentParser:
+def _path_arg(value: str) -> str:
+    if not value:
+        raise argparse.ArgumentTypeError("a path must not be empty")
+    return value
+
+
+def _add_json(parser: argparse.ArgumentParser, helptext: str) -> None:
+    parser.add_argument("--json", action="store_true", help=helptext)
+
+
+def build_parser(argv: Sequence[str] = ()) -> argparse.ArgumentParser:
     """Build the complete command-line argument parser."""
     c = Palette(_color_enabled(sys.stdout))
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog=PROG,
         allow_abbrev=False,
         formatter_class=_ColorHelp,
@@ -297,31 +429,36 @@ def build_parser() -> argparse.ArgumentParser:
         epilog=_epilog(c),
     )
     parser.add_argument("--version", action="version", version=f"{PROG} {__version__}\ncommit {_build_commit('TICK_HUB_SOURCE_COMMIT')}")
-    parser.add_argument(
-        "--userguide",
-        action="store_true",
-        help="print the full embedded user guide (the complete reference) and exit",
-    )
-    sub = parser.add_subparsers(dest="command", metavar="<command>")
+    parser.json_argv = argv
+    # Hidden alias for the userguide command, standalone only; the command
+    # is the spelling the help teaches.
+    parser.add_argument("--userguide", action="store_true", help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="command", metavar="<command>", parser_class=_Parser)
 
     tick_p = sub.add_parser(
         "tick", allow_abbrev=False, help="run one tick (emit HEALTH/ACTION/NOTE/ERROR lines)",
-        description="run one tick (emit HEALTH/ACTION/NOTE/ERROR lines)",
+        description="run one tick (emit HEALTH/ACTION/NOTE/ERROR lines). Gates are shell commands "
+        "from the config and they run here, so a tick can take minutes; each line flushes as it is "
+        "produced. Exit 0 means the tick ran, ERROR lines included; 2 is a bad line, config or "
+        "state, or a fired-state that would not persist.",
     )
     tick_p.add_argument(
         "--config",
+        type=_path_arg,
         required=True,
         metavar="FILE",
         help="reminder-set config file; .yaml/.yml load as YAML, else JSON",
     )
     tick_p.add_argument(
         "--state",
+        type=_path_arg,
         metavar="FILE",
         default=None,
         help="per-host ops-state YAML (optional; a sensible enabled default is used when omitted)",
     )
     tick_p.add_argument(
         "--fired-state",
+        type=_path_arg,
         metavar="FILE",
         default=None,
         help=f"cadence and reserved retry-diagnostic state file (default: ./{DEFAULT_FIRED_STATE} or "
@@ -368,12 +505,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="suppress the explanatory stderr banner (pure machine parsing)",
     )
+    _add_json(tick_p, "refused: tick streams its line protocol (see the guide)")
 
     state_p = sub.add_parser(
         "state", allow_abbrev=False, help="validate + show the ops-state's own lines",
         description="validate + show the ops-state's own lines",
     )
-    state_p.add_argument("--state", required=True, metavar="FILE", help="ops-state YAML file")
+    state_p.add_argument("--state", type=_path_arg, required=True, metavar="FILE", help="ops-state YAML file")
     state_p.add_argument(
         "--current-tick-min",
         type=_positive_i64_arg,
@@ -381,6 +519,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="the running tick cadence in minutes (drives the actualize-tick-frequency ACTION)",
     )
+    _add_json(state_p, "print one tick-hub-state/v1 document instead of the lines")
 
     for cmd, helptext in (
         ("list", "list the reminders + health checks"),
@@ -390,19 +529,28 @@ def build_parser() -> argparse.ArgumentParser:
         sp = sub.add_parser(cmd, allow_abbrev=False, help=helptext, description=helptext)
         sp.add_argument(
             "--config",
+            type=_path_arg,
             required=True,
             metavar="FILE",
             help="config file; .yaml/.yml load as YAML, else JSON",
         )
+        _add_json(
+            sp,
+            "print one tick-hub-list/v1 document instead of text"
+            if cmd == "list"
+            else "refused: this command already prints one encoding (see the guide)",
+        )
 
-    sub.add_parser(
-        "catalog", allow_abbrev=False, help="list the common health checks you can activate by name",
-        description="list the common health checks you can activate by name",
-    )
-    sub.add_parser(
-        "quickstart", allow_abbrev=False, help="print a self-contained getting-started guide",
-        description="print a self-contained getting-started guide",
-    )
+    for cmd, helptext in (
+        ("catalog", "list the common health checks you can activate by name"),
+        ("quickstart", "print a self-contained getting-started guide"),
+        ("userguide", "print the full embedded user guide (the complete reference)"),
+    ):
+        sp = sub.add_parser(cmd, allow_abbrev=False, help=helptext, description=helptext)
+        _add_json(sp, "refused: this is text to read or copy, not a report")
+    for choice in sub.choices.values():
+        if isinstance(choice, _Parser):
+            choice.json_argv = argv
     return parser
 
 
@@ -502,34 +650,65 @@ def _cmd_tick(ns: argparse.Namespace, c: Palette) -> int:
     return 0
 
 
-def _cmd_state(ns: argparse.Namespace) -> int:
+def _cmd_state(ns: argparse.Namespace, argv: Sequence[str]) -> int:
     state_arg = ns.state if isinstance(ns.state, str) else None
     if state_arg is None:
-        print(f"{PROG}: state: --state FILE is required", file=sys.stderr)
-        return 2
+        return _refuse(argv, "state", "state: --state FILE is required")
     try:
         state = OpsState.load(state_arg)
     except (OSError, StateError) as exc:
-        print(f"{PROG}: invalid ops-state {state_arg}: {exc}", file=sys.stderr)
-        return 2
+        return _refuse(argv, "state", f"invalid ops-state {state_arg}: {exc}")
     current_tick_min = ns.current_tick_min if isinstance(ns.current_tick_min, int) else None
-    for line in state_lines(state, current_tick_min):
+    lines = state_lines(state, current_tick_min)
+    if bool(ns.json):
+        print(
+            json.dumps(
+                {
+                    "schema": "tick-hub-state/v1",
+                    "state_path": state_arg,
+                    "state": state.to_obj(),
+                    "current_tick_min": current_tick_min,
+                    # The protocol lines ride along exactly as text prints
+                    # them, so an actualize ACTION can't be re-derived
+                    # differently by whoever reads the document.
+                    "lines": lines,
+                },
+                indent=1,
+            )
+        )
+        return 0
+    for line in lines:
         print(line)
     return 0
 
 
-def _cmd_config_render(ns: argparse.Namespace, command: str, c: Palette) -> int:
+def _cmd_config_render(
+    ns: argparse.Namespace, command: str, c: Palette, argv: Sequence[str]
+) -> int:
     config_arg = ns.config if isinstance(ns.config, str) else None
     if config_arg is None:
-        print(f"{PROG}: {command}: --config FILE is required", file=sys.stderr)
-        return 2
+        return _refuse(argv, command, f"{command}: --config FILE is required")
     try:
         cfg = _load_config(config_arg)
     except (OSError, TickConfigError) as exc:
-        print(f"{PROG}: {exc}", file=sys.stderr)
-        return 2
+        return _refuse(argv, command, str(exc))
     if command == "list":
-        print(_render_list(cfg, c))
+        if bool(ns.json):
+            # The config comes from the canonical serializer the json
+            # command prints, parsed back rather than re-described, so
+            # the document can't drift from the model.
+            print(
+                json.dumps(
+                    {
+                        "schema": "tick-hub-list/v1",
+                        "config_path": config_arg,
+                        "config": json.loads(config_to_json(cfg)),
+                    },
+                    indent=1,
+                )
+            )
+        else:
+            print(_render_list(cfg, c))
     elif command == "json":
         print(config_to_json(cfg))
     elif command == "yaml":
@@ -538,16 +717,48 @@ def _cmd_config_render(ns: argparse.Namespace, command: str, c: Palette) -> int:
         try:
             text = config_to_yaml(cfg)
         except TickConfigError as exc:
-            print(f"{PROG}: {exc}", file=sys.stderr)
-            return 2
+            return _refuse(argv, command, str(exc))
         sys.stdout.write(text)
     return 0
 
 
+#: Why --json isn't a report for these commands. A refused line still
+#: answers the error document; these refusals happen before any gate runs
+#: or any state is read for a tick.
+_JSON_REFUSALS = {
+    "tick": "--json is not valid for tick: a tick streams its line protocol and flushes "
+    "each line as gates finish, so one document at the end would lose what a killed "
+    "tick had already determined; parse the lines, or ask list or state for JSON",
+    "json": "--json is not valid for json: the command already prints the canonical "
+    "config, and list --json wraps that same config in a versioned document",
+    "yaml": "--json is not valid for yaml: the command prints YAML; "
+    "list --json wraps the canonical config in a versioned document",
+    "catalog": "--json is not valid for catalog: the catalog is copy-paste config text",
+    "quickstart": "--json is not valid for quickstart: a guide is text",
+    "userguide": "--json is not valid for userguide: a guide is text",
+}
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command-line application and return its process status."""
-    parser = build_parser()
-    ns = parser.parse_args(list(argv) if argv is not None else None)
+    words = list(argv) if argv is not None else sys.argv[1:]
+    parser = build_parser(words)
+    # Help, version and the --userguide alias stand alone. Argparse prints
+    # them the moment it meets them, so `--version tick` and
+    # `tick --help --bogus` used to succeed on half a line, and
+    # `--userguide tick --config ops.yaml` printed the guide over the tick
+    # behind it. The standalone forms pass through untouched.
+    _, scanned, standalone = _scan_argv(words)
+    alone = words in (["-h"], ["--help"], ["--version"], ["--userguide"]) or (
+        len(words) == 2 and words[0] in _COMMANDS and words[1] in ("-h", "--help")
+    )
+    if standalone is not None and not alone:
+        return _refuse(
+            words,
+            scanned,
+            f"{standalone} stands alone: nothing may stand beside it, "
+            "because half a command line shouldn't succeed",
+        )
+    ns = parser.parse_args(words)
     c = Palette(_color_enabled(sys.stdout))
 
     if bool(ns.userguide):
@@ -558,21 +769,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     if command is None:
         parser.print_help()
         return 0
+    if bool(getattr(ns, "json", False)) and command in _JSON_REFUSALS:
+        return _refuse(words, command, _JSON_REFUSALS[command])
     if command == "catalog":
         sys.stdout.write(CATALOG)
         return 0
     if command == "quickstart":
         print(_quickstart(c))
         return 0
+    if command == "userguide":
+        sys.stdout.write(_load_userguide())
+        return 0
     if command == "tick":
         return _cmd_tick(ns, c)
     if command == "state":
-        return _cmd_state(ns)
+        return _cmd_state(ns, words)
     if command in ("list", "json", "yaml"):
-        return _cmd_config_render(ns, command, c)
+        return _cmd_config_render(ns, command, c, words)
     parser.print_help()
     return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

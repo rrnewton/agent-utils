@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.0] - 2026-12-23
+
+### Added
+
+- The readers answer `--json` with one versioned document (`list` and `state` in both editions, `plan` and `history` where they live), `userguide` is a command, and a refused line that asked for JSON answers one error document at exit 2 (#3385 tick-hub-cli).
+
+### Changed
+
+- Breaking, as a minor below 1.0: `tick`, the conversion commands, the catalog and the guides refuse `--json` by name (a tick streams its line protocol), help, `--version` and the hidden `--userguide` alias stand alone, and an empty path refuses instead of meaning a default state, run log or config (#3385 tick-hub-cli).
+
 ## [0.16.0] - 2026-12-20
 
 ### Added

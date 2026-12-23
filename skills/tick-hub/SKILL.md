@@ -16,7 +16,7 @@ agent says which reminder sent it.
 A config may declare a whole-tick `deadline_secs` budget (accounted in each reminder's
 `max_duration_secs` bound) and typed `after` ordering edges between reminders, optionally
 requiring the prerequisite to succeed. A reminder that cannot start emits a `SKIPPED:` line
-naming it and keeps its cadence for the next tick; see `tick-hub --userguide` for the contract.
+naming it and keeps its cadence for the next tick; see `tick-hub userguide` for the contract.
 
 The CLI is the source of truth for usage — do not rely on this file for details. Run:
 
@@ -26,4 +26,5 @@ The CLI is the source of truth for usage — do not rely on this file for detail
   reports rather than alarms (#3330).
 - `tick-hub quickstart` — self-contained getting-started tour (no repo needed).
 - `tick-hub --help` — commands and flags.
-- `tick-hub --userguide` — the full user guide (complete reference).
+- `tick-hub userguide` — the full user guide (complete reference). Readers answer `--json`;
+  `tick` refuses it and streams lines, so parse the lines a tick prints.
