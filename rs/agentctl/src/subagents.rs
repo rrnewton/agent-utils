@@ -8933,9 +8933,10 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
 }
 
 /// How often a send or drain that found the pane not ready looks at it
-/// again, holding no lock (#703 send-lock-free-wait), and the least
-/// lock-free gap between locked attempts. The look is only a gate, so a
-/// ready-looking transition costs about this much delivery latency. The
+/// again, holding no lock (#703 send-lock-free-wait), and the lock-free
+/// gap the gate sleeps before its first look; the one final attempt, when
+/// less than that much budget is left, runs at once. The look is only
+/// a gate, so a ready-looking transition costs about this much delivery latency. The
 /// gate can't see every change a locked attempt would act on — a staged
 /// pane recovering our own draft, a Codex draft appearing later, or a
 /// prompt arriving in the queue — and housekeeping bounds those at
@@ -8954,8 +8955,8 @@ const PROBE_HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The state one managed probe loop carries between locked attempts: the
 /// readiness signature the last attempt (or the first gate look after it)
-/// answered for, the record identity that look saw, whether the final
-/// attempt near the budget's end has run, and how many
+/// answered for, the record identity the last attempt seeded,
+/// whether the final attempt near the budget's end has run, and how many
 /// composer-unreadable backoffs the blocked prompt has spent.
 #[derive(Default)]
 struct ProbeLoop {
@@ -8967,6 +8968,24 @@ struct ProbeLoop {
 }
 
 impl ProbeLoop {
+    /// What a probe loop remembers of a record.
+    fn identity_of(record: &AgentRecord) -> String {
+        format!(
+            "{}:{}:{}",
+            record.token,
+            record.pane_id.as_deref().unwrap_or_default(),
+            record.adapter
+        )
+    }
+
+    /// Seed the record this locked attempt answers for. The memory used
+    /// to start empty, so a record replaced during the first attempt or
+    /// the sleep after it became the first gate sample's baseline and
+    /// earned no attempt until housekeeping (#3412).
+    fn note_attempt(&mut self, record: &AgentRecord) {
+        self.record_identity = Some(Self::identity_of(record));
+    }
+
     /// The composer-unreadable backoff `detail` earns, when it earns one:
     /// the same delays, attempt bound, and deadline fit the drain core
     /// applied when it slept through the backoff itself. The core counted
@@ -11573,12 +11592,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 true,
             );
         };
-        let identity = format!(
-            "{}:{}:{}",
-            record.token,
-            record.pane_id.as_deref().unwrap_or_default(),
-            record.adapter
-        );
+        let identity = ProbeLoop::identity_of(&record);
         if record.is_headless() || record.is_cloud() {
             return (
                 identity,
@@ -11681,12 +11695,16 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 return true;
             }
             if first_look {
-                // The probe interval is also the least lock-free gap
-                // between locked attempts. Sampling first would let a
-                // ready-looking signature that changes on every read — a
-                // working Claude composer flickering under
-                // `deliver_while_working`, say — run attempts back to back
-                // with no gap at all (#3412).
+                // The gate sleeps the probe interval before it samples,
+                // so locked attempts keep that much lock-free gap between
+                // them. Sampling first would let a ready-looking
+                // signature that changes on every read — a working Claude
+                // composer flickering under `deliver_while_working`, say
+                // — run attempts back to back with no gap at all (#3412).
+                // The final-attempt branch above is the one exception,
+                // cancellation aside: when less than an interval of
+                // budget is left, sleeping would spend the budget that
+                // attempt exists to use, so it runs at once.
                 first_look = false;
                 std::thread::sleep(READINESS_PROBE_INTERVAL);
                 continue;
@@ -11698,8 +11716,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // A replaced or moved record earns an attempt whatever the
             // new pane looks like: only the locked attempt may judge it,
             // and polling the old target until housekeeping would waste
-            // up to 30 s. The new identity is remembered either way, so
-            // one replacement earns exactly one such attempt.
+            // up to 30 s. Every attempt seeds the identity it answered
+            // for, so a replacement during the first attempt or the
+            // sleep after it can't become this sample's baseline. The
+            // new identity is remembered either way, so one replacement
+            // earns exactly one such attempt.
             if probe
                 .record_identity
                 .as_deref()
@@ -11843,6 +11864,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             ),
             ..options.clone()
         };
+        let mut probe_loop = ProbeLoop::default();
         let (first, headless) = {
             let (_lock, probe_options) =
                 self.delivery_lock(agent_name, probe(), message_id, false)?;
@@ -11852,6 +11874,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             // was queued here.
             let provenance = self.raw_slash_provenance(agent_name, raw)?;
             let record = self.load(agent_name)?;
+            probe_loop.note_attempt(&record);
             let result = if priority {
                 self.send_record_priority(&record, text, probe_options, message_id)
             } else {
@@ -11874,7 +11897,6 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             other => return other,
         };
         let identifier = pending.message_id.clone();
-        let mut probe_loop = ProbeLoop::default();
         loop {
             let queue = self.queue(agent_name)?;
             let composer = probe_loop.composer_delay(
@@ -11914,6 +11936,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 let (_lock, probe_options) =
                     self.delivery_lock(agent_name, probe(), Some(&identifier), true)?;
                 let record = self.load(agent_name)?;
+                probe_loop.note_attempt(&record);
                 if record.is_headless() {
                     return Err(AgentError::Pending(pending));
                 }
@@ -24365,6 +24388,7 @@ its drain would also type, so it was not queued",
             let result = {
                 let (_lock, mut probe) = self.delivery_lock(agent_name, probe, None, true)?;
                 let record = self.load(agent_name)?;
+                probe_loop.note_attempt(&record);
                 // The record is the registered recipient (#3131); a
                 // caller or a rename alias can't name another lane.
                 probe.pacing_recipient = Some(record.name.clone());
@@ -24571,6 +24595,7 @@ its drain would also type, so it was not queued",
             let result = {
                 let (lock, mut probe) = self.delivery_lock(agent_name, probe, None, true)?;
                 let record = self.load(agent_name)?;
+                probe_loop.note_attempt(&record);
                 probe.pacing_recipient = Some(record.name.clone());
                 if record.is_headless() {
                     return self.wake_headless_record(lock, &record);

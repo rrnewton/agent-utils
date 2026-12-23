@@ -7,6 +7,26 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.50.3] - 2026-12-23
+
+### Fixed
+
+- A slash command in front of ordinary work no longer restores the
+  whole-budget wait on a foreign draft, the defect the delta review
+  reproduced with a fake clock (#3412 agentctl-muse-settings-notice).
+  The composer-occupied ending fires only on a staged pane, so it now
+  covers every readiness look a probe serving a real budget makes, in
+  both editions — the slash the rule cut to a probe and the recheck
+  after a yield included — while a genuine zero budget and a direct
+  call keep probe wording, and only a working pane still holds a slash.
+  Every locked attempt also seeds the record identity it answered for,
+  so a record replaced during the first attempt earns an attempt at the
+  first gate sample instead of waiting for housekeeping, and staged or
+  unknown panes no longer cost a screen read at poll frequency for a
+  hash the loop threw away. The spacing claim names its one exception
+  now: the final attempt runs at once when less than a probe interval
+  of budget is left.
+
 ## [0.50.2] - 2026-12-23
 
 ### Fixed

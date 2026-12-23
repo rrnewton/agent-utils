@@ -2582,6 +2582,74 @@ def test_a_foreign_draft_keeps_its_composer_occupied_ending(
     assert probe.blocked is not None and "within 0s" in probe.blocked, probe
 
 
+def test_a_slash_ahead_of_ordinary_work_keeps_the_composer_occupied_ending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412 delta review: the occupied ending excluded a slash with ordinary
+    # work behind it, which preserved probe wording for one drain call. The
+    # managed loop around that call treats probe wording as a wait, though,
+    # and only a working pane holds a slash, so a send behind /compact on a
+    # staged pane waited out its whole 600 s budget. The ending fires only
+    # on a staged pane, so naming the draft here can't disturb the working
+    # case; a genuine zero budget still keeps probe wording.
+    screen = "prior\n────────────────\n❯ a person's draft\n────────────────\nfooter\n"
+    manager, fake = setup(tmp_path / "drain", monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    manager.queue_only("worker", "/compact", message_id="slash-1")
+    manager.queue_only("worker", "ordinary", message_id="ord-1")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="staged")
+    monkeypatch.setattr(fake, "read", lambda *_a, **_k: screen)
+    clock = _FakeClock()
+    result = manager.drain(
+        "worker", ready_timeout=60.0, monotonic=clock.monotonic, sleep=clock.sleep)
+    assert set(result.pending) == {"slash-1", "ord-1"}, result
+    assert result.blocked is not None and "composer occupied" in result.blocked, result
+    assert clock.now == 0.0, "the drain waited on a draft behind a slash"
+    probe = manager.drain(
+        "worker", ready_timeout=0.0, monotonic=clock.monotonic, sleep=clock.sleep)
+    assert probe.blocked is not None and "within 0s" in probe.blocked, probe
+
+    manager, fake = setup(tmp_path / "send", monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    manager.queue_only("worker", "/compact", message_id="slash-1")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="staged")
+    monkeypatch.setattr(fake, "read", lambda *_a, **_k: screen)
+    clock = _FakeClock()
+    with pytest.raises(AgentPending, match="composer occupied"):
+        manager.send("worker", "ordinary", message_id="ord-1", ready_timeout=600.0,
+                     monotonic=clock.monotonic, sleep=clock.sleep)
+    assert clock.now == 0.0, "the send waited on a draft behind a slash"
+    assert fake.submitted == []
+
+
+def test_a_replacement_before_the_first_gate_sample_earns_an_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3412 delta review: the identity memory started empty, so a record
+    # replaced during the first attempt or the sleep after it became the
+    # first sample's baseline and earned nothing. An expected-token send
+    # then waited for housekeeping before refusing the replacement. The
+    # attempt itself seeds the identity now, so the first sample sees the
+    # change however unready the new pane looks.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="claude")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    monkeypatch.setattr(fake, "read", lambda *_a, **_k: "damaged frame, no composer")
+    record = manager.get("worker")
+    clock = _FakeClock()
+    slept = clock.sleep
+
+    def sleep(seconds: float) -> None:
+        slept(seconds)
+        manager._save(replace(record, token="replacement"))  # noqa: SLF001
+
+    with pytest.raises(AgentDeliveryError, match="was replaced"):
+        manager.send(
+            "worker", "ordinary", expected_token=record.token, ready_timeout=600.0,
+            monotonic=clock.monotonic, sleep=sleep)
+    assert clock.now == 0.5, "the replacement waited for housekeeping"
+
+
 def test_the_probe_merge_keeps_every_result_fact() -> None:
     # #3412 review: the merge kept the last attempt's outcome, so a
     # quarantined or reclassified item could still report delivered.
@@ -2637,6 +2705,15 @@ def test_locked_attempts_keep_a_lock_free_gap_and_a_replacement_earns_one(
         "worker", state, options=options, started=0.0, budget=60.0,
         blocked="did not become idle/done within 0s")
     assert clock.now == 2.0, "the replacement waited for housekeeping"
+    # The one exception to the gap: less than a probe interval of budget
+    # left earns the final attempt at once, since sleeping would spend the
+    # budget that attempt exists to use.
+    clock.now = 59.8
+    final: dict[str, object] = {}
+    assert manager._await_next_probe(
+        "worker", final, options=options, started=0.0, budget=60.0,
+        blocked="did not become idle/done within 0s")
+    assert clock.now == 59.8 and final == {"final": True}
 
 
 def test_a_waiting_send_keeps_its_first_attempts_superseded_list(
