@@ -1,0 +1,32 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-936a8187c05bac0cca0b50d38bf880b40cfa240f9e98a5fecaedecb847e0fb86",
+  "op_id": "op-capacity2-harvest",
+  "op_fingerprint": "41f25e377c98a61f89bbfa6fb01700de6ed328c04cfbb9c376ae800b96269166",
+  "assignment_id": "suite10-capacity2",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 86,
+  "causal_predecessors": [
+    "evt-1052e9e6a2b8f8843321f9eaa01154bf7f2108f81d8478f7e692a6f6063469a1"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "mu-suite10",
+    "agent_generation_digest": "sha256:suite10-coord-20261223"
+  },
+  "recorded_at": "2026-12-23T19:29:27.836108922Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-858626eab6a4",
+        "kind": "harvest",
+        "reference": "capacity2-scratch/handoff-capacity2.md",
+        "text": "Counters read back independently"
+      }
+    }
+  },
+  "hash": "6a42a4d62a3d4424f22821a3d06891f4391c2f41eb2992923e2be6fddc35aa49"
+}

@@ -227,3 +227,34 @@ Three round-2 assignments closed over 32 events, doctor is clean, and the
 exit review still shouldn't run. Interactive core, old-record fixtures, and
 reporting in place are the named gaps now, alongside capacity observations
 the counters still can't make.
+
+## Round 3: the delta, the seam, and a host failure
+
+The cold delta review found twelve must-fixes, and the merge was the
+headline: the freeze only covered claims at exactly one sequence, so an
+unrelated dispatch on either machine escaped it. Claims contend causally by
+generation now, with journal heads on every event, and unreadable events
+fence mutations instead of freeing work to a third claimant. A recycle plan
+also hung for over six minutes on the review's own allocation — a sparse
+file and a FIFO, as it turned out — and it plans that directory in a fifth
+of a second now.
+
+Agentctl gained the interactive seam. `PATH` decides the harness after the
+explicit override and before fixed locations, so the core eval starts a real
+tmux lane running its own fake, proved from the pinned process rather than
+the screen. Four of five findings flipped to pass, while the fifth stays a
+finding on purpose: an ordinary headless start still installs a user unit
+where a manager answers, and flipping that default wants an owner decision.
+
+A host failure killed two workers mid-task and flipped file modes across the
+submodule. The assignments said exactly where each one stopped, so the
+coordinator abandoned them in history and fresh workers finished from the
+partial work. Real registries from three released binaries now read in place
+with no migration and no rewrite, defects included. Capacity observations
+give the counters denominators and windows, reporting in place shows core
+work arriving unknown while a manual stop succeeds over a live assignment,
+and a redaction verb cleaned eight unpublished records that carried local
+paths.
+
+What stays packeted: backfill as a typed verb, live evals wired into
+validation, and the systemd default. The exit review still isn't earned.

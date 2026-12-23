@@ -1,0 +1,23 @@
+{
+  "agent": "reviewer",
+  "current_first_seq": 1,
+  "current_segment": 0,
+  "generations": [
+    {
+      "file": "1.jsonl",
+      "generation": 1
+    }
+  ],
+  "last_generation": 1,
+  "last_seq": 23,
+  "last_turn": 2,
+  "schema": "agentctl-events-index/v1",
+  "segments": [
+    {
+      "file": "1.jsonl",
+      "generation": 1,
+      "segment": 0
+    }
+  ],
+  "updated_at": 1798053749546
+}

@@ -1,0 +1,40 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-0ac4336afd7614f9697f6fca42007aec05111c6408d8cd0ebbe1460cd8eaa1bb",
+  "op_id": "op-capacity-claim",
+  "op_fingerprint": "1bdcfa8b705818e95b523f29bb2e8ea10c41a9a0abc58318f78e685e72e58929",
+  "assignment_id": "suite10-capacity",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 66,
+  "causal_predecessors": [
+    "evt-c40aa92f835d395dabb21bb69f120a59ccbb3f148459931f6511e68074ff7220"
+  ],
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-capacity-worker",
+    "agent_generation_digest": "sha256:capacity-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:58:12.960110115Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "claimed",
+    "payload": {
+      "claim": {
+        "schema": "mb-assignment-claim/1",
+        "assignment_id": "suite10-capacity",
+        "holder": {
+          "registry": "dev-agent-utils",
+          "lane": "suite10-capacity-worker",
+          "agent_generation_digest": "sha256:capacity-worker-20261223"
+        },
+        "generation": 1,
+        "claimed_at": "2026-12-23T18:58:12.960110115Z",
+        "until": "2026-12-23T22:58:12.960110115Z",
+        "op_id": "op-capacity-claim"
+      },
+      "to_state": "working"
+    }
+  },
+  "hash": "c8fab56027bd11b275219c35a0f836a27d546b33c59578bc1fe0c698fd74f901"
+}

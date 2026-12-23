@@ -2082,6 +2082,15 @@ impl HerdrClient {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+    /// Whether the configured Herdr executable is there at all (#3402).
+    /// A start asks before it writes a record, so a host with no Herdr
+    /// refuses by name instead of retaining a `launch_failed` record
+    /// that list and doctor then trip over. Only presence is proved: a
+    /// server that isn't answering still fails the launch itself, and
+    /// that record is worth keeping, because a tab may exist.
+    pub fn executable_present(&self) -> Result<()> {
+        resolve_executable(&self.executable).map(|_| ())
+    }
     /// Answer read-only queries once per pass, each call bounded by `call_timeout`; see
     /// [`Self::begin_pass`]. Meant only for an observer such as `agentctl watch-agents`, which
     /// types into no pane through this client.
@@ -5196,30 +5205,92 @@ pub(crate) fn resolve_harness_executable(kind: &str) -> Result<PathBuf> {
         }
         return Ok(resolved);
     }
-    let home = account_home()?;
-    let candidates = [
-        PathBuf::from("/usr/local/bin").join(kind),
-        PathBuf::from("/usr/bin").join(kind),
-        home.join(".local/bin").join(kind),
-        home.join("bin").join(kind),
-        home.join(".cargo/bin").join(kind),
-    ];
-    for path in candidates {
-        if fs::metadata(&path).is_ok_and(|metadata| {
-            metadata.is_file()
-                && metadata.permissions().mode() & 0o111 != 0
-                && metadata.permissions().mode() & 0o022 == 0
-        }) {
-            return fs::canonicalize(&path).map_err(|error| {
-                AdapterError::unavailable(format!(
-                    "cannot resolve custom harness executable {kind:?}: {error}"
-                ))
-            });
+    // PATH decides next, as it already does for a headless harness and
+    // for a bare Herdr name (#3402). A harness somebody installed with
+    // npm, volta or a package manager lives wherever their shell finds
+    // it, and ignoring that left agentctl launching a different binary
+    // from the one the same shell would run -- or, in a clean
+    // environment, reaching past an empty HOME to the host's real
+    // harness. The fixed locations stay as the fallback, so a timer or
+    // a unit whose PATH names nothing still resolves exactly what it
+    // resolved before.
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute());
+    resolve_harness_executable_from(
+        kind,
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+        account_home().ok().as_deref(),
+        &[Path::new("/usr/local/bin"), Path::new("/usr/bin")],
+    )
+    .ok_or_else(|| {
+        AdapterError::unavailable(format!(
+            "custom harness executable {kind:?} was not found on PATH or in fixed \
+             install locations; install it on PATH or set {override_name}"
+        ))
+    })
+}
+
+/// Whether `path` is a harness agentctl may launch: a regular file,
+/// executable, and writable by nobody but its owner. Every route to a
+/// harness takes this check, so PATH can't name a weaker binary than
+/// the fixed locations could.
+fn safe_harness_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.permissions().mode() & 0o111 != 0
+            && metadata.permissions().mode() & 0o022 == 0
+    })
+}
+
+/// [`resolve_harness_executable`] past the explicit override, with the
+/// environment handed in so a test can name its own PATH and homes
+/// instead of the host's.
+///
+/// A PATH entry counts only when it's absolute and its directory isn't
+/// group- or other-writable. PATH itself is the caller's choice, which
+/// is the trust a shell already gives it, but a relative entry would
+/// let the working directory choose the harness and a writable
+/// directory would let somebody else plant one, and neither is a
+/// choice the caller visibly made. An entry that fails either check is
+/// skipped rather than refused, because the next entry or the fixed
+/// locations may hold the real install. `$HOME`'s own bin directories
+/// come before the account home's, so an environment that names its
+/// home isn't answered from somewhere else; the account home stays
+/// last for a unit that sets no HOME at all.
+fn resolve_harness_executable_from(
+    kind: &str,
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    account: Option<&Path>,
+    system: &[&Path],
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(path) = path {
+        for directory in std::env::split_paths(path) {
+            if directory.is_absolute()
+                && fs::metadata(&directory).is_ok_and(|metadata| {
+                    metadata.is_dir() && metadata.permissions().mode() & 0o022 == 0
+                })
+            {
+                candidates.push(directory.join(kind));
+            }
         }
     }
-    Err(AdapterError::unavailable(format!(
-        "custom harness executable {kind:?} was not found in fixed install locations"
-    )))
+    candidates.extend(system.iter().map(|directory| directory.join(kind)));
+    for home in [home, account].into_iter().flatten() {
+        for relative in [".local/bin", "bin", ".cargo/bin"] {
+            let candidate = home.join(relative).join(kind);
+            if !candidates.contains(&candidate) {
+                candidates.push(candidate);
+            }
+        }
+    }
+    candidates
+        .iter()
+        .find(|path| safe_harness_file(path))
+        .and_then(|path| fs::canonicalize(path).ok())
 }
 
 pub(crate) fn shell_join(arguments: &[String]) -> Result<String> {
@@ -5439,6 +5510,78 @@ mod tests {
         // only the first one after the panic.
         drop(lock_fixture(&fixture));
         drop(lock_fixture(&fixture));
+    }
+
+    /// #3402: PATH names the harness, the fixed locations remain the
+    /// fallback a unit with a bare PATH depends on, and neither a
+    /// relative entry nor a directory somebody else can write to gets
+    /// to choose one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn harness_resolution_takes_path_then_the_fixed_locations() {
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-harness-path-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let install = |directory: &Path, mode: u32| -> PathBuf {
+            fs::create_dir_all(directory).unwrap();
+            let binary = directory.join("claude");
+            fs::write(&binary, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(mode)).unwrap();
+            fs::canonicalize(&binary).unwrap()
+        };
+        let on_path = install(&root.join("bin"), 0o755);
+        let system = install(&root.join("usr/bin"), 0o755);
+        let home = install(&root.join("home/.local/bin"), 0o755);
+        let account = install(&root.join("account/.local/bin"), 0o755);
+        let system_dirs = [root.join("usr/bin")];
+        let system_refs: Vec<&Path> = system_dirs.iter().map(PathBuf::as_path).collect();
+        let resolve = |path: Option<std::ffi::OsString>| {
+            resolve_harness_executable_from(
+                "claude",
+                path.as_deref(),
+                Some(&root.join("home")),
+                Some(&root.join("account")),
+                &system_refs,
+            )
+        };
+        assert_eq!(
+            resolve(Some(std::ffi::OsString::from(root.join("bin")))),
+            Some(on_path.clone()),
+            "the harness the shell would run is the one agentctl launches"
+        );
+        assert_eq!(
+            resolve(Some("bin:.".into())),
+            Some(system.clone()),
+            "a relative entry can't let the working directory choose"
+        );
+        assert_eq!(resolve(None), Some(system), "no PATH keeps today's answer");
+        // A directory somebody else can plant a binary in is skipped,
+        // and so is a harness somebody else can rewrite.
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            resolve(Some(std::ffi::OsString::from(root.join("bin")))),
+            Some(fs::canonicalize(root.join("usr/bin/claude")).unwrap())
+        );
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("bin/claude"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            resolve(Some(std::ffi::OsString::from(root.join("bin")))),
+            Some(fs::canonicalize(root.join("usr/bin/claude")).unwrap())
+        );
+        // With nothing on PATH or in the system directories, the named
+        // home answers before the account home does.
+        fs::remove_file(root.join("usr/bin/claude")).unwrap();
+        assert_eq!(resolve(None), Some(home));
+        fs::remove_file(root.join("home/.local/bin/claude")).unwrap();
+        assert_eq!(
+            resolve(None),
+            Some(account),
+            "a unit that sets no HOME still finds its install"
+        );
+        let _ = on_path;
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// #933 agentctl-agentcloud-viewer-identity: a viewer upgraded in place, its file replaced and

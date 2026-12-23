@@ -1,0 +1,42 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-97a8256c4abd2e240cfabd20623a1ba111128cbf458d6b95d32eeeb93c861f04",
+  "op_id": "op-colddelta-ev-unknown",
+  "op_fingerprint": "3dfd12f2421a840b9b4f46a551fab6532dec409a0987cd32142015cec5376178",
+  "assignment_id": "suite10-colddelta",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 38,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-colddelta-worker",
+    "agent_generation_digest": "sha256:colddelta-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:26:40.558178798Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-c399e169c223",
+        "kind": "review",
+        "reference": "assignments/scratch/colddelta-scratch/unknown/probe_unknown.log",
+        "text": "Unknown/relative M6-M7+M4: scratch root may name records/claims/issues and recycle deleted a live journal; long decimals self-quarantine (serde_json float_roundtrip, 30/30); unknown kinds dont fence. 23 depths tamper-broke hash, that part held. Old binary unverified by execution, simulated: e0fae72 quarantines build records."
+      }
+    }
+  },
+  "hash": "23abb8e1cced3f33ef15afc3293fe3ee93862040e30133d4a64dc9acaf53829d",
+  "mb_redactions": [
+    {
+      "agent_generation_digest": "sha256:suite10-coord-20261223",
+      "at": "2026-12-23T19:58:07.109843767+00:00",
+      "fields": [
+        "evidence.reference"
+      ],
+      "lane": "mu-suite10",
+      "op_id": "op-redact-round3",
+      "registry": "dev-agent-utils",
+      "unpublished": "asserted-by-coordinator"
+    }
+  ]
+}

@@ -1833,6 +1833,15 @@ pub trait ManagedApi: AgentApi {
     fn herdr_bin(&self) -> Option<PathBuf> {
         None
     }
+    /// Whether this backend could launch `harness` at all, asked before
+    /// a start writes anything (#3402). A missing terminal program or a
+    /// harness nothing resolves refuses here by name; a launch that
+    /// starts and then fails still retains its record and any tab it
+    /// created, because that failure has something to inspect. Test
+    /// doubles answer yes, as they did before this existed.
+    fn preflight_launch(&self, _harness: &str) -> crate::error::Result<()> {
+        Ok(())
+    }
     /// The `adapter` spelling for an agent this client starts itself.
     fn start_adapter(&self, harness: &str, relay: bool) -> String {
         if relay {
@@ -2510,6 +2519,17 @@ pub trait ManagedApi: AgentApi {
 impl ManagedApi for HerdrClient {
     fn herdr_bin(&self) -> Option<PathBuf> {
         Some(HerdrClient::executable(self).to_path_buf())
+    }
+    fn preflight_launch(&self, harness: &str) -> crate::error::Result<()> {
+        HerdrClient::executable_present(self)?;
+        // Herdr starts its native kinds by name, so their binaries are
+        // its business. A pane harness is agentctl's to resolve, and
+        // learning that nothing resolves it after the record and tab
+        // exist helps nobody.
+        if self.start_adapter(harness, false) == "herdr-pane" {
+            crate::client::resolve_harness_executable(harness)?;
+        }
+        Ok(())
     }
     fn agent_entry_gone(&self, name: &str, pane: &str) -> crate::error::Result<bool> {
         let entry = HerdrClient::agent_entry(self, name)?;
@@ -15738,6 +15758,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "agentcloud settings apply only with harness agentcloud (--harness agentcloud)",
             ));
         }
+        // #3402: a backend or harness that isn't there refuses before
+        // any slot query, settings render, pane or record. Retaining a
+        // record earns its keep when a launch may have created a tab;
+        // here nothing could have started, and the retained record
+        // only poisoned list and doctor until somebody found the
+        // dead-record command.
+        self.client
+            .preflight_launch(&options.harness)
+            .map_err(|error| fail(error.to_string()))?;
         if options.harness == "claude"
             && options
                 .harness_args
@@ -18679,6 +18708,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         if record.standing() {
             result[control::STANDING] = json!(true);
+        }
+        // An explicit pin reads the same in every mode and record
+        // shape (#3402); a nested record keeps it in extensions,
+        // where the document alone wouldn't show it.
+        if let Some(pinned) = record.pinned_explicit() {
+            result[control::PINNED] = json!(pinned);
         }
         if let Some(viewer) = record.viewer_tab() {
             result[control::VIEWER_TAB] = json!(viewer);

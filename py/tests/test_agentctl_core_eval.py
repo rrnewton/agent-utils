@@ -12,6 +12,8 @@ distributed artifact there.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -242,6 +244,30 @@ def test_the_fake_holds_turns_on_events_not_clocks() -> None:
     assert "control_request" in ev.FAKE_CLAUDE
     assert "SAY-DONE" in ev.FAKE_CLAUDE
     assert "sleep(5" not in ev.FAKE_CLAUDE
+    # Both halves of the one fake must compile as the programs they'll
+    # run as. A nested string that ate its own escapes once left the
+    # terminal half dying on a syntax error inside a pane, where the
+    # only symptom was a startup timeout a minute later.
+    compile(ev.FAKE_CLAUDE.replace("__ROOT__", repr("/x")), "h", "exec")
+    compile(ev.FAKE_TUI.replace("__ROOT__", repr("/x")), "t", "exec")
+    compile(ev.fake_claude_source(Path("/x")), "c", "exec")
+    assert "fake harness ready" in ev.FAKE_TUI
+    assert "'-p' in sys.argv[1:]" in ev.fake_claude_source(Path("/x"))
+
+
+def test_the_interactive_environment_keeps_the_tmux_socket_inside(
+        tmp_path: Path) -> None:
+    env = ev.interactive_environment(tmp_path)
+    assert env["TMUX_TMPDIR"] == str(tmp_path / "tmp")
+    # Nothing else differs: the interactive walk isn't a chance to
+    # smuggle the host's environment back in.
+    assert {k: v for k, v in env.items() if k != "TMUX_TMPDIR"} == \
+        ev.clean_environment(tmp_path)
+    # The pane shell's history is its own file, not agentctl state.
+    assert ev.core_tree_problems(
+        {**CORE_ENTRIES, "home/.bash_history": "file",
+         "interactive-registry/archive/worker-1/agent.json": "file",
+         "sysbin/tmux": "symlink"}) == []
 
 
 def test_main_refuses_a_missing_binary_and_a_used_root(
@@ -261,6 +287,163 @@ def test_socket_path_limit_is_named_at_setup() -> None:
     problem = ev.socket_path_problem(long_root)
     assert problem is not None and "108" in problem
     assert ev.socket_path_problem(Path("/short")) is None
+
+
+def test_redaction_strips_identity_and_keeps_the_record() -> None:
+    root = Path("/home/someone/capture")
+    uuid = "8e40c9ca-9f22-4e66-aa52-67552ea10309"
+    texts = {
+        "registry/agents/worker/agent.json": json.dumps({
+            "cwd": "/home/someone/capture/work",
+            "created_at": 1798052386.0002437,
+            "harness_identity": {
+                "boot_id": "251ab866-8ed1-4b5a-a670-c29f051d7b9a",
+                "executable_device": 34, "executable_inode": 70720228,
+                "pid": 3803364, "starttime_ticks": 136087376},
+            "session": uuid, "standing": True,
+            "token": "1798052386000243613-3803364"}, indent=2),
+        f"home/.claude/projects/-home-someone-capture-work/{uuid}.jsonl":
+            '{"type": "user", "uuid": "' + uuid + '"}\n',
+        "registry/agents/worker/events/1.jsonl":
+            '{"text": "[from muse:1437894@somehost via agentctl]\\nhello",'
+            ' "commit": "72ebca11c0d9e7fdffa12fcc933f55cb488fdd0c",'
+            ' "argv_sha256": "' + "a" * 64 + '", "line": "ln-826c8f0eef31",'
+            ' "wrapper_pid": 3803230}\n',
+    }
+    needles = [str(root), ev.encoded_path(str(root)), "somehost",
+               "someone", "/home/someone"]
+    redacted, counts = ev.redact_fixture(texts, root, needles)
+    assert ev.fixture_leaks(redacted, needles) == []
+    # One real value, one fixture value, in paths and contents alike.
+    names = sorted(redacted)
+    transcript = next(name for name in names if name.startswith("home/"))
+    assert transcript.startswith(
+        "home/.claude/projects/-core-eval-fixture-work/")
+    record = json.loads(redacted["registry/agents/worker/agent.json"])
+    assert record["session"] in transcript
+    assert record["session"] != uuid
+    # The token keeps its timestamp and loses the pid that minted it,
+    # and that pid maps the same way as the identity field.
+    assert record["token"].startswith("1798052386000243613-")
+    assert record["token"].endswith(str(record["harness_identity"]["pid"]))
+    assert record["created_at"] == 1798052386.0002437
+    assert record["standing"] is True
+    events = redacted["registry/agents/worker/events/1.jsonl"]
+    assert "72ebca11c0d9e7fdffa12fcc933f55cb488fdd0c" in events
+    assert "[from fixture@fixture-host via agentctl]" in events
+    assert counts["sender"] == 1 and counts["uuid"] >= 3
+    for name, text in texts.items():
+        renamed = dict(zip(texts, redacted))[name]
+        assert ev.text_shape(name, text) == ev.text_shape(
+            renamed, redacted[renamed]), name
+    # The leak check isn't decorative.
+    assert ev.fixture_leaks(texts, needles)
+    assert ev.fixture_leaks({"x": "/home/other/thing"}, ())
+    assert ev.fixture_leaks(
+        {"x": "[from a@b via agentctl]"}, ())
+
+
+def test_assignment_keys_and_fixture_changes() -> None:
+    assert ev.assignment_keys(
+        {"name": "w", "headless": {"session": "s"}}) == []
+    assert ev.assignment_keys(
+        [{"assignment": None}, {"x": {"AssignmentState": "unknown"}}]
+    ) == ["[0].assignment", "[1].x.AssignmentState"]
+    before = {"a": "1", "b": "dir"}
+    assert ev.fixture_changes(before, dict(before)) == ([], [])
+    assert ev.fixture_changes(
+        before, {"a": "2", "b": "dir", "c.lock": "x"}) == (
+            ["a"], ["c.lock"])
+    assert ev.fixture_changes(before, {"b": "dir"}) == (["a"], [])
+
+
+OLD_FIXTURES = {
+    "0.1.0": ("72ebca11c0d9e7fdffa12fcc933f55cb488fdd0c", 69),
+    "0.5.2": ("28d7a5e5c2de8eec9d77ea848ecf5c535dac9a9c", 69),
+    "0.49.5": ("6e8c7e864db28b9bf147929230d4d8c42ff9aa8c", 0),
+}
+
+
+@pytest.mark.parametrize("version", sorted(OLD_FIXTURES))
+def test_captured_fixtures_are_real_and_redacted(version: str) -> None:
+    source = ev.OLD_RECORDS_DEFAULT / version
+    manifest = json.loads((source / "manifest.json").read_text())
+    commit, doctor_exit = OLD_FIXTURES[version]
+    assert manifest["binary"]["version"] == version
+    assert manifest["binary"]["commit"] == commit
+    assert manifest["binary"]["snapshot_built_at"]
+    # The event log itself names the wrapper that wrote it, so the
+    # manifest can't claim a provenance the record doesn't back up.
+    first = json.loads(
+        (source / "registry/agents/worker/events/1.jsonl")
+        .read_text().splitlines()[0])
+    assert first["data"]["wrapper"]["commit"] == commit
+    assert first["data"]["wrapper"]["dirty"] is False
+    texts = {}
+    for name, entry in manifest["files"].items():
+        data = (source / name).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == entry["sha256"], name
+        texts[name] = data.decode()
+    assert ev.fixture_leaks(texts, ()) == []
+    assert "assignment" not in json.dumps(
+        [json.loads(text) for name, text in texts.items()
+         if name.endswith("agent.json")]).lower()
+    observed = manifest["observations"]
+    assert observed["worker"]["standing"] is True
+    assert observed["headless_pinned"] == {
+        "flag": "--pinned on start, exit 0",
+        "record": "absent", "status": "absent"}
+    assert observed["pinned_pane"]["pinned"] is True
+    assert observed["pinned_pane"]["lifecycle"] == "launch_failed"
+    assert observed["tmux_attempt"]["kept"] is None
+    assert observed["reviewer"]["lifecycle"] == "stopped"
+    assert observed["queue"]["worker_processed"] == 4
+    assert observed["queue"]["worker_pending"] == 1
+    assert observed["queue"]["reviewer_processed"] == 2
+    assert observed["doctor_at_capture"]["exit"] == doctor_exit
+    assert manifest["directories"]["registry"] == 0o700
+    assert manifest["redaction"]["omitted"] == [
+        "registry/agents/worker/control.sock (socket)"]
+    args = [command["args"] for command in manifest["commands"]]
+    assert ["--version"] in args
+    assert any("--pinned" in command and "worker" in command
+               for command in args)
+    assert any(command[:2] == ["stop", "reviewer"] for command in args)
+    pane = json.loads(
+        (source / "pinned-registry/agents/pane/agent.json").read_text())
+    assert pane["pinned"] is True and pane["mode"] == "interactive"
+
+
+def test_staging_repoints_paths_modes_and_empty_directories(
+        tmp_path: Path) -> None:
+    evaluation = ev.CoreEval(source_binary=SCRIPT, root=tmp_path)
+    source = ev.OLD_RECORDS_DEFAULT / "0.1.0"
+    manifest = json.loads((source / "manifest.json").read_text())
+    staged = evaluation.stage_fixture("old records (0.1.0)", source,
+                                      manifest)
+    record = json.loads(
+        (staged / "registry/agents/worker/agent.json").read_text())
+    assert record["cwd"] == str(staged / "work")
+    assert (staged / "registry").stat().st_mode & 0o777 == 0o700
+    assert (staged / "registry/aliases").is_dir()
+    assert (staged / "registry/agents/worker/queue/failed").is_dir()
+    transcripts = list((staged / "home/.claude/projects").glob("*/*.jsonl"))
+    assert len(transcripts) == 2
+    assert transcripts[0].parent.name == ev.encoded_path(
+        str(staged / "work"))
+    assert ev.FIXTURE_PLACEHOLDER_ROOT not in "".join(
+        path.read_text() for path in staged.rglob("*") if path.is_file())
+
+
+def test_missing_fixtures_and_a_capture_without_a_root_say_so(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    evaluation = ev.CoreEval(source_binary=SCRIPT, root=tmp_path,
+                             old_records_source=tmp_path / "nothing")
+    evaluation.old_records()
+    assert evaluation.not_covered == ["old-record-fixtures"]
+    assert ev.main(["--agentctl", str(SCRIPT),
+                    "--capture-old-record", str(tmp_path / "out")]) == 1
+    assert "needs a short --root" in capsys.readouterr().err
 
 
 def test_live_core_eval_against_a_real_agentctl() -> None:
@@ -283,12 +466,30 @@ def test_live_core_eval_against_a_real_agentctl() -> None:
                        "DONE:/BLOCKED: retired nothing",
                        "stop and revive by name: PASS",
                        "every absent optional feature refused by name",
-                       "NOT-COVERED interactive-fake-harness:",
-                       "NOT-COVERED old-record-fixtures:",
+                       "default headless start: PASS",
+                       "FINDING default-headless-installs-unit:",
+                       "headless pinned: PASS",
+                       "plain revive after stop: PASS",
+                       "missing backend: PASS",
+                       "missing tools: PASS",
+                       "NOT-COVERED fake-terminal-backend:",
+                       "old records (0.1.0): PASS",
+                       "old records (0.5.2): PASS",
+                       "old records (0.49.5): PASS",
+                       "old records: PASS — 3 released registries",
+                       "no answer carries an assignment field",
+                       "nothing asked for a migration",
+                       "NOT-COVERED old-interactive-records:",
                        "NOT-COVERED enabling-reporting-in-place:",
                        "filesystem diff and processes: PASS",
                        "core map:"):
             assert needle in proc.stdout, needle
+        # Interactive core runs where the host has tmux and says why
+        # not where it hasn't; either way it isn't silent.
+        assert ("interactive (real tmux, fake harness on PATH): PASS"
+                in proc.stdout) == (shutil.which("tmux") is not None)
+        if shutil.which("tmux") is None:
+            assert "NOT-COVERED interactive-fake-harness:" in proc.stdout
         assert list((root / "r" / "dist").iterdir()) == [
             root / "r" / "dist" / "agentctl"]
     finally:

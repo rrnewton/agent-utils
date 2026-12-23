@@ -1,0 +1,42 @@
+{
+  "schema": "mb-assignment-event/1",
+  "event_id": "evt-ba9f128a671ccc9a1865847d80a1f38d1a776ebb47a04a66010f15139fe1f354",
+  "op_id": "op-colddelta-ev-merge",
+  "op_fingerprint": "f5204d45e5e874d8e7a155b86d93666ae54fd1adc3970d326cebdfa7f1a433b7",
+  "assignment_id": "suite10-colddelta",
+  "epoch": 1,
+  "claim_generation": 1,
+  "sequence": 37,
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-colddelta-worker",
+    "agent_generation_digest": "sha256:colddelta-worker-20261223"
+  },
+  "recorded_at": "2026-12-23T18:26:40.484247249Z",
+  "transition_table_hash": "7c9dd1134e73eeb878508f416e63698286e3828a7dfd75c94500d0e201638fde",
+  "event": {
+    "kind": "evidence-added",
+    "payload": {
+      "evidence": {
+        "evidence_id": "ev-ed31fc8fcf82",
+        "kind": "review",
+        "reference": "assignments/scratch/colddelta-scratch/merge/probe.log",
+        "text": "Merge must-fix M1-M5: offset competing claims never freeze (fold.rs:482 keys by assignment+sequence), loser coordinator verbs run on replay (winner finish -> abandoned), competing resolutions coin-flip by op hash, unreadable git-conflict event frees assignment and reuses sequence, cross-assignment lane occupancy doctor rc=0. Probe merge/probe_merge.py, real CLI + git merge."
+      }
+    }
+  },
+  "hash": "e86efd6899dd713c1cca18475fe0159f354a42ff040db3a3cf9e603db5f555e0",
+  "mb_redactions": [
+    {
+      "agent_generation_digest": "sha256:suite10-coord-20261223",
+      "at": "2026-12-23T19:58:07.109843767+00:00",
+      "fields": [
+        "evidence.reference"
+      ],
+      "lane": "mu-suite10",
+      "op_id": "op-redact-round3",
+      "registry": "dev-agent-utils",
+      "unpublished": "asserted-by-coordinator"
+    }
+  ]
+}

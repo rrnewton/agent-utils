@@ -1204,6 +1204,16 @@ impl crate::subagents::ManagedApi for TmuxBackend {
         "tmux"
     }
 
+    fn preflight_launch(&self, harness: &str) -> Result<()> {
+        // A listing reads a server that isn't running yet as empty, so
+        // the only thing left to fail here is tmux itself. agentctl
+        // runs every tmux harness itself, which makes an unresolvable
+        // harness the same kind of refusal.
+        term_err(Multiplexer::list_panes(self, None))?;
+        resolve_harness_executable(harness)?;
+        Ok(())
+    }
+
     fn pretrust_muse_hooks(
         &self,
         _environment: &[String],

@@ -1,0 +1,26 @@
+{
+  "schema": "mb-assignment-observation/1",
+  "observation_id": "obs-8e316fbbfefab22bde7e54b598a1552d6a1ad1bfa8f4f6bfd23eee9ba6d7fb52",
+  "op_id": "op-capacity2-sample-2",
+  "op_fingerprint": "ca21d25f723d20c64a7f893eab459d728e8e3f277ad20db0545f670a81b3651a",
+  "actor": {
+    "registry": "dev-agent-utils",
+    "lane": "suite10-capacity2-worker",
+    "agent_generation_digest": "sha256:capacity2-worker-20261223"
+  },
+  "observer": "other-lane",
+  "recorded_at": "2026-12-23T19:26:37.640455101Z",
+  "observation": {
+    "kind": "capacity",
+    "payload": {
+      "store_partition": "team-prototype",
+      "idle_partition": "team-prototype",
+      "idle_lanes": 0,
+      "total_lanes": 2,
+      "source": "self-report:suite10-capacity2-worker from mb assignment list/ready",
+      "ready": [],
+      "note": "after tests, before commit; same bound as sample 1: dispatched worker lanes only (capacity2, fixtures2, both claimed working), lanes outside dispatched assignments not visible to this observer. No attention or handoff entry today: coordinator minutes for the host-failure re-dispatch weren't measured by this observer, and nothing crossed partitions, so neither was invented"
+    }
+  },
+  "hash": "5b7d87d412a1d868e50f2c3bcf75dbdd54f4bb20b19c1561e594f1f4f7aea597"
+}
