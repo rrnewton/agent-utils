@@ -560,6 +560,76 @@ def test_run_cargo_against_a_real_crate(tmp_path: Path) -> None:
     assert timed.duration_s is not None and timed.duration_s >= 0
 
 
+def test_doctest_phase_follows_the_target_selector() -> None:
+    # Cargo refuses --doc beside another selector, and --all-targets
+    # doesn't include doctests, so the MSRV lane's command has to skip
+    # the phase by decision rather than by reading a refusal as empty.
+    base = ["--locked", "-p", "merge-queue", "--manifest-path", "rs/Cargo.toml"]
+    assert case_timings._doctest_cargo_args(base) == [*base, "--doc"]
+    assert case_timings._doctest_cargo_args([*base, "--doc"]) == [*base, "--doc"]
+    for selector in (["--lib"], ["--bins"], ["--examples"], ["--tests"],
+                     ["--benches"], ["--all-targets"], ["--bin", "x"], ["--bin=x"],
+                     ["--example", "x"], ["--test", "x"], ["--test=x"],
+                     ["--bench", "x"], ["--all-targets", "--doc"]):
+        assert case_timings._doctest_cargo_args([*base, *selector]) is None, selector
+    # A test-name filter or a feature that merely resembles a selector
+    # isn't one, and neither is a package with a selector's name.
+    for args in (["--features", "lib"], ["--features=tests"], ["-p", "tests"],
+                 ["--no-fail-fast"], ["alpha"]):
+        assert case_timings._doctest_cargo_args(args) == [*args, "--doc"], args
+
+
+@pytest.mark.skipif(shutil.which("cargo") is None, reason="cargo is required")
+def test_run_cargo_all_targets_runs_every_harness_and_no_doctest(
+        tmp_path: Path) -> None:
+    """The MSRV shape against real Cargo: --all-targets, doctests excluded.
+
+    The doctest here fails if it runs, so a runner that helpfully added
+    it back would go red rather than quietly widening the lane, and the
+    bench and example harnesses each carry a case only --all-targets
+    reaches.
+    """
+    crate = tmp_path / "probe"
+    (crate / "src").mkdir(parents=True)
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n',
+        encoding="utf-8",
+    )
+    (crate / "src" / "lib.rs").write_text(
+        "/// ```\n/// assert!(false);\n/// ```\n"
+        "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+        "#[cfg(test)]\nmod tests { #[test] fn alpha() {} }\n",
+        encoding="utf-8",
+    )
+    for directory, name in (("benches", "bench_case"), ("examples", "example_case"),
+                            ("tests", "integration_case")):
+        (crate / directory).mkdir()
+        body = f"#[test] fn {name}() {{}}\n"
+        if directory != "tests":
+            body += "fn main() {}\n"
+        (crate / directory / "case.rs").write_text(body, encoding="utf-8")
+    timing_dir = tmp_path / "timings"
+    environment = os.environ.copy()
+    environment[case_timings.TIMING_DIR_ENV] = str(timing_dir)
+    completed = subprocess.run(
+        [sys.executable, str(SCRIPTS / "case_timings.py"), "run-cargo",
+         "--gate", "rust.probe.test", "--", "cargo", "test", "--offline",
+         "--no-fail-fast", "--manifest-path", str(crate / "Cargo.toml"),
+         "--all-targets"],
+        env=environment, capture_output=True, text=True, check=False,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "can't mix --doc" not in completed.stdout + completed.stderr
+    report = case_timings.verify_directory(
+        timing_dir, expected_gates=["rust.probe.test"])
+    assert report.problems == []
+    outcomes = {case.case_id: case.outcome for case in report.primary_cases}
+    assert not [case_id for case_id in outcomes if case_id.startswith("doc::")]
+    for name in ("alpha", "bench_case", "example_case", "integration_case"):
+        assert [case_id for case_id, outcome in outcomes.items()
+                if case_id.endswith(name) and outcome == "pass"], (name, outcomes)
+
+
 def test_run_cargo_kill_keeps_completed_binaries_visible(tmp_path: Path) -> None:
     # #1051: when the gate CPU-kills run-cargo mid-suite, the output must
     # already name every completed test/binary and the one in flight, or the
@@ -719,7 +789,8 @@ def _git(root: Path, *args: str) -> str:
 
 
 def _stamped_cargo(
-    tmp_path: Path, name: str = "repo", *, donors: int = 1
+    tmp_path: Path, name: str = "repo", *, donors: int = 1,
+    doctest_list_fails: bool = False, binary_list_fails: bool = False,
 ) -> tuple[Path, Path, dict[str, Path], Path]:
     """A checkout and a fake Cargo reporting a donor beside its tests.
 
@@ -727,7 +798,8 @@ def _stamped_cargo(
     as Cargo really reports it, and a dependency's test rides along in
     the same stream. Each test binary records what stamps it saw, so a
     stamp that landed after the first ``--list`` can't pass for one that
-    landed before it.
+    landed before it. Cargo's own calls land beside the fake binary, so
+    a test can prove which phases the runner actually asked for.
     """
     repo = tmp_path / name
     files = {
@@ -770,7 +842,10 @@ def _stamped_cargo(
                 "#!/bin/sh\n"
                 f'for stamp in {stamps}; do [ -f "$stamp" ] || echo "missing $stamp" >> "{log}"; done\n'
                 f'echo "ran {key} $1" >> "{log}"\n'
-                'if [ "$1" = "--list" ]; then echo "alpha: test"; exit 0; fi\n'
+                'if [ "$1" = "--list" ]; then echo "alpha: test"; '
+                + ('echo "error: listing exploded" >&2; exit 101; ' if binary_list_fails
+                   else 'exit 0; ')
+                + 'fi\n'
                 'echo \'{"type":"test","event":"started","name":"alpha"}\'\n'
                 'echo \'{"type":"test","event":"ok","name":"alpha"}\'\n',
                 encoding="utf-8",
@@ -800,9 +875,18 @@ def _stamped_cargo(
     reported.append(artifact("tool", "cli_donor", ["test"], tool_manifest, True, "cli"))
     cargo = tmp_path / f"{name}-bin/cargo"
     cargo.parent.mkdir(parents=True)
+    doc_failure = (
+        'if [ "$listed" = 1 ]; then echo "partial: test"; '
+        'echo "error: rustdoc exploded" >&2; exit 101; fi\n'
+        if doctest_list_fails else ""
+    )
     cargo.write_text(
         "#!/bin/sh\n"
-        'for arg in "$@"; do if [ "$arg" = "--doc" ]; then exit 0; fi; done\n'
+        f'echo "$@" >> "{cargo.parent / "calls.log"}"\n'
+        'doc=0; listed=0\n'
+        'for arg in "$@"; do [ "$arg" = "--doc" ] && doc=1; '
+        '[ "$arg" = "--list" ] && listed=1; done\n'
+        f'if [ "$doc" = 1 ]; then\n{doc_failure}exit 0; fi\n'
         + "".join(
             f"printf '%s\\n' '{json.dumps(item)}'\n" for item in reported
         ),
@@ -812,14 +896,16 @@ def _stamped_cargo(
     return repo, cargo, paths, log
 
 
+@pytest.mark.parametrize("selector", [[], ["--all-targets"]])
 def test_run_cargo_stamps_the_donor_and_its_tests_before_any_of_them_runs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    selector: list[str],
 ) -> None:
     monkeypatch.delenv(case_timings.TIMING_DIR_ENV, raising=False)
     repo, cargo, paths, log = _stamped_cargo(tmp_path)
     head = _git(repo, "rev-parse", "HEAD")
     status = case_timings._run_cargo(
-        [str(cargo), "test"], gate="rust.tool.test",
+        [str(cargo), "test", *selector], gate="rust.tool.test",
         stamp_package="tool", stamp_root=repo,
     )
     assert status == 0
@@ -840,6 +926,12 @@ def test_run_cargo_stamps_the_donor_and_its_tests_before_any_of_them_runs(
     assert "missing" not in runs  # every stamp was there at the first --list
     assert "ran dep --list" in runs and "ran cli --list" in runs
     assert f"stamped 3 tool binar(ies) at commit {head}" in capsys.readouterr().out
+    # The MSRV lane's exact composition, stamping and --all-targets
+    # together: one Cargo call, and no doctest phase to refuse it.
+    calls = (cargo.parent / "calls.log").read_text().splitlines()
+    assert calls == (["test --all-targets --no-run --message-format json"] if selector
+                     else ["test --no-run --message-format json",
+                           "test --doc -- --list"])
 
 
 @pytest.mark.parametrize("donors", [0, 2])
@@ -859,3 +951,45 @@ def test_run_cargo_without_one_donor_refuses_before_running_anything(
     assert not any(
         path.with_name(path.name + ".provenance").exists() for path in paths.values()
     )
+
+
+@pytest.mark.parametrize("args", [[], ["--doc"]])
+def test_a_failed_doctest_listing_is_not_a_crate_with_no_doctests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], args: list[str],
+) -> None:
+    """The listing is the doctests' only gate, so its failure is red.
+
+    A command naming no target is what every validation Rust step
+    runs, and a ``--doc``-only command can build with no artifacts at
+    all. Either way a rustdoc that exploded used to leave the runner
+    at 0, with no trace of the error.
+    """
+    monkeypatch.delenv(case_timings.TIMING_DIR_ENV, raising=False)
+    _repo, cargo, _paths, _log = _stamped_cargo(tmp_path, doctest_list_fails=True)
+    status = case_timings._run_cargo(
+        [str(cargo), "test", *args], gate="rust.tool.test")
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "rustdoc exploded" in captured.err
+    assert "doctest --list exited 101" in captured.err
+    assert "partial: test" in captured.out  # shown, not read as an inventory
+    # The phase never ran on the partial listing.
+    calls = (cargo.parent / "calls.log").read_text().splitlines()
+    assert [call for call in calls if "--doc" in call and "--list" not in call
+            and "--no-run" not in call] == []
+
+
+def test_a_failed_binary_listing_still_runs_the_suite_but_stays_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv(case_timings.TIMING_DIR_ENV, raising=False)
+    _repo, cargo, _paths, log = _stamped_cargo(tmp_path, binary_list_fails=True)
+    status = case_timings._run_cargo([str(cargo), "test"], gate="rust.tool.test")
+    captured = capsys.readouterr()
+    assert status == 1  # every run passed; the listings didn't
+    assert "listing exploded" in captured.err
+    assert "--list exited 101" in captured.err
+    assert "3 passed" in captured.out  # --no-fail-fast: the suite still ran
+    assert "ran cli" in log.read_text()
