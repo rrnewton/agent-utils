@@ -322,9 +322,11 @@ containers at all. A by-hand listing, exec, or stop has to run in the
 service's context, and it mustn't borrow the shell's
 `CONTAINERS_STORAGE_CONF` to get there. A sandboxed agent shell carries a
 per-session store config while a systemd service ordinarily inherits
-neither shell variable, so the two resolve different stores, and settled
-host config can put the service's store on a dedicated mount outside the
-home directory rather than at any conventional rootless path. A shell
+neither shell variable, so the two resolve different stores, and a settled
+`storage.conf` can name a `graphroot` on a dedicated mount outside the
+home directory rather than at any conventional rootless path. A symlinked
+containers config directory doesn't change that reading, since the symlink
+only carries the file while its `graphroot` names the store. A shell
 listing isn't evidence about the service in either direction, and
 unsetting the variables doesn't by itself recreate the manager's
 environment. Check from a transient user unit that carries the service's

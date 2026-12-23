@@ -7,7 +7,7 @@ assignee: mu-shadow
 labels:
 - farmd
 created_at: 2026-12-23T04:13:22+00:00
-updated_at: 2026-12-23T10:15:25+00:00
+updated_at: 2026-12-23T10:38:51+00:00
 ---
 
 # Description
@@ -32,23 +32,38 @@ because a directory's existence doesn't say which store a service
 resolves.
 
 A live check on a second host has since measured both contexts instead of
-inferring them. For the same user on the same host, Podman in the agent
-shell resolved a per-session sandbox store under the user's data
-directory, while a transient user unit resolved the host's real store on
-a dedicated mount outside the home directory. So the unit's store wasn't
-the runtime's built-in rootless default at all: settled host or user
-config had put it somewhere else, and nothing in the shell said where.
-The session's private store is still real isolation, while a service the
-user manager starts inherits none of it.
+inferring them, and a follow-up read settled the mechanism. For the same
+user on the same host, Podman in the agent shell resolved a per-session
+sandbox store under the user's data directory, while a bare transient
+user unit resolved the host's real store on a dedicated mount outside the
+home directory. So the bare unit's store wasn't the runtime's built-in
+rootless default at all: the `graphroot` in a settled `storage.conf` named
+it, and nothing in the shell said where. The containers config directory
+happened to be a symlink, but the symlink only carried that file; it
+didn't redirect the store itself. Neither the user manager nor the bare
+unit carried any `CONTAINERS_` variable, so no such manager or unit
+environment entry chose the path either. The agent shell carried both
+`CONTAINERS_STORAGE_CONF` and `CONTAINERS_CONF_OVERRIDE`, and its session
+config beat the settled file for a sandbox store. The session's private
+store is still real isolation, while a bare unit the user manager starts
+inherits none of it.
+
+The limits of that read matter as much as its answer. It was a bare-unit
+read, so it proves the manager's context rather than any named worker
+unit, which might add an environment of its own. Nothing was removed to
+test a counterfactual either: no removal of the session variables, the
+settled file or its symlink was tried, so the read doesn't say what such a
+removal would resolve.
 
 That makes shell readings misleading by default, in either direction. An
 ambient `podman info`, `podman images` or `podman ps` in an agent shell
-describes the sandbox, so a digest it shows can be missing from the
-service and a digest it misses can be warm there. Unsetting the two
-variables is a diagnostic rather than a reproduction, since it doesn't by
-itself recreate the user manager's environment or lift the sandbox around
-the shell. The check that speaks for a service runs in the service's
-context, and the transient unit above is the shape of it.
+describes the sandbox, so a digest it shows can be missing from the store
+a unit resolves and a digest it misses can be warm there. Unsetting the
+two variables would at best be a diagnostic rather than a reproduction,
+since removal is untested and unsetting doesn't by itself recreate the
+user manager's environment or lift the sandbox around the shell. The
+check that speaks for a service runs in the service's context, with the
+service's own environment where it has one.
 
 Reading the code at `6e8c7e864d` shows farmd stepping into exactly that
 gap. `Executor::pin_command_hooks` in `rs/farmd/src/executor.rs` replaces
@@ -95,14 +110,18 @@ first tonight.
   `inherited CONTAINERS_STORAGE_CONF` where an unrooted profile keeps a
   non-empty value, and runtime-resolved otherwise, meaning neither farmd
   nor the calling process overrode it. That third label deliberately
-  isn't "the default": settled config can put the store on a dedicated
-  mount, so no line may call it the rootless default or predict it from
-  the home or data directory. The resolved graphroot from `podman info`
-  stays the authority for which store answered, since farmd shouldn't
-  parse or merge Podman's storage config itself.
-  `CONTAINERS_CONF_OVERRIDE` doesn't enter the classification at
-  all, because farmd's pin replaces it, and naming it would send the
-  reader after a variable that changed nothing.
+  isn't "the default": a settled `storage.conf` can name a `graphroot` on
+  a dedicated mount, so no line may call it the rootless default or predict
+  it from the home or data directory. Runtime-resolved therefore covers
+  settled storage config and a built-in default alike, and farmd shouldn't
+  split it by how a config file was delivered — a symlinked config
+  directory that only carries `storage.conf` isn't another store source.
+  The resolved graphroot from `podman info` stays the authority for which
+  store answered, since farmd shouldn't parse or merge Podman's storage
+  config itself. `CONTAINERS_CONF_OVERRIDE` doesn't enter the
+  classification at all, even where a sandbox shell carries it beside the
+  storage variable, because farmd's pin replaces it and naming it would
+  send the reader after a variable that changed nothing in farmd's call.
 - Doctor says it beside the path, before it needs the runtime's help.
   Each Podman profile report carries the source even where `info` fails,
   and the healthy line keeps the resolved `storage=` graphroot next to it.
@@ -114,10 +133,12 @@ first tonight.
   otherwise the operator loads and re-checks the digest in the unit's
   context — a transient user unit carrying the worker unit's own
   environment, since a bare transient proves only the manager's context.
-  Copying the inherited variable into the unit belongs there only where
-  the operator chose a stable config file. farmd can't tell that case
-  from a sandbox session's per-session config, so the finding must say
-  never to copy a session's config into a unit rather than suggesting the
+  The finding shouldn't present removing the session variables as an
+  equivalent check, because that removal wasn't tested and a shell without
+  them still isn't the unit. Copying the inherited variable into the unit
+  belongs there only where the operator chose a stable config file.
+  farmd can't tell that case from a sandbox session's per-session config,
+  so the finding must say never to copy a session's config into a unit rather than suggesting the
   variable as a repair in its own right: that would point a service at an
   ephemeral private store and undo the isolation. The finding doesn't
   make doctor unhealthy on its own, because an operator may have set the
@@ -174,16 +195,18 @@ farmd is where the answer belongs.
 The implementation wants a pure seam for the classification, taking the
 configured root and the variable's value, because process environment is
 shared by every test in a binary and a test that mutates it would race its
-neighbours. The fake-CLI cases then cover the lines, and one case should
-pin that `CONTAINERS_CONF_OVERRIDE` alone doesn't change the source.
-Another should give the no-override case a graphroot on a mount outside
-the home directory, since that's what the live service resolved and the
-lines must neither call it a default nor predict it; the inherited case
-should pin the finding's warning against copying a session config into a
-unit. I haven't probed what Podman does with an empty
-`CONTAINERS_STORAGE_CONF`,
-so the lane should settle that against the runtime's behaviour rather
-than assuming my non-empty reading is right, and say which way it went.
+neighbours. Those two inputs are also the whole seam, so a settled
+`storage.conf`, a symlinked config directory and a built-in default can't
+turn into separate sources by accident. The fake-CLI cases then cover the
+lines, and one case should pin that `CONTAINERS_CONF_OVERRIDE` alone
+doesn't change the source. Another should give the no-override case a
+graphroot on a mount outside the home directory, since that's what the
+bare unit resolved and the lines must neither call it a default nor
+predict it; the inherited case should pin the finding's warning against
+copying a session config into a unit, along with its refusal to offer
+variable removal as the unit's check. I haven't probed what Podman does
+with an empty `CONTAINERS_STORAGE_CONF`, so the lane should settle that
+against the runtime's behaviour rather than assuming my non-empty reading is right, and say which way it went.
 
 # Acceptance Criteria
 
@@ -192,8 +215,9 @@ than assuming my non-empty reading is right, and say which way it went.
       no-override store a default or predicts its path. An inherited
       store earns `podman-store-inherited`, saying the verdict covers this
       context alone and pointing at a transient unit with the worker
-      unit's environment, without suggesting that a session's config move
-      into a unit and without making doctor unhealthy by itself.
+      unit's environment, without offering removal of the session
+      variables as an equivalent check, suggesting that a session's config
+      move into a unit, or making doctor unhealthy by itself.
 - [ ] `image-absent` names the resolved store and its source, while the
       closed readiness code and every republished surface stay free of
       local paths.
