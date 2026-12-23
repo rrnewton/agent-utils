@@ -9010,10 +9010,14 @@ def _navigator_read(driver: Driver, url: str, title: str, scene: str) -> None:
 
 
 def _act_navigator_nested(driver: Driver) -> None:
-    """`#2266`: mid-document in a nested-heading document (§2.1 current)."""
+    """`#3397`: mid-document in a nested-heading document (§2.1 current).
+
+    §2.1 isn't in the top row until the read stands in §2, so the scene
+    reaches it through its chunk tick, which always stands.
+    """
     _navigator_read(driver, NAVIGATOR_NESTED_URL, "navigator-nested", "132-navigator-nested-mid")
     driver.page.locator(
-        '#doc-nav .doc-nav-section[aria-label^="Read from section 2.1 "]').first.click()
+        '#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 2.1"]').first.click()
     driver.page.wait_for_function(
         "() => document.querySelector('#doc-nav .doc-nav-section[aria-current=\"true\"] .doc-nav-num')"
         "?.textContent === '§2.1'",
@@ -13443,15 +13447,18 @@ SCENES: tuple[Scene, ...] = (
     ),
     Scene(
         name="132-navigator-nested-mid",
-        what="#2266 mid-document in a nested-heading document: every § section flat in the top "
-             "row (§2.1 current, its title showing), unnumbered chunk ticks under it",
+        what="#3397 mid-document in a nested-heading document: the top row slices the tree "
+             "at the read (§0 §1 §2 §2.1 §3, §2.1 current with its title, §1's detail "
+             "collapsed), unnumbered chunk ticks under it",
         act=_act_navigator_nested,
         profiles=MATRIX_PROFILES,
         expect=(
             ("the Documents reader is open on a real document",
              "window.__visible('docs-reader') && !!document.querySelector('#doc-body h1')"),
-            ("#2266 the navigator stands with §2.1 current",
+            ("#3397 the navigator stands with §2.1 current",
              "document.querySelector('#doc-nav .doc-nav-section[aria-current=\"true\"] .doc-nav-num')?.textContent === '§2.1'"),
+            ("#3397 the top row holds the slice, not the flat list",
+             "[...document.querySelectorAll('#doc-nav .doc-nav-sections .doc-nav-num')].map((el) => el.textContent).join(' ') === '§0 §1 §2 §2.1 §3'"),
             ("#2266 chunk ticks carry no numbers",
              "[...document.querySelectorAll('#doc-nav .doc-nav-chunk')].every((el) => el.textContent === '')"),
             ("no error banner is up", "!window.__visible('error-wrap')"),

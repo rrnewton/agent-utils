@@ -556,7 +556,33 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
           f"sixteen top-level sections don't scroll off the row: {overflow}")
     check(centre_off_by(page) <= 2,
           f"a read opening deep didn't centre its section: off by {centre_off_by(page)}px")
-    page.evaluate("() => { window.__frontierChunks = [...document.querySelectorAll('#doc-nav .doc-nav-chunk')]; }")
+    # The context fits, measured rather than trusted to centring: both
+    # neighbours' § numbers stand wholly inside the row, and the nearest
+    # ellipsis on each side stands on screen with them.
+    geometry = page.evaluate("""() => {
+      const row = document.querySelector('#doc-nav .doc-nav-sections');
+      const r = row.getBoundingClientRect();
+      const cells = [...row.querySelectorAll('.doc-nav-section')];
+      const at = cells.findIndex((el) => el.getAttribute('aria-current') === 'true');
+      const box = (el) => { const b = el.getBoundingClientRect(); return [b.left, b.right]; };
+      return {
+        row: [r.left, r.right],
+        predecessor: box(cells[at - 1].querySelector('.doc-nav-num')),
+        successor: box(cells[at + 1].querySelector('.doc-nav-num')),
+        before: box(cells[at - 2]),
+        after: box(cells[at + 2]),
+        words: [cells[at - 2].textContent, cells[at + 2].textContent],
+      };
+    }""")
+    check(geometry["words"] == ["…", "…"], f"the nearest ellipses aren't beside the neighbours: {geometry}")
+    for side in ("predecessor", "successor"):
+        left, right = geometry[side]
+        check(left >= geometry["row"][0] - 1 and right <= geometry["row"][1] + 1,
+              f"the {side}'s number doesn't stand wholly in the row: {geometry}")
+    for side in ("before", "after"):
+        left, right = geometry[side]
+        check(right > geometry["row"][0] and left < geometry["row"][1],
+              f"the nearest ellipsis {side} isn't on screen at all: {geometry}")
     shot("1-deep-13-3-4")
 
     if not touch:
@@ -564,6 +590,8 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         # covering it. The steps go through the Next control's own
         # click, which leaves focus where the reader put it.
         page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.3 "]').first.focus()
+        deliberate_left = page.evaluate(
+            "() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
         for words in (f"Part 13.3.4 opening words of {label}", f"Part 13.3.5 of {label}"):
             lit_at = lit_marker(page)
             page.evaluate("() => document.getElementById('read-next').click()")
@@ -571,6 +599,9 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
         active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
         check(str(active).startswith("3 hidden sections: read from section 13.3.3"),
               f"focus didn't land on the covering ellipsis: {active!r}")
+        left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+        check(left == deliberate_left,
+              f"a deliberate place lost its scroll: {deliberate_left} -> {left}")
         lit_at = lit_marker(page)
         press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.4 "]').first)
         wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
@@ -613,6 +644,29 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "pressing the backwards ellipsis")
     check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
 
+    # A pressed sibling hiding behind a growing ellipsis: press §13.3.1,
+    # touch nothing else, and let the read run. The ellipsis covering it
+    # keeps changing the section its button names, so only where focus
+    # came from can tell the leftovers from a place.
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.1"]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "tapping the 13.3.1 chunk")
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.1 "]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "pressing section 13.3.1")
+    for number in (2, 3, 4, 5, 6):
+        for words in (f"Part 13.3.{number - 1} opening words of {label}", f"Part 13.3.{number} of {label}"):
+            lit_at = lit_marker(page)
+            page.evaluate("() => document.getElementById('read-next').click()")
+            wait_first_lit(page, lit_at, words, f"stepping to {words!r}")
+        check(centre_off_by(page) <= 2,
+              f"a pressed sibling behind an ellipsis switched centring off at §13.3.{number}: "
+              f"off by {centre_off_by(page)}px")
+    lit_at = lit_marker(page)
+    press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.4"]').first)
+    wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
+    check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
+
     # Pressing 14 starts at its heading with the row top-level again,
     # and the row expands as the read crosses the headers below it.
     lit_at = lit_marker(page)
@@ -624,6 +678,10 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     wait_first_lit(page, lit_at, f"Part 14 of {label}", "pressing section 14")
     check(row_words(page) == ROOTS_15, f"14 showed detail at its heading: {row_words(page)!r}")
     shot("2-collapsed-14")
+    # Identity over one expansion, rather than over the whole walk: an
+    # ordinary document redraw rebuilds the navigator legitimately, and
+    # a check spanning minutes would be betting against the poll.
+    page.evaluate("() => { window.__frontierChunks = [...document.querySelectorAll('#doc-nav .doc-nav-chunk')]; }")
     for words, want in (
             (f"Part 14 opening words of {label}", ROOTS_15),
             (f"Part 14.1 of {label}", ROOTS_15[:15] + ["§14.1", "§14.2", "§15"]),
@@ -705,6 +763,24 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
               ?.getAttribute('aria-label') || '').startsWith('Read from section 12 ')""",
             timeout=20_000)
 
+        # An unmoved press under a deferred report still reads from the
+        # cell under the finger, not from wherever the report got to.
+        cell = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13 "]').first
+        cell.evaluate("el => el.scrollIntoView({ block: 'nearest', inline: 'center' })")
+        box = cell.bounding_box(timeout=20_000)
+        check(box is not None, "section cell 13 has no box")
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        for words in (f"Part 12 opening words of {label}", f"Part 12.1 of {label}"):
+            lit_at = lit_marker(page)
+            page.evaluate("() => document.getElementById('read-next').click()")
+            wait_first_lit(page, lit_at, words, "stepping under an unmoved press")
+        lit_at = lit_marker(page)
+        page.mouse.up()
+        wait_first_lit(page, lit_at, f"Part 13 of {label}", "releasing the unmoved press")
+        check(row_words(page) == ROOTS_15, f"the slice at §13 is {row_words(page)!r}")
+
 
 def walk_table(page: Page, touch: bool, voice: str) -> None:
     def tap_cell(locator: Locator) -> None:
@@ -762,18 +838,15 @@ def walk_canary(page: Page, touch: bool, card_name: str, label: str, voice: str)
         timeout=20_000)
     page.wait_for_selector("#read-steer #doc-nav:not([hidden]) .doc-nav-row", timeout=20_000)
 
-    # Labels and count: the frontier slice (`#3397`), held at §1 rather
-    # than racing the playing read, so §2 stands whole and §2.1 isn't
-    # drawn — ticks unnumbered, and the count in drawn blocks (9) on
-    # either voice, never spoken pieces.
-    hold_read(page, touch)
-    lit_at = lit_marker(page)
-    section1 = page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 1 "]').first
-    section1.tap() if touch else section1.click()
-    wait_first_lit(page, lit_at, f"Alpha {label} start", "tapping canary section 1")
+    # Labels and count: a frontier slice (`#3397`) wherever the playing
+    # read has got to — holding it here would let the cloud voice prepare
+    # the rest, and the body tap below couldn't prove it said anything.
+    # The frontier walk names exact slices held; this one only refuses a
+    # row that isn't a slice of this document. Ticks stay unnumbered, and
+    # the count is in drawn blocks (9) on either voice.
     secnums = row_words(page)
-    check(secnums == ["§1", "§2"], f"the canary section row is {secnums!r}")
-    resume_read(page, touch)
+    check(secnums in (["§1", "§2"], ["§1", "§2", "§2.1"]),
+          f"the canary section row isn't a slice: {secnums!r}")
     tick_texts = page.evaluate(
         "() => [...document.querySelectorAll('#doc-nav .doc-nav-chunk')].map((el) => el.textContent)")
     check(all(text == "" for text in tick_texts), f"canary ticks carry numbers: {tick_texts!r}")

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.17.0 — 2026-12-23
+
+The document player's top row slices the section tree at the read instead of listing every section flat, so scrolling past your place no longer shows detailed subsection numbers for parts you aren't in yet. Reading 13.1.2 shows its neighbouring siblings, an ellipsis button for each hidden run, aunts and uncles such as 13.2, and then 14 whole; the top level stands entire and scrolls off either edge, and the backwards side mirrors the forwards one. Pressing 14 starts at its heading, and the row expands as the read crosses the headers below it. Only the current section carries its title now, because titles on every cell spent the strip before the neighbours got any room — the outline still carries them all. (#3397 frontier-top-row)
+
 ## 0.16.7 — 2026-12-23
 
 Focus a press left behind stays leftovers rather than a place, which is what lets the frontier row tell your own walk through it from its own refills. (#3397 frontier-top-row)
