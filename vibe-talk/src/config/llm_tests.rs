@@ -120,7 +120,7 @@ fn daily_summaries_are_off_by_default_and_their_bounds_are_refused_by_name() {
     assert!(!plain.daily_ask_coding_agent);
     let named = load(
         "daily_channels = [\" lead \", \"*team*\"]\ndaily_max_messages = 250\n\
-         daily_glossary_terms = 0\ndaily_ask_coding_agent = true\n",
+         daily_glossary_terms = 2\ndaily_ask_coding_agent = true\n",
     )
     .expect("valid")
     .summaries;
@@ -129,7 +129,7 @@ fn daily_summaries_are_off_by_default_and_their_bounds_are_refused_by_name() {
         vec!["lead".to_owned(), "*team*".to_owned()]
     );
     assert_eq!(named.daily_max_messages, 250);
-    assert_eq!(named.daily_glossary_terms, 0);
+    assert_eq!(named.daily_glossary_terms, 2);
     assert!(named.daily_ask_coding_agent);
     for (extra, field) in [
         ("daily_channels = [\" \"]\n", "summaries.daily_channels"),
@@ -141,6 +141,10 @@ fn daily_summaries_are_off_by_default_and_their_bounds_are_refused_by_name() {
         (
             "daily_glossary_terms = 11\n",
             "summaries.daily_glossary_terms",
+        ),
+        (
+            "daily_channels = [\"lead\"]\ndaily_glossary_terms = 0\ndaily_ask_coding_agent = true\n",
+            "summaries.daily_ask_coding_agent",
         ),
         (
             "daily_ask_coding_agent = true\n",

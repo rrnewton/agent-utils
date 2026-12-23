@@ -1028,6 +1028,7 @@ async fn main() -> anyhow::Result<()> {
         added_channels: Arc::new(std::sync::RwLock::new(Vec::new())),
         hidden_channels: Arc::new(std::sync::RwLock::new(std::collections::BTreeSet::new())),
         channel_registration_lock: Arc::new(tokio::sync::Mutex::new(())),
+        discuss_record_locks: Arc::default(),
         voice_health_budget: Arc::new(vibe_talk::voice_health::LogBudget::new()),
         voice_end_budget: Arc::new(vibe_talk::voice_health::LogBudget::new()),
         scroll_trace_budget: Arc::new(vibe_talk::voice_health::LogBudget::new()),

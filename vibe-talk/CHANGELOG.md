@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.2 — 2026-12-23
+
+An unattended daily summary can't erase a reader's Discuss work, move existing read state, or invent a quiet day. Every Discuss writer re-reads its scope under a lock, glossary retrieval carries its caller's scope, a cold cache is a visible failure, and busy days chunk within a hard call bound instead of emptying message bodies. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.1 — 2026-12-23
 
 A daily failure can't read as a healthy job now: health says how many channels the config named and whether the state file could be read, so an unregistered channel or a malformed receipt doesn't look like a quiet success. (#3233 vibe-talk-glossary-calibration)

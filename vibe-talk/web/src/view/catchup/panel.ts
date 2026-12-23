@@ -1986,7 +1986,13 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       else fresh.removeAttribute("aria-disabled");
     }
     const update = maybe("discuss-update") as HTMLButtonElement | null;
-    if (update !== null) update.disabled = pending;
+    if (update !== null) {
+      const daily = shape.summary?.daily === true;
+      update.disabled = pending || daily;
+      update.title = daily
+        ? "A daily summary covers its stated day; use New summary for what arrived since"
+        : "Summarize only what is new and merge it in";
+    }
   }
 
   /**
@@ -2492,7 +2498,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   function drawFooter(answer: CatchupAnswer, scope: DiscussScope): void {
     const covered = answer.unread_ids.length;
     const footer = deps.byId("discuss-footer");
-    footer.hidden = covered === 0;
+    footer.hidden = covered === 0 || answer.daily === true;
     // `#2133`: the processed list is a collapsible suffix of the summary
     // itself, just before Terms — shown only where the record keeps links.
     // A host without the section keeps the old footer-only drawing.

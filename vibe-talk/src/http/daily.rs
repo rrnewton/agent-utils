@@ -2,7 +2,7 @@
 //! `#3233 vibe-talk-glossary-calibration`.
 //!
 //! The job stays off until `[summaries] daily_channels` names a channel.
-//! Each named channel then gets at most one summary call per 24 hours over
+//! Each named channel then gets at most four summary chunks plus a merge per 24 hours over
 //! the prior day, and a failed attempt still uses that day's turn: the
 //! attempt time is filed before the model is asked, so a broken backend
 //! can't turn a 15-minute check into a retry storm. A success becomes the
@@ -49,6 +49,16 @@ pub struct PendingQuestion {
     pub asked_ms: i64,
     /// Terms the deeper search couldn't define.
     pub terms: Vec<String>,
+    /// Stable idempotency key, filed with the intent before any post.
+    #[serde(default)]
+    pub key: String,
+    /// Whether the provider answered the post. An unposted intent is
+    /// retried under the same key, never asked as a new question.
+    #[serde(default)]
+    pub posted: bool,
+    /// The message the question replies to, where one used a term.
+    #[serde(default)]
+    pub reply_to: Option<String>,
 }
 
 /// What the daily job last did for one channel.
@@ -76,6 +86,13 @@ pub struct ChannelState {
     pub glossary_failures: Vec<String>,
     /// A glossary question still standing, where asking is enabled.
     pub pending_question: Option<PendingQuestion>,
+    /// Normalised terms already put to this channel, so an unanswered term
+    /// doesn't become a weekly unattended post forever.
+    #[serde(default)]
+    pub asked_terms: Vec<String>,
+    /// Time between the previous period's end and this one's start.
+    #[serde(default)]
+    pub gap_ms: i64,
 }
 
 /// The daily job's whole durable state.
@@ -114,12 +131,22 @@ fn state_path(state: &AppState) -> Option<PathBuf> {
 /// A sentence naming the unreadable or malformed state file.
 pub fn load_state(path: &Path) -> Result<DailyState, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text).map_err(|error| {
-            format!(
-                "daily summary state {} doesn't parse: {error}",
-                path.display()
-            )
-        }),
+        Ok(text) => {
+            let daily: DailyState = serde_json::from_str(&text).map_err(|error| {
+                format!(
+                    "daily summary state {} doesn't parse: {error}",
+                    path.display()
+                )
+            })?;
+            if daily.v != 1 {
+                return Err(format!(
+                    "daily summary state {} has version {}, not 1",
+                    path.display(),
+                    daily.v
+                ));
+            }
+            Ok(daily)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(DailyState {
             v: 1,
             channels: BTreeMap::new(),
@@ -146,8 +173,14 @@ pub fn save_state(path: &Path, daily: &DailyState) -> Result<(), String> {
     let text = serde_json::to_string_pretty(daily)
         .map_err(|error| format!("daily summary state can't be written: {error}"))?;
     let temporary = parent.join(format!(".{STATE_FILE}.{}", std::process::id()));
-    std::fs::write(&temporary, text)
-        .map_err(|error| format!("daily summary state can't be written: {error}"))?;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&temporary)
+            .map_err(|error| format!("daily summary state can't be written: {error}"))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|error| format!("daily summary state can't be written: {error}"))?;
+    }
     std::fs::rename(&temporary, path).map_err(|error| {
         let _ = std::fs::remove_file(&temporary);
         format!("daily summary state can't be filed: {error}")
@@ -173,6 +206,14 @@ pub fn daily_channels(state: &AppState) -> Vec<ChannelInfo> {
             })
         })
         .collect()
+}
+
+/// Whether the config names this channel for daily summaries.
+#[must_use]
+pub fn is_daily_channel(state: &AppState, channel_id: &str) -> bool {
+    daily_channels(state)
+        .iter()
+        .any(|channel| channel.id.as_str() == channel_id)
 }
 
 /// Whether `channel`'s turn has come at `now_ms`.
@@ -205,9 +246,17 @@ pub fn health(state: &AppState) -> serde_json::Value {
         "enabled": true,
         "channels": channels.len(),
         "configured": configured,
+        "unmatched": state.config.summaries.daily_channels.iter().filter(|pattern| {
+            !state.all_channels().iter().any(|channel| {
+                crate::catchup::channel_pattern_matches(pattern, channel.id.as_str())
+                    || crate::catchup::channel_pattern_matches(pattern, &channel.label)
+            })
+        }).count(),
+        "summarizer": state.catchup_summarizer.is_some(),
+        "startup_ready": state.startup_probe.phase().is_ready(),
         "state_error": state_error,
         "attempted": held.len(),
-        "failed": held.iter().filter(|one| one.outcome == "failed").count(),
+        "failed": held.iter().filter(|one| one.outcome == "failed" || (one.last_attempt_ms.is_some() && one.outcome.is_empty())).count(),
         "glossary_failures": held.iter().map(|one| one.glossary_failures.len()).sum::<usize>(),
         "pending_questions": held.iter().filter(|one| one.pending_question.is_some()).count(),
         "last_success_ms": held.iter().filter_map(|one| one.last_success_ms).max(),
@@ -225,7 +274,7 @@ pub async fn run_forever(state: AppState) {
         max_messages = state.config.summaries.daily_max_messages,
         glossary_terms = state.config.summaries.daily_glossary_terms,
         ask_coding_agent = state.config.summaries.daily_ask_coding_agent,
-        "daily Discuss summaries are ON: at most one summary call per named channel per 24 hours"
+        "daily Discuss summaries are ON: at most four summary chunks plus a merge per named channel per 24 hours"
     );
     let mut every = tokio::time::interval(CHECK_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -270,8 +319,11 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
     })?;
     let mut daily = load_state(&path)?;
     daily.v = 1;
+    let began = std::time::Instant::now();
     let mut report = PassReport::default();
     for channel in channels {
+        let now_ms =
+            now_ms.saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX));
         if !due(daily.channels.get(channel.id.as_str()), now_ms) {
             continue;
         }
@@ -280,7 +332,17 @@ pub async fn run_pass(state: &AppState, now_ms: i64) -> Result<PassReport, Strin
             .channels
             .entry(channel.id.as_str().to_owned())
             .or_default();
+        held.gap_ms = held
+            .period
+            .map(|(_, end)| {
+                now_ms
+                    .saturating_sub(DAILY_INTERVAL_MS)
+                    .saturating_sub(end)
+                    .max(0)
+            })
+            .unwrap_or(0);
         held.last_attempt_ms = Some(now_ms);
+        held.outcome.clear();
         held.period = Some((now_ms.saturating_sub(DAILY_INTERVAL_MS), now_ms));
         held.glossary_failures.clear();
         held.learned_terms.clear();
@@ -342,9 +404,10 @@ async fn run_channel(
     daily: &mut DailyState,
 ) -> Result<(), String> {
     let from_ms = until_ms.saturating_sub(DAILY_INTERVAL_MS);
+    let began = std::time::Instant::now();
     // Replies to an earlier glossary question first, so a definition the
     // coding agent already gave can warm up today's summary.
-    resolve_pending(state, channel, until_ms, daily).await;
+    let glossary_used = resolve_pending(state, channel, until_ms, path, daily).await;
 
     let agent = state
         .catchup_summarizer
@@ -363,6 +426,18 @@ async fn run_channel(
         .await
         .map_err(|error| error.to_string())?;
     let fetched_count = fetched.messages.len();
+    let newest = fetched
+        .messages
+        .iter()
+        .filter_map(Message::created_ms)
+        .max();
+    if newest.is_none_or(|at| at < from_ms) {
+        return Err(
+            "the message cache holds nothing from this period, so ingest may be cold or stale; \
+             no empty day was filed"
+                .to_owned(),
+        );
+    }
     let messages: Vec<Message> = fetched
         .messages
         .into_iter()
@@ -396,20 +471,61 @@ async fn run_channel(
     }
     let truncated = held.truncated;
 
-    let built = crate::catchup::build_daily_context(
-        &messages,
-        &fetched.read,
-        &owner,
-        &period_label(state, from_ms, until_ms),
-    );
+    let period = period_label(state, from_ms, until_ms);
+    let built = crate::catchup::build_daily_context(&messages, &fetched.read, &owner, &period);
+    let mut chunks =
+        crate::catchup::chunk_daily_contexts(&messages, &fetched.read, &owner, &period);
+    // Four chunks plus a merge is the hard call bound. A day past it keeps
+    // its newest chunks and says so in the prompt and saved window.
+    let chunk_truncated = chunks.len() > 4;
+    if chunk_truncated {
+        chunks = chunks.split_off(chunks.len() - 4);
+    }
+    let truncated = truncated || chunk_truncated;
+    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+        held.truncated = truncated;
+    }
+    let note = if truncated {
+        "\n\nThe server couldn't show you the whole period: older messages stood outside its \
+         bound. Say what the shown messages support, and don't claim the day was quiet before them."
+    } else {
+        ""
+    };
     let (prompt, warmup, warmup_fingerprint) =
         api::with_discuss_warmup(state, channel.id.as_str(), &built.prompt);
     let system = crate::catchup::DAILY_SYSTEM_PROMPT;
     let model_began = std::time::Instant::now();
-    let raw = agent
-        .complete_prompt(system, &prompt)
-        .await
-        .map_err(|error| error.to_string())?;
+    let raw = if chunks.len() <= 1 {
+        agent
+            .complete_prompt(system, &format!("{prompt}{note}"))
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        let mut answers = Vec::with_capacity(chunks.len());
+        for (index, chunk) in chunks.iter().enumerate() {
+            let prompt = if index == 0 && !warmup.is_empty() {
+                format!("{warmup}\n\n{}{note}", chunk.prompt)
+            } else {
+                format!("{}{note}", chunk.prompt)
+            };
+            answers.push(
+                agent
+                    .complete_prompt(system, &prompt)
+                    .await
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+        agent
+            .complete_prompt(
+                system,
+                &format!(
+                    "{}{note}",
+                    crate::catchup::merge_prompt(&answers, messages.len())
+                ),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+    };
     let model_ms = u64::try_from(model_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let (raw, unknown_terms) = crate::catchup::split_unknown_terms(&raw);
     if crate::catchup::product_ops_sections(&raw).is_none() {
@@ -462,11 +578,9 @@ async fn run_channel(
         crate::render::markup_for(&state.config, channel),
         &trusted,
     );
-    let covered_ids: Vec<crate::model::MessageId> = messages
-        .iter()
-        .filter(|message| !owner.is_owner(message.author_id.as_str()))
-        .map(|message| message.id.clone())
-        .collect();
+    // Covered keeps its ordinary Discuss meaning: unread messages only.
+    // The window counts the whole day, and staleness filters by period end.
+    let covered_ids = built.unread_ids.clone();
     let footer_links: Vec<crate::contract::CatchupFooterLink> = cited_ids
         .iter()
         .filter_map(|id| {
@@ -494,7 +608,7 @@ async fn run_channel(
             from_id: messages.first().map(|message| message.id.clone()),
             through_id: messages.last().map(|message| message.id.clone()),
             truncated,
-            noise_hidden: 0,
+            noise_hidden: fetched.noise_hidden,
             fetch_blocked: fetched.fetch_blocked,
         },
         covered_ids,
@@ -523,6 +637,8 @@ async fn run_channel(
         created_ms: until_ms,
     };
     let channel_key = ChannelId(channel.id.as_str().to_owned());
+    let lock = state.discuss_record_lock(channel.id.as_str(), "");
+    let _guard = lock.lock().await;
     let mut record = state
         .store
         .discuss_record(&channel_key, "")
@@ -542,6 +658,7 @@ async fn run_channel(
         .put_discuss_record(&channel_key, "", &record)
         .await
         .map_err(|error| error.to_string())?;
+    drop(_guard);
 
     if state.config.summaries.catchup_unknown_terms_log {
         if let Some(state_dir) =
@@ -585,11 +702,20 @@ async fn run_channel(
 
     // The summary stands before the glossary cycle spends anything else, so
     // a crash during a lookup doesn't leave the receipt calling the day old.
-    save_state(path, daily)?;
-    learn_terms(state, channel, until_ms, &messages, &unknown_terms, daily).await;
-    // A posted glossary question is filed at once. Losing it to a crash
-    // would let a later day ask the same channel the same thing again.
-    save_state(path, daily)?;
+    if let Err(why) = save_state(path, daily) {
+        tracing::error!(channel = %channel.id, why = %why, "daily receipt save failed after summary");
+    }
+    learn_terms(
+        state,
+        channel,
+        until_ms.saturating_add(i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX)),
+        path,
+        &messages,
+        &unknown_terms,
+        glossary_used,
+        daily,
+    )
+    .await;
     Ok(())
 }
 
@@ -605,17 +731,28 @@ async fn resolve_pending(
     state: &AppState,
     channel: &ChannelInfo,
     now_ms: i64,
+    path: &Path,
     daily: &mut DailyState,
-) {
+) -> usize {
+    let cap = state.config.summaries.daily_glossary_terms;
+    if cap == 0 || !state.config.summaries.daily_ask_coding_agent {
+        return 0;
+    }
     let Some(pending) = daily
         .channels
         .get(channel.id.as_str())
         .and_then(|held| held.pending_question.clone())
     else {
-        return;
+        return 0;
     };
-    let mut unresolved = Vec::new();
-    for term in &pending.terms {
+    if !pending.posted {
+        // Intent survived a crash or partial post: same key, same question.
+        post_question(state, channel, path, daily).await;
+        return 0;
+    }
+    let mut unresolved: Vec<String> = pending.terms.iter().skip(cap).cloned().collect();
+    let used = pending.terms.len().min(cap);
+    for term in pending.terms.iter().take(cap) {
         match api::extract_glossary_reply(
             state,
             Scope::Read,
@@ -658,31 +795,44 @@ async fn resolve_pending(
             })
         };
     }
+    used
 }
 
 async fn learn_terms(
     state: &AppState,
     channel: &ChannelInfo,
     now_ms: i64,
+    path: &Path,
     messages: &[Message],
     unknown_terms: &[String],
+    used: usize,
     daily: &mut DailyState,
 ) {
-    let cap = state.config.summaries.daily_glossary_terms;
+    let cap = state
+        .config
+        .summaries
+        .daily_glossary_terms
+        .saturating_sub(used);
     if cap == 0 {
         return;
     }
     let reviewed = api::reviewed_glossary_entries(state, Some(channel.id.as_str()));
-    let learned = api::dynamic_glossary_entries(state);
+    let learned: Vec<_> = api::dynamic_glossary_entries(state)
+        .into_iter()
+        .filter(|row| row.channel.as_deref() == Some(channel.id.as_str()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
     let candidates: Vec<String> = unknown_terms
         .iter()
+        .filter(|term| seen.insert(crate::glossary_dynamic::normalize(term)))
         .filter(|term| {
             !term.trim().is_empty()
                 && term.chars().count() <= crate::glossary_dynamic::MAX_SELECTION_CHARS
                 && term.split_whitespace().count() <= crate::glossary_dynamic::MAX_TERM_WORDS
-                && !reviewed
-                    .iter()
-                    .any(|held| held.term.eq_ignore_ascii_case(term))
+                && !reviewed.iter().any(|held| {
+                    crate::glossary_dynamic::normalize(&held.term)
+                        == crate::glossary_dynamic::normalize(term)
+                })
                 && crate::glossary_dynamic::find(&learned, term).is_none()
         })
         .take(cap)
@@ -720,10 +870,21 @@ async fn learn_terms(
             context,
             ..crate::glossary_lookup_log::LookupRecord::default()
         };
-        match api::glossary_lookup_answer(state, channel.id.as_str(), &body, None, &mut record)
-            .await
-        {
-            Ok(answer) if answer.state == "found" => {
+        let result = api::glossary_lookup_answer(
+            state,
+            Scope::Read,
+            channel.id.as_str(),
+            &body,
+            None,
+            &mut record,
+        )
+        .await;
+        if record.outcome.is_empty() && result.is_err() {
+            record.outcome = "error".to_owned();
+        }
+        api::log_glossary_lookup(state, &mut record, jiff::Timestamp::now()).await;
+        match result {
+            Ok(answer) if answer.state == "found" && (answer.saved || answer.cached) => {
                 if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
                     if !held.learned_terms.contains(&answer.term) {
                         held.learned_terms.push(answer.term);
@@ -753,13 +914,15 @@ async fn learn_terms(
     {
         return;
     }
-    ask_coding_agent(state, channel, now_ms, unresolved, daily).await;
+    ask_coding_agent(state, channel, now_ms, path, messages, unresolved, daily).await;
 }
 
 async fn ask_coding_agent(
     state: &AppState,
     channel: &ChannelInfo,
     now_ms: i64,
+    path: &Path,
+    messages: &[Message],
     terms: Vec<String>,
     daily: &mut DailyState,
 ) {
@@ -773,9 +936,81 @@ async fn ask_coding_agent(
         }
         return;
     }
-    let list = terms
+    let asked = daily
+        .channels
+        .get(channel.id.as_str())
+        .map(|held| held.asked_terms.clone())
+        .unwrap_or_default();
+    let terms: Vec<String> = terms
+        .into_iter()
+        .filter(|term| !asked.contains(&crate::glossary_dynamic::normalize(term)))
+        .collect();
+    if terms.is_empty() {
+        return;
+    }
+    // Reply to a message that used a term, as the page's Ask button does,
+    // so the coding agent sees it where its own report stands.
+    let reply_to = terms.iter().find_map(|term| {
+        messages
+            .iter()
+            .find(|m| m.content.to_lowercase().contains(&term.to_lowercase()))
+            .map(|m| m.id.as_str().to_owned())
+    });
+    let key = format!("daily-glossary:{}:{now_ms}", channel.id);
+    if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+        for term in &terms {
+            let norm = crate::glossary_dynamic::normalize(term);
+            if !held.asked_terms.contains(&norm) {
+                held.asked_terms.push(norm);
+            }
+        }
+        held.asked_terms.truncate(500);
+        held.pending_question = Some(PendingQuestion {
+            question_id: None,
+            asked_ms: now_ms,
+            terms,
+            key,
+            posted: false,
+            reply_to,
+        });
+    }
+    // Intent before the external side effect. A crash or partial post
+    // leaves this exact question and key to reconcile, not a new one.
+    if let Err(why) = save_state(path, daily) {
+        if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
+            held.pending_question = None;
+            note_glossary_failure(state, held, format!("glossary intent wasn't filed: {why}"));
+        }
+        return;
+    }
+    post_question(state, channel, path, daily).await;
+}
+
+async fn post_question(
+    state: &AppState,
+    channel: &ChannelInfo,
+    path: &Path,
+    daily: &mut DailyState,
+) {
+    let Some(pending) = daily
+        .channels
+        .get(channel.id.as_str())
+        .and_then(|held| held.pending_question.clone())
+    else {
+        return;
+    };
+    if pending.posted || !channel.writable {
+        return;
+    }
+    let list = pending
+        .terms
         .iter()
-        .map(|term| format!("- {term}"))
+        .map(|term| {
+            let safe = crate::diagnostics::redacted(term, state);
+            let safe = crate::untrusted::one_line(&crate::untrusted::neutralize(&safe))
+                .replace('@', "@\u{200b}");
+            format!("- {safe}")
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let text = format!(
@@ -783,30 +1018,27 @@ async fn ask_coding_agent(
          fetched documents. Please define each one in one sentence, in a single reply, so \
          the glossary can learn them for future summaries:\n\n{list}"
     );
-    // One deterministic key per channel and attempt, so a lost answer can't
-    // make a later retry of this same post speak twice where the provider
-    // supports idempotent posts. There is no retry here in any case.
-    let key = format!("daily-glossary:{}:{now_ms}", channel.id);
+    let asked_ms = pending.asked_ms;
     match crate::ops::reply_scoped(
         state,
         channel.id.as_str(),
         &text,
-        None,
+        pending.reply_to.as_deref(),
         None,
         false,
         false,
         None,
-        Some(&key),
+        Some(&pending.key),
     )
     .await
     {
         Ok((_, posted, _)) => {
             if let Some(held) = daily.channels.get_mut(channel.id.as_str()) {
-                held.pending_question = Some(PendingQuestion {
-                    question_id: Some(posted.id.as_str().to_owned()),
-                    asked_ms: now_ms,
-                    terms,
-                });
+                if let Some(question) = &mut held.pending_question {
+                    question.question_id = Some(posted.id.as_str().to_owned());
+                    question.asked_ms = asked_ms;
+                    question.posted = true;
+                }
             }
         }
         Err(error) => {
@@ -814,10 +1046,13 @@ async fn ask_coding_agent(
                 note_glossary_failure(
                     state,
                     held,
-                    format!("asking the coding agent failed: {error}"),
+                    format!("asking the coding agent failed; intent stands: {error}"),
                 );
             }
         }
+    }
+    if let Err(why) = save_state(path, daily) {
+        tracing::error!(channel = %channel.id, why = %why, "daily glossary receipt save failed");
     }
 }
 

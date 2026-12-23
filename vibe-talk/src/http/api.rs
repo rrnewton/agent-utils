@@ -4126,6 +4126,7 @@ fn glossary_and_list(items: &[String]) -> String {
 /// candidate is recorded in `trace`.
 async fn glossary_retrieval(
     state: &AppState,
+    caller: Scope,
     channel_id: &str,
     selected: &str,
     context: &str,
@@ -4143,7 +4144,7 @@ async fn glossary_retrieval(
     let search = async |q: &str, limit: usize| -> Vec<Message> {
         crate::server_search::search(
             state,
-            Scope::Write,
+            caller,
             channels.clone(),
             &crate::server_search::Ask {
                 q: q.to_owned(),
@@ -4172,7 +4173,7 @@ async fn glossary_retrieval(
         if let Some(thread) = held.thread.as_ref().map(|t| t.id.clone()) {
             if let Ok(fetched) = crate::ops::catchup_fetch(
                 state,
-                Scope::Write,
+                caller,
                 channel_id,
                 crate::threads::TimelineView::Thread,
                 Some(&thread),
@@ -4207,7 +4208,7 @@ async fn glossary_retrieval(
     let mut recent_hits: Vec<(HeadFit, Message)> = Vec::new();
     if let Ok(fetched) = crate::ops::catchup_fetch(
         state,
-        Scope::Write,
+        caller,
         channel_id,
         crate::threads::TimelineView::Main,
         None,
@@ -4474,6 +4475,7 @@ pub async fn glossary_delete(
             created: jiff::Timestamp::now().to_string(),
             deleted: true,
             case_sensitive: false,
+            channel: Some(channel_id.clone()),
         };
         let _ = crate::glossary_dynamic::append_row(
             &crate::glossary_dynamic::glossary_path(&dir),
@@ -4527,54 +4529,87 @@ pub(super) async fn extract_glossary_reply(
         },
     )
     .await;
-    let hits = answer.map(|a| a.hits).unwrap_or_default();
+    let hits = answer
+        .map(|a| a.hits)
+        .map_err(|error| format!("searching for the agent reply failed: {error}"))?;
+    // Where the provider names its coding agents, only they can answer.
+    // Replies to the question come first, then the earliest mentions: a
+    // later usage mustn't hide the definition that answered it.
+    let agents: Vec<String> = state
+        .channel(channel_id)
+        .and_then(|held| held.provider)
+        .and_then(|key| state.config.provider(&key))
+        .map(|provider| provider.coding_agent_user_ids.clone())
+        .unwrap_or_default();
+    let owner = crate::owner::Owner::of(state);
     let mut candidates: Vec<_> = hits
         .into_iter()
-        .filter(|m| Some(m.id.as_str()) != question_id && m.created_ms().unwrap_or(0) > asked_ms)
+        .filter(|m| {
+            Some(m.id.as_str()) != question_id
+                && m.created_ms().unwrap_or(0) > asked_ms
+                && !owner.is_owner(m.author_id.as_str())
+                && (agents.is_empty() || agents.iter().any(|id| id == m.author_id.as_str()))
+        })
         .collect();
     candidates.sort_by_key(|m| {
         (
-            m.reply_to.as_ref().map(|id| id.as_str()) == question_id,
+            m.reply_to.as_ref().map(|id| id.as_str()) != question_id,
             m.created_ms().unwrap_or(0),
         )
     });
-    let Some(reply) = candidates.pop() else {
+    candidates.truncate(3);
+    if candidates.is_empty() {
         return Ok(None);
-    };
+    }
     let (Some(summarizer), Some(model)) = (
         state.catchup_summarizer.clone(),
         state.catchup_model.clone(),
     ) else {
         return Ok(None);
     };
-    let prompt = format!(
-        "Extract a one-sentence definition of {term:?} ONLY if this reply explains what it \
-         is. Answer ONLY JSON {{\"defined\":true,\"definition\":\"...\"}} or \
-         {{\"defined\":false,\"definition\":null}}. Reply: {}",
-        reply.content.chars().take(3000).collect::<String>()
-    );
-    let raw = summarizer
-        .complete_prompt("You extract glossary definitions.", &prompt)
-        .await
-        .map_err(|error| error.to_string())?;
-    let parsed: Option<serde_json::Value> = raw
-        .find('{')
-        .zip(raw.rfind('}'))
-        .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
-    let definition = parsed
-        .as_ref()
-        .filter(|v| v["defined"].as_bool() == Some(true))
-        .and_then(|v| v["definition"].as_str())
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .map(|d| {
-            d.chars()
-                .take(crate::glossary_dynamic::MAX_DEFINITION_CHARS)
-                .collect::<String>()
-        });
-    let Some(definition) = definition else {
+    let mut found = None;
+    for reply in candidates {
+        let prompt = format!(
+            "Extract a one-sentence definition of {term:?} ONLY if this reply explains what it \
+             is. Answer ONLY JSON {{\"defined\":true,\"definition\":\"...\"}} or \
+             {{\"defined\":false,\"definition\":null}}. Reply: {}",
+            reply.content.chars().take(3000).collect::<String>()
+        );
+        let raw = summarizer
+            .complete_prompt("You extract glossary definitions.", &prompt)
+            .await
+            .map_err(|error| error.to_string())?;
+        let parsed: Option<serde_json::Value> = raw
+            .find('{')
+            .zip(raw.rfind('}'))
+            .and_then(|(a, b)| serde_json::from_str(&raw[a..=b]).ok());
+        let definition = parsed
+            .as_ref()
+            .filter(|v| v["defined"].as_bool() == Some(true))
+            .and_then(|v| v["definition"].as_str())
+            .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|d| !d.is_empty())
+            .map(|d| {
+                d.chars()
+                    .take(crate::glossary_dynamic::MAX_DEFINITION_CHARS)
+                    .collect::<String>()
+            });
+        if let Some(definition) = definition {
+            found = Some((reply, definition));
+            break;
+        }
+    }
+    let Some((reply, definition)) = found else {
         return Ok(None);
     };
+    // A reader may have fixed this term while the question stood. Their
+    // entry wins over an unattended extraction of an older reply.
+    if dynamic_glossary_entries(state).iter().any(|row| {
+        row.channel.as_deref() == Some(channel_id)
+            && row.norm == crate::glossary_dynamic::normalize(term)
+    }) {
+        return Ok(None);
+    }
     let provider = state
         .channel(channel_id)
         .and_then(|c| c.provider)
@@ -4604,6 +4639,7 @@ pub(super) async fn extract_glossary_reply(
             created: jiff::Timestamp::now().to_string(),
             deleted: false,
             case_sensitive: false,
+            channel: Some(channel_id.to_owned()),
         };
         crate::glossary_dynamic::append_row(
             &crate::glossary_dynamic::glossary_path(&dir),
@@ -4755,8 +4791,15 @@ pub async fn glossary_lookup(
         probe: probe.clone(),
         ..lookup_log::LookupRecord::default()
     };
-    let result =
-        glossary_lookup_answer(&state, &channel_id, &body, probe.as_deref(), &mut record).await;
+    let result = glossary_lookup_answer(
+        &state,
+        Scope::Write,
+        &channel_id,
+        &body,
+        probe.as_deref(),
+        &mut record,
+    )
+    .await;
     record.ms.total = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if let Err(error) = &result {
         if record.outcome.is_empty() {
@@ -4764,17 +4807,38 @@ pub async fn glossary_lookup(
             record.error = Some(error.code.to_owned());
         }
     }
+    log_glossary_lookup(&state, &mut record, now).await;
+    let answer = result?;
+    if probe.is_some() {
+        Ok(Json(lookup_log::ProbeAnswer {
+            answer,
+            diagnostics: record,
+        })
+        .into_response())
+    } else {
+        Ok(Json(answer).into_response())
+    }
+}
+
+/// File one glossary lookup in the private WTF log, redacted. The page and
+/// the daily cycle share it, so an unattended lookup leaves the same trail.
+pub(super) async fn log_glossary_lookup(
+    state: &AppState,
+    record: &mut crate::glossary_lookup_log::LookupRecord,
+    now: jiff::Timestamp,
+) {
+    use crate::glossary_lookup_log as lookup_log;
     // Redact every secret this deployment holds out of the free-text fields.
-    record.selected = crate::diagnostics::redacted(&record.selected, &state);
-    record.context = crate::diagnostics::redacted(&record.context, &state);
+    record.selected = crate::diagnostics::redacted(&record.selected, state);
+    record.context = crate::diagnostics::redacted(&record.context, state);
     record.term = record
         .term
         .take()
-        .map(|t| crate::diagnostics::redacted(&t, &state));
+        .map(|t| crate::diagnostics::redacted(&t, state));
     record.definition = record
         .definition
         .take()
-        .map(|d| crate::diagnostics::redacted(&d, &state));
+        .map(|d| crate::diagnostics::redacted(&d, state));
     if state.config.summaries.wtf_lookup_log {
         if let Some(state_dir) = lookup_log::state_dir_of(state.config.storage.path.as_deref()) {
             let dir = lookup_log::log_dir(&state_dir);
@@ -4803,16 +4867,6 @@ pub async fn glossary_lookup(
             }
         }
     }
-    let answer = result?;
-    if probe.is_some() {
-        Ok(Json(lookup_log::ProbeAnswer {
-            answer,
-            diagnostics: record,
-        })
-        .into_response())
-    } else {
-        Ok(Json(answer).into_response())
-    }
 }
 
 /// A not-found answer naming what was searched.
@@ -4832,6 +4886,7 @@ fn glossary_not_found(selected: &str, reason: &str) -> crate::contract::Glossary
 #[allow(clippy::too_many_lines)]
 pub(super) async fn glossary_lookup_answer(
     state: &AppState,
+    caller: Scope,
     channel_id: &str,
     body: &crate::contract::GlossaryLookupRequest,
     probe: Option<&str>,
@@ -4882,7 +4937,10 @@ pub(super) async fn glossary_lookup_answer(
         }
     }
     if probe.is_none() {
-        let dynamic = dynamic_glossary_entries(state);
+        let dynamic: Vec<_> = dynamic_glossary_entries(state)
+            .into_iter()
+            .filter(|row| row.channel.as_deref().is_none_or(|held| held == channel_id))
+            .collect();
         if let Some(row) = dyn_gloss::find_for_selection(&dynamic, &selected) {
             record.outcome = "learned_hit".to_owned();
             record.term = Some(row.term.clone());
@@ -4908,6 +4966,7 @@ pub(super) async fn glossary_lookup_answer(
     // with reserved slots so none can starve the others (`#2189`, `#2232`).
     let retrieval = glossary_retrieval(
         state,
+        caller,
         channel_id,
         &selected,
         &context,
@@ -5173,6 +5232,7 @@ definition rests on>\"}. When the evidence does not define the words, answer \
             created: jiff::Timestamp::now().to_string(),
             deleted: false,
             case_sensitive: false,
+            channel: Some(channel_id.to_owned()),
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
             let path = dyn_gloss::glossary_path(&state_dir);
@@ -5213,17 +5273,30 @@ pub(super) fn discuss_warmup(state: &AppState, channel_id: &str, window: &str) -
     let files = crate::catchup::select_warmup_files(&state.config.summaries, channel_id, &label);
     let budget = state.config.summaries.catchup_warmup_max_chars;
     let include_learned = crate::glossary_dynamic::DYNAMIC_IN_WARMUP
-        || !state.config.summaries.daily_channels.is_empty();
+        || super::daily::is_daily_channel(state, channel_id);
     let learned: Vec<crate::glossary::GlossaryEntry> = if include_learned {
         let reviewed = reviewed_glossary_entries(state, Some(channel_id));
         let window_lower = window.to_lowercase();
         dynamic_glossary_entries(state)
             .into_iter()
             .filter(|row| {
-                window_lower.contains(&row.term.to_lowercase())
-                    && !reviewed
-                        .iter()
-                        .any(|held| held.term.eq_ignore_ascii_case(&row.term))
+                row.channel.as_deref() == Some(channel_id)
+                    && window_lower.contains(&row.term.to_lowercase())
+                    && !reviewed.iter().any(|held| {
+                        crate::glossary_dynamic::normalize(&held.term) == row.norm
+                            || held
+                                .term
+                                .chars()
+                                .filter(|c| c.is_alphanumeric())
+                                .collect::<String>()
+                                .to_lowercase()
+                                == row
+                                    .term
+                                    .chars()
+                                    .filter(|c| c.is_alphanumeric())
+                                    .collect::<String>()
+                                    .to_lowercase()
+                    })
             })
             .map(|row| crate::glossary::GlossaryEntry {
                 term: row.term,
@@ -5257,7 +5330,8 @@ pub(super) fn discuss_warmup(state: &AppState, channel_id: &str, window: &str) -
         extra.push('\n');
     }
     if extra.lines().count() <= 3 {
-        return (reviewed, fingerprint);
+        // Nothing learned fit, so the reserved third goes back to reviewed.
+        return crate::catchup::load_warmup_for_window(&files, budget, window);
     }
     let text = if reviewed.is_empty() {
         extra.trim_end().to_owned()
@@ -5281,6 +5355,53 @@ pub(super) fn with_discuss_warmup(
         format!("{warmup}\n\n{prompt}")
     };
     (joined, warmup, fingerprint)
+}
+
+/// Whether two saved summaries are the same standing summary.
+pub(super) fn same_summary(
+    a: Option<&crate::contract::DiscussSummary>,
+    b: &crate::contract::DiscussSummary,
+) -> bool {
+    a.is_some_and(|held| {
+        held.created_ms == b.created_ms && held.view == b.view && held.text == b.text
+    })
+}
+
+pub(super) fn discuss_conflict() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "discuss_record_changed",
+        "this Discuss summary changed while the model was working; reopen it and try again",
+    )
+}
+
+/// Unread ids that are genuinely new since `summary`. A daily summary covers
+/// the unread messages in its day, so older unread messages aren't news it
+/// missed; only messages from its period end onward count.
+pub(super) fn new_unread_ids(
+    summary: &crate::contract::DiscussSummary,
+    fetched: &ops::CatchupFetch,
+    built: &crate::catchup::BuiltContext,
+) -> Vec<MessageId> {
+    let covered: std::collections::HashSet<&str> =
+        summary.covered_ids.iter().map(|id| id.as_str()).collect();
+    let created: std::collections::HashMap<&str, i64> = fetched
+        .messages
+        .iter()
+        .filter_map(|m| m.created_ms().map(|at| (m.id.as_str(), at)))
+        .collect();
+    built
+        .unread_ids
+        .iter()
+        .filter(|id| !covered.contains(id.as_str()))
+        .filter(|id| {
+            summary.view != "daily"
+                || created
+                    .get(id.as_str())
+                    .is_some_and(|at| *at >= summary.created_ms)
+        })
+        .cloned()
+        .collect()
 }
 
 /// Query of `GET …/catchup/preview`: the scope, as the POST body's fields name it.
@@ -5759,6 +5880,8 @@ pub async fn catchup(
         };
         let channel_key = crate::model::ChannelId(channel_id.clone());
         let thread_key = thread_id.unwrap_or("");
+        let lock = state.discuss_record_lock(&channel_id, thread_key);
+        let _guard = lock.lock().await;
         match state.store.discuss_record(&channel_key, thread_key).await {
             Ok(mut record) => {
                 let record = record.get_or_insert_with(Default::default);
@@ -5854,14 +5977,8 @@ pub async fn catchup_record(
                 .await?;
             let owner = crate::owner::Owner::of(&state);
             let built = crate::catchup::build_context(&fetched.messages, &fetched.read, &owner);
-            let covered: std::collections::HashSet<&str> =
-                summary.covered_ids.iter().map(|id| id.as_str()).collect();
             Some(crate::contract::CatchupStaleness {
-                new_unread: built
-                    .unread_ids
-                    .iter()
-                    .filter(|id| !covered.contains(id.as_str()))
-                    .count(),
+                new_unread: new_unread_ids(summary, &fetched, &built).len(),
                 marked_read: summary
                     .covered_ids
                     .iter()
@@ -5928,6 +6045,13 @@ pub async fn catchup_update(
             "nothing to update yet: Summarize first, then Update".to_owned(),
         ));
     };
+    if summary.view == "daily" {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "discuss_daily_summary",
+            "a daily summary covers its stated day; use New summary for what arrived since",
+        ));
+    }
     let (view, view_name) = catchup_view(thread_id, Some(summary.view.as_str()))?;
     let context_began = std::time::Instant::now();
     let fetched = crate::read_reason::ReadReason::Discuss
@@ -5945,12 +6069,7 @@ pub async fn catchup_update(
     let context_ms = u64::try_from(context_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let covered: std::collections::HashSet<&str> =
         summary.covered_ids.iter().map(|id| id.as_str()).collect();
-    let delta_ids: Vec<MessageId> = built
-        .unread_ids
-        .iter()
-        .filter(|id| !covered.contains(id.as_str()))
-        .cloned()
-        .collect();
+    let delta_ids: Vec<MessageId> = new_unread_ids(&summary, &fetched, &built);
     let model = state
         .catchup_model
         .as_deref()
@@ -5962,6 +6081,17 @@ pub async fn catchup_update(
         let had_fresh = !cleared.fresh_ids.is_empty();
         cleared.fresh_ids = Vec::new();
         if had_fresh {
+            let lock = state.discuss_record_lock(&channel_id, thread_key);
+            let _guard = lock.lock().await;
+            record = state
+                .store
+                .discuss_record(&channel_key, thread_key)
+                .await
+                .map_err(|error| ApiError::from(OpError::Store(error)))?
+                .unwrap_or_default();
+            if !same_summary(record.current_summary.as_ref(), &summary) {
+                return Err(discuss_conflict());
+            }
             record.current_summary = Some(cleared.clone());
             state
                 .store
@@ -6096,7 +6226,7 @@ pub async fn catchup_update(
         ))
     };
     let (delta_text, delta_cited) = crate::catchup::shape_answer(&raw, &allowed, cite);
-    let trusted: std::collections::HashSet<String> = delta_cited
+    let mut trusted: std::collections::HashSet<String> = delta_cited
         .iter()
         .filter_map(|id| {
             cite(id).map(|(_, address, in_scope)| {
@@ -6104,6 +6234,14 @@ pub async fn catchup_update(
             })
         })
         .collect();
+    // Citation addresses the server itself shaped into the standing summary.
+    for part in summary.text.split("](").skip(1) {
+        if let Some((href, _)) = part.split_once(')') {
+            if href.starts_with('?') {
+                trusted.insert(href.to_owned());
+            }
+        }
+    }
     let delta_html = crate::render::body_html_catchup(
         &delta_text,
         crate::render::markup_for(&state.config, &fetched.channel),
@@ -6113,10 +6251,17 @@ pub async fn catchup_update(
     let (text, text_html, fresh_ids) = if nothing_new {
         (summary.text.clone(), summary.text_html.clone(), Vec::new())
     } else {
-        let text = format!("{}\n\n{}", summary.text, delta_text);
-        // Concatenated renders stay foldable section by section; a plain side
-        // keeps the merged text plain rather than mix text into markup.
-        let text_html = if !summary.text_html.is_empty() && !delta_html.is_empty() {
+        let merged_text = crate::catchup::merge_product_ops(&summary.text, &delta_text);
+        let text = merged_text
+            .clone()
+            .unwrap_or_else(|| format!("{}\n\n{}", summary.text, delta_text));
+        let text_html = if merged_text.is_some() {
+            crate::render::body_html_catchup(
+                &text,
+                crate::render::markup_for(&state.config, &fetched.channel),
+                &trusted,
+            )
+        } else if !summary.text_html.is_empty() && !delta_html.is_empty() {
             format!("{}{}", summary.text_html, delta_html)
         } else if delta_html.is_empty() {
             summary.text_html.clone()
@@ -6212,12 +6357,25 @@ pub async fn catchup_update(
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
     };
-    record.current_summary = Some(merged.clone());
-    state
-        .store
-        .put_discuss_record(&channel_key, thread_key, &record)
-        .await
-        .map_err(|error| ApiError::from(OpError::Store(error)))?;
+    {
+        let lock = state.discuss_record_lock(&channel_id, thread_key);
+        let _guard = lock.lock().await;
+        record = state
+            .store
+            .discuss_record(&channel_key, thread_key)
+            .await
+            .map_err(|error| ApiError::from(OpError::Store(error)))?
+            .unwrap_or_default();
+        if !same_summary(record.current_summary.as_ref(), &summary) {
+            return Err(discuss_conflict());
+        }
+        record.current_summary = Some(merged.clone());
+        state
+            .store
+            .put_discuss_record(&channel_key, thread_key, &record)
+            .await
+            .map_err(|error| ApiError::from(OpError::Store(error)))?;
+    }
     Ok(no_store(Json(crate::contract::CatchupResponse {
         channel: fetched.channel,
         thread_id: thread_id.map(str::to_owned),
@@ -6301,12 +6459,7 @@ pub async fn catchup_new_summary(
     let context_ms = u64::try_from(context_began.elapsed().as_millis()).unwrap_or(u64::MAX);
     let covered: std::collections::HashSet<&str> =
         summary.covered_ids.iter().map(|id| id.as_str()).collect();
-    let delta_ids: Vec<MessageId> = built
-        .unread_ids
-        .iter()
-        .filter(|id| !covered.contains(id.as_str()))
-        .cloned()
-        .collect();
+    let delta_ids: Vec<MessageId> = new_unread_ids(&summary, &fetched, &built);
     if delta_ids.is_empty() {
         return Err(ApiError::bad_request(
             "no new messages since the last summary".to_owned(),
@@ -6514,19 +6667,32 @@ pub async fn catchup_new_summary(
         stamp: stamp.clone(),
         created_ms: crate::store::now_ms(),
     };
-    if let Some(old) = record.current_summary.take() {
-        record
-            .timeline
-            .push(crate::contract::DiscussEntry::Summary {
-                summary: Box::new(old),
-            });
+    {
+        let lock = state.discuss_record_lock(&channel_id, thread_key);
+        let _guard = lock.lock().await;
+        record = state
+            .store
+            .discuss_record(&channel_key, thread_key)
+            .await
+            .map_err(|error| ApiError::from(OpError::Store(error)))?
+            .unwrap_or_default();
+        if !same_summary(record.current_summary.as_ref(), &summary) {
+            return Err(discuss_conflict());
+        }
+        if let Some(old) = record.current_summary.take() {
+            record
+                .timeline
+                .push(crate::contract::DiscussEntry::Summary {
+                    summary: Box::new(old),
+                });
+        }
+        record.current_summary = Some(fresh);
+        state
+            .store
+            .put_discuss_record(&channel_key, thread_key, &record)
+            .await
+            .map_err(|error| ApiError::from(OpError::Store(error)))?;
     }
-    record.current_summary = Some(fresh);
-    state
-        .store
-        .put_discuss_record(&channel_key, thread_key, &record)
-        .await
-        .map_err(|error| ApiError::from(OpError::Store(error)))?;
     Ok(no_store(Json(crate::contract::CatchupResponse {
         channel: fetched.channel,
         thread_id: thread_id.map(str::to_owned),
@@ -6695,19 +6861,27 @@ pub async fn catchup_followup(
     let owner = crate::owner::Owner::of(&state);
     let built = crate::catchup::build_context(&reading, &fetched.read, &owner);
     let context_ms = u64::try_from(context_began.elapsed().as_millis()).unwrap_or(u64::MAX);
-    // The transcript after the window: the current summary, then the turns so far.
-    let mut prompt = built.prompt;
+    // The transcript after the window: the current summary, then recent turns.
+    // Daily summaries make the timeline grow on its own, so a follow-up
+    // carries only the last twelve turns, each bounded.
+    let (mut prompt, _, _) = with_discuss_warmup(&state, &channel_id, &built.prompt);
     prompt.push_str("\n\nThe summary you gave most recently:\n");
     prompt.push_str(&summary.text);
-    for entry in &record.timeline {
-        if let crate::contract::DiscussEntry::Turn { turn } = entry {
-            prompt.push_str(if turn.speaker == "you" {
-                "\n\nThe owner then asked:\n"
-            } else {
-                "\n\nYou answered:\n"
-            });
-            prompt.push_str(&turn.text);
-        }
+    let turns: Vec<_> = record
+        .timeline
+        .iter()
+        .filter_map(|entry| match entry {
+            crate::contract::DiscussEntry::Turn { turn } => Some(turn),
+            crate::contract::DiscussEntry::Summary { .. } => None,
+        })
+        .collect();
+    for turn in turns.iter().skip(turns.len().saturating_sub(12)) {
+        prompt.push_str(if turn.speaker == "you" {
+            "\n\nThe owner then asked:\n"
+        } else {
+            "\n\nYou answered:\n"
+        });
+        prompt.push_str(&turn.text.chars().take(2_000).collect::<String>());
     }
     prompt.push_str("\n\nThe owner's new question:\n");
     prompt.push_str(&question);
@@ -6775,7 +6949,11 @@ pub async fn catchup_followup(
             if thread_id.is_some() {
                 "thread"
             } else {
-                summary.view.as_str()
+                if summary.view == "daily" {
+                    "flat"
+                } else {
+                    summary.view.as_str()
+                }
             },
             thread_id,
             id,
@@ -6818,17 +6996,29 @@ pub async fn catchup_followup(
         text_html: text_html.clone(),
         at_ms: now,
     };
-    record
-        .timeline
-        .push(crate::contract::DiscussEntry::Turn { turn: you.clone() });
-    record.timeline.push(crate::contract::DiscussEntry::Turn {
-        turn: agent_turn.clone(),
-    });
-    state
-        .store
-        .put_discuss_record(&channel_key, thread_key, &record)
-        .await
-        .map_err(|error| ApiError::from(OpError::Store(error)))?;
+    {
+        let lock = state.discuss_record_lock(&channel_id, thread_key);
+        let _guard = lock.lock().await;
+        // Append to the record as it stands now, so a daily summary that
+        // landed during the model call isn't erased by this turn.
+        record = state
+            .store
+            .discuss_record(&channel_key, thread_key)
+            .await
+            .map_err(|error| ApiError::from(OpError::Store(error)))?
+            .unwrap_or_default();
+        record
+            .timeline
+            .push(crate::contract::DiscussEntry::Turn { turn: you.clone() });
+        record.timeline.push(crate::contract::DiscussEntry::Turn {
+            turn: agent_turn.clone(),
+        });
+        state
+            .store
+            .put_discuss_record(&channel_key, thread_key, &record)
+            .await
+            .map_err(|error| ApiError::from(OpError::Store(error)))?;
+    }
     Ok(no_store(Json(crate::contract::CatchupFollowupResponse {
         you,
         agent: agent_turn,
