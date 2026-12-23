@@ -4498,6 +4498,23 @@ pub async fn glossary_delete(
     Ok(Json(serde_json::json!({"deleted": true, "term": term})))
 }
 
+fn search_reached(oldest: Option<i64>, resume: Option<i64>, asked_ms: i64) -> bool {
+    oldest.is_some_and(|at| at <= asked_ms)
+        || resume.is_none()
+        || resume.is_some_and(|at| at <= asked_ms)
+}
+
+fn merged_cited_addresses(
+    old: Option<&Vec<String>>,
+    trusted: &std::collections::HashSet<String>,
+) -> Option<Vec<String>> {
+    old.map(|_| {
+        let mut held: Vec<_> = trusted.iter().cloned().collect();
+        held.sort();
+        held
+    })
+}
+
 /// One definition extracted from a coding agent's reply, with its source link.
 pub(super) struct ExtractedDefinition {
     /// The one-sentence definition, already filed in the learned glossary.
@@ -4540,6 +4557,7 @@ pub(super) async fn extract_glossary_reply(
     }
     let mut hits = Vec::new();
     let mut below_ms = None;
+    let mut reached = false;
     for _ in 0..5 {
         let answer = crate::server_search::search(
             state,
@@ -4557,24 +4575,13 @@ pub(super) async fn extract_glossary_reply(
         let oldest = answer.hits.iter().filter_map(|m| m.created_ms()).min();
         let resume = answer.resume_below_ms;
         hits.extend(answer.hits);
-        if oldest.is_some_and(|at| at <= asked_ms) || resume.is_none() {
-            break;
-        }
-        if resume.is_some_and(|at| at <= asked_ms) {
+        if search_reached(oldest, resume, asked_ms) {
+            reached = true;
             break;
         }
         below_ms = resume;
-        if below_ms.is_none() {
-            break;
-        }
     }
-    if hits
-        .iter()
-        .filter_map(|m| m.created_ms())
-        .min()
-        .is_some_and(|at| at > asked_ms)
-        && below_ms.is_some()
-    {
+    if !reached {
         return Err("reply search didn't reach the question within its page bound".to_owned());
     }
     // Where the provider names its coding agents, only they can answer.
@@ -4752,9 +4759,8 @@ pub async fn glossary_terms(
             case_sensitive: entry.case_sensitive,
         });
     }
-    for row in dynamic_glossary_entries(&state).into_iter().filter(|row| {
-        channel.is_none_or(|held| row.channel.as_deref().is_none_or(|scope| scope == held))
-    }) {
+    let dynamic = crate::glossary_dynamic::for_channel(dynamic_glossary_entries(&state), channel);
+    for row in dynamic {
         if terms
             .iter()
             .any(|held| crate::glossary_dynamic::normalize(&held.term) == row.norm)
@@ -5924,11 +5930,11 @@ pub async fn catchup(
             window: window.clone(),
             covered_ids: built.unread_ids.clone(),
             cited_ids: cited_ids.clone(),
-            cited_addresses: {
+            cited_addresses: Some({
                 let mut held: Vec<_> = trusted.iter().cloned().collect();
                 held.sort();
                 held
-            },
+            }),
             fresh_ids: Vec::new(),
             markable_ids: built.markable_ids.clone(),
             footer_links: footer_links.clone(),
@@ -6296,7 +6302,7 @@ pub async fn catchup_update(
             })
         })
         .collect();
-    trusted.extend(summary.cited_addresses.iter().cloned());
+    trusted.extend(summary.cited_addresses.iter().flatten().cloned());
     let delta_html = crate::render::body_html_catchup(
         &delta_text,
         crate::render::markup_for(&state.config, &fetched.channel),
@@ -6306,7 +6312,9 @@ pub async fn catchup_update(
     let (text, text_html, fresh_ids) = if nothing_new {
         (summary.text.clone(), summary.text_html.clone(), Vec::new())
     } else {
-        let merged_text = (!summary.cited_addresses.is_empty() || summary.cited_ids.is_empty())
+        let merged_text = summary
+            .cited_addresses
+            .is_some()
             .then(|| crate::catchup::merge_product_ops(&summary.text, &delta_text))
             .flatten();
         let text = merged_text
@@ -6403,11 +6411,11 @@ pub async fn catchup_update(
         window: window.clone(),
         covered_ids: merged_covered,
         cited_ids: merged_cited,
-        cited_addresses: {
+        cited_addresses: Some({
             let mut held: Vec<_> = trusted.iter().cloned().collect();
             held.sort();
             held
-        },
+        }),
         fresh_ids,
         markable_ids: merged_markable,
         footer_links: merged_links,
@@ -6718,11 +6726,11 @@ pub async fn catchup_new_summary(
         window: window.clone(),
         covered_ids: delta_ids.clone(),
         cited_ids: cited_ids.clone(),
-        cited_addresses: {
+        cited_addresses: Some({
             let mut held: Vec<_> = trusted.iter().cloned().collect();
             held.sort();
             held
-        },
+        }),
         fresh_ids: Vec::new(),
         markable_ids: delta_built.markable_ids.clone(),
         footer_links: footer_links.clone(),
@@ -13324,5 +13332,27 @@ mod transcript_exclusion_tests {
         exclude_transcripts(&mut page, TimelineView::Thread);
         assert!(page.messages.is_empty());
         assert!(page.notice.is_some());
+    }
+
+    #[test]
+    fn legacy_citations_stay_incomplete_and_pagination_knows_its_end() {
+        let trusted = std::collections::HashSet::from(["?delta".to_owned()]);
+        // Sectioned legacy, then an unsectioned delta, then another Update:
+        // incompleteness propagates, so no later merge can re-render it.
+        assert_eq!(merged_cited_addresses(None, &trusted), None);
+        assert_eq!(
+            merged_cited_addresses(Some(&Vec::new()), &trusted),
+            Some(vec!["?delta".to_owned()])
+        );
+        assert!(
+            search_reached(Some(200), None, 100),
+            "exhausted search finished"
+        );
+        assert!(search_reached(None, Some(100), 100));
+        assert!(
+            !search_reached(None, Some(200), 100),
+            "budget-stopped empty pages didn't reach"
+        );
+        assert!(!search_reached(Some(200), Some(200), 100));
     }
 }
