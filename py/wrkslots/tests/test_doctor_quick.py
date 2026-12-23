@@ -288,23 +288,38 @@ def _submodule_project(tmp_path: Path, slots: int) -> Path:
 def _per_key_inspect(
     vcs: cli._GitVcs, probe: Path, common: Path
 ) -> cli._WorktreeConfigState:
-    """_inspect_worktree_config as it was before #2468: one Git process per key."""
+    """One Git process per key, with Git's own boolean reader (#2468, #3384).
+
+    The boolean half is the oracle the listing has to match: ``yes``,
+    a valueless key and ``TRUE`` are all on, and only
+    ``--type=bool`` can tell a valueless key from an empty one.
+    """
 
     def get(file: Path, key: str) -> str | None:
         result = vcs._run(probe, ["config", "--file", str(file), "--get", key], check=False)
-        return result.stdout.strip() if result.returncode == 0 else None
+        # Only Git's line ending comes off: a quoted value may end
+        # with the space that's part of a path, and stripping the
+        # oracle as well as the reader is what hid that.
+        return result.stdout.removesuffix("\n") if result.returncode == 0 else None
+
+    def boolean(file: Path, key: str) -> bool:
+        result = vcs._run(
+            probe,
+            ["config", "--file", str(file), "--type=bool", "--get", key],
+            check=False,
+        )
+        return result.returncode == 0 and result.stdout.strip() == "true"
 
     held: str | None = None
     worktree_config = common / "config.worktree"
     if worktree_config.is_file() and not worktree_config.is_symlink():
         held = get(worktree_config, "core.worktree")
-    bare = get(common / "config", "core.bare")
     return cli._WorktreeConfigState(
         common=common,
-        extension_enabled=get(common / "config", "extensions.worktreeConfig") == "true",
+        extension_enabled=boolean(common / "config", "extensions.worktreeConfig"),
         shared_core_worktree=get(common / "config", "core.worktree"),
         held_core_worktree=held,
-        core_bare_true=bare is not None and bare.lower() == "true",
+        core_bare_true=boolean(common / "config", "core.bare"),
     )
 
 
@@ -318,6 +333,8 @@ def _per_key_inspect(
         ("[core\n", "[core]\n\tworktree = /held\n"),
         (None, "not a config [\n"),
         ("[core]\n\tworktree = \"  /spaced  \"\n", None),
+        ("[extensions]\n\tworktreeConfig = yes\n[core]\n\tbare = 0\n", None),
+        ("[extensions]\n\tworktreeConfig =\n[core]\n\tbare = on\n", None),
     ],
 )
 def test_inspect_worktree_config_reads_each_file_once_with_per_key_answers(
@@ -336,14 +353,29 @@ def test_inspect_worktree_config_reads_each_file_once_with_per_key_answers(
     expected = _per_key_inspect(vcs, tmp_path, common)
     calls: list[list[str]] = []
     real = cli._GitVcs._run
+    real_bytes = cli._GitVcs._run_bytes
 
     def counting(repository: Path, args: list[str], **kwargs: object) -> object:
         calls.append(list(args))
         return real(repository, args, **kwargs)  # type: ignore[arg-type]
 
+    def counting_bytes(repository: Path, args: list[str], **kwargs: object) -> object:
+        # The `-z` listing is bytes now, so counting only the text
+        # runner would call it free rather than counting it once.
+        calls.append(list(args))
+        return real_bytes(repository, args, **kwargs)  # type: ignore[arg-type]
+
     monkeypatch.setattr(cli._GitVcs, "_run", staticmethod(counting))
+    monkeypatch.setattr(cli._GitVcs, "_run_bytes", staticmethod(counting_bytes))
     assert cli._inspect_worktree_config(vcs, tmp_path, common) == expected
-    assert len(calls) == (2 if held is not None else 1)
+    # Each file is still listed once. A boolean that isn't plainly
+    # true or false costs one more question, and nothing else does,
+    # so a repository nobody hand-edited keeps the old process count.
+    listings = [call for call in calls if "--list" in call]
+    booleans = [call for call in calls if "--type=bool" in call]
+    assert len(listings) == (2 if held is not None else 1)
+    assert len(calls) == len(listings) + len(booleans)
+    assert len(booleans) <= 2
 
 
 def test_doctor_asks_git_each_question_once_and_the_primary_once_per_run(
@@ -354,13 +386,23 @@ def test_doctor_asks_git_each_question_once_and_the_primary_once_per_run(
     project = _submodule_project(tmp_path, 3)
     primary = (project / "repo").resolve()
     real = cli._GitVcs._run
+    real_bytes = cli._GitVcs._run_bytes
     calls: list[tuple[str, tuple[str, ...]]] = []
 
     def counting(repository: Path, args: list[str], **kwargs: object) -> object:
         calls.append((str(repository), tuple(args)))
         return real(repository, args, **kwargs)  # type: ignore[arg-type]
 
+    def counting_bytes(repository: Path, args: list[str], **kwargs: object) -> object:
+        # The `-z` config listings moved to bytes (#3386
+        # dead-private-module) and the memo moved with them, so they
+        # count here too; otherwise this case would pass over a walk
+        # that asked each config file again.
+        calls.append((str(repository), tuple(args)))
+        return real_bytes(repository, args, **kwargs)  # type: ignore[arg-type]
+
     monkeypatch.setattr(cli._GitVcs, "_run", staticmethod(counting))
+    monkeypatch.setattr(cli._GitVcs, "_run_bytes", staticmethod(counting_bytes))
 
     def walk_calls(rows: int) -> list[tuple[str, tuple[str, ...]]]:
         """Git processes of the two submodule walks over the first ``rows`` rows."""

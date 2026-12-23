@@ -756,18 +756,32 @@ leaves the slot for inspection with its create journal, like a failed post-provi
 cause and run `wrkslots recover`, which repeats the step (every write is idempotent).
 
 With `extensions.worktreeConfig` on, Git applies a `core.bare=true` or `core.worktree` left in the
-shared configuration to every linked worktree: a linked worktree then resolves its top level
-through the shared `core.worktree` value, so `git status` and `git diff` there can show phantom
+shared configuration to a linked worktree that doesn't pin its own location: such a worktree
+resolves its top level through the shared `core.worktree` value, so `git status` and `git diff`
+there can show phantom
 changes. So when any repository in the plan has either setting in its shared configuration,
 `create` refuses before writing anything, and the refusal names the remedy: move the setting
 into the primary worktree's `config.worktree` (git-worktree(1), "CONFIGURATION FILE"), or remove
 `identity`. A repository that is itself a submodule (common directory under `.git/modules/`)
 is the one exception: it is not refused, because Git will write `core.worktree` there itself;
 its identity is skipped and logged instead, as above. The shared-submodule preparation performs that move itself, for submodule module
-repositories, and logs it. `wrkslots doctor` reports the broken state itself — the extension on
-while `core.worktree` is still in a common configuration — as a
-`worktree-config-core-worktree-in-common` finding with the same remedy; doctor is read-only and
-changes nothing. Anyone setting an identity by hand in a linked worktree or a submodule
+repositories, and logs it. Moving the value out isn't durable on its own, because Git writes
+`core.worktree` back into a submodule's common configuration whenever the primary runs a
+submodule update, and it writes a slot's path there when that slot runs one. Every linked
+worktree wrkslots adds therefore pins its own `core.worktree` and `core.bare=false` in its
+`config.worktree` when a shared value could hurt it, before hooks run, so later shared writes
+and even a hook that flips the extension can't redirect it. Create recovery pins a destination a
+crash left unpinned before sharing or hooks run, a fence repair repoints the pin beside the
+registration, and recycle pins a slot an older create left vulnerable. Those paths only reach a
+slot that's still clean, though, because finish and recycle judge status first and see a phantom
+submodule as dirty; `share-submodules --apply` is the repair for a slot that's already phantom.
+`wrkslots doctor` reports a missing, stale or bare pin, and a checkout Git can't open at all,
+as a `worktree-config-core-worktree-in-common` finding naming the worktree, before the shared value
+arrives as well as after it; a prepared repository whose worktrees all pin themselves isn't a
+finding, whatever unowned value Git left in the common configuration, and neither is an ordinary
+identity repository where no shared value can reach a checkout. Doctor is read-only and changes
+nothing, and its remedy says not to just unset the common value or reset a phantom-looking
+worktree. Anyone setting an identity by hand in a linked worktree or a submodule
 worktree follows the same rule: read the common configuration first, and only run
 `git config --worktree user.name ...` once the extension is on and no `core.worktree` remains
 in the common configuration.
@@ -903,8 +917,10 @@ per-slot clone and are reported as `not shared` in the create output.
 
 Sharing needs the primary submodule repository prepared: `extensions.worktreeConfig` enabled
 in its shared config, and `core.worktree` moved into the main worktree's `config.worktree`
-(without this, `git worktree add` rewrites the shared `core.worktree` to the slot path and the
-primary submodule breaks). That preparation is explicit, idempotent and logged on stderr as
+(without this, a submodule update in a slot rewrites the shared `core.worktree` to the slot
+path and the primary submodule breaks). Each shared slot checkout also pins its own location
+in its `config.worktree`, because Git later writes the common value again from either side;
+the pins, not the absence of a common value, are what keep every checkout clean. That preparation is explicit, idempotent and logged on stderr as
 `shared-submodule: prepared primary repository ...`; it changes only that repository's config,
 never its working tree, and it refuses with a remedy when the repository is not in the expected
 state. `wrkslots doctor` reports both an unprepared primary repository
@@ -919,12 +935,22 @@ wrkslots share-submodules slot01 --apply
 wrkslots share-submodules slot01 --apply --owner-consent
 ```
 
-The dry run prints the private and reclaimable bytes per submodule and changes nothing.
-`--apply` first transfers every tip the private repository holds into the shared repository
-(under `refs/wrkslots/share-migration/`, read back), prepares the primary repository, re-adds
-the slot checkout at the same HEAD, and only then deletes the private store. It refuses a held
-slot, a dirty or on-branch submodule, and any live use of the slot (the same process census
-`remove` uses) unless `--owner-consent` is passed for that one slot. Removing a slot salvages
+The dry run prints the private and reclaimable bytes per submodule, names every location pin the
+apply would write, and changes nothing. `--apply` pins the slot's own checkout and every shared
+submodule whose pin is missing, stale or bare first, through their pointers rather than through
+Git discovery, so it repairs a slot whose status has gone phantom after a primary submodule
+update — nested submodules and a common `core.worktree` naming a deleted path included. The pointers
+are the authority there, so a copied or hand-moved checkout whose admin names another worktree is
+blocked by name rather than reported repaired, and one bad sibling doesn't keep the sound pins
+from standing. It then
+transfers every tip the private repository holds into the shared repository (under
+`refs/wrkslots/share-migration/`, read back), prepares the primary repository, re-adds the slot
+checkout at the same HEAD, and only then deletes the private store. A held slot, an unverifiable
+top checkout and any live use of the slot (the same process census `remove` uses) refuse up front
+unless `--owner-consent` covers the live use; a blocked, dirty or on-branch submodule refuses the
+conversion, with the pins already written standing. It never writes the
+primary's pin; doctor says when that one, a worktree outside a slot or a private clone needs
+pinning by hand, and it doesn't invent a main worktree for a bare mirror, although a main checkout flipped to `core.bare=true` still gets judged. A pruned submodule admin blocks by name rather than reading as unpopulated. A checkout Git can't open at all blocks the same way in the inventory, the apply and doctor — a gitfile that doesn't parse, a shared admin whose `commondir` or `gitdir` link doesn't parse or doesn't name this checkout, one naming a module repository that's gone, a symlinked or empty `.git`, and the same shapes at a slot's top checkout, where an apply used to pin the submodule below and report success without mentioning the top (#3386 dead-private-module). Nothing deletes its files or clones over them, because those files may be the only copy of someone's work; the remedy is to preserve the checkout and restore or rebuild the module repository by hand. An empty, missing or deinited directory still holds no checkout and shares normally. The fence repairs read a gitfile through the same strict parse, so a module directory whose name ends with a space repairs as itself rather than as its stripped neighbour, and a CRLF gitfile repairs the way Git opens it, while an empty or valueless `core.worktree` in a never-absorbed `.git` directory refuses the move, since Git can't open that checkout either. The `.gitmodules` listings behind those walks are read as bytes, so a submodule whose name carries a carriage return, in either spelling Git creates it, blocks by name in the inventory, doctor, identity and the fence repair instead of vanishing from all four, and a carriage return in the path alone, under a plain name, reads as the sound private clone it is. It stays private, though. Where the resolved checkout path or the module repository's path carries a carriage return, a line feed or a non-UTF-8 byte, Git would write that path into the linked worktree's pointers and they wouldn't parse back, so create declines the submodule before it fetches, prepares or adds anything and the hook's stock clone serves it, the inventory blocks the clone with no reclaimable bytes, `--apply` refuses in its preflight rather than deleting the checkout first, and doctor doesn't call it shareable. A plain sibling still shares, a tab or a vertical tab in a path still shares, and renaming that path is the only way to share it. Removing a slot salvages
 its shared submodules' private work first (as it does for private clones), removes only their
 worktree registrations, and never deletes the shared `.git/modules/<name>` store.
 

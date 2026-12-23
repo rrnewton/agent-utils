@@ -1924,6 +1924,10 @@ fn repair_registration(repository: &Path, checkout_path: &Path) -> Result<()> {
             return Err(format!("cannot repair linked-worktree gitdir: {error}"));
         }
     }
+    // An absolute pin is exactly as stale after a fence rename as
+    // the gitdir link was, and Git refuses discovery on it, so the
+    // repair repoints both or neither.
+    crate::create_write::pin_proved_worktree(checkout_path, &admin, &common)?;
     let listing = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
     let absolute = checkout_path
         .canonicalize()
