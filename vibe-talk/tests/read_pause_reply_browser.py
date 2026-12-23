@@ -1368,8 +1368,11 @@ def react_end_walk(desk: Desk, api: VoicesApi, touch: bool, autoplay: bool) -> N
     wait_until(page, f"() => ({READING_JS})() === {MESSAGE!r}", "react end: the read of the message did not start")
     centre = page.evaluate(REACT_CENTRE_JS)
     desk.check(page.evaluate(REACT_AT_JS, centre) is True, "react end: React is not the topmost thing while the read plays")
-    # As a date, which Playwright reads exactly; a bare number is taken in its own unit, not the page's ms.
-    page.clock.pause_at(str(page.evaluate("() => new Date(Date.now() + 1).toISOString()")))
+    # Paused through the shared helper, not a target 1 ms ahead: that target was already past when
+    # the pause landed in nightly 50794774776. Its second of page time can't spend React's moment,
+    # since the read runs over eight seconds and a jump that did meet its end would arm the moment
+    # at the jump's target, where the loop below then sees it.
+    browser_waits.pause_clock(page)
     for _ in range(END_STEPS):
         if page.evaluate(READING_JS) != MESSAGE:
             break
