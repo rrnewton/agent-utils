@@ -151,7 +151,9 @@
 //! A comparison that finds anything writes one line of its own (`#497 cache-shadow-missing-row`),
 //! a warning for a difference and an `info` line for messages past the end of the answer's claim:
 //! the channel, the scope, the read it rests on, and each message it found different by id and
-//! times, with what offered it to the cache ([`Arrivals`]) and what the file holds of it. The one
+//! times, with what had offered it to the cache ([`Arrivals`]) and what the file held of it, both
+//! snapshotted at the comparison ([`DiagnosticSnapshot`]) rather than read when the detached
+//! count writes the line, by which time the request's own fill may have landed. The one
 //! cache log line that names a channel or a message; never a word of text, and at most
 //! [`NOTES_PER_HOUR`] of each kind an hour.
 //!
@@ -170,7 +172,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 
 use super::access::{AccessListener, Suspect};
-use super::arrivals::Arrivals;
+use super::arrivals::{Arrivals, Arrived};
 use super::grant::{FillGrant, ServerFill};
 use super::lifecycle::Lifecycle;
 use super::observe::{self, PageRead, Shape, TimelineRead};
@@ -994,14 +996,53 @@ struct ShadowTask {
     /// `#502 cache-serve-coverage`.
     began: Instant,
     answered: Option<(shadow::Answered, Duration)>,
-    /// The evaluation reading the cache on the blocking pool, until awaited: by the counting
-    /// task, or on the request's own path by [`Sink::try_serve`], which must know the verdict
-    /// before it answers.
-    reading: Option<tokio::task::JoinHandle<Evaluated>>,
-    /// What the evaluation read, once awaited.
+    /// The evaluation reading the cache on the blocking pool, until it lands: awaited by the
+    /// counting task, or on the request's own path by [`Sink::try_serve`], which must know the
+    /// verdict before it answers, and taken without waiting at the comparison when it has
+    /// already read ([`ShadowTask::harvest`]).
+    reading: Option<tokio::sync::oneshot::Receiver<Evaluated>>,
+    /// What the evaluation read, once it has landed.
     evaluated: Option<Evaluated>,
+    /// The verdict and comparison, when the evaluation had read by the time upstream answered
+    /// and the comparison judged it there; counting judges it itself otherwise.
+    judged: Option<Judged>,
+    /// What the diagnostic line may name, snapshotted at the comparison.
+    diagnostics: DiagnosticSnapshot,
     progress: Arc<ShadowProgress>,
     cache: Weak<MessageCache>,
+}
+
+/// One evaluation's verdict, and its comparison with upstream when it would have served and
+/// upstream answered over a stretch both speak for.
+#[derive(Debug)]
+struct Judged {
+    decision: Decision,
+    comparison: Option<(shadow::Comparison, shadow::Detail)>,
+}
+
+/// What one diagnostic line names beside the counts, taken at the comparison and never read
+/// again afterwards. `#497 cache-shadow-missing-row`.
+///
+/// A caller compares before it offers the cache what it read, and the count runs detached,
+/// so a line that read the file when the count got to it described the request's own fill:
+/// the missing row held, observed at the ask, offered by the very read that found it missing.
+/// Snapshotted here, `file=` and `arrived=` say what the answer rested on, and a later write
+/// can't rewrite them. The one caller that can't compare first is a cache-first digest, whose
+/// single-flight refresh has already offered its read by the time the comparison sees it; its
+/// snapshot still pins one moment, but that moment may include the refresh.
+#[derive(Debug, Default)]
+struct DiagnosticSnapshot {
+    /// The line's hourly allowance, when the verdict was already known at the comparison:
+    /// the outer `Some` says it was decided there, the inner one whether a line may be
+    /// written and what it says was held back. A line held back snapshots nothing.
+    allowance: Option<Option<u64>>,
+    /// What the file held of each row the answer lacked that the line may name, by id.
+    files: HashMap<String, String>,
+    /// How each row the line may name had reached the cache by then, by id; `None` for one
+    /// this process had never been offered. An id the snapshot couldn't know about — a row
+    /// only the answer held, when the evaluation hadn't read yet — isn't in the map at all,
+    /// and the line says so rather than calling it never offered.
+    arrivals: HashMap<String, Option<Arrived>>,
 }
 
 /// What an evaluation read.
@@ -1036,7 +1077,8 @@ impl Shadowed {
     ///
     /// Call it as soon as upstream has answered and BEFORE the request offers the cache what it
     /// read: what was queued by then is noted, and an evaluation that read past it may have read
-    /// the request's own write, so it is counted `late`, with no verdict.
+    /// the request's own write, so it is counted `late`, with no verdict. What a diagnostic
+    /// line would name is snapshotted here too, for the same reason.
     pub fn compare(mut self, upstream: Upstream) {
         if let Some(mut task) = self.task.take() {
             task.answered_by(shadow::Answered::Upstream);
@@ -1842,8 +1884,142 @@ impl ShadowTask {
         }
     }
 
+    /// Take the evaluation if it has already read, without waiting for it: what the
+    /// comparison does, since nothing a reader is waiting for may wait on the shadow.
+    fn harvest(&mut self) {
+        if self.evaluated.is_some() {
+            return;
+        }
+        let Some(mut reading) = self.reading.take() else {
+            return;
+        };
+        match reading.try_recv() {
+            Ok(evaluated) => self.evaluated = Some(evaluated),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                self.reading = Some(reading);
+            }
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {}
+        }
+    }
+
+    /// Decide `evaluated`, and compare it with `upstream` when it would have served.
+    fn judge(&self, evaluated: &Evaluated, upstream: Option<&(Upstream, Option<u64>)>) -> Judged {
+        let view = match &evaluated.read {
+            Read::Served(view) => {
+                let past = upstream
+                    .and_then(|(_, enqueued)| *enqueued)
+                    .is_some_and(|enqueued| evaluated.applied_after > enqueued);
+                if past || shadow::late(view, self.asked_ms) {
+                    return Judged {
+                        decision: Decision::Late,
+                        comparison: None,
+                    };
+                }
+                view
+            }
+            Read::Off => {
+                return Judged {
+                    decision: Decision::Miss(Miss::Off),
+                    comparison: None,
+                }
+            }
+            Read::Blocked | Read::Moved | Read::Failed(_) => {
+                return Judged {
+                    decision: Decision::Miss(Miss::Blocked),
+                    comparison: None,
+                }
+            }
+        };
+        let facts = shadow::Facts {
+            asked_ms: self.asked_ms,
+            live_fed: self.live_fed,
+            fed_since_ms: self.fed_since_ms,
+            dropped_ms: evaluated.dropped_ms,
+            barrier: evaluated.barrier,
+            feed: self.feed,
+        };
+        let decision = shadow::decide(&self.ask, view, &facts);
+        let comparison = match (decision, upstream) {
+            (Decision::Serve, Some((upstream, _))) => {
+                shadow::compare_detail(&self.ask, view, upstream, self.asked_ms)
+            }
+            _ => None,
+        };
+        Judged {
+            decision,
+            comparison,
+        }
+    }
+
+    /// Snapshot what a diagnostic line about `upstream` may name, here at the comparison:
+    /// see [`DiagnosticSnapshot`]. `#497 cache-shadow-missing-row`.
+    ///
+    /// An evaluation that has read is judged now, so the snapshot covers exactly the rows a
+    /// line would name, and only when the hourly allowance lets that line be written — a
+    /// channel whose windows disagree every time mustn't pay a file read a request for lines
+    /// nobody will see. One still reading can't say which rows those are, and nothing here
+    /// may wait for it, so it snapshots what upstream listed instead: every row the answer
+    /// could have lacked is among them, and the allowance is decided when the count lands.
+    fn snapshot_at_comparison(&mut self, upstream: &(Upstream, Option<u64>)) {
+        self.harvest();
+        let judged = self
+            .evaluated
+            .as_ref()
+            .map(|evaluated| self.judge(evaluated, Some(upstream)));
+        let (file_ids, arrival_ids) = match judged {
+            Some(judged) => {
+                let mut ids = (Vec::new(), Vec::new());
+                if let Some((comparison, detail)) = &judged.comparison {
+                    if *comparison != shadow::Comparison::default() {
+                        let allowance =
+                            lock(&self.progress.notes).take(note_kind(comparison), Instant::now());
+                        self.diagnostics.allowance = Some(allowance);
+                        if allowance.is_some() {
+                            ids = noted_ids(detail);
+                        }
+                    }
+                }
+                self.judged = Some(judged);
+                ids
+            }
+            None => {
+                let ids = upstream.0.ids();
+                // A message by id lacks nothing: its line names the row held, or none.
+                let files = if matches!(self.ask, Ask::Message { .. }) {
+                    Vec::new()
+                } else {
+                    ids.clone()
+                };
+                (files, ids)
+            }
+        };
+        if !file_ids.is_empty() {
+            self.diagnostics.files = match self.cache.upgrade() {
+                Some(cache) => match cache.file_snapshot(&self.chan, &file_ids).served() {
+                    // The read answers a row an id, in the order asked.
+                    Some(rows) if rows.len() == file_ids.len() => file_ids
+                        .into_iter()
+                        .zip(rows)
+                        .map(|(id, row)| (id, file_row(&row, self.asked_ms)))
+                        .collect(),
+                    _ => unread(file_ids),
+                },
+                None => unread(file_ids),
+            };
+        }
+        if let Some(arrivals) = self.arrivals.upgrade() {
+            self.diagnostics.arrivals = arrival_ids
+                .into_iter()
+                .map(|id| {
+                    let arrived = arrivals.of(&self.chan, &id);
+                    (id, arrived)
+                })
+                .collect();
+        }
+    }
+
     /// [`ShadowTask::evaluate`] given at most `wait`: what [`Sink::try_serve`] awaits before
-    /// answering from the cache. On timeout the read is still running and its handle is kept,
+    /// answering from the cache. On timeout the read is still running and its channel is kept,
     /// so the evaluation is still counted off the path exactly as a shadow's is — a slower
     /// evaluation is evidence about the cache, and dropping it from the counts would hide
     /// precisely that.
@@ -1866,9 +2042,14 @@ impl ShadowTask {
         }
     }
 
-    /// Decide, compare and count, in a detached task.
-    fn settle(self, upstream: Option<(Upstream, Option<u64>)>) {
+    /// Snapshot what a line about `upstream` may name, then decide, compare and count in a
+    /// detached task. The snapshot is the one part that can't wait for that task: the caller
+    /// offers the cache what it read as soon as this returns.
+    fn settle(mut self, upstream: Option<(Upstream, Option<u64>)>) {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            if let Some(upstream) = &upstream {
+                self.snapshot_at_comparison(upstream);
+            }
             drop(runtime.spawn(self.count(upstream)));
         } else {
             // No runtime to count it on; a request always has one.
@@ -1879,96 +2060,62 @@ impl ShadowTask {
 
     async fn count(mut self, upstream: Option<(Upstream, Option<u64>)>) {
         self.evaluate().await;
-        let Self {
-            ask,
-            chan,
-            scope,
-            reason,
-            served,
-            arrivals,
-            feed,
-            live_fed,
-            fed_since_ms,
-            asked_ms,
-            answered,
-            evaluated,
-            progress,
-            cache,
-            ..
-        } = self;
-        let consumer = ask.consumer();
-        if let Some((answered, took)) = answered {
-            progress.tallies.timed(consumer, answered, took);
+        let consumer = self.ask.consumer();
+        if let Some((answered, took)) = self.answered {
+            self.progress.tallies.timed(consumer, answered, took);
         }
-        if let Some(Evaluated {
-            read,
-            barrier,
-            dropped_ms,
-            applied_after,
-            read_took,
-        }) = evaluated
-        {
-            let (decision, view) = match read {
-                Read::Served(view) => {
-                    let past = upstream
-                        .as_ref()
-                        .and_then(|(_, enqueued)| *enqueued)
-                        .is_some_and(|enqueued| applied_after > enqueued);
-                    if past || shadow::late(&view, asked_ms) {
-                        (Decision::Late, None)
-                    } else {
-                        let facts = shadow::Facts {
-                            asked_ms,
-                            live_fed,
-                            fed_since_ms,
-                            dropped_ms,
-                            barrier,
-                            feed,
-                        };
-                        (shadow::decide(&ask, &view, &facts), Some(view))
-                    }
-                }
-                Read::Off => (Decision::Miss(Miss::Off), None),
-                Read::Blocked | Read::Moved | Read::Failed(_) => {
-                    (Decision::Miss(Miss::Blocked), None)
-                }
+        if let Some(evaluated) = self.evaluated.take() {
+            let read_took = evaluated.read_took;
+            // Judged at the comparison when the evaluation had read by then, which is also
+            // when its diagnostic snapshot was taken; judged here otherwise.
+            let judged = match self.judged.take() {
+                Some(judged) => judged,
+                None => self.judge(&evaluated, upstream.as_ref()),
             };
-            progress.tallies.decided(consumer, decision);
+            let decision = judged.decision;
+            let view = match evaluated.read {
+                Read::Served(view) if decision != Decision::Late => Some(view),
+                _ => None,
+            };
+            self.progress.tallies.decided(consumer, decision);
             if let (Decision::Miss(Miss::Gap), Some(view)) = (decision, &view) {
-                if let Some(causes) = shadow::gap_causes(&ask, view) {
-                    progress.tallies.gapped(consumer, &causes);
+                if let Some(causes) = shadow::gap_causes(&self.ask, view) {
+                    self.progress.tallies.gapped(consumer, &causes);
                 }
             }
             // Timed only beside an upstream answer, as the reads it is set against are.
-            if decision == Decision::Serve && !served && upstream.is_some() {
-                progress
+            if decision == Decision::Serve && !self.served && upstream.is_some() {
+                self.progress
                     .tallies
                     .timed(consumer, shadow::Answered::Would, read_took);
             }
-            if let (Decision::Serve, Some(view), Some((upstream, _))) = (decision, &view, &upstream)
-            {
-                if let Some((comparison, detail)) =
-                    shadow::compare_detail(&ask, view, upstream, asked_ms)
-                {
-                    progress.tallies.compared(consumer, &comparison);
-                    if comparison != shadow::Comparison::default() {
+            if let (Some(view), Some((comparison, detail))) = (&view, &judged.comparison) {
+                self.progress.tallies.compared(consumer, comparison);
+                if *comparison != shadow::Comparison::default() {
+                    let allowance = match self.diagnostics.allowance {
+                        Some(allowance) => allowance,
+                        None => {
+                            lock(&self.progress.notes).take(note_kind(comparison), Instant::now())
+                        }
+                    };
+                    if let Some(held_back) = allowance {
                         let context = NoteContext {
                             consumer,
-                            chan: &chan,
-                            scope: scope.as_ref().or(view.home.as_ref()),
-                            reason,
-                            served,
-                            asked_ms,
-                            live_fed,
+                            chan: &self.chan,
+                            scope: self.scope.as_ref().or(view.home.as_ref()),
+                            reason: self.reason,
+                            served: self.served,
+                            asked_ms: self.asked_ms,
+                            live_fed: self.live_fed,
                             view,
                         };
-                        note(&progress, &context, &comparison, &detail, &arrivals, &cache).await;
+                        note(&context, comparison, detail, &self.diagnostics, held_back);
                     }
                 }
             }
         }
-        progress.counted.fetch_add(1, Ordering::SeqCst);
-        progress.changed.notify_waiters();
+        self.progress.counted.fetch_add(1, Ordering::SeqCst);
+        self.progress.changed.notify_waiters();
     }
 }
 
@@ -2021,41 +2168,80 @@ fn claim_at(view: &View, at: i64, asked_ms: i64) -> String {
         )
 }
 
-/// What the file holds of a message the answer lacked, read after the comparison: held (when last
-/// seen, and in which scopes), tombstoned, absent, or not read.
-fn file_row(cache: &MessageCache, chan: &ChanKey, id: &MessageId, asked_ms: i64) -> String {
-    match cache.message(chan, id).served() {
-        Some(Some(row)) => {
-            let scopes = cache
-                .memberships(chan, id)
-                .served()
-                .unwrap_or_default()
-                .iter()
-                .map(Scope::key)
-                .collect::<Vec<_>>()
-                .join("+");
+/// Which kind of line `comparison` earns: a warning for a difference, an `info` line for
+/// messages written only past the end of the answer's claim.
+fn note_kind(comparison: &shadow::Comparison) -> NoteKind {
+    if comparison.agreed() {
+        NoteKind::Past
+    } else {
+        NoteKind::Differs
+    }
+}
+
+/// The ids a line about `detail` may name, as what its snapshot needs of the file and of the
+/// arrivals record. A line names at most [`NOTED_ROWS`] of each kind, so the file is asked
+/// about at most that many of each kind the answer lacked — taking three times that many of
+/// the kinds chained, as the line once did, left a stale row with nothing said of it whenever a
+/// comparison missed enough rows before it.
+fn noted_ids(detail: &shadow::Detail) -> (Vec<String>, Vec<String>) {
+    let noted = |lists: &[&[Differing]]| {
+        let mut ids: Vec<String> = Vec::new();
+        for id in lists
+            .iter()
+            .flat_map(|list| list.iter().take(NOTED_ROWS))
+            .map(|row| &row.id)
+        {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    };
+    (
+        noted(&[&detail.missing, &detail.stale, &detail.newer]),
+        noted(&[
+            &detail.missing,
+            &detail.stale,
+            &detail.newer,
+            &detail.extra,
+            &detail.differs,
+        ]),
+    )
+}
+
+/// Every id of `ids` as not read: what a snapshot says when the file couldn't answer it,
+/// rather than saying nothing at all.
+fn unread(ids: Vec<String>) -> HashMap<String, String> {
+    ids.into_iter()
+        .map(|id| (id, "unread".to_owned()))
+        .collect()
+}
+
+/// What the file held of a message the answer lacked, as its snapshot found it: held (when
+/// last seen, and in which scopes), tombstoned, absent, or not read.
+fn file_row(row: &super::reader::FileRow, asked_ms: i64) -> String {
+    match row {
+        super::reader::FileRow::Held {
+            observed_ms,
+            scopes,
+            ..
+        } => {
+            let scopes = scopes.iter().map(Scope::key).collect::<Vec<_>>().join("+");
             format!(
                 "held(observed={},scopes={scopes})",
-                since_ask(Some(row.observed_ms), asked_ms)
+                since_ask(Some(*observed_ms), asked_ms)
             )
         }
-        Some(None) => match cache.tombstoned(chan, id).served() {
-            Some(true) => "tombstoned".to_owned(),
-            Some(false) => "absent".to_owned(),
-            None => "unread".to_owned(),
-        },
-        None => "unread".to_owned(),
+        super::reader::FileRow::Tombstoned => "tombstoned".to_owned(),
+        super::reader::FileRow::Absent => "absent".to_owned(),
+        super::reader::FileRow::Unread => "unread".to_owned(),
     }
 }
 
 /// One message of a diagnostic line: its id, its times as offsets from the ask, where the read
-/// scope's coverage puts it, how it reached the cache, and what the file holds of it.
-fn describe(
-    row: &Differing,
-    context: &NoteContext<'_>,
-    arrivals: Option<&Arrivals>,
-    files: &HashMap<String, String>,
-) -> String {
+/// scope's coverage puts it, how it had reached the cache by the comparison, and what the
+/// file held of it then.
+fn describe(row: &Differing, context: &NoteContext<'_>, snapshot: &DiagnosticSnapshot) -> String {
     let asked = context.asked_ms;
     let mut out = format!("{} created={}", row.id, since_ask(row.created_ms, asked));
     if let Some(created) = row.created_ms {
@@ -2072,8 +2258,8 @@ fn describe(
             if held.partial { " partial" } else { "" }
         ));
     }
-    match arrivals.and_then(|arrivals| arrivals.of(context.chan, &row.id)) {
-        Some(arrived) => {
+    match snapshot.arrivals.get(&row.id) {
+        Some(Some(arrived)) => {
             let one = |at: super::arrivals::Arrival| {
                 format!(
                     "{}/{}@{}",
@@ -2087,9 +2273,13 @@ fn describe(
                 out.push_str(&format!(",latest={}", one(arrived.latest)));
             }
         }
-        None => out.push_str(" arrived=never"),
+        Some(None) => out.push_str(" arrived=never"),
+        // The evaluation hadn't read at the comparison, so its snapshot knew only what
+        // upstream listed; this row wasn't among it, and how it reached the cache by then
+        // isn't something the line can still say.
+        None => out.push_str(" arrived=unread"),
     }
-    if let Some(file) = files.get(&row.id) {
+    if let Some(file) = snapshot.files.get(&row.id) {
         out.push_str(&format!(" file={file}"));
     }
     out
@@ -2099,13 +2289,12 @@ fn describe(
 fn describe_all(
     rows: &[Differing],
     context: &NoteContext<'_>,
-    arrivals: Option<&Arrivals>,
-    files: &HashMap<String, String>,
+    snapshot: &DiagnosticSnapshot,
 ) -> String {
     let mut parts: Vec<String> = rows
         .iter()
         .take(NOTED_ROWS)
-        .map(|row| describe(row, context, arrivals, files))
+        .map(|row| describe(row, context, snapshot))
         .collect();
     if rows.len() > NOTED_ROWS {
         parts.push(format!("+{} more", rows.len() - NOTED_ROWS));
@@ -2116,54 +2305,21 @@ fn describe_all(
 /// Write one line about a comparison that found anything: a `warn` for a difference, an `info`
 /// for messages written only past the end of the answer's claim ([`shadow::claim_end`]). Content-free: ids, times,
 /// counts and words this server chooses, never a word of text. At most [`NOTES_PER_HOUR`] of
-/// each, the rest counted and said by the next. `#497 cache-shadow-missing-row`.
-async fn note(
-    progress: &ShadowProgress,
+/// each, the rest counted and said by `held_back`. What it names beside the counts comes from
+/// `snapshot`, taken at the comparison; nothing here reads the file or the arrivals record,
+/// because by now the request's own fill may have landed in both. `#497
+/// cache-shadow-missing-row`.
+fn note(
     context: &NoteContext<'_>,
     comparison: &shadow::Comparison,
     detail: &shadow::Detail,
-    arrivals: &Weak<Arrivals>,
-    cache: &Weak<MessageCache>,
+    snapshot: &DiagnosticSnapshot,
+    held_back: u64,
 ) {
-    let kind = if comparison.agreed() {
-        NoteKind::Past
-    } else {
-        NoteKind::Differs
-    };
-    let Some(held_back) = lock(&progress.notes).take(kind, Instant::now()) else {
-        return;
-    };
-    // What the file holds of what the answer lacked, read now: a later write (the request's own,
-    // even) may show in it, and its times say so.
-    let lacked: Vec<MessageId> = detail
-        .missing
-        .iter()
-        .chain(&detail.stale)
-        .chain(&detail.newer)
-        .take(3 * NOTED_ROWS)
-        .map(|row| MessageId(row.id.clone()))
-        .collect();
-    let files = match cache.upgrade() {
-        Some(cache) if !lacked.is_empty() => {
-            let chan = context.chan.clone();
-            let asked_ms = context.asked_ms;
-            tokio::task::spawn_blocking(move || {
-                lacked
-                    .iter()
-                    .map(|id| (id.0.clone(), file_row(&cache, &chan, id, asked_ms)))
-                    .collect::<HashMap<_, _>>()
-            })
-            .await
-            .unwrap_or_default()
-        }
-        _ => HashMap::new(),
-    };
-    let arrivals = arrivals.upgrade();
-    let arrivals = arrivals.as_deref();
     let asked = context.asked_ms;
     let view = context.view;
     let head = view.head;
-    let rows = |list: &[Differing]| describe_all(list, context, arrivals, &files);
+    let rows = |list: &[Differing]| describe_all(list, context, snapshot);
     macro_rules! line {
         ($level:ident, $message:literal) => {
             tracing::$level!(
@@ -2204,7 +2360,7 @@ async fn note(
             )
         };
     }
-    match kind {
+    match note_kind(comparison) {
         NoteKind::Differs => line!(
             warn,
             "the message cache's would-be answer differed from its provider's; times are \
@@ -2849,7 +3005,10 @@ impl Sink {
         } else {
             let reading = Arc::clone(progress);
             let reads = weak.clone();
-            let task = runtime.spawn_blocking(move || {
+            // A channel rather than the task's handle, so the comparison can take the
+            // evaluation without waiting when it has already read.
+            let (landed, landing) = tokio::sync::oneshot::channel();
+            drop(runtime.spawn_blocking(move || {
                 let barrier = barrier(&reads, target, shadow::BARRIER);
                 let evaluated = reads.upgrade().map_or_else(Evaluated::off, |cache| {
                     let dropped_ms = cache.last_drop_ms(&chan);
@@ -2865,9 +3024,9 @@ impl Sink {
                 });
                 reading.read.fetch_add(1, Ordering::SeqCst);
                 reading.changed.notify_waiters();
-                evaluated
-            });
-            (None, Some(task))
+                let _ = landed.send(evaluated);
+            }));
+            (None, Some(landing))
         };
         drop(cache);
         Some(Shadowed {
@@ -2886,6 +3045,8 @@ impl Sink {
                 answered: None,
                 reading: evaluated_task,
                 evaluated: evaluated_now,
+                judged: None,
+                diagnostics: DiagnosticSnapshot::default(),
                 progress: Arc::clone(progress),
                 cache: weak,
             })),
@@ -6504,15 +6665,16 @@ mod tests {
     }
 
     /// `#384 cache-serve`: a serve that stops waiting for its evaluation does not lose the
-    /// count. The evaluation's handle survives the timeout, and counting still decides it
+    /// count. The evaluation's channel survives the timeout, and counting still decides it
     /// off the path, asked and missed included.
     #[tokio::test]
     async fn an_evaluation_a_serve_stopped_waiting_for_is_still_counted() {
         let progress = Arc::new(ShadowProgress::default());
-        let reading = tokio::task::spawn_blocking(|| {
+        let (landed, reading) = tokio::sync::oneshot::channel();
+        drop(tokio::task::spawn_blocking(move || {
             std::thread::sleep(Duration::from_millis(200));
-            Evaluated::off()
-        });
+            let _ = landed.send(Evaluated::off());
+        }));
         let mut task = ShadowTask {
             ask: Ask::Window {
                 consumer: shadow::Consumer::Messages,
@@ -6531,6 +6693,8 @@ mod tests {
             answered: None,
             reading: Some(reading),
             evaluated: None,
+            judged: None,
+            diagnostics: DiagnosticSnapshot::default(),
             progress: Arc::clone(&progress),
             cache: Weak::new(),
         };
@@ -6557,5 +6721,200 @@ mod tests {
             (1, 1),
             "decided and missed, not dropped from the counts: {messages:?}"
         );
+    }
+
+    /// A channel whose newest window the cache would serve five seconds on: twelve
+    /// messages a minute apart, filled an hour after the first.
+    async fn servable_window(
+        tag: &str,
+    ) -> (
+        crate::testing::TempDir,
+        crate::state::AppState,
+        Arc<MessageCache>,
+        ChannelId,
+        Vec<Message>,
+        Arc<crate::testing::ManualClock>,
+    ) {
+        let dir = crate::testing::TempDir::new(tag);
+        let (state, _fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), Arc::clone(&clock)).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let messages: Vec<Message> = (0..12)
+            .map(|n| big_message(&channel, n * 60, "held"))
+            .collect();
+        state
+            .message_cache
+            .begin_foreground(Caller::Write, &channel)
+            .expect("fill")
+            .offer_timeline(
+                &TimelineRequest::default(),
+                TimelineRead::Newest,
+                &TimelinePage {
+                    messages: messages.clone(),
+                    has_more: false,
+                    ..TimelinePage::default()
+                },
+            );
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        (dir, state, cache, channel, messages, clock)
+    }
+
+    /// Upstream's newest five when a row written before the read the answer rests on was
+    /// listed late, and that row.
+    fn listed_late(channel: &ChannelId, messages: &[Message]) -> (Message, Vec<Message>) {
+        let late = big_message(channel, 10 * 60 + 30, "listed late");
+        let upstream = vec![
+            messages[8].clone(),
+            messages[9].clone(),
+            messages[10].clone(),
+            late.clone(),
+            messages[11].clone(),
+        ];
+        (late, upstream)
+    }
+
+    /// `#497 cache-shadow-missing-row`: the warning describes the file as the comparison
+    /// found it, before the request offers what upstream read. The fill here lands in full
+    /// before the detached count can run (this test's runtime has one thread, and nothing
+    /// awaits between the comparison and the writer catching up), so a line that read the
+    /// file then would call the missing row held, and name this request's own offer as how
+    /// it had reached the cache.
+    #[tokio::test]
+    async fn a_missing_row_warning_snapshots_the_file_before_the_requests_own_fill() {
+        let (_dir, state, cache, channel, messages, clock) =
+            servable_window("sink-shadow-snapshot").await;
+        clock.advance(5_000);
+        let shadow = state
+            .message_cache
+            .shadow(
+                &channel,
+                Ask::Window {
+                    consumer: shadow::Consumer::Messages,
+                    limit: 5,
+                },
+                || false,
+            )
+            .expect("an evaluation");
+        let fill = state
+            .message_cache
+            .begin_foreground(Caller::Write, &channel)
+            .expect("the request's fill");
+        let (late, upstream) = listed_late(&channel, &messages);
+        let capture = crate::testing::LogCapture::info_only();
+        shadow.compare(Upstream::of(&upstream, true));
+        fill.offer_timeline(
+            &TimelineRequest::default(),
+            TimelineRead::Newest,
+            &TimelinePage {
+                messages: upstream,
+                has_more: true,
+                ..TimelinePage::default()
+            },
+        );
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        // The fill really landed: only the snapshot can still say the row was absent.
+        let chan = ChanKey::new(crate::config::LEGACY_DISCORD_PROVIDER_KEY, channel.as_str());
+        assert!(
+            cache.message(&chan, &late.id).served().flatten().is_some(),
+            "the request's own fill held the missing row before the count ran"
+        );
+
+        assert!(state.message_cache.shadow_settled(WAIT).await);
+        let log = capture.text();
+        let line = log
+            .lines()
+            .find(|line| line.contains("differed from its provider's"))
+            .unwrap_or_else(|| panic!("no warning:\n{log}"));
+        assert!(line.contains(&format!("missing={} ", late.id)), "{line}");
+        assert!(line.contains("arrived=never"), "{line}");
+        assert!(line.contains("file=absent"), "{line}");
+        assert!(!log.contains("listed late"), "no text is logged:\n{log}");
+    }
+
+    /// The same warning when the evaluation hadn't read yet at the comparison. Nothing may
+    /// wait for it, and it can't yet say which rows a line would name, so the snapshot
+    /// covers what upstream listed; the row the answer turns out to lack is among them, and
+    /// the fill that lands before the evaluation is handed over can't rewrite it either.
+    #[tokio::test]
+    async fn a_warning_whose_evaluation_was_still_reading_snapshots_what_upstream_listed() {
+        let (_dir, state, cache, channel, messages, clock) =
+            servable_window("sink-shadow-snapshot-late").await;
+        clock.advance(5_000);
+        let asked_ms = cache.now_ms();
+        let chan = ChanKey::new(crate::config::LEGACY_DISCORD_PROVIDER_KEY, channel.as_str());
+        let ask = Ask::Window {
+            consumer: shadow::Consumer::Messages,
+            limit: 5,
+        };
+        let query = shadow::query(&ask, Shape::DiscordNative, false).expect("a query");
+        let view = cache.shadow_view(&chan, &query);
+        let applied_after = cache.applied_seq();
+        let progress = Arc::new(ShadowProgress::default());
+        let (landed, reading) = tokio::sync::oneshot::channel();
+        let task = ShadowTask {
+            ask,
+            chan: chan.clone(),
+            scope: Some(Scope::Main),
+            reason: crate::read_reason::ReadReason::Untagged,
+            served: false,
+            arrivals: Arc::downgrade(&state.message_cache.state.arrivals),
+            feed: shadow::Feed::AdditionsOnly,
+            live_fed: false,
+            fed_since_ms: None,
+            asked_ms,
+            began: Instant::now(),
+            answered: None,
+            reading: Some(reading),
+            evaluated: None,
+            judged: None,
+            diagnostics: DiagnosticSnapshot::default(),
+            progress: Arc::clone(&progress),
+            cache: Arc::downgrade(&cache),
+        };
+        let fill = state
+            .message_cache
+            .begin_foreground(Caller::Write, &channel)
+            .expect("the request's fill");
+        let (late, upstream) = listed_late(&channel, &messages);
+        let capture = crate::testing::LogCapture::info_only();
+        task.settle(Some((Upstream::of(&upstream, true), Some(applied_after))));
+        fill.offer_timeline(
+            &TimelineRequest::default(),
+            TimelineRead::Newest,
+            &TimelinePage {
+                messages: upstream,
+                has_more: true,
+                ..TimelinePage::default()
+            },
+        );
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        assert!(
+            cache.message(&chan, &late.id).served().flatten().is_some(),
+            "the request's own fill held the missing row before the evaluation landed"
+        );
+        landed
+            .send(Evaluated {
+                read: view,
+                barrier: true,
+                dropped_ms: None,
+                applied_after,
+                read_took: Duration::ZERO,
+            })
+            .expect("the count is waiting for the evaluation");
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while progress.counted.load(Ordering::SeqCst) == 0 {
+            assert!(tokio::time::Instant::now() < deadline, "counted in time");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let log = capture.text();
+        let line = log
+            .lines()
+            .find(|line| line.contains("differed from its provider's"))
+            .unwrap_or_else(|| panic!("no warning:\n{log}"));
+        assert!(line.contains(&format!("missing={} ", late.id)), "{line}");
+        assert!(line.contains("arrived=never"), "{line}");
+        assert!(line.contains("file=absent"), "{line}");
     }
 }

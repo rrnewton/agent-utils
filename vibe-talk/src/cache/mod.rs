@@ -2668,6 +2668,35 @@ impl MessageCache {
         })
     }
 
+    /// What the file holds of each of `ids`, in one read transaction, for the shadow's
+    /// diagnostic line ([`reader::file_snapshot`]). A row whose home or any listing scope is
+    /// blocked says nothing, as [`MessageCache::message`] and [`MessageCache::memberships`]
+    /// refuse it. `#497 cache-shadow-missing-row`.
+    pub(crate) fn file_snapshot(
+        &self,
+        chan: &ChanKey,
+        ids: &[String],
+    ) -> Read<Vec<reader::FileRow>> {
+        let read = self.read(Some(chan), |connection| {
+            reader::file_snapshot(connection, chan, ids)
+        });
+        read.map(|rows| {
+            rows.into_iter()
+                .map(|row| match &row {
+                    reader::FileRow::Held { home, scopes, .. }
+                        if self.scope_blocked(chan, home)
+                            || scopes
+                                .iter()
+                                .any(|scope| self.scope_blocked(chan, &scope.key())) =>
+                    {
+                        reader::FileRow::Unread
+                    }
+                    _ => row,
+                })
+                .collect()
+        })
+    }
+
     /// The coverage intervals of one scope, oldest first.
     #[must_use]
     pub fn coverage(&self, chan: &ChanKey, scope: &Scope) -> Read<Vec<coverage::Interval>> {
