@@ -6411,11 +6411,7 @@ pub async fn catchup_update(
         window: window.clone(),
         covered_ids: merged_covered,
         cited_ids: merged_cited,
-        cited_addresses: Some({
-            let mut held: Vec<_> = trusted.iter().cloned().collect();
-            held.sort();
-            held
-        }),
+        cited_addresses: merged_cited_addresses(summary.cited_addresses.as_ref(), &trusted),
         fresh_ids,
         markable_ids: merged_markable,
         footer_links: merged_links,
@@ -13274,7 +13270,7 @@ mod add_check_wait_tests {
 
 #[cfg(test)]
 mod transcript_exclusion_tests {
-    use super::exclude_transcripts;
+    use super::{exclude_transcripts, merged_cited_addresses, search_reached};
     use crate::threads::{TimelinePage, TimelineView};
 
     fn classed(content: &str) -> crate::model::Message {
