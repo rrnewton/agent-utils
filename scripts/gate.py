@@ -640,12 +640,17 @@ def _gate_tmp_root() -> Path | None:
     if inherited is not None:
         _GATE_TMP_ROOT = inherited
         return inherited
-    base: Path = module.base_dir()
-    module.sweep_stale(base)
+    base: Path | None = None
     try:
+        # Naming the base and sweeping it can fail the same way making
+        # the root can -- a configured user with no home is an OSError
+        # here -- and a gate shouldn't fall over its scratch location.
+        base = module.base_dir()
+        module.sweep_stale(base)
         root: Path = module.make_root(base)
     except OSError as error:
-        print(f"gate: warning: no private temp root under {base} ({error}); children use the "
+        where = f" under {base}" if base is not None else ""
+        print(f"gate: warning: no private temp root{where} ({error}); children use the "
               "inherited TMPDIR", file=sys.stderr)
         return None
     _GATE_TMP_ROOT, _GATE_TMP_ROOT_OWNED = root, True
