@@ -909,6 +909,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   let navCentreOwed = false;
   /** The section the read came from, so stale focus isn't a deliberate place. */
   let navCentreFrom: number | null = null;
+  /** Focus a press left behind, carried until the reader moves it. */
+  let navStaleFocus: number | null = null;
   /** A render held back while a pointer stands in the top row. */
   let navRenderDeferred = false;
   /** A row drag in flight (`#2266` step D), and the click it must not become. */
@@ -949,6 +951,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
 
   function onNavPointerDown(event: PointerEvent): void {
     if (!event || (event.button !== undefined && event.button !== 0)) return;
+    // A second finger doesn't take the drag over: its release would
+    // otherwise flush a held render under the first.
+    if (navDrag !== null) return;
     const row = navRowOf(event.target);
     if (row === null || typeof row.scrollLeft !== "number") return;
     navDrag = { row, x: event.clientX, left: row.scrollLeft, moved: false };
@@ -1022,6 +1027,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     const next = buttons[at + (event.key === "ArrowRight" ? 1 : -1)] as HTMLElement | undefined;
     if (next === undefined || typeof next.focus !== "function") return;
     if (typeof event.preventDefault === "function") event.preventDefault();
+    // Walking the row is a deliberate place, wherever it lands.
+    navStaleFocus = null;
+    navCentreFrom = null;
     next.focus();
     const row = navRowOf(next);
     if (row !== null) {
@@ -1186,10 +1194,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * centred as the row allows. A reader who has walked focus somewhere
    * else in the row keeps their place instead: their deliberate
    * position outranks the read's, so this says it's done without
-   * moving anything. Focus on the section the read came from isn't
-   * deliberate, though — it's what's left of an ordinary press, and
-   * treating it as a place would switch centring off for the rest of
-   * the read.
+   * moving anything. Focus a press left behind isn't deliberate,
+   * though, and it stays leftovers however many sections the read
+   * crosses after it: remembering only the last move would let the
+   * same untouched focus switch centring off one boundary later. The
+   * arrow keys clear that memory, since walking the row is a place
+   * the reader chose wherever it lands.
    */
   function centreCurrentSection(nav: HTMLElement, built: ScrubberNavModel): boolean {
     const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
@@ -1199,8 +1209,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         && typeof line.contains === "function" && line.contains(document.activeElement)) {
       const active = document.activeElement as HTMLElement;
       const named = typeof active.getAttribute === "function" ? active.getAttribute("data-section") : null;
-      if (named !== null && Number(named) !== built.currentSection
-          && Number(named) !== navCentreFrom) return true;
+      if (named !== null) {
+        const focused = Number(named);
+        if (focused === built.currentSection || focused === navCentreFrom
+            || focused === navStaleFocus) navStaleFocus = focused;
+        else return true;
+      }
     }
     const at = Math.max(0, built.sections.findIndex((cell) => cell.current));
     const cell = line.querySelectorAll(".doc-nav-section")[at] as HTMLElement | undefined;
@@ -1324,6 +1338,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       navCurrentSection = null;
       navCentreOwed = false;
       navCentreFrom = null;
+      navStaleFocus = null;
       navRenderDeferred = false;
     };
     if (!readingActive || navBlocks === null || navModel === null) {
