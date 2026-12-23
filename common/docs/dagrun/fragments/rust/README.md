@@ -12,7 +12,7 @@ application:
 
 ```toml
 [dependencies]
-dagrun = "0.30"
+dagrun = "0.31"
 ```
 
 ## Rust API

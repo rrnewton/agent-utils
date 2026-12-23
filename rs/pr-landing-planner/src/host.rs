@@ -1452,6 +1452,60 @@ mod tests {
         assert_eq!(gh.get_envs().count(), 0);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_bare_program_never_resolves_through_an_empty_path_entry() {
+        // Through the spawn, with a planted ./git in the clone the
+        // child runs in: asserting the resolver's return string alone
+        // wouldn't catch a spawn that handed the bare name back to
+        // PATH, where an empty entry means that planted file.
+        use super::GitHubHost;
+        let dir = fake_dir("path");
+        let (tools, clone) = (dir.join("tools"), dir.join("clone"));
+        let (record, stray) = (dir.join("record"), dir.join("stray"));
+        recording_fake(
+            &tools.join("git"),
+            &record,
+            "tools-git",
+            "printf 'tools-git\n'\n",
+        );
+        recording_fake(
+            &clone.join("git"),
+            &stray,
+            "planted-git",
+            "printf 'planted-git\n'\n",
+        );
+        let mut host = GitHubHost::new(clone.clone(), "origin".into(), vec![], "gh".into());
+        for path in ["", ":", "::"] {
+            host.path_env = Some(path.into());
+            let why = host
+                .run_git(&["git".into(), "rev-parse".into(), "HEAD".into()], &[0])
+                .unwrap_err();
+            assert!(why.contains("nonempty PATH"), "{path:?}: {why}");
+            assert!(!stray.exists(), "{path:?} ran the planted ./git");
+        }
+        host.path_env = Some(format!(":{}", tools.display()).into());
+        let out = host
+            .run_git(&["git".into(), "rev-parse".into(), "HEAD".into()], &[0])
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "tools-git");
+        assert_eq!(
+            std::fs::read_to_string(&record).unwrap().trim(),
+            format!(
+                "tools-git|{}|rev-parse HEAD",
+                std::fs::canonicalize(&clone).unwrap().display()
+            )
+        );
+        assert!(!stray.exists(), "the planted ./git ran");
+        // A slash name stands as spelled, so ./git named outright is
+        // the caller's own explicit choice and runs the clone's file.
+        host.path_env = Some("".into());
+        let out = host.run_git(&["./git".into()], &[0]).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "planted-git");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(unix))]
     #[test]
     fn a_bare_program_never_resolves_through_an_empty_path_entry() {
         let dir = std::env::temp_dir().join(format!("planner-path-{}", std::process::id()));
@@ -1459,11 +1513,6 @@ mod tests {
         std::fs::create_dir_all(dir.join("tools")).unwrap();
         let git = dir.join("tools/git");
         std::fs::write(&git, "").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
         for path in ["", ":", "::"] {
             let why =
                 super::program_in_path(std::ffi::OsStr::new("git"), std::ffi::OsStr::new(path))
@@ -1502,19 +1551,18 @@ mod tests {
     }
 
     /// A shell fake appending `label|cwd|argv` to *record*, then *body*.
+    /// A child writes it, as in the other packages: the host spawns
+    /// these itself, so an in-process write is the "Text file busy"
+    /// race `test_fakes` describes.
     #[cfg(unix)]
     fn recording_fake(path: &std::path::Path, record: &std::path::Path, label: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(
+        crate::test_fakes::write_executable(
             path,
-            format!(
+            &format!(
                 "#!/bin/sh\nprintf '{label}|%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\n{body}",
                 record.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     }
 
     #[cfg(unix)]

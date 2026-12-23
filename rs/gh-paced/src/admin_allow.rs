@@ -163,7 +163,12 @@ pub fn default_path(home: &str) -> PathBuf {
 /// while `hooks/1.json` doesn't match `hooks/1`, because the id is
 /// data and an allowlist shouldn't guess at data.
 pub fn normalize_for_match(raw: &str) -> String {
-    let mut segments = canonical_endpoint_segments(raw);
+    normalize_segments_for_match(&canonical_endpoint_segments(raw))
+}
+
+/// [`normalize_for_match`] over segments a caller already read.
+fn normalize_segments_for_match(read: &[String]) -> String {
+    let mut segments = read.to_vec();
     let fold = |segments: &mut [String], at: usize| {
         if let Some(segment) = segments.get_mut(at) {
             *segment = segment.to_ascii_lowercase();
@@ -376,10 +381,12 @@ fn read_small_text(path: &str) -> Option<String> {
 
 /// Every body field a `gh api` call sends, or why they cannot be known.
 pub fn extract_fields(a: &ApiArgs) -> FieldSet {
-    extract_fields_for(a, None)
+    body_fields(a)
 }
 
-/// [`extract_fields`] for one endpoint reading, its parameters included.
+/// The body half of [`extract_fields_for`], which a whole line shares.
+///
+/// [`extract_fields_for`] adds one endpoint reading's parameters to it.
 ///
 /// Gh moves fields into the URL for a read and beside `--input`, so a
 /// parameter is a field in another spelling. Reading only the body
@@ -391,7 +398,7 @@ pub fn extract_fields(a: &ApiArgs) -> FieldSet {
 /// alternatives for the one call gh makes and one endpoint's
 /// parameters shouldn't widen or sink another's; GraphQL documents
 /// pool deliberately, since a body can't be assigned to a reading.
-pub fn extract_fields_for(a: &ApiArgs, endpoint: Option<&str>) -> FieldSet {
+pub(crate) fn body_fields(a: &ApiArgs) -> FieldSet {
     let mut fields: Vec<String> = Vec::new();
     for pair in a.raw_fields.iter().chain(a.typed_fields.iter()) {
         let key = field_key(pair);
@@ -425,18 +432,49 @@ pub fn extract_fields_for(a: &ApiArgs, endpoint: Option<&str>) -> FieldSet {
             fields.push(key);
         }
     }
-    if let Some(endpoint) = endpoint {
-        for (key, _) in crate::classify::endpoint_parameters(endpoint) {
-            let key = key.split('[').next().unwrap_or("").to_string();
-            if key.is_empty() {
-                return FieldSet::Unknown("a query parameter has an empty key".to_string());
-            }
-            fields.push(key);
+    FieldSet::Known(fields)
+}
+
+/// [`extract_fields_for`]'s endpoint half, over parameters the
+/// classifier already read and body fields it read once for the
+/// whole line. Extracting both again for every endpoint meant a
+/// line naming many endpoints beside a megabyte of `--input` read
+/// and parsed that file once per endpoint, including the endpoints
+/// nobody had yet asked whether they were admin ones.
+pub(crate) fn fields_with_parameters(
+    body: &FieldSet,
+    parameters: Option<&crate::classify::DecodedParameters>,
+) -> FieldSet {
+    let FieldSet::Known(body) = body else {
+        return body.clone();
+    };
+    let Some(parameters) = parameters else {
+        return FieldSet::Unknown(
+            "the endpoint's escapes nest too deeply to read its parameters".to_string(),
+        );
+    };
+    let mut fields = body.clone();
+    for key in parameters.field_names() {
+        let key = key.split('[').next().unwrap_or("").to_string();
+        if key.is_empty() {
+            return FieldSet::Unknown("a query parameter has an empty key".to_string());
         }
+        fields.push(key);
     }
     FieldSet::Known(fields)
 }
 
+/// [`extract_fields`] for one endpoint reading, its parameters included.
+pub fn extract_fields_for(a: &ApiArgs, endpoint: Option<&str>) -> FieldSet {
+    let body = body_fields(a);
+    match endpoint {
+        Some(endpoint) => fields_with_parameters(
+            &body,
+            crate::classify::decoded_endpoint_parameters(endpoint).as_ref(),
+        ),
+        None => body,
+    }
+}
 /// Whether the allowlist admits `method` on `endpoint` with body `fields`.
 /// On success the admitted call; on failure a refusal detail naming why not.
 pub fn check(
@@ -444,6 +482,25 @@ pub fn check(
     load_error: Option<&str>,
     method: &str,
     endpoint: &str,
+    fields: &FieldSet,
+) -> Result<AdminAllow, String> {
+    check_segments(
+        entries,
+        load_error,
+        method,
+        &canonical_endpoint_segments(endpoint),
+        fields,
+    )
+}
+
+/// [`check`] over segments the classifier already read, so an admin
+/// endpoint isn't canonicalised again for the match and then again
+/// for the display, once per method standing on the line.
+pub(crate) fn check_segments(
+    entries: &[AllowEntry],
+    load_error: Option<&str>,
+    method: &str,
+    segments: &[String],
     fields: &FieldSet,
 ) -> Result<AdminAllow, String> {
     if let Some(e) = load_error {
@@ -457,8 +514,8 @@ pub fn check(
         }
         _ => "<method>".to_string(),
     };
-    let normalized = normalize_for_match(endpoint);
-    let display = normalize_display(endpoint);
+    let normalized = normalize_segments_for_match(segments);
+    let display = strip_credentials(&segments.join("/"));
     let matched: Vec<&AllowEntry> = entries
         .iter()
         .filter(|e| e.matches(&method_up, &normalized))
@@ -991,5 +1048,184 @@ mod tests {
             &fields,
         )
         .is_ok());
+    }
+
+    /// A colon and a control character don't make a parameter
+    /// disappear, and the prices beside them are exact. No
+    /// convention anyone here knows assigns with a colon, so this
+    /// is hygiene rather than a claim about GitHub; a superset that
+    /// silently dropped a parameter wasn't one, though.
+    #[test]
+    fn a_colon_or_a_control_character_still_names_a_field() {
+        let a = ApiArgs {
+            raw_fields: vec!["name=x".to_string()],
+            ..ApiArgs::default()
+        };
+        let es = entries("POST repos/o/r/hooks fields=name\n");
+        for endpoint in [
+            "repos/o/r/hooks;private:true",
+            "repos/o/r/hooks?private:true",
+            "repos/o/r/hooks/private:true",
+            "repos/o/r/hooks;private=1",
+            "repos/o/r/hooks:private%0C=true",
+            "repos/o/r/hooks;private%0B=true",
+            "repos/o/r/hooks;private%1F=true",
+            "repos/o/r/hooks;private%7F=true",
+            "repos/o/r/hooks;privateé=true",
+            "repos/o/r/hooks;é=true",
+            "repos/o/r/hooks;=x",
+            "repos/o/r/hooks;!!!=x",
+            "repos/o/r/hooks@private",
+            "repos/o/r/hooks!private",
+            "repos/o/r/hooks(private)",
+            "repos/o/r/hooks;private",
+            "repos/o/r/hooks;pri vate=true",
+            "repos/o/r/hooks;name.private=1",
+            "repos/o/r/hooks;name[private]=1",
+            // The stated prices: a label or a custom scheme in a
+            // value, and an innocent page size, name fields a
+            // restricted entry has to list.
+            "repos/o/r/hooks?name=priority:high",
+            "repos/o/r/hooks?name=custom:tenant/x",
+            "repos/o/r/hooks?per_page=30",
+        ] {
+            assert!(
+                check(
+                    &es,
+                    None,
+                    "POST",
+                    endpoint,
+                    &extract_fields_for(&a, Some(endpoint))
+                )
+                .is_err(),
+                "{endpoint:?}"
+            );
+        }
+        // A colon's ordinary jobs don't name one, so the admitted
+        // call stays admitted in every shape gh would spell it.
+        for endpoint in [
+            "repos/o/r/hooks",
+            "https://api.github.com/repos/o/r/hooks",
+            "https://api.github.com:8443/repos/o/r/hooks",
+            "https://[::1]/repos/o/r/hooks",
+            "repos/o/r/hooks?name=12:30",
+            "repos/o/r/hooks?name=2020-01-01T00:00:00Z",
+            "repos/o/r/hooks?name=16:9",
+            "repos/o/r/hooks?name=https://example.com/x",
+        ] {
+            assert!(
+                check(
+                    &es,
+                    None,
+                    "POST",
+                    endpoint,
+                    &extract_fields_for(&a, Some(endpoint))
+                )
+                .is_ok(),
+                "{endpoint:?}"
+            );
+        }
+        // An empty name makes the set unknown rather than dropping
+        // it, and an unrestricted entry still admits the call.
+        assert!(matches!(
+            extract_fields_for(&a, Some("repos/o/r/hooks;=x")),
+            FieldSet::Unknown(_)
+        ));
+        let open = entries("POST repos/o/r/hooks\n");
+        assert!(check(
+            &open,
+            None,
+            "POST",
+            "repos/o/r/hooks;=x",
+            &extract_fields_for(&a, Some("repos/o/r/hooks;=x")),
+        )
+        .is_ok());
+        // A body bracket is its top-level field, because
+        // `config[url]=…` is how gh spells a webhook; the endpoint
+        // spelling above names the piece behind the bracket too,
+        // and that difference is deliberate.
+        let body = ApiArgs {
+            raw_fields: vec!["name=x".into(), "config[url]=https://example.com".into()],
+            ..ApiArgs::default()
+        };
+        let es = entries("POST repos/o/r/hooks fields=name,config\n");
+        assert!(check(
+            &es,
+            None,
+            "POST",
+            "repos/o/r/hooks",
+            &extract_fields_for(&body, Some("repos/o/r/hooks"))
+        )
+        .is_ok());
+    }
+
+    /// What a branch name's `=` really costs, since it's the price
+    /// a person editing the example is most likely to meet.
+    #[test]
+    fn a_branch_equals_names_a_field_a_restricted_entry_must_list() {
+        let a = ApiArgs {
+            raw_fields: vec!["required_status_checks=1".to_string()],
+            ..ApiArgs::default()
+        };
+        let endpoint = "repos/o/r/branches/feat=x/protection";
+        let fields = extract_fields_for(&a, Some(endpoint));
+        assert_eq!(
+            fields.sorted_unique(),
+            Some(vec![
+                "feat".to_string(),
+                "required_status_checks".to_string()
+            ])
+        );
+        // Restricted without `feat` it refuses; naming `feat`
+        // beside the real field admits it, and so does an entry
+        // that restricts nothing. The entry has to spell the exact
+        // branch either way.
+        for (text, ok) in [
+            (
+                "PUT repos/o/r/branches/feat=x/protection fields=required_status_checks\n",
+                false,
+            ),
+            (
+                "PUT repos/o/r/branches/feat=x/protection fields=required_status_checks,feat\n",
+                true,
+            ),
+            ("PUT repos/o/r/branches/feat=x/protection\n", true),
+            ("PUT repos/o/r/branches/main/protection\n", false),
+        ] {
+            assert_eq!(
+                check(&entries(text), None, "PUT", endpoint, &fields).is_ok(),
+                ok,
+                "{text}"
+            );
+        }
+        // A valueless suffix and a colon change the path itself, so
+        // neither rides the plain branch's entry, and a colon can't
+        // even stand in an entry's path — the parser reads it as a
+        // scheme and refuses the file, which the example should say.
+        let es = entries("PUT repos/o/r/branches/main/protection\n");
+        for endpoint in [
+            "repos/o/r/branches/main;extra/protection",
+            "repos/o/r/branches/main:extra/protection",
+            "repos/o/r/branches/main/protection?per_page=1",
+        ] {
+            let fields = extract_fields_for(&a, Some(endpoint));
+            // The page size is a field on the same path, so only a
+            // restricted entry would refuse it.
+            let want = endpoint.contains("per_page");
+            assert_eq!(
+                check(&es, None, "PUT", endpoint, &fields).is_ok(),
+                want,
+                "{endpoint}"
+            );
+        }
+        assert!(
+            parse_contents("PUT repos/o/r/branches/feat:x/protection\n", "test-allow").is_err()
+        );
+        // Per endpoint, not pooled: another reading's parameters
+        // aren't in this one's field set at all.
+        assert_eq!(
+            extract_fields_for(&a, Some("repos/o/r/branches/main/protection")).sorted_unique(),
+            Some(vec!["required_status_checks".to_string()])
+        );
     }
 }

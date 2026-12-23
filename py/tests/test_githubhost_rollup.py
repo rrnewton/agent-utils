@@ -769,7 +769,8 @@ def test_priority_and_the_version_stamp_spawn_no_bare_name(
 
 
 def test_a_gh_deleted_after_the_list_degrades_enrichment(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     # The command resolves once and the host caches it, so a fake that
     # lists one pull request and then deletes itself used to raise a
@@ -790,9 +791,45 @@ def test_a_gh_deleted_after_the_list_degrades_enrichment(
     assert prs[0].review_evidence_unavailable
     assert prs[0].checks == ()
     assert "#1" in capsys.readouterr().err
-    # The retirement seat meets the same error type, not an OSError.
+    # The retirement seat meets the same error type, not an OSError,
+    # and the binder above it turns that spawn failure into the
+    # degradation itself: calling the seat alone wouldn't catch a
+    # binder that stopped catching it, or that dropped the events.
     with pytest.raises(HostCommandError, match="could not run"):
         host._retirement_permission("owner/repo", "someone")
+    from pr_landing_planner.model import ReviewEvidenceEvent, ReviewEvidenceSnapshot
+
+    head = "a" * 40
+    retirement = ReviewEvidenceEvent(
+        kind="issue-comment",
+        identity="comment-1",
+        author="release-authority",
+        state="ACTIVE",
+        head_sha="",
+        created_at="2026-09-04T12:00:00Z",
+        updated_at="2026-09-04T12:00:00Z",
+        body=(
+            "[team, release-authority, session, model, role=observer]\n"
+            f"CHANGES-REQUESTED-WITHDRAWN-AT: codex {head} "
+            "BY release-authority\n"
+            "RETIRES 123456"
+        ),
+    )
+    review = ReviewEvidenceEvent(
+        kind="review",
+        identity="review-1",
+        author="reviewer",
+        state="CHANGES_REQUESTED",
+        head_sha=head,
+        created_at="2026-09-04T12:00:00Z",
+        updated_at="2026-09-04T12:00:00Z",
+        body="review body",
+    )
+    snapshot = ReviewEvidenceSnapshot(head, "CHANGES_REQUESTED", (review, retirement))
+    bound = host._bind_retirement_permissions("owner/repo", snapshot)
+    assert bound.events == (review, retirement)
+    assert all(not event.retirement_actor_permission for event in bound.events)
+    assert "retirement permission unavailable for release-authority" in capsys.readouterr().err
     # The rest of the spawn class: a file nobody can execute, a file
     # with no exec format Python will take, and a working directory
     # that went away.
@@ -812,6 +849,24 @@ def test_a_gh_deleted_after_the_list_degrades_enrichment(
             githubhost._run(cmd, cwd=cwd)
     with pytest.raises(HostCommandError, match="empty command"):
         githubhost._run([], cwd=None)
+    # A bare name answers the same way: it resolves to the tools
+    # file once, and that cached file deleting itself after the list
+    # degrades the pull request rather than resolving again.
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    bare = tools / "gh"
+    bare.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "print(json.dumps([{'number': 1, 'headRefName': 'a', 'baseRefName': 'main'}]))\n"
+        "os.unlink(sys.argv[0])\n"
+    )
+    bare.chmod(0o755)
+    monkeypatch.setenv("PATH", f":{tools}")
+    prs = GitHubHost(git_dir=str(tmp_path), gh_cmd="gh").list_open_prs(
+        "owner/repo", "main"
+    )
+    assert [p.number for p in prs] == [1]
+    assert prs[0].review_evidence_unavailable and prs[0].checks == ()
 
 
 def test_an_explicitly_empty_gh_cmd_refuses_instead_of_resolving(

@@ -23,7 +23,15 @@ A trailing colon goes only when it's an empty port, so `x.example:8443:` is
 invalid wherever a route reads a host, a configured `$GH_PACED_REAL_GH` that
 hardlinks gh-paced or might wrap it refuses by name — a readable file that isn't a
 plausible ELF binary and names gh-paced, shebang or not, with a bare value resolving
-through a nonempty entry first — and the bare programs this edition spawns
+through a nonempty entry first. Only a header whose class, encoding, type and program-header table
+all agree skips the scan, and that skip is a heuristic rather than a proof the
+kernel could load the file. A crafted header satisfying every checked field —
+for example a foreign machine, a newline in the identification bytes, and one
+zeroed in-file program header — in front of a shell script skips the scan too;
+the kernel answers `ENOEXEC`, gh-paced's pre-exec spawn retries the file through
+`/bin/sh`, and the script runs under whatever account it names. It belongs with
+the hostile-configuration limits beside a pacer copy and a symlink alias, not
+with the accidental wrappers the scan stops. The bare programs this edition spawns
 resolve from a nonempty `PATH` entry before the spawn, so an empty entry can't
 run the working directory's `./git`, `./gh`, wrapper or `bash`, and the version
 stamp prints `unknown` rather than running a planted `./git`. Only the first
@@ -35,19 +43,40 @@ arrived with the empty-entry fix and wasn't disclosed at the time, which the
 changelog now says in the entry that made it. `--gh-cmd` bypasses the
 resolver's choice and identity, and the flag table says so, although its bare
 program still resolves that way and its value isn't split. An explicitly empty
-`--gh-cmd ""` stays empty rather than becoming the resolver's command. Construction
-succeeds, because the command resolves lazily, and the first call refuses at exit 2;
-an earlier version of this guide promised an earlier refusal than the code makes.
-Every host spawn also judges the cached command again before gh's own arguments join
-the line, since a cleared `argv` list would otherwise make `pr` the program, and a
-spawn that can't start is a host command failure like any other. That's what makes
+`--gh-cmd ""` or `--gh-cmd=` stays empty rather than becoming the resolver's
+command, and neither edition refuses it earlier than the first call now. That
+claim wasn't true of the other edition in the release that first made it, since its parser
+filtered the empty value out; this edition's timing didn't change. Construction
+succeeds here because the command resolves lazily. A live plan exits 2 at the
+first gh call, which is the open-PR list before any git fetch, while a fixture
+plan with an empty flag exits 0 because nothing calls gh. Whitespace isn't
+trimmed or split, so `" "` refuses a live plan as a bare name no nonempty entry
+holds. This parser is subcommand-shaped, though, and that shape is the remaining
+difference: `plan --help --gh-cmd ""` prints help, while `quickstart --gh-cmd ""`
+refuses the flag as unrecognized whatever its value, where the other edition's flat parser
+accepts the flag anywhere and prints help, quickstart or the guide at exit 0. A
+missing value refuses while parsing in both editions, and there every other
+valued flag's empty value does too.
+Every Python *GitHub* transport that shares this resolver judges its
+`GhCommand` again at the spawn seat, this planner's host included, so every host spawn here judges the cached command again before gh's own
+arguments join the line, since a cleared `argv` list would otherwise make `pr`
+the program. The priority `bash` and wrapper and the version-stamp git carry no
+`GhCommand` and resolve their programs through the same nonempty-entry reading.
+A spawn that can't start is a host command failure like any other, carrying
+status 2 with the operating system's message kept. An argument list that's too
+long gets wrapped the same way, and `_run` passes no timeout at all, so a host
+command can wait as long as it lives; the 20-second timeout belongs to the
+priority provider and the version stamp has its own two-second one. An empty
+command, an empty program and a vanished working directory each answer at 2, a
+nonzero exit keeps that exit, and an embedded null byte raises `ValueError`
+unwrapped, although no command line can carry one. That's what makes
 degradation hold when `gh` vanishes after the list: the command resolves once and the
 host caches it, so a deleted file, a slash wrapper that goes away mid-run, a
 non-executable file, an exec-format error or a working directory that went away all
 reach enrichment and retirement permissions as the error type both already catch.
 Per-pull enrichment therefore holds that pull request as review-evidence-unavailable
 and the plan finishes, while a missing `gh` at collection time still stops the run at
-exit 2 and names the program. Those aren't the same claim. The release before this one
+exit 2 and names the program. Those aren't the same claim. An earlier release
 shipped the opposite of the first half, because a bare file-not-found error escaped both
 degradations and a plan that should have finished exited 2. The gh sites share
 one helper that owns the prefix, the network wrapper and the identity

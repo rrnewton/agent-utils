@@ -1025,7 +1025,8 @@ impl Wrapper<'_> {
                         "a `gh api` field carries {what}, and gh-paced only runs a call with \
                          the stored login it proved for {account} on {}; drop the credential \
                          from the field and let the configured login answer. A call that means \
-                         to send a token as data can't run through the pacer",
+                         to send a token in a field has to happen by hand, since a credential standing \
+                         where data stands refuses here",
                         self.github_host
                     ));
                 }
@@ -1104,8 +1105,24 @@ impl Wrapper<'_> {
                 // shaped reading missed a token standing where the
                 // user name belongs (`https://SYNTHSECRET@host/x`),
                 // because no password colon stands before the `@`.
-                "homepage" | "tuf-url" | "cert-oidc-issuer" | "cert-identity" => {
-                    held(&format!("`--{flag}`"), value)
+                "homepage" | "tuf-url" | "cert-oidc-issuer" => held(&format!("`--{flag}`"), value),
+                // Their own reading, in `guard::cert_identity_credential`:
+                // the target reading refused an email identity, and
+                // the regex wasn't captured to judge at all, so a
+                // password-bearing pattern ran one flag away. This
+                // arm also has to exist for the regex in its own
+                // right, because the default below is the signer
+                // workflow and would have judged a pattern as one.
+                "cert-identity" | "cert-identity-regex" => {
+                    guard::cert_identity_credential(value, account, *flag == "cert-identity-regex")
+                        .map(|held| {
+                            format!(
+                                "`--{flag}` carries {held}, and gh-paced only runs a call with \
+                             the stored login it proved for {account} on {}; drop the \
+                             credential and let the configured login answer",
+                                self.github_host
+                            )
+                        })
                 }
                 "signer-repo" => repository("`--signer-repo`", value),
                 // `[host/]owner/repo/.github/workflows/<file>@<ref>`:
@@ -2218,7 +2235,8 @@ impl Wrapper<'_> {
                     "{what} carries {found}, and gh-paced only runs a call with the stored \
                      login it proved for {} on {}; drop the credential from the body and let \
                      the configured login answer. A call that means to send a token as data \
-                     can't run through the pacer",
+                     in a body has to happen by hand, since a credential standing where data \
+                     stands refuses here",
                     self.paths.account, self.github_host
                 );
                 return Err(self.refuse_before_gh(c, summary, &why, EXIT_USAGE));

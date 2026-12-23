@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from dagrun import summary as summarylib
-from dagrun.gh_resolve import GhCommand, GhResolveError, resolve_gh
+from dagrun.gh_resolve import GhCommand, GhResolveError, program_on_path, resolve_gh
 from dagrun.perflog import _profile_file_lock
 from dagrun.summary import (
     DEFAULT_MAX_BUCKETS,
@@ -158,10 +158,24 @@ def _run_git(
     args: Sequence[str], cwd: str | Path, *, timeout: int, check: bool
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command with an explicit timeout, capturing text output. When ``check`` is set a
-    non-zero exit becomes a :class:`SyncError` carrying git's stderr (never a bare CalledProcess)."""
+    non-zero exit becomes a :class:`SyncError` carrying git's stderr (never a bare CalledProcess).
+
+    Git resolves in this process through ``program_on_path``, as the Rust backend resolves it,
+    rather than reaching the spawn as a bare name. The child runs in the fresh checkout, so an
+    empty ``PATH`` entry used to mean that checkout: a fetched branch carrying an executable
+    ``./git`` ran it for the add, commit and push after checkout, and the publish reported
+    success. A git no nonempty entry holds now refuses by name instead. This was the module's
+    one bare spawn — the artifacts backend judges its ``GhCommand`` at each spawn, and its
+    archive unpacks in process rather than spawning an unzip — while the URL, branch and
+    subdir stay the caller's explicit configuration, verbatim.
+    """
+    try:
+        program = program_on_path("git")
+    except GhResolveError as exc:
+        raise SyncError(f"git backend: {exc}") from exc
     try:
         proc = subprocess.run(
-            ["git", *args],
+            [program, *args],
             cwd=str(cwd),
             capture_output=True,
             text=True,
@@ -393,7 +407,7 @@ class GitHubArtifactsBackend:
 
     def _gh_prefix(self, command: GhCommand) -> list[str]:
         # Judged again at the spawn seat, before gh's own arguments join
-        # the line, as every other Python transport does.
+        # the line, as every other Python GitHub transport does.
         try:
             return command.spawn_argv()
         except GhResolveError as exc:

@@ -52,10 +52,20 @@ bare first word still has to resolve to the canonical first executable in a
 nonempty `PATH` entry or refuse by name, since naming a program isn't a reason
 to let a spawn read an empty entry as the current directory. A bare
 `$GH_PACED_REAL_GH` resolves the same way before it's judged, and that judgment
-scans any readable file that isn't a plausible ELF binary, shebang or not, since a
-spawn retries a file with no exec format through a shell once gh-paced gets it. Each
-spawn judges the command again before gh's own arguments join the line, because a
-command's `argv` is a list a caller can clear after construction. Only the first
+scans any readable file that isn't a plausible ELF binary, shebang or not, since
+gh-paced's pre-exec spawn retries a file with no exec format through a shell once
+it gets it. Only a header whose class, encoding, type and program-header table
+all agree skips the scan, and that skip is a heuristic rather than a proof the
+kernel could load the file. A crafted header satisfying every checked field —
+for example a foreign machine, a newline in the identification bytes, and one
+zeroed in-file program header — in front of a shell script skips the scan too;
+the kernel answers `ENOEXEC`, gh-paced's pre-exec spawn retries the file through
+`/bin/sh`, and the script runs under whatever account it names. It belongs with
+the hostile-configuration limits beside a pacer copy and a symlink alias, not
+with the accidental wrappers the scan stops. Every Python *GitHub* transport judges its `GhCommand` again
+at the spawn seat, this artifacts backend included, before gh's own arguments join the line, because a
+command's `argv` is a list a caller can clear after construction. The other
+Python spawns in this area carry no `GhCommand` at all. Only the first
 word is the program, so the `gh` inside `env FOO=1 gh` or a caller's own
 wrapper still searches `PATH` on its own terms, and the override and
 no-account routes read no host at all, whatever ambient variables travel with
@@ -67,5 +77,15 @@ plain `gh` still answers for a tool installed alone, neither paced nor
 identity-proved. A resolver refusal degrades the backend rather than failing
 the run, so dagrun's run exit doesn't move. The `git:` backend is networked git
 rather than a GitHub command, so it authenticates however git's configuration
-says, and this edition still spawns bare `git` there; the empty-`PATH` claim
-isn't tree-wide.
+says, and it carries no `GhCommand`. It resolves git in this parent process to
+the canonical first executable in a nonempty `PATH` entry, refusing by name when
+no such entry holds one, the same reading the other edition's backend already used. The child runs in the
+fresh checkout, so that reading is what stops an empty entry from running a
+`./git` the fetched checkout planted for the add, commit and push after
+checkout. A relative entry counts from the parent's directory rather than from
+that checkout, which is a break worth knowing about: an entry that used to find
+git beside the checkout now finds whatever stands beside the process, or nothing.
+A slash name stands as spelled, and the URL, branch and subdirectory stay the
+caller's explicit configuration. The old bare-git limit is retired. Dagrun
+outside sync still spawns bare names, so the empty-`PATH` claim still isn't
+tree-wide.

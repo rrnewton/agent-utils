@@ -377,10 +377,14 @@ fn validate_api_url(url: &str) -> Result<String, String> {
 
 /// The argv prefix that runs the GitHub CLI, plus its per-command environment.
 ///
-/// The Rust mirror of Python's `GhCommand`. Append gh's own arguments to
-/// `argv` and hand `env` to `Command::envs` for the gh child only. The
-/// environment lives beside the argv rather than in a `/usr/bin/env`
-/// prefix, because allowlists key on the program a wrapper sees.
+/// The Rust mirror of Python's `GhCommand`. The transport judges
+/// `argv` again at its spawn seat before gh's own arguments join the
+/// line, since a caller can have cleared or rewritten the list since
+/// the resolver answered, and it hands `env` to `Command::envs` for
+/// the gh child only. Appending to `argv` and spawning it directly
+/// would skip that judgment. The environment lives beside the argv
+/// rather than in a `/usr/bin/env` prefix, because allowlists key on
+/// the program a wrapper sees.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GhCommand {
     /// The argv prefix; gh's own arguments follow it. OS strings, because
@@ -751,13 +755,36 @@ fn built_gh_paced(root: &Path) -> Option<PathBuf> {
 }
 
 /// Whether *head* is the header of an ELF executable or shared
-/// object the kernel could load, program headers inside a file of
-/// *len* bytes included. Magic alone isn't enough: a file opening
-/// with the four ELF bytes and a newline is a shell script to the
-/// `ENOEXEC` fallback, which ran it in a probe, so only a header
-/// whose class, encoding, type and program-header table all agree
-/// earns the skip. Anything this reading can't vouch for gets
-/// scanned, which costs a read and never a wrong answer.
+/// object, program headers inside a file of *len* bytes included.
+/// Magic alone isn't enough: a file opening with the four ELF bytes
+/// and a newline is a shell script to the `ENOEXEC` fallback, which
+/// ran it in a probe, so only a header whose class, encoding, type
+/// and program-header table all agree earns the skip. Anything this
+/// reading can't vouch for gets scanned instead, which costs a read.
+///
+/// The skip is a heuristic, not a proof that the kernel could load
+/// the file or that no script stands behind the header. This reading
+/// doesn't check the machine against the host, the identification
+/// padding or the program headers themselves, and a crafted header
+/// that satisfies every field here — a foreign machine, a newline
+/// in the padding, one zeroed in-file program header — in front of a
+/// shell script passed it in a probe: the kernel answered
+/// `ENOEXEC`, gh-paced's pre-exec spawn retried it through
+/// `/bin/sh`, and the
+/// script ran the pacer under its inner account. Checking the
+/// padding wouldn't close that class, since another `/bin/sh`
+/// needn't reject binary input the way bash does, and checking the
+/// machine against the host wouldn't either: the same craft
+/// carrying the host's own machine in the wrong encoding passed
+/// this reading, met `ENOEXEC` and ran its script through the
+/// shell in the same probe, while a compiled
+/// wrapper is a genuine ELF anyway. Replicating each kernel's whole
+/// reading — compat classes, `binfmt_misc` and a host where ELF
+/// isn't the native format included — isn't a cheap check, so this
+/// doesn't pretend to be one.
+/// The polyglot therefore sits with the hostile-configuration
+/// limits, beside a pacer copy and a symlink alias, rather than
+/// with the accidental wrappers this scan stops.
 fn plausible_elf(head: &[u8], len: u64) -> bool {
     if head.len() < 52 || head[..4] != *b"\x7fELF" {
         return false;
@@ -843,10 +870,12 @@ fn plausible_elf(head: &[u8], len: u64) -> bool {
 /// `Interrupted` retries, because a signal isn't a failure to read.
 /// Only a plausible ELF header ([`plausible_elf`]) skips the scan,
 /// since reading a large real binary on every call would be the
-/// price otherwise, and a copy of the pacer binary stays the stated
-/// limit it always was. Everything else is scanned, because the
-/// kernel isn't the only reader: a spawn retries an `ENOEXEC` file
-/// through `/bin/sh`, so deleting the shebang, or opening with a
+/// price otherwise. A copy of the pacer binary and a crafted ELF
+/// header in front of a script both stay stated limits of that
+/// skip, since the header fields agreeing isn't the kernel agreeing
+/// to load the file. Everything else is scanned, because the
+/// kernel isn't the only reader: gh-paced's pre-exec spawn
+/// retries an `ENOEXEC` file through `/bin/sh`, so deleting the shebang, or opening with a
 /// BOM, a blank line, a space, bare ELF magic, or another format's
 /// magic, still leaves a script the shell runs. Scanning a non-ELF
 /// binary can therefore refuse one that merely carries the word,
@@ -2852,7 +2881,7 @@ mod identity_tests {
                 temp.path.join("elf").display(),
                 temp.path.join("real").display()
             ),
-            Some(paced),
+            Some(paced.clone()),
             Some("example-user"),
         )
         .unwrap();
@@ -2864,6 +2893,50 @@ mod identity_tests {
                 OsString::from("--")
             ]
         );
+        // The stated limit of that skip, so the guides can't quietly
+        // promise more: the same header with a foreign machine and a
+        // newline in the identification bytes, in front of a shell
+        // script naming gh-paced, still skips the scan and answers on
+        // a PATH candidate and a configured one alike. The kernel
+        // answers ENOEXEC for it and gh-paced's pre-exec spawn ran the
+        // script through /bin/sh in a probe, which is why this sits
+        // with the hostile-configuration limits rather than with the
+        // accidental wrappers above. Identical in Python.
+        let mut crafted = elf_file();
+        crafted.truncate(crafted.len() - b"gh-paced".len());
+        crafted[7] = b'\n';
+        crafted[18..20].copy_from_slice(&10u16.to_le_bytes());
+        crafted
+            .extend_from_slice(b"\nexec /elsewhere/gh-paced --account somebody-else -- \"$@\"\n");
+        let polyglot = bytes(&temp.path.join("polyglot/gh"), &crafted);
+        let want = [
+            OsString::from("--real-gh"),
+            std::fs::canonicalize(&polyglot).unwrap().into_os_string(),
+            OsString::from("--"),
+        ];
+        let command = resolve(
+            None,
+            &format!(
+                "{}:{}",
+                temp.path.join("polyglot").display(),
+                temp.path.join("real").display()
+            ),
+            Some(paced.clone()),
+            Some("example-user"),
+        )
+        .unwrap();
+        assert_eq!(command.argv[command.argv.len() - 3..], want);
+        let command = resolve_gh_from(
+            None,
+            OsStr::new(""),
+            Some(paced),
+            Some("example-user".into()),
+            None,
+            None,
+            Some(polyglot.into_os_string()),
+        )
+        .unwrap();
+        assert_eq!(command.argv[command.argv.len() - 3..], want);
     }
 
     #[cfg(unix)]

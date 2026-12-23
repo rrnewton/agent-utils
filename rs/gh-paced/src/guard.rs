@@ -431,14 +431,26 @@ fn push_source(
 /// Keep only the sources gh will actually send: for a scalar flag (`--body`, `-b`,
 /// `--body-file`) and for each `gh api` field key, the last occurrence wins, as in gh.
 fn effective(all: Vec<BodySource>) -> Vec<BodySource> {
-    let mut out: Vec<BodySource> = Vec::new();
-    for s in all {
+    // The last index of each key, found in one pass. Retaining the
+    // list so far for every source cost the square of the field
+    // count, and twenty thousand small fields fit in an ordinary
+    // argument list.
+    let mut last: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (at, s) in all.iter().enumerate() {
         if let Some(k) = &s.key {
-            out.retain(|o| o.key.as_ref() != Some(k));
+            last.insert(k, at);
         }
-        out.push(s);
     }
-    out
+    let kept: Vec<bool> = all
+        .iter()
+        .enumerate()
+        .map(|(at, s)| s.key.as_deref().is_none_or(|k| last[k] == at))
+        .collect();
+    all.into_iter()
+        .zip(kept)
+        .filter(|(_, kept)| *kept)
+        .map(|(s, _)| s)
+        .collect()
 }
 
 /// Every body source gh will send on a WRITE command line. `rest` is the argument list after
@@ -764,6 +776,11 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
     // Set after a boolean or unrecognised flag written without `=value`: if gh does not know
     // that flag, the next argument may be its value, so the audit record drops it.
     let mut after_unknown = false;
+    // Sources a later `--json=false` dropped, by index, filtered
+    // once at the end rather than retained out of the whole list for
+    // every occurrence of the flag.
+    let mut dropped: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut json_sources: Vec<usize> = Vec::new();
     let mut positional =
         |out: &mut Vec<BodySource>, red: &mut Redactions, idx: usize, after_unknown: bool| {
             let t = rest[idx].as_str();
@@ -850,8 +867,9 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     if value == Some(false) {
                         // The last occurrence wins, as in pflag: a later `--json=false` means
                         // gh never reads stdin, so an earlier `--json`'s source is dropped.
-                        out.retain(|s| s.key.as_deref() != Some(name));
+                        dropped.extend(json_sources.drain(..));
                     } else {
+                        json_sources.push(out.len());
                         push_source(&mut out, rest, name, *kind, "", at);
                     }
                     continue;
@@ -933,6 +951,7 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             // Letters read as booleans (or unknown letters) before a value letter or the end.
             let mut bool_letters = 0usize;
             let mut consumed_body = false;
+            let redactions_before = red.len();
             for (j, ch) in chars.iter().enumerate() {
                 if let Some((_, name)) = table
                     .short
@@ -1015,7 +1034,9 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
                     after_unknown = true;
                 }
             }
-            if bool_letters > 3 && !red.iter().any(|(idx, _)| *idx == at) {
+            // Only this token's redactions, since scanning every
+            // earlier one made many long bundles quadratic.
+            if bool_letters > 3 && !red[redactions_before..].iter().any(|(idx, _)| *idx == at) {
                 // A long run of letters no table knows is more likely a value glued to an
                 // unknown shorthand (`-tTOKEN`) than a group of booleans.
                 red.push((at, format!("-{}<arg>", shown_short(chars[0]))));
@@ -1026,6 +1047,14 @@ fn scan(c: &Classification, rest: &[String], stdin_is_tty: bool) -> Scan {
             continue;
         }
         positional(&mut out, &mut red, at, unknown_before);
+    }
+    if !dropped.is_empty() {
+        out = out
+            .into_iter()
+            .enumerate()
+            .filter(|(at, _)| !dropped.contains(at))
+            .map(|(_, s)| s)
+            .collect();
     }
     if std::ptr::eq(table, &GIST_CREATE) && !out.iter().any(|s| s.flag != "--desc") {
         // `gh gist create` with no files reads the gist content from stdin.
@@ -1521,8 +1550,91 @@ const NAMED_TARGET_FLAGS: &[&str] = &[
     "homepage",
     "tuf-url",
     "cert-oidc-issuer",
+    // A certificate identity and the regex beside it get their own
+    // reading in the wrapper, since an email is an identity there
+    // and a pattern for one isn't a fetched URL. The regex has to
+    // stand here all the same, or nothing captures it to judge.
     "cert-identity",
+    "cert-identity-regex",
 ];
+
+/// What credential a certificate identity carries, when it carries
+/// one. The regex beside it gets the shaped reading alone.
+///
+/// Giving `--cert-identity` the full target reading refused
+/// `user@example.com`, because a bare `something@host` is userinfo
+/// in a homepage and an email subject alternative name here; that
+/// gh accepts an email SAN is inference from what the flag names,
+/// since nobody here ran a real gh. Dropping the whole reading to
+/// the shaped one would have let a token-only authority run beside
+/// it, so only a bare email shape is exempt from the userinfo
+/// question, and it still answers for a named credential
+/// parameter. That exemption has a hard edge worth naming:
+/// `FAKE-SYNTH-123456@intranet` has exactly an email's shape and
+/// runs, because nothing in the value can tell a local part from a
+/// token. A path, a port, a second `@`, a colon, a query or an
+/// escape takes the value out of the shape, and the target reading
+/// then refuses a token-only authority, a password and a
+/// credential parameter alike, while the workflow URI
+/// `https://github.com/o/r/.github/workflows/ci.yml@refs/heads/main`,
+/// a DNS name, an address and a SPIFFE or URN identity keep
+/// running.
+///
+/// `--cert-identity-regex` is a pattern for an identity rather than
+/// anything gh fetches, so its `@` and its wildcards aren't
+/// userinfo. A password or a named credential parameter standing
+/// in the pattern still refuses, escaped spellings included, which
+/// is the protection the flag beside it suggested and this one
+/// didn't have. The price is a pattern with a colon before an `@`
+/// in one segment (`.*:.*@.*`); ordinary anchored email and
+/// workflow patterns don't have one.
+pub(crate) fn cert_identity_credential(
+    value: &str,
+    account: &str,
+    regex: bool,
+) -> Option<&'static str> {
+    if regex {
+        // A pattern escapes its punctuation, and `\@` or `\:` is
+        // still the password it spells; the shaped reading splits
+        // on a backslash, so the escapes come off first.
+        return crate::identity::password_or_parameter_credential(&value.replace('\\', ""));
+    }
+    if bare_email_identity(value) {
+        // The shape holds no colon or query, so this is the named
+        // parameter question a `token=…@host` local part could
+        // still raise if the shape ever widened.
+        return crate::identity::password_or_parameter_credential(value);
+    }
+    crate::identity::target_credential(value, account)
+}
+
+/// Whether a value is a bare email address and nothing else: one
+/// `@`, an ordinary local part, and a domain of labels, a single
+/// label or a trailing dot included. Quoted local parts, address
+/// literals and percent escapes aren't in the shape, so they meet
+/// the target reading instead of this exemption.
+fn bare_email_identity(value: &str) -> bool {
+    let value = value.trim();
+    let Some((local, domain)) = value.split_once('@') else {
+        return false;
+    };
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    !domain.contains('@')
+        && !local.is_empty()
+        && !local.starts_with('.')
+        && !local.ends_with('.')
+        && !local.contains("..")
+        && local
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+        && !domain.is_empty()
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+}
 
 /// The value-taking long flags gh 2.104 gives the modelled commands:
 /// searches, labels, bodies, titles, Go templates, field text, owners,
@@ -1956,69 +2068,99 @@ fn known_long(name: &str) -> bool {
 /// behind a boolean exception stands in the audit and the digits of
 /// `-bL1000` read as an unknown `-1` flag. One table of facts, two
 /// questions asked of it, is what keeps those from trading places.
-fn priced_short_values(c: &Classification) -> Option<&'static str> {
+/// The priced inventory itself, as a table a test can walk. It used
+/// to be a `match` beside [`short_takes_value`] with nothing checking
+/// the pair, although the guide called them one table of facts: a
+/// read added to `read_subs` without a line here would quietly get
+/// the broad table back, and a letter listed here that the broad
+/// table doesn't give the command would stop the priced scan at a
+/// letter the target parser reads as a boolean. The test in
+/// `classify.rs` derives the priced commands from the classifier
+/// itself and holds both directions against this list.
+pub(crate) const PRICED_SHORT_VALUES: &[(&str, &str)] = &[
+    ("browse", "bcLR"),
+    ("credits", "L"),
+    ("status", "eLo"),
+    ("extension search", "L"),
+    ("skill search", "L"),
+    ("codespace ports", "cL"),
+    ("issue artifact list", "LqRt"),
+    ("issue artifact view", "LqRt"),
+    ("issue artifact download", "LR"),
+    ("repo autolink list", "LqRt"),
+    ("repo autolink view", "LqRt"),
+    ("repo deploy-key list", "LR"),
+    ("pr view", "qRt"),
+    ("pr status", "qRt"),
+    ("issue view", "qRt"),
+    ("issue status", "qRt"),
+    ("pr list", "AaBHLlmqRSst"),
+    ("pr checks", "iLqRt"),
+    ("pr diff", "eR"),
+    ("pr checkout", "bR"),
+    ("issue list", "AaLlmqRSst"),
+    ("run view", "ajqRt"),
+    ("run list", "bceLqRstuw"),
+    ("run download", "DnpR"),
+    ("run watch", "iR"),
+    ("workflow view", "qrRt"),
+    ("workflow list", "LqRt"),
+    ("repo view", "qt"),
+    ("repo list", "lLqt"),
+    ("repo clone", "u"),
+    ("repo set-default", ""),
+    ("repo gitignore", "Lqt"),
+    ("repo license", "Lqt"),
+    ("repo read-dir", "R"),
+    ("repo read-file", "R"),
+    ("discussion view", "qRt"),
+    ("discussion list", "cLqRst"),
+    ("skill list", "L"),
+    ("skill preview", ""),
+    ("release view", "qRt"),
+    ("release list", "LqRt"),
+    ("release download", "ADpR"),
+    ("release verify", "R"),
+    ("release verify-asset", "R"),
+    ("label list", "LqRt"),
+    ("gist view", "f"),
+    ("gist list", "Lqt"),
+    ("gist clone", ""),
+    ("secret list", "aeLoR"),
+    ("variable list", "eLoR"),
+    ("variable get", "eoR"),
+    ("cache list", "kLqRt"),
+    ("ssh-key list", "L"),
+    ("gpg-key list", "L"),
+    ("org list", "L"),
+    ("project view", "Lqt"),
+    ("project list", "Lqt"),
+    ("project field-list", "Lqt"),
+    ("project item-list", "Lqt"),
+    ("ruleset view", "LqRt"),
+    ("ruleset list", "LqRt"),
+    ("ruleset check", "R"),
+    ("attestation verify", "dLR"),
+    ("attestation download", "dLR"),
+    ("attestation trusted-root", ""),
+    ("codespace view", "cqt"),
+    ("codespace list", "Lqtu"),
+    ("codespace logs", "c"),
+    ("extension list", "L"),
+    ("extension browse", "L"),
+    ("agent-task view", "Lqt"),
+    ("agent-task list", "Lqt"),
+];
+
+pub(crate) fn priced_short_values(c: &Classification) -> Option<&'static str> {
     if c.family == "search" {
         return Some("Lqt");
     }
-    Some(match c.command.as_str() {
-        "browse" => "bcLR",
-        "credits" => "L",
-        "status" => "eLo",
-        "extension search" | "skill search" => "L",
-        "codespace ports" => "cL",
-        "issue artifact list" | "issue artifact view" => "LqRt",
-        "issue artifact download" => "LR",
-        "repo autolink list" | "repo autolink view" => "LqRt",
-        "repo deploy-key list" => "LR",
-        "pr view" | "pr status" | "issue view" | "issue status" => "qRt",
-        "pr list" => "AaBHLlmqRSst",
-        "pr checks" => "iLqRt",
-        "pr diff" => "eR",
-        "pr checkout" => "bR",
-        "issue list" => "AaLlmqRSst",
-        "run view" => "ajqRt",
-        "run list" => "bceLqRstuw",
-        "run download" => "DnpR",
-        "run watch" => "iR",
-        "workflow view" => "qrRt",
-        "workflow list" => "LqRt",
-        "repo view" => "qt",
-        "repo list" => "lLqt",
-        "repo clone" => "u",
-        "repo set-default" => "",
-        "repo gitignore" | "repo license" => "Lqt",
-        "repo read-dir" | "repo read-file" => "R",
-        "discussion view" => "qRt",
-        "discussion list" => "cLqRst",
-        "skill list" => "L",
-        "skill preview" => "",
-        "release view" => "qRt",
-        "release list" => "LqRt",
-        "release download" => "ADpR",
-        "release verify" | "release verify-asset" => "R",
-        "label list" => "LqRt",
-        "gist view" => "f",
-        "gist list" => "Lqt",
-        "gist clone" => "",
-        "secret list" => "aeLoR",
-        "variable list" => "eLoR",
-        "variable get" => "eoR",
-        "cache list" => "kLqRt",
-        "ssh-key list" | "gpg-key list" | "org list" => "L",
-        "project view" | "project list" | "project field-list" | "project item-list" => "Lqt",
-        "ruleset view" | "ruleset list" => "LqRt",
-        "ruleset check" => "R",
-        "attestation verify" | "attestation download" => "dLR",
-        "attestation trusted-root" => "",
-        "codespace view" => "cqt",
-        "codespace list" => "Lqtu",
-        "codespace logs" => "c",
-        "extension list" | "extension browse" => "L",
-        "agent-task view" | "agent-task list" => "Lqt",
-        _ => return None,
-    })
+    PRICED_SHORT_VALUES
+        .iter()
+        .find(|(command, _)| *command == c.command)
+        .map(|(_, letters)| *letters)
 }
-
 /// Whether this priced command is known to give a shorthand a value,
 /// which is the only thing that may stop a limit or interval scan
 /// inside its token. `-L` always answers yes here, because the limit
@@ -2026,8 +2168,21 @@ fn priced_short_values(c: &Classification) -> Option<&'static str> {
 /// included, so its digits are its value rather than flags of their
 /// own. A command the reader doesn't price falls back to
 /// [`short_takes_value`], since no scan asks this question there.
+#[cfg(test)]
 pub(crate) fn short_value_known_here(c: &Classification, ch: char) -> bool {
-    match priced_short_values(c) {
+    short_value_known_in(priced_short_values(c), c, ch)
+}
+
+/// [`short_value_known_here`] with the command's letters already
+/// found, which is how the priced scan asks it: looking the command
+/// up in the inventory for every letter of every token made a long
+/// bundle pay for the table as well as for itself.
+pub(crate) fn short_value_known_in(
+    priced: Option<&'static str>,
+    c: &Classification,
+    ch: char,
+) -> bool {
+    match priced {
         Some(letters) => ch == 'L' || letters.contains(ch),
         None => short_takes_value(c, ch),
     }
@@ -2732,6 +2887,256 @@ pub fn check_composed_files(paths: &[String], cfg: &Config, prior: u64) -> Verdi
     evaluate_after(&sources, cfg, None, prior)
 }
 
+/// How many times a JSON string may itself hold JSON before the
+/// content guard stops following and calls the source uninspectable.
+///
+/// Double-encoded JSON is ordinary and a third level turns up in
+/// logs pasted into a body, while each level escapes the quotes of
+/// the one inside it, so the text grows fast enough that a body
+/// inside the size limit can't nest much past this honestly. The
+/// bound fails closed rather than stopping clean: a guard that
+/// simply didn't look deeper would hand back the same clean answer
+/// for the level that hid the encoded run.
+const MAX_JSON_STRING_DEPTH: usize = 16;
+
+/// Skip whitespace, a byte-order mark and `/* … */` or `// …`
+/// comments at the front of `bytes`, saying whether a comment was
+/// among them. An unterminated block comment ends the skip where it
+/// stands, since nothing behind it is a token anyone can name.
+fn skip_json5_furniture(bytes: &[u8]) -> (&[u8], bool) {
+    let mut rest = bytes;
+    let mut comment = false;
+    loop {
+        rest = rest.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(rest);
+        rest = rest.trim_ascii_start();
+        if let Some(after) = rest.strip_prefix(b"/*") {
+            let Some(end) = after.windows(2).position(|pair| pair == b"*/") else {
+                return (rest, comment);
+            };
+            rest = &after[end + 2..];
+            comment = true;
+        } else if let Some(after) = rest.strip_prefix(b"//") {
+            rest = after
+                .iter()
+                .position(|b| matches!(b, b'\n' | b'\r'))
+                .map_or(&[][..], |at| &after[at..]);
+            comment = true;
+        } else {
+            return (rest, comment);
+        }
+    }
+}
+
+/// Whether bytes open as JSON5 in a way the shared JSON shape may
+/// not claim: comments around the opening furniture, or an
+/// unquoted key with a JSON value behind its colon.
+///
+/// The content guard owns these routes because they carried an
+/// escaped run straight past it — `{/*c*/"body":"<1100 escaped
+/// A's>"}` ran through an input, a field file and an issue body
+/// while the same string without the comment refused. The shared
+/// reader may well claim some of this too, and asking it first is
+/// still the rule; what's here is only the shape a comment or an
+/// unquoted key makes, kept narrow enough that prose doesn't pay
+/// for it. A comment has to stand in the opening before quoted
+/// furniture counts, so `{} is what the API returned` stays the
+/// shared reader's question alone. An unquoted key needs a colon
+/// and a value that starts like JSON, which is what keeps
+/// `{owner}/{repo}`, `{ viewer { login } }` and a GraphQL alias
+/// such as `{a: viewer { login } }` out, while `{body:"x"}`,
+/// `{$a:1}`, `{a: /*c*/ .5}` and `{a:undefined}` are the data they
+/// spell. Trailing commas, single quotes and unquoted values
+/// behind a quoted key already look like JSON to the shared
+/// reader, so they don't need a second opinion here.
+fn looks_like_json5(bytes: &[u8]) -> bool {
+    let (rest, mut comment) = skip_json5_furniture(bytes);
+    let Some((&first, after)) = rest.split_first() else {
+        return false;
+    };
+    if !matches!(first, b'{' | b'[') {
+        return false;
+    }
+    let (after, inner) = skip_json5_furniture(after);
+    comment |= inner;
+    if first == b'[' {
+        return comment
+            && after.first().is_some_and(|b| {
+                matches!(
+                    b,
+                    b']' | b'{' | b'[' | b'"' | b'\'' | b'-' | b'+' | b'.' | b'0'..=b'9'
+                ) || [b"true".as_slice(), b"false", b"null", b"Infinity", b"NaN"]
+                    .iter()
+                    .any(|word| after.starts_with(word))
+            });
+    }
+    if comment
+        && after
+            .first()
+            .is_some_and(|b| matches!(b, b'"' | b'\'' | b'}'))
+    {
+        return true;
+    }
+    // One unquoted key: an identifier, a colon, and a value.
+    let key_end = after
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || *b >= 0x80))
+        .unwrap_or(after.len());
+    if key_end == 0
+        || !after
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$') || *b >= 0x80)
+    {
+        return false;
+    }
+    let (rest, _) = skip_json5_furniture(&after[key_end..]);
+    let Some(rest) = rest.strip_prefix(b":") else {
+        return false;
+    };
+    let (value, _) = skip_json5_furniture(rest);
+    value.first().is_some_and(|b| {
+        matches!(
+            b,
+            b'{' | b'[' | b'"' | b'\'' | b'-' | b'+' | b'.' | b'0'..=b'9'
+        )
+    }) || [
+        b"true".as_slice(),
+        b"false",
+        b"null",
+        b"Infinity",
+        b"NaN",
+        b"undefined",
+    ]
+    .iter()
+    .any(|word| {
+        value.strip_prefix(*word).is_some_and(|tail| {
+            tail.first()
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')))
+        })
+    })
+}
+
+/// The ASCII half of UTF-16 or UTF-32 bytes in either endianness,
+/// with or without a mark, when the zeroes say that's what they
+/// are. Whether a front end would decode such a body is inference;
+/// the bytes travel either way, and a guard that read them as
+/// prose handed back a clean answer for an escaped run it never
+/// saw.
+///
+/// The first unit has to carry the pattern on its own — a nonzero
+/// byte where the character belongs and zeroes elsewhere — and at
+/// least half the units have to keep it, so ordinary binary with a
+/// stray zero near the front doesn't become text. A unit that
+/// doesn't fit becomes `?`, which keeps a non-ASCII character
+/// inside the body from hiding the shape around it.
+fn wide_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    // A mark names the encoding outright; the units behind it
+    // still have to spell the shape.
+    for mark in [
+        &[0xff, 0xfe, 0, 0][..],
+        &[0, 0, 0xfe, 0xff],
+        &[0xff, 0xfe],
+        &[0xfe, 0xff],
+    ] {
+        if let Some(rest) = bytes.strip_prefix(mark) {
+            return wide_text(rest);
+        }
+    }
+    // Four first: UTF-32 also fits a two-byte reading with a
+    // filler between every character, and that reading would
+    // hide the shape it spells.
+    for width in [4usize, 2] {
+        for at in 0..width {
+            if bytes.len() < width * 2 {
+                continue;
+            }
+            let unit = |chunk: &[u8]| -> Option<u8> {
+                (chunk.len() == width
+                    && chunk[at] != 0
+                    && chunk.iter().enumerate().all(|(i, b)| i == at || *b == 0))
+                .then_some(chunk[at])
+            };
+            let chunks: Vec<&[u8]> = bytes.chunks(width).collect();
+            if unit(chunks[0]).is_none() {
+                continue;
+            }
+            let fitted = chunks.iter().filter(|chunk| unit(chunk).is_some()).count();
+            if fitted * 2 < chunks.len() {
+                continue;
+            }
+            return Some(
+                chunks
+                    .iter()
+                    .map(|chunk| unit(chunk).unwrap_or(b'?'))
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+/// Whether a body source is JSON-shaped data nobody here can
+/// inspect: the shared reader's answer first, then the JSON5 and
+/// wide-encoding shapes this guard owns. The decoded wide text
+/// goes back through both shape questions rather than getting a
+/// third one of its own, so a UTF-16 footnote stays whatever the
+/// shared reader calls the same prose in UTF-8, while UTF-16 JSON
+/// with or without a mark refuses in either endianness.
+fn uninspectable_content(bytes: &[u8]) -> bool {
+    if crate::identity::uninspectable_json(bytes) {
+        return true;
+    }
+    if looks_like_json5(bytes) {
+        // JSON5 doesn't parse as the JSON it resembles, but a plain
+        // JSON document with a comment-free opening already
+        // answered above; anything this shape claims is either
+        // unparseable or, at most, a document the parser below
+        // couldn't have read through its comments.
+        return crate::identity::Json::parse(bytes).is_none();
+    }
+    wide_text(bytes)
+        .is_some_and(|text| crate::identity::looks_like_json(&text) || looks_like_json5(&text))
+}
+
+/// The longest base64-looking run in a JSON value's strings, a
+/// string holding JSON of its own included at any depth the bound
+/// above allows, or `None` when a string starts like JSON and
+/// doesn't parse as it, or the nesting runs past that bound.
+///
+/// The credential check already recursed this way while this guard
+/// decoded one level, so `{"data":"{\"body\":\"<escaped>\"}"}` ran
+/// through an input, a field file and an issue body alike although
+/// the same escaped string one level up refused. Arrays and mixed
+/// nesting answer the same way, since the walk follows the parsed
+/// value rather than a shape somebody happened to try. A string
+/// that isn't JSON-shaped stays the prose it is:
+/// [`uninspectable_content`] decides that on the string's own
+/// bytes, which is also what lets a comment, an unquoted key or a
+/// wide encoding inside a string answer the way it answers at the
+/// top of a source. Each level's strings are disjoint pieces of
+/// the level above and the depth is bounded, so the walk stays
+/// linear in the source however the nesting branches.
+fn json_string_run(value: &crate::identity::Json, depth: usize) -> Option<usize> {
+    use crate::identity::Json;
+    let mut strings = Vec::new();
+    value.strings(&mut strings);
+    let mut run = 0;
+    for text in strings {
+        run = run.max(longest_base64_run(text.as_bytes()));
+        if uninspectable_content(text.as_bytes()) {
+            return None;
+        }
+        if let Some(inner) = Json::parse(text.as_bytes()) {
+            if matches!(inner, Json::Object(_) | Json::Array(_)) {
+                if depth >= MAX_JSON_STRING_DEPTH {
+                    return None;
+                }
+                run = run.max(json_string_run(&inner, depth + 1)?);
+            }
+        }
+    }
+    Some(run)
+}
+
 /// Inspect every body source. `stdin` holds the buffered stdin when a source reads it (the
 /// wrapper buffers at most `max_body_bytes + 1` bytes; a longer stdin is refused before this).
 pub fn evaluate(sources: &[BodySource], cfg: &Config, stdin: Option<&[u8]>) -> Verdict {
@@ -2786,38 +3191,35 @@ fn evaluate_after(
     }
     for (flag, bytes, json, truncated) in &texts {
         let mut run = longest_base64_run(bytes);
-        if *json || crate::identity::looks_like_json(bytes) {
+        // The bytes go to the shape questions exactly as the source
+        // held them. Nothing here drops a byte-order mark or reads
+        // the text lossily first, because a guard that cleaned the
+        // bytes up front would settle what UTF-16, a comment behind
+        // a brace or an unquoted key means by accident. A truncated source already refuses
+        // for its size, and the cut is this guard's own, so it
+        // doesn't also claim the whole file wouldn't parse.
+        if !*truncated && uninspectable_content(bytes) {
+            reasons.push(format!(
+                "{flag} starts like JSON but doesn't parse as it, so gh-paced can't \
+                 inspect the text inside it; send valid JSON, or plain text that \
+                 doesn't open as a JSON object or array"
+            ));
+        } else if *json || crate::identity::looks_like_json(bytes) {
             // The duplicate-aware reader, since an escaped first
-            // `body` beside a small second one is still data gh sends.
-            // A JSON-shaped source answers wherever it stands, not
-            // only on `--input`, because a field file or a body file
-            // can carry the same escaped string. When it starts like
-            // JSON and doesn't parse — one level past the parser's
-            // recursion limit, NDJSON, trailing text, a byte order
-            // mark — nobody can say what its strings hold, so it
-            // refuses as uninspectable rather than falling through to
-            // the raw scan as clean text. Ordinary prose doesn't pay
-            // for that: the shared shape check wants JSON's own
-            // furniture behind the brace, so `{owner}/{repo}` and a
-            // Markdown link stay prose. A truncated source already
-            // refuses for its size, and the cut is this guard's own,
-            // so it doesn't also claim the whole file wouldn't parse.
-            match crate::identity::Json::parse(bytes) {
-                Some(value) => {
-                    let mut strings = Vec::new();
-                    value.strings(&mut strings);
-                    for s in strings {
-                        run = run.max(longest_base64_run(s.as_bytes()));
-                    }
+            // `body` beside a small second one is still data gh
+            // sends, and its strings answer at any depth of
+            // JSON inside a string, as `json_string_run` explains.
+            if let Some(value) = crate::identity::Json::parse(bytes) {
+                match json_string_run(&value, 0) {
+                    Some(inner) => run = run.max(inner),
+                    None if !*truncated => reasons.push(format!(
+                        "{flag} holds JSON inside a string that gh-paced can't inspect \
+                         to the bottom, because a level doesn't parse as JSON or the \
+                         nesting runs past {MAX_JSON_STRING_DEPTH} levels; send the \
+                         text itself rather than another encoding of it"
+                    )),
+                    None => {}
                 }
-                None if !*truncated && crate::identity::looks_like_json(bytes) => {
-                    reasons.push(format!(
-                        "{flag} starts like JSON but doesn't parse as it, so gh-paced can't \
-                         inspect the text inside it; send valid JSON, or plain text that \
-                         doesn't open as a JSON object or array"
-                    ));
-                }
-                None => {}
             }
         }
         if run > cfg.max_base64_run {
@@ -4451,5 +4853,299 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    /// A string holding JSON answers however many times it's
+    /// encoded. The credential check always recursed while this
+    /// guard decoded one level, so the same escaped run refused at
+    /// the top and ran one string in.
+    #[test]
+    fn json_inside_a_string_answers_at_any_depth() {
+        let cfg = Config {
+            max_body_bytes: 1 << 20,
+            ..Config::default()
+        };
+        let escaped = format!(r#"{{"body":"{}"}}"#, r"\u0041".repeat(1100));
+        let nest = |mut text: String, levels: usize| {
+            for _ in 0..levels {
+                text = serde_json::json!({ "data": text }).to_string();
+            }
+            text
+        };
+        for json in [true, false] {
+            for levels in [0, 1, 2, 3, 8] {
+                let sources = vec![src("--input", inline(&nest(escaped.clone(), levels)), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(m) if m.contains("base64")),
+                    "levels={levels} json={json}"
+                );
+            }
+            // Arrays, mixed nesting, duplicates and a stringified
+            // array take the same walk, because it follows the
+            // parsed value rather than a shape somebody tried.
+            let mixed = serde_json::json!({
+                "a": [1, {"b": nest(escaped.clone(), 1)}],
+                "small": "plain",
+            })
+            .to_string();
+            let array = serde_json::json!([nest(escaped.clone(), 2)]).to_string();
+            let duplicate = format!(
+                r#"{{"data":{},"data":"plain"}}"#,
+                serde_json::json!(escaped)
+            );
+            for text in [mixed, array, duplicate] {
+                let sources = vec![src("-b", inline(&text), json)];
+                assert!(
+                    matches!(evaluate(&sources, &cfg, None), Verdict::Refuse(_)),
+                    "{text:.80}"
+                );
+            }
+            // A level that doesn't parse is uninspectable rather
+            // than clean, a comment or an unquoted key included.
+            for inner in [
+                r#"{"body":}"#,
+                r#"{/*c*/"body":"x"}"#,
+                r#"{body:"x"}"#,
+                r#"{"a":1} trailing"#,
+                "[1,2,]",
+            ] {
+                let text = nest(inner.to_string(), 2);
+                let sources = vec![src("-b", inline(&text), json)];
+                let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
+                    panic!("{inner:?} ran inside a string, json={json}");
+                };
+                assert!(m.contains("can't inspect"), "{m}");
+            }
+        }
+        // The bound fails closed, and it stands exactly where the
+        // constant says: sixteen stringified levels of clean text
+        // run, and the seventeenth refuses rather than stopping
+        // clean at the level that could have hidden the run.
+        let clean = r#"{"body":"plain words"}"#.to_string();
+        for levels in [0, 1, 2, 16] {
+            let sources = vec![src("-b", inline(&nest(clean.clone(), levels)), false)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                "levels={levels}"
+            );
+        }
+        {
+            let levels = 17;
+            let sources = vec![src("-b", inline(&nest(clean.clone(), levels)), false)];
+            let Verdict::Refuse(m) = evaluate(&sources, &cfg, None) else {
+                panic!("levels={levels} stopped clean");
+            };
+            assert!(m.contains("16 levels"), "{m}");
+        }
+        // Prose in a string stays prose, brackets and all.
+        for text in [
+            r#"{"body":"{owner}/{repo} is a placeholder"}"#,
+            r#"{"body":"[text](https://example.invalid)"}"#,
+            r#"{"body":"{ viewer { login } }"}"#,
+            r#"{"body":"{a: viewer { login } }"}"#,
+        ] {
+            let sources = vec![src("-b", inline(text), false)];
+            assert!(
+                matches!(evaluate(&sources, &cfg, None), Verdict::Allow { .. }),
+                "{text}"
+            );
+        }
+    }
+
+    /// Comments, unquoted keys and wide encodings are data this
+    /// guard can't inspect, not prose it waves through. Each one
+    /// carried the same escaped run the plain spelling refused.
+    #[test]
+    fn json5_and_wide_encodings_are_uninspectable_content() {
+        let cfg = Config {
+            max_body_bytes: 1 << 20,
+            ..Config::default()
+        };
+        let run = r"\u0041".repeat(1100);
+        let stdin = vec![src("--input", SourceKind::Stdin, true)];
+        let body = vec![src("-b", SourceKind::Stdin, false)];
+        for text in [
+            format!(r#"{{/*c*/"body":"{run}"}}"#),
+            format!("{{//c\n\"body\":\"{run}\"}}"),
+            format!(r#"/* lead */{{"body":"{run}"}}"#),
+            format!("// lead\n{{\"body\":\"{run}\"}}"),
+            format!(r#"{{body:"{run}"}}"#),
+            format!(r#"{{$body:"{run}"}}"#),
+            format!(r#"{{body: /*c*/ "{run}"}}"#),
+            format!(r#"{{body:'{run}'}}"#),
+            format!(r#"[/*c*/"{run}"]"#),
+            "{a:1}".into(),
+            "{a:.5}".into(),
+            "{a:undefined}".into(),
+            "{é:1}".into(),
+            "[/*c*/1]".into(),
+        ] {
+            for sources in [&stdin, &body] {
+                assert!(
+                    matches!(
+                        evaluate(sources, &cfg, Some(text.as_bytes())),
+                        Verdict::Refuse(_)
+                    ),
+                    "{text:.60}"
+                );
+            }
+        }
+        // UTF-16 and UTF-32, either endianness, with a mark or
+        // without one. Clean JSON refuses too, since nobody here
+        // read the strings inside it.
+        let wide = |text: &str, width: usize, at: usize, mark: &[u8]| {
+            let mut out = mark.to_vec();
+            for byte in text.bytes() {
+                let mut unit = vec![0u8; width];
+                unit[at] = byte;
+                out.extend(unit);
+            }
+            out
+        };
+        let json = format!(r#"{{"body":"{run}"}}"#);
+        for (width, at, mark) in [
+            (2, 0, &[][..]),
+            (2, 1, &[]),
+            (2, 0, &[0xff, 0xfe]),
+            (2, 1, &[0xfe, 0xff]),
+            (4, 0, &[]),
+            (4, 3, &[]),
+            (4, 0, &[0xff, 0xfe, 0, 0]),
+            (4, 3, &[0, 0, 0xfe, 0xff]),
+        ] {
+            for text in [
+                json.as_str(),
+                r#"{"body":"plain"}"#,
+                "[1,2,3]",
+                r#"{/*c*/"a":1}"#,
+            ] {
+                let bytes = wide(text, width, at, mark);
+                assert!(
+                    matches!(evaluate(&body, &cfg, Some(&bytes)), Verdict::Refuse(_)),
+                    "width={width} at={at} {text:.40}"
+                );
+            }
+            // The same encoding carrying prose stays prose, exactly
+            // as the UTF-8 spelling does.
+            let bytes = wide("{owner}/{repo} and plain words", width, at, mark);
+            assert!(matches!(
+                evaluate(&body, &cfg, Some(&bytes)),
+                Verdict::Allow { .. }
+            ));
+        }
+        // Prose the narrow shape must not eat, and valid JSON.
+        for text in [
+            "{owner}/{repo} is a placeholder",
+            "{ viewer { login } }",
+            "{a: viewer { login } }",
+            "{a(b:1)}",
+            "/* a comment */ plain words",
+            "// a comment\nplain words",
+            "[text](https://example.invalid)",
+            r#"{"body":"plain words"}"#,
+            "[1,2,3]",
+        ] {
+            assert!(
+                matches!(
+                    evaluate(&body, &cfg, Some(text.as_bytes())),
+                    Verdict::Allow { .. }
+                ),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// An email is a certificate identity, and a pattern for one
+    /// isn't a fetched URL. The target reading refused the first
+    /// while nothing captured the second to judge at all.
+    #[test]
+    fn a_cert_identity_keeps_its_email_and_its_regex_is_judged() {
+        for value in [
+            "user@example.com",
+            "first.last+tag@sub.example.co.uk",
+            "user@intranet",
+            "user@example.com.",
+            "FAKE-SYNTH-123456@intranet",
+            "https://github.com/o/r/.github/workflows/ci.yml@refs/heads/main",
+            "https://tenant.example/o/r/.github/workflows/ci.yml@refs/tags/v1",
+            "spiffe://example.org/workload",
+            "urn:isbn:0451450523",
+            "example.com",
+            "127.0.0.1",
+        ] {
+            assert_eq!(
+                cert_identity_credential(value, "octocat", false),
+                None,
+                "{value:?}"
+            );
+        }
+        for value in [
+            "https://user:FAKE-SYNTH-123456@example.com/x",
+            "https://FAKE-SYNTH-123456@example.com/x",
+            "https://example.com/x?access_token=FAKE-SYNTH-123456",
+            "user:FAKE-SYNTH-123456@example.com",
+            "user@example.com/path",
+            "user@example.com:8443",
+            "a@b@example.com",
+            "user%40example.com",
+            "user@example.com?token=FAKE-SYNTH-123456",
+            "//FAKE-SYNTH-123456@example.com/x",
+        ] {
+            assert!(
+                cert_identity_credential(value, "octocat", false).is_some(),
+                "{value:?}"
+            );
+        }
+        for value in [
+            r"^user@example\.com$",
+            r"^https://github\.com/o/r/\.github/workflows/.*@refs/heads/main$",
+            ".*@example.com",
+            "https://FAKE-SYNTH-123456@example.com/x",
+        ] {
+            assert_eq!(
+                cert_identity_credential(value, "octocat", true),
+                None,
+                "{value:?}"
+            );
+        }
+        for value in [
+            "https://user:FAKE-SYNTH-123456@example.com/x",
+            r"https://user:FAKE-SYNTH-123456\@example.com/x",
+            "https://example.com/x?access_token=FAKE-SYNTH-123456",
+            "user:FAKE%40example.com",
+        ] {
+            assert!(
+                cert_identity_credential(value, "octocat", true).is_some(),
+                "{value:?}"
+            );
+        }
+        // Both flags are captured wherever they stand, in either
+        // spelling, so the wrapper has something to judge.
+        let c = classify(&argv(&["attestation", "verify"]), &Config::default());
+        for rest in [
+            argv(&[
+                "artifact.bin",
+                "--owner",
+                "o",
+                "--cert-identity",
+                "user@example.com",
+            ]),
+            argv(&["artifact.bin", "--cert-identity=user@example.com"]),
+            argv(&[
+                "artifact.bin",
+                "--cert-identity-regex",
+                "^user@example\\.com$",
+            ]),
+            argv(&["artifact.bin", "--cert-identity-regex=^x$"]),
+        ] {
+            let parsed = target_args(&c, &rest);
+            assert_eq!(parsed.named.len(), 1, "{rest:?}: {:?}", parsed.named);
+            assert!(parsed.named[0].0.starts_with("cert-identity"));
+        }
+        let c = classify(&argv(&["pr", "view"]), &Config::default());
+        assert_eq!(
+            target_args(&c, &argv(&["--cert-identity-regex=^x$", "1"])).named,
+            [("cert-identity-regex", "^x$".to_string())]
+        );
     }
 }

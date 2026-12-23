@@ -132,3 +132,60 @@ def test_git_backend_retry_on_conflict_does_not_clobber(tmp_path: Path) -> None:
         "g.ours",
     }
     assert injected["done"]  # the conflict path actually fired
+
+
+def test_git_backend_never_runs_the_checkouts_git_through_an_empty_path_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The backend handed a bare "git" to a spawn whose working
+    # directory is the fresh checkout, so an empty PATH entry meant
+    # that checkout. A fetched branch carrying an executable ./git
+    # ran it for the add, commit and push after checkout — the fake
+    # tools git plants exactly that file on checkout here — and the
+    # publish still reported success.
+    import json
+    import sys
+
+    record, stray = tmp_path / "record", tmp_path / "stray"
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    fake = tools / "git"
+    planted_body = f"#!{sys.executable}\nopen({str(stray)!r}, 'a').write('x')\n"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"open({str(record)!r}, 'a').write("
+        "json.dumps([os.getcwd(), *sys.argv[1:]]) + '\\n')\n"
+        "if sys.argv[1:2] == ['checkout']:\n"
+        "    planted = os.path.join(os.getcwd(), 'git')\n"
+        f"    open(planted, 'w').write({planted_body!r})\n"
+        "    os.chmod(planted, 0o755)\n"
+        "sys.exit(1 if sys.argv[1:2] == ['show'] else 0)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f":{tools}")
+    backend = sync.GitBranchBackend("unused", "br")
+    merged = backend.publish(_delta("g.a", 1.0))
+    assert S.summary_stats(merged) == (1, 1, 1)
+    assert not stray.exists(), "the checkout's planted ./git ran"
+    calls = [json.loads(line) for line in record.read_text().splitlines()]
+    checkout = next(call for call in calls if call[1] == "checkout")
+    # The tools git answered every call in the checkout that holds
+    # the planted file, push included, not only the ones before it.
+    after = [call[1:] for call in calls if call[0] == checkout[0]]
+    assert after[-3:] == [
+        ["add", sync.summary_object_name(MID, CC)],
+        ["commit", "-q", "-m", f"profile-summary: {MID}/{CC}"],
+        ["push", "origin", "HEAD:br"],
+    ]
+    # With no nonempty entry holding a git, the backend refuses by
+    # name rather than falling back to the working directory's file.
+    planted_dir = tmp_path / "planted"
+    planted_dir.mkdir()
+    decoy = planted_dir / "git"
+    decoy.write_text(f"#!{sys.executable}\nopen({str(stray)!r}, 'a').write('x')\n")
+    decoy.chmod(0o755)
+    monkeypatch.setenv("PATH", ":")
+    with pytest.raises(sync.SyncError, match="git isn't in a nonempty PATH"):
+        sync._run_git(["status"], planted_dir, timeout=10, check=True)
+    assert not stray.exists()

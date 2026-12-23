@@ -16,6 +16,8 @@ pub mod mechanism;
 pub mod model;
 pub mod plan;
 pub mod priority;
+#[cfg(all(test, unix))]
+mod test_fakes;
 
 pub use classify::{classify_pr, classify_state, ClassifyConfig, FlakySignature};
 pub use collect::{collect_graph, CollectOptions};

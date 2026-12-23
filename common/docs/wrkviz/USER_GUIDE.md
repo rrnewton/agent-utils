@@ -1036,12 +1036,22 @@ refuses by name rather than being skipped, a bare value resolving through a
 nonempty entry before it's judged, so `GH_PACED_REAL_GH=gh` works through the
 resolver now. The judgment scans any readable file that isn't a plausible ELF
 binary, shebang or not, in both editions, and a read that fails counts too. The
-kernel isn't the only reader, since gh-paced's spawn retries a file with no exec format
-through `/bin/sh` even though Python's own spawn raises for one, so deleting the
-shebang — or opening with a mark, a blank line or bare ELF magic — still leaves a
-script the shell runs once gh-paced gets it. Scanning a non-ELF binary can therefore
-skip one that merely carries the word, while a copy of the pacer, a symlink alias and
-a name built from strings don't name it. Gh-paced makes that judgment again at its own
+kernel isn't the only reader, since gh-paced's pre-exec spawn retries a file with no
+exec format through `/bin/sh` even though Python's own spawn raises for one, so
+deleting the shebang — or opening with a mark, a blank line or bare ELF magic —
+still leaves a script the shell runs once gh-paced gets it. Scanning a non-ELF
+binary can therefore skip one that merely carries the word, while a copy of the
+pacer, a symlink alias and a name built from strings don't name it. Only a header
+whose class, encoding, type and program-header table all agree skips the scan, and
+that skip is a heuristic rather than a proof the kernel could load the file. A
+crafted header satisfying every checked field — for example a foreign machine, a
+newline in the identification bytes, and one zeroed in-file program header — in
+front of a shell script skips the scan too; the kernel answers `ENOEXEC`,
+gh-paced's pre-exec spawn retries the file through `/bin/sh`, and the script runs
+under whatever account it names. It belongs with the hostile-configuration limits
+beside a pacer copy and a symlink alias, not with the accidental wrappers the scan
+stops, and both resolver mirrors pin it in a test. The ELF reading didn't get
+stronger when this limit was named, and no wrkviz behaviour changed with it. Gh-paced makes that judgment again at its own
 door, which is what covers a direct call and `gh-team` beside the resolvers. One rule covers `$GH_HOST` and
 `$GH_TEAM_HOST` — each validated and normalized, a trailing colon going only
 when it's an empty port so `x.example:8443:` is invalid,
@@ -1063,9 +1073,13 @@ nonempty entry at construction and an empty command raises at construction
 too, rather than failing as a fetch later, and a string isn't split. Construction
 alone isn't the guard, though, because `argv` is a list a caller can clear afterwards
 and a cleared one ran a planted `./api`, since `api` became the program behind the
-empty PATH entry. The spawn therefore judges the command again, before `api` joins the
-line; an empty command refuses there, and a
-bare rewrite resolves from a nonempty entry or refuses. That route
+empty PATH entry. Every Python *GitHub* transport that shares this resolver judges
+its `GhCommand` again at the spawn seat, this metadata transport included, so the
+spawn here judges the command again before `api` joins the line, as the other
+edition's spawn seat does. An empty command refuses there, and a bare rewrite
+resolves from a nonempty entry or refuses. Other Python spawns in this area carry
+no `GhCommand` at all and resolve their programs through the same nonempty-entry
+reading, which is why the claim names GitHub transports rather than every spawn. That route
 reads no host, although the ambient host variables still travel, so a wrapper
 named there can refuse an invalid one before the pin matters. A resolver
 refusal on the default route records a fetch failure for that pull and keeps the

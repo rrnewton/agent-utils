@@ -16,7 +16,7 @@ use, declare the dependency; the crate and its import name are the same word:
 
 ```toml
 [dependencies]
-dagrun = "0.30"
+dagrun = "0.31"
 ```
 
 ```rust
@@ -52,10 +52,11 @@ width map.
 
 A `github-artifacts:<name>[#<owner/repo>]` profile backend runs `gh` to list
 and download artifacts, and this edition resolves no identity of its own: it
-reads no account and no host at all. It does resolve the programs its sync
-backends spawn, though. `gh`, the `unzip` a download needs and the `git:`
-backend's `git` each name the canonical first executable in a nonempty `PATH`
-entry or refuse by name, so an empty entry can't run the working directory's
+reads no account and no host at all, and it doesn't use the resolver. It does
+resolve the programs its sync backends spawn, though. `gh`, the `unzip` a
+download needs and the `git:` backend's `git` each name the canonical first
+executable in a nonempty `PATH` entry or refuse by name, so they get the
+nonempty-entry resolution without the resolver's identity judgment, so an empty entry can't run the working directory's
 copy, a non-UTF-8 entry survives as bytes, and a relative entry counts from
 dagrun's own directory rather than from the fresh checkout the child runs in.
 That last one is a break worth knowing about, since a relative entry that used

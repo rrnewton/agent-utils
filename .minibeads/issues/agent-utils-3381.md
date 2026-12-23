@@ -751,8 +751,9 @@ name's `=` or an innocent `per_page` is a field to a restricted entry. The
 admin example says it restricts every field a reading sends now, since "body
 fields" was the claim a matrix suffix disproved. A preview name is a short
 hyphenated word rather than a list of headers somebody tried, so `Inertia`, a
-control character trimming used to hide and a token standing where a name
-belongs all refuse. Front-end acceptance of any of these shapes stays
+control character trimming used to hide refuse, although that shape stops a
+long unbroken or wholly hex token rather than every token; `hunter2` has a
+preview name's shape and reads, whatever this paragraph first claimed. Front-end acceptance of any of these shapes stays
 inference nobody here has confirmed.
 
 One shared reader finds the key before a separator for the credential scan,
@@ -761,7 +762,11 @@ parse refuses as uninspectable in the credential check and the content guard
 alike, wherever the source stands, with the bytes answering for a float
 outside the finite range before the parser sees it, since feature unification
 from another crate shouldn't decide whether `1e999` parses. Clean contents
-refuse too, while `{owner}/{repo}` stays prose and a long integer runs. What
+refuse too, while `{owner}/{repo}` stays prose. A long integer didn't run,
+whatever this paragraph first said: an integer inside the finite `f64` range
+stands exactly as written, and an out-of-range one refuses beside `1e999`, as
+the shipped test asserted. Uninspectable JSON also split by route, 64 on api
+sources that meet the credential check first and 65 on non-api bodies. What
 stands in a field value decides the reading: assignment lines catch canonical
 YAML, TOML, INI and a Markdown code block's `TOKEN=…`, XML counts however
 it's printed, and GraphQL reads as code with its aliases, variable uses,
@@ -784,19 +789,25 @@ resolver copy, magic alone included in what gets scanned, because the suite
 establishes directly that a spawn retries a file with no exec format through
 `/bin/sh`. A read that fails counts, a fixed location has to be executable by
 this user, and a pacer copy, a symlink alias and a string-built name stay named
-limits beside the non-ELF binary the scan can refuse for carrying the word.
+limits beside the non-ELF binary the scan can refuse for carrying the word, and a
+crafted plausible ELF header in front of a shell script skipped the scan and ran
+the inner account on every route without being named at all.
 Python's planner wraps every spawn failure into the error enrichment and
 retirement permissions already catch, which makes the degradation true only
-now; a missing gh at collection still exits 2, an empty `--gh-cmd` refuses at
-the first call in both editions rather than earlier in either, and every Python
-transport judges its command again at the spawn. Only a letter a priced command
+now; a missing gh at collection still exits 2. An empty `--gh-cmd` stayed empty
+in Python, but Rust still refused it while parsing in that round, so the claim
+that neither edition refused earlier than the first call wasn't true, and every
+Python *GitHub* transport judges its `GhCommand` at the spawn rather than every
+Python spawn. Only a letter a priced command
 is known to give a value stops the limit scan, so `browse -cL0` runs and
 `pr list -bL100000` prices, while the body scan keeps the broader question on
 purpose. The process tests plant an executable decoy under the exact spelling
 each seam could run and read a marker or a record back, rather than re-deriving
-a path from the resolver's return value, and executables are written by a child
-process now, since a sibling thread's fork inheriting a write descriptor was the
-`Text file busy` race the previous round noted.
+a path from the resolver's return value, and most executables were written by a
+child process by then, since a sibling thread's fork inheriting a write
+descriptor was the `Text file busy` race the previous round noted. The Rust
+planner's `recording_fake` still wrote in process, though, and dagrun's rebuilt
+sync test asserted only its child's exit, so each seam wasn't covered yet.
 
 This round takes gh-paced 0.8.0, wrkviz 0.7.0, dagrun 0.30.0 and the planner
 0.7.0, each its own breaking minor, with every version copy moved: manifests,
@@ -823,6 +834,121 @@ wrkviz turns on serde's arbitrary precision and a number shouldn't answer two
 ways.
 Full validate and the farm haven't run and the host wasn't hot, so this says
 nothing yet about a hot host or about what only the real CLI could confirm.
+
+A CHANGES review of that round reran every exact case from the round before and
+watched them all answer the safe way. The resolver and Python planner work held
+outright and the counts reproduced exactly, which is worth saying because the
+previous round's couldn't. What stopped the commit was neighbours of the new
+readers themselves, starting with ordinary work: an issue body opening "[1]
+First, we tried the cache…" refused as uninspectable JSON, a legal 120 KB
+endpoint took a release build about 11 seconds and nearly 7 GB, `token=""FAKE-…`
+landed in the audit in full, and the endpoint folded `Query=` while the field
+beside it wanted the exact word. The embedded `--help` still carried the previous
+round's disproved claims. The corrections sit in the changelog entries that made
+those claims, and in the paragraphs above where this issue repeated them.
+
+JSON shape needs document furniture now rather than one character behind a brace.
+A plain container closing into prose runs, footnotes, checkboxes, years and
+`[[1]] nested…` included, while `{"a":1} is what came back` is uninspectable
+wherever the text goes afterward. Comments and unquoted keys count as JSON5
+furniture, UTF-16 and UTF-32 answer in both endiannesses provided the first unit
+is ASCII, the credential check recurses at any depth, and the content guard gives
+sixteen stringified levels a run and the seventeenth a 65. A numeric YAML flow
+mapping pays for that reach beside a bare-word one that reads as config. An empty
+value can't hide the real one, and each assignment answers for itself, so a
+second shell assignment, YAML flow, block scalars, anchors and multiline values,
+the other comment markers, `.netrc`, Dockerfile `ENV`, Negotiate, NTLM and
+Digest, and a token inside an XML comment refuse without leaking into the audit.
+Key material fails closed the way modifiers already did, invented tails and
+unknown joinings included, with the benign lists as the only escape; a wholly new
+stem is still outside the vocabulary. `${{ secrets.… }}`, status reports, YAML
+booleans and `calling_code: 44` run again, and a password that's really `expired`
+travelling is the plain price. An unlisted `FOO_PATH` and `SHELL` go with the code
+paths while `GH_PATH` is deliberately kept, Go's unused-word limit stays named,
+and an email `--cert-identity` runs again beside a judged regex, with
+`FAKE-SYNTH-123456@intranet` running as an identity because nothing can tell a
+local part from a token. A GraphQL comment, a plain-words passphrase on one line
+still travel, issue and pull-request body files meet only the content guard
+rather than the credential check, and the guides name them where a reader
+meets them.
+
+One `query_key` reads endpoints, fields and inputs at any depth, so `Query=`,
+quoted, spaced, dotted and bracketed spellings answer the same way in a field as
+on the endpoint while ordinary directives still read. Two exotic spellings don't
+agree and are named rather than left for the next review: `graphql;qu{ery}=mutation`
+reads while the field writes, and a valueless `graphql;query x;` reads because the
+segment doesn't end in the word. Colon assignments charge `priority:high` as a
+field, a valueless `query` in the middle of a URL document writes, and the
+mutation word in the variables writes only behind a URL query. A branch's `=`
+still names a field, and a preview name is a shape rather than a proof, so
+`hunter2` reads. The endpoint scan stores ranges into text that stands once, and
+the named 120 KB case went to 13 ms at 8 MB in release on a hot machine; matrix
+cases are linear rather than fast, and the shipped test touches no clock. "One
+table of facts" is two tables with a cross-check now, and the documents say
+exactly what that check holds and what it doesn't.
+
+Only an ELF header whose class, encoding, type and program-header table all agree
+skips the real-gh scan, and that skip is a heuristic rather than a proof the
+kernel could load the file. A crafted header satisfying every checked field — for
+example a foreign machine, a newline in the identification bytes, and one zeroed
+in-file program header — in front of a shell script skips the scan too; the
+kernel answers `ENOEXEC`, gh-paced's pre-exec spawn retries the file through
+`/bin/sh`, and the script runs under whatever account it names. It belongs with
+the hostile-configuration limits beside a pacer copy and a symlink alias, not with
+the accidental wrappers the scan stops, and tests pin it because the reading
+itself didn't get stronger. Python dagrun's git backend resolves git in the parent
+to the canonical first executable in a nonempty entry and refuses by name, so a
+checkout-planted `./git` can't answer and a relative entry counts from the
+parent's directory. Rust dagrun and the Rust planner don't use the resolver, so
+their programs get nonempty-entry resolution without the identity judgment. An
+empty `--gh-cmd` refuses at the first call in both planner editions now: Rust's
+flat parser prints help, quickstart and the guide and accepts a fixture plan,
+Python's subcommand-shaped parser refuses `quickstart --gh-cmd ""` as unrecognized
+whatever its value, a missing value refuses while parsing in both, and whitespace
+isn't trimmed. The Rust planner writes its executable fakes through a child in
+`test_fakes.rs`, and dagrun's sync test asserts the child's own output, so the
+child-writer claim finally covers the seams it named. The planner changelog's
+invented `_run` clauses are corrected where they stood: status 2, a wrapped
+argument list that's too long, and no timeout in `_run` at all.
+
+This round takes gh-paced 0.9.0, wrkviz 0.7.1, dagrun 0.31.0 and the planner
+0.8.0 — minors below 1.0 where refusals or prices moved, and a patch for
+wrkviz, whose behaviour didn't — with every version copy moved: manifests,
+`__init__` versions, `Cargo.lock`, the planner's version and guide test pins, and
+the dependency snippets in the fragments and their rendered guides. Dagrun's Rust
+production behaviour didn't change apart from its tests, wrkviz's didn't change at
+all, and Python's planner timing was already the one the documents described.
+
+Verification is hermetic and focused, against recorder fakes with synthetic
+values under `env -i`, with no gh on `PATH`, no gh configuration or credentials,
+and no network; Cargo ran locked and offline. The Python count names its scope
+exactly: eight files — `test_gh_resolve.py`, `test_githubhost_rollup.py`,
+`test_gh_resolve_copies.py`, `test_planner_cli.py`, `test_planner_priority.py`,
+`test_timeline_github_metadata.py`, `test_timeline_github_enrich.py` and
+`test_sync.py` — ran under a hostile ambient account
+(`GH_PACED_ACCOUNT=hostile-ambient`) and passed 223 tests, which isn't the
+Python suite. On the Rust side, the combined
+`cargo test --locked --offline -p gh-paced -p pr-landing-planner -p wrkviz
+--lib` passed 233 gh-paced, 71 planner and 48 wrkviz library tests, which
+matters beside the gh-paced-only run because wrkviz turns on serde's arbitrary
+precision and a number shouldn't answer two ways. `cargo test -p gh-paced
+--tests` passed 233 library, 128 cli, 9 conformance, 11 gh-team and 32 replay
+tests, `cargo test -p dagrun --lib sync::` passed its 6 sync tests with 546
+filtered out, and the gh-paced doctests held none. Clippy with warnings refused
+across the four packages, the format check, strict mypy on the eight touched
+Python files, and the embedded-guide, editions, documented-defaults, site,
+confidential-name, client-name, issue-number, issue-parse, tool-version and
+standalone-document spot checks were all clean; the full standalone subset
+check, which builds wheels and searches system directories, didn't run. The
+host carried a load of about 50 to 57 through that run, so it wasn't hot,
+although the endpoint measurement beside it was taken on a hot machine at a
+load around 80. Full validate and the farm haven't run, so this says nothing
+yet about what they'd find. Front-end acceptance also stays inference: whether
+GitHub or a front end would honour a matrix parameter, a `Query=` field, JSON5,
+UTF-16 bytes, a colon assignment or an override spelling isn't something a fake
+can confirm, and what the observations cover is what the fake received, the
+exit, the cost and the audit record.
+
 
 ## Terms
 

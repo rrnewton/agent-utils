@@ -991,6 +991,30 @@ def test_deleting_the_shebang_doesnt_answer_as_the_real_gh(tmp_path: Path) -> No
     )
     assert command.argv[-3:] == ["--real-gh", str(elf.resolve()), "--"]
     assert command.argv[0] == str(paced.resolve())
+    # The stated limit of that skip, so the guides can't quietly
+    # promise more: the same header with a foreign machine and a
+    # newline in the identification bytes, in front of a shell script
+    # naming gh-paced, still skips the scan and answers on a PATH
+    # candidate and a configured one alike. The kernel answers
+    # ENOEXEC for it and gh-paced's pre-exec spawn ran the script
+    # through /bin/sh in a probe, which is why this sits with the
+    # hostile-configuration limits rather than with the accidental
+    # wrappers above. Identical in the Rust mirror.
+    crafted = bytearray(_elf()[: -len(b"gh-paced")])
+    crafted[7] = 0x0A
+    crafted[18:20] = (10).to_bytes(2, "little")
+    polyglot = _bytes(
+        tmp_path / "polyglot" / "gh",
+        bytes(crafted) + b'\nexec /elsewhere/gh-paced --account somebody-else -- "$@"\n',
+    )
+    for env in (
+        _env(tmp_path / "paced", polyglot.parent, tmp_path / "real",
+             GH_PACED_ACCOUNT="example-user"),
+        _env(tmp_path / "paced", GH_PACED_ACCOUNT="example-user",
+             GH_PACED_REAL_GH=str(polyglot)),
+    ):
+        command = resolve_gh(env, use_source_root=False)
+        assert command.argv[-3:] == ["--real-gh", str(polyglot.resolve()), "--"]
 
 
 # Script shapes, identical in the Rust mirror.

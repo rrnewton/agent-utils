@@ -173,16 +173,17 @@ fn required_value(
     index: &mut usize,
     inline: Option<&str>,
     flag: &str,
+    empty_is_a_value: bool,
 ) -> Result<String, String> {
     if let Some(value) = inline {
-        if value.is_empty() {
+        if value.is_empty() && !empty_is_a_value {
             return Err(format!("{flag} requires a value"));
         }
         return Ok(value.to_owned());
     }
     *index += 1;
     args.get(*index)
-        .filter(|value| !value.is_empty())
+        .filter(|value| empty_is_a_value || !value.is_empty())
         .cloned()
         .ok_or_else(|| format!("{flag} requires a value"))
 }
@@ -207,7 +208,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             .map_or((argument.as_str(), None), |(flag, value)| {
                 (flag, Some(value))
             });
-        let mut value = || required_value(args, &mut index, inline, flag);
+        // --gh-cmd alone keeps an explicitly empty value, as the Python
+        // edition does: the host stores the string and refuses it at the
+        // first call, so help and quickstart still print. A missing
+        // value still refuses here, and every other flag's empty value
+        // does too.
+        let mut value = || required_value(args, &mut index, inline, flag, flag == "--gh-cmd");
         match flag {
             "-h" | "--help" => options.help = true,
             "--userguide" => options.userguide = true,
@@ -594,19 +600,81 @@ mod tests {
     }
 
     #[test]
+    fn an_explicitly_empty_gh_cmd_refuses_at_the_first_call_not_while_parsing() {
+        // The parser used to filter an empty value out, so `--help
+        // --gh-cmd ""` exited 2 here where Python printed help: nothing
+        // had called gh yet. The string reaches the host now, and the
+        // first live call refuses it before anything spawns.
+        for args in [
+            vec!["--help", "--gh-cmd", ""],
+            vec!["--help", "--gh-cmd="],
+            vec!["quickstart", "--gh-cmd", ""],
+            vec!["quickstart", "--gh-cmd="],
+        ] {
+            let (code, stdout, stderr) = invoke(&args);
+            assert_eq!(code, 0, "{args:?}: {stderr}");
+            assert!(!stdout.is_empty(), "{args:?} printed nothing");
+        }
+        for gh_cmd in [vec!["--gh-cmd", ""], vec!["--gh-cmd="]] {
+            let mut args = vec!["plan", "--repo", "OWNER/NAME", "--no-archive"];
+            args.extend(gh_cmd);
+            let (code, _, stderr) = invoke(&args);
+            assert_eq!(code, 2, "{args:?}");
+            assert!(stderr.contains("empty program"), "{args:?}: {stderr}");
+        }
+        // The carve-out is --gh-cmd's alone, and it doesn't cover a
+        // missing value: every other valued flag's empty value, in
+        // either spelling, still refuses while parsing.
+        let (code, _, stderr) = invoke(&["--help", "--gh-cmd"]);
+        assert_eq!(code, 2);
+        assert!(stderr.contains("--gh-cmd requires a value"), "{stderr}");
+        for flag in [
+            "--repo",
+            "--base",
+            "--prs",
+            "--git-dir",
+            "--remote",
+            "--landing-context",
+            "--net-wrapper",
+            "--conflict-detector",
+            "--fixture",
+            "--gate-check",
+            "--flaky-signatures",
+            "--outage-min-prs",
+            "--freshness-max-behind",
+            "--priority-source",
+            "--priority-label-pattern",
+            "--priority-cmd",
+            "--format",
+            "--archive-dir",
+            "--warn-threshold",
+        ] {
+            let inline = format!("{flag}=");
+            for args in [vec!["--help", flag, ""], vec!["--help", inline.as_str()]] {
+                let (code, _, stderr) = invoke(&args);
+                assert_eq!(code, 2, "{args:?}");
+                assert!(
+                    stderr.contains(&format!("{flag} requires a value")),
+                    "{args:?}: {stderr}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn docs_are_rust_package_specific() {
         assert!(quickstart().contains("cargo install"));
         assert!(USER_GUIDE.contains("cargo install pr-landing-planner"));
-        assert!(USER_GUIDE.contains("pr-landing-planner = \"0.7\""));
+        assert!(USER_GUIDE.contains("pr-landing-planner = \"0.8\""));
         assert!(help().contains("none, labels, or command"));
         assert!(!help().to_lowercase().contains("beads"));
         // G1: replaces the differential `version` byte-equality case and the
         // Rust half of guide:py/rs (compare_package_guides). The literal
         // golden fails if the version bumps without updating this test.
-        assert_eq!(VERSION, "0.7.0");
+        assert_eq!(VERSION, "0.8.0");
         let (code, version, _) = invoke(&["--version"]);
         assert_eq!(code, 0);
-        assert!(version.starts_with("pr-landing-planner 0.7.0\ncommit "));
+        assert!(version.starts_with("pr-landing-planner 0.8.0\ncommit "));
         let (code, guide, _) = invoke(&["--userguide"]);
         assert_eq!(code, 0);
         assert!(guide.len() > 500, "guide too short: {}", guide.len());
@@ -677,13 +745,26 @@ mod tests {
         }
     }
 
-    fn temp_file(name: &str, text: &str) -> PathBuf {
+    fn temp_path(name: &str) -> PathBuf {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("planner-cli-{}-{nonce}-{name}", std::process::id()));
+        std::env::temp_dir().join(format!("planner-cli-{}-{nonce}-{name}", std::process::id()))
+    }
+
+    fn temp_file(name: &str, text: &str) -> PathBuf {
+        let path = temp_path(name);
         fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// A fake the planner itself spawns, so a child writes it: an
+    /// in-process write is the "Text file busy" race `test_fakes`
+    /// describes, and fixtures nothing executes don't need it.
+    #[cfg(unix)]
+    fn temp_executable(name: &str, text: &str) -> PathBuf {
+        let path = temp_path(name);
+        crate::test_fakes::write_executable(&path, text);
         path
     }
 
@@ -1430,7 +1511,6 @@ Summary
     #[cfg(unix)]
     fn live_list_refusals_exit_two_via_cli() {
         // G5: replaces reject:live-list-* (fake gh, exit 2 + stderr cause).
-        use std::os::unix::fs::PermissionsExt;
         let limit_payload = {
             let entries: Vec<String> = (0..500)
                 .map(|number| format!("{{\"number\": {number}}}"))
@@ -1446,16 +1526,13 @@ Summary
             ),
             ("limit-reached", limit_payload, "500-item limit"),
         ] {
-            let script = temp_file(
+            let script = temp_executable(
                 &format!("fake-gh-{label}"),
                 &format!(
                     "#!/bin/sh\nprintf %s '{}'\n",
                     payload.replace('\'', "'\\''")
                 ),
             );
-            let mut permissions = fs::metadata(&script).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&script, permissions).unwrap();
             let script_arg = script.to_string_lossy().into_owned();
             let git_dir = std::env::temp_dir().to_string_lossy().into_owned();
             let (code, _, stderr) = invoke(&[

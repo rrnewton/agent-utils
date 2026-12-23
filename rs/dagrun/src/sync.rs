@@ -831,8 +831,17 @@ mod tests {
         // binary, since tests share this process's directory.
         use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
         use std::os::unix::fs::PermissionsExt as _;
-        let Some(dir) = std::env::var_os("DAGRUN_SYNC_PATH_TEST_DIR").map(PathBuf::from) else {
+        // The marker is what says this copy is the child, not the
+        // variable alone: an ambient DAGRUN_SYNC_PATH_TEST_DIR used
+        // to make the first copy run in whatever directory it named,
+        // so a value without the parent's marker is ignored here and
+        // overwritten for the child below.
+        let child_dir = std::env::var_os("DAGRUN_SYNC_PATH_TEST_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.join(".sync-path-child").is_file());
+        let Some(dir) = child_dir else {
             let dir = unique_dir("path");
+            fs::write(dir.join(".sync-path-child"), "").unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -843,11 +852,21 @@ mod tests {
                 .current_dir(&dir)
                 .output()
                 .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success(),
-                "{}{}",
-                String::from_utf8_lossy(&output.stdout),
+                "{stdout}{}",
                 String::from_utf8_lossy(&output.stderr)
+            );
+            // Libtest exits 0 when a filter matches nothing, so the
+            // exit alone would let a rename turn this vacuous in
+            // silence: the child has to say it ran this one test.
+            assert!(
+                stdout.contains("running 1 test")
+                    && stdout
+                        .contains("sync::tests::sync_programs_never_come_from_an_empty_path_entry")
+                    && stdout.contains("1 passed; 0 failed"),
+                "the child didn't run exactly this test:\n{stdout}"
             );
             let _ = fs::remove_dir_all(&dir);
             return;
@@ -964,6 +983,41 @@ mod tests {
             assert!(calls.contains(want), "{want} not in {calls}");
         }
         assert!(!stray.exists());
+        // A publish, not only a download: the tools git plants an
+        // executable ./git in the fresh checkout on checkout, the way
+        // a fetched branch carrying one would, and the add, commit and
+        // push that run in that checkout behind the empty entry still
+        // have to be the tools git. Python's backend ran the planted
+        // file for exactly those calls before it resolved git here.
+        fake(
+            &dir.join("tools/git"),
+            &record,
+            &format!(
+                "if [ \"$1\" = checkout ]; then printf '#!/bin/sh\\nprintf x >> {} \\n' \
+                 > ./git; /bin/chmod 755 ./git; fi\n\
+                 if [ \"$1\" = show ]; then exit 1; fi\nexit 0\n",
+                stray.display()
+            ),
+        );
+        let _ = fs::remove_file(&record);
+        assert_eq!(
+            summary::summary_stats(&pub_delta(&git, "g.b", 1.0)),
+            (1, 1, 1)
+        );
+        let calls = fs::read_to_string(&record).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert!(
+            lines.iter().all(|line| line.contains("tools/git ")),
+            "{calls}"
+        );
+        for (line, want) in lines[lines.len() - 3..].iter().zip([
+            "tools/git add ",
+            "tools/git commit -q -m profile-summary: ",
+            "tools/git push origin HEAD:profile-data",
+        ]) {
+            assert!(line.contains(want), "{want} not in {line}");
+        }
+        assert!(!stray.exists(), "the checkout's planted ./git ran");
 
         // Slash names stand, empty ones refuse, and a non-UTF-8 entry
         // names its own file rather than the replacement-character decoy.

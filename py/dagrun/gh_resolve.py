@@ -170,8 +170,11 @@ def _variable(env: Mapping[str, str], name: str) -> str:
 class GhCommand:
     """The argv prefix that runs the GitHub CLI, plus its per-command environment.
 
-    Append gh's own arguments to ``argv`` and spawn with
-    ``env=command.environment()``. The environment lives beside the argv
+    Ask :meth:`spawn_argv` first, append gh's own arguments to what
+    it returns, and spawn with ``env=command.environment()``.
+    ``argv`` itself is a list a caller can have cleared or rewritten
+    since construction, so appending to it directly could make
+    ``api`` the program. The environment lives beside the argv
     rather than in a ``/usr/bin/env`` prefix, because a planner
     ``--net-wrapper`` would then see ``env`` where it expects ``gh`` and
     proxy or pane allowlists key on the program.
@@ -404,7 +407,31 @@ def _plausible_elf(head: bytes, length: int) -> bool:
     in a probe, so only a header whose class, encoding, type and
     program-header table all agree — the table inside a file of *length*
     bytes included — earns the skip. Anything this reading can't vouch
-    for gets scanned, which costs a read and never a wrong answer.
+    for gets scanned instead, which costs a read.
+
+    The skip is a heuristic, not a proof that the kernel could load
+    the file or that no script stands behind the header. This reading
+    doesn't check the machine against the host, the identification
+    padding or the program headers themselves, and a crafted header
+    that satisfies every field here — a foreign machine, a newline
+    in the padding, one zeroed in-file program header — in front of
+    a shell script passed it in a probe: the kernel answered
+    ``ENOEXEC``, gh-paced's pre-exec spawn retried it through
+    ``/bin/sh``, and
+    the script ran the pacer under its inner account. Checking the
+    padding wouldn't close that class, since another ``/bin/sh``
+    needn't reject binary input the way bash does, and checking the
+    machine against the host wouldn't either: the same craft
+    carrying the host's own machine in the wrong encoding passed
+    this reading, met ``ENOEXEC`` and ran its script through the
+    shell in the same probe, while a
+    compiled wrapper is a genuine ELF anyway. Replicating each
+    kernel's whole reading — compat classes, ``binfmt_misc`` and a
+    host where ELF isn't the native format included — isn't a cheap
+    check, so this doesn't pretend to be one.
+    The polyglot therefore sits with the hostile-configuration
+    limits, beside a pacer copy and a symlink alias, rather than
+    with the accidental wrappers this scan stops.
     """
 
     if len(head) < 52 or head[:4] != b"\x7fELF":
@@ -458,9 +485,12 @@ def _might_wrap_gh_paced(path: Path) -> bool:
     rest could name anything; Python retries an interrupted read itself.
     Only a plausible ELF header (:func:`_plausible_elf`) skips the scan,
     since reading a large real binary on every call would be the price
-    otherwise, and a copy of the pacer binary stays a stated limit.
+    otherwise. A copy of the pacer binary and a crafted ELF header in
+    front of a script both stay stated limits of that skip, since the
+    header fields agreeing isn't the kernel agreeing to load the file.
     Everything else is scanned, because the kernel isn't the only
-    reader: a Rust spawn retries an ``ENOEXEC`` file through ``/bin/sh``
+    reader: gh-paced's pre-exec Rust spawn retries an ``ENOEXEC`` file
+    through ``/bin/sh``
     even though Python's own spawn raises for one, so deleting the
     shebang, or opening with a BOM, a blank line, a space, bare ELF
     magic, or another format's magic, still leaves a script the shell

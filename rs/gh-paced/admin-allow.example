@@ -22,6 +22,21 @@
 # inspected). A parameter counts wherever the endpoint carries it, in a
 # query, a fragment or a matrix suffix, so an innocent ?per_page=100
 # refuses beside a restricted entry unless the entry names per_page too.
+# A colon assigns beside an = where the name is shaped like one, so a
+# label like priority:high and a custom scheme in a value are fields a
+# restricted entry has to list, while times, dates, ratios, schemes and
+# ports name none in the shapes gh spells them (a fuller IPv6 literal's
+# inner pieces can still name one). A body bracket stays its top-level
+# field, so config[url]=... runs under fields=name,config, while the
+# endpoint spelling names the piece behind the bracket too. An empty
+# parameter name makes the field set unknown rather than dropping it,
+# although an unrestricted entry still admits the call.
+# A branch's = is a field called feat for branches/feat=x/protection, so
+# a restricted entry refuses it unless it lists feat beside the real
+# field, and an unrestricted entry admits it. A valueless suffix or a
+# colon changes the path itself, and a colon can't stand in an entry's
+# path at all, because the parser reads it as a scheme and refuses the
+# file. The entry has to spell the exact branch either way.
 # The parameters answer per endpoint, though, so a query on an ordinary
 # endpoint beside the admitted one doesn't sink the entry.
 
