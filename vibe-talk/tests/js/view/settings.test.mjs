@@ -709,7 +709,7 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
       setChannelFreshness: (s) => log.push(`fresh:${s}`), payReopenRead: () => { log.push("reopen-read"); return true; }, schedulePoll: () => log.push("poll"),
       channelContextKey: () => "k", threading: () => false,
       reconcileChannelSnapshot: () => log.push("reconcile"), clearError: () => {},
-      reopenSavedView: () => log.push("reopen"), setState: (s) => log.push(`set:${s}`),
+      reopenSavedView: () => log.push("reopen"), reapplySavedPlaceAfterConfig: () => log.push("reapply-place"), setState: (s) => log.push(`set:${s}`),
       voiceTranscript: () => ({ loadStoredConversation: () => log.push("stored") }),
       startSettingsSync: () => log.push("sync"), settleUnconfirmedSends: () => log.push("settle"),
       credentialStore: () => ({ keep() {}, forget() {} }), stopOutgoingSends: () => {},
@@ -726,6 +726,14 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
   const down = make(() => Promise.reject(Object.assign(new Error("down"), { network: true })));
   assert.equal(await down.sign.signIn(), true);
   assert.ok(down.log.includes("screen:main") && down.log.includes("reopen-read"), "a network failure bounced to sign-in");
+  assert.ok(!down.log.includes("reapply-place"), "a place was reapplied against an answer that never came");
+  // `#2373`: the answer's banners land first, then the saved place against the
+  // list they left, and only then the reopen and its read.
+  const ok = make(() => Promise.resolve({}));
+  assert.equal(await ok.sign.signIn(), true);
+  assert.deepStrictEqual(ok.log.filter((line) => ["config", "reconcile", "screen:main", "reapply-place", "reopen", "reopen-read"].includes(line)),
+    ["config", "reconcile", "screen:main", "reapply-place", "reopen", "reopen-read"],
+    "the saved place wasn't put back after client-config and before the reopen's read");
 });
 
 test("`#624 voice-page-modularity`: the settings sync glue makes neither owner until first use, and starts only through its view", () => {

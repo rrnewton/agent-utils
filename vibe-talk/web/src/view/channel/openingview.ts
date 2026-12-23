@@ -55,7 +55,13 @@ export interface OpeningViewDependencies {
   viewKey(view?: string, threadId?: unknown): string;
   visibleList(): { children: Iterable<Element> };
   windowStorage(): { getItem(key: string): string | null; setItem(key: string, value: string): void; removeItem(key: string): void };
-  deepLinks(): { applied(): boolean };
+  deepLinks(): { applied(): boolean; readerMoves?(): number };
+  /** Whether `/client-config` has answered in this page (`#2373`). Absent: never. */
+  configApplied?(): boolean;
+  /** The scroll owner's reader-input stamp, cheaply (`#1894`, `#2373`). */
+  inputStamp?(): number;
+  /** Whether the reader gave scroll input since `mark` (`#1880`, `#2373`). */
+  userMovedSince?(mark: { inputAt: number }): boolean;
   sideColumnUp(): boolean;
   /** The open transcript day's place, where the Transcripts view is up (`#2153`). */
   transcriptPlace?(): { channel: string; thread: string; anchor: string | null; atNewest: boolean; offset: number } | null;
@@ -93,6 +99,8 @@ export interface OpeningView {
   viewOnScreen(): { channel: string; channelView: string; thread: { id: string; origin: string; summary: ThreadSummary | null } | null } | null;
   saveUiState(): void;
   returnToSavedPlace(): void;
+  /** Put a pre-config reopen's saved place back against the list client-config left, once (`#2373`). */
+  reapplySavedPlaceAfterConfig(): void;
   reopenSavedView(): void;
   payReopenRead(): boolean;
   oweChannelRead(): void;
@@ -385,25 +393,76 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
     keepWindowItem(deps.uiStateKey, encoded);
   }
 
+  // `#2373 reload-place-hot-load-drift`: a saved place this reopen put back
+  // before `/client-config` answered, and what the reader had done as it did.
+  // Client-config can raise a banner in flow above the list (the summaries
+  // warning on a server with no model, say), and the banner's own hold keeps
+  // the row it finds at its absolute height in the window. That hold is right
+  // for a reader mid-read, but the reopen had measured the saved offset
+  // against a list top the banner hadn't moved yet, so the row rests exactly
+  // one banner too high and nothing later corrects it. The place is therefore
+  // owed one more application once the answer is in, unless the reader has
+  // taken the list over meanwhile.
+  let savedPlaceOwedAfterConfig: { inputAt: number; moves: number } | null = null;
+
   /**
    * Put the reader back on the message the record says they were reading, at the same height in the
    * window, when it is drawn in the view they left. Otherwise they stay on the newest message, where
    * entering the view put them.
    */
-  function returnToSavedPlace() {
+  function returnToSavedPlace(): boolean {
     const saved = deps.uiState().saved();
     const place = saved ? saved.place : null;
-    if (!saved || !place || place.atNewest || !place.anchor || saved.channel !== String(deps.selectedChannelId())) return;
+    if (!saved || !place || place.atNewest || !place.anchor || saved.channel !== String(deps.selectedChannelId())) return false;
     // `#1849`: a Threads place is its top card, put back in the card list.
     if (place.view === deps.viewKey("threads")) {
-      if (deps.threadListShown && deps.threadListShown() && deps.placeCardId) deps.placeCardId(place.anchor);
-      return;
+      return Boolean(deps.threadListShown && deps.threadListShown() && deps.placeCardId
+        && deps.placeCardId(place.anchor));
     }
-    if (place.view !== deps.viewKey()) return;
+    if (place.view !== deps.viewKey()) return false;
     const row = [...deps.visibleList().children].find((candidate) =>
       candidate.getAttribute("data-context-id") === place.anchor || deps.idsOf(candidate).includes(place.anchor!));
-    if (!row) return;
+    if (!row) return false;
     deps.restoreScroll({ pinned: false, anchor: row, top: deps.listPlaceTop(deps.el("scroll-area")) + place.offset });
+    return true;
+  }
+
+  /** Owe this reopen's saved place one application after client-config, where it went on before it (`#2373`). */
+  function oweSavedPlaceAfterConfig(): void {
+    const saved = deps.uiState().saved();
+    const place = saved ? saved.place : null;
+    if (!saved || !place || place.atNewest || !place.anchor
+        || saved.channel !== String(deps.selectedChannelId())) return;
+    if (!deps.inputStamp || !deps.userMovedSince) return;
+    if (deps.configApplied && deps.configApplied()) return;
+    const links = deps.deepLinks();
+    savedPlaceOwedAfterConfig = {
+      inputAt: deps.inputStamp(),
+      moves: links.readerMoves ? links.readerMoves() : 0,
+    };
+  }
+
+  /**
+   * Client-config is in, banners and all: put the reopen's saved place back
+   * against the list top it left (`#2373`). Once only, whatever happens here,
+   * and never over a reader who scrolled or chose another view or channel
+   * while the answer was out — that place is theirs now. A place whose view
+   * the answer changed, or whose row it didn't draw, simply doesn't apply,
+   * as at the reopen. Before the reopen's own read, so the read merges
+   * around the corrected place, and before a deep link's landing, so a link
+   * still wins.
+   */
+  function reapplySavedPlaceAfterConfig(): void {
+    const owed = savedPlaceOwedAfterConfig;
+    savedPlaceOwedAfterConfig = null;
+    if (!owed || !deps.userMovedSince) return;
+    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return;
+    const links = deps.deepLinks();
+    if (deps.userMovedSince(owed)) return;
+    if (links.readerMoves && links.readerMoves() !== owed.moves) return;
+    if (!returnToSavedPlace()) return;
+    holdChannelPlace();
+    saveUiState();
   }
 
   /**
@@ -428,6 +487,7 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
     if (saved && saved.view === "discord" && deps.selectedChannelId() && deps.screens().view() !== "discord") {
       deps.showView("discord");
       returnToSavedPlace();
+      oweSavedPlaceAfterConfig();
       holdChannelPlace();
       deps.reopenReadOwed().owe(deps.replayStarted());
     } else if (deps.screens().view() === "discord" && deps.selectedChannelId() &&
@@ -441,6 +501,7 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
       returnToSavedPlace();
       const place = saved ? saved.place : null;
       if (!place || place.atNewest) deps.scrollToNewest();
+      oweSavedPlaceAfterConfig();
       holdChannelPlace();
       deps.reopenReadOwed().owe(deps.replayStarted());
     }
@@ -497,6 +558,6 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
   return {
     reopenSavedView, payReopenRead, oweChannelRead, landOnChannel,
     windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView,
-    openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace,
+    openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reapplySavedPlaceAfterConfig,
   };
 }

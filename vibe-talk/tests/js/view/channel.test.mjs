@@ -4749,6 +4749,70 @@ test("`#624 voice-page-modularity`: a reopen enters the saved view and pays its 
   assert.equal(record.length, 4, "the owed read was paid twice");
 });
 
+test("`#2373 reload-place-hot-load-drift`: client-config's banner cannot keep a reopened place at its pre-config height", () => {
+  const { createOpeningView } = CHANNEL_VIEW;
+  // One reopen, then whatever `between` does while client-config is out, then
+  // the banner it raises moves the list's top from 0 to 72.
+  const reopen = (between) => {
+    const restores = [];
+    const store = new Map();
+    const state = { settled: false, held: null, listTop: 0, inputAt: 10, moves: 0, config: false };
+    const row = { getAttribute: () => null };
+    const canon = { channel: "c1", scope: null, messages: [], dismissals: [], dismissed: new Set(),
+      views: new Map(), threads: [], hasThreads: false,
+      unplaced: new Set(), unplacedSince: new Map(), unplacedAnswered: new Set(),
+      removed: new Map(), complete: null, replyGaps: new Map(), settledByDone: new Map() };
+    const owner = createOpeningView({
+      uiState: () => ({
+        chosenView: () => undefined, chosenViewsHeld: () => [], forgetChosen: () => {},
+        setChosen: () => {}, remember: () => {}, heldPlace: () => state.held,
+        holdPlace: (held) => { state.held = held; }, settled: () => state.settled,
+        settle: () => { state.settled = true; },
+        saved: () => ({ channel: "c1", view: "discord",
+          place: { view: "main", atNewest: false, anchor: "m27", offset: 104 } }),
+      }),
+      providerFacts: { threading: () => false },
+      reopenedViews: ["main", "flat", "thread"], uiStateKey: "k", uiStateVersion: 1, uiStateChars: 100000,
+      channelStore: () => ({ current: () => canon }), threadPresence: () => ({ forget: () => {} }),
+      columns: () => ({ main: null, side: null }), readModes: () => ({ hiding: () => false, mode: () => "show" }),
+      screens: () => ({ screen: () => "main", view: () => "discord" }), columnWork: () => ({ side: () => false }),
+      messageCache: () => ({ storedExactly: (k, v) => store.set(k, v) }),
+      captureScroll: () => ({ pinned: false, anchor: null, top: 0 }), channelContextKey: () => "c1",
+      deepLinkFromAddress: () => null, deepLinkReaderMoved: () => false,
+      el: () => ({ }), idsOf: () => ["m27"], inColumn: (_c, fn) => fn(), listPlaceTop: () => state.listTop,
+      loadCanon: () => {}, renderColumns: () => {}, restoreChannelComposer: () => {},
+      restoreScroll: (mark) => restores.push(mark.top), scrollToNewest: () => restores.push("newest"),
+      scheduleBackSync: () => {}, selectedChannelId: () => "c1",
+      selection: () => ({ view: "main", thread: null, threadId: null, origin: "main" }),
+      token: () => "t", tokenFingerprint: () => "f", upsertThreadSummary: () => {},
+      viewKey: (view, threadId) => (view === undefined ? "main" : view === "thread" ? `thread:${threadId}` : view),
+      visibleList: () => ({ children: [row] }),
+      windowStorage: () => ({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) }),
+      deepLinks: () => ({ applied: () => true, readerMoves: () => state.moves }), sideColumnUp: () => false,
+      documentsQueryValue: () => null, documentsDeepLinkKey: () => "key",
+      showView: () => {}, showDocuments: () => {},
+      reopenReadOwed: () => ({ owe: () => {}, take: () => null, keep: () => {} }),
+      replayStarted: () => 7, readEnteredChannel: () => {}, freshAt: () => 5,
+      configApplied: () => state.config,
+      inputStamp: () => state.inputAt,
+      userMovedSince: (mark) => state.inputAt > mark.inputAt,
+    });
+    owner.reopenSavedView();
+    between(state);
+    state.listTop = 72;
+    state.config = true;
+    owner.reapplySavedPlaceAfterConfig();
+    owner.reapplySavedPlaceAfterConfig();
+    return restores;
+  };
+  assert.deepStrictEqual(reopen(() => {}), [104, 176],
+    "the saved offset was not put back once, against the list top client-config left");
+  assert.deepStrictEqual(reopen((state) => { state.inputAt = 11; }), [104],
+    "a reader who scrolled while client-config was out got yanked back to the saved place");
+  assert.deepStrictEqual(reopen((state) => { state.moves = 1; }), [104],
+    "a reader who chose another view while client-config was out got yanked back");
+});
+
 test("`#624 voice-page-modularity`: the card refresh notes a changed page build once, steps collapsed lines off fields, and re-reads for a landed summary", async () => {
   const { createCardRefresh } = CHANNEL_VIEW;
   const log = [];

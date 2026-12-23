@@ -5296,8 +5296,11 @@ const openingViewOwner = createOpeningView({
   replayStarted: () => replayLedger.started(),
   readEnteredChannel: (fresh) => readEnteredChannel(fresh),
   freshAt: () => loadState().freshAt,
+  configApplied: () => serverFacts.configApplied(),
+  inputStamp: () => scrollKeeping.inputStamp(),
+  userMovedSince: (mark) => scrollKeeping.userMovedSince(/** @type {any} */ (mark)),
 });
-const { windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView, openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reopenSavedView, payReopenRead, oweChannelRead, landOnChannel } = openingViewOwner;
+const { windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView, openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reapplySavedPlaceAfterConfig, reopenSavedView, payReopenRead, oweChannelRead, landOnChannel } = openingViewOwner;
 
 /**
  * The read a reopen owes the channel it put on screen: one owner in web/src/core/sync/reopen.ts (`#624
@@ -9488,6 +9491,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   channelContextKey: () => channelContextKey(),
   threading: () => providerFacts.threading(),
   reconcileChannelSnapshot: (drawn) => reconcileChannelSnapshot(drawn),
+  reapplySavedPlaceAfterConfig: () => reapplySavedPlaceAfterConfig(),
   clearError: () => clearError(),
   reopenSavedView: () => {
     reopenSavedView();
