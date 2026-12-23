@@ -338,8 +338,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, url: str, api: FakeApi
             page.goto(url, wait_until="load")
             browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
             # `#1781`: the call's view is two presses from the Channel sign-in lands on.
-            page.click("#view-switch")
-            page.click("#view-switch")
+            browser_waits.cycle_view(page)
+            browser_waits.cycle_view(page)
             check(page.evaluate("() => !document.getElementById('pane-voice').hidden") is True,
                   f"{label}: the page did not open on the call's view")
             check(page.locator("#text-entry").count() == 0, f"{label}: the Type toggle is still on the page")
@@ -466,11 +466,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, url: str, api: FakeApi
 
             # 5. The switch works from a typed conversation as it does from a call: the conversation
             #    goes on, and its end control with it.
-            page.click("#view-switch")
+            browser_waits.cycle_view(page)
             page.wait_for_function("() => !document.getElementById('pane-discord').hidden", timeout=5_000)
             on_screen(page, f"{label}, the channel during a typed conversation", "view-switch", "hang-up")
-            page.click("#view-switch")
-            page.click("#view-switch")
+            browser_waits.cycle_view(page)
+            browser_waits.cycle_view(page)
             page.wait_for_function("() => !document.getElementById('pane-voice').hidden", timeout=5_000)
             check(page.inner_text("#hangup-label") == "End chat", f"{label}: the typed conversation did not survive the switch")
             page.click("#hang-up")

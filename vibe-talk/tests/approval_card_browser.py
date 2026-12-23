@@ -749,8 +749,8 @@ def open_call(page: Page, url: str, voice: FakeVoice, api: FakeApi, rows: int, b
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the Channel; the call this walk opens is two presses away.
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#pane-voice", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.fill("#compose-text", "question 0")
     page.click("#send-text")
@@ -919,7 +919,7 @@ def placement_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size: t
     if screenshots:
         page.screenshot(path=str(screenshots / f"card-voice-{width}x{height}.png"), animations="disabled")
 
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     page.wait_for_function("() => !document.getElementById('pane-discord').hidden", timeout=10_000)
     page.wait_for_function("() => document.querySelectorAll('#discord-log > li').length > 0", timeout=10_000)
     page.evaluate(TO_NEWEST_JS)
@@ -1145,8 +1145,8 @@ def recap_case(page: Page, url: str, hosted: FakeHosted, api: FakeApi, size: tup
     page.goto(url, wait_until="load")
     browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#view-switch")
     # `#1781`: sign-in lands on the Channel; the call this walk opens is two presses away.
-    page.click("#view-switch")
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
+    browser_waits.cycle_view(page)
     page.wait_for_selector("#pane-voice", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     page.fill("#compose-text", "question 0")
     page.click("#send-text")
@@ -1216,7 +1216,7 @@ def channel_still_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, siz
     width, height = size
     where = f"{width}x{height}, channel"
     open_call(page, url, voice, api, 30, False)
-    page.click("#view-switch")
+    browser_waits.cycle_view(page)
     page.wait_for_function("() => document.querySelectorAll('#discord-log > li').length > 0", timeout=10_000)
     page.wait_for_timeout(300)
 
@@ -1418,7 +1418,7 @@ def columns_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, screensho
         open_call(page, url, voice, api, 30, False)
         propose(page, api, 15, SHORT_DRAFT)
         page.wait_for_timeout(HOLD_MS + 200)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         # The channel opens in All, the thread's answers among Main's messages.
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length === 14",
                                timeout=10_000)
@@ -1615,7 +1615,7 @@ def thread_list_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size:
         open_call(page, url, voice, api, 30, False)
         propose(page, api, 31, LONG_DRAFT)
         page.wait_for_timeout(HOLD_MS + 200)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -1775,7 +1775,7 @@ def thread_list_place_case(page: Page, url: str, voice: FakeVoice, api: FakeApi,
         open_call(page, url, voice, api, 30, False)
         propose(page, api, 41, LONG_DRAFT)
         page.wait_for_timeout(HOLD_MS + 200)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -1855,7 +1855,7 @@ def thread_list_arrival_case(page: Page, url: str, voice: FakeVoice, api: FakeAp
     api.older_threads = 14
     try:
         open_call(page, url, voice, api, 30, False)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -1924,7 +1924,7 @@ def thread_list_away_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, 
     api.older_threads = 14
     try:
         open_call(page, url, voice, api, 30, False)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -1990,7 +1990,7 @@ def thread_list_cards_case(page: Page, url: str, voice: FakeVoice, api: FakeApi,
     lines: list[str] = []
     try:
         open_call(page, url, voice, api, 30, False)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2090,7 +2090,7 @@ def room_back_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size: t
     try:
         open_call(page, url, voice, api, 30, False)
         api.deliver_posts = True
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2199,7 +2199,7 @@ def opened_card_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size:
         open_call(page, url, voice, api, 30, False)
         propose(page, api, 81, LONG_DRAFT)
         page.wait_for_timeout(HOLD_MS + 200)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2274,7 +2274,7 @@ def two_columns_opened_case(page: Page, url: str, voice: FakeVoice, api: FakeApi
         open_call(page, url, voice, api, 30, False)
         propose(page, api, 91, LONG_DRAFT)
         page.wait_for_timeout(HOLD_MS + 200)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2433,7 +2433,7 @@ def card_alone_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size: 
     try:
         open_call(page, url, voice, api, 30, False)
         api.deliver_posts = True
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2445,7 +2445,7 @@ def card_alone_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size: 
                 want = "pane-voice" if on_call else "pane-discord"
                 if not page.evaluate(f"() => document.getElementById('{want}').hidden"):
                     break
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
                 page.wait_for_timeout(400)
             if not on_call:
                 view_key(page, "Meta", 1 if view == "Main" else 2, None, None)
@@ -2541,7 +2541,7 @@ def settings_trip_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, siz
         open_call(page, url, voice, api, 30, False)
         propose(page, api, 191, LONG_DRAFT)
         page.wait_for_timeout(HOLD_MS + 200)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2557,7 +2557,7 @@ def settings_trip_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, siz
                 want = "pane-voice" if on_call else "pane-discord"
                 if not page.evaluate(f"() => document.getElementById('{want}').hidden"):
                     break
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
                 page.wait_for_timeout(400)
             if not on_call:
                 view_key(page, "Meta", 1 if view == "Main" else 2, None, None)
@@ -2657,7 +2657,7 @@ def help_key_trip_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, siz
     try:
         open_call(page, url, voice, api, 30, False)
         api.deliver_posts = True
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2669,7 +2669,7 @@ def help_key_trip_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, siz
                 want = "pane-voice" if on_call else "pane-discord"
                 if not page.evaluate(f"() => document.getElementById('{want}').hidden"):
                     break
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
                 page.wait_for_timeout(400)
             if not on_call:
                 view_key(page, "Meta", 1 if view == "Main" else 2, None, None)
@@ -2781,7 +2781,7 @@ def chips_room_case(page: Page, url: str, voice: FakeVoice, api: FakeApi, size: 
         open_call(page, url, voice, api, 30, False)
         # Three long messages in the channel, which bring up Summarise and Expand all.
         api.posted.extend(channel_message(n, "codex", LONG_DRAFT) for n in (30, 31, 32))
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2868,7 +2868,7 @@ def jump_after_settings_case(page: Page, url: str, voice: FakeVoice, api: FakeAp
     api.older_threads = 14
     try:
         open_call(page, url, voice, api, 30, False)
-        page.click("#view-switch")
+        browser_waits.cycle_view(page)
         page.wait_for_function("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
                                timeout=10_000)
         page.wait_for_timeout(300)
@@ -2879,7 +2879,7 @@ def jump_after_settings_case(page: Page, url: str, voice: FakeVoice, api: FakeAp
                 want = "pane-voice" if on_call else "pane-discord"
                 if not page.evaluate(f"() => document.getElementById('{want}').hidden"):
                     break
-                page.click("#view-switch")
+                browser_waits.cycle_view(page)
                 page.wait_for_timeout(400)
             if not on_call:
                 view_key(page, mod, 1 if view == "Main" else 2, None, None)

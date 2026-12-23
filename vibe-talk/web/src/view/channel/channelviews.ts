@@ -212,6 +212,8 @@ export interface ChannelViews {
   renderColumnLists(): void;
   rememberChannelContext(): void;
   readerPlace(): ReaderPlaceResult;
+  /** The rows in sight in the list actually shown, Pinned's included (`#3359` review). */
+  shownReaderPlace(): ReaderPlaceResult;
   channelCard(): HTMLElement | null;
   keepReaderPlace(place: ReaderPlaceResult): boolean;
   readBehindSwitch(): Promise<void>;
@@ -400,7 +402,11 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     // All comes back to the thread selected in it, and any other view to none.
     deps.paintAllThreadFocus();
     // `#206 pin-message`. The Pinned filter's list stands in for whichever of these is up.
-    const transcriptsUp = deps.transcriptsOpen ? deps.transcriptsOpen() : false;
+    // `#3359`: Transcripts lives in the left column, so it stands in for that column's lists
+    // alone. Read globally, a poll or a reopen rendering the right column hid `side-log`
+    // through the column-scoped `el()`, and nothing unhid it — closing Transcripts renders
+    // the left column, so the blank thread outlasted the view that caused it.
+    const transcriptsUp = !deps.columnSide() && (deps.transcriptsOpen ? deps.transcriptsOpen() : false);
     deps.el("thread-list").hidden = transcriptsUp || deps.selection().view !== "threads" || deps.pinsView().only;
     deps.el("discord-log").hidden = transcriptsUp || deps.selection().view === "threads" || deps.pinsView().only;
     deps.el("pinned-log").hidden = transcriptsUp || !deps.pinsView().only;
@@ -462,11 +468,29 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
    * to see it, for a switch that finds none of their rows in the view it goes to (`changeChannelView`).
    */
   function readerPlace(): ReaderPlaceResult {
+    return placeIn(deps.view() === "discord" && deps.selection().view !== "threads" && !deps.pinsView().only
+      ? [...deps.el("discord-log").children] : []);
+  }
+
+  /**
+   * The same place read in the list actually shown (`#3359` review). `readerPlace` names no rows
+   * under Pinned, because the layout switches it was built for don't keep a place in the pins,
+   * and widening it would move those switches too. Transcripts makes a different promise: it
+   * captures what it covers, and Ctrl+\\ under a day parks Main on the left with the pins off, so
+   * a reader on a pinned thread reply needs the pinned rows in sight for the return to find the
+   * first one Main also draws, rather than the clamped Pinned offset. The Threads list still
+   * names none — its cards aren't messages a channel list can meet.
+   */
+  function shownReaderPlace(): ReaderPlaceResult {
+    if (deps.view() !== "discord" || deps.selection().view === "threads") return placeIn([]);
+    return placeIn([...deps.el(deps.pinsView().only ? "pinned-log" : "discord-log").children]);
+  }
+
+  /** Where the reader stands among `listed`, as `readerPlace` says. */
+  function placeIn(listed: Element[]): ReaderPlaceResult {
     const area = deps.el("scroll-area");
     const top = area.getBoundingClientRect().top;
     const bottom = top + (area.clientHeight || 0);
-    const listed = deps.view() === "discord" && deps.selection().view !== "threads" && !deps.pinsView().only
-      ? [...deps.el("discord-log").children] : [];
     // `#1913`: only the screen's neighbourhood is measured. Rows stand in list order, so
     // among the rows with a box (hidden ones have none) the ones reaching into the band
     // are found by binary search, not by measuring every row of a long history.
@@ -532,8 +556,13 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     for (const seen of place.seen) {
       // A message inside a collapsed run of read messages is on screen as the run's line. `#221 read-modes`.
       const row = deps.shownRowFor(rows.find((candidate) => deps.idsOf(candidate).some((id) => seen.ids.includes(id))));
+      // A row this list draws with no box — a filter hides it here — is
+      // no common row at all (`#3359` review, `#2507`'s guard beside
+      // it): its top reads 0, and a later row in sight may still stand.
       if (!row) continue;
-      deps.nudge(deps.el("scroll-area"), row.getBoundingClientRect().top - seen.top);
+      const box = row.getBoundingClientRect();
+      if (box.bottom <= box.top) continue;
+      deps.nudge(deps.el("scroll-area"), box.top - seen.top);
       deps.renderJumpNewest();
       return true;
     }
@@ -948,7 +977,7 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     threadHues, channelContextKey, heldThreadRecord, channelRepliesInThread, threadReplyCount,
     threadReplies, threadForMessageId, withThreadQuery, restoreThreadHues, noteServerThreadHuesIn,
     seedServerThreadHues, threadHue, threadCount, renderChannelNavigation, renderColumnLists,
-    rememberChannelContext, readerPlace, channelCard, keepReaderPlace, readBehindSwitch,
+    rememberChannelContext, readerPlace, shownReaderPlace, channelCard, keepReaderPlace, readBehindSwitch,
     changeChannelView, inheritAllCover, catchUpHeldView, catchUpFromAll,
   };
 }

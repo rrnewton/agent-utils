@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE, CHANNEL, CODER, COUNTS_ALL_READ_MS,
+import { cycleView, PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE, CHANNEL, CODER, COUNTS_ALL_READ_MS,
   CSS, CSS_CODE, DISCORD_POLL_MS, GATHERED, HTML, HTML_CODE, INBOX, KEYMAP_TABLE, LINE_PX, MESSAGE_CACHE_KEY,
   MESSAGE_SPACING_MS, OTHER_CHANNEL, OWN, OWNERS_MESSAGE, PAGE_ELEMENTS, RUN_TAIL, RUN_THREAD,
   SCRIPT, SCRIPT_CODE, SCROLL_VIEWPORT_PX, UI_STATE_KEY, allLeavingOut, arrowStyle,
@@ -25,7 +25,7 @@ import { PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE
   rowWithId, runId, runThread, savedOutgoing, savedUiState, scatteredPage, scopedData, scrollToGap,
   search, selectedId, sentWithoutKey, serveScoped, servedBookmarkPage, showDiscord, showLinks,
   showPinned, shownIds, sideIds, sideRow, signIn, sourceConstant, sseMessage, stackPlaces,
-  startTalking, statusText, storedPin, tagged, tallChannel, tapArrow, tapBookmarkClear, tapKind,
+  startTalking, statusText, storedPin, tagged, tallChannel, tallColumns, tapArrow, tapBookmarkClear, tapKind,
   tapPin, tapRow, test, threadBadge, threadButton, threadData, threadPage, threadedService,
   throughHere, timelineAnswer, turnTodoOn, twoColumnServer, twoColumns, unfiltered, unreadChip,
   unreadSaid, viewOf, wordsIn, yOf, youSay, togglePinned, pickLabel, FakeElement, urlsOnly, openLinksMenu, turnLinksOff } from "./fixture.mjs";
@@ -275,13 +275,13 @@ test("the Pinned filter sits right beside the glass, only while the bar is open,
   assert.equal(filter.getAttribute("data-active-label"), "pinned");
   // The call's transcript has no pins; the filter is not offered over it, and comes back with the channel.
   // `documents-view-client`: the rotation passes Documents, which offers no filter either.
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, true, "the filter is offered over the Documents view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, true, "the filter is offered over the call view");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, false);
   assert.equal(page.el("pane-discord").hasAttribute("data-pinned-only"), true);
@@ -548,6 +548,90 @@ test("#1167 jump-to-unread-chip: no chip when nothing above is unread, and none 
   await showDiscord(onScreen, messages);
   assert.ok(atBottomOf(onScreen.el("scroll-area")), "the premise: the channel did not open on its newest line");
   assert.equal(onScreen.el("jump-unread").hidden, true, "the chip showed while an unread message was on screen");
+});
+
+test("`#3359 vibe-talk-mode-popup`: an empty right thread doesn't hide Main's Unread chip, on its scroll or on the way back from Settings", async () => {
+  // One chip stands over Main, but every column's jump pass drew it, and
+  // the measure asks the working column whether its list is emptied. With
+  // hits on the left and nothing in the thread beside them, the side pass
+  // therefore hid a chip Main had just offered — on a side scroll before,
+  // and on every Settings return once each column's jumps are decided.
+  const page = newPage();
+  const data = threadData();
+  tallColumns(page, data);
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  for (const m of data.messages) if (m.id !== "190") page.dealtWith.add(m.id);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await twoColumns(page);
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
+  await search(page, "earlier");
+  await page.settle();
+  assert.equal(page.el("search-empty").hidden, true, "fixture: Main has no hits");
+  assert.equal(page.el("side-search-empty").hidden, false, "fixture: the right thread isn't empty");
+  const area = page.el("scroll-area");
+  area.scrollTop = area.scrollHeight - area.clientHeight;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(page.el("jump-unread").hidden, false, "fixture: Main at its foot offers no Unread chip");
+  await page.el("side-scroll").dispatch("scroll");
+  await page.settle();
+  assert.equal(page.el("jump-unread").hidden, false, "scrolling the empty thread hid Main's Unread chip");
+  await press(page, area, ",", { ctrlKey: true });
+  await page.settle();
+  await press(page, focused(page), ",", { ctrlKey: true });
+  await page.settle();
+  assert.equal(page.el("jump-unread").hidden, false,
+    "the side jump pass on the way back from Settings hid Main's Unread chip");
+});
+
+test("`#3359 vibe-talk-mode-popup`: a reply dealt with in the right thread decides Main's Unread chip again, both ways", async () => {
+  // The chip is Main's alone, but a side pass isn't always just a scroll.
+  // Main doesn't draw the reply, so the mirror only redraws its roots'
+  // counts, and that count is the whole of what the chip was offered for:
+  // Done left the chip standing over nothing, and putting the reply back
+  // never offered it again, which is the worse direction. A real browser
+  // won't reliably rescue either one, since the count and the button
+  // beside it share a line and nothing usually resizes.
+  const page = newPage();
+  const data = threadData();
+  data.messages.push(...Array.from({ length: 6 }, (_unused, at) =>
+    message({ id: `30${at}`, content: longMessage(`later ${at}`) })));
+  page.threadingSupported = true;
+  page.threads = data.threads;
+  page.messages = data.messages;
+  for (const m of data.messages) if (m.id !== "202") page.dealtWith.add(m.id);
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  await chooseReadMode(page, "Show read");
+  await twoColumns(page);
+  await threadBadge(rowWithId(page, "201")).click();
+  await page.settle();
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the first thread isn't on the right");
+  const area = page.el("scroll-area");
+  area.scrollTop = area.scrollHeight - area.clientHeight;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), "1",
+    "fixture: Main's root doesn't count the unread reply");
+  assert.ok(rowWithId(page, "201").getBoundingClientRect().bottom <= 0,
+    "fixture: the root is still on Main's screen, so the chip has nothing to offer");
+  assert.equal(page.el("jump-unread").hidden, false, "fixture: Main at its foot offers no Unread chip");
+  await doneButton(sideRow(page, "202")).click();
+  await page.settle();
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), null,
+    "fixture: Done in the thread didn't take the count off Main's root");
+  assert.equal(page.el("jump-unread").hidden, true,
+    "Done in the right thread left Main's Unread chip standing over nothing");
+  await doneButton(sideRow(page, "202")).click();
+  await page.settle();
+  assert.equal(rowWithId(page, "201").getAttribute("data-unread-replies"), "1",
+    "fixture: putting the reply back didn't count it on Main's root again");
+  assert.equal(page.el("jump-unread").hidden, false,
+    "putting a reply back in the right thread didn't offer Main's Unread chip again");
 });
 
 test("#1167 jump-to-unread-chip: in a single thread too, at its foot the chip jumps back up to its unread message", async () => {
@@ -3692,7 +3776,7 @@ test("`#240 reading-bookmark`: the chip points toward the line, goes when the li
   area.scrollTop = area.scrollHeight;
   await area.dispatch("scroll");
   assert.equal(chip.hidden, false);
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(chip.hidden, true, "the chip is offered over the call's transcript");
 });
@@ -5454,11 +5538,11 @@ test("`#251 author-filter`: the author filter sits left of Links, only while the
   ], "a press does not go round Everyone, Mine and Theirs, saying each");
   // Over the call view too, where Pinned is not offered; and gone with the bar.
   await filter.click();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(filter.hidden, false, "the author filter is not offered over the call view");
   assert.deepStrictEqual(authorState(page), ["mine", "true"], "switching views changed whose messages are shown");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   await page.el("search-toggle").click();
   await page.settle();

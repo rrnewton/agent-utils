@@ -544,7 +544,8 @@ def record_capture(path: Path, data: bytes, label: str) -> Verdict:
 #: timeout=...)`) is a deadline for a state the page is to reach, never a measure of how fast it gets
 #: there, so each is stretched by this much: on a host running several validation gates at once a
 #: fresh load took more than the 10 s it was given to show the control pane. A state that is never
-#: reached still fails, only later.
+#: reached still fails, only later. The walks' hang backstop is already the outer bound, so a wait
+#: given it (`_hang_backstop_ms`) isn't stretched past it.
 WAIT_PATIENCE = 3
 
 #: How long a scene's expectations are looked at again, all together, before it is called unreached.
@@ -580,6 +581,18 @@ def _browser_waits() -> "ModuleType":
     return cast("ModuleType", module)
 
 
+def _hang_backstop_ms() -> int:
+    """The browser walks' hang backstop (`#2077`, owner rule 346), for a gating wait.
+
+    A wait the popup's own walk also takes — the settle below is called from a page
+    this harness never wrapped — can't lean on `WAIT_PATIENCE` stretching it, and a
+    state the page is to reach shouldn't be judged by how fast a loaded host gets
+    there. Best-effort waits, whose timeout is the answer rather than a failure,
+    keep their own clocks.
+    """
+    return int(_browser_waits().HANG_BACKSTOP_MS)
+
+
 def _patient_waits(page: Page) -> None:
     """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`, and
     remember the condition of each wait, so a scene that times out can say which wait it was.
@@ -591,6 +604,7 @@ def _patient_waits(page: Page) -> None:
     never observed and the wait times out over a correct page. Interval polling asks
     the condition itself, which is what these waits mean."""
     wait = page.wait_for_function
+    backstop = _hang_backstop_ms()
 
     def patient(
         expression: str,
@@ -600,7 +614,7 @@ def _patient_waits(page: Page) -> None:
         polling: float | Literal["raf"] | None = None,
     ) -> object:
         _LAST_WAIT[id(page)] = " ".join(str(expression).split())[:300]
-        stretched = None if timeout is None else timeout * WAIT_PATIENCE
+        stretched = None if timeout is None else timeout if timeout >= backstop else timeout * WAIT_PATIENCE
         return wait(expression, arg=arg, timeout=stretched, polling=100 if polling is None else polling)
 
     setattr(page, "wait_for_function", patient)
@@ -1349,6 +1363,9 @@ class Driver:
             # is kept: no later frame may open in a layout it did not choose.
             "  localStorage.removeItem('vibe-talk.voice.columns');\n"
             "  localStorage.removeItem('vibe-talk.voice.columns-before');\n"
+            # The fixture configures no model, and that standing now draws a
+            # banner no scene asked about.
+            "  localStorage.setItem('vibe-talk.voice.summarizer-banner-dismissed', 'summaries-off');\n"
             "} catch (e) {}\n"
         )
         # `#58 control-bar`. Where the control bar sits is a stored preference, so it is cleared
@@ -1604,21 +1621,35 @@ def restore_keyboard(driver: Driver) -> None:
 
 
 def settle_ui(driver: Driver, keep_status: bool = False) -> None:
-    """Put transient UI away before a capture: switcher cards, open menus, transient status.
+    """Put transient UI away before a capture: the mode popup, open menus, transient status.
 
-    Uses the page's own dismissal (any key press puts the view cards away; Escape closes
-    menus), then waits — on conditions, never a fixed sleep — until none of it is on screen.
-    Escape also closes the Discuss panel, so with that panel open the cards are put away
-    with a key that dismisses nothing else. Scenes whose subject IS transient UI set
-    `keep_transient` and skip this. Error banners are deliberately untouched: they are
-    evidence, not clutter.
+    Each popup goes through its own dismissal, then this waits — on conditions, never a
+    fixed sleep — until none of it is on screen. Scenes whose subject IS transient UI
+    set `keep_transient` and skip this. Error banners are deliberately untouched: they
+    are evidence, not clutter.
     """
-    # Only when a popup is actually up: Escape also closes whole screens (Settings), and
+    # The Fetch menu isn't a menu level, so no key closes it — Escape included. Its
+    # button's own click toggles it away, fetching nothing; the button's click rather
+    # than a mouse click, as the Discuss close above, so a panel covering the bar
+    # can't intercept it and the focus doesn't move.
+    if bool(driver.js("window.__visible('docs-fetch-menu')")):
+        driver.page.evaluate("() => document.getElementById('docs-fetch').click()")
+    # Only when the popup is actually up: Escape also closes whole screens (Settings), and
     # dismissing one of those would break the next state's walk, not settle this one.
-    if bool(driver.js("window.__visible('view-cards') || window.__visible('docs-fetch-menu')")):
-        if bool(driver.js("window.__visible('discuss-panel')")):
-            driver.page.keyboard.press("F1")
-        else:
+    # The key is aimed at the popup first. The popup takes the focus onto its current
+    # row when it opens, so the old tab row's "any key puts it away" key landed inside
+    # it and dismissed nothing (`#3359 vibe-talk-mode-popup`); and a key landing inside
+    # the Discuss panel would close Discuss, whose own handler hears it before the
+    # page's. Escape on a row closes `menu:mode` and stops there, Discuss still up.
+    # A few presses at most, each only while the popup still stands: Escape closes a
+    # row menu, the Go to message box or the outline before the mode list, and it must
+    # never be pressed once the list is gone.
+    if bool(driver.js("window.__visible('mode-popup')")):
+        driver.page.evaluate(
+            "() => document.querySelector('#mode-popup [aria-checked=\"true\"]')?.focus()")
+        for _ in range(4):
+            if not bool(driver.js("window.__visible('mode-popup')")):
+                break
             driver.page.keyboard.press("Escape")
     # The transient status pill ("Ready." and its kin) through its own dismiss control —
     # unless the scene is photographing that line, which its expectations then name.
@@ -1633,8 +1664,8 @@ def settle_ui(driver: Driver, keep_status: bool = False) -> None:
         except Exception:
             pass
     driver.page.wait_for_function(
-        "() => !window.__visible('view-cards') && !window.__visible('docs-fetch-menu')",
-        timeout=5_000,
+        "() => !window.__visible('mode-popup') && !window.__visible('docs-fetch-menu')",
+        timeout=_hang_backstop_ms(),
     )
     # The freshness pill ("Live · updated …") leaves on its own clock, like "Ready." does:
     # wait for that condition. A pill still up after it is a warning state the page means
@@ -1663,29 +1694,22 @@ _PANES = ("pane-voice", "pane-discord", "pane-docs")
 
 
 def _ensure_pane(driver: Driver, pane: str) -> None:
-    """Press the view switch until `pane` is the pane on screen.
+    """Choose `pane` from the mode popup, as a reader does (`#3359 vibe-talk-mode-popup`).
 
-    `#1781 vibe-talk-first-run-welcome-channel-default`: a fresh load now lands
-    on the Channel, not the call, so a single switch press no longer names the
-    pane it lands on (from the Channel it reaches Documents). Scenes name the
-    pane they photograph instead of counting presses around the rotation.
+    Scenes name the pane they photograph. They used to count presses around the
+    switch's rotation (`#1781`), and the popup is what that workaround wanted all
+    along: the pane by name, in one choice.
     """
-    for _ in range(len(_PANES)):
-        if bool(driver.js(f"window.__visible('{pane}')")):
-            return
-        before = driver.js(
-            "['pane-voice', 'pane-discord', 'pane-docs']"
-            ".find((id) => window.__visible(id)) || ''"
-        )
-        driver.click("view-switch")
-        driver.page.wait_for_function(
-            "(before) => { const now = ['pane-voice', 'pane-discord', 'pane-docs']"
-            ".find((id) => window.__visible(id)); return !!now && now !== before; }",
-            arg=before,
-            timeout=5_000,
-        )
-    raise Unreachable(pane, "the named pane is on screen after rotating the view switch", "three presses")
-
+    if bool(driver.js(f"window.__visible('{pane}')")):
+        return
+    view = {"pane-voice": "voice", "pane-discord": "discord", "pane-docs": "docs"}[pane]
+    driver.click("view-switch")
+    driver.page.click(f"#mode-popup [data-view='{view}']", timeout=_hang_backstop_ms())
+    driver.page.wait_for_function(
+        "(pane) => window.__visible(pane)",
+        arg=pane,
+        timeout=_hang_backstop_ms(),
+    )
 
 def _act_signed_out(driver: Driver) -> None:
     driver.load(with_token=False)
@@ -2193,6 +2217,27 @@ def _act_open_channel(driver: Driver) -> None:
         "&& !window.__visible('channel-loading')",
         timeout=25_000,
     )
+    driver.settle(300)
+
+
+def _act_mode_popup(driver: Driver) -> None:
+    """`#3359 vibe-talk-mode-popup`: the checked mode list standing over the channel.
+
+    The transient lines leave first, since this scene keeps transient UI for the
+    popup's sake and a status pill would ride along in the picture. Then one press
+    of the lower-right button, which changes nothing until a row is chosen.
+    """
+    _act_open_channel(driver)
+    driver.page.wait_for_function("() => !window.__visible('status-line')", timeout=_hang_backstop_ms())
+    # Best effort, as the settle's own freshness wait is: a pill still up is a
+    # warning state the page means to show, so its clock isn't the backstop.
+    try:
+        driver.page.wait_for_function(
+            "() => !window.__visible('channel-freshness')", timeout=10_000)
+    except Exception:
+        pass
+    driver.click("view-switch")
+    driver.page.wait_for_function("() => window.__visible('mode-popup')", timeout=_hang_backstop_ms())
     driver.settle(300)
 
 
@@ -3288,30 +3333,161 @@ def _act_help_sections(driver: Driver) -> None:
     driver.settle(300)
 
 
+class ReplyRow(TypedDict):
+    id: str
+    height: float
+    top: float
+
+
+class ReplyRows(TypedDict):
+    client: float
+    most: float
+    rows: list[ReplyRow]
+
+
+def _reply_park_scroll(
+    mid: float, client: float, row_top: float, row_height: float, most: float
+) -> int | None:
+    """The scroll nearest the channel's middle that shows a row whole, or None.
+
+    A small margin keeps the row clear of the controls floating over the
+    list's edges where the band can afford it. None where the row is taller
+    than the band itself, since no parking place shows that row whole.
+    """
+    if row_height > client or most <= 0:
+        return None
+    for margin in (16.0, 0.0):
+        # Inside the scrollable range, and off both ends of it: a reader
+        # parked at the head or the foot isn't mid-list, and the round
+        # trip's own expectation says the parked position is past zero.
+        low = max(row_top + row_height + margin - client, 1.0)
+        high = min(row_top - margin, most - 1.0)
+        if low <= high:
+            return int(round(min(max(mid, low), high)))
+    return None
+
+
 def _act_reply_view(driver: Driver) -> None:
     _act_whole_channel(driver)
-    # Park in the middle of the channel, and record it. The round trip below is then a MEASURED
-    # claim about the reader's position rather than a hope: putting a reply in the list down moves
-    # nothing, which only a browser that lays the box out can say.
-    driver.js(
+    # The round trip below is a MEASURED claim about the reader's position
+    # rather than a hope: putting a reply in the list down moves nothing,
+    # which only a browser that lays the box out can say. It needs a row
+    # ALREADY on screen at a parked position, because Playwright scrolls an
+    # element into view before clicking it, so reaching for one further up
+    # would move the reader itself and this state would then be measuring
+    # the harness rather than the page. (It did, the first time.)
+    #
+    # The first row in a frame parked halfway down stopped guaranteeing a
+    # row this state can be a picture of. On a phone a folded row draws no
+    # Reply control, a row with replies gathers them under itself and the
+    # box stands under those instead, and a row too tall for the band the
+    # health marker leaves docks its box at the foot over its tail. That
+    # dock is the page working as drawn, and scene 19's subject rather
+    # than this one's. So the walk takes the plain, open rows shortest
+    # first, parks as near the middle as showing each one whole allows,
+    # and keeps the first whose box really stands in the stream directly
+    # under it, measured on the live page rather than priced here in
+    # pixels. A try that docks is put down empty before the next parking,
+    # so the round trip still starts where its recorded position says.
+    measured = cast(ReplyRows, driver.js(
         "(() => { const a = document.getElementById('scroll-area'); "
-        "a.scrollTop = Math.round((a.scrollHeight - a.clientHeight) * 0.5); "
-        "window.__parkedAt = a.scrollTop; return a.scrollTop; })()"
-    )
-    driver.settle(200)
-    # A row that is ALREADY on screen at the parked position. Playwright scrolls an element into
-    # view before clicking it, so reaching for one further up would move the reader itself and this
-    # state would then be measuring the harness rather than the page. (It did, the first time.)
-    driver.js(
-        "(() => { const a = document.getElementById('scroll-area').getBoundingClientRect(); "
-        "const li = [...document.querySelectorAll('#discord-log > li')].find((n) => { "
-        "const r = n.getBoundingClientRect(); return r.top >= a.top && r.bottom <= a.bottom; }); "
-        "if (!li) throw new Error('no channel row is fully on screen to reply to'); "
-        "li.id = 'reply-probe'; return li.id; })()"
-    )
-    driver.page.click("#reply-probe .reply-button")
-    driver.page.wait_for_function("() => window.__visible('column-reply')", timeout=5_000)
-    driver.settle(200)
+        "const band = a.getBoundingClientRect(); "
+        "const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]"
+        ".filter((n) => { const b = n.querySelector('.reply-button'); "
+        "return n.getAttribute('data-collapsed') !== 'true' && b "
+        "&& (b.textContent || '').trim() === 'Reply' "
+        "&& b.getBoundingClientRect().height > 0; })"
+        ".map((n) => { const r = n.getBoundingClientRect(); "
+        "return { id: n.getAttribute('data-id'), height: r.height, "
+        "top: r.top - band.top + a.scrollTop }; }); "
+        "return { client: a.clientHeight, most: a.scrollHeight - a.clientHeight, rows }; })()"
+    ))
+    rows = measured["rows"]
+    if not rows:
+        raise Unreachable(
+            "18-reply-view",
+            "the channel holds a plain, open row with a Reply control",
+            "no such row was drawn",
+        )
+    client = float(measured["client"])
+    most = float(measured["most"])
+    rows.sort(key=lambda row: (float(row["height"]), abs(float(row["top"]) - most / 2)))
+    standing = False
+    tried = 0
+    for row in rows:
+        parked = _reply_park_scroll(
+            most / 2, client, float(row["top"]), float(row["height"]), most
+        )
+        if parked is None:
+            continue
+        driver.js(
+            "(() => { const a = document.getElementById('scroll-area'); "
+            f"a.scrollTop = {parked}; return a.scrollTop; }})()"
+        )
+        driver.settle(200)
+        # Recorded after the settle, so a correction the page itself makes
+        # while the parked list comes to rest is part of the parked
+        # position rather than a move the reply gets blamed for. The row
+        # is checked again where the list actually came to rest: whole in
+        # the band, its Reply control the thing a press there would hit.
+        ready = driver.js(
+            "(() => { const a = document.getElementById('scroll-area'); "
+            "window.__parkedAt = a.scrollTop; const band = a.getBoundingClientRect(); "
+            "document.querySelectorAll('#reply-probe').forEach((n) => n.removeAttribute('id')); "
+            "const li = [...document.querySelectorAll('#discord-log > li[data-id]')]"
+            f".find((n) => n.getAttribute('data-id') === {json.dumps(str(row['id']))}); "
+            "if (!li) return false; const r = li.getBoundingClientRect(); "
+            "const b = li.querySelector('.reply-button'); "
+            "if (!b || r.top < band.top || r.bottom > band.bottom) return false; "
+            "const br = b.getBoundingClientRect(); "
+            "const hit = document.elementFromPoint((br.left + br.right) / 2, "
+            "(br.top + br.bottom) / 2); "
+            "if (br.width <= 0 || br.height <= 0 || br.top < band.top || br.bottom > band.bottom "
+            "|| !(hit === b || b.contains(hit))) return false; "
+            "li.id = 'reply-probe'; return true; })()"
+        )
+        if not ready:
+            continue
+        tried += 1
+        driver.page.click("#reply-probe .reply-button")
+        driver.page.wait_for_function("() => window.__visible('column-reply')", timeout=5_000)
+        driver.settle(200)
+        standing = bool(
+            driver.js(
+                "(() => { const a = document.getElementById('scroll-area')"
+                ".getBoundingClientRect(); "
+                "const probe = document.getElementById('reply-probe'); "
+                "const row = probe.getBoundingClientRect(); "
+                "const mount = document.getElementById('column-reply'); "
+                "const box = mount.getBoundingClientRect(); "
+                # Cancel and the reopening press have to land where they
+                # aim too: a row lifted to the head of the band can leave
+                # its Reply control under the glass floating there, and
+                # Playwright can't scroll its way out from under that.
+                "const pressable = (n) => { if (!n) return false; "
+                "const r = n.getBoundingClientRect(); "
+                "const hit = document.elementFromPoint((r.left + r.right) / 2, "
+                "(r.top + r.bottom) / 2); return r.width > 0 && r.height > 0 "
+                "&& (hit === n || n.contains(hit)); }; "
+                "return !mount.hasAttribute('data-foot-docked') "
+                "&& box.top - row.bottom >= -1 && box.top - row.bottom <= 9 "
+                "&& box.bottom <= a.bottom + 1 "
+                "&& pressable(document.getElementById('reply-cancel')) "
+                "&& pressable(probe.querySelector('.reply-button')); })()"
+            )
+        )
+        if standing:
+            break
+        driver.js("document.getElementById('reply-cancel')?.click()")
+        driver.page.wait_for_function("() => !window.__visible('column-reply')", timeout=5_000)
+        driver.settle(150)
+    if not standing:
+        raise Unreachable(
+            "18-reply-view",
+            "a row the reader can park on shows the reply box in the stream directly under it",
+            f"none of the {tried} plain rows tried did; every box docked at the foot "
+            "or stood somewhere else",
+        )
     # Where the list stands with the reply open: moved, on a short phone, as far as shows the box.
     driver.js(
         "(() => { window.__openedAt = document.getElementById('scroll-area').scrollTop; "
@@ -9153,8 +9329,8 @@ SCENES: tuple[Scene, ...] = (
                 "window.__text('view-switch-label') === 'Channel'",
             ),
             (
-                "the switch is not pressed: pressed is the call's view (#845 voice-toggle-colours)",
-                "document.getElementById('view-switch').getAttribute('aria-pressed') === 'false'",
+                "the button names the channel: lit is the call's view (#845 voice-toggle-colours)",
+                "document.getElementById('view-switch').getAttribute('data-mode') === 'discord'",
             ),
             (
                 "there are several real messages rendered",
@@ -11992,7 +12168,7 @@ SCENES: tuple[Scene, ...] = (
                 "&& !document.getElementById('discuss-panel').textContent.includes('not_found')",
             ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -12097,7 +12273,7 @@ SCENES: tuple[Scene, ...] = (
                 "return ask.top < send.top || (send.bottom <= ask.top + 1 && field.bottom <= ask.top + 1 "
                 "&& draft.bottom <= ask.top + 1); })()",
             ),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -12114,7 +12290,7 @@ SCENES: tuple[Scene, ...] = (
                 "const h = window.visualViewport ? window.visualViewport.height : window.innerHeight; "
                 "return r.top >= -1 && r.bottom <= h + 1; })()",
             ),
-            ("the switcher cards are not over the page", "!window.__visible('view-cards')"),
+            ("the mode popup is not over the page", "!window.__visible('mode-popup')"),
         ),
     ),
     Scene(
@@ -13495,6 +13671,44 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             ("candidate editable", "document.getElementById('glossary-candidate').value.length > 0"),
             ("Define stands", "window.__visible('glossary-popover-define')"),
+        ),
+    ),
+    Scene(
+        name="164-mode-popup",
+        profiles=MATRIX_PROFILES,
+        what="#3359 the lower-right button's checked mode list, open over the channel, Shell disabled",
+        act=_act_mode_popup,
+        # The list is the subject: settle_ui would Escape it away before the shutter.
+        keep_transient=True,
+        expect=(
+            ("the Discord pane is still up, since a press changes nothing",
+             "window.__visible('pane-discord') "
+             "&& document.getElementById('view-switch').getAttribute('data-mode') === 'discord' "
+             "&& document.getElementById('view-switch').getAttribute('aria-expanded') === 'true'"),
+            (
+                "the modes stand in order with exactly the channel checked, and Shell says why it can't be chosen",
+                "(() => { const rows = [...document.getElementById('mode-popup').children]; "
+                "return rows.map((r) => r.getAttribute('data-view')).join(' ') "
+                "=== 'voice discord docs transcripts shell' "
+                "&& rows.filter((r) => r.getAttribute('aria-checked') === 'true')"
+                ".map((r) => r.getAttribute('data-view')).join(' ') === 'discord' "
+                "&& rows[1].textContent.startsWith('✓') "
+                "&& rows[4].getAttribute('aria-disabled') === 'true' "
+                "&& rows[4].textContent.includes('Not available yet'); })()",
+            ),
+            (
+                "the panel stands whole above the button at its edge, its 48px rows stacked inside it",
+                "(() => { const p = document.getElementById('mode-popup'); "
+                "const r = p.getBoundingClientRect(); "
+                "const b = document.getElementById('view-switch').getBoundingClientRect(); "
+                "const rows = [...p.children].map((one) => one.getBoundingClientRect()); "
+                "return window.__visible('mode-popup') && r.bottom <= b.top + 1 "
+                "&& Math.abs(r.right - b.right) <= 16 && r.left >= 0 && r.top >= 0 "
+                "&& r.right <= document.documentElement.clientWidth "
+                "&& rows.every((one) => one.height >= 48 && one.top >= r.top && one.bottom <= r.bottom + 1) "
+                "&& rows.every((one, i) => i === 0 || rows[i - 1].bottom <= one.top + 1); })()",
+            ),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
         ),
     ),
     Scene(
@@ -14970,6 +15184,7 @@ def check_stub_controls() -> list[str]:
 
 SELF_TEST_CHECKS = (
     "a scene that fails names its last wait, the page's state and a failure screenshot (#2655)",
+    "the hang backstop is the outer bound on a gating wait, never stretched past itself (#3359)",
     "the label long press settles the channel's reads before every press and presses again only on a redraw (#2540)",
     "the PNG decoder reconstructs all five row filters correctly",
     "the pop-out's dim check fails a control drawn bright, dimmed twice or moved, and passes one dimmed once",
@@ -14991,6 +15206,7 @@ SELF_TEST_CHECKS = (
     "the suspended state is pinned to the ABSENCE of the failure banner",
     "the failed state is pinned to its presence, so silencing errors cannot pass",
     "the reply state is pinned to the scroll round trip, not to the form being on screen",
+    "the reply state parks a plain row whole near the middle, and refuses one it can't show",
     "the long-target state is pinned to the target really overflowing its own box",
     "the hover state is pinned to the rendered colour, not to the row being hovered",
     "the older-step state is pinned to the anchor holding, not to the list being longer",
@@ -15077,6 +15293,23 @@ def check_failure_report_controls(tmp: Path) -> list[str]:
                 problems.append(f"a failed scene's report lacks {needed!r}: {text[:300]}")
     if not (tmp / "failures" / "dark--laptop-1280--82-control.png").exists():
         problems.append("a failed scene left no failure screenshot")
+    # `#3359`: an ordinary deadline is stretched, and the hang backstop isn't —
+    # it's already the outer bound, and the settle the popup's walk calls on a
+    # page this harness never wrapped has to mean the same wait here.
+    seen: list[float | None] = []
+
+    class WaitProbe:
+        def wait_for_function(self, expression: str, *, arg: object = None, timeout: float | None = None,
+                              polling: object = None) -> object:
+            seen.append(timeout)
+            return None
+
+    probe = WaitProbe()
+    _patient_waits(cast("Page", probe))
+    probe.wait_for_function("() => true", timeout=15_000)
+    probe.wait_for_function("() => true", timeout=_hang_backstop_ms())
+    if seen != [15_000 * WAIT_PATIENCE, _hang_backstop_ms()]:
+        problems.append(f"the patient waits stretched {seen}, not an ordinary deadline alone")
     return problems
 
 
@@ -15191,6 +15424,43 @@ def check_keyboard_controls() -> list[str]:
     return problems
 
 
+def check_reply_view_controls() -> list[str]:
+    """Scene 18 parks a plain row it can really answer in the stream.
+
+    The parking arithmetic is pure, so it can go red here: a row already
+    whole at the middle keeps that scroll, a row away from the middle
+    moves only as far as showing it whole takes, and a row taller than
+    the band, or one only whole at an end of the list, has no parking
+    place at all. The act's own conditions are pinned beside it, since
+    taking the first row in the frame again would restore exactly the
+    failure a phone's shorter band produced.
+    """
+    problems: list[str] = []
+    if _reply_park_scroll(1000, 400, 1100, 140, 2000) != 1000:
+        problems.append("a reply row whole at the channel's middle no longer parks there.")
+    if _reply_park_scroll(1000, 400, 1600, 140, 2000) != 1356:
+        problems.append("a reply row below the middle isn't parked as near it as showing it allows.")
+    if _reply_park_scroll(1000, 400, 200, 140, 2000) != 184:
+        problems.append("a reply row above the middle isn't parked as near it as showing it allows.")
+    if _reply_park_scroll(1000, 400, 1000, 401, 2000) is not None:
+        problems.append("a reply row taller than the band gets a parking place it can't be whole at.")
+    if _reply_park_scroll(1000, 400, 0, 140, 2000) is not None:
+        problems.append("a reply row only whole at the head parks a reader who isn't mid-list.")
+    if _reply_park_scroll(1000, 400, 2260, 140, 2000) is not None:
+        problems.append("a reply row only whole at the foot parks a reader who isn't mid-list.")
+    act = inspect.getsource(_act_reply_view)
+    for needed, why in (
+        ("data-collapsed", "it can take a folded row, which draws no Reply control on a phone"),
+        ("=== 'Reply'", "it can take a row whose gathered replies the box would stand under"),
+        ("elementFromPoint", "it can take a Reply control another control is floating over"),
+        ("data-foot-docked", "it no longer tells a box in the stream from one docked at the foot"),
+        ("__parkedAt = a.scrollTop", "the round trip isn't recorded where the list came to rest"),
+    ):
+        if needed not in act:
+            problems.append(f"scene 18 no longer checks {needed!r}, so {why}.")
+    return problems
+
+
 def run_self_test(tmp: Path) -> int:
     print("screenshots self-test — the controls only. No browser, no server, no vendor minutes.")
     print("")
@@ -15213,6 +15483,7 @@ def run_self_test(tmp: Path) -> int:
         + check_keyboard_controls()
         + check_failure_report_controls(tmp)
         + check_label_longpress_controls()
+        + check_reply_view_controls()
     )
     if problems:
         for problem in problems:

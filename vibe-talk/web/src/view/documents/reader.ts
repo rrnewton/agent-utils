@@ -18,6 +18,7 @@
 // title is a link to the document's original source where that address is a safe
 // http(s) one, and plain text otherwise.
 
+import { searchTermRanges } from "../../foundation/index.ts";
 import { createListening } from "../dom/index.ts";
 import { centrePopupOver } from "../dom/index.ts";
 import { documentHeadingId, renderDocumentMarkdown } from "./render.ts";
@@ -112,43 +113,65 @@ export interface OpenDocument {
 export function highlightSearchTerms(body: HTMLElement, terms: readonly string[]): HTMLElement | null {
   const wanted = terms.filter((term) => term !== "");
   if (wanted.length === 0) return null;
-  const texts: Text[] = [];
+  // `#3364`: inline markup mustn't invent a boundary, so the matcher reads a
+  // block's text joined across its inline nodes — `re**fused**` is one word,
+  // and a reader that marked it would scroll to the very hit the search
+  // rejected. A block's edge or a line break ends a run, as in the channel.
+  const BLOCKS = new Set(["blockquote", "div", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "li", "ol", "p", "pre", "table", "td", "th", "tr", "ul"]);
+  const runs: Text[][] = [];
+  let run: Text[] = [];
+  const closeRun = (): void => {
+    if (run.length) runs.push(run);
+    run = [];
+  };
   const walk = (node: Node): void => {
     if (node.nodeType === 3) {
-      texts.push(node as Text);
+      if (node.textContent) run.push(node as Text);
       return;
     }
+    const tag = String((node as Element).tagName ?? "").toLowerCase();
+    if (tag === "br") {
+      closeRun();
+      return;
+    }
+    const block = BLOCKS.has(tag);
+    if (block) closeRun();
     for (const child of Array.from(node.childNodes ?? [])) walk(child as Node);
+    if (block) closeRun();
   };
   walk(body as unknown as Node);
+  closeRun();
   let first: HTMLElement | null = null;
-  for (const node of texts) {
-    const text = node.textContent ?? "";
-    const lower = text.toLowerCase();
-    const ranges: Array<[number, number]> = [];
-    for (const term of wanted) {
-      let at = lower.indexOf(term);
-      while (at !== -1) {
-        ranges.push([at, at + term.length]);
-        at = lower.indexOf(term, at + Math.max(1, term.length));
-      }
-    }
-    if (ranges.length === 0 || node.parentNode === null) continue;
+  for (const nodes of runs) {
+    const texts = nodes.map((node) => node.textContent ?? "");
+    const joined = texts.join("");
+    const ranges = wanted.flatMap((term) => searchTermRanges(joined.toLowerCase(), term));
+    if (ranges.length === 0) continue;
     ranges.sort((a, b) => a[0] - b[0]);
-    const parent = node.parentNode as Node;
-    let cursor = 0;
-    for (const [start, end] of ranges) {
-      if (start < cursor) continue;
-      if (start > cursor) parent.insertBefore(document.createTextNode(text.slice(cursor, start)), node);
-      const mark = document.createElement("mark");
-      mark.className = "search-hit";
-      mark.textContent = text.slice(start, end);
-      parent.insertBefore(mark, node);
-      first ??= mark as unknown as HTMLElement;
-      cursor = end;
-    }
-    if (cursor < text.length) parent.insertBefore(document.createTextNode(text.slice(cursor)), node);
-    parent.removeChild(node);
+    let from = 0;
+    nodes.forEach((node, index) => {
+      const text = texts[index] as string;
+      const to = from + text.length;
+      const own = ranges
+        .filter(([start, end]) => end > from && start < to)
+        .map(([start, end]): [number, number] => [Math.max(start, from) - from, Math.min(end, to) - from]);
+      from = to;
+      if (own.length === 0 || node.parentNode === null) return;
+      const parent = node.parentNode as Node;
+      let cursor = 0;
+      for (const [start, end] of own) {
+        if (start < cursor) continue;
+        if (start > cursor) parent.insertBefore(document.createTextNode(text.slice(cursor, start)), node);
+        const mark = document.createElement("mark");
+        mark.className = "search-hit";
+        mark.textContent = text.slice(start, end);
+        parent.insertBefore(mark, node);
+        first ??= mark as unknown as HTMLElement;
+        cursor = end;
+      }
+      if (cursor < text.length) parent.insertBefore(document.createTextNode(text.slice(cursor)), node);
+      parent.removeChild(node);
+    });
   }
   return first;
 }
@@ -489,8 +512,18 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   /** `#2266` step D: a body tap with no read standing marks where Read starts. */
   let pendingStart: { key: string; block: number; offset?: number; piece?: number } | null = null;
   let markerElement: HTMLElement | null = null;
-  /** A body tap's landing keeps the reader's scroll where the tap put it. */
-  let keepScrollOnce = false;
+  /**
+   * A body tap's landing keeps the reader's scroll where the tap put it:
+   * the tapped block, with its document's key, for as long as reports keep
+   * naming it. A tap while a read stands is a jump, and a jump reports its
+   * target more than once — the jump's own paint, the rebuilt read's start
+   * after the old read's stop, and every next spoken piece of a long block
+   * — so one report's worth of memory still yanked a block that wasn't
+   * standing wholly clear. The stop's null doesn't clear it, since that
+   * null is the gap inside the rebuild; a report naming another block, a
+   * document's first draw, and any start that isn't a body tap do.
+   */
+  let tappedBlock: { key: string; block: number } | null = null;
   // Held first paint (`#2852`): which open is newest and the key it names,
   // so a superseded local read or behind fetch paints nothing; the one
   // fetch in flight per key, joined by a second open of that key; and a
@@ -1234,8 +1267,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   }
 
   /**
-   * Keep `el` in the scroller's view: centred where it stands outside it, by
-   * the reader's own scroll act (as a heading jump and a search hit land).
+   * Keep `el` in the scroller's view, by the reader's own scroll act (as a
+   * heading jump and a search hit land). The view ends where the scroller's
+   * scroll padding says it does: in Documents that padding is the room the
+   * chips and a desk's floating read strip take over the foot, so a block
+   * standing in the scroller but under the strip is not in view, and the
+   * nearest landing (which honours the same padding) lifts it clear.
    * Where boxes cannot be measured, nothing scrolls and nothing throws.
    */
   function keepBlockInView(el: HTMLElement): void {
@@ -1250,7 +1287,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         typeof el.getBoundingClientRect === "function") {
       const view = root.getBoundingClientRect();
       const box = el.getBoundingClientRect();
-      if (box.top >= view.top && box.bottom <= view.bottom) return;
+      let foot = view.bottom;
+      try {
+        const room = typeof getComputedStyle === "function"
+          ? Number.parseFloat(getComputedStyle(root).scrollPaddingBottom) : 0;
+        if (Number.isFinite(room) && room > 0) foot -= room;
+      } catch {
+        // No computed style on this host: the scroller's own foot is the view's.
+      }
+      if (box.top >= view.top && box.bottom <= foot) return;
     }
     deps.intoView(el, "nearest");
   }
@@ -1280,6 +1325,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       clearReadingLight();
       return;
     }
+    // Only the tapped block itself keeps the scroll the tap left; a report
+    // naming anything else ends that memory, so coming back to the tapped
+    // block later scrolls it clear like any other landing.
+    const tapped = tappedBlock !== null && tappedBlock.key === currentDoc.key
+      && tappedBlock.block === block;
+    if (!tapped) tappedBlock = null;
     let body: HTMLElement;
     try {
       body = deps.byId("doc-body");
@@ -1298,8 +1349,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     if (target === undefined) return;
     target.setAttribute(READING_BLOCK_ATTRIBUTE, "current");
     litElement = target;
-    if (keepScrollOnce) keepScrollOnce = false;
-    else keepBlockInView(target);
+    if (!tapped) keepBlockInView(target);
   }
 
   /**
@@ -1308,9 +1358,18 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * (`blocks.ts`), from block `fromBlock` where a tap named one (`#1505`).
    * The owner says what a second Read means (it stops the read it is
    * already giving), so the Read button stays the starter it has always
-   * been; a tap with a block restarts the read there.
+   * been; a tap with a block restarts the read there. Only a body tap
+   * (`bodyTap`) remembers its block against keep-in-view; every other
+   * start — the navigator's cells, a fresh Read (from the marker too,
+   * since the reader may have scrolled anywhere since the marking tap) —
+   * clears that memory, so its landing is free to scroll its block clear
+   * even where it names the block an earlier tap left standing.
    */
-  function startReading(fromBlock: number | null, at?: { offset?: number; piece?: number }): void {
+  function startReading(
+    fromBlock: number | null,
+    at?: { offset?: number; piece?: number },
+    bodyTap = false,
+  ): void {
     clearReadStartMarker();
     if (currentDoc === null) {
       deps.onStatus?.("Nothing to read yet.");
@@ -1325,6 +1384,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // first block inside the call (`#1330 doc-read-highlight`).
     readingActive = true;
     readKey = currentDoc.key;
+    tappedBlock = bodyTap && fromBlock !== null ? { key: currentDoc.key, block: fromBlock } : null;
     // `#2266` step D: the tap's block paints in the navigator at once;
     // the owner's first report corrects it if it landed elsewhere.
     if (fromBlock !== null) {
@@ -1630,8 +1690,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         if (at !== -1) {
           const tap = tapPoint(event, blocks[at] as HTMLElement);
           if (readingActive) {
-            keepScrollOnce = true;
-            startReading(at, tap);
+            startReading(at, tap, true);
           } else {
             setReadStartMarker(at, tap);
           }
@@ -1739,7 +1798,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     if (options.firstContent) {
       navBlock = 0;
       clearReadStartMarker();
-      keepScrollOnce = false;
+      tappedBlock = null;
     } else {
       // The redraw detached the lit block; the read's next report lights
       // the new copy's own block. Its place is clamped, never rewound.

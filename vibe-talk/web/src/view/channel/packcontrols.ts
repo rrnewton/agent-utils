@@ -32,6 +32,8 @@ export interface PackControlsDependencies {
   };
   cardView(choice: CardChoice): { mode: string; cut: { head: number } | null; body(): Node | null };
   cardsCycle(): boolean;
+  /** Whether the reader can see the thread list: Transcripts covers it whole (`#3359`). */
+  threadListInSight(): boolean;
   keepingCardPlace(change: () => void, still?: boolean): void;
   cardOpener(kind: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null, onUnread?: () => void): HTMLElement;
   bindingMarker(prefix: string, binding: CardBinding): HTMLSpanElement;
@@ -311,10 +313,10 @@ function stillCardOnScreen(): string | null {
   return null;
 }
 
-/** u, over the Threads view: Unpack's next state. Elsewhere, nothing. */
+/** u, over the Threads view in sight: Unpack's next state. Elsewhere, nothing. */
 
 function unpackFromKeyboard(): boolean {
-  if (!cardsCycle()) return false;
+  if (!cardsCycle() || !deps.threadListInSight()) return false;
   setUnpackMode(cardPacking.nextMode());
   setStatus(UNPACK_MODE_SAID[cardPacking.mode()] as string);
   return true;
@@ -395,10 +397,10 @@ function packThread(id: string): boolean {
   return true;
 }
 
-/** ^, over the Threads view: pack the thread of the selected card or unpacked row. Elsewhere, nothing. */
+/** ^, over the Threads view in sight: pack the thread of the selected card or unpacked row. Elsewhere, nothing. */
 
 function packFromKeyboard(target?: unknown): boolean {
-  if (!cardsCycle()) return false;
+  if (!cardsCycle() || !deps.threadListInSight()) return false;
   const { row } = keyContext(target);
   const id = row ? row.getAttribute("data-card") !== null ? row.getAttribute("data-id") : row.getAttribute("data-unpack-thread") : null;
   if (!id) return false;

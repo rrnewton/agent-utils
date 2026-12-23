@@ -267,10 +267,14 @@ test("`#2233 vibe-talk-glossary-popup`: while the glossary is up nothing under i
   assert.equal(page.el("topbar").hasAttribute("data-under-dim"), true, "the top bar is not dimmed");
   assert.equal(page.el("dock").hasAttribute("data-under-dim"), true, "the dock is not dimmed");
   // The page's keys stand down: Ctrl+/ opens no search, Ctrl+S takes no box, and Tab stays in the glossary.
+  // Dispatch returns before it swallows either chord, so both browser defaults stay the browser's —
+  // which is what the key list, Help and the README now say instead of promising them away (`#3359`).
   let key = await press(page, page.el("glossary-panel"), "/", { ctrlKey: true });
   assert.equal(page.el("search-field").hidden, true, "Ctrl+/ opened the search under the glossary");
+  assert.equal(key.defaulted, true, "Ctrl+/'s default was taken under the glossary");
   key = await press(page, page.el("glossary-panel"), "s", { ctrlKey: true });
   assert.ok(!String(focused(page)?.id || "").includes("compose"), `Ctrl+S took the focus to ${focusName(page)} under the glossary`);
+  assert.equal(key.defaulted, true, "Ctrl+S's Save page was taken under the glossary");
   // Tab goes round the glossary's own stops: Shift+Tab from its first (the X) to its last (the runner's
   // source link), and Tab from there back to the X.
   key = await press(page, page.el("glossary-panel-close"), "Tab", { shiftKey: true });

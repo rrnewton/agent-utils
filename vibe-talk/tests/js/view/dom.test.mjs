@@ -501,7 +501,6 @@ test("`#624 voice-page-modularity`: the keyboard dispatch runs the first binding
   const inSide = { in: side };
   const slider = { own: true };
   let mod = "Cmd";
-  let main = true;
   const bind = (name, chords, extra = {}) => ({ chords, run: () => { log.push(name); return extra.takes ?? true; }, ...extra });
   const keymap = [
     { chords: [{ key: "?" }] },
@@ -522,7 +521,6 @@ test("`#624 voice-page-modularity`: the keyboard dispatch runs the first binding
     keysInUse: () => log.push("keys"),
     modKeyName: () => mod,
     activeElement: () => field,
-    onMain: () => main,
     paneFor: (target) => (target && target.in) || null,
     paneColumn: (pane) => pane.pane,
     mainColumn: () => "main",
@@ -550,9 +548,9 @@ test("`#624 voice-page-modularity`: the keyboard dispatch runs the first binding
   single = true;
   assert.deepStrictEqual(press({ key: "j", target: slider }), ["keys", "in main", "scroll j", "prevented 0"], "a single key fired on an element that keeps its own keys");
   assert.deepStrictEqual(press({ key: "x", target: field }), ["keys", "in main", "in field", "prevented 1"], "a binding marked inField did not fire in a field");
-  main = false;
-  assert.deepStrictEqual(press({ key: "f", target: inSide }), ["keys", "in main", "filter", "prevented 1"], "off the main screen a key went to a list's column");
-  main = true;
+  // `#3359`: the screen is no part of dispatch. `paneFor` judges the layout, so a chord
+  // under Settings runs in the column closing Settings will show rather than the left one.
+  assert.deepStrictEqual(press({ key: "f", target: inSide }), ["keys", "in side", "filter", "prevented 1"], "a key didn't run in the column paneFor chose");
   assert.deepStrictEqual(press({ key: "k", ctrlKey: true, target: field }), ["keys", "prevented 0"], "a Mac field's own Ctrl edit was taken");
   assert.equal(keys.macFieldEditKey({ key: "л", code: "KeyK", ctrlKey: true }, field), true, "a Mac field's Ctrl edit was not read by place on a layout for another script");
   assert.deepStrictEqual([keys.macFieldEditKey({ key: "k", ctrlKey: true }, {}), keys.macFieldEditKey({ key: "k", ctrlKey: true, metaKey: true }, field),
@@ -578,7 +576,7 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
   assert.deepStrictEqual([chordShortcuts({ key: "s", mod: true }), chordShortcuts({ key: " " }), chordShortcuts({ key: "e", shift: true })],
     [["Control+S", "Meta+S"], ["Space"], ["Shift+E"]]);
   assert.match(viewKeysNote("Cmd"), /^Cmd\+0 goes to the voice view, and Cmd\+1 to Cmd\+4/);
-  assert.match(viewKeysNote("Cmd"), /Cmd\+5 and Cmd\+9 go to Documents\./, "the views note does not name the Documents chords");
+  assert.match(viewKeysNote("Cmd"), /Cmd\+5 and Cmd\+9 go to Documents, and Cmd\+7 goes to Transcripts\./, "the views note does not name the Documents and Transcripts chords");
   const node = (tag = "div") => ({
     tag, attributes: {}, children: [], textContent: "", className: "",
     setAttribute(name, value) { this.attributes[name] = value; },
@@ -949,11 +947,13 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   const log = [];
   let screen = "main";
   let helpReturn = "main";
-  const state = { search: false, docked: false, keysHere: true, threadList: false, channel: true, view: "all", cards: false,
-    menus: [], rowMenu: false, litCard: false, allFocus: false, composer: null, place: { pane: null, row: null } };
+  let beforeSettings = "main";
+  const state = { search: false, docked: false, keysHere: true, side: false, transcripts: false, day: false, threadList: false, channel: true, view: "all", cards: false,
+    menus: [], rowMenu: false, litCard: false, allFocus: false, composer: null, place: { pane: null, row: null },
+    major: "discord", searchInSight: true };
   const field = { focus: () => log.push("field focus"), select: () => log.push("field select") };
   const keys = createScreenKeys({
-    screens: { screen: () => screen, helpReturn: () => helpReturn, setHelpReturn: (to) => { helpReturn = to; } },
+    screens: { screen: () => screen, beforeSettings: () => beforeSettings, helpReturn: () => helpReturn, setHelpReturn: (to) => { helpReturn = to; }, view: () => state.major },
     showScreen: (name) => { log.push(`show ${name}`); screen = name; },
     closeSettings: () => { log.push("close settings"); screen = "main"; },
     showHelp: (entry) => { log.push(`help ${entry}`); screen = "help"; },
@@ -966,13 +966,19 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
     closeRowMenuOnEscape: () => state.rowMenu,
     replyDocked: () => state.docked,
     replyKeysHere: () => state.keysHere,
+    inSide: () => state.side,
     closeReply: () => log.push("reply closed"),
     threadListOnScreen: () => state.threadList,
     threadListBack: () => log.push("thread list back"),
     channelOnScreen: () => state.channel,
+    searchInSight: () => state.searchInSight,
     selectionView: () => state.view,
     sideShowsCards: () => state.cards,
     leaveThread: () => log.push("thread left"),
+    transcriptsOpen: () => state.transcripts,
+    closeTranscripts: () => { log.push("transcripts closed"); state.transcripts = false; },
+    transcriptDayOpen: () => state.day,
+    closeTranscriptDay: () => { log.push("day closed"); state.day = false; },
     keyContext: () => state.place,
     selectRow: (_pane, row, bring) => log.push(`select ${row.id} ${bring}`),
     settleFocus: () => log.push("focus settled"),
@@ -994,11 +1000,92 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.search = false;
   screen = "settings";
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [true, "close settings", "search true", "field focus", "field select"], "/ in Settings did not leave it for the search");
+  // `#3359`: no list in sight for the keys, so / does nothing and doesn't leave Settings either.
   state.search = false;
-  screen = "call";
-  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ searched off the main screen");
-  state.menus = ["menu:pace", "menu:row"];
-  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true, "closed menu:pace", "closed menu:row"], "Ctrl+/ left a menu open, or was not taken off the main screen");
+  state.searchInSight = false;
+  screen = "settings";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Settings for a search of a covered channel");
+  state.major = "voice";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [true, "close settings", "search true", "field focus", "field select"],
+    "the call's view lost its own search to the channel's guard");
+  // ...and Settings over sign-in stays standing in either view: closing it
+  // goes back to sign-in, where there's nothing to search (`#3359`).
+  state.search = false;
+  beforeSettings = "signin";
+  screen = "settings";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Settings over sign-in for the call's search");
+  state.major = "discord";
+  state.searchInSight = true;
+  screen = "help";
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ left Help over sign-in for a list nobody signed in to");
+  // `#3359`: Ctrl+/ is taken either way, but it decides whether the search
+  // will act before a menu closes. A refused chord used to put down
+  // Recently dismissed's pop-out on its way to nothing, over sign-in and
+  // over a covered list alike, and the action menu over Transcripts alone.
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ left Settings over sign-in, or closed its pop-out on the way");
+  screen = "help";
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ left Help over sign-in, or closed its pop-out on the way");
+  beforeSettings = "main";
+  state.searchInSight = false;
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ left Settings for a covered channel, or closed its pop-out on the way");
+  screen = "main";
+  state.menus = ["menu:actions"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ closed the action menu over a channel that isn't in sight");
+  // The call's view isn't the sight check's to refuse, so there the chord
+  // still closes the pop-out and leaves Settings for the search.
+  state.major = "voice";
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()),
+    [true, "closed menu:dismissed", "close settings", "search true", "field focus", "field select"],
+    "Ctrl+/ in the call's view didn't close the pop-out and then open the search");
+  // Welcome and sign-in themselves refuse it too (`#3359`), whatever view
+  // stands behind them: the covering check only knew Settings and Help, so
+  // a Go to message box left open on the way to Welcome — and the pace and
+  // row menus beside it — went down before `openSearch` found no main
+  // screen. The search closes no menu there itself. The mode popup is the
+  // one exception on the real page, and it isn't this code's: the selector
+  // dismisses its own list on any chord.
+  state.searchInSight = true;
+  state.search = false;
+  for (const off of ["welcome", "signin"]) {
+    for (const major of ["discord", "voice", "docs"]) {
+      screen = off;
+      state.major = major;
+      state.menus = ["menu:pace", "menu:row", "menu:goto"];
+      assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], `/ searched on ${off} over ${major}`);
+      assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+        `Ctrl+/ on ${off} over ${major} wasn't taken, or closed a menu for a search it refused`);
+    }
+  }
+  // Documents hides the channel's bar in the stylesheet, so the bar's own
+  // keys refuse there (`#3359`): Ctrl+/ used to lose the outline to a
+  // search nobody could see, a bare / opened that hidden bar, and Settings
+  // or Help over Documents left for it. Where the chord ought to go
+  // instead — the view has a search field of its own — is #3362
+  // documents-search-chord's decision, not this guard's.
+  state.major = "docs";
+  screen = "main";
+  state.menus = ["menu:outline", "menu:actions"];
+  assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+    "Ctrl+/ in Documents wasn't taken, or closed the outline for the channel's hidden bar");
+  assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ opened the channel's hidden bar in Documents");
+  for (const covering of ["settings", "help"]) {
+    screen = covering;
+    state.menus = ["menu:outline", "menu:dismissed"];
+    assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true],
+      `Ctrl+/ left ${covering} over Documents, or closed a menu on the way`);
+    assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], `/ left ${covering} over Documents`);
+  }
+  state.major = "discord";
   // `#2927 goto-message`: the chord closes menus (not its own box), leaves Settings, and opens the box.
   screen = "main";
   state.menus = ["menu:actions", "menu:goto"];
@@ -1008,8 +1095,39 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.menus = [];
   assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "close settings", "goto opened"],
     "the Go to message chord did not leave Settings for the box");
-  screen = "signin";
-  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true], "the Go to message chord was not taken on sign-in");
+  // Welcome and sign-in themselves refuse it as well (`#3359`): it closed
+  // every menu but its own box there and then opened nothing, since the
+  // box needs the main screen. Its sign-in case used to run with no menus
+  // up, which is why nobody saw it.
+  for (const off of ["welcome", "signin"]) {
+    screen = off;
+    state.menus = ["menu:pace", "menu:row", "menu:goto"];
+    assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
+      `the Go to message chord on ${off} wasn't taken, or closed a menu for a box it didn't open`);
+  }
+  // `#3359`: and Settings or Help over sign-in stays standing for it, as for the search.
+  beforeSettings = "signin";
+  screen = "settings";
+  state.menus = ["menu:dismissed"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
+    "Go to message left Settings over sign-in, or closed its pop-out on the way");
+  screen = "help";
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true],
+    "Go to message left Help over sign-in, or closed its pop-out on the way");
+  beforeSettings = "main";
+  // Documents is the search's view guard, not this chord's: the box stands
+  // in the main screen and shows there, so go-to still closes the outline
+  // and opens, and Settings over Documents still leaves for it.
+  state.major = "docs";
+  screen = "main";
+  state.menus = ["menu:outline"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "closed menu:outline", "goto opened"],
+    "Go to message in Documents lost the box to the search's view guard");
+  screen = "settings";
+  state.menus = ["menu:outline"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "closed menu:outline", "close settings", "goto opened"],
+    "Go to message didn't leave Settings over Documents for the box");
+  state.major = "discord";
   screen = "main";
   state.menus = ["menu:goto", "menu:pace"];
   assert.deepStrictEqual(run(() => keys.onEscape({}, {})), [true, "closed menu:goto"],
@@ -1097,6 +1215,36 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   state.linked = true;
   assert.deepStrictEqual(run(() => keys.onEscape({}, target)), [true], "Escape left the linked message's mark on screen");
   state.linked = false;
+  // `#3359` x `#277`: Transcripts lives in the left pane, so while two columns are
+  // up Escape in the right one does that column's Back — its reply, then its
+  // thread — and leaves the day on the left standing. Over the thread list the
+  // view covers the cards whole, so Escape takes the day to its index and then
+  // the view, whichever column held the keys; the left column does the same.
+  state.side = true;
+  state.transcripts = true;
+  state.day = true;
+  state.docked = true;
+  state.keysHere = true;
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "reply closed"],
+    "Escape in the right column closed Transcripts instead of that column's reply");
+  state.docked = false;
+  state.view = "thread";
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "thread left"],
+    "Escape in the right column closed Transcripts instead of that column's thread");
+  assert.equal(state.day, true, "the right column's Back took the day on the left");
+  state.threadList = true;
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "day closed", "focus settled"],
+    "Escape over the thread list left the list under an open day");
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "transcripts closed", "focus settled"],
+    "Escape over the thread list did not then leave Transcripts");
+  state.side = false;
+  state.threadList = false;
+  state.transcripts = true;
+  state.day = true;
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "day closed", "focus settled"],
+    "Escape in the left column skipped the index");
+  assert.deepStrictEqual(run(() => keys.goBack()), [true, "transcripts closed", "focus settled"]);
+  state.view = "all";
   assert.deepStrictEqual(run(() => keys.onEscape({}, target)), [false], "Escape with nothing to do did something");
 });
 
@@ -1111,16 +1259,19 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
   const chip = node("chip", { parentNode: nodes["side-tools"] });
   const leftChip = node("left-chip", { parentNode: nodes["scroll-tools"] });
   let gone = false;
-  const state = { screen: "main", view: "discord", reply: false, channel: true, threadList: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
+  const state = { screen: "main", before: "main", view: "discord", reply: false, coveredOnReturn: false, channel: true, threadList: false, transcripts: false, mainRows: false, behind: false, side: false, rows: ["r1", "r2"] };
   const keys = createWriteKeys({
     byId: (id) => (state.side && id === "channel-compose-text" ? sideBox : nodes[id]),
     leftById: (id) => nodes[id],
     screen: () => state.screen,
+    beforeSettings: () => state.before,
     view: () => state.view,
-    closeSettings: () => { log.push("close settings"); state.screen = "main"; },
+    closeSettings: () => { log.push("close settings"); state.screen = state.before; },
     replyOnScreen: () => state.reply,
+    replyCoveredOnReturn: () => state.coveredOnReturn,
     channelOnScreen: () => state.channel,
     threadListOnScreen: () => state.threadList,
+    threadListInSight: () => state.threadList && !state.transcripts,
     threadListBack: () => { log.push("thread list back"); state.threadList = false; },
     mainRowsOnScreen: () => state.mainRows,
     behindThreadList: () => state.behind,
@@ -1165,13 +1316,56 @@ test("`#624 voice-page-modularity`: m and Ctrl+S find the box to write in, stay 
     state.threadList = true;
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "close settings", "thread list back", "in main", "focus channel-compose-text quietly"],
       "Ctrl+S from Help over the thread list did not leave both for the box");
+    // `#3359`: over sign-in there's no box to leave either screen for.
+    state.before = "signin";
+    state.screen = "settings";
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], "Ctrl+S left Settings over sign-in");
+    state.screen = "help";
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], "Ctrl+S left Help over sign-in");
+    state.before = "main";
+    // `#3359`: the whole log for the other two returns with no box. A
+    // channel and a reply both stand in this fake, so only the view and
+    // the covered return can be what refuses — the guard isn't relying
+    // on the box happening to be missing underneath.
+    state.reply = true;
+    state.view = "docs";
+    for (const screen of ["settings", "help"]) {
+      state.screen = screen;
+      assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], `Ctrl+S left ${screen} over Documents`);
+    }
+    state.view = "discord";
+    state.coveredOnReturn = true;
+    for (const screen of ["settings", "help"]) {
+      state.screen = screen;
+      assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false], `Ctrl+S left ${screen} over a covered reply`);
+    }
+    state.coveredOnReturn = false;
+    state.reply = false;
+    state.screen = "main";
     state.threadList = true;
     state.mainRows = true;
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus channel-compose-text quietly"], "the thread list with Main channel's box was left");
     state.mainRows = false;
     state.reply = true;
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus reply-text"], "the thread list with a reply open among its cards was left");
+    // `#3359`: the same list under Transcripts keeps its level whatever Main channel says, and
+    // the box the left column has back is where writing goes. A reply among the covered cards
+    // has nowhere in sight to write, so the key does nothing until the view goes.
     state.reply = false;
+    state.transcripts = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus channel-compose-text quietly"],
+      "Ctrl+S with Main off took the thread list down underneath Transcripts");
+    state.mainRows = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true, "in main", "focus channel-compose-text quietly"],
+      "Ctrl+S with Main on didn't write in the box in sight");
+    assert.equal(state.threadList, true, "the covered list lost its layout to a writing key");
+    state.mainRows = false;
+    state.reply = true;
+    assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [false, "in main"],
+      "Ctrl+S focused a reply among covered cards, or took their list down");
+    assert.deepStrictEqual(run(() => keys.composeFromKeyboard()), [false], "m focused the covered reply");
+    state.reply = false;
+    state.transcripts = false;
     state.threadList = false;
     globalThis.document.activeElement = nodes["channel-compose-text"];
     assert.deepStrictEqual(run(() => keys.writeFromKeyboard()), [true], "Ctrl+S in a box on screen moved the focus");
@@ -1214,6 +1408,7 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
     showMajorView: (view) => { log.push(`major ${view}`); state.view = view; },
     selectedChannelId: () => state.channel,
     channelOnScreen: () => state.onScreen && state.screen === "main" && state.view === "discord",
+    channelInSight: () => state.side ? state.sideInSight !== false : state.mainInSight !== false,
     chooseView: (which) => log.push(`view ${which}`),
     transcriptsOpen: () => state.transcripts === true,
     closeTranscripts: () => { log.push("close transcripts"); state.transcripts = false; },
@@ -1274,6 +1469,20 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.transcripts = true;
   assert.deepStrictEqual(run(() => keys.viewFromKeyboard("flat", false)), [true, "close transcripts", "view flat", "settled"], "a view chord from Transcripts did not leave the Transcripts view");
   assert.equal(state.transcripts, false);
+  // `#3359`: Ctrl+7 opens Transcripts from any pane, stays where it is, and its repeats
+  // choose nothing. The fake's showMajorView records the pane by name, so transcripts
+  // stands in for the channel pane plus its overlay here.
+  state.view = "voice";
+  // The repeat first, from somewhere the chord would otherwise leave: a repeat tested
+  // on Transcripts itself can't fail, since the chord is a no-op there either way.
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(true)), [true], "a held Ctrl+7's repeat switched the view");
+  assert.equal(state.view, "voice", "the repeat moved the reader anyway");
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(false)), [true, "major transcripts", "settled"],
+    "Ctrl+7 did not open Transcripts");
+  state.view = "discord";
+  state.transcripts = true;
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(false)), [true], "Ctrl+7 on Transcripts left it");
+  state.transcripts = false;
   state.channel = "";
   assert.deepStrictEqual(run(() => keys.viewFromKeyboard("main", false)), [false], "a view was chosen with no channel");
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "major voice"], "Ctrl+0 needed a channel, or did not go to the call's view");
@@ -1287,6 +1496,7 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.screen = "signin";
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [false]);
   assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [false], "Ctrl+5 chose Documents from the sign-in screen");
+  assert.deepStrictEqual(run(() => keys.transcriptsFromKeyboard(false)), [false], "Ctrl+7 chose Transcripts from the sign-in screen");
   state.screen = "main";
   state.channel = "c1";
   state.view = "discord";
@@ -1302,6 +1512,20 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.threadList = true;
   assert.deepStrictEqual(run(() => keys.filterFromKeyboard("pinned")), [false], "a filter key over the thread list filtered the column behind it");
   state.threadList = false;
+  // `#3359`: Transcripts in the left column. h asks the column the key is in, so the right
+  // thread keeps it; the filters are the left bar's and are refused from either side.
+  state.mainInSight = false;
+  state.readHidden = false;
+  assert.deepStrictEqual(run(() => keys.readModeFromKeyboard()), [false], "h cycled the read mode from Transcripts");
+  state.side = true;
+  assert.deepStrictEqual(run(() => keys.readModeFromKeyboard()), [true, "cycle read", "say Fold read"],
+    "h in the right column beside Transcripts cycled nothing");
+  for (const which of ["pinned", "links", "author"]) {
+    assert.deepStrictEqual(run(() => keys.filterFromKeyboard(which)), [false, "in main"],
+      `${which} from the right filtered the covered left column`);
+  }
+  state.side = false;
+  state.mainInSight = true;
   assert.deepStrictEqual(run(() => keys.undoFromKeyboard()), [true, "say Nothing to undo."]);
   state.done = { at: 2 };
   state.send = { id: "s1", at: 5 };
@@ -1419,6 +1643,7 @@ test("`#624 voice-page-modularity`: the row keys open, enter and leave threads, 
     threadListOnScreen: () => state.threadList,
     selectionView: () => state.selectionView,
     channelOnScreen: () => true,
+    channelInSight: () => state.inSight !== false,
     replyOnScreen: () => state.reply,
     byId: (id) => button(id),
     menuItems: () => [button("first item")],
@@ -1498,6 +1723,9 @@ test("`#624 voice-page-modularity`: the row keys open, enter and leave threads, 
     state.threadList = true;
     assert.deepStrictEqual(run(() => keys.threadOutFromKeyboard()), [false], "← over the thread list left a thread not on screen");
     state.threadList = false;
+    state.inSight = false;
+    assert.deepStrictEqual(run(() => keys.threadOutFromKeyboard()), [false], "← left a thread Transcripts covers");
+    state.inSight = true;
     assert.deepStrictEqual([run(() => keys.columnFromKeyboard(true)), (state.columns = true, run(() => keys.columnFromKeyboard(true)))], [[false], [true, "focus list side pane"]]);
     assert.deepStrictEqual(run(() => keys.readFromKeyboard({})), [true, "read row"]);
     state.acted = { pane: "side pane", row: rowOf({ "data-card": "" }, []), took: true };
@@ -1941,9 +2169,10 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
   const transcript = node("transcript", page);
   const leftArea = node("scroll-area", page);
   const sideColumn = node("side-column", page);
-  const ids = { "side-thread-card": header, transcript, "scroll-area": leftArea, "side-column": sideColumn };
+  const sideTools = node("side-tools", page);
+  const ids = { "side-thread-card": header, transcript, "scroll-area": leftArea, "side-column": sideColumn, "side-tools": sideTools };
   const state = { screen: "main", view: "discord", lost: false, last: channel, menu: false, moved: true, drawn: true, marks: new Map(), side: false,
-    inView: new Set(["1", "2", "s"]), drawnRow: null, visible: null, threadList: false, sideUp: true };
+    inView: new Set(["1", "2", "s"]), drawnRow: null, visible: null, threadList: false, transcripts: false, sideUp: true };
   const selection = createPointerSelection({
     inputKinds: {
       keys: () => log.push("keys"), mouse: () => log.push("mouse"), touch: () => log.push("touch"),
@@ -1954,6 +2183,14 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     focusLost: () => state.lost,
     keyPanes: () => [channel, side],
     paneFor: (held) => [channel, side].find((pane) => held && pane.scroller() === held.paneScroller) || null,
+    // As `paneOf` reads the page: a scroller, or the heading and chips outside the right one.
+    paneOf: (held) => {
+      for (let at = held; at; at = at.parentNode) {
+        if (at === channel.scroller()) return channel;
+        if (at === side.scroller() || at === header || at === sideTools) return side;
+      }
+      return null;
+    },
     channelPane: () => channel,
     sidePane: () => side,
     lastPane: () => state.last,
@@ -1982,7 +2219,9 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     rowTimeTabStop: (row, on) => log.push(`time ${row.id} ${on}`),
     visibleScroller: () => state.visible,
     threadListOnScreen: () => state.threadList,
+    threadListInSight: () => state.threadList && !state.transcripts,
     sideColumnUp: () => state.sideUp,
+    transcriptsOpen: () => state.transcripts,
   });
   const run = (act) => { log.length = 0; const result = act(); return result === undefined ? [...log] : [result, ...log]; };
   const was = globalThis.document;
@@ -2029,7 +2268,24 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     assert.deepStrictEqual(run(() => selection.onPointerMove({ target: one })), ["mouse"], "a move off the main screen selected");
     state.screen = "main";
     // A press says the pointer's kind, and one in a list or the transcript is the reader acting there.
-    assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "mouse", target: sideRow })), ["mouse", "pointer act side", "in side", "acted"]);
+    assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "mouse", target: sideRow })), ["mouse", "last side", "draw", "pointer act side", "in side", "acted"],
+      "a press in a column didn't claim it");
+    // `#3359`: the heading and the chips claim their column on a press and on the focus
+    // alike, and nowhere claims nothing. The screen still gates the focus: Settings'
+    // controls stand in no column, whatever they bubble through.
+    state.last = channel;
+    assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "mouse", target: header })), ["mouse", "last side", "draw"],
+      "a press on the right heading didn't claim its column");
+    state.last = channel;
+    assert.deepStrictEqual(run(() => selection.onColumnFocus({ target: node("chip", sideTools) })), ["last side", "draw"],
+      "the focus on a chip didn't claim its column");
+    assert.deepStrictEqual([run(() => selection.onColumnFocus({ target: sideTools })), run(() => selection.onColumnFocus({ target: page })), run(() => selection.onColumnFocus(null))],
+      [[], [], []], "the same column was claimed again, or nowhere claimed one");
+    state.screen = "settings";
+    state.last = channel;
+    assert.deepStrictEqual(run(() => selection.onColumnFocus({ target: header })), [], "the focus off the main screen claimed a column");
+    state.screen = "main";
+    state.last = channel;
     state.view = "voice";
     assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "pen", target: node("line", transcript) })), ["touch", "in main", "acted"]);
     assert.deepStrictEqual(run(() => selection.onPointerDown({ pointerType: "", target: node("line", transcript) })), ["in main", "acted"]);
@@ -2103,6 +2359,19 @@ test("`#624 voice-page-modularity`: the mouse and the keys move one selection, t
     state.threadList = true;
     assert.deepStrictEqual([selection.behindThreadList(box), selection.inColumnGone(box)], [true, false]);
     assert.deepStrictEqual(run(() => selection.settleFocus()), ["last channel", "draw", "focus channel-scroll quietly"], "a field behind the thread list kept the focus");
+    // `#3359`: Transcripts over that list brings the left column back, so its search field
+    // keeps the focus when a day closes, and an act naming the covered cards outright — a send
+    // card going — hands the keys to the list in sight instead.
+    state.transcripts = true;
+    globalThis.document.activeElement = box;
+    assert.deepStrictEqual([selection.behindThreadList(box), run(() => selection.settleFocus())], [false, []],
+      "the visible transcripts field lost the focus to covered cards");
+    state.visible = area;
+    state.last = side;
+    assert.deepStrictEqual(run(() => selection.focusList(side)), ["focus channel-scroll quietly"],
+      "covered cards took the focus, or became the pane in use");
+    assert.equal(state.last, side, "the covered pane's selection wasn't kept for the way back");
+    state.transcripts = false;
     state.threadList = false;
     const sideBox = node("side-box", sideColumn, { tagName: "TEXTAREA" });
     state.sideUp = false;
@@ -2149,24 +2418,28 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
   const side = paneOf("side", [rowAt("t", 100, 200, { "data-card": "" }), rowAt("t", 200, 300), rowAt("u", 300, 400)]);
   const reply = paneOf("reply", []);
   const heading = element("side-heading", {}, { parentNode: page });
+  const sideTools = element("side-tools", {}, { parentNode: page });
+  const scrollTools = element("scroll-tools", {}, { parentNode: page });
   const compose = element("reply-compose", {}, { parentNode: page });
   const screenEl = element("screen-settings");
   const [one, two, three, four] = channel.state.list.children;
   const [card, root, other] = side.state.list.children;
-  const state = { last: channel, threadList: false, sideUp: true, docked: false, screen: "main", lost: false };
+  const state = { last: channel, threadList: false, transcripts: false, sideUp: true, docked: false, screen: "main", view: "discord", lost: false };
   const selection = createKeySelection({
     keyPanes: () => [channel, side],
     channelPane: () => channel,
     sidePane: () => side,
     lastPane: () => state.last,
     takeLastPane: (pane) => { state.last = pane; log.push(`last ${pane.name}`); },
-    threadListOnScreen: () => state.threadList,
+    threadListLayout: () => state.threadList,
     sideColumnUp: () => state.sideUp,
+    view: () => state.view,
+    transcriptsOpen: () => state.transcripts,
     replyDocked: () => state.docked,
     replyPane: () => reply,
     screen: () => state.screen,
     byId: (id) => (id === "screen-settings" ? screenEl : null),
-    leftById: (id) => ({ "side-heading": heading, "reply-compose": compose })[id],
+    leftById: (id) => ({ "side-heading": heading, "side-tools": sideTools, "scroll-tools": scrollTools, "reply-compose": compose })[id],
     rowShown: (row) => !row.hidden,
     idsOf: (row) => (row.hasAttribute("data-card") ? [] : [row.getAttribute("data-id")]),
     shownRowFor: (row) => (row.getAttribute("data-read-run") === "member" ? three : row),
@@ -2186,12 +2459,67 @@ test("`#624 voice-page-modularity`: the selection is kept per list by message id
     // Which list a key is for.
     const inChannel = element("text", {}, { parentNode: two });
     assert.deepStrictEqual([selection.paneFor(inChannel), selection.paneFor(root), selection.paneFor(element("x", {}, { parentNode: heading }))], [channel, side, side]);
+    // `paneOf` is stricter: what a column is made of, and nothing for nowhere.
+    assert.deepStrictEqual(
+      [selection.paneOf(element("chip", {}, { parentNode: sideTools })), selection.paneOf(element("chip", {}, { parentNode: scrollTools })),
+        selection.paneOf(heading), selection.paneOf(page), selection.paneOf(null)],
+      [side, channel, side, null, null], "a chip or the heading wasn't its column's, or nowhere was a column");
     state.threadList = true;
     state.last = side;
     assert.equal(selection.paneFor(inChannel), side, "behind the thread list a key in the left column did not go to the pane used last");
+    // `#3359`: Transcripts over that list turns it round. The left scroller is in sight and
+    // offers the keys no list, while the cards take nothing however a key asks — from a card,
+    // from the body through the pane used last, or from a reply among them — so the scroll
+    // keys land on the view the reader is looking at.
+    state.transcripts = true;
+    const channelList = channel.state.list;
+    channel.state.list = null;
+    state.docked = true;
+    assert.deepStrictEqual(
+      [selection.paneFor(inChannel), selection.paneFor(root), selection.paneFor(page),
+        selection.paneFor(element("box", {}, { parentNode: compose })), selection.visibleScroller(page)],
+      [channel, channel, channel, channel, channel.scroller()],
+      "a key reached cards Transcripts covers, or the scroll keys didn't land on the view in sight");
+    state.docked = false;
+    // Two columns beside a day: a key from nowhere is the column used last, each way
+    // round. Opening the day claimed the left one, so the body is the day's then; a
+    // reader who has since used the right thread keeps it from the body too, where
+    // Transcripts used to claim every such key for itself.
+    state.threadList = false;
+    state.last = channel;
+    assert.deepStrictEqual([selection.paneFor(root), selection.paneFor(page), selection.activePane()], [side, channel, channel],
+      "the day the reader last used didn't keep a key from the body");
+    state.last = side;
+    assert.deepStrictEqual([selection.paneFor(page), selection.paneFor(null), selection.visibleScroller(page), selection.activePane()],
+      [side, side, side.scroller(), side], "Transcripts took a key from nowhere away from the right thread used last");
+    // Off the main screen no list stands, and the layout is what's left to judge by:
+    // Settings over a plain list the reader hadn't touched dispatches in the cards'
+    // column, over the covered list in the view's, and over two columns in whichever
+    // column was used last. Behind the call's view the list covers nothing.
+    state.screen = "settings";
+    const sideList = side.state.list;
+    side.state.list = null;
+    assert.equal(selection.paneFor(page), side, "Settings over two columns forgot the column used last");
+    state.last = channel;
+    state.transcripts = false;
+    state.threadList = true;
+    assert.equal(selection.paneFor(page), side, "Settings over a plain list ran in the left column behind it");
+    state.transcripts = true;
+    assert.equal(selection.paneFor(page), channel, "Settings over covered cards ran in their column");
+    state.transcripts = false;
+    state.view = "voice";
+    assert.equal(selection.paneFor(page), null, "the call's view kept a channel pane for a key from nowhere");
+    state.view = "discord";
+    state.screen = "main";
+    side.state.list = sideList;
+    state.transcripts = true;
+    state.last = side;
+    state.threadList = true;
+    channel.state.list = channelList;
+    state.transcripts = false;
     state.threadList = false;
     state.sideUp = false;
-    assert.equal(selection.paneFor(root), side, "with the right column gone, a key there was not handed to the pane used last");
+    assert.equal(selection.paneFor(root), channel, "with the right column gone, its pane took a key through the pane used last");
     side.state.list = null;
     assert.equal(selection.paneFor(root), channel, "with no list on the right, the key did not go to the first pane with one");
     side.state.list = listOf("side-list", [card, root, other], side.scroller());
@@ -2393,6 +2721,8 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
   // `#2107`: the Documents chords dispatch through the keymap like the other view chords.
   assert.deepStrictEqual([given("5", {}, { mod: true }), given("9", { repeat: true }, { mod: true })],
     [[["docsFromKeyboard", undefined]], [["docsFromKeyboard", true]]], "Ctrl+5 and Ctrl+9 do not dispatch to Documents");
+  assert.deepStrictEqual(given("7", { repeat: true }, { mod: true }), [["transcriptsFromKeyboard", true]],
+    "Ctrl+7 does not dispatch to Transcripts");
   assert.deepStrictEqual(["p", "l", "m"].map((key) => given(key, {}, { shift: true })),
     [[["filterFromKeyboard", "pinned"]], [["filterFromKeyboard", "links"]], [["filterFromKeyboard", "author"]]]);
   assert.deepStrictEqual([press("Enter", { ctrlKey: true }, field, { mod: true }), press("Enter", { ctrlKey: true }, link, { mod: true }), press("Enter", { ctrlKey: true }, target, { mod: true })],
@@ -2420,7 +2750,7 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
     "placeFromKeyboard", "pressRowButton", "readCollapseFromKeyboard", "readFromKeyboard", "readModeFromKeyboard",
     "quoteFromKeyboard",
     "replyFromKeyboard", "searchFromAnywhere", "searchFromKeyboard", "settingsFromKeyboard", "stepChannel", "stepFromKeyboard", "stepReadingFromKeyboard", "stepUnreadFromKeyboard",
-    "threadFromKeyboard", "threadOutFromKeyboard", "threadStripFromKeyboard", "undoFromKeyboard", "unpackFromKeyboard",
+    "threadFromKeyboard", "threadOutFromKeyboard", "threadStripFromKeyboard", "transcriptsFromKeyboard", "undoFromKeyboard", "unpackFromKeyboard",
     "viewFromKeyboard", "voiceFromKeyboard", "writeFromKeyboard"];
   const wording = ["afterDone", "chatServiceName", "manyChatServices", "maxCollapsedLines", "minCollapsedLines", "modKeyName", "standalone",
     "threadOrderWords"];
@@ -2553,13 +2883,14 @@ test("`#624 voice-page-modularity`: the keys' and the selection's listeners moun
       keyPanes: () => panes,
       noteClickedRow: (pane, node) => log.push(`click ${pane.name} ${node}`),
       onPaneFocus: (pane, event) => log.push(`focus ${pane.name} ${event.target}`),
+      onColumnFocus: (event) => log.push(`column focus ${event.target}`),
       onPointerMove: () => log.push("pointer move"),
       onPointerDown: () => log.push("pointer down"),
       mountKeyTooltip: () => { log.push("mount tooltip"); return { unmount: () => log.push("unmount tooltip") }; },
     });
     assert.deepStrictEqual(log, ["listen document keydown", "listen window keydown capture", "listen document beforecopy", "listen document copy",
       "restore single keys", "say the keys", "listen single-keys change", "listen channel-scroll click", "listen channel-scroll focusin",
-      "listen side-scroll click", "listen side-scroll focusin", "listen document pointermove", "listen document pointerdown", "mount tooltip"],
+      "listen side-scroll click", "listen side-scroll focusin", "listen document focusin", "listen document pointermove", "listen document pointerdown", "mount tooltip"],
       "the listeners were not mounted in the page's order, or the keys were said before the switch was restored");
     log.length = 0;
     fire(doc, "keydown", { key: "j" });
@@ -2571,10 +2902,11 @@ test("`#624 voice-page-modularity`: the keys' and the selection's listeners moun
     fire(panes[1].area, "click", { target: "row" });
     fire(panes[0].area, "focusin", { target: "button" });
     fire(panes[0].area, "click", null);
+    fire(doc, "focusin", { target: "chip" });
     fire(doc, "pointermove");
     fire(doc, "pointerdown");
     assert.deepStrictEqual(log, ["page key j", "everywhere key /", "before copy", "copy", "single keys true", "click side row", "focus channel button",
-      "click channel null", "pointer move", "pointer down"]);
+      "click channel null", "column focus chip", "pointer move", "pointer down"]);
     mounted.unmount();
     assert.deepStrictEqual([doc, win, box, panes[0].area, panes[1].area].map((one) => one.listeners.length), [0, 0, 0, 0, 0], "a listener was left mounted");
     assert.equal(log.at(-1), "unmount tooltip", "the tooltip was left mounted");
@@ -2765,7 +3097,7 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
     stopReading: () => log.push("stopReading"),
     closeDismissedSends: () => log.push("closeDismissedSends"),
     renderDismissedSends: () => log.push("renderDismissedSends"),
-    renderJumpNewest: () => log.push("renderJumpNewest"),
+    renderJumpsShown: () => log.push("renderJumpsShown"),
     placeChipsOverComposer: () => log.push("placeChipsOverComposer"),
     renderControlBar: () => log.push("renderControlBar"),
     renderColumns: () => log.push("renderColumns"),
@@ -2781,7 +3113,7 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
   });
   showing.showScreen("settings");
   assert.deepStrictEqual(log, ["closeOverscroll", "stopReading", "disarmClear",
-    "renderJumpNewest", "placeChipsOverComposer", "renderControlBar", "placePostCard", "pointSettingsAtReading",
+    "renderJumpsShown", "placeChipsOverComposer", "renderControlBar", "placePostCard", "pointSettingsAtReading",
     "refreshUpstreamClear", "refreshChannelHistory", "refreshAgentPrefix", "refreshLabels", "renderDismissedSends",
     "renderIdentities", "settleFocus", "scheduleBackSync"], "leaving sign-in for Settings, in order");
   assert.deepStrictEqual([el("screen-signin").hidden, el("screen-settings").hidden, el("screen-main").hidden,
@@ -2793,14 +3125,14 @@ test("`#624 voice-page-modularity`: showing a screen hides the others first, sho
   log.length = 0;
   showing.showScreen("main");
   assert.deepStrictEqual(log, ["postCardBackToMain", "closeDismissedSends",
-    "placeChipsOverComposer", "renderControlBar", "renderColumns", "placePostCard", "renderJumpNewest",
+    "placeChipsOverComposer", "renderControlBar", "renderColumns", "placePostCard", "renderJumpsShown",
     "settleFocus", "scheduleBackSync"], "back to the main screen: card back before it is shown, jump decided last");
   assert.deepStrictEqual([el("screen-main").hidden, el("control-pane").hidden, el("topbar-title").hidden],
     [false, false, true]);
   log.length = 0;
   showing.showScreen("main");
   assert.deepStrictEqual(log, ["closeDismissedSends", "placeChipsOverComposer", "renderControlBar",
-    "renderColumns", "placePostCard", "renderJumpNewest", "scheduleBackSync"],
+    "renderColumns", "placePostCard", "renderJumpsShown", "scheduleBackSync"],
     "the screen already up: no focus settled again, nothing noted or put back");
 });
 

@@ -326,19 +326,12 @@ pub async fn ingest(
             // another poster's metadata, so the pointer store is what keeps
             // the arrow through reconciliation and restarts.
             if bridge {
-                if let (Some(id), Some(parent)) =
-                    (&id, crate::slack::reply_to_of(&raw))
-                {
+                if let (Some(id), Some(parent)) = (&id, crate::slack::reply_to_of(&raw)) {
                     state.reply_pointers.note(id, &parent);
                     if let Some((channel, _)) = targets.first() {
                         let _ = state
                             .store
-                            .keep_reply_pointer(
-                                &channel.id,
-                                id,
-                                &parent,
-                                crate::store::now_ms(),
-                            )
+                            .keep_reply_pointer(&channel.id, id, &parent, crate::store::now_ms())
                             .await;
                     }
                 }

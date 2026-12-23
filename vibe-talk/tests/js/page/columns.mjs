@@ -5,13 +5,13 @@
 
 import assert from "node:assert/strict";
 
-import { CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HTML, HTML_CODE, LINE_PX,
+import { cycleView, CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HTML, HTML_CODE, LINE_PX,
   PAGE_CODE, RUN_TAIL, SCRIPT, SCRIPT_CODE, THREADS_MAIN_STORAGE, TWO_COLUMN_QUERY, UI_STATE_KEY,
   assertCurrent, assertMarkupContains, backlog, brokenModule, brokenScript, brokenScriptEach,
-  builtSince, cardIds, cardOf, cardPart, cardRow, cardsListed, cardsUp, chooseReadMode, cssBlock,
+  builtSince, cardIds, chooseMode, cardOf, cardPart, cardRow, cardsListed, cardsUp, chooseReadMode, cssBlock,
   cssBlockIn, cssBlockOutside, cssRules, cssRulesElsewhere, cssWithoutIn, deliver, doneButton,
   drawnLinks, errorResponse, firstCardInView, focusName, focused, forwardTimeline, freshMessageData,
-  headerCard, inTwoColumns, json, layColumnsOut, listCardSays, litCards, litRows, liveReply,
+  headerCard, inTwoColumns, json, layColumnsOut, listCardSays, litCards, litRows, liveReply, longMessage,
   manyThreadColumns, manyThreads, markupHolds, mediaBodyOf, message, mouseTo, newPage,
   nodeWithinFixture, openerOf, optionLabel, pickThread, pinChip, pollOnce, press, pressHere,
   reReadChannel, readModeSaid, readModeTo, readViewsSince, reloadWith, reopenedChannel, replyHint,
@@ -212,6 +212,10 @@ test("`#229 desktop-two-column`: the layout button is a toggle in the bar, offer
   assert.match(cssBlockIn(TWO_COLUMN_QUERY, '#screen-main[data-columns="two"]'),
     /grid-template-columns:\s*minmax\(260px, var\(--two-column-split, 50%\)\) minmax\(260px, 1fr\)/,
     "the two columns are not the split the reader dragged the separator to (#1186)");
+  // `#3359`: off the main screen both are hidden, so a key judging a resize
+  // on the way back asks the stylesheet's word on the root instead.
+  assert.match(cssBlockIn(TWO_COLUMN_QUERY, ":root"), /--two-columns-fit:\s*1/);
+  assert.doesNotMatch(cssWithoutIn(CSS_CODE, TWO_COLUMN_QUERY), /--two-columns-fit/);
   // ...and it is the stylesheet's to say, never a query the script reads.
   // `#1845 vibe-talk-appearance-setting`: Appearance alone asks the system its colour scheme.
   assert.doesNotMatch(PAGE_CODE.replaceAll('matchMedia("(prefers-color-scheme: dark)")', ""), /matchMedia|innerWidth|outerWidth|screen\.width/);
@@ -219,7 +223,7 @@ test("`#229 desktop-two-column`: the layout button is a toggle in the bar, offer
   const page = await threadPage();
   assert.equal(page.el("column-toggle").hidden, false, "not offered on a channel whose provider has threads");
   assert.equal(page.el("column-toggle").getAttribute("aria-pressed"), "false");
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.el("column-toggle").hidden, true, "offered over the call's transcript");
   const flat = newPage();
@@ -278,6 +282,104 @@ test("`#229 desktop-two-column`: pressed in a narrow window it waits for a wide 
   assert.equal(page.storage.get(COLUMNS_STORAGE), "one");
   assert.equal(page.el("column-toggle").getAttribute("aria-pressed"), "false");
   assert.equal(page.el("thread-select").value, "flat");
+});
+
+test("`#3359 vibe-talk-mode-popup`: a resize behind Settings rebuilds the layout from the left column, whichever column closed it, and the jumps shown are decided again", async () => {
+  // One dispatch knows the column under Settings too, so the key that closes
+  // Settings can be the right column's. The layout is the page's, though:
+  // `setLayout` already came back to the left column, while `renderColumns`
+  // — the path a window resized behind Settings takes on return — went on
+  // in whichever column the key was for. Narrowing therefore put All into
+  // the hidden right column and left Main standing, and widening from the
+  // list read the right column's held selection as the left one's, which
+  // brought back a thread its X had deselected. Both directions here, in
+  // the real page, with the jumps the return shows.
+  const tallPage = async () => {
+    const page = newPage();
+    const data = threadData();
+    data.messages[1].content = longMessage("first root");
+    data.messages[2].content = longMessage("first answer");
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    await signIn(page);
+    await showDiscord(page, data.messages);
+    await twoColumns(page);
+    await threadBadge(rowWithId(page, "201")).click();
+    await page.settle();
+    assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the thread didn't open on the right");
+    return page;
+  };
+  const scrollUp = async (page, id) => {
+    page.el(id).scrollTop = 0;
+    await page.el(id).dispatch("scroll");
+    await page.settle();
+  };
+  const settingsKey = async (page, target) => {
+    await press(page, target, ",", { ctrlKey: true });
+    await page.settle();
+  };
+
+  // Narrowed behind Settings, the right thread used last: one column is
+  // All, the view last chosen in one, not Main with All hidden on the right.
+  const page = await tallPage();
+  await scrollUp(page, "scroll-area");
+  await scrollUp(page, "side-scroll");
+  assert.equal(page.el("jump-newest").hidden, false, "fixture: Main offers no Newest chip");
+  assert.equal(page.el("side-jump-newest").hidden, false, "fixture: the right thread offers no Newest chip");
+  await page.moveFocus(page.el("side-scroll"));
+  await settingsKey(page, page.el("side-scroll"));
+  assert.equal(page.screen(), "settings", "fixture: Settings didn't open over two columns");
+  assert.deepStrictEqual([page.el("jump-newest").hidden, page.el("side-jump-newest").hidden], [true, true],
+    "a jump stayed standing on the screen Settings took away");
+  await page.setDesk(false);
+  await settingsKey(page, focused(page));
+  assert.equal(page.screen(), "main", "the key in Settings didn't close it");
+  assert.ok(!inTwoColumns(page), "a window narrowed behind Settings kept two columns");
+  assert.equal(page.el("thread-select").value, "flat", "narrowing behind Settings didn't come back to All");
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"],
+    "narrowing behind Settings put All in the hidden right column");
+  assert.equal(page.el("jump-newest").hidden, false, "All, read from up its history, offers no way to its newest");
+
+  // Widened behind Settings again: the held thread comes back as it was put
+  // away, so nothing redraws its rows — and its jump, put away with the
+  // main screen, still has to be decided again for the reader up it.
+  await settingsKey(page, page.el("scroll-area"));
+  assert.equal(page.screen(), "settings", "fixture: Settings didn't open over one column");
+  await page.setDesk(true);
+  await settingsKey(page, focused(page));
+  assert.ok(inTwoColumns(page), "a window widened behind Settings didn't bring two columns back");
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "203"], "the left column isn't Main again");
+  assert.deepStrictEqual(sideIds(page), ["201", "202"], "widening behind Settings lost the thread selected");
+  assert.equal(page.el("jump-newest").hidden, false, "Main's jump wasn't decided again on return");
+  assert.equal(page.el("side-jump-newest").hidden, false,
+    "the right thread came back with no jump, although the reader is up its history");
+
+  // Widened from the list, the cards used last, with a deselected thread
+  // still held in the right column: the left column is Main and nothing
+  // selected the thread again, so two columns keep the cards.
+  const list = await tallPage();
+  await scrollUp(list, "scroll-area");
+  await list.el("side-close").click();
+  await list.settle();
+  assert.ok(cardsUp(list), "fixture: the X didn't bring the cards back");
+  await press(list, list.el("side-scroll"), "3", { ctrlKey: true });
+  await list.settle();
+  assert.equal(list.el("screen-main").getAttribute("data-columns"), "list", "fixture: Ctrl+3 didn't show the list");
+  await list.setDesk(false);
+  await press(list, list.el("side-scroll"), "4", { ctrlKey: true });
+  await list.settle();
+  assert.equal(list.el("screen-main").getAttribute("data-columns"), "list",
+    "fixture: two columns chosen in a narrow window didn't wait as the list");
+  await list.moveFocus(list.el("side-scroll"));
+  await settingsKey(list, list.el("side-scroll"));
+  assert.equal(list.screen(), "settings", "fixture: Settings didn't open over the list");
+  await list.setDesk(true);
+  await settingsKey(list, focused(list));
+  assert.ok(inTwoColumns(list), "a window widened behind Settings didn't give the list its second column");
+  assert.deepStrictEqual(shownIds(list), ["200", "201", "203"], "the left column isn't Main");
+  assert.ok(cardsUp(list), "widening behind Settings brought back the thread the X had deselected");
+  assert.equal(list.el("jump-newest").hidden, false, "Main's jump wasn't decided again beside the cards");
+  assert.equal(list.el("side-jump-newest").hidden, true, "the cards offer a thread's jump");
 });
 
 test("`#229 desktop-two-column`: a reload on a wide desk opens the channel in two columns, Main on the left", async () => {
@@ -2756,7 +2858,7 @@ test("`#298 thread-card-header`: every way into a thread on the right puts its c
 });
 
 test("`#284 redraw-keeps-pane`: in two columns, with the focus lost while the reader is in the right column, a redraw of Main leaves the keys there — Esc still closes the right column's thread — and a redraw of the right column gives its own row the focus back", async () => {
-  const FIX = "        if (had || (lost && pane === active)) row.focus({ preventScroll: true });\n";
+  const FIX = "        if ((had || (lost && pane === active)) && paneTakesKeys(pane)) row.focus({ preventScroll: true });\n";
   const run = async (script, redraw) => {
     const { page, server, data } = await twoColumnServer(null, script);
     const [first] = data.threads;
@@ -3200,7 +3302,7 @@ test("`#298 thread-card-header` x `#284 redraw-keeps-pane`: a click on a card's 
     find: "    if (deps.sideShowing()) deps.focusList(deps.sidePane());\n", replace: "" }]));
   assert.equal(stayed.closed, false, "the negative control closed the thread anyway, so the check above proves nothing");
   const heading = await run(await brokenModule([{ file: "src/view/shell/keyselection.ts",
-    find: "      if (pane === side && node && nodeWithin(deps.leftById(\"side-heading\"), node)) return pane;\n", replace: "" }]));
+    find: "      if (pane === side && nodeWithin(deps.leftById(\"side-heading\"), node)) return pane;\n", replace: "" }]));
   assert.equal(heading.fromCard, false, "the negative control closed the thread from its card anyway, so the check above proves nothing");
 });
 
@@ -3561,4 +3663,91 @@ test("`#3207`: a hung thread-list read times out once, with no blip retry, and t
   server.hold = null;
   await pollOnce(page);
   assert.equal(page.el("side-freshness").hidden, true, "the next poll did not land");
+});
+
+test("`#3359 vibe-talk-mode-popup`: a live redraw beside Transcripts doesn't light the right column or hand it a lost focus, and a poll doesn't clear the selection under the view", async () => {
+  // Taking the hidden list away from the left pane had a cost the row keys didn't show:
+  // the pane in use fell back to the only pane left with a list, so the right column was
+  // in use whatever the reader last touched. A live reply then lit its kept selection
+  // and handed it a focus the reader had lost in a day, c copied from that column, and
+  // in one column an unchanged poll cleared the highlight under the view outright. The
+  // pane in use is the one last used while the view stands, and a pane the keys can't
+  // reach keeps its highlight untouched.
+  const lit = (page) => ["discord-log", "side-log", "side-cards"].flatMap((id) =>
+    page.el(id).children.filter((li) => li.hasAttribute("data-selected")).map((li) => `${id}:${li.getAttribute("data-id")}`));
+  const rightThread = async () => {
+    const { page, server, data } = await twoColumnServer();
+    const card = page.el("side-cards").children.find((li) => li.hasAttribute("data-card"));
+    await openerOf(card).click();
+    await page.settle();
+    assert.deepStrictEqual(sideIds(page), ["201", "202"], "fixture: the card didn't open its thread");
+    return { page, server, data };
+  };
+
+  // The reader was last in Main, which is what makes the fallback visible: with the
+  // right column used last, lighting it again would look right.
+  const { page, server, data } = await rightThread();
+  await mouseTo(page, sideRow(page, "202"));
+  await mouseTo(page, rowWithId(page, "200"));
+  assert.deepStrictEqual(lit(page), ["discord-log:200"], "fixture: Main doesn't hold the selection");
+  await chooseMode(page, "transcripts");
+  await page.settle();
+  await page.loseFocus();
+  await liveReply(page, server, data.messages[1], "205");
+  await page.settle();
+  assert.ok(sideIds(page).includes("205"), "fixture: the live reply never redrew the right column");
+  assert.equal(focused(page), null, "a live reply handed a focus lost in Transcripts to the right thread");
+  assert.deepStrictEqual(lit(page), ["discord-log:200"], "a live reply lit the column the reader wasn't in");
+  // And c in Transcripts copies nothing, rather than that column's message.
+  page.clipboard = undefined;
+  await press(page, page.el("scroll-area"), "c");
+  assert.equal(page.clipboard, undefined, "c in Transcripts copied a message from the right column");
+  assert.match(page.el("status").textContent, /Nothing to copy/);
+
+  // The right column used last is a different reader, and the day is where their focus
+  // goes: opening Transcripts claims the left column, so the reply can't pull the keys
+  // out of it either. Standing in the right column again is what gives the focus back.
+  const again = await rightThread();
+  await mouseTo(again.page, sideRow(again.page, "202"));
+  await chooseMode(again.page, "transcripts");
+  await again.page.settle();
+  await again.page.loseFocus();
+  await liveReply(again.page, again.server, again.data.messages[1], "205");
+  await again.page.settle();
+  assert.equal(focused(again.page), null, "a live reply pulled the keys out of Transcripts");
+  assert.deepStrictEqual(lit(again.page), [], "the right column stayed lit while the reader was in Transcripts");
+  await mouseTo(again.page, sideRow(again.page, "202"));
+  assert.deepStrictEqual(lit(again.page), ["side-log:202"], "returning to the right column didn't light it");
+  await again.page.loseFocus();
+  await liveReply(again.page, again.server, again.data.messages[1], "206");
+  await again.page.settle();
+  assert.equal(focused(again.page), sideRow(again.page, "202"),
+    "a lost focus didn't come back to the right column the reader was actually in");
+  // A press in a day claims the left column again, though a chunk takes no focus: the
+  // click itself drops the focus on the body, and the next reply must leave it there.
+  await again.page.documentEvent("pointerdown", { target: again.page.el("scroll-area"), pointerType: "mouse" });
+  await again.page.loseFocus();
+  await liveReply(again.page, again.server, again.data.messages[1], "207");
+  await again.page.settle();
+  assert.equal(focused(again.page), null, "a click back into Transcripts didn't claim its column");
+  // The right column's own chips sit outside its scroller and are still its keys.
+  await press(again.page, again.page.el("side-tools"), "PageUp");
+  assert.equal(focused(again.page), again.page.el("side-scroll"), "PgUp from the right column's chips scrolled Transcripts");
+
+  // One column, where there's no fallback pane at all: the highlight under the view
+  // survives an unchanged poll, rather than being cleared by a draw that can't judge it.
+  const one = newPage();
+  const held = threadData();
+  one.threadingSupported = true;
+  one.threads = held.threads;
+  one.messages = held.messages;
+  await signIn(one);
+  await one.settle();
+  await mouseTo(one, rowWithId(one, "200"));
+  assert.deepStrictEqual(lit(one), ["discord-log:200"], "fixture: nothing is selected in one column");
+  await chooseMode(one, "transcripts");
+  await one.settle();
+  await pollOnce(one);
+  await one.settle();
+  assert.deepStrictEqual(lit(one), ["discord-log:200"], "an unchanged poll cleared the selection under Transcripts");
 });

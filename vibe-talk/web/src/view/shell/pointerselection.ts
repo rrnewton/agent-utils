@@ -56,6 +56,8 @@ export interface PointerSelectionDependencies<Pane extends PointedPane, Column, 
   keyPanes(): readonly Pane[];
   /** The list's pane `node` is in, or null. */
   paneFor(node: unknown): Pane | null;
+  /** The reachable pane `node` itself stands in — scroller, heading, chips or reply — or null (`#3359`). */
+  paneOf(node: unknown): Pane | null;
   /** The channel's list, and the right column's. */
   channelPane(): Pane;
   sidePane(): Pane;
@@ -103,9 +105,12 @@ export interface PointerSelectionDependencies<Pane extends PointedPane, Column, 
   rowTimeTabStop(row: HTMLElement, on: boolean): void;
   /** The list on screen the focus would scroll, or null. */
   visibleScroller(): HTMLElement | null;
-  /** Whether the thread list covers the left column, and whether the right column is drawn. */
+  /** Whether the thread list is the layout, whether the reader can see it (Transcripts covers it, `#3359`), and whether the right column is drawn. */
   threadListOnScreen(): boolean;
+  threadListInSight(): boolean;
   sideColumnUp(): boolean;
+  /** Whether Transcripts stands in the left column (`#3359`). */
+  transcriptsOpen(): boolean;
 }
 
 /** The selection the mouse and the keys share. */
@@ -153,6 +158,15 @@ export interface PointerSelection<Pane> {
    */
   onPaneFocus(pane: Pane, event: { readonly target?: unknown } | null | undefined): void;
   /**
+   * The focus arrived anywhere on the page (`#3359`): where it lands in a column — the
+   * right column's heading or a chip over either foot, which stand outside the scrollers
+   * `onPaneFocus` listens on — that column is the one in use, so a focus lost from there
+   * and a key from the body go back to the column the reader was actually in. A scroller's
+   * own focus is already `onPaneFocus`'s by the time this hears it bubble past, and
+   * claiming the same column again does nothing.
+   */
+  onColumnFocus(event: { readonly target?: unknown } | null | undefined): void;
+  /**
    * A jump landed on `row` (`revealRow`): it becomes the selection, drawn and with the focus as a
    * mouse's would be, or silently after a tap. Not a row of the list on screen (the Pinned filter's
    * stands in front of the channel's): nothing.
@@ -179,8 +193,9 @@ export interface PointerSelection<Pane> {
   /** `focusList`, unless the reader is typing in a field still on screen, which is never taken from them. */
   settleFocus(): void;
   /**
-   * Whether `node` is in the left column while the thread list covers it (`#281 view-keys`): drawn, as
-   * far as its `hidden` says, but out of sight, so neither the focus nor the keys are left there.
+   * Whether `node` is in the left column while the thread list in sight covers it (`#281 view-keys`):
+   * drawn, as far as its `hidden` says, but out of sight, so neither the focus nor the keys are left
+   * there. Transcripts over the list brings that column back (`#3359`), so nothing is behind it then.
    */
   behindThreadList(node: unknown): boolean;
   /**
@@ -212,6 +227,13 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
     } catch (_error) {
       return true;
     }
+  }
+
+  /** `pane` is the one in use, its selection the one lit (`#3359`). */
+  function claim(pane: Pane | null): void {
+    if (!pane || deps.lastPane() === pane) return;
+    deps.takeLastPane(pane);
+    deps.drawSelection();
   }
 
   function focusFollowsSelection(): boolean {
@@ -256,15 +278,21 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
     if (first && first !== row) deps.selectRow(pane, first, false);
   }
 
-  function focusList(pane: Pane | null | undefined): void {
+  function focusList(asked: Pane | null | undefined): void {
+    // Cards Transcripts covers take no focus, whichever act named their pane — settling after a
+    // dismissal reaches here through `paneFor`, which already passes them over, while a send card
+    // going names the right column outright (`#3359`). The list in sight takes it instead.
+    const pane = asked === deps.sidePane() && deps.threadListOnScreen() && !deps.threadListInSight() ? null : asked;
     const row = pane ? deps.drawnRow(pane) : null;
     if (row && pane) {
       deps.releaseRow(pane, row);
       row.setAttribute("tabindex", "0");
       deps.rowTimeTabStop(row, true);
     }
-    // The pane handed the keys is the one in use, and its selection the one lit.
-    if (pane && pane.list() !== null && deps.lastPane() !== pane) {
+    // The pane handed the keys is the one in use, and its selection the one lit. Transcripts'
+    // column counts although its pane offers no list (`#3359`), or settling there would leave
+    // the right column in use and a live redraw could hand it a lost focus back.
+    if (pane && (pane.list() !== null || (deps.transcriptsOpen() && pane === deps.channelPane())) && deps.lastPane() !== pane) {
       deps.takeLastPane(pane);
       deps.drawSelection();
     }
@@ -276,7 +304,9 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
   }
 
   function behindThreadList(node: unknown): boolean {
-    return deps.threadListOnScreen() && nodeWithin(deps.leftById("scroll-area"), node);
+    // In sight, not merely the layout: Transcripts over the list brings the left column back, and
+    // the box and search in it are the ones the reader is using (`#3359`).
+    return deps.threadListInSight() && nodeWithin(deps.leftById("scroll-area"), node);
   }
 
   function inColumnGone(node: unknown): boolean {
@@ -309,6 +339,14 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       else if (kind) kinds.touch();
       const target = event && event.target;
       if (deps.screen() !== "main" || !target) return;
+      // `#3359`: a press in a column is the reader standing there, even on something
+      // that takes no focus — a day's chunks, the right column's heading, the room over
+      // a foot. Without this a reader who clicked back into Transcripts after the right
+      // thread still had that thread in use, and a reader who pressed the heading beside
+      // a day still had Transcripts in use, so the next key from the body went to the
+      // column they'd just left either way. `paneOf` says what a column is made of, and
+      // a column the keys can't reach claims nothing.
+      claim(deps.paneOf(target));
       const pane = deps.keyPanes().find((each) => { const list = each.list(); return list !== null && nodeWithin(list, target); });
       if (pane) {
         deps.notePointerAct(pane);
@@ -338,10 +376,11 @@ export function createPointerSelection<Pane extends PointedPane, Column, Mark ex
       } else if (row && !(same && mark && mark.drawn && pane.row === row)) {
         deps.takeRow(pane, row, false);
       }
-      if (deps.lastPane() !== pane && pane.list() !== null) {
-        deps.takeLastPane(pane);
-        deps.drawSelection();
-      }
+      if (pane.list() !== null || (deps.transcriptsOpen() && pane === deps.channelPane())) claim(pane);
+    },
+    onColumnFocus(event) {
+      if (deps.screen() !== "main") return;
+      claim(deps.paneOf(event && event.target));
     },
     selectLanded(row) {
       const pane = deps.inSide() ? deps.sidePane() : deps.channelPane();

@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 
-import { ACKNOWLEDGED, BASE_CSS, CHANNEL, CODER, COLLAPSE_OVER_CHARS, CSS, CSS_CODE,
+import { cycleView, ACKNOWLEDGED, BASE_CSS, CHANNEL, CODER, COLLAPSE_OVER_CHARS, CSS, CSS_CODE,
   CSS_UNCONDITIONAL, DISCORD_POLL_MS, FIXTURE_TREE, FakeElement, GATHERED, GLYPHS, HOVER_QUERY,
   HTML, INBOX, LINK_ATTRS, OWNERS_MESSAGE, PAGE_CODE, PAGE_ELEMENTS, PRESENT_ROWS, PRESENT_TIME, PULL_ARM_PX, SANITIZED_TAGS,
   SCRIPT, SCRIPT_CODE, SCROLLERS, SHORT_MESSAGE, SPEECH_PIECES, TIMELINE_RECONCILE_MS,
@@ -552,12 +552,12 @@ test("switching views does not disturb a live call", async () => {
   await page.el("talk").click(); // muted, so the mute state has something to be preserved
   page.messages = [message({ content: "hi" })];
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "discord");
   // `documents-view-client`: back to the call takes two more presses, through Documents.
-  await page.el("view-switch").click();
-  await page.el("view-switch").click();
+  await cycleView(page);
+  await cycleView(page);
   assert.equal(page.tab(), "voice");
 
   assert.equal(page.sockets.length, 1, "a tab switch opened a second conversation");
@@ -1777,16 +1777,16 @@ test("EVERY visit to the channel view opens on the newest message, not just the 
   await signIn(page);
   await showDiscord(page, tallChannel());
 
-  await page.el("view-switch").click(); // back toward the voice transcript, through Documents
+  await cycleView(page); // back toward the voice transcript, through Documents
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice");
 
   const area = page.el("scroll-area");
   area.scrollTop = 0; // the reader scrolled up in the voice pane
 
-  await page.el("view-switch").click(); // and returns to the channel: no reload, the log is populated
+  await cycleView(page); // and returns to the channel: no reload, the log is populated
   await page.settle();
 
   assert.equal(page.tab(), "discord");
@@ -2996,9 +2996,9 @@ test("the summary control is offered only where a summary can exist", async () =
   await turnSummariesOn(page);
   assert.equal(page.el("summarise").getAttribute("aria-pressed"), "true", "the toggle does not say it is on");
 
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.equal(page.tab(), "voice");
   assert.equal(page.el("summarise").hidden, true, "the chip followed the reader back to the transcript");
@@ -4097,7 +4097,7 @@ test("a cold start reads in full: no forward cursor is kept on the device", asyn
     holdCountsRead(p);
   });
   await page.settle();
-  await page.el("view-switch").click();
+  await cycleView(page);
   await page.settle();
   assert.deepStrictEqual(forwardReadKinds(server), [false], "a cold start sent a cursor it cannot have");
 });
