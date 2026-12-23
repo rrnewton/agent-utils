@@ -1205,17 +1205,41 @@ fn a_full_request_population_fits_the_check_interval_and_a_small_file() {
     // must leave a real margin inside its check interval rather
     // than merely fitting it, in the release gate: measured
     // 0.21 seconds at this scale, bounded here at a fifth of the
-    // interval so a loaded host still passes and a compute that
-    // could dominate the loop or hold exclusive writers out
-    // repeatedly does not. That timing is the shipped release
-    // profile's; a debug build keeps the count, rows, and file
-    // size at small text, because unoptimised hashing and JSON
-    // prove nothing about the loop a bridge runs. The derived
-    // file stays a display file, not a state copy.
+    // interval so a compute that could dominate the loop or hold
+    // exclusive writers out repeatedly does not pass.
+    //
+    // The margin reads this thread's CPU time, because the
+    // compute is one thread reading, parsing, and hashing, so
+    // its user and system CPU is its work while wall time also
+    // counts how long a loaded host kept it waiting. Nightly
+    // 51048364466 made that distinction decisive: the same
+    // fixture took 2.47 seconds of wall on a four-CPU runner
+    // carrying many unboxed steps at once. Wall time still gets
+    // the whole interval as a backstop, since a CPU clock never
+    // fires while a thread blocks, and a compute that started
+    // waiting on something slow would hold the snapshot just as
+    // surely as one that burned the interval. That timing is the
+    // shipped release profile's; a debug build keeps the count,
+    // rows, and file size at small text, because unoptimised
+    // hashing and JSON prove nothing about the loop a bridge
+    // runs. The derived file stays a display file, not a state copy.
+    fn thread_cpu() -> Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable timespec for the duration of the call.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(rc, 0, "CLOCK_THREAD_CPUTIME_ID is readable");
+        Duration::new(
+            u64::try_from(now.tv_sec).expect("CPU seconds"),
+            u32::try_from(now.tv_nsec).expect("CPU nanoseconds"),
+        )
+    }
     #[cfg(not(debug_assertions))]
-    let (text_bytes, bound) = (60 * 1_024, BINDING_HEALTH_CHECK_INTERVAL / 5);
+    let (text_bytes, cpu_bound) = (60 * 1_024, BINDING_HEALTH_CHECK_INTERVAL / 5);
     #[cfg(debug_assertions)]
-    let (text_bytes, bound) = (4 * 1_024, BINDING_HEALTH_CHECK_INTERVAL);
+    let (text_bytes, cpu_bound) = (4 * 1_024, BINDING_HEALTH_CHECK_INTERVAL);
     let (root, state, registry) = bridge("binding-health-large");
     for index in 0..300 {
         let name = format!("agent-{index:03}");
@@ -1278,18 +1302,27 @@ fn a_full_request_population_fits_the_check_interval_and_a_small_file() {
         );
     }
     let started = Instant::now();
+    let cpu_started = thread_cpu();
     let document = state
         .binding_health_document(&registry, Some(AS_OF))
         .expect("large document");
+    let cpu = thread_cpu() - cpu_started;
     let elapsed = started.elapsed();
     assert_eq!(document["bridge"]["requests"]["undelivered"], 2_048);
     assert_eq!(document["bindings"].as_array().expect("rows").len(), 1_000);
     eprintln!(
-        "binding-health large fixture: {request_bytes} request bytes, one compute {elapsed:?}"
+        "binding-health large fixture: {request_bytes} request bytes, one compute \
+         {cpu:?} of CPU in {elapsed:?} of wall"
     );
     assert!(
-        elapsed < bound,
-        "one compute took {elapsed:?}, bound {bound:?} inside a 10 second check interval"
+        cpu < cpu_bound,
+        "one compute took {cpu:?} of CPU ({elapsed:?} of wall), bound {cpu_bound:?} \
+         inside a 10 second check interval"
+    );
+    assert!(
+        elapsed < BINDING_HEALTH_CHECK_INTERVAL,
+        "one compute blocked for {elapsed:?} of wall ({cpu:?} of CPU), the whole \
+         10 second check interval"
     );
     let encoded = serde_json::to_vec_pretty(&document).expect("encoded");
     assert!(
