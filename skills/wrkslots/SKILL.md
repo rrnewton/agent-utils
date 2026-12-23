@@ -105,8 +105,13 @@ holds no `core.worktree`; check `git config --file <git-common-dir>/config --get
 first. A slot create never writes the switch into a shared repository's common configuration:
 the repository owner enables it once in the main checkout, and an identity create whose shared
 repository has it off refuses with that remedy. wrkslots also refuses to enable the switch while such a value remains, the shared-submodule
-preparation moves the value into the main worktree's `config.worktree`, and `wrkslots doctor`
-reports the enabled-but-unmoved state as `worktree-config-core-worktree-in-common`. A
+preparation moves the value into the main worktree's `config.worktree`, every linked worktree
+wrkslots adds pins its own location when a shared value could hurt it (Git writes the common
+value back on the next submodule update, so unsetting it isn't a repair), and `wrkslots
+doctor` reports a missing, stale or bare pin as `worktree-config-core-worktree-in-common`.
+Never reset a slot whose submodule status looks like mass deletions plus Git internals; check its
+top level first, then repair it with `wrkslots share-submodules <slot> --apply`, since finish
+and recycle see a phantom slot as dirty and can't reach it. A
 repository that is itself a submodule (common directory under a superproject's
 `.git/modules/`) never gets the switch from identity at all, even when no `core.worktree`
 is present yet: Git (re)writes that value there on submodule connect/update, so the

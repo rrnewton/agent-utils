@@ -186,6 +186,163 @@ fn is_submodule_common_dir(common: &Path) -> bool {
         .any(|pair| pair[0] == ".git" && pair[1] == "modules")
 }
 
+/// One boolean Git config value, judged the way Git judges it,
+/// mirroring `_config_bool`. Comparing the text with `true` missed
+/// `yes`, `on`, `1`, `TRUE` and a valueless key, and only Git's own
+/// reader tells a valueless key from an empty one.
+fn config_bool(repo: &Path, file: &str, key: &str) -> Option<bool> {
+    let (ok, value, _) = git_output(
+        repo,
+        &["config", "--file", file, "--type=bool", "--get", key],
+    );
+    ok.then(|| value.trim() == "true")
+}
+
+/// Pin a linked worktree's own location in its `config.worktree`,
+/// mirroring `_pin_linked_worktree`.
+///
+/// Git writes `core.worktree` back into a submodule's common config
+/// on every submodule update in the primary, however carefully
+/// preparation moved it out, and with `extensions.worktreeConfig`
+/// on, a linked worktree without a value of its own resolves that
+/// relative shared value from its admin directory and reports the
+/// module git dir itself. A per-worktree value is read after the
+/// common config, so later shared writes can't redirect this
+/// worktree. Only a worktree a shared value can hurt gets the pin:
+/// the extension is on, the common config holds `core.worktree` or
+/// `core.bare=true`, the repository is a submodule's module git dir,
+/// or a pin already stands and a rename may have staled it. The
+/// pointers are read directly and the file is written from outside
+/// any repository, so a checkout that's already broken heals the
+/// same way, and so the pin can stand before a hook flips the
+/// extension on. Submodule sharing itself stays with the Python
+/// edition; this covers the linked worktrees this edition adds and
+/// the fence repair that must repoint their pins.
+pub(crate) fn pin_linked_worktree(checkout: &Path) -> Result<bool> {
+    let git_file = checkout.join(".git");
+    if git_file.is_symlink() || !git_file.is_file() {
+        return Ok(false);
+    }
+    let Ok(value) = std::fs::read_to_string(&git_file) else {
+        return Ok(false);
+    };
+    let value = value.trim();
+    let Some(named) = value.strip_prefix("gitdir:") else {
+        return Ok(false);
+    };
+    if value.contains('\n') {
+        return Ok(false);
+    }
+    let raw = PathBuf::from(named.trim());
+    let admin = if raw.is_absolute() {
+        raw
+    } else {
+        checkout.join(raw)
+    };
+    if admin.is_symlink() {
+        return Ok(false);
+    }
+    let Ok(admin) = admin.canonicalize() else {
+        return Ok(false);
+    };
+    let commondir = admin.join("commondir");
+    // Both pointers have to agree, as in Python: a registration left
+    // behind by a removed worktree can't claim whatever unrelated
+    // directory later took its path.
+    let link = admin.join("gitdir");
+    let points_back = !link.is_symlink()
+        && std::fs::read_to_string(&link).is_ok_and(|named| {
+            let named = PathBuf::from(named.trim());
+            let resolved = if named.is_absolute() {
+                named
+            } else {
+                admin.join(named)
+            };
+            resolved.canonicalize().ok() == git_file.canonicalize().ok()
+                && git_file.canonicalize().is_ok()
+        });
+    if !admin.is_dir() || commondir.is_symlink() || !commondir.is_file() || !points_back {
+        return Ok(false);
+    }
+    let Ok(named_common) = std::fs::read_to_string(&commondir) else {
+        return Ok(false);
+    };
+    let named_common = PathBuf::from(named_common.trim());
+    let common = if named_common.is_absolute() {
+        named_common
+    } else {
+        admin.join(named_common)
+    };
+    let Ok(common) = common.canonicalize() else {
+        return Ok(false);
+    };
+    if admin.parent() != Some(common.join("worktrees").as_path()) {
+        return Ok(false);
+    }
+    pin_proved_worktree(checkout, &admin, &common)
+}
+
+/// Pin a checkout whose admin the caller already proved, as Python's
+/// `_pin_linked_worktree(admin=...)` does. The fence repair has
+/// checked that the `.git` file names an admin of exactly its
+/// repository and has just rewritten the `gitdir` link, so re-reading
+/// the pointers there could only skip the pin silently -- the `.git`
+/// file naming that admin through a symlinked path, or a missing
+/// `commondir`, both did exactly that while Python wrote the pin.
+pub(crate) fn pin_proved_worktree(checkout: &Path, admin: &Path, common: &Path) -> Result<bool> {
+    let config = admin.join("config.worktree");
+    if config.is_symlink() {
+        return Err(format!(
+            "linked worktree config is a symlink: {}",
+            config.display()
+        ));
+    }
+    let get = |file: &Path, key: &str| {
+        let (ok, value, _) = git_output(
+            Path::new("/"),
+            &["config", "--file", &file.to_string_lossy(), "--get", key],
+        );
+        ok.then(|| value.trim().to_string())
+    };
+    let shared = common.join("config");
+    let pinned = config.is_file() && get(&config, "core.worktree").is_some();
+    let shared_text = shared.to_string_lossy().into_owned();
+    if !(pinned
+        || config_bool(Path::new("/"), &shared_text, "extensions.worktreeConfig") == Some(true)
+        || get(&shared, "core.worktree").is_some()
+        || config_bool(Path::new("/"), &shared_text, "core.bare") == Some(true)
+        || is_submodule_common_dir(common))
+    {
+        return Ok(false);
+    }
+    let absolute = if checkout.is_absolute() {
+        checkout.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| format!("cannot read the current directory: {error}"))?
+            .join(checkout)
+    };
+    for (key, value) in [
+        ("core.worktree", absolute.to_string_lossy().into_owned()),
+        ("core.bare", "false".to_string()),
+    ] {
+        // --replace-all, because a hand-edited file can hold the
+        // key twice and plain `git config` then refuses it.
+        git(
+            Path::new("/"),
+            &[
+                "config",
+                "--file",
+                &config.to_string_lossy(),
+                "--replace-all",
+                key,
+                &value,
+            ],
+        )?;
+    }
+    Ok(true)
+}
+
 /// One repository's worktree-config state (#1435): whether the
 /// extension is on, a `core.worktree` is still in the common config,
 /// and `core.bare=true` is set there. The one reader both the identity
@@ -201,11 +358,9 @@ fn worktree_config_state(repo: &Path) -> Result<(String, bool, bool, bool)> {
             None
         }
     };
-    let extension = get("extensions.worktreeConfig").as_deref() == Some("true");
+    let extension = config_bool(repo, &shared, "extensions.worktreeConfig") == Some(true);
     let has_core_worktree = get("core.worktree").is_some();
-    let bare_true = get("core.bare")
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+    let bare_true = config_bool(repo, &shared, "core.bare") == Some(true);
     Ok((shared, extension, has_core_worktree, bare_true))
 }
 
@@ -1655,6 +1810,10 @@ fn create_slot_inner(
                 &item.start_point,
             ],
         )?;
+        // Before hooks run: a hook can flip extensions.worktreeConfig
+        // on a repository that's itself a submodule, and the pin is
+        // what keeps that flip from redirecting this checkout.
+        pin_linked_worktree(&destination)?;
         let head = git(&destination, &["rev-parse", "HEAD"])?;
         created.push(checkout_obj(item, &head));
         write_journal(

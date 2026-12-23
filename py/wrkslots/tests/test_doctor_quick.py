@@ -288,23 +288,35 @@ def _submodule_project(tmp_path: Path, slots: int) -> Path:
 def _per_key_inspect(
     vcs: cli._GitVcs, probe: Path, common: Path
 ) -> cli._WorktreeConfigState:
-    """_inspect_worktree_config as it was before #2468: one Git process per key."""
+    """One Git process per key, with Git's own boolean reader (#2468, #3384).
+
+    The boolean half is the oracle the listing has to match: ``yes``,
+    a valueless key and ``TRUE`` are all on, and only
+    ``--type=bool`` can tell a valueless key from an empty one.
+    """
 
     def get(file: Path, key: str) -> str | None:
         result = vcs._run(probe, ["config", "--file", str(file), "--get", key], check=False)
         return result.stdout.strip() if result.returncode == 0 else None
 
+    def boolean(file: Path, key: str) -> bool:
+        result = vcs._run(
+            probe,
+            ["config", "--file", str(file), "--type=bool", "--get", key],
+            check=False,
+        )
+        return result.returncode == 0 and result.stdout.strip() == "true"
+
     held: str | None = None
     worktree_config = common / "config.worktree"
     if worktree_config.is_file() and not worktree_config.is_symlink():
         held = get(worktree_config, "core.worktree")
-    bare = get(common / "config", "core.bare")
     return cli._WorktreeConfigState(
         common=common,
-        extension_enabled=get(common / "config", "extensions.worktreeConfig") == "true",
+        extension_enabled=boolean(common / "config", "extensions.worktreeConfig"),
         shared_core_worktree=get(common / "config", "core.worktree"),
         held_core_worktree=held,
-        core_bare_true=bare is not None and bare.lower() == "true",
+        core_bare_true=boolean(common / "config", "core.bare"),
     )
 
 
@@ -318,6 +330,8 @@ def _per_key_inspect(
         ("[core\n", "[core]\n\tworktree = /held\n"),
         (None, "not a config [\n"),
         ("[core]\n\tworktree = \"  /spaced  \"\n", None),
+        ("[extensions]\n\tworktreeConfig = yes\n[core]\n\tbare = 0\n", None),
+        ("[extensions]\n\tworktreeConfig =\n[core]\n\tbare = on\n", None),
     ],
 )
 def test_inspect_worktree_config_reads_each_file_once_with_per_key_answers(
@@ -343,7 +357,14 @@ def test_inspect_worktree_config_reads_each_file_once_with_per_key_answers(
 
     monkeypatch.setattr(cli._GitVcs, "_run", staticmethod(counting))
     assert cli._inspect_worktree_config(vcs, tmp_path, common) == expected
-    assert len(calls) == (2 if held is not None else 1)
+    # Each file is still listed once. A boolean that isn't plainly
+    # true or false costs one more question, and nothing else does,
+    # so a repository nobody hand-edited keeps the old process count.
+    listings = [call for call in calls if "--list" in call]
+    booleans = [call for call in calls if "--type=bool" in call]
+    assert len(listings) == (2 if held is not None else 1)
+    assert len(calls) == len(listings) + len(booleans)
+    assert len(booleans) <= 2
 
 
 def test_doctor_asks_git_each_question_once_and_the_primary_once_per_run(

@@ -5,6 +5,36 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-23
+
+### Fixed
+
+- A clean shared-submodule slot stays clean when the primary
+  reconnects (#3384 shared-submodule-worktree-pin). Preparation moved `core.worktree` out of the module
+  repository's common config, but Git writes it back on every
+  submodule update in the primary, and a linked worktree without a
+  value of its own then resolved that relative shared value from its
+  admin directory and reported the module git dir itself. Every
+  linked worktree either edition adds now pins its own location when
+  a shared value could hurt it, before hooks run; create recovery
+  pins an existing top checkout before hooks, fence repairs repoint
+  the pin, and recycle pins a vulnerable clean slot.
+  `share-submodules --apply` repairs a slot that's already phantom,
+  nested submodules and a common value naming a deleted path
+  included, because finish and recycle see that slot as dirty.
+  The pointers outrank Git discovery, so a copied checkout whose
+  admin names a sibling blocks by name instead of reading as
+  repaired, the sound pins stand before conversion preflight, and
+  every pin's return is checked. Preparation treats the regained
+  common value as unowned rather than refusing the second create.
+  Doctor validates the main and linked pins before the shared value
+  arrives, without flagging a healthy prepared repository or
+  inventing a main worktree for a bare mirror, although a main
+  checkout flipped to `core.bare=true` still gets judged and a
+  pruned submodule admin blocks by name rather than reading as
+  unpopulated. Submodule sharing itself remains
+  Python-only, as it was.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed
