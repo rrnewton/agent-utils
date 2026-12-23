@@ -12,6 +12,16 @@ Usage:
     python3 scripts/check_wrkslots_schemas.py
     python3 scripts/check_wrkslots_schemas.py --self-test
     python3 scripts/check_wrkslots_schemas.py --write
+
+With no flag the check runs the Rust generator with cargo and diffs its output.
+``--self-test`` doesn't, so it can prove the comparator on a machine with no
+build, and the two flags can't combine: one of them used to win quietly
+(#3367 check-cli-help).
+
+Exit codes: 0 the schemas are current, were written, or the self-test passed,
+1 the check failed (a schema is missing, stale or unexpected, the self-test
+found the comparator blind, or the generator couldn't run), 2 a bad command
+line.
 """
 
 from __future__ import annotations
@@ -20,6 +30,7 @@ import argparse
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -108,11 +119,22 @@ def self_test() -> int:
     return 0
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--write", action="store_true")
-    args = parser.parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--self-test",
+        action="store_true",
+        help="prove the byte comparator on fixtures, without cargo",
+    )
+    modes.add_argument(
+        "--write",
+        action="store_true",
+        help="overwrite the checked-in schemas instead of diffing them",
+    )
+    args = parser.parse_args(argv)
     if args.self_test:
         return self_test()
     if args.write:

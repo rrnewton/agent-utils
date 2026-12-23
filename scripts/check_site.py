@@ -1379,12 +1379,15 @@ def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument(
+    # --self-test --stage DIR used to run the self-test and stay quiet
+    # about the published files it hadn't copied (#3367 check-cli-help).
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--self-test", action="store_true",
         help="check the checker: a valid fixture site must pass and a variant breaking each "
         "rule must fail with that rule's message; then exit",
     )
-    parser.add_argument(
+    modes.add_argument(
         "--stage",
         type=Path,
         metavar="DIR",

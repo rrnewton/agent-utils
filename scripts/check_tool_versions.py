@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Changed tool code must bump version + changelog (#3064 semver-enforcement).
 
-Usage: check_tool_versions.py [--base REF] [--self-test]
-Base defaults to merge-base with origin/main (or github/main). Code = component
-source prefixes excluding docs/tests/fixtures/changelogs/lockfiles;
+Usage: check_tool_versions.py [--base REF | --self-test]
+Base defaults to $VALIDATE_BASE, else the merge-base with origin/main; the help
+used to promise a github/main fallback the code doesn't have (#3367 check-cli-help).
+Code = component source prefixes excluding docs/tests/fixtures/changelogs/lockfiles;
 manifests, build.rs and schemas count, because they can change the shipped tool. Trailer
 `No-Version-Bump: <tool> <reason>` in range commits exempts, counted/printed.
+--self-test judges fixtures in a temporary repository, so it takes no base.
+
+Exit codes: 0 every changed tool bumped its version and changelog (or the
+self-test passed), 1 the check failed (a tool didn't, or no base resolved),
+2 a bad command line.
 """
 from __future__ import annotations
 import argparse, json, os, re, subprocess, sys, tempfile
@@ -110,7 +116,11 @@ def evaluate(changed: list[str], prefixes: dict[str,list[str]], old: dict[str,st
             errors.append(f"{tool}: changelog lacks new {ver} heading")
     return errors,exempt
 def main() -> int:
-    ap=argparse.ArgumentParser(); ap.add_argument("--base"); ap.add_argument("--self-test",action="store_true"); a=ap.parse_args()
+    ap=argparse.ArgumentParser(description=__doc__,formatter_class=argparse.RawDescriptionHelpFormatter)
+    modes=ap.add_mutually_exclusive_group()
+    modes.add_argument("--base",metavar="REF",help="judge REF..HEAD plus the worktree (default: $VALIDATE_BASE, else the merge-base with origin/main)")
+    modes.add_argument("--self-test",action="store_true",help="prove the judgement on fixtures in a temporary repository")
+    a=ap.parse_args()
     if a.self_test:
         prefs={"dirsize":["rs/dirsize/"]}
         old={"rs/dirsize/Cargo.toml":'version = "0.1.0"\n',"common/docs/dirsize/CHANGELOG.md":"## [0.1.0] - 2026-12-13"}
@@ -145,7 +155,9 @@ def main() -> int:
                            (head,"b.md"):"## [0.1.0] - 2026-12-13\n"}, got
             assert blobs([],root) == {}
         print("check-tool-versions --self-test: PASSED"); return 0
-    base=a.base or os.environ.get("VALIDATE_BASE") or git("merge-base","origin/main","HEAD").strip()
+    # An empty --base= is a base somebody named, so it fails closed below
+    # rather than falling through to $VALIDATE_BASE (#3367 check-cli-help).
+    base=a.base if a.base is not None else os.environ.get("VALIDATE_BASE") or git("merge-base","origin/main","HEAD").strip()
     if not base or not git("rev-parse","--verify",base+"^{commit}").strip():
         print("FAIL no resolvable base",file=sys.stderr); return 1
     # If base is a ref ahead/equal, use it as given (push CI PUSH_BASE); merge-base only for origin default handled above.

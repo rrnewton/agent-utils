@@ -467,8 +467,11 @@ def _self_test() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test", action="store_true", help="check the guard offline, then exit")
-    parser.add_argument("--write-tsv", action="store_true", help="regenerate validation/editions.tsv from editions.json, then exit")
+    # --self-test --write-tsv used to run the self-test and stay quiet
+    # about the write it had dropped (#3367 check-cli-help).
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--self-test", action="store_true", help="check the guard offline, then exit")
+    modes.add_argument("--write-tsv", action="store_true", help="regenerate validation/editions.tsv from editions.json, then exit")
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()
