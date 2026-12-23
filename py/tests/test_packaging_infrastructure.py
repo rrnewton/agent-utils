@@ -943,7 +943,6 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_frozen_validate_excludes_late_same_uid_checkout_entry",
         "test_frozen_validate_sealed_guard_fd_cannot_open_late_payload",
         "test_frozen_validate_checkout_binds_terminal_record_fields",
-        "test_frozen_validate_checkout_recovers_each_durable_crash_boundary",
         "test_frozen_validate_recovery_refuses_exclusion_identity_tampering",
         "test_frozen_validate_recovery_refuses_absent_fenced_path",
         "test_frozen_validate_recovery_refuses_absent_prepared_path_twice",
@@ -1033,6 +1032,35 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test in mapped
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
+
+    # The durable crash boundaries crash and resume through a real
+    # root-owned guard in forked children, so mapped namespace root
+    # carries them without real sudo (#2685). Pin all nine boundaries by
+    # equality, since each leaves the journal in a different durable
+    # state and losing one shouldn't pass quietly.
+    boundary_prefix = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_frozen_validate_checkout_recovers_each_durable_crash_boundary"
+    )
+    boundary_tests = {
+        f"{boundary_prefix}[{boundary}]"
+        for boundary in (
+            "after-ownerless-validate-journal",
+            "after-ownerless-validate-path-fence-before-journal",
+            "after-ownerless-validate-path-fence",
+            "after-ownerless-validate-removing",
+            "after-ownerless-validate-exclusion-directory",
+            "after-ownerless-validate-exclusion-move",
+            "after-ownerless-validate-exclusion-seal",
+            "after-ownerless-validate-remove",
+            "after-ownerless-validate-removal-event",
+        )
+    }
+    assert {name for name in mapped if name.startswith(boundary_prefix)} == (
+        boundary_tests
+    )
+    assert not boundary_tests & ordinary
+    assert not boundary_tests & mapped_root
 
     makefile = re.sub(
         r"\s+",
