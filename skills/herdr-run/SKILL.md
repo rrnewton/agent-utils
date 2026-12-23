@@ -29,5 +29,5 @@ The installed CLI is the source of truth:
 
 Dry-runs and refusals still append operational evidence to `.herdr-run/audit.jsonl`. Successful
 runs keep `command`, byte-exact `stdout`/`stderr`, `exit_code`, and `meta.json` under
-`.herdr-run/runs/<run_id>/`; `--json` reports that path. Completed run spools are pruned on a later
+`.herdr-run/runs/<run_id>/`; `--json` reports that path, and stdout stays one document when the wrapper fails too (`herdr-run-error/v1`, a timeout's partial output inside it), so branch on the schema rather than the exit code alone. Completed run spools are pruned on a later
 write after the configured retention window (four days by default), while active runs are retained.

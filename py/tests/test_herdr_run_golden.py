@@ -4,7 +4,8 @@ Every file under ``rs/herdr-run/testdata/`` is loaded here and by the Rust unit 
 that changes in one edition fails the other edition's suite until both agree again:
 
 - ``text_cases.json``: the quoting rule, numeric text, the exit-marker grammar, float text,
-  run IDs, and the lines ``check`` prints for an admitted command;
+  run IDs, the lines ``check`` prints for an admitted command, and which command lines
+  asked for JSON in their global prefix;
 - ``name_verdicts.json``: the name rule's verdict on every code point, U+0000..U+10FFFF, written
   by this module (run it with ``--write-name-verdicts``) and checked code point by code point by
   both suites;
@@ -39,7 +40,7 @@ import pytest
 
 from herdr_run import __version__
 from herdr_run.allowlist import admit
-from herdr_run.cli import _Globals, _resolve_agent, check_text
+from herdr_run.cli import _Globals, _error_document, _json_request, _resolve_agent, check_text
 from herdr_run.client import HerdrClient, child_environment
 from herdr_run.config import (
     Config,
@@ -333,6 +334,24 @@ def test_check_text(row: list[object]) -> None:
         check_text(cast(str, program), cast("str | None", subcommand), cast(str, rendered))
         == expected
     )
+
+
+@pytest.mark.parametrize("row", _rows(TEXT, "json_request"), ids=repr)
+def test_json_request(row: list[object]) -> None:
+    """Only the exact global ``--json`` counts, and a value flag hides only its value."""
+    argv, expected = row
+    assert list(_json_request(cast(list[str], argv))) == expected
+
+
+def test_the_error_document_carries_its_fields_beside_the_shared_shape() -> None:
+    assert _error_document("run", "still running", 76, {"partial_stdout": "x"}) == {
+        "schema": "herdr-run-error/v1",
+        "command": "run",
+        "error": "still running",
+        "exit_code": 76,
+        "partial_stdout": "x",
+    }
+    assert _error_document(None, "bad", 2)["command"] is None
 
 
 @pytest.mark.parametrize("row", _rows(TEXT, "run_id"), ids=repr)

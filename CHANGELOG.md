@@ -63,6 +63,9 @@ Older changes are in the git history. If your team went down, start with the
 **run-agent-prompt**
 - run-agent-prompt 0.2.0: `--json` carries the answer and who produced it, and the line is judged before anything spends tokens — one `run-agent-prompt-answer/v1` document holds the answer verbatim beside every attempt, staying that shape with a null answer at 69, while a refusal prints its own versioned document and text mode keeps the bare answer and the stderr lines a recovery caller scrapes; the log file opens before the chain, since a directory in its place used to raise with the winning answer in hand, `nan` no longer disables the deadline, empty values and config typos refuse instead of meaning the default model, and two profiles on one harness get a workspace each (#3378 run-agent-prompt-cli).
 
+**herdr-run**
+- herdr-run 0.5.0: `--json` keeps stdout to one document when the wrapper fails, because a refused run printed nothing, a bad line printed prose, and a timeout dumped the command's partial streams raw where a parser was waiting; each failure now answers `herdr-run-error/v1` beside the same stderr and exit code, the partial output and spool inside the timeout's document, while a refused `check`, a busy `target`, every successful shape and all of text mode stay exactly as they were, and the top help states the cooperative-rail boundary instead of leaving it to be discovered by refusal (#3387 herdr-run-cli).
+
 **local-ci-hub**
 - local-ci-hub 0.3.2: the Python edition starts on Python 3.10 without its declared `tomli`, because the TOML reader loads where a file is read rather than at module scope, so the hosted wheel contract's alone-without-dependencies install reaches help, version and the guide; a present config without a reader names the install that repairs it (#2895 hosted-recovery-gate).
 

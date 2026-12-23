@@ -57,7 +57,8 @@ herdr-run --agent release-agent run --timeout 60 'git push origin HEAD'
 3. **Exit codes pass through.** The process exits with the command's own status, so it composes in
    a script like the command it wraps. Wrapper failures use distinct codes: `77` refused, `75` pane
    busy, `69` session could not be established, `76` launched but still running, `78` configuration
-   problem.
+   problem. Under `--json`, stdout is one document either way — the result, or a
+   `herdr-run-error/v1` carrying a timeout's partial output — with the words still on stderr.
 
 4. **The pane may be shared with a human.** By default a busy pane is refused immediately rather
    than typed over. `run --wait-ready S` waits instead. Tabs are recycled the same carefully: once

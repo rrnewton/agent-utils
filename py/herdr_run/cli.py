@@ -184,10 +184,12 @@ _AGENT_BLIND: dict[str, str] = {
 
 #: Subcommands with no machine-readable output, and the reason each one has none.
 #:
-#: ``--json`` promises machine-readable output *where a subcommand has it*. Where one does not, the
-#: promise cannot be kept: the flag is accepted, prose comes out, and the caller finds out at the
-#: parse of the output rather than at the flag -- which is the worst place to find out, because the
-#: failure looks like corrupt data rather than a rejected request.
+#: ``--json`` promises one JSON document on stdout and nothing else, failures included. Where a
+#: subcommand's own work is prose, that promise cannot be kept for a successful run: the flag
+#: would be accepted, prose would come out, and the caller would find out at the parse of the
+#: output rather than at the flag -- which is the worst place to find out, because the failure
+#: looks like corrupt data rather than a rejected request. Refusing it by name keeps the promise,
+#: since the refusal itself answers as a document.
 #:
 #: ``config``, ``target``, ``reap``, and ``sweep`` are deliberately absent. They print JSON with or
 #: without the flag, so a caller who asks them for machine-readable output gets exactly that; the
@@ -305,6 +307,65 @@ def surface_document() -> dict[str, object]:
 
 def _find_subcommand(name: str) -> bool:
     return any(entry[0] == name for entry in SUBCOMMANDS)
+
+
+def _json_request(raw: Sequence[str]) -> tuple[bool, str | None]:
+    """Whether the global prefix asked for JSON, and the known subcommand it named.
+
+    Only the exact ``--json`` before the subcommand counts, because that is the only
+    spelling the parser accepts as the global option: a ``--json`` after the
+    subcommand belongs to the subcommand's own line and earns no document, and
+    ``--json=x`` is a usage error rather than a request. The scan skips a value
+    only where the parser would take one, so ``--config check --json config``
+    names ``config``, while ``--config --json config`` still sees the flag the
+    parser refused to swallow as a missing value.
+
+    Only a known subcommand or ``--`` ends the prefix, because those are the
+    only words that settle where the global options stop. The scan passes
+    over everything else, an unknown option and the value a misplaced
+    subcommand option brought with it included: ``--bogus --json check`` and
+    ``--cwd /tmp --json run ...`` asked for a document just as plainly, and
+    the scan must not guess that ``/tmp`` belonged to ``--cwd``, since the
+    parser takes no value there. An empty token and a name that isn't a
+    command are unknown words too, so ``frobnicate --json`` earns a document
+    with no command, while ``frobnicate check --json`` earns nothing -- a
+    known subcommand still ends the prefix, even on a line that was already
+    bad.
+    """
+    wanted = False
+    index = 0
+    while index < len(raw):
+        token = raw[index]
+        if token == "--":
+            break
+        if _find_subcommand(token):
+            return wanted, token
+        if token == "--json":
+            wanted = True
+        elif token in ("--config", "--agent") and index + 1 < len(raw):
+            following = raw[index + 1]
+            if not following.startswith("-") or following == "-":
+                index += 1
+        index += 1
+    return wanted, None
+
+
+def _error_document(
+    command: str | None,
+    message: str,
+    exit_code: int,
+    fields: Mapping[str, object] | None = None,
+) -> dict[str, object]:
+    """The one document a wrapper failure prints under ``--json``."""
+    document: dict[str, object] = {
+        "schema": "herdr-run-error/v1",
+        "command": command,
+        "error": message,
+        "exit_code": exit_code,
+    }
+    if fields:
+        document.update(fields)
+    return document
 
 
 def _subcommand_names() -> str:
@@ -690,13 +751,20 @@ def help_text() -> str:
         "  --version             show version and exit\n"
         "  --config PATH         explicit configuration file\n"
         "  --agent NAME          the agent this invocation speaks for; names its tab\n"
-        "  --json                emit machine-readable output where a subcommand has it\n"
+        "  --json                one JSON document on stdout, failures included\n"
         "  --dump-surface        print every subcommand and option as JSON and exit\n"
     )
     lines.append(
         "\nEach subcommand has its own options: run 'herdr-run <subcommand> --help'.\n"
         "Options are not shared between the two levels — '--cwd' is a 'run' option and\n"
         "goes after 'run'; '--agent' is global and goes before it.\n"
+    )
+    lines.append(
+        "\nThe allowlist is a cooperative rail, not containment: an admitted program acts\n"
+        "as you, with your files and credentials, so the policy file is a human-only knob.\n"
+        "Runs and refusals append an audit record. Under --json, stdout is one document\n"
+        "even when the wrapper fails (herdr-run-error/v1, a timeout's partial output\n"
+        "included); the same words still go to stderr.\n"
     )
     lines.append(
         "\nTwo documentation commands, and they are for different moments:\n"
@@ -932,6 +1000,29 @@ def _emit_json(document: object) -> None:
     output.stdout(
         json_text(document, indent=2) + "\n"
     )
+
+
+def _wrapper_failure(
+    command: str | None,
+    error: HerdrRunError,
+    *,
+    json_output: bool,
+    diagnostic: str | None = None,
+    fields: Mapping[str, object] | None = None,
+) -> int:
+    """Report one wrapper failure: the words on stderr, and its document under ``--json``.
+
+    A failed stdout write gets no document, because there is nowhere left to put
+    one; it keeps its own exit 1 and diagnostic instead.
+    """
+    output.diagnostic(diagnostic if diagnostic is not None else f"herdr-run: {error}")
+    if json_output and not isinstance(error, output.OutputError):
+        try:
+            _emit_json(_error_document(command, str(error), error.exit_code, fields))
+        except output.OutputError as exc:
+            output.diagnostic(f"herdr-run: {exc}")
+            return exc.exit_code
+    return error.exit_code
 
 
 def _current_directory() -> str:
@@ -1573,8 +1664,9 @@ def _run_command(
         admission: Admission = _admit_cli(command, config)
     except Refused as exc:
         _record_audit(log, agent, command, "REFUSED", str(exc))
-        output.diagnostic(f"herdr-run: REFUSED: {exc}")
-        return Refused.exit_code
+        return _wrapper_failure(
+            "run", exc, json_output=json_output, diagnostic=f"herdr-run: REFUSED: {exc}"
+        )
 
     if options.dry_run:
         _record_audit(log, agent, command, "DRY-RUN", admission.rendered)
@@ -1643,6 +1735,23 @@ def _run_command(
         # make a partially-successful run look like one that produced nothing, and a caller cannot
         # distinguish a false empty result from a real one.
         _record_audit(log, agent, command, "RUNTIMEOUT", str(exc))
+        if json_output:
+            # The partial streams ride inside the document. Printing them raw
+            # first would leave stdout unparseable for exactly the caller who
+            # asked for a document, and dropping them would read as a run
+            # that produced nothing.
+            code = _wrapper_failure(
+                "run",
+                exc,
+                json_output=True,
+                fields={
+                    "partial_stdout": exc.partial_stdout,
+                    "partial_stderr": exc.partial_stderr,
+                    "spool_dir": exc.spool_directory or None,
+                },
+            )
+            _sweep_idle_best_effort(client, config, agent, target.pane_id)
+            return code
         output.write_labelled(1, exc.partial_stdout.encode("utf-8"), "partial stdout")
         output.write_labelled(2, exc.partial_stderr.encode("utf-8"), "partial stderr")
         output.diagnostic(f"herdr-run: {exc}")
@@ -1650,8 +1759,7 @@ def _run_command(
         return exc.exit_code
     except HerdrRunError as exc:
         _record_audit(log, agent, command, type(exc).__name__.upper(), str(exc))
-        output.diagnostic(f"herdr-run: {exc}")
-        return exc.exit_code
+        return _wrapper_failure("run", exc, json_output=json_output)
 
     meta, meta_error = _write_meta_best_effort(result, admission, config, agent)
     stdout_bytes, stderr_bytes = read_output_bytes(result)
@@ -1956,6 +2064,7 @@ def main(argv: Sequence[str] | None = None, *, reexec: Sequence[str] | None = No
             os.kill(os.getpid(), signal.SIGINT)
             raise
     raw = list(argv) if argv is not None else sys.argv[1:]
+    json_output, command = _json_request(raw)
     try:
         try:
             invocation = _parse(raw)
@@ -1964,7 +2073,10 @@ def main(argv: Sequence[str] | None = None, *, reexec: Sequence[str] | None = No
         except _UsageError as exc:
             output.diagnostic(f"usage: {usage_line()}")
             output.diagnostic(f"herdr-run: error: {exc}")
+            if json_output:
+                _emit_json(_error_document(command, str(exc), 2))
             return 2
+        command = invocation.subcommand
 
         # Printed before any configuration is read: documentation is exactly what somebody with a
         # broken configuration file needs, and refusing to show it would be perverse.
@@ -1973,8 +2085,7 @@ def main(argv: Sequence[str] | None = None, *, reexec: Sequence[str] | None = No
 
         return _dispatch(invocation, dict(os.environ))
     except HerdrRunError as exc:
-        output.diagnostic(f"herdr-run: {exc}")
-        return exc.exit_code
+        return _wrapper_failure(command, exc, json_output=json_output)
 
 
 if __name__ == "__main__":  # pragma: no cover

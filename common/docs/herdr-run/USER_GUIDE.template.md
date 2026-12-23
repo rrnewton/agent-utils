@@ -93,7 +93,7 @@ herdr-run userguide                # this document
 | --- | --- |
 | `--config PATH` | Use an explicit configuration file instead of the discovered one. Refused by `init`, `quickstart`, and `userguide`, which take no configuration file: `init` works on the one in the current directory, and the other two print a packaged document. |
 | `--agent NAME` | The agent this invocation speaks for; names its tab. Otherwise the first of `$HERDR_RUN_AGENT`, `$DG_AGENT_NAME`, and `$ORC_AGENT_NAME` that is non-empty once Unicode white space is trimmed from both ends (so a variable holding only U+3000 or U+00A0 is skipped like an empty one), else `unknown-agent`. An agent name, from the option or a variable, may contain no control character, no invisible character (a format character such as U+200B or U+202E, a default-ignorable code point such as U+034F or U+FE0F, a blank such as U+2800 or U+3164, or a space other than U+0020), and no noncharacter, private-use character, or code point Unicode 16.0 leaves unassigned, as listed for policy names under the configuration file; one that does is a configuration error (78). So is a variable that is not valid UTF-8, rather than being skipped, so an invocation never speaks for the next variable's agent by accident. Refused by `check`, `init`, `reap`, `sweep`, `quickstart`, and `userguide`, which name no tab. |
-| `--json` | Emit machine-readable output where the subcommand has one. Refused by `net-doctor`, `quickstart`, and `userguide`, whose only output is prose. `config`, `target`, `reap`, and `sweep` print JSON with or without it. |
+| `--json` | Print one JSON document on stdout and nothing else, failures included: a bad command line or a wrapper failure answers `herdr-run-error/v1` beside the same words on stderr and the same exit code. Refused by `net-doctor`, `quickstart`, and `userguide`, whose only output is prose — that refusal is itself a document. `config`, `target`, `reap`, and `sweep` print JSON with or without it. |
 | `--version` | Print the version and exit. |
 | `--dump-surface` | Print every subcommand and option, with the value each option takes, as JSON, and exit. Meant for tools that check the command-line surface. |
 
@@ -141,8 +141,17 @@ Wrapped-command statuses are passed through unchanged. Wrapper failures use thes
 | `78` | The project config is malformed. |
 
 A wrapped command can itself return one of those numbers, so the number alone is ambiguous in raw
-mode. With `--json`, a completed wrapped command emits a result object (even when nonzero), while a
-wrapper failure emits no result object and writes a `herdr-run:` diagnostic to stderr.
+mode. With `--json` the shape settles it. A completed wrapped command emits its result object, even
+when nonzero, while a wrapper failure emits one `herdr-run-error/v1` document — `command`, `error`
+and `exit_code` beside the schema — with the same `herdr-run:` diagnostic still on stderr. A timeout
+carries `partial_stdout`, `partial_stderr` and `spool_dir` inside that document, because printing
+the partial streams raw would leave stdout unparseable for exactly the caller who asked for a
+document. A bad command line earns the same document at exit 2, the refusal of `--json` itself
+included, as long as the exact flag stands in the global prefix before the subcommand; a `--json`
+after the subcommand isn't the global option and earns nothing. Outcomes that already had a document
+keep it exactly: a refused `check` is still `{"reason": …, "verdict": "refused"}` with an empty
+stderr, and a `target` that isn't ready still prints its ids at 75. Help and `--version` stay text,
+and a stdout that can't be written gets no document, since there's nowhere left to put one.
 
 Timeout values, from the command line or the configuration file, must be finite, non-negative,
 no greater than 31,536,000 seconds (one year), and a whole number of milliseconds (at most three

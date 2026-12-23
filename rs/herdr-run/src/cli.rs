@@ -8,6 +8,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -238,11 +239,19 @@ pub fn main<I>(arguments: I) -> i32
 where
     I: IntoIterator<Item = OsString>,
 {
+    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    let (json_output, mut command) = json_request(&arguments);
     let parsed = match parse(arguments) {
         Ok(parsed) => parsed,
         Err(ParseFailure::Usage(message)) => {
             output::diagnostic(&format!("usage: {}", usage_line()));
             output::diagnostic(&format!("herdr-run: error: {message}"));
+            if json_output {
+                if let Err(error) = print_json(&error_document(command, &message, 2, Map::new())) {
+                    output::diagnostic(&format!("herdr-run: {error}"));
+                    return error.exit_code();
+                }
+            }
             return 2;
         }
         Err(ParseFailure::Failed(error)) => {
@@ -254,6 +263,7 @@ where
         ParseResult::Invocation(invocation) => *invocation,
         ParseResult::Exit(code) => return code,
     };
+    command = Some(selected_name(&invocation.selected));
     // Printed before any configuration is read: documentation is exactly what somebody with a
     // broken configuration file needs, and refusing to show it would be perverse.
     let outcome = match document_for(&invocation.selected) {
@@ -262,10 +272,7 @@ where
     };
     match outcome {
         Ok(code) => code,
-        Err(error) => {
-            output::diagnostic(&format!("herdr-run: {error}"));
-            error.exit_code()
-        }
+        Err(error) => wrapper_failure(command, &error, json_output, None, Map::new()),
     }
 }
 
@@ -275,6 +282,105 @@ fn document_for(selected: &Selected) -> Option<&'static str> {
         Selected::Quickstart => Some(crate::QUICKSTART),
         Selected::Userguide => Some(crate::USER_GUIDE),
         _ => None,
+    }
+}
+
+/// Whether the global prefix asked for JSON, and the known subcommand it named.
+///
+/// Only the exact `--json` before the subcommand counts, because that is the only spelling
+/// the parser accepts as the global option: a `--json` after the subcommand belongs to the
+/// subcommand's own line and earns no document, and `--json=x` is a usage error rather than
+/// a request. The scan skips a value only where the parser would take one, so
+/// `--config check --json config` names `config`, while `--config --json config` still sees
+/// the flag the parser refused to swallow as a missing value.
+///
+/// Only a known subcommand or `--` ends the prefix, because those are the only words that
+/// settle where the global options stop. The scan passes over everything else, an unknown
+/// option and the value a misplaced subcommand option brought with it included:
+/// `--bogus --json check` and `--cwd /tmp --json run ...` asked for a document just as
+/// plainly, and the scan must not guess that `/tmp` belonged to `--cwd`, since the parser
+/// takes no value there. An empty token and a name that isn't a command are unknown words
+/// too, so `frobnicate --json` earns a document with no command, while
+/// `frobnicate check --json` earns nothing — a known subcommand still ends the prefix,
+/// even on a line that was already bad. Bytes rather than text, so an argument that isn't
+/// UTF-8 is one more unknown word and still earns the document its `--json` asked for,
+/// whichever side of the flag it stands on.
+fn json_request(raw: &[OsString]) -> (bool, Option<&'static str>) {
+    let mut wanted = false;
+    let mut index = 0;
+    while index < raw.len() {
+        let token = raw[index].as_os_str().as_bytes();
+        if token == b"--" {
+            break;
+        }
+        if let Some(subcommand) = raw[index].to_str().and_then(find_subcommand) {
+            return (wanted, Some(subcommand.name));
+        }
+        if token == b"--json" {
+            wanted = true;
+        } else if (token == b"--config" || token == b"--agent") && index + 1 < raw.len() {
+            let following = raw[index + 1].as_os_str().as_bytes();
+            if !following.starts_with(b"-") || following == b"-" {
+                index += 1;
+            }
+        }
+        index += 1;
+    }
+    (wanted, None)
+}
+
+/// The one document a wrapper failure prints under `--json`.
+fn error_document(
+    command: Option<&str>,
+    message: &str,
+    exit_code: i32,
+    fields: Map<String, Value>,
+) -> Value {
+    let mut document = Map::new();
+    document.insert("schema".to_owned(), json!("herdr-run-error/v1"));
+    document.insert("command".to_owned(), json!(command));
+    document.insert("error".to_owned(), json!(message));
+    document.insert("exit_code".to_owned(), json!(exit_code));
+    document.extend(fields);
+    Value::Object(document)
+}
+
+/// Report one wrapper failure: the words on stderr, and its document under `--json`.
+///
+/// A failed output write gets no document, because there is nowhere left to put one; it
+/// keeps its own exit 1 and diagnostic instead. `ErrorKind::Other` is exactly that
+/// failure in this crate.
+fn wrapper_failure(
+    command: Option<&str>,
+    error: &HerdrRunError,
+    json_output: bool,
+    diagnostic: Option<String>,
+    fields: Map<String, Value>,
+) -> i32 {
+    output::diagnostic(&diagnostic.unwrap_or_else(|| format!("herdr-run: {error}")));
+    if json_output && error.kind() != ErrorKind::Other {
+        let document = error_document(command, error.message(), error.exit_code(), fields);
+        if let Err(output_error) = print_json(&document) {
+            output::diagnostic(&format!("herdr-run: {output_error}"));
+            return output_error.exit_code();
+        }
+    }
+    error.exit_code()
+}
+
+fn selected_name(selected: &Selected) -> &'static str {
+    match selected {
+        Selected::Run(_) => "run",
+        Selected::Check(_) => "check",
+        Selected::Status => "status",
+        Selected::Init { .. } => "init",
+        Selected::Config => "config",
+        Selected::Target { .. } => "target",
+        Selected::Reap => "reap",
+        Selected::Sweep(_) => "sweep",
+        Selected::NetDoctor => "net-doctor",
+        Selected::Quickstart => "quickstart",
+        Selected::Userguide => "userguide",
     }
 }
 
@@ -839,10 +945,12 @@ fn agent_blind_error(subcommand: &str, reason: &str) -> String {
 
 /// Why a subcommand has no machine-readable output, or `None` when it has one.
 ///
-/// `--json` promises machine-readable output *where a subcommand has it*. Where one does not, the
-/// promise cannot be kept: the flag is accepted, prose comes out, and the caller finds out at the
-/// parse of the output rather than at the flag — which is the worst place to find out, because the
-/// failure looks like malformed data rather than a rejected request.
+/// `--json` promises one JSON document on stdout and nothing else, failures included. Where a
+/// subcommand's own work is prose, that promise cannot be kept for a successful run: the flag
+/// would be accepted, prose would come out, and the caller would find out at the parse of the
+/// output rather than at the flag — which is the worst place to find out, because the failure
+/// looks like malformed data rather than a rejected request. Refusing it by name keeps the
+/// promise, since the refusal itself answers as a document.
 ///
 /// `config`, `target`, `reap`, and `sweep` are deliberately NOT here. They print JSON with or
 /// without the flag, so a caller who asks them for machine-readable output gets exactly that; the
@@ -1239,8 +1347,13 @@ fn run_command(config: &Config, agent: &str, json_output: bool, args: &RunOption
         Ok(admission) => admission,
         Err(error) if error.kind() == ErrorKind::Refused => {
             record_audit(&log, agent, command, "REFUSED", error.message(), Map::new());
-            output::diagnostic(&format!("herdr-run: REFUSED: {error}"));
-            return Ok(error.exit_code());
+            return Ok(wrapper_failure(
+                Some("run"),
+                &error,
+                json_output,
+                Some(format!("herdr-run: REFUSED: {error}")),
+                Map::new(),
+            ));
         }
         Err(error) => return Err(error),
     };
@@ -1278,17 +1391,17 @@ fn run_command(config: &Config, agent: &str, json_output: bool, args: &RunOption
 
     let client = match HerdrClient::new(&config.broker) {
         Ok(client) => client,
-        Err(error) => return audited_error(&log, agent, command, error),
+        Err(error) => return audited_error(&log, agent, command, json_output, error),
     };
     let cwd = match resolved_cwd(config, args.cwd.as_deref()) {
         Ok(cwd) => cwd,
-        Err(error) => return audited_error(&log, agent, command, error),
+        Err(error) => return audited_error(&log, agent, command, json_output, error),
     };
     let ready_timeout = args.wait_ready.unwrap_or(config.ready_timeout_seconds);
     let timeout = args.timeout.unwrap_or(config.timeout_seconds);
     let mut target = match resolve_target(&client, config, agent, !args.no_cache) {
         Ok(target) => target,
-        Err(error) => return audited_error(&log, agent, command, error),
+        Err(error) => return audited_error(&log, agent, command, json_output, error),
     };
     let run = |target: &Target| {
         execute(
@@ -1314,7 +1427,7 @@ fn run_command(config: &Config, agent: &str, json_output: bool, args: &RunOption
             ));
             target = match resolve_target(&client, config, agent, false) {
                 Ok(target) => target,
-                Err(error) => return audited_error(&log, agent, command, error),
+                Err(error) => return audited_error(&log, agent, command, json_output, error),
             };
             outcome = run(&target);
         }
@@ -1332,13 +1445,30 @@ fn run_command(config: &Config, agent: &str, json_output: bool, args: &RunOption
                 error.message(),
                 Map::new(),
             );
+            if json_output {
+                // The partial streams ride inside the document. Printing them raw first
+                // would leave stdout unparseable for exactly the caller who asked for a
+                // document, and dropping them would read as a run that produced nothing.
+                let mut fields = Map::new();
+                fields.insert("partial_stdout".to_owned(), json!(error.partial_stdout()));
+                fields.insert("partial_stderr".to_owned(), json!(error.partial_stderr()));
+                fields.insert(
+                    "spool_dir".to_owned(),
+                    json!(error
+                        .spool_directory()
+                        .map(|path| path.display().to_string())),
+                );
+                let code = wrapper_failure(Some("run"), &error, true, None, fields);
+                sweep_idle_best_effort(&client, config, agent, &target.pane_id);
+                return Ok(code);
+            }
             output::write_labelled(1, error.partial_stdout().as_bytes(), "partial stdout")?;
             output::write_labelled(2, error.partial_stderr().as_bytes(), "partial stderr")?;
             output::diagnostic(&format!("herdr-run: {error}"));
             sweep_idle_best_effort(&client, config, agent, &target.pane_id);
             return Ok(error.exit_code());
         }
-        Err(error) => return audited_error(&log, agent, command, error),
+        Err(error) => return audited_error(&log, agent, command, json_output, error),
     };
     let (meta, meta_error) = write_meta_best_effort(&result, &admission, config, agent);
     let mut fields = Map::new();
@@ -1372,7 +1502,13 @@ fn run_command(config: &Config, agent: &str, json_output: bool, args: &RunOption
     Ok(result.exit_code)
 }
 
-fn audited_error(log: &Path, agent: &str, command: &str, error: HerdrRunError) -> Result<i32> {
+fn audited_error(
+    log: &Path,
+    agent: &str,
+    command: &str,
+    json_output: bool,
+    error: HerdrRunError,
+) -> Result<i32> {
     record_audit(
         log,
         agent,
@@ -1381,8 +1517,13 @@ fn audited_error(log: &Path, agent: &str, command: &str, error: HerdrRunError) -
         error.message(),
         Map::new(),
     );
-    output::diagnostic(&format!("herdr-run: {error}"));
-    Ok(error.exit_code())
+    Ok(wrapper_failure(
+        Some("run"),
+        &error,
+        json_output,
+        None,
+        Map::new(),
+    ))
 }
 
 fn record_audit(
@@ -1899,8 +2040,9 @@ fn help_text() -> String {
             subcommand.name, subcommand.summary
         ));
     }
-    text.push_str("\nglobal options (before the subcommand):\n  -h, --help            show this help message and exit\n  --version             show version and exit\n  --config PATH         explicit configuration file\n  --agent NAME          the agent this invocation speaks for; names its tab\n  --json                emit machine-readable output where a subcommand has it\n  --dump-surface        print every subcommand and option as JSON and exit\n");
+    text.push_str("\nglobal options (before the subcommand):\n  -h, --help            show this help message and exit\n  --version             show version and exit\n  --config PATH         explicit configuration file\n  --agent NAME          the agent this invocation speaks for; names its tab\n  --json                one JSON document on stdout, failures included\n  --dump-surface        print every subcommand and option as JSON and exit\n");
     text.push_str("\nEach subcommand has its own options: run 'herdr-run <subcommand> --help'.\nOptions are not shared between the two levels — '--cwd' is a 'run' option and\ngoes after 'run'; '--agent' is global and goes before it.\n");
+    text.push_str("\nThe allowlist is a cooperative rail, not containment: an admitted program acts\nas you, with your files and credentials, so the policy file is a human-only knob.\nRuns and refusals append an audit record. Under --json, stdout is one document\neven when the wrapper fails (herdr-run-error/v1, a timeout's partial output\nincluded); the same words still go to stderr.\n");
     text.push_str("\nTwo documentation commands, and they are for different moments:\n  quickstart  one screen. What this is for, the four commands worth trying\n              first, and the five things to know before running anything real.\n  userguide   the complete reference: configuration, exit codes, readiness,\n              retention, the pane cap, and the trust model.\n");
     text
 }
@@ -2650,6 +2792,75 @@ mod tests {
             );
             assert_eq!(text, row[3].as_str().expect("expected text"), "{row:?}");
         }
+    }
+
+    /// Only the exact global `--json` counts, and a value flag hides only its value.
+    #[test]
+    fn golden_json_request() {
+        let document: Value =
+            serde_json::from_str(include_str!("../testdata/text_cases.json")).expect("corpus");
+        for row in document["json_request"]
+            .as_array()
+            .expect("json_request rows")
+        {
+            let argv: Vec<OsString> = row[0]
+                .as_array()
+                .expect("argv")
+                .iter()
+                .map(|value| OsString::from(value.as_str().expect("string")))
+                .collect();
+            let (wanted, command) = json_request(&argv);
+            assert_eq!(json!([wanted, command]), row[1], "{row:?}");
+        }
+        // Bytes rather than text: a word that isn't UTF-8 can't hide the request, and
+        // that can't ride in the shared corpus. It's one more unknown word, so the bad
+        // bytes first earn the same document the flag first does, while a known
+        // subcommand or `--` behind them still ends the prefix.
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || OsString::from_vec(vec![0xff, 0xfe]);
+        assert_eq!(
+            json_request(&[OsString::from("--json"), bad()]),
+            (true, None)
+        );
+        assert_eq!(
+            json_request(&[bad(), OsString::from("--json"), OsString::from("check")]),
+            (true, Some("check"))
+        );
+        assert_eq!(
+            json_request(&[bad(), OsString::from("check"), OsString::from("--json")]),
+            (false, Some("check"))
+        );
+        assert_eq!(
+            json_request(&[bad(), OsString::from("--"), OsString::from("--json")]),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn the_error_document_and_help_carry_the_shared_shape() {
+        let mut fields = Map::new();
+        fields.insert("partial_stdout".to_owned(), json!("x"));
+        assert_eq!(
+            error_document(Some("run"), "still running", 76, fields),
+            json!({
+                "schema": "herdr-run-error/v1",
+                "command": "run",
+                "error": "still running",
+                "exit_code": 76,
+                "partial_stdout": "x",
+            })
+        );
+        assert_eq!(
+            error_document(None, "bad", 2, Map::new())["command"],
+            Value::Null
+        );
+        let top = help_text();
+        assert!(top.contains("cooperative rail, not containment"), "{top}");
+        assert!(
+            top.contains("human-only knob") && top.contains("audit record"),
+            "{top}"
+        );
+        assert!(top.contains("herdr-run-error/v1"), "{top}");
     }
 
     #[test]

@@ -226,7 +226,10 @@ def test_json_is_refused_by_the_subcommands_with_no_machine_readable_output(
     captured = capsys.readouterr()
     assert "argument --json:" in captured.err, captured.err
     assert "has no machine-readable output" in captured.err, captured.err
-    assert captured.out == ""
+    # The refusal itself is the one document stdout carries (#3387 herdr-run-cli).
+    document = json.loads(captured.out)
+    assert document["schema"] == "herdr-run-error/v1"
+    assert document["command"] == argv[1] and document["exit_code"] == 2
 
 
 def test_every_blind_subcommand_says_so_in_its_own_help() -> None:
@@ -1675,3 +1678,133 @@ def test_every_subcommand_that_reads_the_configuration_warns_about_left_out_entr
     # Documentation and init read no configuration, so they say nothing about it.
     assert main(["init", "--help"]) == 0
     assert capsys.readouterr().err == ""
+
+# --- --json is the whole of stdout, failures included -------------------------------------------
+
+
+def _one_document(text: str) -> dict[str, object]:
+    document = json.loads(text)
+    assert isinstance(document, dict)
+    return document
+
+
+def test_a_refused_run_and_a_bad_line_answer_json_beside_their_words(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(str(tmp_path))
+    assert main(["--json", "run", "curl https://example.invalid"]) == 77
+    captured = capsys.readouterr()
+    document = _one_document(captured.out)
+    assert document["schema"] == "herdr-run-error/v1"
+    assert document["command"] == "run" and document["exit_code"] == 77
+    assert "is not allowlisted" in str(document["error"])
+    assert "herdr-run: REFUSED:" in captured.err
+
+    # The flag counts wherever it stands in the global prefix, and a subcommand
+    # with no machine-readable output still refuses it -- as a document now.
+    # Only a known subcommand or -- ends that prefix, so the value a misplaced
+    # run option brought with it can't hide a later --json, and neither can an
+    # empty token or a name that isn't a command.
+    for argv, command in (
+        (["--bogus", "--json", "check", "git status"], "check"),
+        (["--cwd", "/tmp", "--json", "run", "git status"], "run"),
+        (["", "--json", "check", "git status"], "check"),
+        (["frobnicate", "--json"], None),
+        # A lone surrogate is the shape bad bytes arrive in here, and it can't
+        # ride in the shared corpus either.
+        (["\udcff", "--json", "check"], "check"),
+        (["--json", "net-doctor"], "net-doctor"),
+        (["--json", "frobnicate"], None),
+    ):
+        assert main(argv) == 2
+        captured = capsys.readouterr()
+        document = _one_document(captured.out)
+        assert document["command"] == command and document["exit_code"] == 2
+        assert captured.err.startswith("usage: herdr-run")
+
+    # A --json after the subcommand isn't the global option, so it earns nothing
+    # -- a known subcommand ends the prefix even on a line that was already bad
+    # -- and text mode hasn't moved at all.
+    for argv in (
+        ["run", "--json", "git status"],
+        ["frobnicate", "check", "--json"],
+        ["frobnicate", "--", "--json", "check"],
+    ):
+        assert main(argv) == 2
+        assert capsys.readouterr().out == ""
+    assert main(["run", "curl https://example.invalid"]) == 77
+    captured = capsys.readouterr()
+    assert captured.out == "" and "REFUSED" in captured.err
+
+
+def test_a_configuration_failure_answers_json_and_check_keeps_its_shape(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(str(tmp_path))
+    assert main(["--json", "--config", "missing.yaml", "config"]) == 78
+    captured = capsys.readouterr()
+    assert _one_document(captured.out) == {
+        "schema": "herdr-run-error/v1",
+        "command": "config",
+        "error": "config file not found: missing.yaml",
+        "exit_code": 78,
+    }
+    assert captured.err == "herdr-run: config file not found: missing.yaml\n"
+
+    # A refused check is the verdict the caller asked for, so its document and
+    # its empty stderr stay exactly as they were.
+    assert main(["--json", "check", "curl https://example.invalid"]) == 77
+    captured = capsys.readouterr()
+    document = _one_document(captured.out)
+    assert set(document) == {"reason", "verdict"} and document["verdict"] == "refused"
+    assert captured.err == ""
+
+
+def test_a_timeout_carries_its_partial_output_inside_the_document(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from types import SimpleNamespace
+
+    monkeypatch.chdir(str(tmp_path))
+    timed_out = RunTimeout("still running")
+    timed_out.partial_stdout = "half a {line\n"
+    timed_out.partial_stderr = "a warning\n"
+    timed_out.spool_directory = "/spool/run-1"
+
+    def _raise(*_args: object, **_kwargs: object) -> object:
+        raise timed_out
+
+    monkeypatch.setattr(cli_module, "_client", lambda *_args: object())
+    monkeypatch.setattr(
+        cli_module,
+        "resolve_target",
+        lambda *_args, **_kwargs: SimpleNamespace(pane_id="p1", tab_label="agent"),
+    )
+    monkeypatch.setattr(cli_module, "execute", _raise)
+    monkeypatch.setattr(cli_module, "_sweep_idle_best_effort", lambda *_args: None)
+
+    assert main(["--json", "--agent", "agent", "run", "git status"]) == 76
+    captured = capsys.readouterr()
+    assert _one_document(captured.out) == {
+        "schema": "herdr-run-error/v1",
+        "command": "run",
+        "error": "still running",
+        "exit_code": 76,
+        "partial_stdout": "half a {line\n",
+        "partial_stderr": "a warning\n",
+        "spool_dir": "/spool/run-1",
+    }
+    assert captured.err == "herdr-run: still running\n"
+
+    # Text mode still prints the partial streams raw, each on its own stream.
+    assert main(["--agent", "agent", "run", "git status"]) == 76
+    captured = capsys.readouterr()
+    assert captured.out == "half a {line\n"
+    assert captured.err == "a warning\nherdr-run: still running\n"
+
+
+def test_the_top_help_states_the_boundary_and_the_json_promise() -> None:
+    top = help_text()
+    assert "cooperative rail, not containment" in top
+    assert "human-only knob" in top and "audit record" in top
+    assert "herdr-run-error/v1" in top
