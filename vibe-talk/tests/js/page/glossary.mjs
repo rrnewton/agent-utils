@@ -11,7 +11,7 @@
 import assert from "node:assert/strict";
 
 import {
-  CHANNEL, CSS, SCRIPT, assertMarkupContains, brokenModule, focusName, focused, press, quotePage, rowWithId, test,
+  CHANNEL, CSS, OTHER_CHANNEL, SCRIPT, readChannel, serveByChannel, message, assertMarkupContains, brokenModule, focusName, focused, press, quotePage, rowWithId, test,
   untilDeepLink, wordsIn,
 } from "./fixture.mjs";
 
@@ -490,4 +490,32 @@ test("`#3211`: candidate is editable, failure offers Ask the coding agent", asyn
   await page.settle();
   assert.match(page.el("glossary-popover-body").textContent, /Couldn't define/);
   assert.equal(page.el("glossary-popover-ask").hidden, false);
+});
+
+test("`#3233`: glossary terms stay in their channel, and a same-channel refetch keeps the button", async () => {
+  const page = await glossaryPage(PHONE, { arrange: (p) => {
+    p.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+    p.glossaryTermsByChannel = {
+      [CHANNEL.id]: TERMS,
+      [OTHER_CHANNEL.id]: [{ term: "moonbase", definition: "The other channel's job.", origin: "dynamic", source: null }],
+    };
+    serveByChannel(p, {
+      [CHANNEL.id]: p.messages,
+      [OTHER_CHANNEL.id]: [message({ id: "3100000000000000002", channel_id: OTHER_CHANNEL.id, content: "deploy and moonbase" })],
+    });
+  } });
+  const button = await tapDefinedTerm(page, "deploy");
+  assert.ok(button.parentNode);
+  await readChannel(page, OTHER_CHANNEL.id);
+  await page.selectText(wordsIn(rowWithId(page, "3100000000000000002")), null, "deploy");
+  await page.settle();
+  assert.equal(button.parentNode, null, "the first channel's term stayed linked after the switch");
+  await page.documentEvent("click", tap(button));
+  await page.settle();
+  assert.notEqual(page.el("glossary-popover-term").textContent, "deploy");
+  await readChannel(page, CHANNEL.id);
+  const again = await tapDefinedTerm(page, "deploy");
+  await page.selectText(wordsIn(rowWithId(page, "1000000000000000001")), null, "the first");
+  await page.settle();
+  assert.ok(again.parentNode, "a same-channel refetch replaced the standing button");
 });

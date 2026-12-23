@@ -5188,7 +5188,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         if (page.glossaryTermsStatus !== 200) {
           return json(page.glossaryTermsStatus, { error: "unavailable", detail: "the glossary could not be read" });
         }
-        return json(200, { terms: page.glossaryTerms });
+        const held = new URL(String(path), "https://fixture.invalid").searchParams.get("channel");
+        return json(200, { terms: page.glossaryTermsByChannel?.[held] ?? page.glossaryTerms });
       }
       if (/^\/api\/v1\/channels\/[^/]+\/glossary\/lookup$/.test(String(path)) && (options && options.method) === "POST") {
         const body = JSON.parse(options.body);
