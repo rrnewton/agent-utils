@@ -654,6 +654,12 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
     lit_at = lit_marker(page)
     press(page.locator('#doc-nav .doc-nav-chunks .doc-nav-chunk[aria-label="Read from 13.3.1"]').first)
     wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "tapping the 13.3.1 chunk")
+    # Step into its paragraph first: pressing the section from its own
+    # heading lights the block already lit, which the log rightly
+    # records as no change at all.
+    lit_at = lit_marker(page)
+    act("#read-next")
+    wait_first_lit(page, lit_at, f"Part 13.3.1 opening words of {label}", "stepping into 13.3.1")
     lit_at = lit_marker(page)
     press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.1 "]').first)
     wait_first_lit(page, lit_at, f"Part 13.3.1 of {label}", "pressing section 13.3.1")
