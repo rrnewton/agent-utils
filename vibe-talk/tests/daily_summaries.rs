@@ -469,3 +469,80 @@ async fn a_stale_cache_is_a_visible_failure_not_an_empty_day() {
         .as_deref()
         .is_some_and(|why| why.contains("cold or stale")));
 }
+
+#[tokio::test]
+async fn legacy_citations_survive_two_updates_through_the_handler() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+
+    let base = base_ms();
+    let old = message_at(base, "agent", "the legacy feature landed");
+    let first = message_at(base + 3_600_000, "agent", "a quiet follow-up");
+    let second = message_at(base + 7_200_000, "agent", "search improved");
+    let backend = Arc::new(Backend::default());
+    backend.add(vec![old.clone(), first.clone()]);
+    let (state, summarizer, _dir) = cached_state(backend.clone(), "").await;
+    fill(&state).await;
+    let channel = ChannelId(WRITE_CHANNEL.to_owned());
+    let href = format!(
+        "?c={WRITE_CHANNEL}&v=all&m=discord:{WRITE_CHANNEL}:{}",
+        old.id
+    );
+    state.store.put_discuss_record(&channel, "", &vibe_talk::contract::DiscussRecord {
+        current_summary: Some(vibe_talk::contract::DiscussSummary {
+            view: "flat".to_owned(),
+            covered_ids: vec![old.id.clone()],
+            cited_ids: vec![old.id.clone()],
+            cited_addresses: None,
+            text: format!("## Product changes\n\nLegacy [(09:41 ↩)]({href}).\n\n## Ops and infrastructure\n\nQuiet."),
+            text_html: format!("<h2>Product changes</h2><p>Legacy <a href=\"{href}\">(09:41 ↩)</a>.</p>"),
+            created_ms: base,
+            ..Default::default()
+        }),
+        timeline: Vec::new(),
+    }).await.expect("seed legacy");
+    let app = vibe_talk::http::router(state.clone());
+    let update = |app: axum::Router| async move {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/api/v1/channels/{WRITE_CHANNEL}/catchup/update"))
+            .header("authorization", format!("Bearer {}", testing::WRITE_TOKEN))
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .expect("request");
+        let response = app.oneshot(request).await.expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    summarizer.answer_prompts_with(vec![
+        "An unsectioned quiet delta.\n\n## Terms I didn't understand\n- None".to_owned(),
+    ]);
+    let (status, body) = update(app.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    backend.add(vec![second.clone()]);
+    fill(&state).await;
+    summarizer.answer_prompts_with(vec![format!(
+        "## Product changes\n\nSearch improved [m:{}].\n\n## Ops and infrastructure\n\nQuiet.\n\n## Terms I didn't understand\n- None",
+        second.id
+    )]);
+    let (status, body) = update(app).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let saved = state
+        .store
+        .discuss_record(&channel, "")
+        .await
+        .expect("record")
+        .expect("record");
+    let summary = saved.current_summary.expect("summary");
+    assert_eq!(summary.cited_addresses, None);
+    assert!(summary.text_html.contains(&href), "{}", summary.text_html);
+    assert!(!summary.text_html.contains(&format!("({href})")));
+}
