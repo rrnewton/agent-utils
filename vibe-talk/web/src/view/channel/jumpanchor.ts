@@ -150,9 +150,14 @@ export function createJumpAnchor(deps: JumpAnchorDependencies): JumpAnchor {
     if (found === null || found.parentNode === null) return false;
     const area = deps.el("scroll-area");
     // The keepers ask on every size report: already at its offset, the hold costs one
-    // measurement and no scroll write.
+    // measurement and no scroll write. Half a pixel is already there (`#2617`, R12), and
+    // it's the scroll owner's own bound too: a load's keeper restores the row to the top
+    // it found, the browser lands that write on a whole pixel, and loads above and below
+    // therefore walk the target off its landing in fractions. A whole-pixel bound here
+    // left that accumulated drift standing, since this hold is the only keeper that
+    // still knows where the jump put the row.
     const drift = found.getBoundingClientRect().top - deps.listPlaceTop(area) - held.offset;
-    if (Math.abs(drift) <= 1) return true;
+    if (Math.abs(drift) <= 0.5) return true;
     // A scroller elsewhere than the hold's place with the row displaced too is an act in
     // flight (a step back whose settle has not landed): its own settle places the reader,
     // and placing here would chase the row's mid-flight stand. Abstain, keeping the hold.

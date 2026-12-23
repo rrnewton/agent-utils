@@ -4,7 +4,7 @@
 The reply-link design's B lane: a reply posted through the relay names the message it
 answers (`reply_to`, read back from the relay's own key), and its arrow tap lands on
 that message through `#2617`'s one target landing. Rule 370 / ui-rules R12: the
-target then stays put, moving at most 0.5 px per frame, while rows load above or
+target then stays put, moving at most 0.5 px from its landing, while rows load above or
 below it; growth extends below the row being read, never through it.
 
 This walk serves the checked-out page and the threaded islands fake API (1,200
@@ -12,12 +12,21 @@ messages, seams, around reads) with a relay reply at the newest end answering
 message 420, at phone, desk and desk2 widths. A link first lands message 420's
 island, then a lower island (message 220), so a seam stands ABOVE the target's
 island as well as below it. The relay reply's arrow is tapped at the newest end;
-then, while every frame's top of the target row is recorded: the seam above the
+then, while the target row's painted top is recorded: the seam above the
 target is tapped to fill (a load above: without the hold the scroll keeper holds
 the first visible row instead of the target, so the inserted height moves the
 target), the seam below fills (a load below), a step back lands a page above, and
 a row above the target grows 120 px with no page mutation at all. None may move
 the target by more than 0.5 px on any frame.
+
+Every leg judges the painted top against the landing itself, not against the
+previous frame. The browser lands a scroll write on a whole pixel while row
+heights are fractional, so a load's keeper restoring the top it found leaves a
+fraction behind, and loads in turn walked the reply target 0.875 px off its landing
+in moves no single leg would be blamed for (nightly 50794774776 caught 0.7 px
+of it only because a frame fell between arming the grow probe and growing).
+Successive whole-pixel places nearest the landing can also differ by just over
+half a pixel, so distance from the landing is the bar a scroll write can keep.
 
 Negative control: against a page build whose target landing does not arm the
 stay-put hold (`--web-root DIR`), the fill above moves the target by roughly the
@@ -39,7 +48,7 @@ from typing import TYPE_CHECKING
 import browser_waits
 import offline_cache_browser as fixture
 import page_sources
-from islands_browser import ARM_JS, CENSUS_JS, DISARM_JS, ThreadedIslandApi, frames, island_handler, quiet, settle
+from islands_browser import CENSUS_JS, ThreadedIslandApi, frames, island_handler, quiet, settle
 from offline_cache_browser import TOKEN, check
 
 if TYPE_CHECKING:
@@ -65,11 +74,11 @@ class RelayReplyApi(ThreadedIslandApi):
 
 # Painted tops of the target while the list's height changes, sampled as the
 # bookmark walk samples them (a ResizeObserver on the list).
-GROW_ARM_JS = """(tid) => { window.__growProbe = { tops: [] };
+PAINT_ARM_JS = """(tid) => { window.__growProbe = { tops: [] };
   const li = () => document.querySelector(`#discord-log > li[data-id="${tid}"]`);
   window.__growProbe.obs = new ResizeObserver(() => { const r = li(); window.__growProbe.tops.push(r ? r.getBoundingClientRect().top : null); });
   window.__growProbe.obs.observe(document.getElementById('discord-log')); }"""
-GROW_DISARM_JS = "() => { window.__growProbe.obs.disconnect(); return window.__growProbe.tops; }"
+PAINT_DISARM_JS = "() => { window.__growProbe.obs.disconnect(); return window.__growProbe.tops; }"
 GROW_JS = """(tid) => { const rows = [...document.querySelectorAll('#discord-log > li[data-id]')];
   const at = rows.findIndex((r) => r.getAttribute('data-id') === tid);
   const above = rows[at - 1];
@@ -77,10 +86,11 @@ GROW_JS = """(tid) => { const rows = [...document.querySelectorAll('#discord-log
   above.append(d); }"""
 
 
-def per_frame_worst(tops: list[float | None]) -> float:
+def worst_from_landing(tops: list[float | None], baseline: float) -> float:
     present = [top for top in tops if top is not None]
     check(len(present) == len(tops), "the reply target left the list while loads landed")
-    return max((abs(b - a) for a, b in zip(present, present[1:])), default=0.0)
+    check(len(present) > 1, "the painted probe took no sample while the load landed")
+    return max(abs(top - baseline) for top in present)
 
 
 def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: int, height: int, touch: bool) -> list[str]:
@@ -148,29 +158,31 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             notes.append(f"arrow landed on {tid} with seams {census['seams']}")
 
             # A load ABOVE: tap the seam that stands above the target; its fill
-            # inserts rows between the seam and the target while frames record.
+            # inserts rows between the seam and the target while painted tops are recorded.
             above = page.evaluate(f"""() => {{ const t = document.querySelector('#discord-log > li[data-id="{tid}"]').getBoundingClientRect().top;
               const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
               const over = seams.filter((x) => x.getBoundingClientRect().top < t);
               return over.length ? over[over.length - 1].getBoundingClientRect().top : null; }}""")
             check(above is not None, f"{label}: no seam stands above the reply target")
             rows_before = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-id]').length")
-            page.evaluate(ARM_JS, tid)
+            page.evaluate(PAINT_ARM_JS, tid)
+            frames(page, 2)
             page.evaluate("""(tid) => { const t = document.querySelector(`#discord-log > li[data-id="${tid}"]`); const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
               const over = seams.filter((x) => x.getBoundingClientRect().top < t.getBoundingClientRect().top);
               if (over.length) over[over.length - 1].querySelector('.island-gap-line').click(); }""", tid)
             browser_waits.wait_until(page, f"() => document.querySelectorAll('#discord-log > li[data-id]').length > {rows_before}",
                                      f"{label}: the seam fill above the target never landed")
             settle(page)
-            tops = page.evaluate(DISARM_JS)
-            worst_above_fill = per_frame_worst(tops)
-            check(worst_above_fill <= 0.5, f"{label}: the fill above moved the reply target {worst_above_fill:.2f} px in a frame (baseline {baseline:.1f})")
+            tops = page.evaluate(PAINT_DISARM_JS)
+            worst_above_fill = worst_from_landing(tops, baseline)
+            check(worst_above_fill <= 0.5, f"{label}: the fill above moved the reply target {worst_above_fill:.2f} px from where the jump put it (baseline {baseline:.1f})")
             now_top = page.evaluate(f"() => document.querySelector('#discord-log > li[data-id=\"{tid}\"]').getBoundingClientRect().top")
             check(abs(now_top - baseline) <= 0.5, f"{label}: the fill above left the reply target {now_top - baseline:+.1f} px from where the jump put it (baseline {baseline:.1f}, now {now_top:.1f})")
-            notes.append(f"seam fill above: target moved at most {worst_above_fill:.2f} px per frame over {len(tops)} frames")
+            notes.append(f"seam fill above: target moved at most {worst_above_fill:.2f} px from its landing over {len(tops)} painted samples")
 
             # A load BELOW: tap the seam under the target.
-            page.evaluate(ARM_JS, tid)
+            page.evaluate(PAINT_ARM_JS, tid)
+            frames(page, 2)
             page.evaluate(f"""() => {{ const t = document.querySelector('#discord-log > li[data-id="{tid}"]').getBoundingClientRect().top;
               const seams = [...document.querySelectorAll('#discord-log > li[data-island-gap]')];
               const under = seams.filter((x) => x.getBoundingClientRect().top > t);
@@ -178,13 +190,14 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
             browser_waits.wait_until(page, "() => document.querySelectorAll('#discord-log > li[data-id]').length > 60",
                                      f"{label}: the seam fill below the target never landed")
             settle(page)
-            tops = page.evaluate(DISARM_JS)
-            worst_below = per_frame_worst(tops)
-            check(worst_below <= 0.5, f"{label}: the fill below moved the reply target {worst_below:.2f} px in a frame (tops {tops[:4]}... baseline {baseline:.1f})")
-            notes.append(f"seam fill below: target moved at most {worst_below:.2f} px per frame over {len(tops)} frames")
+            tops = page.evaluate(PAINT_DISARM_JS)
+            worst_below = worst_from_landing(tops, baseline)
+            check(worst_below <= 0.5, f"{label}: the fill below moved the reply target {worst_below:.2f} px from where the jump put it (tops {tops[:4]}... baseline {baseline:.1f})")
+            notes.append(f"seam fill below: target moved at most {worst_below:.2f} px from its landing over {len(tops)} painted samples")
 
             # A load ABOVE: a step back from the island lands a page above the target.
-            page.evaluate(ARM_JS, tid)
+            page.evaluate(PAINT_ARM_JS, tid)
+            frames(page, 2)
             older_before = api.count("before")
             page.evaluate("() => document.getElementById('load-older').click()")
             for _ in range(600):
@@ -193,18 +206,22 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: i
                 frames(page, 1)
             check(api.count("before") > older_before, f"{label}: the step back above the target never read")
             settle(page)
-            tops = page.evaluate(DISARM_JS)
-            worst_above = per_frame_worst(tops)
-            check(worst_above <= 0.5, f"{label}: the page above moved the reply target {worst_above:.2f} px in a frame (baseline {baseline:.1f})")
-            notes.append(f"step back above: target moved at most {worst_above:.2f} px per frame over {len(tops)} frames")
+            tops = page.evaluate(PAINT_DISARM_JS)
+            worst_above = worst_from_landing(tops, baseline)
+            check(worst_above <= 0.5, f"{label}: the page above moved the reply target {worst_above:.2f} px from where the jump put it (baseline {baseline:.1f})")
+            notes.append(f"step back above: target moved at most {worst_above:.2f} px from its landing over {len(tops)} painted samples")
 
             # A height settling above the target with no page mutation at all.
             rows_now = page.evaluate("() => document.querySelectorAll('#discord-log > li[data-id]').length")
             check(rows_now > 2, f"{label}: not enough rows above the target to grow one")
-            page.evaluate(GROW_ARM_JS, tid)
+            page.evaluate(PAINT_ARM_JS, tid)
+            # A frame first, so the probe's opening sample always stands: without
+            # one, whether the loads' accumulated drift is judged at all depends on
+            # whether a frame happened to fall between arming and growing.
+            frames(page, 2)
             page.evaluate(GROW_JS, tid)
             frames(page, 10)
-            grown = page.evaluate(GROW_DISARM_JS)
+            grown = page.evaluate(PAINT_DISARM_JS)
             present = [top for top in grown if top is not None]
             check(len(present) > 0, f"{label}: the grow probe sampled nothing")
             worst_grow = max((abs(top - baseline) for top in present), default=0.0)

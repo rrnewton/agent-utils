@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.2 — 2026-12-23
+
+A jump target no longer drifts a fraction at a time as messages load around it. Each load restored the row to the top it found, and the browser lands that write on a whole pixel, so the fractions added up while the stay-put hold, which knew where the jump had put the row, ignored anything under a whole pixel. It now holds the row within half a pixel of its landing.
+
 ## 0.13.1 — 2026-12-21
 
 A bot reply keeps the exact message it answered. The bridge already proved that parent and carried it in the sink record, but ingest never read it and provider reads cannot return another poster's metadata, so long threads lost the edge. The parent now enters the reply-pointer store when the record lands, and the existing arrow jumps to it through reconciliation and restarts.
