@@ -119,7 +119,9 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
                           # A queued orientation (owner 358) is the first
                           # pending item a start status can carry, and
                           # its queueing time is each root's own clock.
-                          else 0 if key == "oldest_pending_queued_at_millis" and isinstance(item, int)
+                          else 0 if key in ("oldest_pending_queued_at_millis",
+                                            "oldest_pending_age_seconds")
+                          and isinstance(item, int)
                           # A receipt's two clock readings are each
                           # root's own, so masking just those lets the
                           # whole document compare across editions
