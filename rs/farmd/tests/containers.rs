@@ -174,17 +174,52 @@ impl Farm {
         self.submit_milli(key, profile, timeout, 1000)
     }
     fn submit_milli(&self, key: &str, profile: &str, timeout: u64, milli: u64) -> String {
+        self.submit_milli_memory(key, profile, timeout, milli, 67_108_864)
+    }
+    fn submit_milli_memory(
+        &self,
+        key: &str,
+        profile: &str,
+        timeout: u64,
+        milli: u64,
+        memory: u64,
+    ) -> String {
         self.call(
             "submit",
             json!({"idempotency_key": key, "label": key, "class": "ci", "profile": profile,
                 "input": {"kind": "none"},
                 "resources": {"cpus": milli.div_ceil(1000), "cpu_millicores": milli,
-                    "memory_bytes": 67_108_864u64, "disk_bytes": 0, "exclusive": false},
+                    "memory_bytes": memory, "disk_bytes": 0, "exclusive": false},
                 "requirements": [], "timeout_secs": timeout, "max_attempts": 1, "outputs": ["out.txt"]}),
         )["job"]["id"]
             .as_str()
             .unwrap()
             .into()
+    }
+    /// What a job actually said, for an assertion that would
+    /// otherwise report only its state. The hosted nproc case
+    /// failed four runs running with a 93-byte log nobody printed,
+    /// so its error never reached anyone who could act on it.
+    fn job_evidence(&self, id: &str, s: &Value) -> String {
+        let log = farmd::request(
+            &self.addr,
+            &self.key,
+            Some(&self.tokens["me"]),
+            "get-log",
+            json!({"job_id": id, "offset": 0}),
+            &[],
+        )
+        .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_else(|e| format!("<log unreadable: {e}>"));
+        let out = if s["job"]["artifacts"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            self.out_text(id, s)
+        } else {
+            "<no out.txt>".into()
+        };
+        format!("log={log:?} out={out:?}")
     }
     fn out_text(&self, id: &str, s: &Value) -> String {
         let (_, bytes) = farmd::request(
@@ -298,10 +333,16 @@ int main(int argc, char **argv) {
             access("/etc/hosts", F_OK) == 0);
         fputs("nproc=", f); fflush(f);
         if (!fork()) { dup2(fileno(f), 1);
-            /* The bundled loader, since the host paths nproc was
-               linked against don't exist in the scratch image. */
-            execl("/guest-ld.so", "guest-ld.so", "--library-path", "/guest-lib",
-                  "/nproc", (char *)0); _exit(127); }
+            /* nproc itself, the way a build tool starts it. The
+               image carries the bundled loader at the interpreter
+               path its ELF names, and LD_LIBRARY_PATH points that
+               loader at the bundled libraries, so the kernel sees
+               /nproc as the program. Starting the loader by hand
+               instead left /proc/self/exe naming the loader, which
+               is no way to ask a multicall coreutils -- what the
+               hosted runner's nproc is -- to be nproc. */
+            setenv("LD_LIBRARY_PATH", "/guest-lib", 1);
+            execl("/nproc", "nproc", (char *)0); _exit(127); }
         int st = 0; wait(&st); fclose(f);
         return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 3;
     }
@@ -446,9 +487,9 @@ fn ldd_closure(ldd: &str) -> Vec<(String, PathBuf)> {
 }
 
 /// Where one closure entry lands in the image, or None for a host
-/// interpreter the bundled loader replaces (nproc's). Names decide
-/// the destination, never the host path, so the layout inside can't
-/// drift with the host's library directories.
+/// interpreter, which `interpreter_dest` places instead. Library
+/// names decide their destination, never the host path, so the
+/// layout inside can't drift with the host's library directories.
 fn bundle_dest(name: &str) -> Option<PathBuf> {
     if name == "/guest-ld.so" {
         Some(PathBuf::from("guest-ld.so"))
@@ -463,6 +504,28 @@ fn bundle_dest(name: &str) -> Option<PathBuf> {
     }
 }
 
+/// Where nproc's own interpreter has to stand for the kernel to
+/// start `/nproc` directly: the path its ELF names, which is the
+/// one absolute entry in its closure. This is the single host path the
+/// image recreates, and it has to, because the alternative is
+/// starting the loader by hand and leaving the program's own
+/// identity -- `/proc/self/exe`, and with it whatever a multicall
+/// binary makes of itself -- naming that loader. Anything that
+/// isn't a plain absolute path refuses here rather than writing
+/// outside the build context.
+fn interpreter_dest(name: &str) -> Option<PathBuf> {
+    if !name.starts_with('/') {
+        return None;
+    }
+    let rel = Path::new(name.strip_prefix('/').unwrap());
+    assert!(
+        rel.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_))),
+        "interpreter {name:?} isn't a plain absolute path"
+    );
+    Some(rel.to_path_buf())
+}
+
 /// Build a scratch image locally; None (with the reason printed) where
 /// Podman, a compiler, or rootless builds are unavailable. No pull.
 ///
@@ -473,8 +536,10 @@ fn bundle_dest(name: &str) -> Option<PathBuf> {
 /// broke — as the untested one on exactly those boxes. Naming
 /// `/guest-ld.so` as the interpreter and `/guest-lib` as the rpath
 /// means nothing at runtime consults a search path, a cache, or the
-/// host's layout, and the real host `nproc` runs through that same
-/// loader.
+/// host's layout. The real host `nproc` keeps its identity instead:
+/// the same loader also stands at the interpreter path its ELF
+/// names, so the kernel starts `/nproc` itself and only its
+/// libraries come from `/guest-lib`.
 fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
     let ctx = dir.join("ctx");
     std::fs::create_dir_all(ctx.join("guest-lib")).unwrap();
@@ -514,7 +579,17 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
             String::from_utf8_lossy(&ldd.stderr)
         );
         let mut bundled = 0;
+        let mut interpreter = None;
         for (name, src) in ldd_closure(&text) {
+            if bin == "nproc" {
+                if let Some(rel) = interpreter_dest(&name) {
+                    assert!(
+                        interpreter.replace(rel).is_none(),
+                        "nproc closure names two interpreters:\n{text}"
+                    );
+                    continue;
+                }
+            }
             let Some(rel) = bundle_dest(&name) else {
                 continue;
             };
@@ -540,6 +615,26 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
             assert!(
                 ctx.join("guest-ld.so").is_file() && bundled >= 2,
                 "guest closure bundled {bundled} files:\n{text}"
+            );
+        }
+        // The guest went first, so its loader is already in the
+        // context: nproc gets that same loader at its own
+        // interpreter path, never the host file the closure named,
+        // because the loader and the libc beside it are one matched
+        // pair. A closure with no interpreter at all refuses here,
+        // since a direct exec could only fail inside the container.
+        if bin == "nproc" {
+            let rel = interpreter
+                .unwrap_or_else(|| panic!("nproc closure names no interpreter:\n{text}"));
+            let dst = ctx.join(&rel);
+            if rel != Path::new("guest-ld.so") {
+                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                std::fs::copy(ctx.join("guest-ld.so"), &dst).unwrap();
+            }
+            assert!(
+                std::fs::metadata(&dst).unwrap().len() > 0,
+                "bundled interpreter {} is empty",
+                rel.display()
             );
         }
     }
@@ -583,11 +678,12 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
 }
 
 /// The bundle layout doesn't follow the host (#3112
-/// farmd-executor-idmap): a libc `ldd` found through an ambient
-/// library path, a multiarch directory, and nproc's own interpreter
-/// all land where the guest's interpreter and rpath already point,
+/// farmd-executor-idmap), one path excepted: a libc `ldd` found
+/// through an ambient library path and a multiarch directory both
+/// land where the guest's interpreter and rpath already point,
 /// which is the case that used to start a container with a loader
-/// and no findable libc.
+/// and no findable libc, while nproc's interpreter keeps the path
+/// its ELF names so the kernel can start it directly.
 #[test]
 fn guest_bundle_ignores_host_library_paths() {
     let guest = "\tlinux-vdso.so.1 (0x00007f0000000000)\n\
@@ -609,8 +705,10 @@ fn guest_bundle_ignores_host_library_paths() {
             ),
         ]
     );
-    // nproc keeps its host interpreter in ldd's output, and the
-    // bundle drops that line rather than recreating the host path.
+    // nproc keeps its host interpreter in ldd's output. Its
+    // libraries still land by name, while that one absolute entry
+    // names where the bundled loader has to stand for the kernel
+    // to start /nproc itself, in either spelling ldd uses.
     let nproc = "\tlinux-vdso.so.1 (0x00007f0000000000)\n\
         \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)\n\
         \t/lib64/ld-linux-x86-64.so.2 (0x00007f0000000000)\n";
@@ -621,6 +719,24 @@ fn guest_bundle_ignores_host_library_paths() {
             .collect::<Vec<_>>(),
         vec![PathBuf::from("guest-lib/libc.so.6")]
     );
+    for line in [
+        nproc,
+        "\tlibc.so.6 => /lib64/libc.so.6 (0x00007f0000000000)\n\
+         \t/nix/store/abc-glibc/lib/ld-linux-x86-64.so.2 => \
+         /nix/store/abc-glibc/lib64/ld-linux-x86-64.so.2 (0x00007f0000000000)\n",
+    ] {
+        let found: Vec<PathBuf> = ldd_closure(line)
+            .iter()
+            .filter_map(|(name, _)| interpreter_dest(name))
+            .collect();
+        assert_eq!(found.len(), 1, "{line}");
+        assert!(
+            found[0].ends_with("ld-linux-x86-64.so.2") && !found[0].is_absolute(),
+            "{found:?}"
+        );
+    }
+    assert_eq!(interpreter_dest("libc.so.6"), None);
+    assert!(std::panic::catch_unwind(|| interpreter_dest("/../escape.so")).is_err());
     assert!(std::panic::catch_unwind(|| { ldd_closure("\tlibc.so.6 => not found\n") }).is_err());
 }
 
@@ -776,9 +892,20 @@ fn podman_job_custody_and_negatives() {
             );
         }
         for (prof, milli, width) in cases {
-            let id = farm.submit_milli(&format!("{prof}{milli}"), prof, 60, milli);
+            // CPU is the subject, so memory isn't tightened around
+            // whatever the host's nproc happens to be: a standalone
+            // GNU binary here, a multicall Rust coreutils on the
+            // hosted runner, and 64 MiB was never a claim this case
+            // meant to make about either one.
+            let id =
+                farm.submit_milli_memory(&format!("{prof}{milli}"), prof, 60, milli, 256 << 20);
             let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
-            assert_eq!(s["job"]["state"], "succeeded", "{milli}: {s}");
+            assert_eq!(
+                s["job"]["state"],
+                "succeeded",
+                "{prof} {milli}: {s} {}",
+                farm.job_evidence(&id, &s)
+            );
             let text = farm.out_text(&id, &s);
             println!("MEASURED container {prof} {milli} millicores: {text:?}");
             let field = |k: &str| {
@@ -3440,7 +3567,12 @@ fn governed_podman_in_the_job_cgroup() {
         {
             let id = submit(&farm, prof, prof, milli, json!(["out.txt"]));
             let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
-            assert_eq!(s["job"]["state"], "succeeded", "{prof}: {s}");
+            assert_eq!(
+                s["job"]["state"],
+                "succeeded",
+                "{prof}: {s} {}",
+                farm.job_evidence(&id, &s)
+            );
             let text = farm.out_text(&id, &s);
             println!("MEASURED governed {prof} {milli}: {text:?}");
             for want in [
