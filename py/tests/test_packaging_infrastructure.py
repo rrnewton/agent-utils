@@ -1034,6 +1034,27 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
     assert degenerate_owner_test not in ordinary
     assert degenerate_owner_test not in mapped_root
 
+    # The release journal's two ownerless-validate boundaries resume
+    # through the journaled exclusion as mapped namespace root, so they
+    # don't reach real sudo (#2685), while the tampered bundle refuses
+    # before any exclusion and stays ordinary. The exact ordinary set
+    # above can't express that split, since it holds function names, so
+    # pin all three cases by equality: losing a boundary, or moving the
+    # whole family either way, shouldn't pass quietly.
+    release_resume = (
+        "wrkslots/tests/test_lifecycle.py::"
+        "test_release_frozen_incomplete_resumes_from_its_journal"
+    )
+    assert {
+        name for name in mapped if name.split("[", 1)[0] == release_resume
+    } == {
+        release_resume + "[after-ownerless-validate-journal]",
+        release_resume + "[after-ownerless-validate-remove]",
+    }
+    assert {
+        name for name in ordinary if name.split("[", 1)[0] == release_resume
+    } == {release_resume + "[tampered-bundle]"}
+
     makefile = re.sub(
         r"\s+",
         " ",
