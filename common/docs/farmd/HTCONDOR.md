@@ -318,11 +318,21 @@ publishing the old fact paths while a new cron reads `capacity/`, so a
 node vetoes until the launcher restarts. Shared trees take `:z`, though a host with SELinux disabled can't settle relabelling, the unlabeled binary included. farmd's pin replaces `CONTAINERS_CONF_OVERRIDE` rather than merging
 with it, so engine settings a host supplies only through an ambient
 override don't survive, and ambient `podman ps` may not see farmd's
-containers at all. A by-hand listing, exec, or stop must replicate the
-unit's environment while keeping `CONTAINERS_STORAGE_CONF`; a systemd
-service ordinarily inherits neither shell variable, so the pinned image
-has to be pulled into the store the service sees. The host launcher accepts
-a scratch directory under its execute root and nothing else, checks the
+containers at all. A by-hand listing, exec, or stop has to run in the
+service's context, and it mustn't borrow the shell's
+`CONTAINERS_STORAGE_CONF` to get there. A sandboxed agent shell carries a
+per-session store config while a systemd service ordinarily inherits
+neither shell variable, so the two resolve different stores, and a settled
+`storage.conf` can name a `graphroot` on a dedicated mount outside the
+home directory rather than at any conventional rootless path. A symlinked
+containers config directory doesn't change that reading, since the symlink
+only carries the file while its `graphroot` names the store. A shell
+listing isn't evidence about the service in either direction, and
+unsetting the variables doesn't by itself recreate the manager's
+environment. Check from a transient user unit that carries the service's
+own environment, pull the pinned image into the store that check names,
+and never copy a session's storage config into a unit. The host launcher
+accepts a scratch directory under its execute root and nothing else, checks the
 peer's uid, and bounds what actually runs on the box: one attempt per
 scratch, the worker's slots in flight, and aggregate declared CPU, memory,
 and disk inside the worker's totals. HTCondor's bookkeeping isn't a host
