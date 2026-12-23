@@ -1258,6 +1258,7 @@ const shellNavigation = createPageNavigation({
   linkedMark: () => linkedMark.linked(),
   putOutLinkedMark: () => { linkedMark.clear(); },
   landOnTarget: (row, id, place) => landOnTarget(row, id, place),
+  noteReaderJump: (area) => scrollKeeping.noteReaderJump(area),
   // `#2261 vibe-talk-summary-link-back-race`: Back ends the landing it undoes (flash and
   // per-frame re-assert) and the jump's hold on the row it leaves.
   leaveLanding: () => {
@@ -1390,9 +1391,22 @@ const jumpAnchor = createJumpAnchor({
 // `#2617 vibe-talk-jump-target-stays-put`: the one target landing every jump goes through
 // (view/channel `createTargetLanding`): it opens the row whole, places it, and only there is
 // the jump anchor's stay-put hold armed.
+/**
+ * `#2373`: stamp a jump landing on `row` as the reader's input on the list it stands in.
+ * The two columns are two lists (`#2506`), and a row in neither — one a redraw has just
+ * taken away — counts against the list being worked on.
+ *
+ * @param {HTMLElement} row
+ */
+const noteReaderJumpIn = (row) => {
+  const area = [leftEl("scroll-area"), leftEl("side-scroll")]
+    .find((one) => one && typeof one.contains === "function" && one.contains(row));
+  scrollKeeping.noteReaderJump(area || el("scroll-area"));
+};
 const targetLanding = createTargetLanding({
   expand: (row) => expandLandedRow(/** @type {HTMLElement} */ (row)),
   note: (row, id) => jumpAnchor.note(/** @type {HTMLElement} */ (row), id),
+  noteReaderJump: (row) => noteReaderJumpIn(/** @type {HTMLElement} */ (row)),
 });
 const landOnTarget = (row, id, place) => targetLanding.landOnTarget(/** @type {HTMLElement} */ (row), id, place);
 
@@ -2582,6 +2596,7 @@ const replyArrowsOwner = createReplyArrows({
   readHiding: () => readModes.hiding(),
   layoutColumns: () => layoutShown.columns(),
   columnSteps: () => columnSteps(),
+  noteReaderJump: () => scrollKeeping.noteReaderJump(el("scroll-area")),
   activeArrows: () => columnWork.active().arrows,
   replyJumpTicket: () => createStreamGeneration(),
 });
@@ -3242,6 +3257,7 @@ const collapsedLines = createCollapsedLines({
  */
 const readingJump = createReadingJump({
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),
+  noteReaderJump: (row) => noteReaderJumpIn(/** @type {HTMLElement} */ (row)),
   followTall: (row) => !!pageReadAloud && pageReadAloud.jumpToReadingTall(row),
   chip: () => leftEl("jump-reading"),
   rows: () => {
@@ -3262,6 +3278,7 @@ const folding = createFolding({
   inOtherColumn,
   eachColumn,
   readerActed,
+  noteReaderJump: (area) => scrollKeeping.noteReaderJump(area),
   beginUserChange: () => scrollKeeping.beginUserChange(),
   preservingScroll,
   nudge: (area, delta) => scrollKeeping.nudge(area, delta),
@@ -4173,6 +4190,7 @@ const keyboard = createKeyboardComposition({
   closeOverscroll: () => closeOverscroll(),
   openOverscroll: (area) => openOverscroll(area),
   scrollToNewest: () => scrollToNewest(),
+  noteReaderJump: (area) => scrollKeeping.noteReaderJump(area),
   isTextField: (node) => isTextField(node),
   scrollsItself: (node) => scrollsItself(node),
   keepsOwnKeys: (node) => keepsOwnKeys(node),
@@ -5298,9 +5316,12 @@ const openingViewOwner = createOpeningView({
   freshAt: () => loadState().freshAt,
   configApplied: () => serverFacts.configApplied(),
   inputStamp: () => scrollKeeping.inputStamp(),
-  userMovedSince: (mark) => scrollKeeping.userMovedSince(/** @type {any} */ (mark)),
+  // `#2373`, `#2506`: the place's own list — the cards for a Threads place, the channel
+  // otherwise — so scrolling the other column's thread during a slow answer forfeits nothing.
+  userMovedSince: (mark, cards) => scrollKeeping.userMovedSinceIn(
+    leftEl(cards ? "side-scroll" : "scroll-area"), /** @type {any} */ (mark)),
 });
-const { windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView, openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reapplySavedPlaceAfterConfig, reopenSavedView, payReopenRead, oweChannelRead, landOnChannel } = openingViewOwner;
+const { windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView, openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reapplySavedPlaceAfterConfig, forgetSavedPlaceOwedAfterConfig, reopenSavedView, payReopenRead, oweChannelRead, landOnChannel } = openingViewOwner;
 
 /**
  * The read a reopen owes the channel it put on screen: one owner in web/src/core/sync/reopen.ts (`#624
@@ -9492,6 +9513,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   threading: () => providerFacts.threading(),
   reconcileChannelSnapshot: (drawn) => reconcileChannelSnapshot(drawn),
   reapplySavedPlaceAfterConfig: () => reapplySavedPlaceAfterConfig(),
+  forgetSavedPlaceOwedAfterConfig: () => forgetSavedPlaceOwedAfterConfig(),
   clearError: () => clearError(),
   reopenSavedView: () => {
     reopenSavedView();

@@ -18,9 +18,13 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.13.3 — 2026-12-22
+
+Tapping Newest while a reload's server answer is still coming now keeps you on the newest line. The chips and jump buttons beside or inside the list weren't counted as you moving it, so the answer could put your saved place back over the jump; a failed answer also left that place owed, and a later poll could restore it over a deep link. Deliberate jumps now count where they happen, and a failed answer spends the debt (#2373).
+
 ## 0.13.2 — 2026-12-22
 
-A reload lands on the message you were reading even when the server's answer raises a banner above the list. That banner used to hold the row at the height it found, which left your saved place exactly one banner too high; the page now puts the place back once the answer is in, unless you scrolled or moved to another view while it was coming (#2373).
+A reload lands on the message you were reading even when the server's answer raises a banner above the list. That banner used to hold the row at the height it found, which left your saved place exactly one banner too high; the page now puts the place back once the answer is in, unless you moved the list yourself while it was coming (#2373).
 
 ## 0.13.1 — 2026-12-21
 

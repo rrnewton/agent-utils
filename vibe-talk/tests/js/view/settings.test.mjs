@@ -709,7 +709,7 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
       setChannelFreshness: (s) => log.push(`fresh:${s}`), payReopenRead: () => { log.push("reopen-read"); return true; }, schedulePoll: () => log.push("poll"),
       channelContextKey: () => "k", threading: () => false,
       reconcileChannelSnapshot: () => log.push("reconcile"), clearError: () => {},
-      reopenSavedView: () => log.push("reopen"), reapplySavedPlaceAfterConfig: () => log.push("reapply-place"), setState: (s) => log.push(`set:${s}`),
+      reopenSavedView: () => log.push("reopen"), reapplySavedPlaceAfterConfig: () => log.push("reapply-place"), forgetSavedPlaceOwedAfterConfig: () => log.push("forget-place"), setState: (s) => log.push(`set:${s}`),
       voiceTranscript: () => ({ loadStoredConversation: () => log.push("stored") }),
       startSettingsSync: () => log.push("sync"), settleUnconfirmedSends: () => log.push("settle"),
       credentialStore: () => ({ keep() {}, forget() {} }), stopOutgoingSends: () => {},
@@ -727,6 +727,20 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
   assert.equal(await down.sign.signIn(), true);
   assert.ok(down.log.includes("screen:main") && down.log.includes("reopen-read"), "a network failure bounced to sign-in");
   assert.ok(!down.log.includes("reapply-place"), "a place was reapplied against an answer that never came");
+  assert.ok(refused.log.includes("forget-place"), "a refusal left a saved-place debt standing");
+  // `#2373`: the debt goes before the reopen's read, because that read is
+  // what lets a deep link land; a poll's later answer then reapplies
+  // nothing (the opening view's own case), however it is asked.
+  let answers = 0;
+  const polled = make(() => (answers += 1) === 1
+    ? Promise.reject(Object.assign(new Error("down"), { network: true }))
+    : Promise.resolve({}));
+  assert.equal(await polled.sign.signIn(), true);
+  assert.deepStrictEqual(polled.log.filter((line) => ["forget-place", "reopen-read"].includes(line)),
+    ["forget-place", "reopen-read"], "the failed answer paid the reopen's read with the debt still standing");
+  assert.equal(await polled.sign.signIn(), true);
+  assert.equal(polled.log.filter((line) => line === "forget-place").length, 1,
+    "the poll's answer spent a debt twice");
   // `#2373`: the answer's banners land first, then the saved place against the
   // list they left, and only then the reopen and its read.
   const ok = make(() => Promise.resolve({}));

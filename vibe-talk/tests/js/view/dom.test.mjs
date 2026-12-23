@@ -876,6 +876,7 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
   const button = { space: true };
   let side = false;
   let main = true;
+  const jumps = [];
   const keys = createScrollKeys({
     scrollArea: () => (side ? "side" : area),
     sideScroll: () => "side",
@@ -885,6 +886,7 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
     closeOverscroll: () => log.push("room closed"),
     openOverscroll: () => log.push("room opened"),
     scrollToNewest: () => log.push("newest"),
+    noteReaderJump: (jumped) => jumps.push(jumped === area ? "area" : jumped),
     visibleScroller: () => area,
     isTextField: (node) => Boolean(node && node.field),
     scrollsItself: (node) => Boolean(node && node.tall),
@@ -927,6 +929,11 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
   main = false;
   assert.deepStrictEqual(route(key("PageDown"), inList), ["room opened", 1000, false], "off the main screen a page key looked for a list's pane");
   main = true;
+  // `#2373`: every key that moved the list itself stamped the reader's
+  // jump on it; a key handed to a field, the browser or a button didn't.
+  assert.deepStrictEqual(jumps, ["area", "area", "area", "area"],
+    "a page key, Home or End moved the list without stamping the reader's jump, or an unrouted key stamped one");
+  jumps.length = 0;
   log.length = 0;
   assert.equal(keys.jumpList(field, true), true);
   assert.deepStrictEqual(log, ["walk ended", "newest"], "Ctrl+End on the main list was not the Newest chip");
@@ -942,6 +949,8 @@ test("`#624 voice-page-modularity`: a scroll key no binding took goes to the lis
   assert.equal(keys.listEdge(inList, false), true);
   assert.deepStrictEqual([log, area.scrollTop], [["select first false"], 0]);
   assert.equal(keys.listEdge({ nowhere: true }, true), false, "Home and End outside a list were taken");
+  assert.deepStrictEqual(jumps, ["area", "side", "area", "area"],
+    "the Newest chip or a list edge moved a list without stamping the reader's jump on that list");
 });
 
 test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape keys act by the screen that is up, and Escape takes the first that applies", () => {

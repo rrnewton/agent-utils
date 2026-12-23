@@ -35,6 +35,8 @@ export interface SignInDependencies {
   reopenSavedView(): void;
   /** Put a pre-config reopen's saved place back against the list this answer left (`#2373`). */
   reapplySavedPlaceAfterConfig(): void;
+  /** Spend that debt unapplied where this answer didn't come (`#2373`): the read below can let a deep link land, and a poll's later answer must not put the saved place back over it. */
+  forgetSavedPlaceOwedAfterConfig(): void;
   setState(state: string): void;
   voiceTranscript(): { loadStoredConversation(): void };
   startSettingsSync(): void;
@@ -93,6 +95,8 @@ export function createSignIn(deps: SignInDependencies): SignIn {
     try {
       config = await deps.config();
     } catch (error) {
+      // Before anything this failure sets going, the reopen's read included.
+      deps.forgetSavedPlaceOwedAfterConfig();
       const failure = error as { refused?: boolean; status?: number; message: string; network?: boolean };
       if (failure.refused) {
         // Whatever this credential read before, it can no longer read it.

@@ -424,6 +424,8 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
    * arms its stay-put hold. Optional where a host does not wire it; the placement alone then.
    */
   landOnTarget?(row: HTMLElement, id: string, place: (row: HTMLElement) => void): boolean;
+  /** Stamp a landing no target landing makes — a link's card, Back's spot — as the reader's input on `area` (`#2373`). Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
   /**
    * Back undid the jump that made the landing in the column being worked on
    * (`#2261 vibe-talk-summary-link-back-race`): end that landing — its flash and
@@ -1168,6 +1170,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         return true;
       }
       const area = deps.leftEl("side-scroll");
+      if (deps.noteReaderJump) deps.noteReaderJump(area);
       deps.finishPackSlide();
       deps.toPosition(area, deps.headOfList(area, card));
       deps.renderScrollTools();
@@ -2100,7 +2103,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     restoreMark(spot);
     const put = (): boolean => deps.inColumn(column, () => putBackOnSpot(spot));
     if (spot.pinned || !spot.anchor) {
-      if (spot.pinned) deps.inColumn(column, deps.scrollToNewest);
+      if (spot.pinned) deps.inColumn(column, () => {
+        if (deps.noteReaderJump) deps.noteReaderJump(el("scroll-area"));
+        deps.scrollToNewest();
+      });
       deps.setStatus("Back where you were.");
       return;
     }
@@ -2115,6 +2121,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     const row = [...deps.visibleList().children].find((candidate) =>
       candidate.getAttribute("data-context-id") === spot.anchor || deps.idsOf(candidate as HTMLElement).includes(String(spot.anchor)));
     if (!row) return false;
+    if (deps.noteReaderJump) deps.noteReaderJump(el("scroll-area"));
     deps.restoreScroll({ pinned: false, anchor: row as HTMLElement, top: deps.listPlaceTop(el("scroll-area")) + spot.offset });
     deps.setStatus("Back where you were.");
     return true;

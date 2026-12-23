@@ -149,6 +149,8 @@ export interface KeyboardCompositionDependencies<
   closeOverscroll(): void;
   openOverscroll(area: HTMLElement): void;
   scrollToNewest(): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`). Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
   isTextField(node: HTMLElement): boolean;
   scrollsItself(node: HTMLElement): boolean;
   keepsOwnKeys(node: HTMLElement): boolean;
@@ -538,6 +540,7 @@ export function createKeyboardComposition<
     closeOverscroll: () => deps.closeOverscroll(),
     openOverscroll: (area) => deps.openOverscroll(area),
     scrollToNewest: () => deps.scrollToNewest(),
+    noteReaderJump: deps.noteReaderJump ? (area) => deps.noteReaderJump!(area) : undefined,
     visibleScroller: (node) => visibleScroller(node),
     isTextField: (node) => deps.isTextField(node),
     scrollsItself: (node) => deps.scrollsItself(node),

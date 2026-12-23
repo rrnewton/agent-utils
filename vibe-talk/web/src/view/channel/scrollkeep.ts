@@ -287,6 +287,17 @@ export interface ScrollKeeping {
   userMovedSinceIn(area: Element | null, mark: { readonly inputAt?: number }): boolean;
   /** The reader-input stamp alone, cheaply (`#1894`): a `{ inputAt }` mark for `userMovedSince` without a capture's layout reads. */
   inputStamp(): number;
+  /**
+   * A deliberate jump took the reader somewhere in `area` (`#2373`): stamp it as their input on
+   * that list, where it happens. The hand watch can't see these jumps — the Newest and unread
+   * chips stand beside the list rather than in it, a reply arrow or a search hit is a button in
+   * a row rather than the scrollbar, and the scroll their landing writes reads, rightly, as the
+   * page's own (`#2545`). Without the stamp a place owed from before the jump (a reload's saved
+   * place, a filter's anchor) still believes the reader hasn't moved, and puts its place back
+   * over the one they just chose. A filter's or a search's own placement is not a jump and
+   * doesn't stamp: the anchor it took before moving the reader is what closing it restores by.
+   */
+  noteReaderJump(area: Element): void;
   /** Put the reader back where `captureScroll` found them. */
   restoreScroll(mark: ScrollMark): void;
   /** A turn arrived: follow it only if the reader had not scrolled away. */
@@ -817,6 +828,16 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
         clearFootRoom();
       }
     }, { passive: true });
+  }
+
+  /** A deliberate jump in `area`, stamped as the reader's input on that list (`#2373`, above). */
+  function noteReaderJump(area: Element): void {
+    // Past every stamp standing, a jump in the same millisecond as the mark it has to beat
+    // included: `userMovedSince` asks for strictly later, and a tap can land that fast.
+    const at = Math.max(Date.now(), Number.isFinite(userInputAt) ? userInputAt + 1 : 0);
+    userInputAt = at;
+    readerInputAt = at;
+    if (area) listInputAt.set(area, at);
   }
 
   /** Whether the reader has given input since `mark` was taken. */
@@ -1601,6 +1622,6 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     return onScreen;
   }
 
-  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, userMovedSinceIn, inputStamp: () => userInputAt, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
+  return { visibleList, shownChannelList, scrollAnchor, preservingScroll, preservingScrollAt, preservingCollapse, preservingShrink, preservingShrinkAsync, shrinkSettling: () => shrinkActive, shrinkActSettled: () => shrinkActDoneGen === shrinkGen, holdingRows, toFoot, nudge, toPosition, wheelBy, glideTo, intoView, holdingReader, captureScroll, restoreScroll, followIfPinned, rowsOnScreen, userMovedSince, userMovedSinceIn, inputStamp: () => userInputAt, noteReaderJump, userChangeActive, beginUserChange: openUserHold, footRoom, holdsRoom, holdRowAt, clearTapRooms, headRoom,
     heldComposerTop: composerBefore, keepComposer: (area: HTMLElement, beforeTop: number) => keepComposerInView(area, beforeTop) };
 }

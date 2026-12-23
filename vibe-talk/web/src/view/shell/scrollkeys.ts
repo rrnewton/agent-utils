@@ -47,6 +47,8 @@ export interface ScrollKeysDependencies<Pane extends ScrolledPane<HTMLElement>> 
   openOverscroll(area: HTMLElement): void;
   /** The main list to its newest line, as the Newest chip takes it. */
   scrollToNewest(): void;
+  /** Stamp a deliberate jump as the reader's input on `area` (`#2373`): no hand listener sees a chip beside the list, or a key the list never held the focus for. Optional for doubles. */
+  noteReaderJump?(area: HTMLElement): void;
   /** The list on screen that `node` would scroll, or null. */
   visibleScroller(node: HTMLElement): HTMLElement | null;
   /** Whether `node` is a field that types. */
@@ -111,10 +113,15 @@ export interface ScrollKeys {
 export function createScrollKeys<Pane extends ScrolledPane<HTMLElement>>(deps: ScrollKeysDependencies<Pane>): ScrollKeys {
   function toNewest(area: HTMLElement): void {
     if (area === deps.scrollArea()) jumpToNewest();
-    else deps.toFoot(area);
+    else {
+      if (deps.noteReaderJump) deps.noteReaderJump(area);
+      deps.toFoot(area);
+    }
   }
 
   function jumpToNewest(): void {
+    // `#2373`: the reader's own jump, stamped before anything it ends can place them again.
+    if (deps.noteReaderJump) deps.noteReaderJump(deps.scrollArea());
     deps.endFilterWalk();
     // `#338 column-overscroll`. Onto the foot, out of any room past it: where the list opens.
     if (deps.scrollArea() === deps.sideScroll()) deps.closeOverscroll();
@@ -123,8 +130,12 @@ export function createScrollKeys<Pane extends ScrolledPane<HTMLElement>>(deps: S
 
   /** Move `area` for a page key, or Home or End, that the browser would have spent on something else. */
   function scrollForKey(area: HTMLElement, key: string): void {
+    if (key === "End") {
+      toNewest(area);
+      return;
+    }
+    if (deps.noteReaderJump) deps.noteReaderJump(area);
     if (key === "Home") deps.toPosition(area, 0);
-    else if (key === "End") toNewest(area);
     else deps.nudge(area, (key === "PageUp" ? -1 : 1) * pageStep(area));
   }
 
@@ -183,7 +194,10 @@ export function createScrollKeys<Pane extends ScrolledPane<HTMLElement>>(deps: S
       const area = deps.visibleScroller(target);
       if (!area) return false;
       if (newest) toNewest(area);
-      else deps.toPosition(area, 0);
+      else {
+        if (deps.noteReaderJump) deps.noteReaderJump(area);
+        deps.toPosition(area, 0);
+      }
       return true;
     },
     listEdge(target, newest) {
@@ -191,7 +205,10 @@ export function createScrollKeys<Pane extends ScrolledPane<HTMLElement>>(deps: S
       const rows = pane ? deps.paneRows(pane) : [];
       if (!pane || rows.length === 0) return false;
       if (newest) toNewest(pane.scroller());
-      else deps.toPosition(pane.scroller(), 0);
+      else {
+        if (deps.noteReaderJump) deps.noteReaderJump(pane.scroller());
+        deps.toPosition(pane.scroller(), 0);
+      }
       deps.selectRow(pane, rows[newest ? rows.length - 1 : 0] as HTMLElement, false);
       return true;
     },

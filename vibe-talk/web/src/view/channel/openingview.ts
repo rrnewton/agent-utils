@@ -60,8 +60,8 @@ export interface OpeningViewDependencies {
   configApplied?(): boolean;
   /** The scroll owner's reader-input stamp, cheaply (`#1894`, `#2373`). */
   inputStamp?(): number;
-  /** Whether the reader gave scroll input since `mark` (`#1880`, `#2373`). */
-  userMovedSince?(mark: { inputAt: number }): boolean;
+  /** Whether the reader moved the place's own list since `mark` — a hand on it, or a deliberate jump in it (`#1880`, `#2506`, `#2373`); `cards` names the thread list's scroller, where a Threads place stands, rather than the channel's. */
+  userMovedSince?(mark: { inputAt: number }, cards: boolean): boolean;
   sideColumnUp(): boolean;
   /** The open transcript day's place, where the Transcripts view is up (`#2153`). */
   transcriptPlace?(): { channel: string; thread: string; anchor: string | null; atNewest: boolean; offset: number } | null;
@@ -101,6 +101,8 @@ export interface OpeningView {
   returnToSavedPlace(): void;
   /** Put a pre-config reopen's saved place back against the list client-config left, once (`#2373`). */
   reapplySavedPlaceAfterConfig(): void;
+  /** Spend that debt unapplied: client-config didn't answer, so no later answer may chase the reader (`#2373`). */
+  forgetSavedPlaceOwedAfterConfig(): void;
   reopenSavedView(): void;
   payReopenRead(): boolean;
   oweChannelRead(): void;
@@ -393,8 +395,12 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
     keepWindowItem(deps.uiStateKey, encoded);
   }
 
-  // `#2373 reload-place-hot-load-drift`: a saved place this reopen put back
-  // before `/client-config` answered, and what the reader had done as it did.
+  // `#2373 reload-place-hot-load-drift`: a reopen's saved place, owed one
+  // application after `/client-config`, and what the reader had done as the
+  // reopen ran. The first application needn't have landed — its row may not
+  // have been drawn, or its view may not have matched — because the answer's
+  // reconcile can draw what the shell hadn't, and the place is the reader's
+  // either way until they take the list over.
   // Client-config can raise a banner in flow above the list (the summaries
   // warning on a server with no model, say), and the banner's own hold keeps
   // the row it finds at its absolute height in the window. That hold is right
@@ -403,7 +409,7 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
   // one banner too high and nothing later corrects it. The place is therefore
   // owed one more application once the answer is in, unless the reader has
   // taken the list over meanwhile.
-  let savedPlaceOwedAfterConfig: { inputAt: number; moves: number } | null = null;
+  let savedPlaceOwedAfterConfig: { inputAt: number; moves: number; cards: boolean } | null = null;
 
   /**
    * Put the reader back on the message the record says they were reading, at the same height in the
@@ -439,14 +445,19 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
     savedPlaceOwedAfterConfig = {
       inputAt: deps.inputStamp(),
       moves: links.readerMoves ? links.readerMoves() : 0,
+      cards: place.view === deps.viewKey("threads"),
     };
   }
 
   /**
    * Client-config is in, banners and all: put the reopen's saved place back
    * against the list top it left (`#2373`). Once only, whatever happens here,
-   * and never over a reader who scrolled or chose another view or channel
-   * while the answer was out — that place is theirs now. A place whose view
+   * and never over a reader who took that list over while the answer was
+   * out — a hand on it, a deliberate jump in it (the Newest chip, a reply
+   * arrow, a search hit: each stamps the reader's input where it happens,
+   * since no hand listener sees a button), or another view or channel
+   * chosen. That place is theirs now; input on the other column's list
+   * isn't, so it forfeits nothing (`#2506`). A place whose view
    * the answer changed, or whose row it didn't draw, simply doesn't apply,
    * as at the reopen. Before the reopen's own read, so the read merges
    * around the corrected place, and before a deep link's landing, so a link
@@ -458,11 +469,25 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
     if (!owed || !deps.userMovedSince) return;
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return;
     const links = deps.deepLinks();
-    if (deps.userMovedSince(owed)) return;
+    if (deps.userMovedSince(owed, owed.cards)) return;
     if (links.readerMoves && links.readerMoves() !== owed.moves) return;
     if (!returnToSavedPlace()) return;
     holdChannelPlace();
     saveUiState();
+  }
+
+  /**
+   * Client-config didn't answer, so the debt is spent unapplied (`#2373`).
+   * The guards above describe the moment of the first answer and no longer:
+   * the failure branch pays the reopen's read, that read lets a deep link
+   * land (a link's arrival is deliberately no reader move), and a poll a
+   * minute later would otherwise put the saved place back over the link, or
+   * over wherever the reader had since settled in the same view. Leaving
+   * the banner's drift in the offline-then-poll case is no regression on
+   * the page before this debt; yanking the reader would be.
+   */
+  function forgetSavedPlaceOwedAfterConfig(): void {
+    savedPlaceOwedAfterConfig = null;
   }
 
   /**
@@ -558,6 +583,6 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
   return {
     reopenSavedView, payReopenRead, oweChannelRead, landOnChannel,
     windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView,
-    openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reapplySavedPlaceAfterConfig,
+    openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reapplySavedPlaceAfterConfig, forgetSavedPlaceOwedAfterConfig,
   };
 }

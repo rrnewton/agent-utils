@@ -9,6 +9,10 @@ so Main is the whole channel) the test seeds a tall channel through the
 real reply route, reads mid-channel, filters by a search, scrolls, and
 reloads: the view stays Main on the same channel and the top-visible
 message (the session scroll anchor, never in the URL) is where it was.
+A second reload holds client-config at the fetch edge while the reader
+taps Newest, then releases it: the answer's banner and the reopen's
+read must leave the reader on the newest line they chose, never put
+the saved place back over them (`#2373`).
 No wall-clock waits: every step waits on a selector or a page condition.
 """
 
@@ -48,6 +52,46 @@ TOP_VISIBLE = """() => {
     }
   }
   return null;
+}"""
+
+# Hold client-config before it reaches the wire, and release it from the
+# Newest tap itself: the document hears the tap after the chip's own
+# handler, so the jump has landed (and is recorded) before the answer is
+# let through, with no test-side dwell racing the read's own timeout.
+HOLD_CONFIG = """(() => {
+  if (window.__heldConfig) return;
+  const held = {asked: 0, released: false, answered: false, aborted: false, landing: null};
+  window.__heldConfig = held;
+  let open;
+  const gate = new Promise((resolve) => { open = resolve; });
+  const send = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = String((input && input.url) || input);
+    if (!url.includes('/api/v1/client-config')) return send(input, init);
+    held.asked += 1;
+    const signal = init && init.signal;
+    if (signal) signal.addEventListener('abort', () => { held.aborted = true; });
+    await gate;
+    const response = await send(input, init);
+    held.answered = true;
+    return response;
+  };
+  document.addEventListener('click', (event) => {
+    if (!event.target || !event.target.closest || !event.target.closest('#jump-newest')) return;
+    const area = document.getElementById('scroll-area');
+    held.landing = {gap: area.scrollHeight - area.clientHeight - area.scrollTop,
+                    asked: held.asked, aborted: held.aborted};
+    held.released = true;
+    open();
+  });
+})();"""
+
+FOOT_STATE = """() => {
+  const area = document.getElementById('scroll-area');
+  return {gap: area.scrollHeight - area.clientHeight - area.scrollTop,
+          chipHidden: document.getElementById('jump-newest').hidden,
+          bannerHidden: document.getElementById('summarizer-health-banner').hidden,
+          held: window.__heldConfig || null};
 }"""
 
 
@@ -150,6 +194,72 @@ def walk(page: Page, base: str, label: str) -> None:
           f"{label}: the anchor moved: {before} -> top {after_top}")
     check("scroll" not in after["url"],
           f"{label}: the scroll place leaked into the URL: {after['url']}")
+    newest_during_slow_config(page, label)
+
+
+def newest_during_slow_config(page: Page, label: str) -> None:
+    """`#2373`: Newest tapped while client-config is out keeps the newest line.
+
+    The saved shell reopens in scrollback and owes its place one more
+    application against the list the answer leaves. The chip is a sibling
+    of the list, so no hand listener sees the tap; without the jump
+    stamping the reader's input itself, the answer puts the saved place
+    back over the reader who just chose the newest line.
+    """
+    # Mid-channel again, with the session record holding that place.
+    page.evaluate("""() => {
+      const area = document.getElementById('scroll-area');
+      area.dispatchEvent(new WheelEvent('wheel', {deltaY: 0, bubbles: true}));
+      area.scrollTop = Math.round((area.scrollHeight - area.clientHeight) * 0.5);
+      area.dispatchEvent(new Event('scroll'));
+    }""")
+    # The page's own anchor needn't be this walk's top-visible row (the
+    # floating bar decides one and the list's top the other), so the
+    # record itself is what's waited on and read back.
+    page.wait_for_function(
+        """() => {
+          const area = document.getElementById('scroll-area');
+          area.dispatchEvent(new Event('scroll'));
+          try {
+            const record = JSON.parse(sessionStorage.getItem('vibe-talk.voice.ui-state') || 'null');
+            return area.scrollHeight - area.clientHeight - area.scrollTop > 200
+              && record && record.place && record.place.atNewest === false
+              && record.place.anchor;
+          } catch (e) { return false; }
+        }""", timeout=browser_waits.HANG_BACKSTOP_MS)
+    saved = page.evaluate(
+        "() => JSON.parse(sessionStorage.getItem('vibe-talk.voice.ui-state')).place.anchor")
+    page.add_init_script(browser_waits.CHANNEL_READS_JS)
+    page.add_init_script(HOLD_CONFIG)
+    page.reload(wait_until="load")
+    # The saved shell is up in scrollback, chip and all, and client-config
+    # is still held: that window is the case, so it is waited on whole.
+    page.wait_for_function(
+        "() => window.__heldConfig && window.__heldConfig.asked > 0"
+        " && !window.__heldConfig.released"
+        " && !document.getElementById('pane-discord').hidden"
+        " && document.getElementById('discord-log').children.length >= 10"
+        " && !document.getElementById('jump-newest').hidden",
+        timeout=browser_waits.HANG_BACKSTOP_MS)
+    scrollback = page.evaluate(FOOT_STATE)
+    check(scrollback["gap"] > 200,
+          f"{label}: the held reload didn't reopen in scrollback: {scrollback}")
+    browser_waits.click_when_clear(page, "#jump-newest")
+    # The answer lands (its banner stands above the list) and the reopen's
+    # read settles; only then is where the reader rests judged.
+    page.wait_for_function(
+        "() => window.__heldConfig.answered"
+        " && !document.getElementById('summarizer-health-banner').hidden",
+        timeout=browser_waits.HANG_BACKSTOP_MS)
+    browser_waits.wait_channel_reads_settled(page, "the reopen's read after the held answer")
+    state = page.evaluate(FOOT_STATE)
+    landing = state["held"]["landing"]
+    check(landing and landing["asked"] > 0 and not landing["aborted"]
+          and not state["held"]["aborted"],
+          f"{label}: client-config wasn't still held, unaborted, at the tap: {state}")
+    check(state["gap"] <= max(landing["gap"], 2) + 8 and state["chipHidden"],
+          f"{label}: the slow answer yanked the reader off the newest line"
+          f" back toward {saved}: {scrollback} -> {state}")
 
 
 def main() -> int:
@@ -192,7 +302,8 @@ def main() -> int:
                 browser.close()
         finally:
             server.terminate()
-    print("reload place check: view, channel and scroll anchor survive a reload")
+    print("reload place check: view, channel and scroll anchor survive a reload, "
+          "and Newest tapped during a slow answer keeps the newest line")
     return 0
 
 

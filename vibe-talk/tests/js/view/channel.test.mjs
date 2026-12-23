@@ -4756,7 +4756,7 @@ test("`#2373 reload-place-hot-load-drift`: client-config's banner cannot keep a 
   const reopen = (between) => {
     const restores = [];
     const store = new Map();
-    const state = { settled: false, held: null, listTop: 0, inputAt: 10, moves: 0, config: false };
+    const state = { settled: false, held: null, listTop: 0, inputAt: 10, cardsAt: 10, moves: 0, config: false };
     const row = { getAttribute: () => null };
     const canon = { channel: "c1", scope: null, messages: [], dismissals: [], dismissed: new Set(),
       views: new Map(), threads: [], hasThreads: false,
@@ -4795,10 +4795,10 @@ test("`#2373 reload-place-hot-load-drift`: client-config's banner cannot keep a 
       replayStarted: () => 7, readEnteredChannel: () => {}, freshAt: () => 5,
       configApplied: () => state.config,
       inputStamp: () => state.inputAt,
-      userMovedSince: (mark) => state.inputAt > mark.inputAt,
+      userMovedSince: (mark, cards) => (cards ? state.cardsAt : state.inputAt) > mark.inputAt,
     });
     owner.reopenSavedView();
-    between(state);
+    between(state, owner);
     state.listTop = 72;
     state.config = true;
     owner.reapplySavedPlaceAfterConfig();
@@ -4811,6 +4811,13 @@ test("`#2373 reload-place-hot-load-drift`: client-config's banner cannot keep a 
     "a reader who scrolled while client-config was out got yanked back to the saved place");
   assert.deepStrictEqual(reopen((state) => { state.moves = 1; }), [104],
     "a reader who chose another view while client-config was out got yanked back");
+  // The stamp a deliberate jump leaves is the scroll owner's, checked where
+  // the chip and the landing make it (and in the browser walk, tapped for
+  // real); here the debt only has to lose to it on its own list.
+  assert.deepStrictEqual(reopen((state) => { state.cardsAt = 11; }), [104, 176],
+    "input on the other column's list forfeited the channel place's correction");
+  assert.deepStrictEqual(reopen((_state, owner) => owner.forgetSavedPlaceOwedAfterConfig()), [104],
+    "a poll's answer after a failed client-config put the saved place back over what the read let land");
 });
 
 test("`#624 voice-page-modularity`: the card refresh notes a changed page build once, steps collapsed lines off fields, and re-reads for a landed summary", async () => {
@@ -5989,6 +5996,15 @@ test("`#2506 right-thread-loses-place-on-left-scroll`: the reader's input on one
     const later = { inputAt: keep.inputStamp() };
     assert.equal(keep.userMovedSinceIn(area, later), false, "a wheel on the right list read as the reader moving the left one");
     assert.equal(keep.userMovedSinceIn(side, {}), false, "a mark with no stamp read as moved");
+    // `#2373`: a deliberate jump stamps the list it jumped in, and only that
+    // one — in the very millisecond of the mark it has to beat, too, since a
+    // chip beside the list can be tapped that fast and no hand listener sees it.
+    keep.noteReaderJump(area);
+    assert.equal(keep.userMovedSinceIn(area, later), true, "a jump in the left list did not move it past a same-millisecond mark");
+    const jumped = { inputAt: keep.inputStamp() };
+    assert.equal(keep.userMovedSinceIn(side, jumped), false, "a jump in the left list read as the reader moving the right one");
+    keep.noteReaderJump(side);
+    assert.equal(keep.userMovedSinceIn(side, jumped), true, "a jump in the right list did not move the right list");
   } finally {
     Date.now = realNow;
   }

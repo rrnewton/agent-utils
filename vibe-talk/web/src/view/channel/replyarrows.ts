@@ -85,6 +85,8 @@ export interface ReplyArrowsDependencies {
   readHiding(): boolean;
   layoutColumns(): boolean;
   columnSteps(): { pause(): void; resume(): void };
+  /** Stamp a seek as the reader taking this column's list over, before its walk (`#2373`): a gathering and a Back restore arrive through no target landing, and a walk that misses still moved the reader's claim. Optional for doubles. */
+  noteReaderJump?(): void;
   activeArrows(): ReplyArrowsState;
   replyJumpTicket(): ReplyJumpTicket;
 }
@@ -645,6 +647,7 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     // `#229 desktop-two-column`. The column the walk is in, which its work after every wait is done in,
     // given back before the walk's promise settles, whichever way it ends.
     const steps = deps.columnSteps();
+    if (deps.noteReaderJump) deps.noteReaderJump();
     // A walk back for a filter change gives way to this one, which takes the reader somewhere else. `#243`.
     // So does a walk for the search. `#262 search-load-older`.
     deps.endFilterWalk();
