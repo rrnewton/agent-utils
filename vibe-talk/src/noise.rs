@@ -1177,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn converted_slack_read_back_matches_as_discord_does() {
+    fn converted_slack_and_discord_read_back_both_match() {
         // Run through the real converter (`chat-subscription-slack::mrkdwn::convert_markdown`):
         // a paragraph's lines join with a space, and a quoted draft becomes its own block a
         // blank line down with its lines joined. Discord stores the produced text as written,
@@ -1284,6 +1284,11 @@ mod tests {
             }),
             None
         );
+        // An account the owner explicitly classified as something else can't return
+        // through the bot fallback or a named set.
+        let excluded = NoiseFilter::new::<&str>(&[], &[])
+            .with_excluded(["9".to_owned()].into_iter().collect());
+        assert_eq!(excluded.kind(&message("4", BRIDGE_FIXTURES[0])), None);
         // An unnamed Slack bot isn't guessed to be the bridge.
         let slack = NoiseFilter::new::<&str>(&[], &[]).with_bridge_authors::<&str>(&[], false);
         assert_eq!(slack.kind(&message("3", BRIDGE_FIXTURES[0])), None);

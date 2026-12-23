@@ -8896,14 +8896,14 @@ pub fn reply_dismissals(
 pub struct CatchupFetch {
     /// The channel read, as configured here.
     pub channel: ChannelInfo,
-    /// The window's messages, oldest first, noise excluded.
+    /// The window's messages, oldest first, placeholders excluded and bridge warnings kept.
     pub messages: Vec<Message>,
-    /// Which of `messages` the owner has read (dismissed, or his own settled read).
+    /// Which of `messages` count as read (dismissed, his own settled read, or a bridge warning).
     pub read: std::collections::HashSet<MessageId>,
     /// Whether a walk bound ([`MAX_RECAP_PAGES`], [`MAX_RECAP_MESSAGES`]) cut the window
     /// short of what was asked for.
     pub truncated: bool,
-    /// Messages the owner's noise rules call read, hidden from `messages` and counted here.
+    /// Placeholders the owner's rules call read, hidden from `messages` and counted here.
     pub noise_hidden: usize,
     /// Whether filling a thread's missing older pages stopped on a refused or
     /// failed timeline read (`#1761`): the window then covers only what is held,

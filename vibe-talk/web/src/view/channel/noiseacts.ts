@@ -8,7 +8,7 @@ import type { ChannelStore } from "../../core/channels/index.ts";
 import type { Message } from "../../contract/index.ts";
 
 /** A message whose noise verdict this owner may clear. */
-interface NoiseMessage { id: unknown; noise?: boolean }
+interface NoiseMessage { id: unknown; noise?: boolean; bridge_warning?: boolean }
 
 /** What tallying and rescuing noise asks of the page. */
 export interface NoiseActsDependencies {
