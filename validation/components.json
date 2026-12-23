@@ -232,6 +232,7 @@
         "py/tests/test_cpu_timeout_multiplier.py",
         "py/tests/test_cpuset_allocator.py",
         "py/tests/test_dag_include.py",
+        "py/tests/test_dagrun_examples_cli.py",
         "py/tests/test_dagrun_profile_chart.py",
         "py/tests/test_dagrun_profile_report.py",
         "py/tests/test_data_outputs.py",
