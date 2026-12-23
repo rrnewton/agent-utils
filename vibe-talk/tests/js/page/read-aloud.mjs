@@ -16,7 +16,7 @@ import { cycleView, BASE_CSS, BOTTOM_SLACK_PX, CHANNEL, CODER, COLLAPSE_OVER_CHA
   delayedReply, deliver, doneButton, errorResponse, focusOn, foldButton, helpEntry, hold,
   inReadingMode, joined, json, keyboardPageAtTop, longMessage, mainOnlyThreadPage, markupPlace,
   message, newPage, openReplyOn, optionText, outgoingRetry, outgoingRows, outgoingSpinner,
-  parkMidway, passTime, pcm, pickThread, press, pressHere, pullDown, reReadChannel, readAloudMessages,
+  parkMidway, parseSanitizedHtml, passTime, pcm, pickThread, press, pressHere, pullDown, reReadChannel, readAloudMessages,
   readButton, relayed, reloadWith, reopenedChannel, replyArrowOf, replyButton, replyInStream, row,
   rowState, rowWithId, runId, runThread, savedOutgoing, selectedId, sentWithoutKey, setReadNew,
   settingsGroup, showDiscord, shownIds, signIn, sourceConstant, speakRelay, splitPost, sseMessage,
@@ -2303,14 +2303,16 @@ test("`#442 read-strip-order`: the strip reads its arrows and k of n in the mark
   // `#821 voice-page-read-aloud-react`: React, at the right of the arrows' row, before it. `#828
   // voice-page-read-nav-center`: the row a box of its own, opening on the balance that holds the grip.
   // `#886 voice-page-autoplay`: and Autoplay in the balance at the row's left, after the grip.
-  assert.deepEqual(ids, ["read-steer", "read-steer-row", "read-steer-balance", "read-steer-grip", "read-autoplay", "read-section-prev",
-    "read-section-next", "read-steer-count", "read-prev", "read-next", "read-react", "read-steer-quote"],
-    "the strip's controls are not the grip, Autoplay, the section arrows, the count, the block arrows, React and Quote reply alone");
+  // `#3400 document-bookmarks`: the bookmark right after it in that same balance, because a document
+  // read has nothing for Autoplay to sweep and the reader swaps the two in the one slot.
+  assert.deepEqual(ids, ["read-steer", "read-steer-row", "read-steer-balance", "read-steer-grip", "read-autoplay", "read-bookmark",
+    "read-section-prev", "read-section-next", "read-steer-count", "read-prev", "read-next", "read-react", "read-steer-quote"],
+    "the strip's controls are not the grip, Autoplay and its bookmark alternate, the section arrows, the count, the block arrows, React and Quote reply alone");
   assert.ok(!PAGE_ELEMENTS.has("read-pause") && !PAGE_ELEMENTS.has("read-stop"), "the strip still has a Pause or a Stop of its own");
   // The bar under the list keeps both: Read (the Pause of a read playing) and Stop beside it.
   assert.ok(PAGE_ELEMENTS.has("read-aloud") && PAGE_ELEMENTS.has("read-aloud-stop"), "the bar lost its Pause or its Stop");
-  for (const selector of ["#read-steer", ".read-steer-button", ".read-steer-arrow", "#read-steer-grip", "#read-section-prev",
-    "#read-section-next", "#read-prev", "#read-steer-count", "#read-next"]) {
+  for (const selector of ["#read-steer", ".read-steer-button", ".read-steer-arrow", "#read-steer-grip", "#read-autoplay",
+    "#read-bookmark", "#read-section-prev", "#read-section-next", "#read-prev", "#read-steer-count", "#read-next"]) {
     for (const rule of cssRules(CSS_CODE, selector)) {
       assert.doesNotMatch(rule, /(^|[\s;])order:|row-reverse|direction:\s*rtl/,
         `${selector} moves the strip's controls on screen away from their order in the markup`);
@@ -2371,10 +2373,17 @@ test("`#442 read-strip-order`: Read is Pause with Stop beside it while a read pl
   await page.settle();
   assert.equal(page.el("read-aloud-label").text(), "Pause");
   assert.equal(page.el("read-aloud-stop").hidden, false, "a read plays and the bar has no Stop beside its Pause");
+  // `#3400 document-bookmarks`: only a document read gives Auto's slot to the bookmark. A message
+  // read is what autoplay sweeps, so its strip keeps Auto standing and the bookmark hidden.
+  assert.equal(page.el("read-steer").hidden, false, "the premise: a message read's strip is up");
+  assert.equal(page.el("read-autoplay").hidden, false, "a message read playing lost its Auto to the document bookmark");
+  assert.equal(page.el("read-bookmark").hidden, true, "the document bookmark stands in a message read's strip");
   await page.el("read-aloud").click();
   await page.settle();
   assert.equal(page.el("read-aloud-label").text(), "Resume");
   assert.equal(page.el("read-aloud-stop").hidden, false, "a held read lost the bar's Stop");
+  assert.equal(page.el("read-autoplay").hidden, false, "holding a message read took its Auto away");
+  assert.equal(page.el("read-bookmark").hidden, true, "holding a message read offered the document bookmark");
   await page.el("read-aloud-stop").click();
   await page.settle();
   assertReadingModeLeft(page, "the bar's Stop");
@@ -6707,6 +6716,406 @@ test("`#1039 documents-read-parity` stage 3: view switches stop the other kind's
   assert.equal(messagesPage.pure("readAloudOwner().readingMode"), false,
     "entering Documents kept the channel's reading mode");
   assert.deepEqual(messagesPage.dismissCalls, [], "the stopped message was archived");
+});
+
+/**
+ * Give the wired reader the drawn body a browser would hold, for the `#3400` legs that read
+ * the light off it. The fixture has no `innerHTML` on an ordinary element, and the Documents
+ * sink is exactly that assignment (`body.innerHTML = renderDocumentMarkdown(...)`), so the
+ * rendered string just sits on `#doc-body` over two fetching notices that outlived it: the
+ * assignment clears nothing here, and the fixture's elements have no `remove()` for the
+ * reader's own cleanup. A browser at this settled moment holds the paragraphs and nothing
+ * else, which is the state stated outright below. Section numbers, the outline and a
+ * standing bookmark already drew against the childless body, so a leg that wants those at
+ * open can't borrow this helper and expect them. The owner's position
+ * report doesn't wait for audio — a cloud read reports its first block before the player
+ * starts — but the reader finds no drawn block to light, which is why no page test before
+ * these could assert a document light at all. Parsing that very string with the fixture's
+ * one parser keeps the page's own rendering as the source, sanitizer refusals included.
+ *
+ * The fixture tree also leaves `#pane-docs` out of the scroller, where web/voice.html puts
+ * it beside the other panes, so the chain the page measures is restored with the body.
+ * Without it every block measures at the top, the scroller has no height in Documents, and
+ * a bookmark press with no report standing can only say nothing is measurable.
+ */
+function drawWiredDocumentBody(page) {
+  const body = page.el("doc-body");
+  assert.equal(typeof body.innerHTML, "string",
+    "fixture: the reader drew no rendered document to materialise");
+  body.replaceChildren();
+  parseSanitizedHtml(body.innerHTML, body, (name) => page.createdTags.push(name));
+  page.el("scroll-area").append(page.el("pane-docs"));
+  page.el("pane-docs").append(page.el("docs-reader"));
+  page.el("docs-reader").append(body);
+  assert.deepEqual(body.querySelectorAll("p").map((block) => block.text()), WIRE_BLOCKS,
+    "fixture: the drawn body isn't the document's three blocks");
+}
+
+test("`#3400 document-bookmarks`: the bookmark holds Auto's slot through pending, a recovery wait and a jump prepare that fails, and the message read after it gets Auto back", async () => {
+  // The slot is the read owner's, because the reader can't infer a standing read from its last
+  // position report. A recovery's and a jump's own teardown each report no block while the strip
+  // deliberately stays up, so a slot keyed off that report puts a pressable Auto back in a document
+  // read's strip. Worse, a second arrow press during an expired ticket's prepare reports the
+  // painted target, and the old early return then sent no null at all where the prepare failed:
+  // the light, the navigator and the reported chunk all stood for a read that had died. One walk
+  // through the real reader and then the channel tells those designs apart, where a message read
+  // on a fresh page — no document ever reported there — passes under either one.
+  const page = newPage();
+  page.enableStreamedAudio();
+  page.enableAbort();
+  page.speechBlocks["field-notes"] = DOC_KINDS;
+  page.speechBlocks[BLOCKED_ID] = BLOCKED_KINDS;
+  await openWiredDocument(page);
+  drawWiredDocumentBody(page);
+  const assertDocumentSlot = (why) => {
+    assert.equal(page.el("read-bookmark").hidden, false, `${why}: the bookmark is not in the strip's left slot`);
+    assert.equal(page.el("read-autoplay").hidden, true, `${why}: Auto stands in a document read's strip`);
+  };
+  const assertMessageSlot = (why) => {
+    assert.equal(page.el("read-autoplay").hidden, false, `${why}: Auto is not in the strip's left slot`);
+    assert.equal(page.el("read-bookmark").hidden, true, `${why}: the document bookmark stands in the strip`);
+  };
+  const docLit = () => litBlock(page.el("doc-body"));
+  // Every prepare this test holds open, in the order it went out (`#2058`'s held re-prepare).
+  let releases = [];
+  page.prepareHold = () => new Promise((resolve) => { releases.push(resolve); });
+
+  // Pending: the payload is made, so the slot is already the document's, though no strip stands yet.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(ownerPending(page), "doc:field-notes", "the premise: the document is not pending");
+  assert.equal(releases.length, 1, "the premise: the cloud prepare is not the one held open");
+  assert.equal(playingId(page), null, "the premise: something plays before the prepare answers");
+  assert.equal(page.el("read-steer").hidden, true, "the premise: the strip stands before a block does");
+  assertDocumentSlot("a document read still preparing");
+  releases.shift()();
+  page.prepareHold = null;
+  await page.settle();
+  assert.equal(playingId(page), "doc:field-notes", "the released prepare did not start the document");
+  assert.equal(page.el("read-steer").hidden, false, "the playing document draws no strip");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  assert.match(docLit(), /Opening block/, "the playing document lit no opening block");
+  assert.equal(page.el("doc-nav").hidden, false, "the navigator does not stand while the document plays");
+  assertDocumentSlot("a document read playing");
+
+  // Cut off on its second block, as `#1039`'s document recovery above does it: the block heard has audio,
+  // its successor is already asked for, and then the heard block's stream fails.
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "the premise: the read is not on its second block");
+  page.audioStreams.at(-1).controller.bytes(joined(wavHeader(1000, 1), pcm(0x2000, 0x2000)));
+  await page.settle();
+  page.speechTicketSuffix = "-after-restart";
+  page.audioStreams.at(-2).controller.fail();
+  await page.settle();
+  assert.match(page.el("status").textContent, /cut off; trying again/);
+  assert.equal(ownerPending(page), "doc:field-notes", "the wait does not hold the document as coming back");
+  assert.equal(playingId(page), null, "the premise: something plays through the recovery wait");
+  // The strip is held up as it stood, and it's held over no report at all: that's the window the
+  // reader's inference got wrong, so the premise says it out loud rather than trusting it.
+  assert.equal(page.el("read-steer").hidden, false, "the strip went for the wait to try again");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "the held strip lost the count it stood with");
+  assert.equal(docLit(), "", "the premise: a block is still reported, so this wait can't tell the designs apart");
+  assert.equal(page.el("doc-nav").hidden, true, "the premise: the navigator still stands on the null report");
+  assertDocumentSlot("the strip held through a recovery wait");
+  // The page's own named wait, fired as `#487`'s tests fire it; no timer here decides an outcome.
+  assert.ok(page.expireTimers(SPEECH_PIECES.READ_RECOVERY_WAITS_MS[0]) >= 1, "nothing waited to try again");
+  await page.settle();
+  const resumed = page.audioStreams.at(-1);
+  assert.match(resumed.url, /-after-restart\?/, `the recovery played a ticket from before the cut: ${resumed.url}`);
+  assert.equal(blockOf(resumed.url), "1", "the recovery did not carry on from the block it was cut off in");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3");
+  assert.match(docLit(), /Middle block/, "the recovered read lit no middle block");
+  assert.equal(page.el("doc-nav").hidden, false, "the recovered read brought no navigator back");
+  assertDocumentSlot("a document read recovered");
+
+  // Past its ticket (`#1039`'s held document does the same), a jump must prepare again before any
+  // block plays. The prepare is held open and will fail, which is as long as that window lasts.
+  page.setClock(page.clock() + page.speechTicketTtlSeconds * 1000 + 1_000);
+  releases = [];
+  page.prepareHold = () => new Promise((resolve) => { releases.push(resolve); });
+  page.prepareFails = true;
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(releases.length, 1, "the premise: the jump did not prepare again on its ended ticket");
+  assert.equal(ownerPending(page), "doc:field-notes", "the jump's prepare does not hold the document pending");
+  assert.equal(playingId(page), null, "the premise: something plays while the jump prepares");
+  assert.equal(page.el("read-steer").hidden, false, "the strip went for the jump's wait");
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "the held strip does not say where the press asked to go");
+  assert.equal(docLit(), "", "the premise: the jump's teardown left a block reported");
+  assert.equal(page.el("doc-nav").hidden, true, "the premise: the navigator still stands on the null report");
+  assertDocumentSlot("the strip held through a jump's prepare");
+
+  // A second arrow press while that prepare is still out reports the painted target through the
+  // paint alone. This report is the one the failure has to take back, so the walk checks it stands.
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(releases.length, 2, "the premise: the second press started no prepare of its own");
+  assert.equal(ownerPending(page), "doc:field-notes", "the second jump does not hold the document pending");
+  assert.equal(playingId(page), null, "the premise: something plays while the second jump prepares");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "the second press did not paint its count");
+  assert.match(docLit(), /Middle block/, "the premise: the second press reported no painted block");
+  assert.equal(page.el("doc-nav").hidden, false, "the premise: the painted report brought no navigator back");
+  assertDocumentSlot("a jump repainted while its prepare is still out");
+
+  // Both prepares answer with the refusal; the first is superseded, and the second ends the read.
+  // Nothing was playing where it failed, which is exactly where the old early return stranded the
+  // painted state, so an ordinary stop has to tell the reader its document ended anyway.
+  for (const release of releases) release();
+  await page.settle();
+  page.prepareHold = null;
+  page.prepareFails = false;
+  assert.equal(playingId(page), null, "the failed jump left something playing");
+  assert.equal(ownerPending(page), null, "the failed jump left the document pending");
+  assert.equal(ownerReadState(page), "failed", "the premise: the prepare did not fail, it merely stopped");
+  assert.notEqual(page.el("error").textContent, "", "the refusal said nothing");
+  assert.equal(page.el("read-steer").hidden, true, "the strip outlived the read its jump failed");
+  assert.equal(docLit(), "", "the failed jump left the painted block lit for a read that died");
+  assert.equal(page.el("doc-nav").hidden, true, "the failed jump left the navigator standing");
+  assertMessageSlot("the strip after a document jump failed");
+  // The reported chunk itself is private, and a bookmark press is where it shows: a stranded
+  // report names the painted middle block, while a cleared one falls back to the screen. The
+  // reader stands at this short document's top, so the first chunk that starts there is the opening.
+  assert.equal(page.el("scroll-area").scrollTop, 0, "the premise: the reader does not stand at the top");
+  await page.el("doc-bookmark").click();
+  await page.settle();
+  const lines = page.el("doc-body").querySelectorAll(".doc-bookmark-line");
+  assert.equal(lines.length, 1, "a bookmark press after the failure drew no line, or drew two");
+  assert.match(lines[0].nextSibling.text(), /Opening block/,
+    "a bookmark pressed after the failure named the chunk the dead jump painted, not the screen");
+
+  // And the channel's own read, on this same page, gets Auto back with no bookmark beside it.
+  const rows = await inReadingMode(page, [
+    message({ id: BLOCKED_ID, content: "The run finished.\n\n- the budget landed\n- the rewrite is a draft",
+      content_html: BLOCKED_HTML }),
+    message({ id: "1000000000000000002", author_id: "1000000000000000012", content: "one block" }),
+  ]);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  assert.equal(playingKind(page), "message", "the premise: no message is being read");
+  assert.equal(playingId(page), BLOCKED_ID);
+  assert.equal(page.el("read-steer").hidden, false, "the message read draws no strip");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "the strip does not count the message's blocks");
+  assert.equal(page.el("doc-nav").hidden, true, "the document's navigator followed into the message read");
+  assert.equal(litBlock(page.el("discord-log").children[0]), "p:The run finished.",
+    "the message read lit no block of its own");
+  assertMessageSlot("a message read after a failed document jump");
+});
+
+test("`#3400 document-bookmarks`: held resumes that ask a cloud document's last block past the re-ask cap end the read outright, strip, count and bookmark slot with it", async () => {
+  // The cap `#2625` put on machinery (`READ_REASK_LIMIT`) has to tear the read down where it
+  // refuses the ask, and the one path that reaches it on a document isn't an ordinary one. A
+  // stream that fails under a pause only marks the held read stale, so Resume jumps its held
+  // block as a "resume" while the retained ticket still lives; nothing awaits between that
+  // jump and the cap, which means a stop that didn't first end the pretence of a rebuild
+  // would keep the painted position, the standing document and the strip exactly as a jump's
+  // own teardown keeps them. A recovery can't tell the designs apart, since it prepares a
+  // fresh ticket the ledger hasn't counted; a view switch doesn't stand under the jump flag,
+  // and a gesture resets the count it asks under. So machinery alone spends the allowance
+  // on the last block, where there's no later block for the cap to skip to.
+  const page = newPage();
+  page.enableStreamedAudio();
+  page.enableAbort();
+  page.speechBlocks["field-notes"] = DOC_KINDS;
+  await openWiredDocument(page);
+  drawWiredDocumentBody(page);
+  const docLit = () => litBlock(page.el("doc-body"));
+  const ticketOf = (url) => String(url).split("?")[0];
+  // Audio for the stream just asked for, as the cloud sequence above feeds its heard block:
+  // the read is playing its block, not merely waiting for a voice that never answered.
+  const giveAudio = async () => {
+    page.audioStreams.at(-1).controller.bytes(joined(wavHeader(1000, 1), pcm(0x2000, 0x2000)));
+    await page.settle();
+  };
+  const assertStanding = (why) => {
+    assert.equal(playingId(page), "doc:field-notes", `${why}: the premise, the document read isn't standing`);
+    assert.equal(page.el("read-steer").hidden, false, `${why}: the premise, the strip isn't standing`);
+    assert.equal(page.el("read-steer-count").text(), "3 of 3",
+      `${why}: the premise, the read isn't on its last block`);
+    assert.equal(page.pure("readAloudOwner().readingLabel()"), "reading 3 of 3",
+      `${why}: the premise, the owner counts no standing read`);
+    assert.equal(page.el("read-bookmark").hidden, false, `${why}: the premise, the bookmark hasn't taken the slot`);
+    assert.equal(page.el("read-autoplay").hidden, true, `${why}: the premise, Auto still stands in the slot`);
+  };
+
+  // Two reader's jumps land on the closing block. The second one's gesture is what starts
+  // the ledger over for that block, so every ask after it is machinery's alone.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "the premise: the cloud document didn't start");
+  await page.el("read-next").click();
+  await page.settle();
+  await page.el("read-next").click();
+  await page.settle();
+  const gesture = page.audioStreams.at(-1);
+  assert.equal(blockOf(gesture.url), "2", "the premise: the jumps didn't ask for the last block");
+  assert.equal(reasonOf(gesture.url), "jump", "the premise: the last block wasn't reached by a gesture");
+  assert.equal(page.prepareCalls.length, 1, "the premise: a jump prepared again instead of keeping its ticket");
+  await giveAudio();
+  assertStanding("the document playing its last block");
+  assert.match(docLit(), /Closing block/, "the premise: the closing block isn't lit");
+  assert.equal(page.el("doc-nav").hidden, false, "the premise: the navigator doesn't stand");
+  const ticket = ticketOf(gesture.url);
+
+  // Hold the read and fail its stream under the pause. The failure doesn't end a read the
+  // reader only paused (`#434`); it leaves the read standing and stale, which is the state
+  // whose Resume jumps rather than carrying the dead stream on.
+  const holdAndFail = async (why) => {
+    await page.el("read-aloud").click();
+    await page.settle();
+    assert.equal(page.el("read-aloud-label").text(), "Resume", `${why}: the premise, the read isn't held`);
+    assertStanding(`${why}, held`);
+    page.audioStreams.at(-1).controller.fail();
+    await page.settle();
+    assert.equal(page.el("read-aloud-label").text(), "Resume",
+      `${why}: the premise, the stream failing under the pause ended the held read`);
+    assertStanding(`${why}, its stream failed under the pause`);
+  };
+
+  // Machinery spends exactly the allowance the page states. Each Resume asks the same live
+  // ticket for the same last block as a "resume" and prepares nothing, so the ledger is
+  // counting one ticket-and-block throughout rather than starting over on a fresh one.
+  const limit = sourceConstant("READ_REASK_LIMIT");
+  for (let ask = 1; ask <= limit; ask += 1) {
+    await holdAndFail(`machinery ask ${ask}`);
+    const streams = page.audioStreams.length;
+    await page.el("read-aloud").click();
+    await page.settle();
+    assert.equal(page.audioStreams.length, streams + 1, `machinery ask ${ask} didn't ask for the held block again`);
+    const resumed = page.audioStreams.at(-1);
+    assert.equal(ticketOf(resumed.url), ticket, `machinery ask ${ask} left the live retained ticket`);
+    assert.equal(blockOf(resumed.url), "2", `machinery ask ${ask} didn't resume the last block`);
+    assert.equal(reasonOf(resumed.url), "resume", `machinery ask ${ask} doesn't name itself machinery`);
+    assert.equal(page.prepareCalls.length, 1, `machinery ask ${ask} prepared a fresh ticket nobody had counted`);
+    await giveAudio();
+    assert.equal(page.el("read-aloud-label").text(), "Pause", `machinery ask ${ask} didn't carry the read on`);
+    assertStanding(`machinery ask ${ask} playing`);
+  }
+
+  // One ask past the allowance, reached the same synchronous way. The cap refuses it before
+  // a player or a request exists, says why, and ends the read for real.
+  await holdAndFail("the ask past the cap");
+  const streams = page.audioStreams.length;
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audioStreams.length, streams, "the ask past the cap still went to the voice");
+  assert.equal(page.prepareCalls.length, 1, "the cap prepared again on its way out");
+  assert.equal(page.el("status").textContent, "That read was asked for too many times; tap it to hear it again.",
+    "the premise: the re-ask cap didn't refuse this resume, so nothing here tests its teardown");
+  assert.equal(page.el("status-line").hidden, false, "the cap's reason doesn't stand on the status line");
+  assert.equal(playingId(page), null, "the cap left something playing");
+  assert.equal(ownerPending(page), null, "the cap left the document pending");
+  assert.equal(ownerReadState(page), "ready", "the cap didn't leave the owner ready");
+  // What the failed-jump leg above holds a died read to, and what a stop under the jump flag
+  // stranded: no strip, no count the owner will still speak from, no timeline of the painted
+  // position, no light or navigator, and Auto back in the slot the bookmark held.
+  assert.equal(page.el("read-steer").hidden, true, "the strip outlived the read the cap ended");
+  assert.equal(readStrip(page), null, "the playback layout outlived the read the cap ended");
+  assert.equal(page.pure("readAloudOwner().readingLabel()"), "reading",
+    "the painted count still stands for a read that was asked for too many times");
+  assert.equal(page.el("read-timeline").children.length, 0, "the painted timeline outlived the read the cap ended");
+  assert.equal(docLit(), "", "the cap left the closing block lit for a read that ended");
+  assert.equal(page.el("doc-nav").hidden, true, "the cap left the navigator standing");
+  assert.equal(page.el("read-autoplay").hidden, false, "Auto isn't back in the slot after the cap");
+  assert.equal(page.el("read-bookmark").hidden, true, "the document bookmark kept the slot after the cap");
+  assert.equal(page.el("read-aloud-label").text(), "Read", "the bar still offers a transport for the ended read");
+  assert.equal(page.el("read-aloud-stop").hidden, true, "the bar's Stop outlived the read the cap ended");
+  assert.deepEqual(page.dismissCalls, [], "the capped document archived something");
+});
+
+test("`#3400 document-bookmarks`: a Discuss summary read through the same owner keeps Auto, on a page whose document read already took the slot", async () => {
+  // The reader isn't `readDocument`'s only caller: the Discuss panel reads its summary through the
+  // shared owner too (`#1501 discuss-read-aloud-parity`), and a summary has no document to
+  // bookmark. A slot keyed off any standing payload therefore loses Auto there and gains a button
+  // whose handler belongs to the documents reader, which can only say there's nothing to
+  // bookmark. The payload says which surface owns it instead, and only the reader sets that flag.
+  // The device voice carries this leg because the slot is rendered where the payload is made,
+  // ahead of the playback branch, and again at every transport render; the walk above already
+  // holds the cloud windows a summary can't add to.
+  const page = devicePage();
+  page.discussAvailable = true;
+  const summaryBlocks = [
+    "The runner was restarted by hand overnight.",
+    "The budget landed, and the rewrite is still a draft.",
+    "Nothing else needs the reader today.",
+  ];
+  const createdMs = Date.UTC(2026, 7, 19, 14, 4, 0);
+  page.discussSummary = {
+    text: summaryBlocks.join("\n\n"),
+    textHtml: summaryBlocks.map((block) => `<p>${block}</p>`).join(""),
+    createdMs,
+  };
+  const assertSummarySlot = (why) => {
+    assert.equal(page.el("read-autoplay").hidden, false, `${why}: Auto is not in the strip's left slot`);
+    assert.equal(page.el("read-bookmark").hidden, true, `${why}: the document bookmark stands in the strip`);
+  };
+
+  // The document first, through the real reader, so this page is one where the slot really has
+  // swapped and the bookmark really has stood in it.
+  await openWiredDocument(page);
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(playingId(page), "doc:field-notes", "the premise: no document is being read");
+  assert.equal(page.el("read-steer").hidden, false, "the premise: the document read draws no strip");
+  assert.equal(page.el("read-bookmark").hidden, false,
+    "the premise: the document read never took the slot, so a summary keeping Auto proves nothing");
+  assert.equal(page.el("read-autoplay").hidden, true, "the premise: Auto stands in a document read's strip");
+  await page.el("read-aloud-stop").click();
+  await page.settle();
+  assert.equal(playingId(page), null, "Stop left the document playing");
+  assertSummarySlot("the strip after the document stopped");
+
+  // The channel, its real Discuss panel, and the saved summary the server holds for it.
+  await showDiscord(page, [
+    message({ id: "1000000000000000001", content: "the runner hung overnight",
+      timestamp: "2026-08-19T14:00:00Z" }),
+    message({ id: "1000000000000000002", author_id: "1000000000000000012",
+      content: "the budget landed", timestamp: "2026-08-19T14:01:00Z" }),
+  ]);
+  await page.el("discuss-open").click();
+  await page.settle();
+  assert.equal(page.el("discuss-panel").hidden, false, "fixture: Discuss did not open");
+  assert.deepEqual(page.el("discuss-answer").children.map((block) => block.text()), summaryBlocks,
+    "the premise: the saved summary isn't drawn in the panel");
+  assert.equal(page.el("read-steer").hidden, true,
+    "the premise: a strip stands before the summary read, and the panel's Read yields to one");
+
+  // The bar's Read is the summary's while Discuss stands open (`#1531`).
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(playingId(page), `doc:discuss:${CHANNEL.id}||${createdMs}`,
+    "the premise: the panel's summary isn't the read standing, under its record key");
+  assert.equal(playingKind(page), "document", "the premise: the owner didn't take it as a document payload");
+  assert.equal(page.el("read-steer").hidden, false, "the summary read draws no strip");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "the strip doesn't count the summary's blocks");
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, summaryBlocks[0],
+    "the voice isn't saying the summary's first block");
+  assert.equal(litBlock(page.el("discuss-answer")), `p:${summaryBlocks[0]}`,
+    "the summary read lit no block of its own");
+  assert.equal(page.el("doc-nav").hidden, true, "the documents navigator followed into the summary read");
+  assertSummarySlot("a Discuss summary read playing");
+
+  // An arrow jump rebuilds the payload from the retained one, which whitelists its fields. That
+  // rebuild has to neither invent a reader for a summary nor drop the read it carries.
+  await page.el("read-next").click();
+  await page.settle();
+  assert.equal(playingId(page), `doc:discuss:${CHANNEL.id}||${createdMs}`, "the jump lost the summary read");
+  assert.equal(page.el("read-steer").hidden, false, "the strip went for the summary's jump");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "Next didn't move the summary");
+  assert.equal(page.deviceSpeech.utterances.at(-1).text, summaryBlocks[1],
+    "the jump didn't say the summary's second block");
+  assert.equal(litBlock(page.el("discuss-answer")), `p:${summaryBlocks[1]}`,
+    "the jumped summary lit no second block");
+  assertSummarySlot("a Discuss summary read after its jump");
+
+  // Closing the panel stops its own read by its key, and the slot is left as a message's.
+  await page.el("discuss-close").click();
+  await page.settle();
+  assert.equal(playingId(page), null, "closing Discuss left its summary playing");
+  assert.equal(page.el("read-steer").hidden, true, "the strip outlived the summary read");
+  assert.equal(litBlock(page.el("discuss-answer")), "", "closing Discuss left a summary block lit");
+  assertSummarySlot("the strip after the summary stopped");
+  assert.deepEqual(page.dismissCalls, [], "the summary read archived something");
 });
 
 // --- `#2864 vibe-talk-react-keeps-reading` ------------------------------------------------------------

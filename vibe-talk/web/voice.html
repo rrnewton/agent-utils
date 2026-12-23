@@ -1709,6 +1709,13 @@
                      `aria-pressed` still says a sweep is running; the action menu says it too. -->
                 <button id="read-autoplay" class="read-steer-toggle" type="button" aria-pressed="false" data-autoplay="off"
                   aria-label="Autoplay: off" title="Autoplay off. Press to read the next unread message below when one ends">Auto</button>
+                <!-- `#3400 document-bookmarks`. The same slot while a DOCUMENT reads, because Auto
+                     sweeps unread message rows and a document read never asks it: heard to its end
+                     it goes on to nothing, so the button there could only cycle the channel's mode
+                     for later. The read owner swaps them from the read standing, and the bookmark
+                     fills the same fixed box, so the strip and the navigator don't move with it. -->
+                <button id="read-bookmark" class="read-steer-toggle" type="button" hidden
+                  aria-label="Bookmark" title="Bookmark just before the chunk being read"><svg class="mini-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h11v17l-5.5-4-5.5 4z" /></svg></button>
               </span>
               <button id="read-section-prev" class="read-steer-button read-steer-arrow" type="button" data-weight="fat"
                 aria-label="Previous group" title="First chunk of the previous group">
@@ -5249,6 +5256,14 @@ writable = true</pre>
                   aria-pressed="false" aria-label="Downloaded" title="Downloaded">↓</button>
           <button id="docs-starred-toggle" class="bar-button" type="button" hidden
                   aria-pressed="false" aria-label="Starred" title="Starred">☆</button>
+          <!-- `#3400 document-bookmarks`. The open document's bookmark, immediately left of the
+               hamburger where the list's star stands — the pair leaves the reader's bar, so the
+               slot and its phone arithmetic are already paid for. Shown only while a document is
+               open (the reader owns `hidden`, the stylesheet the view gate, as Outline does). A
+               phone puts this bar away while a read stands, so the strip carries the same press
+               in Auto's slot there. -->
+          <button id="doc-bookmark" class="bar-button" type="button" hidden
+                  aria-label="Bookmark" title="Bookmark the first chunk that starts on the screen, or the chunk being read"><svg class="mini-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3.5h11v17l-5.5-4-5.5 4z" /></svg></button>
 
           <button id="action-menu-open" class="bar-button" type="button" aria-expanded="false"
                   aria-controls="action-menu" aria-label="Actions"

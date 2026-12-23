@@ -1413,15 +1413,15 @@ test("THE BAR FITS ON THE OWNER'S 375px PHONE, ON EVERY VIEW", async () => {
     assert.ok(docsPhoneCost <= atWidth, report(`the Documents view at ${width}px`, { cost: docsPhoneCost, shown: docs.shown }));
   }
   // In the reader Fetch and the Downloaded/Starred pair (`#1909`, `#2001`)
-  // leave the bar and Outline stands in Fetch's place (`#1544`: never
-  // together), so the reader's bar is the list's bar minus those three and
-  // their two gaps, plus Outline.
+  // leave the bar, Outline stands in Fetch's place (`#1544`: never
+  // together) and the bookmark in the star's (`#3400`), so the reader's bar
+  // is the list's bar minus those three and one gap, plus both.
   const withOutline = docs.cost - memberPx("docs-fetch") - memberPx("docs-starred-toggle") - memberPx("docs-downloaded-toggle")
-    - 2 * lengthPx(cssValue(cssBlock("#control-bar"), "gap")) + memberPx("doc-outline-open");
+    - lengthPx(cssValue(cssBlock("#control-bar"), "gap")) + memberPx("doc-outline-open") + memberPx("doc-bookmark");
   assert.ok(
     withOutline <= budget,
-    `the Documents reader: ${[...docs.shown.filter((id) => id !== "docs-fetch" && id !== "docs-starred-toggle" && id !== "docs-downloaded-toggle"), "doc-outline-open"].join(" + ")} need ${withOutline.toFixed(1)}px of ` +
-      `the ${budget.toFixed(1)}px a ${PHONE_PX}px phone leaves, so Outline pushes the switch off the edge`
+    `the Documents reader: ${[...docs.shown.filter((id) => id !== "docs-fetch" && id !== "docs-starred-toggle" && id !== "docs-downloaded-toggle"), "doc-bookmark", "doc-outline-open"].join(" + ")} need ${withOutline.toFixed(1)}px of ` +
+      `the ${budget.toFixed(1)}px a ${PHONE_PX}px phone leaves, so Outline and the bookmark push the switch off the edge`
   );
   // `#1812 vibe-talk-discuss-off-in-documents`: no Discuss on the Documents bar;
   // the menu's Discuss stands there disabled and says why.

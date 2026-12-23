@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**
+- vibe-talk 0.17.0: documents carry a bookmark, the channel's blue line in the reader — the bar's icon beside the hamburger marks the first chunk that starts on the screen, the strip offers the same press in Auto's slot while a document reads and marks just before the highlighted chunk, and the one line per document syncs beside the star and follows its paragraph through a changed copy (#3400 document-bookmarks).
 - vibe-talk 0.16.0: a space at the edge of a search, or just inside a phrase's quotes, asks for a word boundary on that side — ` fused` excludes "refused" while internal spaces and plain substrings keep their meaning — and loaded rows, server search, Documents full text, highlighting and the search commands all read the shared language's one test (#3364 search-spaces).
 
 **agentctl**
