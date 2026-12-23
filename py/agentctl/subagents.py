@@ -5669,8 +5669,22 @@ class ManagedAgents:
         proves nothing, and neither does an absent, live or unjudgeable
         identity; a name at a different live pane refuses, and an
         unreadable census is unproven.
+
+        Only herdr and herdr-pane apply, since their recorded identity
+        pins the harness itself; a relay record pins the relay, and a
+        dead relay isn't a dead harness. A recorded session is required
+        too, because the holder scan answers None without one and a dead
+        leader doesn't prove its children died. Record loading already
+        validates the identity's shape, which the Rust edition checks
+        here through valid().
         """
-        if not self._recorded_pane_proven_missing(record):
+        session = None
+        if record.native_session is not None:
+            session = record.native_session.get("value")
+        session = session or record.session_value
+        if (record.adapter not in ("herdr", "herdr-pane")
+                or not isinstance(session, str) or not session
+                or not self._recorded_pane_proven_missing(record)):
             return ("not", None)
         identity = ManagedAgents._liveness_identity(record)
         checker = getattr(self.client, "process_liveness", None)
@@ -5857,7 +5871,7 @@ class ManagedAgents:
                                     f"--expected-token={token_marker(record.token)}"])
                       + "`")
             raise _with_recovery(AgentDeliveryError(
-                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death on its own (the recorded harness generation is not proved dead) — remedy: stop the recorded harness process first, then {retry}{revive}; this command re-checks that generation itself"
+                f"the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death on its own (the current-boot death proof doesn't hold: it needs a harness-pinned adapter, a recorded session, and that generation proved dead) — remedy: stop the recorded harness process first, then {retry}{revive}; this command re-checks that generation itself"
             ), RecoveryAction("retire-dead-native", name=record.name,
                               token=record.token, record_sha256=record_sha256,
                               keep_slot=keep_slot))

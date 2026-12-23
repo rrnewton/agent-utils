@@ -2170,7 +2170,9 @@ help):
    --expected-record-sha256=<64 hex> --keep-slot`. It re-proves Herdr
    reports the agent gone, the previous-boot proof holds, or the pane
    is proved missing in this boot with its recorded harness generation
-   proved dead and its session unheld, archives the
+   proved dead and its recorded session unheld (`herdr` and
+   `herdr-pane` only; a relay identity isn't the harness, and a
+   sessionless record stays out), archives the
    pinned record bytes, and closes no pane; an unknown or mismatched
    agent still in the pane refuses identity.
 

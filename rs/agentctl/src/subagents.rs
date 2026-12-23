@@ -25050,8 +25050,28 @@ its drain would also type, so it was not queued",
     /// neither does an absent, invalid, live or unjudgeable identity; a
     /// name pointing at a different live pane refuses exactly as the
     /// previous-boot override does, and an unreadable census is unproven.
+    ///
+    /// Only `herdr` and `herdr-pane` apply, because their recorded
+    /// identity pins the harness process itself. A `herdr-relay` record
+    /// pins the relay, and a dead relay isn't a dead harness, so the
+    /// third adapter `--retire-dead-native` admits stays out. A recorded
+    /// session is required too: the holder scan answers `None` without
+    /// one, and a dead leader in this boot doesn't prove its children
+    /// died, so a sessionless record would archive on the leader alone.
+    /// That makes stop stricter than revive, whose `revive_liveness`
+    /// accepts this death without the scan on the ordinary path, and the
+    /// difference is deliberate — revive launches a candidate the journal
+    /// re-proves, while this leg archives the only record.
     fn current_boot_dead_native(&self, record: &AgentRecord, named_pane: &str) -> BootOverride {
-        if !self.recorded_pane_proven_missing(record) {
+        if !matches!(record.adapter.as_str(), "herdr" | "herdr-pane")
+            || record
+                .native_session
+                .as_ref()
+                .map(|native| native.value.as_str())
+                .or(record.session_value.as_deref())
+                .is_none_or(str::is_empty)
+            || !self.recorded_pane_proven_missing(record)
+        {
             return BootOverride::NotApplies;
         }
         let Some(identity) = Self::liveness_identity(record).filter(|identity| identity.valid())
@@ -25365,7 +25385,7 @@ its drain would also type, so it was not queued",
                 .map(|command| format!(", or revive it with `{command}`"))
                 .unwrap_or_default();
             return Err(fail(format!(
-                "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death on its own (the recorded harness generation is not proved dead) — remedy: stop the recorded harness process first, then {retry}{revive}; this command re-checks that generation itself"
+                "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death on its own (the current-boot death proof doesn't hold: it needs a harness-pinned adapter, a recorded session, and that generation proved dead) — remedy: stop the recorded harness process first, then {retry}{revive}; this command re-checks that generation itself"
             )));
         }
         Err(fail("the recorded Herdr agent still exists"))

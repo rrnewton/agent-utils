@@ -7,6 +7,16 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.49.7] - 2026-12-22
+
+### Fixed
+
+- The current-boot death proof covers only `herdr` and `herdr-pane`
+  records carrying a recorded session (#1944). A relay identity pins
+  the relay rather than the harness, and the session-holder scan would
+  be vacuous without a session, so neither shape archives on this leg.
+  Assembly will renumber this beside 0.49.6 in position.
+
 ## [0.49.6] - 2026-12-22
 
 ### Fixed
@@ -18,8 +28,14 @@ the change that earns it, with every version copy (manifests, runtime constants,
   record whose pane was proved missing refused forever however dead
   its harness was. The pane must still be proved missing rather than
   merely absent from one census, the recorded generation must be
-  valid and proved dead, no live process may hold its session, and
-  the name must not point at a different live pane. A missing pane on
+  valid and proved dead, no live process may hold its recorded
+  session, and the name must not point at a different live pane. Only
+  `herdr` and `herdr-pane` records apply, since a relay identity pins
+  the relay rather than the harness, and a sessionless record stays
+  out because the holder scan would be vacuous. The leg runs in the
+  guards and again at publication, scanning same-uid processes each
+  time, which a future batch route has to price rather than multiply
+  blindly. A missing pane on
   its own, a live generation and an unjudgeable identity all keep
   refusing, and no pane closes. Assembly will renumber this beside
   the lanes that already spent 0.49.6 in position.

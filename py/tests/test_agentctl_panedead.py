@@ -146,7 +146,7 @@ def test_retire_same_boot_unproven_generation_refuses(
     manager, fake = setup(tmp_path, monkeypatch)
     manager.start("worker", cwd=str(tmp_path))
     _same_boot_dead(manager, fake, monkeypatch, liveness=liveness)
-    with pytest.raises(AgentDeliveryError, match="not proved dead"):
+    with pytest.raises(AgentDeliveryError, match="death proof"):
         _retire(manager)
     assert (manager._directory("worker") / "agent.json").exists()
 
@@ -176,6 +176,38 @@ def test_retire_same_boot_session_holder_refuses(
         staticmethod(lambda _record: "live process 424243 holds the recorded native session"),
     )
     with pytest.raises(AgentDeliveryError, match="live process"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_sessionless_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The holder scan is vacuous without a session, and a dead leader
+    # doesn't prove its children died.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = _same_boot_dead(manager, fake, monkeypatch)
+    record.native_session = None
+    record.session_value = None
+    manager._save(record)
+    with pytest.raises(AgentDeliveryError, match="death proof"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_relay_identity_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A relay record pins the relay process, not the harness.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = _same_boot_dead(manager, fake, monkeypatch)
+    record.adapter = "herdr-relay"
+    record.custom_process_identity = record.harness_anchor
+    manager._save(record)
+    monkeypatch.setattr(fake, "pane_is_idle_shell", lambda _pane: False, raising=False)
+    with pytest.raises(AgentDeliveryError, match="death proof"):
         _retire(manager)
     assert (manager._directory("worker") / "agent.json").exists()
 

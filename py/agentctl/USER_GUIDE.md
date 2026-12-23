@@ -6057,7 +6057,11 @@ Case 3 succeeds only when Herdr reports the agent gone, the
 previous-boot proof holds, or this boot's stale object names a pane
 proved missing whose recorded harness generation is proved dead with
 its session unheld; it archives the pinned record bytes and closes
-no pane. A missing pane on its own still proves nothing. Any record
+no pane. That current-boot leg covers only `herdr` and `herdr-pane`
+records carrying a recorded session: a relay record pins the relay
+rather than the harness, and without a session the holder scan would
+prove nothing about a dead leader's children. A missing pane on its
+own still proves nothing. Any record
 rewrite after the status invalidates the digest, so rerun `status` rather than editing the command. An unknown or
 mismatched agent still present in the pane refuses identity as before:
 no flag closes a pane agentctl cannot prove it owns.

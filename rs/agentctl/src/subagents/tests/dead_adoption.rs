@@ -1431,7 +1431,7 @@ fn dead_native_retirement_same_boot_live_generation_refuses() {
         .manager()
         .stop_with_options("worker", native_options(&fixture, &record))
         .unwrap_err();
-    assert!(error.to_string().contains("not proved dead"), "{error}");
+    assert!(error.to_string().contains("death proof"), "{error}");
     assert!(fixture
         .root
         .join("registry/agents/worker/agent.json")
@@ -1486,6 +1486,48 @@ fn dead_native_retirement_same_boot_session_holder_refuses() {
         .stop_with_options("worker", native_options(&fixture, &record))
         .unwrap_err();
     assert!(error.to_string().contains("live process"), "{error}");
+    assert!(fixture
+        .root
+        .join("registry/agents/worker/agent.json")
+        .exists());
+}
+
+#[test]
+fn dead_native_retirement_same_boot_sessionless_refuses() {
+    let _procs = super::pretend_processes(Vec::new());
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let (mut record, _pane) = same_boot_missing_pane_dead_generation(&fixture);
+    record.native_session = None;
+    record.session_value = None;
+    fixture.manager().save(&record).unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    let error = fixture
+        .manager()
+        .stop_with_options("worker", native_options(&fixture, &record))
+        .unwrap_err();
+    assert!(error.to_string().contains("death proof"), "{error}");
+    assert!(fixture
+        .root
+        .join("registry/agents/worker/agent.json")
+        .exists());
+}
+
+#[test]
+fn dead_native_retirement_same_boot_relay_identity_refuses() {
+    let _procs = super::pretend_processes(Vec::new());
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let (mut record, _pane) = same_boot_missing_pane_dead_generation(&fixture);
+    record.adapter = "herdr-relay".to_owned();
+    record.custom_process_identity = record.harness_identity.clone();
+    fixture.manager().save(&record).unwrap();
+    let record = fixture.manager().load("worker").unwrap();
+    let error = fixture
+        .manager()
+        .stop_with_options("worker", native_options(&fixture, &record))
+        .unwrap_err();
+    assert!(error.to_string().contains("death proof"), "{error}");
     assert!(fixture
         .root
         .join("registry/agents/worker/agent.json")
