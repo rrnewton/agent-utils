@@ -1358,19 +1358,31 @@ test("THE BLOCK BEING READ IS LIT and the row counts it, 'reading 1 of 3', with 
   assert.equal(page.el("read-steer-count").text(), "1 of 3");
   assert.equal(page.el("read-next").disabled, false);
 
-  // The light moves when the next block is HEARD, not when it is asked for.
+  // The light moves when the next block is HEARD, not when it is asked for. All three blocks
+  // are scheduled first, as a voice generating faster than it speaks schedules them, because
+  // the audio clock only starts moving below and a block scheduled after it had passed its
+  // predecessor's end would start cold instead of where that predecessor ends.
   // Block 0's speech is due 0.8 s from now (the cushion plus its cold-start pre-roll, `#1800`),
-  // and is 0.1 s long.
+  // each block is 0.1 s long, and the rest follow without a gap.
   page.audioStreams[0].controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(100).fill(0x2000))));
-  await page.settle();
-  assert.equal(page.expireTimers(800), 1, "nothing waited for block 0 to be heard");
   await page.settle();
   page.audioStreams[1].controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(100).fill(0x2000))));
   await page.settle();
   page.audioStreams[0].controller.drop();
   await page.settle();
+  page.audioStreams[2].controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(100).fill(0x2000))));
+  await page.settle();
+  page.audioStreams[1].controller.drop();
+  await page.settle();
+  assert.equal(litBlock(row), "p:The run finished.", "the light moved before any block was heard");
+  // The clock reaches block 0, and then block 1 where block 0's speech ends. `#3398`: a timer
+  // firing on its own isn't what's heard, so the audio clock moves with each wakeup, as it
+  // would in a browser.
+  page.audio.currentTime = 0.8;
+  assert.equal(page.expireTimers(800), 1, "nothing waited for block 0 to be heard");
+  await page.settle();
   assert.equal(litBlock(row), "p:The run finished.", "the light moved before the next block was heard");
-  // Block 1 is due where block 0's speech ends, 0.9 s from now.
+  page.audio.currentTime = 0.9;
   assert.equal(page.expireTimers(900), 1, "nothing waited for block 1 to be heard");
   await page.settle();
   assert.equal(litBlock(row), "li:the budget landed");
@@ -1378,26 +1390,223 @@ test("THE BLOCK BEING READ IS LIT and the row counts it, 'reading 1 of 3', with 
   assert.equal(row.descendants().find((n) => n.className === "msg-author reading-mark").text(), "reading 2 of 3");
 
   // A PAUSE holds the light where the voice is: block 2 is due on the audio clock, and the clock
-  // has stopped.
-  page.audioStreams[1].controller.drop();
-  await page.settle();
-  page.audioStreams[2].controller.bytes(joined(wavHeader(1000, 1), pcm(...new Array(100).fill(0x2000))));
-  await page.settle();
+  // has stopped at 0.9 s, a tenth of a second short of it.
   page.audio.state = "suspended";
   assert.equal(page.expireTimers(1000), 1, "nothing waited for block 2 to be heard");
   await page.settle();
   assert.equal(litBlock(row), "li:the budget landed", "the light moved on while the audio was paused");
   page.audio.state = "running";
-  page.audio.currentTime = 0.7;
   assert.equal(page.expireTimers(250), 1, "nothing looked again once the audio played on");
   await page.settle();
-  assert.equal(page.expireTimers(300), 1, "nothing looked again as block 2 came due");
+  assert.equal(litBlock(row), "li:the budget landed", "the light moved before the clock reached block 2");
+  page.audio.currentTime = 1.0;
+  assert.equal(page.expireTimers(100), 1, "nothing looked again as block 2 came due");
   await page.settle();
   assert.equal(litBlock(row), "li:the rewrite is a draft");
 
   // ...and is lit again on a row the poll rebuilds under it.
   await reReadChannel(page);
   assert.equal(litBlock(page.el("discord-log").children[0]), "li:the rewrite is a draft", "the rebuild lost the light");
+});
+
+/** The wakeup `announceAt` arms for a block due at `due`, seen from an audio clock at `clock`. */
+const announceWakeupMs = (due, latency, clock) => Math.max(1, Math.round((due + latency - clock) * 1000));
+
+/**
+ * `#3398 highlighted-paragraph-hold`. A three-block read whose whole audio has arrived and been
+ * scheduled before the audio clock moves at all: a minute a block (600 frames at 10 a second,
+ * since duration is the fact that matters), through the drained cascade that starts each block
+ * where the one before it ends, however far ahead that is. `due` is where each block's speech
+ * was actually scheduled, read back off the sources rather than assumed from the cushion.
+ */
+async function readScheduledMinutesAhead({ outputLatency = 0 } = {}) {
+  const { page, rows } = await blockedRead();
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  page.audio.outputLatency = outputLatency;
+  const feed = async (at) => {
+    page.audioStreams[at].controller.bytes(joined(wavHeader(10, 1), pcm(...new Array(600).fill(0x2000))));
+    await page.settle();
+  };
+  const drop = async (at) => {
+    page.audioStreams[at].controller.drop();
+    await page.settle();
+  };
+  await feed(0);
+  await feed(1);
+  await drop(0);
+  await feed(2);
+  await drop(1);
+  await drop(2);
+  const spoken = [...page.audio.sources].filter((source) => source.buffer.getChannelData(0)[0] !== 0)
+    .sort((a, b) => a.startedAt - b.startedAt);
+  assert.equal(spoken.length, 3, "the premise: the cascade didn't schedule all three blocks ahead");
+  assert.ok(spoken[1].startedAt - spoken[0].startedAt > 59 && spoken[2].startedAt - spoken[1].startedAt > 59,
+    "the premise: the later blocks aren't minutes ahead of the clock");
+  assert.equal(page.audio.currentTime, 0, "the premise: the audio clock moved while the blocks were scheduling");
+  return { page, due: spoken.map((source) => source.startedAt), row: () => page.el("discord-log").children[0] };
+}
+
+test("`#3398 highlighted-paragraph-hold`: a pause that outlasts the wall timers of blocks scheduled minutes ahead lights none of them until the audio clock reaches each", async () => {
+  const { page, due, row } = await readScheduledMinutesAhead();
+  // Two seconds in, block 0 is the one being heard.
+  page.audio.currentTime = 2;
+  assert.equal(page.expireTimers(announceWakeupMs(due[0], 0, 0)), 1, "nothing waited for block 0 to be heard");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.");
+
+  // Pause from the Read button, then let five minutes of wall time go by while the audio clock
+  // stands still: both future blocks' timers run out under the hold, and so does the bounded
+  // poll each of them rearms. Neither is heard, so neither lights.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "suspended", "the premise: Pause didn't stop the audio clock");
+  assert.equal(page.el("read-aloud-label").text(), "Resume");
+  page.setClock(page.clock() + 5 * 60_000);
+  assert.equal(page.expireTimers(announceWakeupMs(due[1], 0, 0)), 1, "nothing waited for block 1 to be heard");
+  assert.equal(page.expireTimers(announceWakeupMs(due[2], 0, 0)), 1, "nothing waited for block 2 to be heard");
+  await page.settle();
+  assert.equal(page.expireTimers(250), 2, "the held blocks didn't look again");
+  await page.settle();
+  assert.equal(page.audio.currentTime, 2, "the held audio clock moved");
+  assert.equal(litBlock(row()), "p:The run finished.", "the light moved on while the read was held");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+
+  // Resuming doesn't announce them either. This is the reported bug: the held check used to
+  // leave no trace, so the first poll after Resume said `playing` for blocks minutes away.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "running", "Resume didn't start the audio clock again");
+  assert.equal(page.expireTimers(250), 2, "nothing looked again once the read resumed");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.", "Resume lit a block the voice hadn't reached");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+
+  // Each block lights only when the clock reaches it. A wakeup arriving two seconds early
+  // rearms for the two seconds left rather than deciding anything.
+  const wakeups = [announceWakeupMs(due[1], 0, 2), announceWakeupMs(due[2], 0, 2)];
+  page.audio.currentTime = due[1] - 2;
+  assert.equal(page.expireTimers(wakeups[0]), 1, "block 1 had no wakeup after Resume");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.", "an early wakeup lit block 1");
+  page.audio.currentTime = due[1];
+  assert.equal(page.expireTimers(2000), 1, "block 1 didn't look again when it came due");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the budget landed");
+  page.audio.currentTime = due[2] - 2;
+  assert.equal(page.expireTimers(wakeups[1]), 1, "block 2 had no wakeup after Resume");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the budget landed", "an early wakeup lit block 2");
+  page.audio.currentTime = due[2];
+  assert.equal(page.expireTimers(2000), 1, "block 2 didn't look again when it came due");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the rewrite is a draft");
+  assert.equal(page.el("read-steer-count").text(), "3 of 3");
+});
+
+test("`#3398 highlighted-paragraph-hold`: a pause that begins and ends before a scheduled block's timer fires doesn't light it early, and a changed output latency is reread", async () => {
+  const { page, due, row } = await readScheduledMinutesAhead({ outputLatency: 0.25 });
+  page.audio.currentTime = 2;
+  assert.equal(page.expireTimers(announceWakeupMs(due[0], 0.25, 0)), 1, "nothing waited for block 0 to be heard");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.");
+
+  // The whole pause fits between the future blocks' scheduling and their timers firing, so no
+  // check ever sees the read held or the clock suspended: the state the old code waited for
+  // never appears. The route to the speaker also gets slower under the pause, as a Bluetooth
+  // sink taking over would make it.
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "suspended", "the premise: Pause didn't stop the audio clock");
+  page.setClock(page.clock() + 3 * 60_000);
+  page.audio.outputLatency = 0.75;
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(page.audio.state, "running", "Resume didn't start the audio clock again");
+  assert.equal(page.audio.currentTime, 2, "the held audio clock moved");
+
+  // Now the original wall timers run out, minutes of audio before their blocks. Each wakeup
+  // rearms for what's actually left, new latency included, and the light stays where the
+  // voice is.
+  assert.equal(page.expireTimers(announceWakeupMs(due[1], 0.25, 0)), 1, "nothing waited for block 1 to be heard");
+  assert.equal(page.expireTimers(announceWakeupMs(due[2], 0.25, 0)), 1, "nothing waited for block 2 to be heard");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.", "a wall timer spent by the pause lit a future block");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+
+  // A block's first sample being due isn't it reaching the speaker: at `due` itself a wakeup
+  // still waits out the latency the route has now, and only the clock reaching `due` plus
+  // that latency lights it.
+  page.audio.currentTime = due[1];
+  assert.equal(page.expireTimers(announceWakeupMs(due[1], 0.75, 2)), 1, "block 1 had no wakeup after its timer ran out");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.", "block 1 lit before its samples reached the speaker");
+  page.audio.currentTime = due[1] + 0.75;
+  assert.equal(page.expireTimers(750), 1, "block 1 didn't look again as it reached the speaker");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the budget landed");
+  page.audio.currentTime = due[2];
+  assert.equal(page.expireTimers(announceWakeupMs(due[2], 0.75, 2)), 1, "block 2 had no wakeup after its timer ran out");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the budget landed", "block 2 lit before its samples reached the speaker");
+  page.audio.currentTime = due[2] + 0.75;
+  assert.equal(page.expireTimers(750), 1, "block 2 didn't look again as it reached the speaker");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the rewrite is a draft");
+  assert.equal(page.el("read-steer-count").text(), "3 of 3");
+});
+
+test("`#3398 highlighted-paragraph-hold`: an interrupted clock polls at a bounded rate, a context naming no state is judged by its clock, and a closed one is given up", async () => {
+  const { page, due, row } = await readScheduledMinutesAhead();
+  // Each block below is five milliseconds from due when its wakeup fires, which is where a
+  // frozen clock would spin: what's left never gets any smaller, so a check that trusted it
+  // would rearm a five-millisecond timer for as long as the freeze lasted.
+  //
+  // A context that names no state at all first. Nothing will ever name it running either, so
+  // reading silence as stopped would poll it for good and never announce the block; its clock
+  // decides instead, and the wakeup rearms for the five milliseconds actually left.
+  delete page.audio.state;
+  page.audio.currentTime = due[0] - 0.005;
+  assert.equal(page.expireTimers(announceWakeupMs(due[0], 0, 0)), 1, "nothing waited for block 0 to be heard");
+  page.audio.currentTime = due[0];
+  assert.equal(page.expireTimers(5), 1, "a context naming no state was treated as stopped");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.");
+
+  // Safari's `interrupted`: the clock is frozen, but the read isn't held and the context isn't
+  // suspended, so the suspended-only check saw neither. The poll is the bounded one, it stays
+  // bounded while the interruption lasts, and it announces nothing.
+  page.audio.state = "interrupted";
+  page.audio.currentTime = due[1] - 0.005;
+  assert.equal(page.expireTimers(announceWakeupMs(due[1], 0, 0)), 1, "nothing waited for block 1 to be heard");
+  assert.equal(page.expireTimers(5), 0, "an interrupted clock rearmed a timer for time it isn't keeping");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.", "the light moved on while the clock was interrupted");
+  assert.equal(page.expireTimers(250), 1, "the interrupted block didn't look again");
+  assert.equal(page.expireTimers(5), 0, "the interrupted poll didn't stay bounded");
+  await page.settle();
+  assert.equal(litBlock(row()), "p:The run finished.");
+
+  // The interruption ends with the clock still five milliseconds short: that check rearms for
+  // what's left, and the block lights when the clock reaches it.
+  page.audio.state = "running";
+  assert.equal(page.expireTimers(250), 1, "nothing looked again once the interruption ended");
+  page.audio.currentTime = due[1];
+  assert.equal(page.expireTimers(5), 1, "block 1 didn't look again when it came due");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the budget landed");
+
+  // Closed is terminal, so it isn't polled either: the context never resumes and this player's
+  // samples won't sound on it, which leaves a poll nothing to wait for and an announcement
+  // nothing to announce. The light stays on the last block that was heard.
+  page.audio.state = "closed";
+  page.audio.currentTime = due[2] - 0.005;
+  assert.equal(page.expireTimers(announceWakeupMs(due[2], 0, 0)), 1, "nothing waited for block 2 to be heard");
+  assert.equal(page.expireTimers(5), 0, "a closed clock rearmed a timer for time it isn't keeping");
+  assert.equal(page.expireTimers(250), 0, "a closed context was polled for a resume that can't come");
+  await page.settle();
+  assert.equal(litBlock(row()), "li:the budget landed", "a block lit on a context that never played it");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3");
 });
 
 test("`#2058 vibe-talk-reader-arrows-instant`: an arrow press paints its block before slow speech answers, rapid presses land right, stale audio never plays", async () => {
