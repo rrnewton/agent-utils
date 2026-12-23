@@ -618,6 +618,33 @@ settingsReadouts.serverHost();
 // until then.
 var mainFollowState = null;
 
+// The block a Documents reader's eye is on: the first drawn block of the open document reaching
+// past the scroller's head, as `scrollAnchor` names the channel's row. The document keeps the
+// chips' and the read strip's measured room under itself, so a clearance change moves the
+// document's foot the way it moves a channel list's, and the keepers below need the reader's
+// block to hold. Null on the documents list, which keeps no such room, and in every other view.
+function documentsScrollAnchor(area) {
+  try {
+    if (screens.view() !== "docs" || el("pane-docs").hidden || el("docs-reader").hidden) return null;
+    const edge = area.getBoundingClientRect().top;
+    let last = null;
+    for (const block of el("doc-body").children) {
+      const box = block.getBoundingClientRect();
+      if (!(box.height > 0)) continue;
+      last = block;
+      if (box.bottom > edge) return block;
+    }
+    return last;
+  } catch (_error) {
+    return null;
+  }
+}
+
+/** The place a clearance change holds: the document's block in Documents, else the channel's row. */
+function clearanceScrollAnchor(area) {
+  return screens.view() === "docs" ? documentsScrollAnchor(area) : scrollKeeping.scrollAnchor(area);
+}
+
 
 let scrollToolsHeight = 0;
 if (typeof window.ResizeObserver === "function") {
@@ -631,8 +658,13 @@ if (typeof window.ResizeObserver === "function") {
     // the end of the list it is: the chips changed because the entry opened the message's fold.
     const landed = screens.screen() === "main" && screens.view() === "discord" && entryLandingHolds();
     // `#243 filter-keeps-selection`: nor one whose message a filter change holds in place. `#241 voice-composer`:
-    // the call's transcript follows too, not only the channel.
-    const pinned = !landed && screens.screen() === "main" && chipsFollowFoot(area, grew);
+    // the call's transcript follows too, not only the channel. Documents never does: the document
+    // keeps this room under itself, so the Newest chip going as the reader reaches the end took
+    // the room out of the foot and the clamp dropped every block by it, while a chip arriving
+    // would have taken a reader at the end down to a foot that is only room. The shrink below
+    // holds the block being read instead, as it holds the channel's row.
+    const inDocs = screens.view() === "docs";
+    const pinned = !landed && !inDocs && screens.screen() === "main" && chipsFollowFoot(area, grew);
     // `#2424` (owner 2026-11-27, rule 370): the chips' row shrinking (the jump's pill going as a search
     // narrows the list, a chip leaving) takes its room out of the channel list's foot. A reader near
     // the foot was then dropped by the browser's clamp, every row moving down by the room in one frame,
@@ -640,8 +672,8 @@ if (typeof window.ResizeObserver === "function") {
     // before the room changes and held at its top after, with room at the foot where the clamp would
     // move it, as `#2367` holds it for the read strip; the reader's next scroll gives the room back.
     const shrank = !landed && !pinned && height < previousHeight && screens.screen() === "main" &&
-      screens.view() === "discord";
-    const readRow = shrank ? scrollKeeping.scrollAnchor(area) : null;
+      (screens.view() === "discord" || inDocs);
+    const readRow = shrank ? clearanceScrollAnchor(area) : null;
     const readTop = readRow ? readRow.getBoundingClientRect().top : 0;
     const room = height > 0 ? `calc(${height}px + 0.5rem)` : "0px";
     // `#280`: the lists and their boxes, inside #screen-main, are written only while it shows
@@ -694,15 +726,18 @@ function measureReadSteer() {
   // reader at the foot to the new foot (on a phone the list's end rises by the strip's height, and
   // the message being read went up with it): the list keeps its scroll position, the row being read
   // keeps its top, and the end slips below the strip, offered by the jump, as `#2354` holds the other
-  // growth the reader did not cause there. The call transcript follows its foot as before (`#431`).
-  const holdsReader = resized && screens.view() === "discord";
+  // growth the reader did not cause there. A document is the same case now that it keeps the
+  // strip's room under itself: Read pressed at a document's end lit the first block on screen
+  // and this measure then took the reader to a new foot a strip's height further down, leaving
+  // the lit block above the screen. The call transcript follows its foot as before (`#431`).
+  const holdsReader = resized && (screens.view() === "discord" || screens.view() === "docs");
   const pinned = !landed && !holdsReader && screens.screen() === "main" && chipsFollowFoot(area, grew);
   // `#2367 vibe-talk-read-row-moves-start-stop` (b), rule 370: the frame growing back (a read
   // stopping) leaves a reader further down than the list now overflows, and the browser's clamp
   // drops every row by the difference in one frame. The row the reader's eye is on is taken before
   // the frame changes and held at its top after it, with room at the foot where the clamp moved it,
   // as `#2346` holds a landed row; the reader's next scroll gives the room back.
-  const held = holdsReader && screens.screen() === "main" ? scrollKeeping.scrollAnchor(area) : null;
+  const held = holdsReader && screens.screen() === "main" ? clearanceScrollAnchor(area) : null;
   const heldTop = held ? held.getBoundingClientRect().top : 0;
   geometry.write("--read-steer-clearance", room);
   // `scrubber-full-width`. The height itself, without the air: on a phone the strip playing is a

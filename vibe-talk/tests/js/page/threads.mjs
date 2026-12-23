@@ -629,8 +629,8 @@ test("ON THE CALL'S VIEW TOO, the chips' room growing under the box keeps a foll
   assert.equal(await run(SCRIPT), true, "the chips' room grew and left the following reader short of the foot");
   // THE CONTROL: the re-pin as it was, for the channel only. The reader is left short.
   const control = await run(await brokenScript(
-    'const pinned = !landed && screens.screen() === "main" && chipsFollowFoot(area, grew);',
-    'const pinned = !landed && screens.screen() === "main" && screens.view() === "discord" && chipsFollowFoot(area, grew);',
+    'const pinned = !landed && !inDocs && screens.screen() === "main" && chipsFollowFoot(area, grew);',
+    'const pinned = !landed && !inDocs && screens.screen() === "main" && screens.view() === "discord" && chipsFollowFoot(area, grew);',
   ));
   assert.equal(control, false, "the model does not grow the room, so this test says nothing");
 });

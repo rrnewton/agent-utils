@@ -27,6 +27,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import browser_waits
 import offline_cache_browser as fixture
 from inline_reply_browser import sign_in
 from offline_cache_browser import Json, check
@@ -167,6 +168,7 @@ def run(chromium: BrowserType, args: argparse.Namespace, pace_supported: bool) -
                         viewport={"width": width, "height": height}, color_scheme=scheme,
                         has_touch=touch, is_mobile=touch)
                     version = context.browser.version if context.browser else "Chromium"
+                    browser_waits.hot_host_timeouts(context)
                     page = context.pages[0]
                     errors: list[str] = []
                     page.on("pageerror", lambda error: errors.append(str(error)))

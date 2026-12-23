@@ -3066,6 +3066,108 @@ test("documents reader: Read starts at the first meaningful visible block, witho
   });
 });
 
+test("documents reader: a lit block under the floating strip is scrolled clear, a clear one is left put", async () => {
+  await withReader({ content: LIST_DOC, outline: [] }, async ({ reader, els, reads }) => {
+    const { heading, items, closing } = drawnListBody(els);
+    const place = (el, top, bottom) => { el.getBoundingClientRect = () => ({ top, bottom }); };
+    els["scroll-area"].getBoundingClientRect = () => ({ top: 0, bottom: 600 });
+    place(heading, 0, 50);
+    place(items[0], 50, 150);
+    place(items[1], 150, 250);
+    place(items[2], 250, 350);
+    // Inside the scroller, but in the 140px its scroll padding keeps for
+    // the chips and a desk's floating read strip: not in view.
+    place(closing, 500, 560);
+    const saved = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = () => ({ scrollPaddingBottom: "140px" });
+    try {
+      reader.readAloud();
+      const report = reads[0].onReadingBlock;
+      report(2);
+      assert.deepEqual(items[1].scrolls, [], "a block standing clear was scrolled anyway");
+      report(4);
+      assert.deepEqual(closing.scrolls, [{ block: "nearest" }],
+        "the lit block stayed under the strip");
+    } finally {
+      if (saved === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = saved;
+    }
+  });
+});
+
+test("documents reader: a body tap's block stays put through the jump's reports (#2266)", async () => {
+  // One reader per scenario: the blocks stand at `spans` in a 600px
+  // scroller whose scroll padding keeps 140px for the strip, a read
+  // stands, and block 2 is tapped before `checkAfter` drives the
+  // owner's reports. The mock owner speaks nothing on its own, so every
+  // report below is one the test names.
+  const scenario = async (spans, checkAfter) => {
+    await withReader({ content: LIST_DOC, outline: [] }, async (ctx) => {
+      const drawn = drawnListBody(ctx.els);
+      ctx.els["scroll-area"].getBoundingClientRect = () => ({ top: 0, bottom: 600 });
+      const placeAll = (blocks) => {
+        [blocks.heading, ...blocks.items, blocks.closing].forEach((el, at) => {
+          const [top, bottom] = spans[at];
+          el.getBoundingClientRect = () => ({ top, bottom });
+        });
+      };
+      placeAll(drawn);
+      const saved = globalThis.getComputedStyle;
+      globalThis.getComputedStyle = () => ({ scrollPaddingBottom: "140px" });
+      try {
+        ctx.reader.readAloud();
+        await flush(dispatchClick(ctx.els["doc-body"], { target: drawn.items[1] }));
+        assert.equal(ctx.reads.length, 2, "the body tap started no jump");
+        assert.deepEqual(ctx.readFroms[1], { part: 0, block: 2 }, "the tap did not name its block");
+        await checkAfter({ ...ctx, drawn, report: ctx.reads[1].onReadingBlock });
+      } finally {
+        if (saved === undefined) delete globalThis.getComputedStyle; else globalThis.getComputedStyle = saved;
+      }
+    });
+  };
+  // Neither placement stands wholly clear, in the two ways a tapped
+  // block fails to: cut off by the scroller's head, and ending under
+  // the strip's padding. The block after it isn't clear either.
+  const placements = {
+    "top cut by 31px": [[-220, -170], [-170, -31], [-31, 100], [500, 560], [560, 620]],
+    "ending under the padding": [[0, 50], [50, 150], [400, 560], [560, 640], [640, 720]],
+  };
+  for (const [name, spans] of Object.entries(placements)) {
+    await scenario(spans, async ({ drawn, report }) => {
+      // What a jump actually reports: its own paint, the old read's
+      // stop inside the rebuild, the rebuilt read's start on the same
+      // block, and the next spoken piece of it. The null is the gap a
+      // one-report guard fell through, and the next piece is why
+      // deduplicating the owner's reports wouldn't be enough either.
+      for (const [what, block] of [["the jump paint", 2], ["the rebuild's stop", null],
+        ["the rebuilt read's start", 2], ["the next piece", 2]]) {
+        report(block);
+        assert.deepEqual(drawn.items[1].scrolls, [], `${name}: ${what} yanked the tapped block`);
+      }
+      report(3);
+      assert.deepEqual(drawn.items[2].scrolls, [{ block: "nearest" }],
+        `${name}: the following block wasn't scrolled clear`);
+      // The different report ended the memory, so the tapped block
+      // isn't exempt for good.
+      report(2);
+      assert.deepEqual(drawn.items[1].scrolls, [{ block: "nearest" }],
+        `${name}: a later landing on the tapped block still kept the tap's scroll`);
+    });
+  }
+  // A fresh Read to the very block a tap left standing scrolls it
+  // clear: only a body tap remembers, and the navigator's cells take
+  // this same non-tap start.
+  await scenario(placements["top cut by 31px"], async ({ reader, drawn, reads, readFroms, report }) => {
+    report(2);
+    report(null);
+    reader.readAloud();
+    assert.deepEqual(readFroms.at(-1), { part: 0, block: 2 },
+      "the fresh Read didn't start at the tapped block, so this proves nothing");
+    reads.at(-1).onReadingBlock(2);
+    assert.deepEqual(drawn.items[1].scrolls, [{ block: "nearest" }],
+      "a fresh Read kept the earlier tap's scroll instead of landing its block clear");
+  });
+});
+
 test("documents reader: a tap on a block reads from that block only while reading (#1505, #1543)", async () => {
   await withReader({ content: LIST_DOC, outline: [] }, async ({ reader, els, reads, readFroms }) => {
     const { items } = drawnListBody(els);

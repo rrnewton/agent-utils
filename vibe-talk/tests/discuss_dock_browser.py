@@ -376,19 +376,58 @@ def walk_phone(page: Page, base: str, width: int, height: int) -> None:
         timeout=browser_waits.HANG_BACKSTOP_MS)
 
     # (a) The list scrolls to its true bottom inside the visible upper area:
-    # at the end the list's foot (the channel composer) stands fully in the
-    # upper area, and the last message row can be stood fully there too —
-    # neither is under the panel.
-    page.evaluate("() => { const a = document.getElementById('scroll-area');"
-                  " a.scrollTop = a.scrollHeight; }")
-    page.wait_for_function("""() => {
-      const area = document.getElementById('scroll-area');
-      const box = area.getBoundingClientRect();
-      const foot = document.getElementById('channel-composer')
-        .getBoundingClientRect();
-      return area.scrollTop + area.clientHeight >= area.scrollHeight - 2
-        && foot.bottom <= box.bottom + 1.5 && foot.top >= box.top - 1.5;
-    }""", timeout=browser_waits.HANG_BACKSTOP_MS)
+    # at the end the list's foot (the channel composer) ends above the panel
+    # with its Send fully in the upper area, and the last message row can be
+    # stood fully there too — neither is under the panel.
+    #
+    # The whole composer need not fit at once. A summaries-health notice, or
+    # the marker its dismissal leaves, takes an in-flow row above the list,
+    # so at half height the composer can stand taller than the room left;
+    # asking for its top as well made this wait unsatisfiable however far
+    # the list scrolled. The reachable foot and a wholly visible Send are
+    # the contract here.
+    #
+    # Go there as the reader does, with End on the focused list, rather than
+    # one programmatic scrollTop write. The citation above armed the scroll
+    # owner's stay-put hold, and the owner can put a bare write back while
+    # it yields to a reader's own key; a passive wait after that one write
+    # then has nothing left to change. Focus first, since End on the Discuss
+    # title bar the double-click left focused would resize the pane instead.
+    page.locator("#scroll-area").focus()
+    page.keyboard.press("End")
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+    while True:
+        foot_geo = page.evaluate("""() => {
+          const area = document.getElementById('scroll-area');
+          const box = area.getBoundingClientRect();
+          const foot = document.getElementById('channel-composer')
+            .getBoundingClientRect();
+          const send = document.getElementById('channel-send')
+            .getBoundingClientRect();
+          const panel = document.getElementById('discuss-panel')
+            .getBoundingClientRect();
+          return {scrollTop: area.scrollTop, clientHeight: area.clientHeight,
+                  scrollHeight: area.scrollHeight,
+                  areaTop: box.top, areaBottom: box.bottom,
+                  footTop: foot.top, footBottom: foot.bottom,
+                  footHeight: foot.height,
+                  sendTop: send.top, sendBottom: send.bottom,
+                  sendHeight: send.height, panelTop: panel.top};
+        }""")
+        if (foot_geo["scrollHeight"] - foot_geo["scrollTop"]
+                - foot_geo["clientHeight"] <= 2
+                and abs(foot_geo["areaBottom"] - foot_geo["panelTop"]) <= 2
+                and foot_geo["footBottom"] <= foot_geo["areaBottom"] + 1.5
+                and foot_geo["footBottom"] > foot_geo["areaTop"]
+                and foot_geo["sendHeight"] > 0
+                and foot_geo["sendTop"] >= foot_geo["areaTop"] - 1.5
+                and foot_geo["sendBottom"] <= foot_geo["areaBottom"] + 1.5):
+            break
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                "the list never stood at its true bottom above the docked "
+                f"panel with Send wholly visible: {foot_geo}")
+        page.wait_for_timeout(50)
     page.wait_for_function("""() => {
       const area = document.getElementById('scroll-area');
       const rows = [...area.querySelectorAll('[data-ids]')]
