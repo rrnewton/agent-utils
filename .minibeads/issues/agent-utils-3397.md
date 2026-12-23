@@ -43,20 +43,27 @@ heading, so pressing 14 reads its headers and first chunk in document
 order. Because only the read's ancestors expand, 14.1 and then 14.1.1 enter
 the row as the reading reaches them.
 
-Two choices the request didn't settle, recorded as choices rather than as
+Three choices the request didn't settle, recorded as choices rather than as
 the owner's answer. Ancestors stay as cells of their own — 13 and 13.1 stand
 while 13.1.2 reads — because the top level is whole anyway and a parent cell
 is how a reader jumps back to a section's start. And the ellipsis applies at
 every expanded level, not only to the current section's siblings, since
 aunts and uncles are siblings of an ancestor and one rule read in both
 directions is what makes the backwards side mirror the forwards one. The
-window itself lives in one function, so either choice is a small change if
-the owner wants it otherwise.
+window itself lives in one function, so any of them is a small change if
+the owner wants it otherwise. A run of exactly one hidden section also
+takes an ellipsis rather than the section's own cell, which costs a cell
+to hide a number that would have fitted in it; one uniform window is the
+argument, and it isn't obviously right.
 
-The section row rebuilds in place when the slice changes, centring the
-current section so its context shows on both sides and moving focus to the
-same cell or to the ellipsis that now covers it. Reports inside one slice
-don't move the row at all. The chunk row below isn't rebuilt or changed here; that's separate work,
+The section row rebuilds in place when the slice changes, and a change of
+section centres the current one so its context shows on both sides —
+keyed to the section rather than the slice, since a flat document keeps
+one slice the whole way, and owed until the strip has a width to measure.
+Focus lands on the same cell or the ellipsis that now covers it, a reader
+who walked focus elsewhere keeps their place, a pointer standing in the
+row holds the render until its click has landed, and a block report inside
+one section doesn't move the row at all. The chunk row below isn't rebuilt or changed here; that's separate work,
 and the two meet at assembly if their paths overlap.
 
 # Acceptance Criteria
@@ -71,8 +78,9 @@ and the two meet at assembly if their paths overlap.
 - Pressing a collapsed top-level section starts at its heading and the row
   expands as the read crosses into its subsections, in a real browser by
   click and touch, and arrow keys walk section and ellipsis cells alike.
-- Focus and scroll survive the row changing under the reader, and the chunk
-  row's cells and targets don't change.
+- A read opening deep centres its section, a move inside one slice centres
+  too, scrolling ahead survives the next block's report, focus survives the
+  row changing under the reader, and the chunk row's cells aren't replaced.
 - Focused tests and the full page suite run through the farm route, stills
   cover phone and desktop in light and dark, and a cold review reads the
   finished tree. No deploy or live service is part of this issue.

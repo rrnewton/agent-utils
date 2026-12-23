@@ -930,6 +930,11 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   let navBuiltKey: string | null = null;
   /** The slice the top row currently holds (`#3397`), by cell identity. */
   let navSectionKey: string | null = null;
+  /** The section the top row was last drawn for, and a centring still owed. */
+  let navCurrentSection: number | null = null;
+  let navCentreOwed = false;
+  /** A render held back while a pointer stands in the top row. */
+  let navRenderDeferred = false;
   /** A row drag in flight (`#2266` step D), and the click it must not become. */
   let navDrag: { row: HTMLElement; x: number; left: number; moved: boolean } | null = null;
   let navDragMoved = false;
@@ -991,6 +996,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     if (navDrag === null) return;
     navDragMoved = navDrag.moved;
     navDrag = null;
+    if (!navRenderDeferred) return;
+    // After the click this pointer is about to become, never before it:
+    // refilling the row here would replace the very button being
+    // pressed and swallow the press (`#3397`).
+    setTimeout(() => {
+      if (!navRenderDeferred) return;
+      navRenderDeferred = false;
+      renderNavigator();
+    }, 0);
   }
 
   /** Arrow keys walk the section row's focus, revealing each cell in turn. */
@@ -1105,6 +1119,12 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     return button;
   }
 
+  /** Empty one navigator element, children and all, on any host. */
+  function clearNav(element: HTMLElement): void {
+    if (typeof element.replaceChildren === "function") element.replaceChildren();
+    else element.textContent = "";
+  }
+
   /** Fill the top row with one slice (`#3397`). */
   function fillSectionRow(line: HTMLElement, built: ScrubberNavModel): void {
     if (wholeDocumentOnly(built)) {
@@ -1148,7 +1168,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       if (!Number.isInteger(focusSection)) focusSection = built.currentSection;
     }
     const left = typeof line.scrollLeft === "number" ? line.scrollLeft : null;
-    line.textContent = "";
+    clearNav(line);
     fillSectionRow(line, built);
     if (left !== null) line.scrollLeft = left;
     if (focusSection !== null) {
@@ -1163,26 +1183,35 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   }
 
   /**
-   * Centre the current section in the top row when its slice changes
-   * (`#3397`): the slice exists to show the context around the read,
-   * and a current cell left at whichever edge it entered by shows only
-   * half of it. The browser clamps the scroll, so a read near either
-   * end of the document simply stands as centred as the row allows.
-   * Reports inside one slice don't come here, so the row doesn't move
-   * under a reader while their section reads.
+   * Centre the current section in the top row (`#3397`), and say
+   * whether the row could be measured at all. The slice exists to show
+   * the context around the read, and a current cell left at whichever
+   * edge it entered by shows only half of it. The browser clamps the
+   * scroll, so a read near either end of the document simply stands as
+   * centred as the row allows. A reader who has walked focus somewhere
+   * else in the row keeps their place instead: their deliberate
+   * position outranks the read's, so this says it's done without
+   * moving anything.
    */
-  function centreCurrentSection(nav: HTMLElement, built: ScrubberNavModel): void {
+  function centreCurrentSection(nav: HTMLElement, built: ScrubberNavModel): boolean {
     const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
-    if (line === undefined || typeof line.getBoundingClientRect !== "function") return;
-    if (typeof line.clientWidth !== "number" || line.clientWidth === 0) return;
+    if (line === undefined || typeof line.getBoundingClientRect !== "function") return false;
+    if (typeof line.clientWidth !== "number" || line.clientWidth === 0) return false;
+    if (typeof document !== "undefined" && document.activeElement !== null
+        && typeof line.contains === "function" && line.contains(document.activeElement)) {
+      const active = document.activeElement as HTMLElement;
+      const named = typeof active.getAttribute === "function" ? active.getAttribute("data-section") : null;
+      if (named !== null && Number(named) !== built.currentSection) return true;
+    }
     const at = Math.max(0, built.sections.findIndex((cell) => cell.current));
     const cell = line.querySelectorAll(".doc-nav-section")[at] as HTMLElement | undefined;
-    if (cell === undefined || typeof cell.getBoundingClientRect !== "function") return;
+    if (cell === undefined || typeof cell.getBoundingClientRect !== "function") return false;
     const rowBox = line.getBoundingClientRect();
     const cellBox = cell.getBoundingClientRect();
     line.scrollLeft = Math.round(line.scrollLeft
       + (cellBox.left + cellBox.right) / 2 - (rowBox.left + rowBox.right) / 2);
     updateRowClip(line);
+    return true;
   }
 
   function buildNavigatorDom(nav: HTMLElement, built: ScrubberNavModel): void {
@@ -1195,7 +1224,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       focusStart = typeof active.getAttribute === "function" ? active.getAttribute("data-start") : null;
       focusChunk = typeof active.className === "string" && active.className.includes("doc-nav-chunk");
     }
-    nav.textContent = "";
+    clearNav(nav);
     const sectionsLine = document.createElement("div");
     sectionsLine.className = "doc-nav-row doc-nav-sections";
     sectionsLine.setAttribute("role", "group");
@@ -1248,21 +1277,14 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       if (heard) el.setAttribute("data-heard", "");
       else el.removeAttribute("data-heard");
     };
-    let currentSectionButton: Element | undefined;
     let currentChunkButton: Element | undefined;
     const sectionButtons = nav.querySelectorAll(".doc-nav-section");
     if (wholeDocumentOnly(built)) {
-      if (sectionButtons[0] !== undefined) {
-        mark(sectionButtons[0], true, false);
-        currentSectionButton = sectionButtons[0];
-      }
+      if (sectionButtons[0] !== undefined) mark(sectionButtons[0], true, false);
     } else {
       built.sections.forEach((cell, at) => {
         const button = sectionButtons[at];
-        if (button !== undefined) {
-          mark(button, cell.current, cell.heard);
-          if (cell.current) currentSectionButton = button;
-        }
+        if (button !== undefined) mark(button, cell.current, cell.heard);
       });
     }
     const chunkButtons = nav.querySelectorAll(".doc-nav-chunk");
@@ -1275,10 +1297,15 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         if (cell.current) currentChunkButton = button;
       }
     });
-    for (const current of [currentSectionButton, currentChunkButton]) {
-      // `#2624`: a chunk's parent is its group wrap; its row stands above it.
-      const row = current === undefined ? null : navRowOf(current);
-      if (current !== undefined && row) scrollCellIntoRow(row, current as HTMLElement);
+    // The chunk row still follows its current tick (`#2624`: a chunk's
+    // parent is its group wrap; its row stands above it). The top row
+    // doesn't come here at all (`#3397`): a paint that dragged it back
+    // on every block would take the row away from a reader who had
+    // scrolled ahead to look at a later section, so only a change of
+    // section moves it, by centring.
+    const chunkRow = currentChunkButton === undefined ? null : navRowOf(currentChunkButton);
+    if (currentChunkButton !== undefined && chunkRow) {
+      scrollCellIntoRow(chunkRow, currentChunkButton as HTMLElement);
     }
     nav.querySelectorAll(".doc-nav-row").forEach((row) => updateRowClip(row as HTMLElement));
   }
@@ -1291,19 +1318,36 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       return;
     }
     if (!nav) return;
-    if (!readingActive || navBlocks === null || navModel === null) {
+    const forget = (): void => {
       nav.hidden = true;
       navBuiltKey = null;
       navSectionKey = null;
+      navCurrentSection = null;
+      navCentreOwed = false;
+      navRenderDeferred = false;
+    };
+    if (!readingActive || navBlocks === null || navModel === null) {
+      forget();
       return;
     }
     const built = buildScrubberNav(navBlocks, navModel, navBlock);
     if (built.sections.length + built.chunks.length <= 1) {
-      nav.hidden = true;
-      navBuiltKey = null;
-      navSectionKey = null;
+      forget();
       return;
     }
+    // `#3397`: a pointer standing in the top row outranks a report.
+    // Refilling under it would replace the button being pressed, so
+    // the click would land on the row and read from nowhere, and a drag
+    // would snap back to where it began. The position is already kept
+    // in `navBlock`; the pointer's own release renders it, after the
+    // click it becomes.
+    if (navDrag !== null && navBuiltKey !== null
+        && typeof navDrag.row.className === "string"
+        && navDrag.row.className.split(/\s+/).includes("doc-nav-sections")) {
+      navRenderDeferred = true;
+      return;
+    }
+    navRenderDeferred = false;
     nav.hidden = false;
     // `#2624`: the chunk row holds every group, so the navigator is
     // built once per document. `#3397`: the top row's slice follows the
@@ -1311,20 +1355,28 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // inside one slice still only moves the markings.
     const key = `${readKey}`;
     const sectionKey = sectionRowKey(built);
-    let sliceChanged = false;
     if (key !== navBuiltKey) {
       buildNavigatorDom(nav, built);
       navBuiltKey = key;
-      sliceChanged = true;
-    } else if (sectionKey !== navSectionKey) {
-      if (!refillSectionRow(nav, built)) buildNavigatorDom(nav, built);
-      sliceChanged = true;
+      navCurrentSection = null;
+    } else if (sectionKey !== navSectionKey && !refillSectionRow(nav, built)) {
+      buildNavigatorDom(nav, built);
     }
     navSectionKey = sectionKey;
+    // Centring follows the section rather than the slice: a flat
+    // document, or a step between siblings of a short list, keeps one
+    // slice the whole way and still owes the reader their context.
+    if (built.currentSection !== navCurrentSection) {
+      navCurrentSection = built.currentSection;
+      navCentreOwed = true;
+    }
     paintNavigator(nav, built);
     // After the paint, because the current cell's title only stands
     // once it's marked current, and the centring needs its real width.
-    if (sliceChanged) centreCurrentSection(nav, built);
+    // A row with no width yet — a read starting deep while the strip
+    // still stands hidden, or a view the reader has switched away from
+    // — keeps the debt for the first report that can measure it.
+    if (navCentreOwed && centreCurrentSection(nav, built)) navCentreOwed = false;
   }
 
   /** The attribute on the block being read: read-aloud's own for a message's block. */
