@@ -62236,21 +62236,36 @@ def test_release_frozen_incomplete_refuses_a_recorded_result(
     assert frozen_release_notes(project) == []
 
 
-@pytest.mark.ordinary_environment
 @pytest.mark.parametrize(
     "boundary",
-    ("after-ownerless-validate-journal", "after-ownerless-validate-remove", "tampered-bundle"),
+    (
+        "after-ownerless-validate-journal",
+        "after-ownerless-validate-remove",
+        pytest.param(
+            "tampered-bundle", marks=pytest.mark.ordinary_environment
+        ),
+    ),
 )
 def test_release_frozen_incomplete_resumes_from_its_journal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], boundary: str,
+    capsys: pytest.CaptureFixture[str], request: pytest.FixtureRequest,
+    boundary: str,
 ) -> None:
-    if boundary.startswith("after-ownerless-validate-"):
+    reaches_exclusion = boundary.startswith("after-ownerless-validate-")
+    if reaches_exclusion:
         # Only the ownerless-validate boundaries reach the exclusion (#2465).
+        # The censuses and record parser are stubbed and the coordinator is
+        # this process, so those two run as mapped namespace root, which
+        # owns the guard for real, instead of reaching real sudo (#2685).
+        # The tampered bundle refuses on its digest before any exclusion,
+        # so it stays ordinary and keeps running where the namespace
+        # isn't available.
         require_host_temp_exclusion_view(tmp_path)
     project, source, checkout, record, _sidecar = prepare_current_incomplete_frozen_checkout(
         tmp_path, monkeypatch, unpushed_target=True
     )
+    if reaches_exclusion:
+        install_validation_exclusion_fixture(project, monkeypatch, request)
     stop_at = "after-ownerless-validate-journal" if boundary == "tampered-bundle" else boundary
 
     class Interrupted(RuntimeError):
