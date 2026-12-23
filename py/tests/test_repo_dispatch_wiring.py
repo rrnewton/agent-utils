@@ -126,13 +126,23 @@ def test_tracked_python_launchers_are_directly_executable() -> None:
         assert target.stat().st_mode & stat.S_IXUSR, tool
         assert target.read_bytes().startswith(b"#!/usr/bin/env python3\n"), tool
 
+        # A hang backstop, never a startup budget (#3253). This case
+        # only asks whether the link runs, and the heaviest tool,
+        # wrkslots, spends about 4.4 CPU-seconds importing itself
+        # cold on the Python 3.12 the hosted lanes run. Nightly 50794774776 ran this step on a four-CPU
+        # runner beside the Rust workspace build, rustfmt and the
+        # package contract, and fifteen wall seconds wasn't enough
+        # for that import to get its CPU. The graph
+        # step keeps the real ceilings (2400s wall, 300 CPU-s), so
+        # this bound only has to name a launcher that never answers
+        # instead of leaving the step to time out unnamed.
         completed = subprocess.run(
             [str(link), "--version"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=300,
         )
         assert completed.returncode == 0, (
             f"{tool}: direct launcher failed with {completed.returncode}: "
