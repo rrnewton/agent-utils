@@ -158,7 +158,7 @@ import {DISCORD_PAGE_LIMIT, OLDER_TRIGGER_PX} from "../core/channels/index.ts";
 import {isThreadRoot, readLook, unpackHeldMessages, unpackMessages, unpackReadSignature} from "../core/channels/index.ts";
 import {staleWords} from "../present/rows/index.ts";
 import {tokenFingerprint} from "../core/channels/index.ts";
-import {createDocumentsView, createViewSelector, DOC_STATES_KEY} from "../view/documents/index.ts";
+import {createDocumentsView, createViewSelector, DOC_BOOKMARKS_KEY, DOC_STATES_KEY} from "../view/documents/index.ts";
 import {createDiscussView} from "../view/catchup/index.ts";
 import {createGlossaryView, GLOSSARY_HIDDEN_KEY} from "../view/channel/index.ts";
 import {createTimelineView} from "../view/channel/index.ts";
@@ -1560,6 +1560,7 @@ const documentsView = createDocumentsView({
   root: () => document.documentElement,
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),
   nudge: (scroller, delta) => scrollKeeping.nudge(scroller, delta),
+  holdRowAt: (area, row, delta) => scrollKeeping.holdRowAt(area, row, delta),
   toPosition: (scroller, top) => scrollKeeping.toPosition(scroller, top),
   toFoot: (scroller) => scrollKeeping.toFoot(scroller),
   api: (path, options) => api(path, options),
@@ -9857,6 +9858,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get THREADS_UNPACK_LAST_K_KEY() { return THREADS_UNPACK_LAST_K_KEY; },
       get THREAD_CARD_STATES_KEY() { return THREAD_CARD_STATES_KEY; },
       get DOC_STATES_KEY() { return DOC_STATES_KEY; },
+      get DOC_BOOKMARKS_KEY() { return DOC_BOOKMARKS_KEY; },
       get GLOSSARY_HIDDEN_KEY() { return GLOSSARY_HIDDEN_KEY; },
       get SUMMARIZER_BANNER_DISMISSED_KEY() { return SUMMARIZER_BANNER_DISMISSED_KEY; },
       get THREADS_MAIN_KEY() { return THREADS_MAIN_KEY; },

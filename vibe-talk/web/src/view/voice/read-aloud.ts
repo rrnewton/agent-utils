@@ -112,6 +112,13 @@ interface DocumentPayload {
    * left as it was; anything else is a reply opened.
    */
   onReact?: (block: number, text: string) => unknown;
+  /**
+   * `#3400 document-bookmarks`: the Documents reader owns this read, so its
+   * strip offers the bookmark in Auto's slot. Absent where another surface
+   * reads through this owner — a Discuss summary (`#1501`) has no document
+   * to bookmark, and a dead button would be worse than the one that stood.
+   */
+  reader?: boolean;
 }
 /** Fields are filled by the selected transport; guards retain the original read ticket and lifetime rules. */
 interface Playing {
@@ -1391,7 +1398,40 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   /** Tell one document surface its read is gone, once. */
   function clearDocumentSurface(payload: DocumentPayload) {
     if (pendingDocument === payload) pendingDocument = null;
+    // Assembly (`#3397` + `#3400`): a surface told its read is gone isn't
+    // standing either, or a failure inside a jump — the one path that
+    // reaches here without an ordinary stop clearing it — would leave
+    // the bookmark in the strip's slot over nothing.
+    if (standingDocument === payload) { standingDocument = null; renderStripSlot(); }
     if (payload.onReadingBlock) payload.onReadingBlock(null);
+  }
+
+  /**
+   * `#3400 document-bookmarks`. The document read standing, from the moment
+   * its payload is made until an ordinary stop ends it — pending, painted
+   * through a jump, held through a recovery's wait, or playing. This owner
+   * is the only one that knows all four, so the strip's left slot reads it
+   * here rather than the reader inferring a read from position reports: a
+   * recovery's stop reports no block and a failed jump leaves the last
+   * report standing, and either inference showed the wrong button.
+   */
+  let standingDocument: DocumentPayload | null = null;
+
+  /**
+   * The strip's left slot (`#3400`): Auto for a message read, the bookmark
+   * for a document one. Autoplay sweeps unread message rows in a channel
+   * pane and a document read never asks it — heard to its end it goes on to
+   * nothing on either transport — so in the document view the button could
+   * only cycle the channel's mode for later. The bookmark fills the same
+   * fixed box, so the strip's width and the navigator's centring don't move
+   * with the swap.
+   */
+  function renderStripSlot() {
+    const documentRead = standingDocument !== null && standingDocument.reader === true;
+    const bookmark = deps.el("read-bookmark");
+    if (bookmark && bookmark.hidden === documentRead) bookmark.hidden = !documentRead;
+    const autoplay = deps.el("read-autoplay");
+    if (autoplay && autoplay.hidden !== documentRead) autoplay.hidden = documentRead;
   }
   /**
    * `#2721`: the read being started is an autoplay advance (the `autoplay`
@@ -1449,6 +1489,21 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!readEnding && !readJumping) endReadEndReact(nowPlaying === null);
     const wasPending = pendingRead !== null;
     pendingRead = null;
+    // `#3400`: an ordinary stop ends the standing document read and tells
+    // its surface so, playing or not. A jump's or recovery's own teardown
+    // (`readJumping`) keeps it, because the read is being rebuilt, and a
+    // prepare that fails after that comes back here as an ordinary stop —
+    // which is what took the light and the navigator off a read that died
+    // mid-jump, where the early return below used to leave both standing.
+    if (!readJumping && standingDocument !== null) {
+      const ended = standingDocument;
+      standingDocument = null;
+      // Where the pending memory names the same payload, its clear below
+      // (or the playing read's own) carries the one null report.
+      if ((nowPlaying === null || nowPlaying.document !== ended) && pendingDocument !== ended) {
+        ended.onReadingBlock?.(null);
+      }
+    }
     // `#487 read-aloud-recovery`. A read waiting to start again after it was cut off held the media
     // keys and the audio output through the wait, as a jump does; stopped now, it gives them back.
     if (readRecoveryTimer !== null && !readJumping) {
@@ -1475,6 +1530,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         }
         deps.eachColumn(deps.renderChannelRows);
       }
+      // `#3400`: the strip and its slot settle even where nothing played.
+      renderReadSteer();
+      renderReadTransport();
       return;
     }
     const { audio, urls, speechTimer, players } = nowPlaying;
@@ -4114,6 +4172,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const paused = readingPaused();
     const strip = deps.el("read-steer");
     if (strip) strip.setAttribute("data-paused", paused ? "true" : "false");
+    renderStripSlot();
     // `#821 voice-page-read-aloud-react`. React, while a pause holds words to reply to; `#828
     // voice-page-read-nav-center`, and while the read plays, when pressing it pauses on what is being heard.
     // `#2864`: a pause that held no words still has the message's own to reply to.
@@ -4672,17 +4731,22 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         first += 1;
       }
       if (first >= segments.length) {
-        // `#3397`: the read has ended, so its paint and its document
-        // surface end with it. A stop here couldn't say so — inside a
-        // jump's prefix the flag is still up — and telling the payload
-        // alone would leave the painted strip counting nothing.
-        jumpPaint = null;
-        // The flags held a place for this read, and they're why the
-        // strip stands: inside a jump's prefix nothing else can drop
-        // them, so Pause and Stop would stay over nothing.
+        // The read really is over, so it stops pretending to be rebuilt
+        // before it stops (`#3400`), and the flags that held its place go
+        // first (`#3397`). Machinery on a live retained ticket — a held
+        // resume, a retry — reaches this cap synchronously inside a jump,
+        // and a stop under `readJumping` keeps the paint, both document
+        // memories and the strip standing over nothing, while
+        // `readJumpPending`/`readRecovering` are why the strip stands at
+        // all. The caller's `finally` clearing an already-clear flag is
+        // harmless. The ordinary stop then tears down paint, surface and
+        // standing document together; the media session and context a
+        // jump kept for a restart that isn't coming go even where nothing
+        // was playing for the stop to release them from.
         readJumpPending = false;
         readRecovering = false;
-        if (payload !== null) clearDocumentSurface(payload);
+        readJumping = false;
+        stopReading();
         releaseMediaSession();
         quietReadAloudContext();
         setReadState("ready");
@@ -5252,7 +5316,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * read alone. Nothing calls this yet: the documents view wires it in a later stage.
    */
   async function readDocument(
-    doc: { key: string; title?: string; texts: readonly string[]; kinds?: readonly string[]; sections?: readonly number[]; entry?: PreparedEntry | null; onReadingBlock?: DocumentReadingBlock; onReact?: (block: number, text: string) => unknown },
+    doc: { key: string; title?: string; texts: readonly string[]; kinds?: readonly string[]; sections?: readonly number[]; entry?: PreparedEntry | null; onReadingBlock?: DocumentReadingBlock; onReact?: (block: number, text: string) => unknown; reader?: boolean },
     from: ReadFrom | null = null
   ) {
     const tapBegan = speechTimingNow();
@@ -5280,9 +5344,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const keptSurface = !already && from !== null && from.block !== null
       && pendingDocument !== null && pendingDocument.key === key ? pendingDocument : null;
     if (keptSurface !== null) pendingDocument = null;
+    // Assembly: the standing memory (`#3400`) would report the same null
+    // the pending guard exists to prevent, so a kept surface hides both
+    // memories through its own stop and gets both back.
+    const keptStanding = keptSurface !== null && standingDocument !== null
+      && standingDocument.key === key ? standingDocument : null;
+    if (keptStanding !== null) standingDocument = null;
     noteReadStop(already || (nowPlaying === null && pendingRead === null) ? "user_stop" : "superseded");
     stopReading();
     if (keptSurface !== null) pendingDocument = keptSurface;
+    if (keptStanding !== null) { standingDocument = keptStanding; renderStripSlot(); }
     if (already) {
       return;
     }
@@ -5295,7 +5366,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       ...(doc.kinds ? { kinds: doc.kinds } : {}),
       ...(doc.sections ? { sections: doc.sections } : {}),
       ...(doc.onReadingBlock ? { onReadingBlock: doc.onReadingBlock } : {}),
-      ...(doc.onReact ? { onReact: doc.onReact } : {}) };
+      ...(doc.onReact ? { onReact: doc.onReact } : {}),
+      // `#3400`: carried through every rebuild, since a jump and a recovery
+      // re-enter here with the retained payload and this whitening is whole.
+      ...(doc.reader ? { reader: true } : {}) };
+    standingDocument = payload;
+    renderStripSlot();
     pendingDocument = payload;
     if (readAloudPlayback !== "audio") {
       try {

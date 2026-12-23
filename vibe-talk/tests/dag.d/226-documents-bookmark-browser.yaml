@@ -1,0 +1,20 @@
+steps:
+  # `#3400 document-bookmarks` against the real server binary: the bar's
+  # icon and the strip's button in Auto's slot, the blue line's room held
+  # a frame at a time (a short document, the top and the foot included),
+  # the deepest nested item, and the synced bookmark on a fresh device.
+  - group: check
+    job: documents-bookmark-browser
+    desc: the document bookmark lines the first chunk that starts on the screen past a straddler, a chunk covering the screen, the deepest of nested items, and the lit chunk playing and held in Auto's slot, holding its pixel in a short document, at the top and parked at the foot, and syncing in its own key to a fresh device, against the real server at 412x915 touch dark, 1280x800 light and 900x800 with a read playing (#3400)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/documents_bookmark_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 720
+    cpu_timeout: 180
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 150
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

@@ -68,6 +68,9 @@ export const SYNCED_SETTING_KEYS: readonly string[] = [
   "vibe-talk.voice.identities",
   // `#1265 documents-star-hide`. Per-document starred/hidden state, as JSON by document key.
   "vibe-talk.voice.doc-states",
+  // `#3400 document-bookmarks`. Each document's bookmark, in a key of its own: a tab from before
+  // bookmarks rewrites doc-states whole on its next star, and can't write a key it never heard of.
+  "vibe-talk.voice.doc-bookmarks",
   // `#2714 vibe-talk-glossary-hide-terms`. Hidden glossary display terms, as a JSON array.
   "vibe-talk.voice.glossary-hidden",
   // `#2720 vibe-talk-summaries-banner-dismiss`. The dismissed summaries-health failure's

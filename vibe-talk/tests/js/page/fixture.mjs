@@ -625,7 +625,7 @@ const FIXTURE_TREE = {
   // `#1078 bottom-bar-switcher`: Outline and Fetch stand between the hamburger and the switch in
   // Documents, and the switch is last in every view. The trays, menus and tab row hang off the bar
   // out of its flow and stay out of this list, as the fetch menu always has.
-  "control-bar": ["open-settings", "bar-pack", "prompts-tray", "docs-downloaded-toggle", "docs-starred-toggle", "action-menu-open", "doc-outline-open", "docs-fetch", "view-switch"],
+  "control-bar": ["open-settings", "bar-pack", "prompts-tray", "docs-downloaded-toggle", "docs-starred-toggle", "doc-bookmark", "action-menu-open", "doc-outline-open", "docs-fetch", "view-switch"],
   // The reader/call row in the dock, in markup order (`#1781`: tests now cross Documents on
   // the switch's rotation, which moves the audio toggle out of this row and back — a move
   // only a real parent can prove). Its members' heights are not the model's business here.
@@ -2564,6 +2564,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     broadcastSupported: undefined,
     /** Whether client-config says Discuss can run; `undefined` sends nothing, as a server with no summarizer does. */
     discussAvailable: undefined,
+    /**
+     * `#3400 document-bookmarks`. The saved Discuss summary the fake server holds for the channel on
+     * screen, `{text, textHtml, createdMs}`; the preview/record routes below synthesize the wire
+     * shapes around it and `page.messages`, which it covers whole. Null unless a test names one, and
+     * those routes stay unserved then, as they were for every test that only opens the panel.
+     */
+    discussSummary: null,
     /** Whether client-config says WTF? glossary lookups can run (`#2156`); `undefined` sends nothing. */
     glossaryAvailable: undefined,
     /** `#2233`. The terms `GET /api/v1/glossary/terms` serves, each `{ term, definition, source, origin }`. */
@@ -5246,6 +5253,69 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         return json(200, page.mentionPeople
           ? { available: true, people: page.mentionPeople }
           : { available: false, people: [] });
+      }
+      // Discuss's opening reads (`catchup-side-agent`): what a Summarize would cover, and the
+      // saved record a reopen draws with no model call. Served only where a test named
+      // `page.discussSummary`, over `page.messages` whole; nothing asks the model here, so the
+      // POSTs stay unserved. The contract's shapes (`CatchupPreview`, `CatchupRecordResponse`),
+      // though the panel narrows them itself rather than decoding them.
+      const catchup = /^\/api\/v1\/channels\/([^/]+)\/catchup\/(preview|record)(\?.*)?$/.exec(String(path));
+      if (catchup && page.discussSummary) {
+        const query = new URLSearchParams((catchup[3] ?? "").slice(1));
+        const threadId = query.get("thread_id");
+        const view = query.get("view") || "flat";
+        const labelOf = (held) => `${String(held.timestamp).slice(11, 16)} · ${held.author}`;
+        const heldWindow = {
+          count: page.messages.length,
+          unread_count: page.messages.length,
+          read_count: 0,
+          noise_hidden: 0,
+          truncated: false,
+          from_id: page.messages.length > 0 ? String(page.messages[0].id) : null,
+          through_id: page.messages.length > 0 ? String(page.messages.at(-1).id) : null,
+        };
+        if (catchup[2] === "preview") {
+          const channel = page.channels.find((one) => String(one.id) === decodeURIComponent(catchup[1]))
+            || page.channels[0];
+          return json(200, {
+            channel: { alias: null, added: false, ...channel },
+            thread_id: threadId,
+            view,
+            window: heldWindow,
+            unread: page.messages.map((held) => ({
+              id: String(held.id), at_ms: Date.parse(held.timestamp), label: labelOf(held),
+            })),
+          });
+        }
+        const covered = page.messages.map((held) => String(held.id));
+        return json(200, {
+          exists: true,
+          thread_id: threadId,
+          current_summary: {
+            window: heldWindow,
+            covered_ids: covered,
+            markable_ids: covered,
+            cited_ids: [],
+            footer_links: page.messages.map((held) => ({
+              id: String(held.id), label: labelOf(held), thread_id: null,
+            })),
+            text: page.discussSummary.text,
+            text_html: page.discussSummary.textHtml,
+            unknown_terms: [],
+            backend: "the fixture summariser",
+            model: "fixture-model",
+            since_ms: null,
+            view,
+            created_ms: page.discussSummary.createdMs,
+            stamp: {
+              context_ms: 12, model_ms: 340, first_token_ms: null, total_ms: 360,
+              input_tokens: null, output_tokens: null, input_chars: 900,
+              output_chars: page.discussSummary.text.length, unknown_term_count: 0,
+            },
+          },
+          timeline: [],
+          staleness: { new_unread: 0, marked_read: 0 },
+        });
       }
       throw new Error(`the page fetched ${path}, which this fixture does not serve`);
       })();

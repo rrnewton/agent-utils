@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.18.0 — 2026-12-23
+
+A document can carry a bookmark now, the channel's blue line inside the reader. The bottom bar's icon beside the hamburger puts it at the first chunk that starts on the screen, not one that started above the fold and runs through it. While a document reads, the same press stands in the strip where Auto was — Autoplay sweeps unread messages and a document read never asked it anything — and it bookmarks just before the highlighted chunk, playing or held. One line per document rides the synced per-document state beside the star, so your phone and desktop agree, and it follows its paragraph where a changed copy moved it rather than staying on whatever paragraph took its number. (#3400 document-bookmarks)
+
 ## 0.17.5 — 2026-12-23
 
 A deliberate scroll in the frontier row restores against the painted row, so a place near the end isn't clamped by a width that only exists before the current title lands. (#3397 frontier-top-row)

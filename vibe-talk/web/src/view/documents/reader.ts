@@ -30,6 +30,8 @@ import { splitIssueHeader } from "./issueheader.ts";
 import { readerAnchorDelta, readerAnchorOf } from "./viewstate.ts";
 import type { ReaderAnchor } from "./viewstate.ts";
 import { documentLoadFailure, safeSourceHref } from "./loadfailure.ts";
+import { bookmarkBlockIn, bookmarkChunkOnScreen, bookmarkWords } from "./bookmark.ts";
+import type { DocBookmark } from "./bookmark.ts";
 import type { DocumentLoadFailure } from "./loadfailure.ts";
 
 /** What the reader asks of the page. */
@@ -39,6 +41,14 @@ export interface DocumentsReaderDependencies {
   intoView(element: Element, block: string, inline?: string): void;
   /** Move the shared scroller by a measured delta, through the scroll owner (`#1251`). */
   nudge(scroller: HTMLElement, delta: number): void;
+  /**
+   * Hold a block on its pixel after a change moved it by `delta`, through
+   * the scroll owner's room (`#3400`, its `holdRowAt`): where the scroller
+   * can't scroll that far — a short document, either end — the room it
+   * lacks is added and later reclaimed, rather than the browser's clamp
+   * moving the block a plain nudge asked to keep put.
+   */
+  holdRowAt?(area: HTMLElement, row: HTMLElement, delta: number): void;
   byId(id: string): HTMLElement;
   /**
    * Read one document aloud through the page's shared read-aloud owner
@@ -60,6 +70,8 @@ export interface DocumentsReaderDependencies {
     onReadingBlock?: (block: number | null, element?: number | null) => unknown;
     /** `#2006`: React pressed on this read: its block and words, for the view's reply. */
     onReact?: (block: number, text: string) => unknown;
+    /** `#3400`: this reader owns the read, so its strip offers the bookmark. */
+    reader?: boolean;
   }, from?: { part: number; block: number | null; piece?: number; offset?: number }): unknown;
   /**
    * `#2006`: React was pressed on the open document's read (its block, words and box). `#2864`: answers why no
@@ -89,6 +101,16 @@ export interface DocumentsReaderDependencies {
   star?: {
     isStarred(key: string): boolean;
     toggle(key: string): unknown;
+  };
+  /**
+   * The document's bookmark (`#3400 document-bookmarks`): where its line
+   * stands, and putting it there or taking it away. The view keeps it in
+   * the synced per-document state beside the star; without it, neither
+   * bookmark button is wired or shown.
+   */
+  bookmark?: {
+    of(key: string): DocBookmark | null;
+    set(key: string, bookmark: DocBookmark | null): unknown;
   };
 }
 
@@ -199,6 +221,14 @@ export interface DocumentsReader {
   closeOutline(): boolean;
   /** Redraw the header star for the open document, as state lands from elsewhere. */
   refreshStar(): void;
+  /**
+   * Bookmark the open document (`#3400`): just before the highlighted chunk
+   * while a read stands, else at the first chunk that starts on the screen.
+   * The bar's icon and the strip's button both take this one path.
+   */
+  placeBookmark(): void;
+  /** Redraw the bookmark line, as state lands from another device. */
+  refreshBookmark(): void;
   /**
    * Start reading the open document aloud from the first block on screen,
    * through the shared read-aloud owner (`#2004`, `#2003`): the bottom-bar
@@ -499,6 +529,14 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   // (`#1505 documents-read-controls-highlight-tap`).
   let litElement: HTMLElement | null = null;
   let readKey: string | null = null;
+  // The block the read last reported (`#3400`), or null where no read has
+  // reported one. Placement reads this, never the strip: the read owner
+  // drives the strip's slot from the read standing, since a recovery
+  // reports no block and a failed jump would leave this lying, while an
+  // ordinary stop now reports null even where nothing played.
+  let litBlock: number | null = null;
+  /** The bookmark line as drawn, one element moved rather than remade (`#3400`). */
+  let bookmarkLine: HTMLElement | null = null;
   // Whether this document's read is active (started here and not yet
   // reported stopped/finished/failed): only then does a tap on text jump
   // the read (`#1543`); an inactive tap selects or does nothing. The
@@ -1605,7 +1643,10 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   /**
    * The band the reader actually sees of `root`: its box, less the room its
    * scroll padding keeps at the foot for the chips and a desk's floating
-   * read strip. Null where the scroller reports no usable box.
+   * read strip. Null where the scroller reports no usable box. One band for
+   * keeping a lit block in view and for finding the first chunk that starts
+   * on the screen (`#3400`), so a chunk hiding under the strip counts as on
+   * screen for neither.
    */
   function viewBand(root: HTMLElement): { top: number; foot: number } | null {
     try {
@@ -1876,6 +1917,154 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   }
 
   /**
+   * The bookmark line, made once (`#3400`): the channel's blue line in the
+   * document's own flow — the word between two accent rules, a separator to
+   * a screen reader, and the X at its end that takes it away. A sibling of
+   * the block it stands before rather than a child of it, since a block can
+   * be a table or a list item, and the block walk reads through a `div`
+   * without counting it. The X is the one part that takes a tap, and the
+   * body tap already leaves buttons alone, so clearing a bookmark can't
+   * also jump the read.
+   */
+  function bookmarkLineOf(): HTMLElement {
+    if (bookmarkLine !== null) return bookmarkLine;
+    const line = document.createElement("div");
+    line.className = "doc-bookmark-line";
+    const word = document.createElement("span");
+    word.className = "doc-bookmark-word";
+    word.setAttribute("role", "separator");
+    word.setAttribute("aria-label", "Bookmark");
+    word.textContent = "Bookmark";
+    const clear = document.createElement("button");
+    clear.className = "doc-bookmark-clear";
+    clear.setAttribute("type", "button");
+    clear.setAttribute("aria-label", "Remove bookmark");
+    clear.setAttribute("title", "Remove bookmark");
+    const mark = document.createElement("span");
+    mark.className = "doc-bookmark-clear-mark";
+    mark.setAttribute("aria-hidden", "true");
+    clear.appendChild(mark);
+    listening.listen(clear, "click", () => clearBookmark());
+    line.appendChild(word);
+    line.appendChild(clear);
+    bookmarkLine = line;
+    return line;
+  }
+
+  /**
+   * Draw the open document's bookmark where the kept state says it stands,
+   * and say the same on both buttons. `held` is a block that must not move
+   * on the screen while the line's room arrives or goes (R12): its top is
+   * measured either side of the change and the scroller takes the
+   * difference, through the scroll owner. A fresh draw of the whole body
+   * holds nothing, since nothing stood there before it.
+   */
+  function drawBookmark(held: HTMLElement | null = null): void {
+    const before = held === null ? null : spanOf(held)?.top ?? null;
+    if (bookmarkLine !== null && bookmarkLine.parentNode !== null) {
+      bookmarkLine.parentNode.removeChild(bookmarkLine);
+    }
+    let kept: DocBookmark | null = null;
+    if (currentDoc !== null && deps.bookmark !== undefined) {
+      kept = deps.bookmark.of(currentDoc.key);
+      if (kept !== null) {
+        try {
+          const body = deps.byId("doc-body");
+          const texts = (navBlocks ?? documentReadBlocks(currentDoc.markdown)).map((block) => block.text);
+          const at = bookmarkBlockIn(kept, texts);
+          const target = at === null ? undefined : documentBlocks(body)[at] as HTMLElement | undefined;
+          if (target !== undefined && target.parentNode !== null) {
+            target.parentNode.insertBefore(bookmarkLineOf(), target);
+          } else {
+            kept = null;
+          }
+        } catch {
+          kept = null;
+        }
+      }
+    }
+    for (const id of ["doc-bookmark", "read-bookmark"]) {
+      try {
+        const button = deps.byId(id);
+        if (id === "doc-bookmark") button.hidden = currentDoc === null || deps.bookmark === undefined;
+        button.toggleAttribute("data-bookmarked", kept !== null);
+      } catch {
+        // A host without the button keeps the line as it was drawn.
+      }
+    }
+    if (held === null || before === null || typeof deps.holdRowAt !== "function") return;
+    const after = spanOf(held)?.top ?? null;
+    if (after === null || Math.abs(after - before) <= 0.5) return;
+    try {
+      deps.holdRowAt(deps.byId("scroll-area"), held, after - before);
+    } catch {
+      // A host without the scroller keeps the line where it landed.
+    }
+  }
+
+  /** Take the open document's bookmark away, holding its block put (`#3400`). */
+  function clearBookmark(): void {
+    if (currentDoc === null || deps.bookmark === undefined) return;
+    // The lit paragraph wins while a read stands: one scroll position can't
+    // keep both it and the bookmarked block put where the line's room stood
+    // between them, and the reader's eye is on the light.
+    const held = litElement ?? bookmarkLine?.nextSibling as HTMLElement | null;
+    deps.bookmark.set(currentDoc.key, null);
+    drawBookmark(held !== null && typeof held.getBoundingClientRect === "function" ? held : null);
+    deps.onStatus?.("Bookmark removed.");
+    // The X took itself away, so the focus it held goes to the button that
+    // put the line there rather than to nothing.
+    try {
+      const button = deps.byId(litBlock !== null ? "read-bookmark" : "doc-bookmark");
+      if (!button.hidden && typeof button.focus === "function") button.focus({ preventScroll: true });
+    } catch {
+      // A host without the button keeps the focus where the browser left it.
+    }
+  }
+
+  /**
+   * Bookmark the open document (`#3400`). While a read has reported a chunk
+   * — playing or held, since a pause keeps its report — the line goes right
+   * before that highlighted chunk, which is what the page knows the voice
+   * is on rather than any estimate of it. With no report standing, it goes
+   * at the first chunk that starts on the screen (`bookmark.ts`). One
+   * bookmark per document, as the channel keeps one per channel, so a press
+   * moves the line instead of adding another. Nothing measurable is
+   * nothing bookmarked, said rather than guessed at.
+   */
+  function placeBookmark(): void {
+    if (currentDoc === null || deps.bookmark === undefined) return;
+    let body: HTMLElement;
+    let root: HTMLElement;
+    try {
+      body = deps.byId("doc-body");
+      root = deps.byId("scroll-area");
+    } catch {
+      return;
+    }
+    const blocks = documentBlocks(body);
+    const texts = (navBlocks ?? documentReadBlocks(currentDoc.markdown)).map((block) => block.text);
+    let at: number | null = litBlock !== null && litBlock < blocks.length && litBlock < texts.length
+      ? litBlock : null;
+    if (at === null) {
+      const band = viewBand(root);
+      const spans = blocks.map((block) => spanOf(block));
+      at = band === null ? null : bookmarkChunkOnScreen(spans, band);
+      if (at !== null && at >= texts.length) at = null;
+    }
+    const target = at === null ? undefined : blocks[at] as HTMLElement | undefined;
+    if (at === null || target === undefined) {
+      deps.onStatus?.("Nothing to bookmark yet.");
+      return;
+    }
+    deps.bookmark.set(currentDoc.key, { block: at, words: bookmarkWords(texts[at]!) });
+    // The lit paragraph where one stands (it's the target, ordinarily), for
+    // the reason `clearBookmark` gives.
+    drawBookmark(litElement ?? target);
+    deps.onStatus?.("Bookmarked.");
+  }
+
+  /**
    * The owner's position report (`#1330 doc-read-highlight`): light the drawn
    * block the read has reached and keep it in view, as a message's block is
    * lit; a null block (stopped, finished, failed) takes the light off.
@@ -1893,6 +2082,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     if (block === null || !Number.isInteger(block) || currentDoc === null || currentDoc.key !== readKey) {
       if (block === null) {
         readingActive = false;
+        litBlock = null;
         // The read stopped, finished or failed: the scrubber's rows go
         // with it (`#1541`), so a later message read keeps its timeline.
         renderNavigator();
@@ -1920,6 +2110,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // A live position report means this document's read stands, even
     // where a restart reported a stop (a null block) on its way here.
     readingActive = true;
+    litBlock = block;
     if (pendingStart !== null) clearReadStartMarker();
     navBlock = block;
     renderNavigator();
@@ -1993,6 +2184,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       kinds: blocks.map((block) => block.kind),
       // `#2266`: the one section definition, for the owner's fat arrows.
       sections: buildSections(blocks).sections.map((section) => section.start),
+      reader: true,
       onReadingBlock,
       // `#2864 vibe-talk-react-keeps-reading`: a string answer is why no reply opened, for React to say.
       onReact: (block: number, text: string): unknown => {
@@ -2064,6 +2256,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     readingActive = false;
     paragraphHold = null;
     followPaused = false;
+    litBlock = null;
     if (currentDoc !== null) deps.stopSpeaking?.(currentDoc.key);
   }
 
@@ -2407,10 +2600,13 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     navBuiltKey = null;
     renderNavigator();
     startWatching();
-    if (highlightTerms !== undefined && markdown !== null) {
-      const first = highlightSearchTerms(body, highlightTerms);
-      if (first !== null && options.scrollHighlight) deps.intoView(first, "center");
-    }
+    const first = highlightTerms !== undefined && markdown !== null
+      ? highlightSearchTerms(body, highlightTerms) : null;
+    // After the search marks and before their landing (`#3400`), so a search
+    // for "bookmark" can't mark the line's own word, and the line's room
+    // can't move the hit the reader just landed on.
+    drawBookmark();
+    if (first !== null && options.scrollHighlight) deps.intoView(first, "center");
     return titleText;
   }
 
@@ -2614,6 +2810,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     paragraphHold = null;
     followPaused = false;
     readingActive = false;
+    litBlock = null;
+    drawBookmark();
     readKey = null;
     entries = [];
     buttons = [];
@@ -2765,6 +2963,17 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // A host without the header star keeps the reader as it was.
       }
     }
+    if (deps.bookmark) {
+      // `#3400`: the bar's icon and the strip's button are one press in two
+      // homes, because a phone puts the bar away while a read stands.
+      for (const id of ["doc-bookmark", "read-bookmark"]) {
+        try {
+          listening.listen(deps.byId(id), "click", () => placeBookmark());
+        } catch {
+          // A host without the button keeps the other home's.
+        }
+      }
+    }
     listening.listen(deps.byId("doc-outline-open"), "click", () => {
       setOutlineOpen(!outlineOpen);
     });
@@ -2810,6 +3019,28 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     refreshStar(): void {
       drawStarFor(currentDoc?.key);
     },
+    placeBookmark(): void {
+      placeBookmark();
+    },
+    refreshBookmark(): void {
+      // State from another device shouldn't move what this reader is on
+      // (R12): the lit block where a read stands, else the block at the top
+      // of the screen, holds its pixel while the line arrives or goes.
+      let held = litElement;
+      if (held === null) {
+        try {
+          const body = deps.byId("doc-body");
+          const band = viewBand(deps.byId("scroll-area"));
+          const blocks = documentBlocks(body);
+          const at = band === null ? null : readerAnchorOf(
+            blocks.map((block) => spanOf(block) ?? { top: 0, bottom: 0 }), band.top);
+          held = at === null ? null : blocks[at.block] as HTMLElement | null;
+        } catch {
+          held = null;
+        }
+      }
+      drawBookmark(held);
+    },
     captureAnchor(): ReaderAnchor | null {
       const measured = blockSpans();
       return measured === null ? null : readerAnchorOf(measured.spans, measured.bandTop);
@@ -2833,6 +3064,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     },
     takeDocumentEvent,
     unmount(): void {
+      litBlock = null;
       clearReadingLight();
       paragraphHold = null;
       followPaused = false;

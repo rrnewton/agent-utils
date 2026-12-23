@@ -4,7 +4,9 @@
 
 export { createDocumentsList, dedupeDocumentRows, documentIdentity, documentMatchesNameFilter } from "./list.ts";
 export type { DocumentsList, DocumentsListDependencies, DocumentsListPlace } from "./list.ts";
-export { DOC_STATES_KEY, parseDocStates, serializeDocStates, withDocFlag } from "./docstate.ts";
+export { DOC_BOOKMARKS_KEY, DOC_STATES_KEY, parseDocBookmarks, parseDocStates, serializeDocBookmarks, serializeDocStates, withDocBookmark, withDocFlag } from "./docstate.ts";
+export { bookmarkBlockIn, bookmarkChunkOnScreen, bookmarkWords } from "./bookmark.ts";
+export type { DocBookmark } from "./bookmark.ts";
 export { createDocumentsReader, currentOutlineIndex, highlightSearchTerms, openDocumentNotice } from "./reader.ts";
 export { createDocumentsSearch } from "./search.ts";
 export type { DocumentsSearch, DocumentsSearchDependencies, DocumentSearchHit } from "./search.ts";
@@ -19,7 +21,7 @@ export type { ModeName, ViewSelector, ViewSelectorDependencies } from "./selecto
 export type { DocumentMention, DocumentRow, DocumentsListAnswer } from "./types.ts";
 
 import { createListening } from "../dom/index.ts";
-import { createDocStatesStore } from "./docstate.ts";
+import { createDocBookmarksStore, createDocStatesStore } from "./docstate.ts";
 import type { DocStateStorage } from "./docstate.ts";
 import { createDocumentsList, FOLLOW_SLACK_PX } from "./list.ts";
 import type { DocumentsListPlace } from "./list.ts";
@@ -37,6 +39,8 @@ export interface DocumentsViewDependencies {
   intoView(element: Element, block: string, inline?: string): void;
   /** Move the shared scroller by a measured delta, put it at a measured position, or take it to its foot, through the scroll owner (`#1251 scroll-single-owner`). */
   nudge(scroller: HTMLElement, delta: number): void;
+  /** `#3400`: the scroll owner's room-holding write, for the bookmark line. */
+  holdRowAt?(area: HTMLElement, row: HTMLElement, delta: number): void;
   toPosition(scroller: HTMLElement, top: number): void;
   toFoot(scroller: HTMLElement): void;
   byId(id: string): HTMLElement;
@@ -49,6 +53,7 @@ export interface DocumentsViewDependencies {
     sections?: readonly number[];
     onReadingBlock?: (block: number | null, element?: number | null) => unknown;
     onReact?: (block: number, text: string) => unknown;
+    reader?: boolean;
   }, from?: { part: number; block: number | null; piece?: number; offset?: number }): unknown;
   /** `#2006`: where a Documents React posts, as kept in Settings. */
   reactPolicy(): "mention" | "discussion";
@@ -265,18 +270,29 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         removeItem: (key) => deps.storage?.().removeItem(key),
       })
     : createDocStatesStore(null);
+  // `#3400`: the bookmarks over the same storage and their own synced key,
+  // which a tab from before bookmarks has never heard of and so can't write.
+  const docBookmarks = deps.storage
+    ? createDocBookmarksStore({
+        getItem: (key) => deps.storage?.().getItem(key) ?? null,
+        setItem: (key, value) => deps.storage?.().setItem(key, value),
+        removeItem: (key) => deps.storage?.().removeItem(key),
+      })
+    : createDocBookmarksStore(null);
 
   const reader = createDocumentsReader({
     api: deps.api,
     byId: deps.byId,
     intoView: deps.intoView,
     nudge: deps.nudge,
+    holdRowAt: deps.holdRowAt,
     readDocument: deps.readDocument,
     stopSpeaking: deps.stopSpeaking,
     star: {
       isStarred: (key) => list.isStarred(key),
       toggle: (key) => list.setStarred(key, !list.isStarred(key)),
     },
+    bookmark: docBookmarks,
     onBack: () => {
       // The same pop as the gesture, where the page wired its navigation;
       // the view's own one step where it did not.
@@ -922,7 +938,10 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
     },
     reloadDocStates(): void {
       list.reloadStates();
-      if (readingNow) reader.refreshStar();
+      if (readingNow) {
+        reader.refreshStar();
+        reader.refreshBookmark();
+      }
     },
     takeDocumentEvent(event: unknown): void {
       reader.takeDocumentEvent(event);

@@ -44,6 +44,7 @@ export interface SettingsSyncViewDependencies {
     readonly THREADS_UNPACK_LAST_K_KEY: string;
     readonly THREAD_CARD_STATES_KEY: string;
     readonly DOC_STATES_KEY: string;
+    readonly DOC_BOOKMARKS_KEY: string;
     readonly GLOSSARY_HIDDEN_KEY: string;
     readonly SUMMARIZER_BANNER_DISMISSED_KEY: string;
     readonly THREADS_MAIN_KEY: string;
@@ -200,6 +201,8 @@ export function mountSettingsSyncView(deps: SettingsSyncViewDependencies) {
           deps.threadCardStates();
           break;
         }
+        // `#3400`: another device bookmarked a document, in the bookmarks' own key.
+        case deps.keys.DOC_BOOKMARKS_KEY:
         case deps.keys.DOC_STATES_KEY: {
           deps.docStates();
           break;

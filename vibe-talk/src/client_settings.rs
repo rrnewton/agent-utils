@@ -135,6 +135,11 @@ pub const SYNCED_KEYS: &[&str] = &[
     // Per-document starred/hidden state (`#1265 documents-star-hide`): a JSON map
     // by canonical document key, kept per item as the thread-card states are.
     "vibe-talk.voice.doc-states",
+    // Each document's bookmark (`#3400 document-bookmarks`), in a key of its
+    // own rather than inside the one above: a tab still running a page from
+    // before bookmarks existed rewrites that value whole on its next star,
+    // and a key it has never heard of is one it can't erase.
+    "vibe-talk.voice.doc-bookmarks",
     // Hidden glossary display terms (`#2714`): a JSON array, display-only.
     "vibe-talk.voice.glossary-hidden",
     // The dismissed summaries-health failure's identity (class and kind), so the
@@ -301,6 +306,14 @@ mod tests {
         // `#1265 documents-star-hide`: per-document state syncs like the
         // per-thread card states beside it.
         assert!(SYNCED_KEYS.contains(&"vibe-talk.voice.doc-states"));
+        // `#3400`: the bookmarks sync in a key of their own, so a page from
+        // before them can't erase them by rewriting the flags.
+        assert!(SYNCED_KEYS.contains(&"vibe-talk.voice.doc-bookmarks"));
+        assert!(validate(&[(
+            "vibe-talk.voice.doc-bookmarks".into(),
+            Some(r#"{"github:o/r@main:a.md":{"b":7,"w":"0123456789abcdef"}}"#.into()),
+        )])
+        .is_ok());
         assert!(validate(&[(
             "vibe-talk.voice.doc-states".into(),
             Some(r#"{"github:o/r@main:a.md":{"s":1,"h":1}}"#.into()),

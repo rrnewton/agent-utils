@@ -8840,6 +8840,19 @@ def _act_documents_filter_bar(driver: Driver) -> None:
 READER_DOC_URL = "https://paste.example/reader-toolbar-report"
 
 
+# `#2852`/`#3400`: an opened document paints the copy the server holds and
+# stands a `.doc-fetching` notice at the body's head while one fetch runs
+# behind that paint (`fetchingNotice` in reader.ts). The fetch's end takes
+# the notice away, or redraws the body where the copy changed, so either
+# way everything under it can move by the notice's height. Every reader act
+# therefore waits this out in the same condition that accepts the document,
+# before it measures, scrolls or presses anything: a notice going away
+# between a premise check and a press shifts the very paragraphs the
+# premise named, which is what the bookmark walk's `open_document` already
+# waited for and scenes 165/166 didn't.
+DOCUMENT_SETTLED_JS = "document.querySelectorAll('#doc-body .doc-fetching').length === 0"
+
+
 def _act_documents_reader_toolbar(driver: Driver) -> None:
     """`#2242`: a document open in the Documents reader, its controls in the bottom toolbar.
 
@@ -8885,7 +8898,7 @@ def _act_documents_reader_toolbar(driver: Driver) -> None:
     card.click()
     driver.page.wait_for_function(
         "() => !!document.querySelector('#doc-body h1') && window.__visible('doc-jump-mention')"
-        " && window.__visible('read-aloud')",
+        " && window.__visible('read-aloud') && " + DOCUMENT_SETTLED_JS,
         timeout=30_000,
     )
 
@@ -8991,8 +9004,11 @@ def _open_reader_doc(driver: Driver, url: str, title: str, scene: str) -> None:
     card = driver.page.locator("#documents-list .doc-card", has_text=title).first
     card.wait_for(state="visible", timeout=30_000)
     card.click()
+    # Settled as well as drawn (`DOCUMENT_SETTLED_JS`): the fetching notice's
+    # own words are body text, so text alone could accept the notice itself.
     driver.page.wait_for_function(
-        "() => !!document.querySelector('#doc-body')?.textContent?.trim() && window.__visible('read-aloud')",
+        "() => !!document.querySelector('#doc-body')?.textContent?.trim()"
+        " && window.__visible('read-aloud') && " + DOCUMENT_SETTLED_JS,
         timeout=30_000,
     )
 
@@ -9072,6 +9088,252 @@ def _act_navigator_thin_after(driver: Driver) -> None:
         "?.getAttribute('aria-label') === 'Read from 1 ¶ 1'",
         timeout=20_000,
     )
+
+
+def _one_document_bookmark_before(prefix: str) -> str:
+    """`#3400`: exactly one bookmark line stands, just before the block `prefix` names."""
+    return (
+        "(() => { const lines = document.querySelectorAll('#doc-body .doc-bookmark-line'); "
+        "return lines.length === 1 && !!lines[0].nextElementSibling "
+        f"&& lines[0].nextElementSibling.textContent.startsWith({prefix!r}); }})()"
+    )
+
+
+# `#3400`: the copy the line stands in is the settled one. The acts already
+# waited the notice out, and saying so again here is what keeps the rest of
+# a scene's expectations from holding vacuously under a notice that came
+# back: they'd all be true of paragraphs about to move. A load error counts
+# too, since a failed fetch behind the paint takes the notice away and
+# stands its reason over the held copy instead.
+DOCUMENT_BOOKMARK_SETTLED_EXPECT = (
+    "#3400 the displayed copy has settled, with no fetching notice or load error over it",
+    DOCUMENT_SETTLED_JS
+    + " && document.querySelectorAll('#doc-body .doc-load-error').length === 0",
+)
+
+# `#3400`: what the line itself shows in either state, as 47 asks of the channel's line.
+DOCUMENT_BOOKMARK_LINE_EXPECT: tuple[tuple[str, str], ...] = (
+    ("#3400 the line is wholly on screen, a separator that says Bookmark",
+     "(() => { const l = document.querySelector('#doc-body .doc-bookmark-line'); "
+     "if (!l) return false; const b = l.getBoundingClientRect(); "
+     "const a = document.getElementById('scroll-area').getBoundingClientRect(); "
+     "const w = l.querySelector(':scope > .doc-bookmark-word'); "
+     "return !!w && w.getAttribute('role') === 'separator' && w.textContent === 'Bookmark' "
+     "&& b.top >= a.top - 1 && b.bottom <= a.bottom + 1 && b.height >= 28; })()"),
+    ("#3400 the X at the line's end is a 48px target named Remove bookmark",
+     "(() => { const l = document.querySelector('#doc-body .doc-bookmark-line'); "
+     "const x = l && l.querySelector(':scope > .doc-bookmark-clear'); if (!x) return false; "
+     "const b = x.getBoundingClientRect(); const r = l.getBoundingClientRect(); "
+     "return x.getAttribute('aria-label') === 'Remove bookmark' && b.width >= 48 && b.height >= 48 "
+     "&& Math.abs(r.right - b.right) <= 1; })()"),
+    ("#3400 it is drawn in the accent, a solid rule of two pixels either side of the word",
+     "(() => { const l = document.querySelector('#doc-body .doc-bookmark-line'); "
+     "if (!l) return false; "
+     "const probe = document.createElement('span'); probe.style.color = 'var(--accent)'; "
+     "document.body.append(probe); const accent = getComputedStyle(probe).color; probe.remove(); "
+     "const rules = [getComputedStyle(l, '::before'), getComputedStyle(l, '::after')]; "
+     "return getComputedStyle(l).color === accent "
+     "&& rules.every((rule) => rule.borderTopStyle === 'solid' "
+     "&& rule.borderTopWidth === '2px' && rule.borderTopColor === accent); })()"),
+)
+
+
+def _server_document_bookmarks(driver: Driver) -> dict[str, object] | None:
+    """The synced bookmarks the server holds (`#3400`), read directly.
+
+    Their own key, `vibe-talk.voice.doc-bookmarks`, in `{key: {b, w}}`
+    shape; no entry, a forgotten value and no store at all are all the
+    empty map. Anything unreadable is None, never the empty map, so a wait
+    on emptiness can't pass on an answer it didn't get.
+    """
+    request = Request(f"{driver.base_url}/api/v1/client-settings", method="GET")
+    request.add_header("Authorization", f"Bearer {driver.token}")
+    try:
+        with urlopen(request, timeout=10) as response:  # noqa: S310 - loopback
+            held = json.loads(response.read().decode("utf-8", "replace"))
+    except HTTPError as error:
+        return {} if error.code == 503 else None
+    except (URLError, ValueError):
+        return None
+    entries = held.get("settings") if isinstance(held, dict) else None
+    if not isinstance(entries, list):
+        return None
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("key") != "vibe-talk.voice.doc-bookmarks":
+            continue
+        value = entry.get("value")
+        if value is None:
+            return {}
+        if not isinstance(value, str):
+            return None
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    return {}
+
+
+def _clear_document_bookmark(driver: Driver) -> None:
+    """Take an existing bookmark line away with its own X, on the server too (`#3400`).
+
+    The themes and profiles share one throwaway server and the bookmarks
+    sync, so an earlier profile's line can be standing in this one, and a
+    synced copy can land behind a one-shot check: the page's first settings
+    read may not have arrived when the document opens, and the clear a
+    scene's `after` pressed rides a sync timer that a closing profile can
+    outrun. So this presses the X whenever a line stands and keeps asking
+    until the server holds no bookmark either — this document is the only
+    one any scene bookmarks, so the empty map is the clean state
+    — which is what makes a late arrival get cleared instead of
+    photographed, and an `after` really put the server back. The X's own
+    click, not a mouse click on it, because the line may stand anywhere in
+    the document and a mouse click would first scroll it into view (as the
+    Discuss close in `capture` does, for its reason).
+    """
+    deadline = time.monotonic() + _hang_backstop_ms() / 1000
+    while True:
+        if bool(driver.js("!!document.querySelector('#doc-body .doc-bookmark-line')")):
+            driver.page.evaluate(
+                "() => document.querySelector('#doc-body .doc-bookmark-clear')?.click()"
+            )
+            driver.page.wait_for_function(
+                "() => !document.querySelector('#doc-body .doc-bookmark-line')", timeout=10_000
+            )
+        held = _server_document_bookmarks(driver)
+        if held == {} and not bool(
+            driver.js("!!document.querySelector('#doc-body .doc-bookmark-line')")
+        ):
+            return
+        if time.monotonic() >= deadline:
+            raise Unreachable(
+                "165-document-bookmark-no-read/166-document-bookmark-reading",
+                "no bookmark stands on the page or on the shared server",
+                f"the synced doc-bookmarks still hold {held!r}",
+            )
+        driver.page.wait_for_timeout(250)
+
+
+def _after_document_bookmark(driver: Driver) -> None:
+    """Put the shared server back: no line for the reader states that don't name one."""
+    _clear_document_bookmark(driver)
+
+
+def _wait_document_bookmark(driver: Driver, prefix: str) -> None:
+    """The press's one line stands before `prefix`, which kept its pixel (R12).
+
+    The act records the block's top in `window.__documentBookmarkTop`
+    before pressing, so a line whose room pushed the paragraph down the
+    screen fails here rather than photographing well. Half a pixel is the
+    whole allowance, as the walk has it: the reader holds the block through
+    the scroll owner's room (`holdRowAt`), so a clamped scroller at either
+    end is no longer a reason to allow the line's height, or any part of
+    it. These scenes press mid-document, though, so the ends themselves
+    stay the walk's evidence rather than this one's.
+    """
+    driver.page.wait_for_function(
+        "(prefix) => { const lines = document.querySelectorAll('#doc-body .doc-bookmark-line'); "
+        "if (lines.length !== 1) return false; const target = lines[0].nextElementSibling; "
+        "return !!target && target.textContent.startsWith(prefix) "
+        "&& Math.abs(target.getBoundingClientRect().top - window.__documentBookmarkTop) <= 0.5; }",
+        arg=prefix,
+        timeout=10_000,
+    )
+
+
+def _act_document_bookmark_no_read(driver: Driver) -> None:
+    """`#3400`: no read standing, the bar's icon bookmarks the first chunk that starts on screen.
+
+    The scroll puts Paragraph 7 across the top of the band — started above
+    the fold, still running through it — so Paragraph 8 is the first start
+    the reader sees and the press must take it, not the paragraph under
+    way. That distinction is the request, so the act waits on the position
+    before it presses rather than assuming the scroll landed there.
+    """
+    _act_documents_reader_toolbar(driver)
+    _clear_document_bookmark(driver)
+    driver.page.evaluate(
+        "([before, target]) => {"
+        "  const area = document.getElementById('scroll-area');"
+        "  const paragraphs = [...document.querySelectorAll('#doc-body > p')];"
+        "  const above = paragraphs.find((p) => p.textContent.startsWith(before));"
+        "  const first = paragraphs.find((p) => p.textContent.startsWith(target));"
+        "  area.scrollTop += above.getBoundingClientRect().top"
+        "    - area.getBoundingClientRect().top + 8;"
+        "  window.__documentBookmarkTop = first.getBoundingClientRect().top; }",
+        ["Paragraph 7:", "Paragraph 8:"],
+    )
+    driver.page.wait_for_function(
+        "([before, target]) => {"
+        "  const band = document.getElementById('scroll-area').getBoundingClientRect();"
+        "  const paragraphs = [...document.querySelectorAll('#doc-body > p')];"
+        "  const above = paragraphs.find((p) => p.textContent.startsWith(before))"
+        "    .getBoundingClientRect();"
+        "  const first = paragraphs.find((p) => p.textContent.startsWith(target))"
+        "    .getBoundingClientRect();"
+        "  return above.top < band.top - 0.5 && above.bottom > band.top"
+        "    && first.top >= band.top && first.top < band.bottom; }",
+        arg=["Paragraph 7:", "Paragraph 8:"],
+        timeout=10_000,
+    )
+    driver.click("doc-bookmark")
+    _wait_document_bookmark(driver, "Paragraph 8:")
+    # As 47 frames the channel's line: the press has proved its place, and
+    # the picture wants the paragraphs on either side of it rather than a
+    # line glued to the top edge the first start necessarily stood near.
+    driver.js(
+        "(() => { const area = document.getElementById('scroll-area'); "
+        "const line = document.querySelector('#doc-body .doc-bookmark-line'); "
+        "area.scrollTop += line.getBoundingClientRect().top - area.getBoundingClientRect().top "
+        "- area.clientHeight / 3; return true; })()"
+    )
+    driver.page.wait_for_function(
+        "() => { const a = document.getElementById('scroll-area').getBoundingClientRect(); "
+        "const b = document.querySelector('#doc-body .doc-bookmark-line').getBoundingClientRect(); "
+        "return b.top >= a.top && b.bottom <= a.bottom; }",
+        timeout=10_000,
+    )
+
+
+def _act_document_bookmark_reading(driver: Driver) -> None:
+    """`#3400`: a document reading, the strip's bookmark in Auto's slot, before the lit chunk.
+
+    The navigator's own tick steps the read to a known chunk (block 17 of
+    the run.sh fixture: the title, its paragraph, Details and Later with
+    theirs, then Paragraph 1 at 6, so Paragraph 12). The chunk is framed
+    mid-screen first, so the reading light's keep-in-view has nothing to
+    scroll and the picture holds the paragraphs around the line.
+    """
+    _act_documents_reader_toolbar_playing(driver)
+    _clear_document_bookmark(driver)
+    driver.page.wait_for_function(
+        "() => window.__visible('doc-nav')"
+        " && !!document.querySelector('#doc-nav .doc-nav-chunk[data-start=\"17\"]')"
+        " && window.__visible('read-bookmark') && !window.__visible('read-autoplay')",
+        timeout=20_000,
+    )
+    driver.page.evaluate(
+        "(prefix) => { const area = document.getElementById('scroll-area');"
+        "  const target = [...document.querySelectorAll('#doc-body > p')]"
+        "    .find((p) => p.textContent.startsWith(prefix));"
+        "  area.scrollTop += target.getBoundingClientRect().top"
+        "    - area.getBoundingClientRect().top - area.clientHeight * 0.4; }",
+        "Paragraph 12:",
+    )
+    driver.page.locator('#doc-nav .doc-nav-chunk[data-start="17"]').first.click()
+    driver.page.wait_for_function(
+        "() => document.querySelector('#doc-body [data-reading-block=\"current\"]')"
+        "?.textContent.startsWith('Paragraph 12:') === true"
+        " && window.__visible('read-bookmark') && !window.__visible('read-autoplay')",
+        timeout=20_000,
+    )
+    driver.js(
+        "(() => { window.__documentBookmarkTop = document"
+        ".querySelector('#doc-body [data-reading-block=\"current\"]').getBoundingClientRect().top; "
+        "return true; })()"
+    )
+    driver.click("read-bookmark")
+    _wait_document_bookmark(driver, "Paragraph 12:")
 
 
 # `#2242`: the reader toolbar at the matrix's phone and desk, and the narrow desk below 1200px.
@@ -13737,6 +13999,60 @@ SCENES: tuple[Scene, ...] = (
             ("no error banner is up", "!window.__visible('error-wrap')"),
         ),
     ),
+    # `#3400 document-bookmarks`: the bookmark line in the reader, in each
+    # state that offers the press. They stand after 164 rather than beside
+    # 118/119 so a mixed reader run photographs those first; the `after`
+    # takes the line away again, since the profiles share one server.
+    Scene(
+        name="165-document-bookmark-no-read",
+        what="#3400 no read standing: the bar's bookmark icon has put the one blue line before "
+             "Paragraph 8, the first chunk that started on the screen, with the paragraphs "
+             "on either side of it",
+        act=_act_document_bookmark_no_read,
+        after=_after_document_bookmark,
+        profiles=MATRIX_PROFILES,
+        expect=(
+            ("the Documents reader is open on a real document",
+             "window.__visible('docs-reader') && !!document.querySelector('#doc-body h1')"),
+            DOCUMENT_BOOKMARK_SETTLED_EXPECT,
+            ("#3400 exactly one line stands, just before Paragraph 8",
+             _one_document_bookmark_before("Paragraph 8:")),
+            *DOCUMENT_BOOKMARK_LINE_EXPECT,
+            ("#3400 the bar's bookmark icon stands, filled for the line it put there",
+             "window.__visible('doc-bookmark') "
+             "&& document.getElementById('doc-bookmark').hasAttribute('data-bookmarked')"),
+            ("no read stands for it", "document.getElementById('read-steer').hidden === true"),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
+        ),
+    ),
+    Scene(
+        name="166-document-bookmark-reading",
+        what="#3400 the same document reading: the bookmark in Auto's slot at the strip's left "
+             "(Auto nowhere), its line just before the highlighted Paragraph 12",
+        act=_act_document_bookmark_reading,
+        after=_after_document_bookmark,
+        profiles=MATRIX_PROFILES,
+        expect=(
+            ("the Documents reader is open on a real document",
+             "window.__visible('docs-reader') && !!document.querySelector('#doc-body h1')"),
+            DOCUMENT_BOOKMARK_SETTLED_EXPECT,
+            ("#3400 exactly one line stands, just before Paragraph 12",
+             _one_document_bookmark_before("Paragraph 12:")),
+            ("#3400 the block it stands before is the highlighted chunk, on its pixel",
+             "(() => { const l = document.querySelector('#doc-body .doc-bookmark-line'); "
+             "const t = l && l.nextElementSibling; "
+             "return !!t && t.getAttribute('data-reading-block') === 'current' "
+             "&& Math.abs(t.getBoundingClientRect().top - window.__documentBookmarkTop) <= 0.5; })()"),
+            *DOCUMENT_BOOKMARK_LINE_EXPECT,
+            ("#3400 the strip's bookmark stands filled, and Auto isn't in the strip",
+             "window.__visible('read-bookmark') "
+             "&& document.getElementById('read-bookmark').hasAttribute('data-bookmarked') "
+             "&& document.getElementById('read-autoplay').hidden === true "
+             "&& !window.__visible('read-autoplay')"),
+            ("a read plays: Stop stands beside Read", "window.__visible('read-aloud-stop')"),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
+        ),
+    ),
     Scene(
         name=SUMMARY_FAILED_STATE,
         what="summary mode when the summariser fails: the row says so quietly and keeps the message",
@@ -14049,7 +14365,7 @@ def run_captures(
     # with the [documents] paste section (and the message cache) run.sh writes when those scenes
     # are NAMED with --only. A wider walk's server has neither, so it skips them by name, as it
     # skips Discuss above, rather than failing on a document that never registers.
-    reader_scenes = [s for s in scenes if s.name.startswith(("118-", "119-", "132-", "133-", "134-", "135-", "136-", "137-"))]
+    reader_scenes = [s for s in scenes if s.name.startswith(("118-", "119-", "132-", "133-", "134-", "135-", "136-", "137-", "165-", "166-"))]
     if reader_scenes and not wanted:
         for scene in reader_scenes:
             print(f"  skip  {scene.name:<30} no [documents] section on a wider walk's server")
@@ -15278,6 +15594,7 @@ SELF_TEST_CHECKS = (
     "capture settles transient UI before the shutter opens",
     "the keyboard shrink re-proves its field's focus after the resize, naming what held it",
     "a focused field a fraction past the shrunk foot passes, and two pixels past fails",
+    "the document-bookmark scenes wait the fetching notice out and leave the server clean",
 )
 
 
@@ -15487,6 +15804,61 @@ def check_reply_view_controls() -> list[str]:
     return problems
 
 
+def check_document_bookmark_scene_controls() -> list[str]:
+    """Scenes 165/166 act on a settled copy, and leave no bookmark behind (`#3400`).
+
+    The fetching notice stands at the body's head while a fetch runs behind
+    the first paint, so a scene that measured or pressed under it would
+    name whichever paragraph the notice's removal left at the fold — a red
+    that reads as a bookmark bug on a hot host and passes on a quiet one.
+    Neither half can go red offline by running it, so the conditions are
+    pinned where they stand: the openers' own waits, in order, and both
+    scenes' expectations.
+    """
+    problems: list[str] = []
+    if ".doc-fetching').length === 0" not in DOCUMENT_SETTLED_JS:
+        problems.append("the settled condition no longer names the fetching notice's absence.")
+    for name, opener in (
+        ("the reader toolbar opener", _act_documents_reader_toolbar),
+        ("the navigator opener", _open_reader_doc),
+    ):
+        source = inspect.getsource(opener)
+        if "+ DOCUMENT_SETTLED_JS" not in source or source.index(
+            "+ DOCUMENT_SETTLED_JS"
+        ) < source.index("card.click()"):
+            problems.append(
+                f"{name} accepts an opened document before its fetching notice goes, so a "
+                "scene can measure paragraphs that are about to move."
+            )
+    playing = inspect.getsource(_act_documents_reader_toolbar_playing)
+    if playing.index("_act_documents_reader_toolbar(driver)") > playing.index(
+        'driver.click("read-aloud")'
+    ):
+        problems.append("the reading scene starts its read before the settled document stands.")
+    for name in ("165-document-bookmark-no-read", "166-document-bookmark-reading"):
+        scene = next((s for s in SCENES if s.name == name), None)
+        if scene is None:
+            problems.append(f"the '{name}' state is gone from the scene table.")
+            continue
+        if not any(DOCUMENT_SETTLED_JS in expression for _description, expression in scene.expect):
+            problems.append(
+                f"scene '{name}' doesn't expect a settled copy, so its other expectations "
+                "could hold under a notice that came back."
+            )
+        if "_clear_document_bookmark(driver)" not in inspect.getsource(scene.act):
+            problems.append(f"scene '{name}' no longer starts from no bookmark.")
+    if "<= 0.5" not in inspect.getsource(_wait_document_bookmark):
+        problems.append("the bookmark press no longer holds its block to half a pixel.")
+    if "_server_document_bookmarks(driver)" not in inspect.getsource(_clear_document_bookmark):
+        problems.append(
+            "clearing a document bookmark no longer waits for the shared server, so a "
+            "profile can close before its clear syncs and greet the next one with the line."
+        )
+    if "vibe-talk.voice.doc-bookmarks" not in inspect.getsource(_server_document_bookmarks):
+        problems.append("the server check no longer reads the bookmarks' own synced key.")
+    return problems
+
+
 def run_self_test(tmp: Path) -> int:
     print("screenshots self-test — the controls only. No browser, no server, no vendor minutes.")
     print("")
@@ -15510,6 +15882,7 @@ def run_self_test(tmp: Path) -> int:
         + check_failure_report_controls(tmp)
         + check_label_longpress_controls()
         + check_reply_view_controls()
+        + check_document_bookmark_scene_controls()
     )
     if problems:
         for problem in problems:

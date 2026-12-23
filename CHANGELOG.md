@@ -8,6 +8,7 @@ Older changes are in the git history. If your team went down, start with the
 ## Week of 2026-12-20 (Dec 20-26)
 
 **vibe-talk**
+- vibe-talk 0.18.0: documents carry a bookmark, the channel's blue line in the reader — the bar's icon beside the hamburger marks the first chunk that starts on the screen, the strip offers the same press in Auto's slot while a document reads and marks just before the highlighted chunk, and the one line per document syncs beside the star and follows its paragraph through a changed copy (#3400 document-bookmarks).
 - vibe-talk 0.17.0: the document player's top row is a varying-depth slice through the section tree at the read rather than every section flat — neighbouring siblings, an ellipsis button per hidden run, aunts and uncles, then the next top-level section whole, with the top level entire and scrolling off either edge and the backwards side mirroring the forwards one; pressing a collapsed section starts at its heading and the row expands as the read crosses the headers below it, and only the current section carries its title so the neighbours' numbers fit (#3397 frontier-top-row).
 - vibe-talk 0.16.0: a space at the edge of a search, or just inside a phrase's quotes, asks for a word boundary on that side — ` fused` excludes "refused" while internal spaces and plain substrings keep their meaning — and loaded rows, server search, Documents full text, highlighting and the search commands all read the shared language's one test (#3364 search-spaces).
 
