@@ -445,14 +445,17 @@ def test_eden_checkout_safe_proofs(tmp_path: Path) -> None:
                 0,
                 '{"mount": "/slot/checkout", "state_dir": "/slot/.eden-state/c",'
                 ' "backing_repo": "/backing/repo",'
-                f' "checked_out_revision": "{"c" * 40}"}}',
+                f' "checked_out_revision": "{REV}",'
+                f' "working_copy_parent": "{"c" * 40}"}}',
                 "",
             )
         return clean(argv)
 
     # A clean checkout moved to a newer revision is accepted, and
-    # the observed revision is what the finish receipt records
-    # (#1702: no provisioning-revision pin).
+    # the working-copy parent is what the finish receipt records
+    # (#1702: no provisioning-revision pin; #3372: the checked-out
+    # revision stayed at the base, so recording it named a revision
+    # the checkout had already left).
     accepted = wrkslots_cli._assert_eden_checkout_safe(config, checkout, moved)
     assert accepted.head == "c" * 40
 
@@ -1026,6 +1029,7 @@ class _StubEdenDaemon:
         self.fail_fixup = False
         self.escape_after_fixup = False
         self.wedged = False
+        self.working_copy_parent: str | None = None
 
     discovery_root: str | None = None
     cloned_mount: str | None = None
@@ -1057,6 +1061,7 @@ class _StubEdenDaemon:
                         "state_dir": str(Path(config_dir or "") / "c"),
                         "backing_repo": "/backing/repo",
                         "checked_out_revision": REV,
+                        "working_copy_parent": self.working_copy_parent or REV,
                     }
                 ),
                 "",
@@ -1140,6 +1145,29 @@ def test_retarget_creates_the_missing_derived_parent(
     assert derived_targets == (str(derived),)
     assert derived.is_symlink()
     assert os.path.realpath(derived) == str(slot / "buck-out-target")
+
+
+def test_create_records_the_working_copy_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clone whose two revisions differ records Sapling's ``.`` (#3372).
+
+    They normally agree at provisioning, so this pins the invariant
+    rather than a shape anyone has seen: the recorded head is the
+    working copy, which is also what the draft ledger capture reads.
+    """
+    slot = tmp_path / "slot-a"
+    daemon = _StubEdenDaemon([])
+    daemon.working_copy_parent = "b" * 40
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    args = argparse.Namespace(
+        slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+    checkout, _in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        _direct_config(tmp_path), args, slot
+    )
+    assert checkout.head == checkout.start_point == "b" * 40
 
 
 def test_fixup_failure_stops_only_the_slots_daemon(
@@ -1758,7 +1786,11 @@ class _StubEdenSalvage(_StubEdenRemoval):
                         "mount": str(self.mount),
                         "state_dir": "/state",
                         "backing_repo": "/backing/repo",
-                        "checked_out_revision": "b" * 40,
+                        # The checkout moved to b… while Eden's
+                        # checked-out revision stayed at the base
+                        # (#3372); Sapling below answers b… for `.`.
+                        "checked_out_revision": REV,
+                        "working_copy_parent": "b" * 40,
                     }
                 ),
                 "",
@@ -10099,11 +10131,15 @@ def test_validate_head_moved_after_the_journal_refuses(
     The finish made no clean check for validate at all before this
     slice, and a check that accepted any clean revision would
     archive a head nobody journaled, since completion compares
-    this slot's record exactly.
+    this slot's record exactly. The daemon here takes the shape a
+    real one takes when the checkout commits (#3372): the working
+    copy moves while ``checked_out_revision`` stays at the base it
+    checked out, so a pin reading that field would call this
+    checkout unmoved.
     """
 
     class _Moved(_StubEdenRemoval):
-        revision = REV
+        working_copy_parent = REV
 
         def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
             if argv[0] == "eden" and "info" in argv:
@@ -10111,7 +10147,8 @@ def test_validate_head_moved_after_the_journal_refuses(
                 return (0, json.dumps({
                     "mount": self.mount, "state_dir": "/state",
                     "backing_repo": "/backing/repo",
-                    "checked_out_revision": self.revision,
+                    "checked_out_revision": REV,
+                    "working_copy_parent": self.working_copy_parent,
                 }), "")
             return super().__call__(argv)
 
@@ -10123,7 +10160,7 @@ def test_validate_head_moved_after_the_journal_refuses(
     real_delete = wrkslots_cli._delete_prepared_deferred_finish
 
     def move_then_delete(*args: object, **kwargs: object) -> object:
-        daemon.revision = "b" * 40
+        daemon.working_copy_parent = "b" * 40
         return real_delete(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(
