@@ -221,6 +221,10 @@ class NightApi(fixture.FakeApi):
             return 200, {"channel_id": fixture.CHANNEL["id"], "thread_id": THREAD_ID, "total": len(entries),
                          "total_exact": True, "entries": entries, "more_before": False}
 
+    def clear_requests(self) -> None:
+        with self.lock:
+            self.requests.clear()
+
     def layout_reads(self) -> list[str]:
         with self.lock:
             return [r for r in self.requests if "/layout" in r]
@@ -383,6 +387,14 @@ class Case:
         # The device keeps its copy on settle; a beat for that settle (not a budget: nothing is timed).
         page.wait_for_timeout(1500)
         context.close()
+        # Nothing this visit sent is the case's to judge, so the request list starts empty
+        # again. Which reads the visit sends is itself a race: usually All answers in time to
+        # cover Main and the thread, but a delayed All lets Main preempt it, and the thread
+        # then gets its own enter read behind its held root. Left standing, that read counted
+        # beside the entry read a case meant to judge — two enter reads where the page sends
+        # one at entry — and an earlier Main read could satisfy the late-count case's wait for
+        # Main's first read before that read went out.
+        self.api.clear_requests()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -517,6 +529,11 @@ def count_at_entry(case: Case, profile: str) -> str:
         check(bool(shown) and num(shown[0], "boxes") == NEW_REPLIES,
               f"{case.tag}: the first frame showing the thread had {shown[0]['boxes'] if shown else None} boxes")
         check(all(num(f, "rows") == held_rows for f in shown), f"{case.tag}: a body folded before the read was released")
+        # The read leaves with the boxes, but reaches this fake's handler a moment later on a hot
+        # host: wait for it to arrive (a condition, not a clock), then judge what arrived.
+        deadline = time.monotonic() + WAIT_S
+        while not case.api.thread_reads() and time.monotonic() < deadline:
+            page.wait_for_timeout(25)
         reads = case.api.thread_reads()
         check(len(reads) == 1 and "reason=enter" in reads[0], f"{case.tag}: entering read: {reads}")
         # S-t1: the layout lands (released here, the bodies still held) and prices each box, in one

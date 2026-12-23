@@ -57,12 +57,28 @@ def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTO
     longer than a fixed dwell allows, and a home-grown hit test can disagree with the one the
     click will use. Retrying the action in short trials (the #2012 pattern) waits on the real
     condition — the click landing — and the failure names the selector at the backstop."""
+    _press_when_clear(page, selector, tap=False, seconds=seconds)
+
+
+def tap_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTOP_MS / 1000) -> None:
+    """The touch form of `click_when_clear`: a real touchscreen tap, for a context with touch.
+
+    Playwright judges the tap's own actionability — the target stable across frames and
+    receiving events at the point it will touch — where a coordinate tap taken early can land
+    where a still-settling list has already moved away from."""
+    _press_when_clear(page, selector, tap=True, seconds=seconds)
+
+
+def _press_when_clear(page: Page, selector: str, *, tap: bool, seconds: float) -> None:
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
     deadline = time.monotonic() + seconds
     while True:
         try:
-            page.click(selector, timeout=2_000)
+            if tap:
+                page.tap(selector, timeout=2_000)
+            else:
+                page.click(selector, timeout=2_000)
             return
         except PlaywrightTimeoutError:
             if time.monotonic() >= deadline:
@@ -78,7 +94,8 @@ def click_when_clear(page: Page, selector: str, *, seconds: float = HANG_BACKSTO
                 except Exception:
                     state = "state unavailable"
                 raise AssertionError(
-                    f"{selector} still not clickable after the hang backstop ({seconds:g}s): {state}") from None
+                    f"{selector} still not {'tappable' if tap else 'clickable'} after the hang backstop "
+                    f"({seconds:g}s): {state}") from None
             page.wait_for_timeout(int(_POLL_S * 1000))
 
 
