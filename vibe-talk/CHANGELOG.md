@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.20.6 — 2026-12-23
+
+Update actually propagates an incomplete citation record now, so the summary it files doesn't claim a completeness the earlier one never had. (#3233 vibe-talk-glossary-calibration)
+
 ## 0.20.5 — 2026-12-23
 
 A channel's own glossary term wins over a legacy entry with the same name now, and the reply search knows whether its pages actually reached the question instead of passing silently when the budget ran out. (#3233 vibe-talk-glossary-calibration)

@@ -300,6 +300,17 @@ mod tests {
         let text = format!("{}\nnot json\n", row_line(&row));
         assert_eq!(parse_rows(&text), vec![row]);
     }
+
+    #[test]
+    fn a_scoped_definition_wins_over_a_legacy_one() {
+        let mut scoped = entry("moonbase", "this channel's job");
+        scoped.channel = Some("c1".to_owned());
+        let mut other = entry("moonbase", "another channel's job");
+        other.channel = Some("c2".to_owned());
+        let held = for_channel(vec![entry("moonbase", "legacy"), scoped, other], Some("c1"));
+        assert_eq!(held[0].definition, "this channel's job");
+        assert_eq!(held.len(), 2);
+    }
 }
 
 fn candidate_token_char(c: char) -> bool {
@@ -489,16 +500,5 @@ mod candidate_tests {
             "a tool that rewrites deployment manifests",
             &[usage]
         ));
-    }
-
-    #[test]
-    fn a_scoped_definition_wins_over_a_legacy_one() {
-        let mut scoped = entry("moonbase", "this channel's job");
-        scoped.channel = Some("c1".to_owned());
-        let mut other = entry("moonbase", "another channel's job");
-        other.channel = Some("c2".to_owned());
-        let held = for_channel(vec![entry("moonbase", "legacy"), scoped, other], Some("c1"));
-        assert_eq!(held[0].definition, "this channel's job");
-        assert_eq!(held.len(), 2);
     }
 }
