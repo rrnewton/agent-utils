@@ -907,6 +907,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   /** The section the top row was last drawn for, and a centring still owed. */
   let navCurrentSection: number | null = null;
   let navCentreOwed = false;
+  /** The section the read came from, so stale focus isn't a deliberate place. */
+  let navCentreFrom: number | null = null;
   /** A render held back while a pointer stands in the top row. */
   let navRenderDeferred = false;
   /** A row drag in flight (`#2266` step D), and the click it must not become. */
@@ -950,6 +952,20 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     const row = navRowOf(event.target);
     if (row === null || typeof row.scrollLeft !== "number") return;
     navDrag = { row, x: event.clientX, left: row.scrollLeft, moved: false };
+    // Capture on the pressed element itself (`#3397`), never the row: a
+    // mouse drag that drifts off the thin strip still delivers its
+    // release here, and the click keeps the cell it was pressed on.
+    // Without it that release goes elsewhere, the drag never ends, and
+    // every later report defers against a pointer nobody is holding.
+    const pressed = event.target as HTMLElement | null;
+    if (pressed !== null && typeof pressed.setPointerCapture === "function"
+        && typeof event.pointerId === "number") {
+      try {
+        pressed.setPointerCapture(event.pointerId);
+      } catch {
+        // A host that won't capture keeps the drag it had.
+      }
+    }
   }
 
   function onNavPointerMove(event: PointerEvent): void {
@@ -973,12 +989,17 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     if (!navRenderDeferred) return;
     // After the click this pointer is about to become, never before it:
     // refilling the row here would replace the very button being
-    // pressed and swallow the press (`#3397`).
-    setTimeout(() => {
-      if (!navRenderDeferred) return;
-      navRenderDeferred = false;
-      renderNavigator();
-    }, 0);
+    // pressed and swallow the press (`#3397`). The click handler
+    // flushes it itself; this timer only covers a release that never
+    // becomes a click at all.
+    setTimeout(() => flushDeferredNav(), 0);
+  }
+
+  /** Render a position a pointer in the top row held back (`#3397`). */
+  function flushDeferredNav(): void {
+    if (!navRenderDeferred || navDrag !== null) return;
+    navRenderDeferred = false;
+    renderNavigator();
   }
 
   /** Arrow keys walk the section row's focus, revealing each cell in turn. */
@@ -1165,7 +1186,10 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
    * centred as the row allows. A reader who has walked focus somewhere
    * else in the row keeps their place instead: their deliberate
    * position outranks the read's, so this says it's done without
-   * moving anything.
+   * moving anything. Focus on the section the read came from isn't
+   * deliberate, though — it's what's left of an ordinary press, and
+   * treating it as a place would switch centring off for the rest of
+   * the read.
    */
   function centreCurrentSection(nav: HTMLElement, built: ScrubberNavModel): boolean {
     const line = nav.querySelectorAll(".doc-nav-sections")[0] as HTMLElement | undefined;
@@ -1175,7 +1199,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         && typeof line.contains === "function" && line.contains(document.activeElement)) {
       const active = document.activeElement as HTMLElement;
       const named = typeof active.getAttribute === "function" ? active.getAttribute("data-section") : null;
-      if (named !== null && Number(named) !== built.currentSection) return true;
+      if (named !== null && Number(named) !== built.currentSection
+          && Number(named) !== navCentreFrom) return true;
     }
     const at = Math.max(0, built.sections.findIndex((cell) => cell.current));
     const cell = line.querySelectorAll(".doc-nav-section")[at] as HTMLElement | undefined;
@@ -1298,6 +1323,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       navSectionKey = null;
       navCurrentSection = null;
       navCentreOwed = false;
+      navCentreFrom = null;
       navRenderDeferred = false;
     };
     if (!readingActive || navBlocks === null || navModel === null) {
@@ -1315,6 +1341,10 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // would snap back to where it began. The position is already kept
     // in `navBlock`; the pointer's own release renders it, after the
     // click it becomes.
+    if (navDrag !== null && typeof nav.contains === "function" && !nav.contains(navDrag.row)) {
+      navDrag = null;
+      navDragMoved = false;
+    }
     if (navDrag !== null && navBuiltKey !== null
         && typeof navDrag.row.className === "string"
         && navDrag.row.className.split(/\s+/).includes("doc-nav-sections")) {
@@ -1341,6 +1371,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     // document, or a step between siblings of a short list, keeps one
     // slice the whole way and still owes the reader their context.
     if (built.currentSection !== navCurrentSection) {
+      navCentreFrom = navCurrentSection;
       navCurrentSection = built.currentSection;
       navCentreOwed = true;
     }
@@ -2301,19 +2332,24 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       listening.listen(navEl, "pointercancel", () => onNavPointerUp());
       listening.listen<KeyboardEvent>(navEl, "keydown", (event) => onNavKeyDown(event));
       listening.listen<MouseEvent>(navEl, "click", (event) => {
-        // A drag that moved ends in a click that is not a tap.
+        // A drag that moved ends in a click that is not a tap. Either
+        // way the click is where a held render lands (`#3397`), so it
+        // never waits on a timer racing the browser's own input.
         if (navDragMoved) {
           navDragMoved = false;
+          flushDeferredNav();
           return;
         }
         const target = event.target;
-        if (target === null || typeof target !== "object") return;
-        const cell = typeof (target as HTMLElement).closest === "function"
+        const cell = target !== null && typeof target === "object"
+          && typeof (target as HTMLElement).closest === "function"
           ? (target as HTMLElement).closest("[data-start]")
           : null;
-        if (cell === null) return;
-        const start = Number(cell.getAttribute("data-start"));
-        if (!Number.isInteger(start)) return;
+        const start = cell === null ? Number.NaN : Number(cell.getAttribute("data-start"));
+        if (!Number.isInteger(start)) {
+          flushDeferredNav();
+          return;
+        }
         if (typeof event.stopPropagation === "function") event.stopPropagation();
         startReading(start);
       });
