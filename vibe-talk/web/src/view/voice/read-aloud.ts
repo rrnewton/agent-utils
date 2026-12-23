@@ -1411,9 +1411,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * its payload is made until an ordinary stop ends it — pending, painted
    * through a jump, held through a recovery's wait, or playing. This owner
    * is the only one that knows all four, so the strip's left slot reads it
-   * here rather than the reader inferring a read from position reports: a
-   * recovery's stop reports no block and a failed jump leaves the last
-   * report standing, and either inference showed the wrong button.
+   * here rather than the reader inferring a read from position reports,
+   * which say nothing about a read still preparing and can't tell a
+   * surface kept through a wait (`#3397`) from one a failure stranded.
    */
   let standingDocument: DocumentPayload | null = null;
 

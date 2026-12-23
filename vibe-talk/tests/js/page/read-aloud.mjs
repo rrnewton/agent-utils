@@ -6851,15 +6851,29 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
   // A jump reports no stop of its own, so the owner has to remember
   // which document may be standing through a prepare or a recovery
   // wait. Without that, the navigator and the block light outlived
-  // every read that ended in one of those waits.
+  // every read that ended in one of those waits. The documents here are
+  // the reader's own (`reader: true`, as `startReading` sends them), so
+  // the strip's slot answers for the same memories at assembly: the
+  // bookmark stands while a seek's reprepare is held, and a failure or
+  // the re-ask cap gives the slot back to Auto instead of leaving the
+  // bookmark standing over nothing.
   const reported = (page) => page.pure("globalThis.__docReports");
+  const bookmarkInSlot = (page, what) => {
+    assert.equal(page.el("read-bookmark").hidden, false, `${what}: the bookmark left the slot`);
+    assert.equal(page.el("read-autoplay").hidden, true, `${what}: Auto stands beside the bookmark`);
+  };
+  const autoBackInSlot = (page, what) => {
+    assert.equal(page.el("read-bookmark").hidden, true,
+      `${what}: the document bookmark kept the slot`);
+    assert.equal(page.el("read-autoplay").hidden, false, `${what}: Auto isn't back in the slot`);
+  };
   const start = async (page) => {
     page.speechBlocks["notes"] = DOC_KINDS;
     await signIn(page);
     await showDiscord(page, [message({ content: "a message that is never read" })]);
     await page.pure("(globalThis.__docReports = [], readAloudOwner().readDocument("
       + "{ key: 'notes', title: 'Notes', texts: " + JSON.stringify(DOC_BLOCKS) + ","
-      + " kinds: ['paragraph', 'paragraph', 'paragraph'],"
+      + " kinds: ['paragraph', 'paragraph', 'paragraph'], reader: true,"
       + " onReadingBlock: (block) => { globalThis.__docReports.push(block); } }))");
     await page.settle();
     assert.equal(playingId(page), "doc:notes", "the premise: the document is not playing");
@@ -6885,17 +6899,25 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     await page.settle();
     assert.equal(playingId(page), null, "the premise: something plays through the reprepare");
     // A seek in that wait isn't a read ending: the surface stands.
+    bookmarkInSlot(page, "the premise, a reprepare held");
     const seeking = page.pure("readAloudOwner().readDocument("
       + "{ key: 'notes', title: 'Notes', texts: " + JSON.stringify(DOC_BLOCKS) + ","
-      + " kinds: ['paragraph', 'paragraph', 'paragraph'],"
+      + " kinds: ['paragraph', 'paragraph', 'paragraph'], reader: true,"
       + " onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
       + " { part: 0, block: 0 })");
     await page.settle();
     assert.ok(reported(page).every((block) => block !== null),
       "a seek during a held prepare blanked the navigator");
+    // Still held, so this is the slot under the wait itself rather than
+    // one a later takeover happened to restore. The null report above
+    // is what tells a kept surface from a cleared one; the slot pins
+    // that the seek's rebuild carried `reader` through with it.
+    assert.equal(playingId(page), null, "the premise: the seek's prepare didn't stay held");
+    bookmarkInSlot(page, "a seek during a held reprepare");
     await page.el("read-aloud-stop").click();
     await page.settle();
     assert.equal(reported(page).at(-1), null, "a stop in the wait left the surface standing");
+    autoBackInSlot(page, "a stop in the wait");
     release();
     await seeking;
     await page.settle();
@@ -6911,6 +6933,9 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     await page.el("read-aloud").click();
     await page.settle();
     assert.equal(reported(page).at(-1), null, "a failed reprepare left the surface standing");
+    // A surface told its read is gone isn't standing either, so the
+    // failure that clears it can't leave the bookmark in the slot.
+    autoBackInSlot(page, "a failed reprepare");
     assert.equal(ownerReadState(page), "failed");
   }
   // Stop through a recovery wait, where no jump paint stands at all.
@@ -6943,7 +6968,7 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
       until: { mono: 9007199254740991, wall: 9007199254740991 }, blocks: DOC_KINDS };
     const ask = (block, reason) => page.pure("(globalThis.__docReports = globalThis.__docReports || [],"
       + " readAloudOwner().readDocument({ key: 'capped', title: 'Capped', texts: "
-      + JSON.stringify(DOC_BLOCKS) + ", kinds: ['paragraph', 'paragraph', 'paragraph'], entry: "
+      + JSON.stringify(DOC_BLOCKS) + ", kinds: ['paragraph', 'paragraph', 'paragraph'], reader: true, entry: "
       + JSON.stringify(entry) + ", onReadingBlock: (block) => { globalThis.__docReports.push(block); } },"
       + ` { part: 0, block: ${block}, reason: '${reason}' }))`);
     for (let tries = 0; tries < 3; tries += 1) {
@@ -6958,6 +6983,7 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     await page.settle();
     assert.equal(playingId(page), "doc:capped");
     assert.equal(page.el("read-steer").hidden, false, "the premise: no strip stands");
+    bookmarkInSlot(page, "the premise, the read the cap is about to end");
     assert.notEqual(reported(page).at(-1), null, "the premise: the surface already went");
     page.pure("readAloudOwner().jumpReading(2, 'resume')");
     await page.settle();
@@ -6967,6 +6993,11 @@ test("`#3397 frontier-top-row`: a stop or failure while nothing plays still clea
     assert.equal(page.el("read-steer").hidden, true, "a capped jump left its painted strip counting");
     assert.notEqual(page.el("read-aloud-label").text(), "Pause", "Pause stands over a capped read");
     assert.equal(page.el("read-aloud-stop").hidden, true, "Stop stands over a capped read");
+    // The cap drops the place flags first and then takes the ordinary
+    // stop, so the bookmark goes with the strip it stood in. The held
+    // resumes below reach the same cap by their own road and say the
+    // same of their slot; this is the jump's.
+    autoBackInSlot(page, "a capped jump");
   }
 });
 
@@ -7084,14 +7115,16 @@ function drawWiredDocumentBody(page) {
 }
 
 test("`#3400 document-bookmarks`: the bookmark holds Auto's slot through pending, a recovery wait and a jump prepare that fails, and the message read after it gets Auto back", async () => {
-  // The slot is the read owner's, because the reader can't infer a standing read from its last
-  // position report. A recovery's and a jump's own teardown each report no block while the strip
-  // deliberately stays up, so a slot keyed off that report puts a pressable Auto back in a document
-  // read's strip. Worse, a second arrow press during an expired ticket's prepare reports the
-  // painted target, and the old early return then sent no null at all where the prepare failed:
-  // the light, the navigator and the reported chunk all stood for a read that had died. One walk
-  // through the real reader and then the channel tells those designs apart, where a message read
-  // on a fresh page — no document ever reported there — passes under either one.
+  // The slot is the read owner's, because only the owner knows a document read stands in every
+  // state it can stand in — pending before any strip exists included, where no report has gone
+  // out at all. A recovery's wait and a jump's prepare keep the surface now (`#3397`: a jump
+  // hasn't stopped, so its own teardown reports no null), and this walk says so out loud in both
+  // windows, light and navigator standing beside the bookmark. What still tells the designs
+  // apart is the failure at the end. A second arrow press during an expired ticket's prepare
+  // repaints the target, and where that prepare then fails, the old early return sent no null at
+  // all: the light, the navigator, the slot and the reported chunk all stood for a read that had
+  // died. One walk through the real reader and then the channel catches that, where a message
+  // read on a fresh page — no document ever reported there — passes under either design.
   const page = newPage();
   page.enableStreamedAudio();
   page.enableAbort();
@@ -7143,12 +7176,12 @@ test("`#3400 document-bookmarks`: the bookmark holds Auto's slot through pending
   assert.match(page.el("status").textContent, /cut off; trying again/);
   assert.equal(ownerPending(page), "doc:field-notes", "the wait does not hold the document as coming back");
   assert.equal(playingId(page), null, "the premise: something plays through the recovery wait");
-  // The strip is held up as it stood, and it's held over no report at all: that's the window the
-  // reader's inference got wrong, so the premise says it out loud rather than trusting it.
+  // The strip is held up as it stood, surface and all: the recovery stops under the jump flag,
+  // so no null reaches the reader and the block the voice was cut off in stays lit.
   assert.equal(page.el("read-steer").hidden, false, "the strip went for the wait to try again");
   assert.equal(page.el("read-steer-count").text(), "2 of 3", "the held strip lost the count it stood with");
-  assert.equal(docLit(), "", "the premise: a block is still reported, so this wait can't tell the designs apart");
-  assert.equal(page.el("doc-nav").hidden, true, "the premise: the navigator still stands on the null report");
+  assert.match(docLit(), /Middle block/, "the recovery wait took the light off a read that hasn't ended");
+  assert.equal(page.el("doc-nav").hidden, false, "the recovery wait blanked the navigator");
   assertDocumentSlot("the strip held through a recovery wait");
   // The page's own named wait, fired as `#487`'s tests fire it; no timer here decides an outcome.
   assert.ok(page.expireTimers(SPEECH_PIECES.READ_RECOVERY_WAITS_MS[0]) >= 1, "nothing waited to try again");
@@ -7174,12 +7207,14 @@ test("`#3400 document-bookmarks`: the bookmark holds Auto's slot through pending
   assert.equal(playingId(page), null, "the premise: something plays while the jump prepares");
   assert.equal(page.el("read-steer").hidden, false, "the strip went for the jump's wait");
   assert.equal(page.el("read-steer-count").text(), "3 of 3", "the held strip does not say where the press asked to go");
-  assert.equal(docLit(), "", "the premise: the jump's teardown left a block reported");
-  assert.equal(page.el("doc-nav").hidden, true, "the premise: the navigator still stands on the null report");
+  // The jump painted its target before the prepare went out, and its own teardown reports no
+  // null (`#3397`), so the closing block stands lit with the navigator up through the wait.
+  assert.match(docLit(), /Closing block/, "the jump's wait took the light off its painted target");
+  assert.equal(page.el("doc-nav").hidden, false, "the jump's wait blanked the navigator");
   assertDocumentSlot("the strip held through a jump's prepare");
 
-  // A second arrow press while that prepare is still out reports the painted target through the
-  // paint alone. This report is the one the failure has to take back, so the walk checks it stands.
+  // A second arrow press while that prepare is still out repaints the target it asks for. That
+  // painted state is the one the failure has to take back, so the walk checks it stands.
   await page.el("read-prev").click();
   await page.settle();
   assert.equal(releases.length, 2, "the premise: the second press started no prepare of its own");

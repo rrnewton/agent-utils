@@ -50,6 +50,17 @@ premises are proved from the drawn rects, and both windows already
 prove the controls themselves — so a second window would only
 lengthen the walk.
 
+The between case runs where the bookmark's room and the lit
+paragraph's hold (`#3398 highlighted-paragraph-hold`) meet, which no
+lane could test before the two stood in one tree. The lit paragraph
+wins while a read stands, and the legs prove it rather than arguing
+it: a line well below the light moves onto it in one act, a later
+reflow shows the hold the press left standing, a short document
+clamps against the floor's raised maximum without breaking that hold,
+and a real wheel still breaks it. A list item cleared at the head
+stands beside them, since the room that holds it goes inside the list
+and only a picture can say how that reads.
+
 The strip legs run on the device voice, at 400ms a character, because
 nothing ends a block by itself there and every move is one the walk
 asked for. The cloud sidecar answers a block a second, so a cloud arm
@@ -88,7 +99,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from playwright.sync_api import Browser, BrowserContext, Locator, Page, sync_playwright
+from playwright.sync_api import Browser, BrowserContext, ElementHandle, Locator, Page, sync_playwright
 
 from browser_audio import CHROMIUM_AUDIO_ARGS
 import browser_waits
@@ -176,6 +187,32 @@ def short_document() -> str:
         f"Short paragraph {number} says a few plain words and stops, "
         "since this document fits the screen whole."
         for number in range(3)) + "\n"
+
+
+def between_short_paragraphs() -> list[str]:
+    """Three short paragraphs of their own, for a read standing in one.
+
+    The short leg's document already carries its line by the time this
+    leg runs, and a read standing brings the strip's clearance with it,
+    so these stay shorter than that leg's: the document has to fit the
+    screen with the strip up, or the press wouldn't need a floor.
+    """
+    return [f"Between short paragraph {number} says a few plain words about the quay "
+            "and stops there." for number in range(3)]
+
+
+def list_head_document() -> str:
+    """A list at the very head, with enough after it to scroll away."""
+    items = "\n".join(
+        f"- List head item {number} carries its own plain words about the harbour "
+        "wall and the morning cart, so the walk can name it."
+        for number in range(8))
+    after = "\n\n".join(
+        f"List head paragraph {number} stands after the list with enough ordinary "
+        "detail about the ledgers and the counting of crates that the document "
+        "scrolls well past the room a clear leaves inside the list."
+        for number in range(8))
+    return f"{items}\n\n{after}\n"
 
 
 def nested_document() -> str:
@@ -956,17 +993,7 @@ def foot_leg(page: Page, shape: Shape, notes: list[str]) -> None:
     X clear of the status pill over the strip."""
     what = "ends foot"
     blocks = ends_paragraphs()
-    # The desk walk already picked the device voice, and a reload kept
-    # it; wait for the toggle to stand decided anyway, as the strip leg
-    # does, before asking it for anything (`#1549`).
-    browser_waits.wait_until(
-        page,
-        """() => { const toggle = document.getElementById('audio-source');
-                    return !!toggle && !toggle.hidden
-                      && readAloudOwner().agentReadAloud !== null
-                      && readAloudOwner().agentReadAloud !== undefined; }""",
-        f"{what}: the voice toggle to stand decided")
-    set_voice(page, shape.touch, "device")
+    stand_device_voice(page, shape, what)
     scroll_to(page, "0")
     act(page, shape, "#read-aloud")
     harness.wait_count(page, f"1 of {len(blocks)}")
@@ -1147,7 +1174,458 @@ def nested_leg(page: Page, shape: Shape, notes: list[str]) -> None:
                  f"itself, held to {worst:.2f}px a frame")
 
 
-def geometry_legs(page: Page, shape: Shape, notes: list[str]) -> None:
+# The between case, where the bookmark's room and the lit paragraph's
+# hold (`#3398 highlighted-paragraph-hold`) meet in one document. The
+# agreed shape is that the lit paragraph wins while a read stands:
+# `drawBookmark` holds the lit block in the same synchronous act that
+# moves the line's room, so the hold's mutation watch should see only
+# the net result. Neither lane's walk could prove that. The strip leg
+# above moves a line that stood on the previous lit paragraph, and its
+# short leg has no read standing at all, so these legs run at assembly
+# and nowhere earlier.
+#
+# A synchronous press and a later layout condition want different
+# recorders, and the difference isn't ceremony. The press takes
+# `held_through`'s per-frame trace, because the line and the correction
+# share one task and a frame can only catch a move nobody held. A
+# reflow takes the condition probe below, sampled from observers
+# registered after the page's own: an animation frame runs before the
+# size observers in the same rendering update, so it would catch layout
+# the hold was about to correct and no paint ever showed. That's the
+# paragraph-hold walk's probe, borrowed for its reason.
+CONDITION_ARM_JS = """(index) => {
+  const probe = { index, tops: [] };
+  window.__docConditionProbe = probe;
+  const sample = () => {
+    const el = [...document.querySelectorAll('#doc-body > p')][probe.index];
+    probe.tops.push(el ? el.getBoundingClientRect().top : null);
+  };
+  probe.sample = sample;
+  sample();
+  probe.resize = new ResizeObserver(sample);
+  probe.resize.observe(document.getElementById('doc-body'));
+  probe.resize.observe(document.getElementById('scroll-area'));
+  probe.mutation = new MutationObserver(sample);
+  probe.mutation.observe(document.getElementById('doc-body'), { childList: true, subtree: true });
+}"""
+
+CONDITION_DISARM_JS = """() => {
+  const probe = window.__docConditionProbe;
+  probe.sample();
+  probe.resize.disconnect();
+  probe.mutation.disconnect();
+  return probe.tops;
+}"""
+
+
+def body_size(page: Page) -> tuple[float, float]:
+    size = cast(dict[str, float], page.evaluate(
+        "() => { const box = document.getElementById('doc-body').getBoundingClientRect();"
+        " return { width: box.width, height: box.height }; }"))
+    return float(size["width"]), float(size["height"])
+
+
+def check_reflow(page: Page, before: tuple[float, float], what: str) -> None:
+    """A reflow's premise: the body's own box really changed.
+
+    Judging only that a paragraph didn't move, or that a scroller didn't,
+    would let a leg pass over a layout that never moved either. The
+    paragraph-hold walk owes its legs the same premise for that reason.
+    """
+    after = body_size(page)
+    moved = max(abs(after[0] - before[0]), abs(after[1] - before[1]))
+    check(moved > 10,
+          f"{what}: the premise, the body went {before[0]:.1f}x{before[1]:.1f} to "
+          f"{after[0]:.1f}x{after[1]:.1f}, so nothing reflowed to judge the hold through")
+
+
+def held_through_conditions(page: Page, index: int, action: Callable[[], None],
+                            landed: Callable[[], None], what: str) -> float:
+    """Block `index` keeps its pixel through one layout condition.
+
+    One pixel rather than the press's half, which is the paragraph-hold
+    walk's allowance and for its reason: a scroll write lands on a whole
+    pixel, and the correction here answers a reflow whose drift needn't
+    be whole. The worst sample matters as much as where it ended, since
+    a correction a paint late still showed the reader their paragraph
+    somewhere else.
+    """
+    baseline = measure(page)["blocks"][index]["top"]
+    before = body_size(page)
+    page.evaluate(CONDITION_ARM_JS, index)
+    try:
+        action()
+        landed()
+        harness.settle_reader(page)
+    finally:
+        tops = cast(list[float | None], page.evaluate(CONDITION_DISARM_JS))
+    check_reflow(page, before, what)
+    check(bool(tops) and all(top is not None for top in tops),
+          f"{what}: block {index} left the body mid-condition: {tops}")
+    worst = max(abs(cast(float, top) - baseline) for top in tops)
+    check(worst <= 1.0,
+          f"{what}: block {index} moved {worst:.2f}px from {baseline:.2f} over "
+          f"{len(tops)} condition samples; a hold the bookmark press had quietly "
+          f"broken would read exactly like this: {tops}")
+    return worst
+
+
+def larger_root(page: Page) -> ElementHandle:
+    """A reader's larger system font, as the paragraph-hold walk stands it in."""
+    return page.add_style_tag(content="html { font-size: 150% !important; }")
+
+
+def wait_root_font(page: Page, larger: bool, what: str) -> None:
+    browser_waits.wait_until(
+        page,
+        "() => Number.parseFloat(getComputedStyle(document.documentElement).fontSize) "
+        + ("> 20" if larger else "<= 20"),
+        f"{what}: the root font never {'grew' if larger else 'came back'}")
+
+
+def stand_device_voice(page: Page, shape: Shape, what: str) -> None:
+    """The device voice, once the toggle stands decided (`#1549`).
+
+    The desk walk already picked it and a reload kept it, so this waits
+    for a decision rather than for the shipped default the strip leg
+    waits for in a fresh context.
+    """
+    browser_waits.wait_until(
+        page,
+        """() => { const toggle = document.getElementById('audio-source');
+                    return !!toggle && !toggle.hidden
+                      && readAloudOwner().agentReadAloud !== null
+                      && readAloudOwner().agentReadAloud !== undefined; }""",
+        f"{what}: the voice toggle to stand decided")
+    set_voice(page, shape.touch, "device")
+
+
+def start_held_read(page: Page, shape: Shape, blocks: list[str], what: str) -> None:
+    """Read from the head on the device voice, then hold it where it lit.
+
+    Held for the paragraph-hold walk's reason: that voice says 400ms a
+    character, so one block outruns the page's 60-second speech watchdog
+    and a hot host could let the watchdog decide a leg. The hold doesn't
+    ask whether the voice is speaking, and a navigator jump cues its
+    target held and paints it at once, so every move after this is one
+    the walk asked for. The utterance has to have started before the
+    pause, or a seek would supersede a pending read with a fresh
+    speaking one and put the watchdog back over the legs.
+    """
+    stand_device_voice(page, shape, what)
+    scroll_to(page, "0")
+    act(page, shape, "#read-aloud")
+    harness.wait_count(page, f"1 of {len(blocks)}")
+    harness.wait_lit(page, blocks[0])
+    browser_waits.wait_until(
+        page,
+        """() => { const owner = readAloudOwner();
+                    return owner.pendingRead === null && !!owner.nowPlaying
+                      && owner.nowPlaying.paused === false
+                      && window.deviceSpeech.some((one) => one.started !== null)
+                      && document.getElementById('read-aloud-label')?.textContent.trim() === 'Pause'; }""",
+        f"{what}: the device read to start speaking with Pause on offer")
+    act(page, shape, "#read-aloud")
+    browser_waits.wait_until(
+        page,
+        """() => { const owner = readAloudOwner();
+                    return !!owner.nowPlaying && owner.nowPlaying.paused === true
+                      && document.getElementById('read-steer')?.getAttribute('data-paused') === 'true'; }""",
+        f"{what}: Pause to hold the document read")
+    harness.settle_reader(page)
+
+
+def wheel_away(page: Page, index: int, what: str) -> None:
+    """The reader's own hand, until block `index` stands wholly above the band.
+
+    A real wheel repeated on the condition rather than priced in pixels,
+    as the paragraph-hold walk leaves a read: momentum differs by host,
+    and what the leg needs is a reader who has plainly left.
+    """
+    for _ in range(8):
+        found = measure(page)
+        if found["blocks"][index]["bottom"] <= found["band"]["top"]:
+            return
+        box = page.locator("#scroll-area").bounding_box()
+        check(box is not None, f"{what}: the scroller has no box to wheel over")
+        assert box is not None
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.wheel(0, 900)
+        harness.settle_reader(page)
+    found = measure(page)
+    check(found["blocks"][index]["bottom"] <= found["band"]["top"],
+          f"{what}: the reader's own wheel never left block {index}: {brief(found)}")
+
+
+BETWEEN_LIT = 6
+BETWEEN_LINED = 13
+
+
+def between_long_leg(page: Page, shape: Shape, notes: list[str]) -> None:
+    """Acts one and three: a line arriving between, then a hand that leaves.
+
+    The line stands well below the light, put there by jumping the read
+    to it and back, so the strip press takes the old room away below the
+    lit paragraph and brings the new room in above it in one synchronous
+    act. One scroll position can't keep both blocks put through that,
+    and the lit one is the one that has to win. Holding its pixel across
+    the press isn't the whole claim, though: a hold the press quietly
+    broke would leave the pixel exactly where the press put it, and only
+    a later layout condition can tell a standing hold from a broken one.
+    So the root font grows to 150% and comes back, each under the
+    condition probe, and the paragraph owes its pixel to both.
+
+    Then a real wheel leaves the read, and a following reflow must move
+    the scroller by nothing. Without that act a hold that never lets go
+    would look like success all the way through this leg.
+
+    The placement is the landing's own throughout. A scripted scroll
+    while the hold stands is itself the cancelling shape the hold reads
+    as a reader moving, so the walk never writes the scroller between
+    the jump back and the wheel.
+    """
+    what = "between long"
+    blocks = ends_paragraphs()
+    start_held_read(page, shape, blocks, what)
+    jump_read(page, shape, blocks, BETWEEN_LINED)
+    press(page, shape, "#read-bookmark", "the strip's bookmark")
+    wait_line(page, BETWEEN_LINED, what)
+    jump_read(page, shape, blocks, BETWEEN_LIT)
+    found = measure(page)
+    check([at for at, one in enumerate(found["blocks"]) if one["lit"]] == [BETWEEN_LIT],
+          f"{what}: the premise, the light isn't on {BETWEEN_LIT}: {brief(found)}")
+    check([one["before"] for one in found["lines"]] == [BETWEEN_LINED],
+          f"{what}: the premise, the line isn't where the jump left it: {brief(found)}")
+    apart = found["blocks"][BETWEEN_LINED]["top"] - found["blocks"][BETWEEN_LIT]["bottom"]
+    check(apart > 200,
+          f"{what}: the premise, the lined paragraph stands {apart:.0f}px below the lit "
+          f"one, so the line's room isn't plainly between two blocks: {brief(found)}")
+    check(found["band"]["scroll_top"] > 100 and foot_gap(found) > 100,
+          f"{what}: the premise, the reader stands at {found['band']['scroll_top']:.0f} "
+          f"with {foot_gap(found):.0f}px below, so a clamp rather than the holds could "
+          "decide where the paragraph ends up")
+    check(page.evaluate("() => readAloudOwner().nowPlaying?.paused") is True,
+          f"{what}: the premise, the jumps didn't cue their targets held")
+    check_strip_bookmark(found, what)
+    worst = held_through(
+        page, BETWEEN_LIT,
+        lambda: press(page, shape, "#read-bookmark", "the strip's bookmark"),
+        lambda: wait_line(page, BETWEEN_LIT, what), f"{what}, the line arriving between")
+    found = measure(page)
+    check([one["before"] for one in found["lines"]] == [BETWEEN_LIT]
+          and found["lines"][0]["colour"] == found["accent"],
+          f"{what}: the one line isn't the accent's, before the lit paragraph: {brief(found)}")
+    check(page.evaluate("() => readAloudOwner().nowPlaying?.paused") is True,
+          f"{what}: bookmarking between the blocks resumed a held read")
+    font: list[ElementHandle] = []
+    worst_grew = held_through_conditions(
+        page, BETWEEN_LIT, lambda: font.append(larger_root(page)),
+        lambda: wait_root_font(page, True, what),
+        f"{what}, the root font at 150% after the press")
+    worst_back = held_through_conditions(
+        page, BETWEEN_LIT, lambda: font[0].evaluate("el => el.remove()"),
+        lambda: wait_root_font(page, False, what),
+        f"{what}, the root font back after the press")
+    notes.append(f"between: a line {apart:.0f}px below the light moved onto the lit "
+                 f"paragraph {BETWEEN_LIT}, held to {worst:.2f}px a frame, and the hold "
+                 f"the press left standing restored it through a 150% root font and back "
+                 f"({worst_grew:.2f}px, {worst_back:.2f}px a condition)")
+
+    # Act three. The hand is real, and what it has to break is the hold
+    # the two reflows just proved was standing.
+    before_wheel = measure(page)["band"]["scroll_top"]
+    wheel_away(page, BETWEEN_LIT, what)
+    found = measure(page)
+    check(found["band"]["scroll_top"] > before_wheel + 100,
+          f"{what}: the premise, the wheel moved the reader from {before_wheel:.0f} to "
+          f"{found['band']['scroll_top']:.0f}, so they never plainly left")
+    parked = found["band"]["scroll_top"]
+    before_body = body_size(page)
+    font.append(larger_root(page))
+    wait_root_font(page, True, what)
+    harness.settle_reader(page)
+    check_reflow(page, before_body, f"{what}, a reflow after the wheel away")
+    moved = measure(page)["band"]["scroll_top"] - parked
+    check(abs(moved) <= 1.0,
+          f"{what}: a reflow after the reader wheeled away dragged the scroller "
+          f"{moved:+.1f}px from {parked:.0f}, so the hold never let go")
+    notes.append(f"between: a real wheel away broke the hold, and a following 150% root "
+                 f"font moved the scroller {moved:+.2f}px")
+    # The font coming back can honestly clamp a reader parked past the
+    # shrunken foot, so nothing judges that move; it's cleanup.
+    font[1].evaluate("el => el.remove()")
+    harness.settle_reader(page)
+    act(page, shape, "#read-aloud-stop")
+    harness.wait_stopped(page)
+    scroll_to(page, "0")
+
+
+def between_short_leg(page: Page, shape: Shape, notes: list[str]) -> None:
+    """Act two: the short document, with a read standing where the floor is.
+
+    This is the paragraph hold's own named caveat. The document fits the
+    screen with nothing to scroll, so the strip press can only hold the
+    lit pixel if the scroll owner's floor arrives below it, and that
+    floor raises the very maximum the hold's foot-clamp test compares
+    against. A taller window then clamps the reader back up onto the
+    raised maximum, in the exact shape of a reader scrolling — scroller
+    and block going opposite ways by the same amount — and the hold has
+    to recognise it as a clamp rather than a hand.
+
+    The window coming back is what judges that recognition, because
+    nothing at the clamped place can. A hold that stands retries the
+    landing's pixel as soon as the room returns, while one that read
+    the clamp as the reader leaving has paused following and leaves the
+    paragraph where the clamp put it. The growth takes half the floor's
+    scroll rather than a named number of pixels, so the clamp neither
+    reaches the head — where the scroll watch takes the floor away
+    altogether — nor leaves the two outcomes within a pixel of each
+    other. A root-font growth wouldn't do this work here: at a raised
+    foot the hold's own nudge is entitled to clamp, so a paragraph that
+    didn't come back would prove nothing about the recognition.
+    """
+    what = "between short"
+    blocks = between_short_paragraphs()
+    start_held_read(page, shape, blocks, what)
+    found = measure(page)
+    band = found["band"]
+    check(len(found["blocks"]) == len(blocks),
+          f"{what}: the premise, {len(found['blocks'])} blocks drawn")
+    check(not found["lines"], f"{what}: the premise, a line already stands: {brief(found)}")
+    check([at for at, one in enumerate(found["blocks"]) if one["lit"]] == [0],
+          f"{what}: the premise, the read doesn't stand on the first paragraph: {brief(found)}")
+    check(band["scroll_top"] == 0 and foot_gap(found) <= 0,
+          f"{what}: the premise, the document scrolls by {foot_gap(found):.0f}px with the "
+          f"strip standing, so the press wouldn't need a floor: {brief(found)}")
+    check_strip_bookmark(found, what)
+    worst = held_through(
+        page, 0,
+        lambda: press(page, shape, "#read-bookmark", "the strip's bookmark"),
+        lambda: wait_line(page, 0, what), f"{what}, the line arriving")
+    found = measure(page)
+    check_blue_line(found, 0, what)
+    stood = found["band"]["scroll_top"]
+    lit_top = found["blocks"][0]["top"]
+    check(stood > 10,
+          f"{what}: the reader stands at {stood:.1f} after the press, so no floor "
+          "arrived below to hold the lit paragraph with")
+    check(stood >= 20 and foot_gap(found) <= 1.5,
+          f"{what}: the premise, the reader stands at {stood:.1f} with "
+          f"{foot_gap(found):.1f}px below, not parked on a raised maximum a taller "
+          f"window can clamp by a discriminating amount: {brief(found)}")
+    check(page.evaluate("() => readAloudOwner().nowPlaying?.paused") is True,
+          f"{what}: bookmarking the short document resumed a held read")
+
+    client_before = found["band"]["client_height"]
+    grow = max(8, int(stood // 2))
+
+    def resize(height: int) -> None:
+        page.set_viewport_size({"width": shape.width, "height": height})
+        browser_waits.wait_until(
+            page, f"() => window.innerHeight === {height}",
+            f"{what}: the window never became {height}px tall")
+        harness.settle_reader(page)
+
+    resize(shape.height + grow)
+    found = measure(page)
+    check(found["band"]["client_height"] > client_before + grow / 2,
+          f"{what}: the premise, the scroller went {client_before:.0f}px to "
+          f"{found['band']['client_height']:.0f}px tall for a window {grow}px taller")
+    check(found["band"]["scroll_top"] < stood - 4 and found["band"]["scroll_top"] > 0,
+          f"{what}: the taller window left the reader at "
+          f"{found['band']['scroll_top']:.1f} from {stood:.1f}, so the browser "
+          f"didn't clamp them by an amount this leg can judge: {brief(found)}")
+    check(foot_gap(found) <= 1.5,
+          f"{what}: the clamp left {foot_gap(found):.1f}px below the reader, so they "
+          "don't stand on the raised maximum the hold compares against")
+    check(found["blocks"][0]["top"] > lit_top + 4,
+          f"{what}: the premise, the lit paragraph stands at "
+          f"{found['blocks'][0]['top']:.1f} from {lit_top:.1f}, so the clamp didn't "
+          "move it enough for the return to mean anything")
+    check([at for at, one in enumerate(found["blocks"]) if one["lit"]] == [0],
+          f"{what}: the clamp took the light off the paragraph being read: {brief(found)}")
+
+    resize(shape.height)
+    found = measure(page)
+    check(abs(found["blocks"][0]["top"] - lit_top) <= 1.0,
+          f"{what}: the window came back and the lit paragraph stands at "
+          f"{found['blocks'][0]['top']:.1f}, not its landing's {lit_top:.1f}; the hold "
+          f"read the floor's clamp as the reader scrolling away: {brief(found)}")
+    check(abs(found["band"]["scroll_top"] - stood) <= 1.5 and foot_gap(found) <= 1.5,
+          f"{what}: the return left the reader at {found['band']['scroll_top']:.1f} "
+          f"with {foot_gap(found):.1f}px below, not back on the raised maximum {stood:.1f}")
+    notes.append(f"between: a document that fits the screen, read standing, held its lit "
+                 f"paragraph to {worst:.2f}px a frame on a floor at {stood:.0f}px, and a "
+                 f"window {grow}px taller clamped it without breaking the hold, which "
+                 f"restored the landing's pixel when the room returned")
+    act(page, shape, "#read-aloud-stop")
+    harness.wait_stopped(page)
+    # Back to the head, where the owner takes the floor away again.
+    scroll_to(page, "0")
+
+
+def list_head_leg(page: Page, shape: Shape, shots: Path | None, notes: list[str]) -> None:
+    """A list item near the head, bookmarked and then cleared there.
+
+    Head room goes on the block's parent, so clearing a line before a
+    list item at a scroll of nothing stands the room inside the list
+    itself, as padding, until the scroll watch reclaims it. Whether
+    that gap reads as anything is a looks question rather than a hold
+    conflict, and the scenes press mid-document on paragraphs, so this
+    leg stands the state and photographs it. The assertions are the
+    premises a picture needs — the item kept its pixel, the reader
+    stayed at nothing, and the room really is inside the list — not a
+    verdict on how it looks.
+    """
+    what = "ends list head"
+    scroll_to(page, "0")
+    found = cast(Nested, page.evaluate(NESTED_JS))
+    check(len(found["items"]) >= 6 and found["lines"] == 0,
+          f"{what}: the premise, the document drew {len(found['items'])} items with "
+          f"{found['lines']} lines")
+    check(found["items"][0]["top"] >= found["band"]["top"] - 0.5,
+          f"{what}: the premise, the first item doesn't start in the band: {found}")
+    press(page, shape, "#doc-bookmark", "the bar's bookmark")
+    browser_waits.wait_until(
+        page,
+        """() => {
+              const items = [...document.querySelectorAll('#doc-body li')];
+              const lines = [...document.querySelectorAll('#doc-body .doc-bookmark-line')];
+              return lines.length === 1 && lines[0].nextElementSibling === items[0]
+                && lines[0].parentNode === items[0].parentNode;
+            }""",
+        f"{what}: one line inside the list, before its first item")
+    scroll_to(page, "0")
+    found = cast(Nested, page.evaluate(NESTED_JS))
+    check(found["band"]["scroll_top"] == 0 and found["before_item"] == 0,
+          f"{what}: the premise, the reader parked at {found['band']['scroll_top']:.1f} "
+          f"with the line before item {found['before_item']}: {found}")
+    shot(page, shots, "ends-list-head-bookmarked")
+    worst = held_through(
+        page, 0,
+        lambda: press(page, shape, "#doc-body .doc-bookmark-clear", "the line's X"),
+        lambda: wait_line(page, None, what), f"{what}, the X taking the line away",
+        selector="#doc-body li")
+    found = cast(Nested, page.evaluate(NESTED_JS))
+    room = cast(float, page.evaluate(
+        "() => Number.parseFloat(getComputedStyle(document.querySelector('#doc-body li')"
+        ".parentNode).paddingTop)"))
+    check(found["band"]["scroll_top"] == 0,
+          f"{what}: the reader stands at {found['band']['scroll_top']:.1f} after the "
+          "clear, so the hold came from a scroll nobody had room for")
+    check(room > 10,
+          f"{what}: the list carries {room:.1f}px of head room after the clear, so the "
+          "still wouldn't show the gap it's taken for")
+    shot(page, shots, "ends-list-head-cleared")
+    notes.append(f"ends: a list item at the head kept its pixel to {worst:.2f}px a frame "
+                 f"through the clear, with {room:.0f}px of room standing inside the list")
+    # Down past that room, where the owner reclaims it unseen.
+    scroll_to(page, "600")
+    scroll_to(page, "0")
+
+
+
+def geometry_legs(page: Page, shape: Shape, shots: Path | None, notes: list[str]) -> None:
     """The ends and the nested list, once, in the desk walk's context.
 
     The module header says why one window is enough. Each document
@@ -1162,6 +1640,15 @@ def geometry_legs(page: Page, shape: Shape, notes: list[str]) -> None:
     back_to_list(page, shape)
     open_document(page, shape, "ends-nested", "Nested closing")
     nested_leg(page, shape, notes)
+    back_to_list(page, shape)
+    open_document(page, shape, "ends-list-head", "List head paragraph 7")
+    list_head_leg(page, shape, shots, notes)
+    back_to_list(page, shape)
+    open_document(page, shape, "between-long", ends_paragraph(0)[:32])
+    between_long_leg(page, shape, notes)
+    back_to_list(page, shape)
+    open_document(page, shape, "between-short", between_short_paragraphs()[0][:32])
+    between_short_leg(page, shape, notes)
     back_to_list(page, shape)
 
 
@@ -1446,6 +1933,12 @@ def main() -> int:
         (work / "ends-short").write_text(short_document())
         (work / "ends-long").write_text("\n\n".join(ends_paragraphs()) + "\n")
         (work / "ends-nested").write_text(nested_document())
+        (work / "ends-list-head").write_text(list_head_document())
+        # The ends words again, in a document of this leg's alone: the
+        # foot leg left its line in ends-long, and the device voice
+        # caches nothing for a second document to trip over.
+        (work / "between-long").write_text("\n\n".join(ends_paragraphs()) + "\n")
+        (work / "between-short").write_text("\n\n".join(between_short_paragraphs()) + "\n")
         (work / "vibe-talk.toml").write_text(
             f'[server]\nbind = "127.0.0.1:{port}"\n'
             '[discord]\nbot_token = "documents-bookmark-check-bot-token-never-sent"\n'
@@ -1468,7 +1961,8 @@ def main() -> int:
             browser_waits.wait_for_server(
                 server, lambda: call(base, "GET", "/healthz", READ_TOKEN), server_log)
             names = [name for shape in SHAPES for name in (shape.main, shape.huge, shape.other)]
-            names += [NARROW.main, "ends-short", "ends-long", "ends-nested"]
+            names += [NARROW.main, "ends-short", "ends-long", "ends-nested", "ends-list-head",
+                      "between-long", "between-short"]
             call(base, "POST", f"/api/v1/channels/{CHANNEL}/reply", WRITE_TOKEN,
                  {"text": "Docs: " + " and ".join(f"https://paste.example/{name}" for name in names)})
             docs: list[dict[str, object]] = []
@@ -1499,7 +1993,7 @@ def main() -> int:
                     if shape.label == "desk":
                         # Once, for the reason the header gives: the clamp
                         # is about scroll length, not width.
-                        geometry_legs(page, shape, notes)
+                        geometry_legs(page, shape, shots, notes)
                     # The server has to hold it before this device goes
                     # away: the fresh context below converges from there.
                     # Earlier walks stay in the wanted set, so the desk's
@@ -1527,7 +2021,10 @@ def main() -> int:
             print("documents bookmark browser check: the first start on screen past a straddler, "
                   "a covering chunk, the lit chunk playing and held in Auto's slot, the blue "
                   "line and its X holding every frame's pixel in a short document, at the top "
-                  "and parked at the foot, the deepest of nested items, and the synced bookmark "
+                  "and parked at the foot, the deepest of nested items, a list item cleared "
+                  "at the head, the between case where a line below the light moves onto it "
+                  "and the hold stands through a reflow, a floor's clamp and a real wheel, "
+                  "and the synced bookmark "
                   "on a fresh device, at 412x915 touch dark, 1280x800 light and 900x800 playing")
             return 0
         finally:

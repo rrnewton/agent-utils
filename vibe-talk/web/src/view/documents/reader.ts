@@ -2087,9 +2087,9 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
         // with it (`#1541`), so a later message read keeps its timeline.
         renderNavigator();
       }
-      // No lit paragraph, so nothing to hold. A paused follow stands,
-      // since a jump's rebuild reports a stop on its way and the start
-      // that asked for it already said whether following resumes.
+      // No lit paragraph, so nothing to hold. A paused follow stands:
+      // the start that follows a genuine stop says for itself whether
+      // following resumes, and a jump reports no stop at all (`#3397`).
       paragraphHold = null;
       clearReadingLight();
       return;
