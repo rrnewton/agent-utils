@@ -210,6 +210,17 @@ def walk(page: Page, label: str, shots: Path | None, keyboard: bool) -> None:
         return /needle/.test(li.textContent || '') && r.bottom > clip.top && r.top < foot; }); }""")
     page.click("#search-toggle")
     page.wait_for_selector("#search-close", state="visible", timeout=10_000)
+    if keyboard:
+        # The viewport shrank before sign-in, while nothing typing held the focus, so the page
+        # only decides the keyboard is up when opening focuses the field — and the focusin
+        # listener defers that decision a task (`afterThisTask`). The X is visible before it
+        # lands, and the date caption steps aside only under `data-keyboard="open"`, so wait
+        # for the decision itself rather than racing the deferred task (the farm solo of
+        # 2026-12-22 red this walk alone, and a probe found the caption still standing in
+        # five of eight openings).
+        browser_waits.wait_until(
+            page, "() => document.documentElement.getAttribute('data-keyboard') === 'open'",
+            f"{label}: the page deciding the keyboard is up once the field takes the focus")
     open_state = state()
     box = box_of(open_state, "closeBox")
     check(open_state.get("closeLabel") == "Close search", f"{label}: the X is named {open_state.get('closeLabel')!r}")
