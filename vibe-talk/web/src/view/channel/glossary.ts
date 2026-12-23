@@ -394,7 +394,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
 
   /** Read the known terms and link them in the lists; rejects when they could not be read. */
   async function fetchTerms(): Promise<GlossaryTerm[]> {
-    const answer = (await deps.api("/api/v1/glossary/terms", { method: "GET" })) as {
+    const answer = (await deps.api(`/api/v1/glossary/terms?channel=${encodeURIComponent(deps.selectedChannelId())}`, { method: "GET" })) as {
       terms?: GlossaryTerm[];
     };
     const list = answer && Array.isArray(answer.terms) ? answer.terms : [];
@@ -429,10 +429,10 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
 
   // Terms load lazily on first selection, never at page load: a page that
   // only reads must not spend a glossary read (or any read with its token).
-  let termsAsked = false;
+  let termsAskedFor = "";
   function ensureTerms(): void {
-    if (termsAsked || !deps.tokenKnown() || !deps.glossaryAvailable()) return;
-    termsAsked = true;
+    if (termsAskedFor === deps.selectedChannelId() || !deps.tokenKnown() || !deps.glossaryAvailable()) return;
+    termsAskedFor = deps.selectedChannelId();
     void refreshTerms();
   }
 
