@@ -2047,7 +2047,8 @@ def test_each_validation_lane_states_its_coverage_policy() -> None:
 
 
 def test_hosted_lanes_that_cannot_box_declare_themselves_partial() -> None:
-    """Hosted runners cannot box, have fewer than eight CPUs, and may refuse
+    """Hosted runners cannot box, have fewer than eight CPUs, refuse a HARD
+    cpuset pin through a user scope that does work, and may refuse
     unprivileged user namespaces; they declare exactly that, and the local
     nodes above keep every one of those kinds required."""
 
@@ -2060,7 +2061,7 @@ def test_hosted_lanes_that_cannot_box_declare_themselves_partial() -> None:
             for line in text.splitlines()
             if line.strip().startswith("AGENT_UTILS_CROSS_ALLOW_SKIP:")
         ]
-        assert allowances == ["boxing,eight-cpu,pid-namespace"], name
+        assert allowances == ["boxing,eight-cpu,hard-cpuset,pid-namespace"], name
 
 
 def test_the_memory_cap_node_gets_fewer_than_eight_cores_only_from_explicit_inputs(
