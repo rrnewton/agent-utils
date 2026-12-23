@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.2] - 2026-12-22
+
+### Fixed
+
+- Plain `recover` resumes a flat create stopped before its checkout
+  instead of leaving abort as the only route (#3082
+  abort-empty-mount). Resume now asks the storage question abort
+  already knew how to ask, through the same helper, rather than
+  handing an empty mount to Git and refusing it as non-Git. The slot
+  must be proved unused, an unrecorded bind is recorded first so the
+  census owns the mount and publication takes the image lock, and
+  emptiness is proved again immediately before the add, so content
+  arriving late survives with the journal intact. A branch the
+  journal didn't record attaching, a foreign or stacked mount and an
+  empty plain directory with no storage provenance all keep refusing.
+  Create recovery stays Python-only, and assembly will renumber this
+  beside the lanes that already spent wrkslots versions in position.
+
 ## [0.26.1] - 2026-12-21
 
 ### Fixed

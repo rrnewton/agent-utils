@@ -18245,7 +18245,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             "expected_token": marker,
             "expected_record_sha256": digest,
             "command": command,
-            "note": "succeeds only when Herdr reports the agent gone or the previous-boot proof holds; it archives the record and closes no pane",
+            "note": "succeeds only when Herdr reports the agent gone, the previous-boot proof holds, or the recorded pane is proved missing with its harness generation proved dead and its session unheld; it archives the record and closes no pane",
         });
     }
 
@@ -25043,6 +25043,59 @@ its drain would also type, so it was not queued",
         }
     }
 
+    /// Current-boot form of the stale-object proof: the recorded pane is
+    /// proved missing (census absence plus Herdr's own pane_not_found, or a
+    /// restored entry proved gone) and the recorded harness generation is
+    /// itself proved dead. A missing pane alone still proves nothing, and
+    /// neither does an absent, invalid, live or unjudgeable identity; a
+    /// name pointing at a different live pane refuses exactly as the
+    /// previous-boot override does, and an unreadable census is unproven.
+    ///
+    /// Only `herdr` and `herdr-pane` apply, because their recorded
+    /// identity pins the harness process itself. A `herdr-relay` record
+    /// pins the relay, and a dead relay isn't a dead harness, so the
+    /// third adapter `--retire-dead-native` admits stays out. A recorded
+    /// session is required too: the holder scan answers `None` without
+    /// one, and a dead leader in this boot doesn't prove its children
+    /// died, so a sessionless record would archive on the leader alone.
+    /// That makes stop stricter than revive, whose `revive_liveness`
+    /// accepts this death without the scan on the ordinary path, and the
+    /// difference is deliberate — revive launches a candidate the journal
+    /// re-proves, while this leg archives the only record.
+    fn current_boot_dead_native(&self, record: &AgentRecord, named_pane: &str) -> BootOverride {
+        if !matches!(record.adapter.as_str(), "herdr" | "herdr-pane")
+            || record
+                .native_session
+                .as_ref()
+                .map(|native| native.value.as_str())
+                .or(record.session_value.as_deref())
+                .is_none_or(str::is_empty)
+            || !self.recorded_pane_proven_missing(record)
+        {
+            return BootOverride::NotApplies;
+        }
+        let Some(identity) = Self::liveness_identity(record).filter(|identity| identity.valid())
+        else {
+            return BootOverride::NotApplies;
+        };
+        if self.client.process_liveness(identity) != ProcessLiveness::Dead {
+            return BootOverride::NotApplies;
+        }
+        if Some(named_pane) == record.pane_id.as_deref() {
+            return BootOverride::Applies;
+        }
+        match self.client.panes() {
+            Err(_) => BootOverride::NotApplies,
+            Ok(panes) if panes.iter().any(|item| item.pane_id == named_pane) => {
+                BootOverride::Refuse(format!(
+                    "the recorded Herdr agent name points at live pane {named_pane}, not the recorded pane {:?}; refusing to retire or revive over it — remedy: stop that pane's agent first, or rename it, then retry",
+                    record.pane_id
+                ))
+            }
+            Ok(_) => BootOverride::Applies,
+        }
+    }
+
     /// Refusal when a live process holds the recorded native session (#1944
     /// F2), or when a same-uid process cannot be inspected (fail closed).
     /// Scans /proc cmdline, environ and fd targets for the session id.
@@ -25268,59 +25321,74 @@ its drain would also type, so it was not queued",
             BootOverride::Refuse(message) => return Err(fail(message)),
             BootOverride::NotApplies => {}
         }
-        match self.client.agent_pane(&record.name) {
-            // Herdr restored a custom pane as a plain shell after a reboot (#744): the
-            // shell occupying it is proof the harness exited, not that the agent lives.
-            Ok(_)
-                if record.adapter != "herdr"
-                    && record.pane_id.as_deref().is_some_and(|pane| {
-                        self.client.pane_is_idle_shell(pane).unwrap_or(false)
-                    }) =>
-            {
-                Ok(())
-            }
-            Ok(_)
-                if self.recorded_pane_missing(record) || self.recorded_pane_gone_entry(record) =>
-            {
-                // The retry is this caller's exact command -- registry,
-                // the Herdr probed, the digest already proved against
-                // the record, and --keep-slot when asserted -- never a
-                // bare spelling with a placeholder digest that could
-                // re-hit the slot gate or another Herdr (#3000). When no
-                // faithful command can be printed, say to rerun the one
-                // that was.
-                *recovery = RecoveryAction::RetireDeadNative {
-                    name: record.name.clone(),
-                    token: record.token.clone(),
-                    record_sha256: record_sha256.to_owned(),
-                    keep_slot,
-                };
-                let retry = self
-                    .printed_command(recovery)
-                    .map(|command| format!("retry `{command}`"))
-                    .unwrap_or_else(|| "retry the same --retire-dead-native command".to_owned());
-                let revive = self
-                    .printed_command(&RecoveryAction::Revive {
-                        name: record.name.clone(),
-                        token: record.token.clone(),
-                    })
-                    .map(|command| format!(", or revive it with `{command}`"))
-                    .unwrap_or_default();
-                Err(fail(format!(
-                    "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death (no previous-boot identity proof) — remedy: prove the recorded harness process is gone, then {retry}{revive} once its process is gone"
-                )))
-            }
-            Ok(_) => Err(fail("the recorded Herdr agent still exists")),
+        let named_pane = match self.client.agent_pane(&record.name) {
+            Ok(pane) => pane,
             Err(error)
                 if crate::client::herdr_error_code(&error.to_string()).as_deref()
                     == Some("agent_not_found") =>
             {
-                Ok(())
+                return Ok(());
             }
-            Err(error) => Err(fail(format!(
-                "cannot prove the recorded Herdr agent is gone: {error}"
-            ))),
+            Err(error) => {
+                return Err(fail(format!(
+                    "cannot prove the recorded Herdr agent is gone: {error}"
+                )));
+            }
+        };
+        // Herdr restored a custom pane as a plain shell after a reboot (#744): the
+        // shell occupying it is proof the harness exited, not that the agent lives.
+        if record.adapter != "herdr"
+            && record
+                .pane_id
+                .as_deref()
+                .is_some_and(|pane| self.client.pane_is_idle_shell(pane).unwrap_or(false))
+        {
+            return Ok(());
         }
+        // The stale object outlives its pane in this boot too, and Herdr
+        // offers no deletion for it: the recorded generation's own death,
+        // with no live holder of its session, is the proof the refusal
+        // below used to ask the operator for without ever reading it.
+        match self.current_boot_dead_native(record, &named_pane) {
+            BootOverride::Applies => {
+                if let Some(refusal) = Self::live_session_holder_refusal(record) {
+                    return Err(fail(refusal));
+                }
+                return Ok(());
+            }
+            BootOverride::Refuse(message) => return Err(fail(message)),
+            BootOverride::NotApplies => {}
+        }
+        if self.recorded_pane_missing(record) || self.recorded_pane_gone_entry(record) {
+            // The retry is this caller's exact command -- registry,
+            // the Herdr probed, the digest already proved against
+            // the record, and --keep-slot when asserted -- never a
+            // bare spelling with a placeholder digest that could
+            // re-hit the slot gate or another Herdr (#3000). When no
+            // faithful command can be printed, say to rerun the one
+            // that was.
+            *recovery = RecoveryAction::RetireDeadNative {
+                name: record.name.clone(),
+                token: record.token.clone(),
+                record_sha256: record_sha256.to_owned(),
+                keep_slot,
+            };
+            let retry = self
+                .printed_command(recovery)
+                .map(|command| format!("retry `{command}`"))
+                .unwrap_or_else(|| "retry the same --retire-dead-native command".to_owned());
+            let revive = self
+                .printed_command(&RecoveryAction::Revive {
+                    name: record.name.clone(),
+                    token: record.token.clone(),
+                })
+                .map(|command| format!(", or revive it with `{command}`"))
+                .unwrap_or_default();
+            return Err(fail(format!(
+                "the recorded Herdr agent still exists; a missing pane in the current boot is not proof of death on its own (the current-boot death proof doesn't hold: it needs a harness-pinned adapter, a recorded session, and that generation proved dead) — remedy: stop the recorded harness process first, then {retry}{revive}; this command re-checks that generation itself"
+            )));
+        }
+        Err(fail("the recorded Herdr agent still exists"))
     }
 
     fn dead_adoption_stop_recovery(

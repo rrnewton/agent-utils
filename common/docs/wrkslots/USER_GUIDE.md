@@ -572,9 +572,17 @@ subvolume where the checkout would be (#3082 abort-empty-mount). The same
 proves the storage is this project's image at this slot's own empty subvolume, in the bind or
 direct layout and whether or not the bind record was written, with no Git registration and the
 branch absent or still at its start. It then runs the ordinary use census, proves the storage
-again, and removes the branch, mount, subvolume and journal. A foreign or stacked mount,
-content, a registration or a moved branch refuses with the journal and storage preserved; do
-not delete the journal or unmount the slot by hand.
+again, and removes the branch, mount, subvolume and journal. Plain
+`recover --slot SLOT --coordinator-pid PID` resumes the same state instead of discarding it:
+the identical proof runs first, an unrecorded bind is recorded so the census owns the mount and
+publication takes the image lock, the slot must be proved unused, and emptiness is proved again
+immediately before the checkout is added, after which hooks and publication run unchanged. The
+branch guard doesn't weaken, so a branch the journal didn't record attaching still refuses. A
+foreign or stacked mount, content whenever it arrives, a registration or a moved branch refuses
+either direction with the journal and storage preserved; do not delete the journal or unmount
+the slot by hand. An empty plain directory carries no storage provenance and keeps refusing, and
+absent storage isn't this case at all: the proof answers only for a destination that stands empty,
+so a create whose mount is gone keeps today's ordinary resume path and its own hazards.
 
 A removal's `finish` journal names the removing process as its owner (#1121), and a `recover`
 that resumes the journal names itself instead. So while `remove` deletes the fenced slot with the

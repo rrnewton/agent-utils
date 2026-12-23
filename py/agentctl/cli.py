@@ -826,7 +826,7 @@ def parser() -> argparse.ArgumentParser:
     adoption_recovery.add_argument("--recover-legacy-adoption", action="store_true",
         help="recover an identity-less dead adopted row without changing its pane; requires --expected-token and --expected-record-sha256")
     adoption_recovery.add_argument("--retire-dead-native", action="store_true",
-        help="archive a running, stopping, or launch-failed native record whose Herdr agent is gone (previous-boot proof overrides a stale Herdr agent object) (stop only)")
+        help="archive a running, stopping, or launch-failed native record whose Herdr agent is gone (previous-boot proof, or a proved-missing pane whose recorded harness generation is proved dead with its session unheld, overrides a stale Herdr agent object) (stop only)")
     adoption_recovery.add_argument("--retire-dead-adoption", action="store_true",
         help="archive a running adopted record whose pinned harness is dead, without querying Herdr; requires --expected-token and --expected-record-sha256")
     stop.add_argument("--expected-record-sha256", metavar="SHA256",

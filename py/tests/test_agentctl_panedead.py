@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from agentctl.errors import AgentDeliveryError, HerdrUnavailable
-from agentctl.subagents import ManagedAgents
+from agentctl.subagents import AgentRecord, ManagedAgents
 from .test_agentctl_lifecycle import prepare_revive
 import agentctl.subagents as subagents_module
 from .test_herdr_subagents import FakeManagedClient, own_process_tree, setup
@@ -112,6 +112,132 @@ def test_retire_same_boot_missing_pane_refuses_with_remedy(
     with pytest.raises(AgentDeliveryError, match="remedy"):
         _retire(manager)
     assert (manager._directory("worker") / "agent.json").exists()
+
+
+def _same_boot_dead(
+    manager: ManagedAgents, fake: FakeManagedClient,
+    monkeypatch: pytest.MonkeyPatch, *, liveness: str = "dead",
+) -> AgentRecord:
+    record = manager.get("worker")
+    assert record.pane_id is not None and record.harness_anchor is not None
+    object.__setattr__(record.harness_anchor, "boot_id", _current_boot())
+    manager._save(record)
+    _make_pane_gone(fake, record.pane_id, monkeypatch)
+    monkeypatch.setattr(fake, "process_liveness", lambda _expected: liveness, raising=False)
+    return manager.get("worker")
+
+
+def test_retire_same_boot_dead_generation_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _same_boot_dead(manager, fake, monkeypatch)
+    result = _retire(manager)
+    assert result["retired_dead_native"] is True
+    assert result["pane_closed"] is False
+    assert not (manager._directory("worker") / "agent.json").exists()
+
+
+@pytest.mark.parametrize("liveness", ("alive", "unknown"))
+def test_retire_same_boot_unproven_generation_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, liveness: str,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _same_boot_dead(manager, fake, monkeypatch, liveness=liveness)
+    with pytest.raises(AgentDeliveryError, match="death proof"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_name_at_other_live_pane_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = _same_boot_dead(manager, fake, monkeypatch)
+    from agentctl.client import Pane
+    fake.presentations.append(Pane("w9:other", record.tab_id or "w1:t9", "w1"))
+    monkeypatch.setattr(fake, "agent_pane", lambda _name: "w9:other")
+    with pytest.raises(AgentDeliveryError, match="w9:other"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_session_holder_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    _same_boot_dead(manager, fake, monkeypatch)
+    monkeypatch.setattr(
+        ManagedAgents, "_live_session_holder_refusal",
+        staticmethod(lambda _record: "live process 424243 holds the recorded native session"),
+    )
+    with pytest.raises(AgentDeliveryError, match="live process"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_sessionless_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The holder scan is vacuous without a session, and a dead leader
+    # doesn't prove its children died.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = _same_boot_dead(manager, fake, monkeypatch)
+    record.native_session = None
+    record.session_value = None
+    manager._save(record)
+    with pytest.raises(AgentDeliveryError, match="death proof"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_relay_identity_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A relay record pins the relay process, not the harness.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path))
+    record = _same_boot_dead(manager, fake, monkeypatch)
+    record.adapter = "herdr-relay"
+    record.custom_process_identity = record.harness_anchor
+    manager._save(record)
+    monkeypatch.setattr(fake, "pane_is_idle_shell", lambda _pane: False, raising=False)
+    with pytest.raises(AgentDeliveryError, match="death proof"):
+        _retire(manager)
+    assert (manager._directory("worker") / "agent.json").exists()
+
+
+def test_retire_same_boot_custom_pane_archives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A herdr-pane identity comes from custom_process_identity, which
+    # pins the harness the pane launched.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="muse")
+    record = manager.get("worker")
+    # Pin the shape this case exists for: an anchored pane would archive
+    # through another leg and the coverage would vanish quietly.
+    assert record.adapter == "herdr-pane" and record.harness_anchor is None
+    assert record.pane_id is not None and record.custom_process_identity is not None
+    object.__setattr__(record.custom_process_identity, "boot_id", _current_boot())
+    record.session_agent = "muse"
+    record.session_value = "custom-pane-session"
+    record.native_session = {"schema": "agentctl-native-session/v1",
+                             "agent": "muse", "value": "custom-pane-session",
+                             "source": "observed"}
+    manager._save(record)
+    _make_pane_gone(fake, record.pane_id, monkeypatch)
+    monkeypatch.setattr(fake, "process_liveness", lambda _e: "dead", raising=False)
+    monkeypatch.setattr(fake, "pane_is_idle_shell", lambda _pane: False, raising=False)
+    result = _retire(manager)
+    assert result["retired_dead_native"] is True
+    assert result["pane_closed"] is False
+    assert not (manager._directory("worker") / "agent.json").exists()
 
 
 def test_retire_previous_boot_restored_entry_archives(

@@ -103487,28 +103487,72 @@ def _assert_empty_create_image_storage(
     slot_type: str,
     slot_path: Path,
     repository: Path,
+    *,
+    operation: str = "abort",
 ) -> None:
     """Prove an unrecorded flat checkout is only empty image storage (#3082)."""
 
     if slot_path.absolute() in vcs.listed_worktrees(repository):
         raise Refusal(
-            f"cannot abort empty slot storage at {slot_path}: Git still "
+            f"cannot {operation} empty slot storage at {slot_path}: Git still "
             "registers a worktree there; preserve its registration and "
             "the journal for inspection"
         )
     why = _empty_worktrees_image_storage_refusal(config, slot, slot_type, slot_path)
     if why is not None:
         raise Refusal(
-            f"cannot abort empty slot storage at {slot_path}: it is not "
+            f"cannot {operation} empty slot storage at {slot_path}: it is not "
             f"proven to be this create's empty worktrees-image storage: {why}",
             remedy=(
                 "inspect the mount and the create journal; restore this "
                 "project's worktrees image and this slot's own empty "
                 f"subvolume, then rerun 'wrkslots recover --slot {slot} "
-                "--abort-create --coordinator-pid PID', or preserve both "
+                + ("--abort-create " if operation == "abort" else "")
+                + "--coordinator-pid PID', or preserve both "
                 "for manual repair"
             ),
         )
+
+
+def _proven_empty_create_storage(
+    config: Config,
+    vcs: _GitVcs,
+    slot: str,
+    slot_type: str,
+    slot_path: Path,
+    plan: Sequence[PlannedCheckout],
+    recorded_created: Sequence[Checkout],
+    *,
+    operation: str,
+) -> Path | None:
+    """The repository when this create stands at its own empty storage.
+
+    Exactly the shape #3082 proved for abort: the one checkout of a
+    flat create, nothing recorded created, standing as an empty
+    directory at the slot itself. Resume asks the same question, so
+    neither direction asks Git to judge a mount no checkout reached,
+    and every other shape returns None and keeps the ordinary path.
+    """
+
+    if recorded_created or len(plan) != 1:
+        return None
+    _relative, repository = _stored_repository_path(config, plan[0].repository)
+    candidate = _stored_path(config, plan[0].destination, "checkout destination")
+    try:
+        empty = (
+            candidate == slot_path
+            and candidate.is_dir()
+            and not candidate.is_symlink()
+            and next(candidate.iterdir(), None) is None
+        )
+    except OSError:
+        empty = False
+    if not empty:
+        return None
+    _assert_empty_create_image_storage(
+        config, vcs, slot, slot_type, slot_path, repository, operation=operation
+    )
+    return repository
 
 
 def _record_proven_empty_bind(config: Config, slot: str, slot_path: Path) -> None:
@@ -103677,26 +103721,10 @@ def _abort_create(
     # Ordinary preflight would ask Git to judge a mount no checkout
     # ever reached; prove the storage instead, and judge it absent.
     # Every other shape keeps the ordinary path below.
-    empty_image_repository: Path | None = None
-    if not recorded_created and len(plan) == 1:
-        _relative, candidate_repository = _stored_repository_path(
-            config, plan[0].repository
-        )
-        candidate = _stored_path(config, plan[0].destination, "checkout destination")
-        try:
-            empty = (
-                candidate == slot_path
-                and candidate.is_dir()
-                and not candidate.is_symlink()
-                and next(candidate.iterdir(), None) is None
-            )
-        except OSError:
-            empty = False
-        if empty:
-            _assert_empty_create_image_storage(
-                config, vcs, slot, slot_type, slot_path, candidate_repository
-            )
-            empty_image_repository = candidate_repository
+    empty_image_repository = _proven_empty_create_storage(
+        config, vcs, slot, slot_type, slot_path, plan, recorded_created,
+        operation="abort",
+    )
     preflight: list[
         tuple[
             PlannedCheckout,
@@ -104475,11 +104503,33 @@ def _recover_create(
         slot_path.mkdir(mode=0o755)
         _fsync_directory(slot_path.parent)
     vcs = _GitVcs()
+    # A create stopped between its storage and `git worktree add`
+    # resumes into that storage (#3082): prove it is this create's
+    # own and empty, record a proven bind so the use census owns the
+    # mount and publication takes the image lock, then judge the
+    # checkout absent. Content arriving after the census refuses.
+    empty_image_repository = _proven_empty_create_storage(
+        config, vcs, slot, slot_type, slot_path, plan, recorded_created,
+        operation="resume",
+    )
+    if empty_image_repository is not None:
+        _record_proven_empty_bind(config, slot, slot_path)
+        _assert_empty_create_image_storage(
+            config, vcs, slot, slot_type, slot_path, empty_image_repository,
+            operation="resume",
+        )
+        _assert_slot_unused(slot_path)
+        _assert_empty_create_image_storage(
+            config, vcs, slot, slot_type, slot_path, empty_image_repository,
+            operation="resume",
+        )
     created: list[Checkout] = []
     for item in plan:
         destination = _stored_path(config, item.destination, "checkout destination")
         _relative, repository = _stored_repository_path(config, item.repository)
-        if destination.exists() or destination.is_symlink():
+        if empty_image_repository is None and (
+            destination.exists() or destination.is_symlink()
+        ):
             if destination.is_symlink() or not destination.is_dir():
                 raise Refusal(f"create recovery found an unsafe destination: {destination}")
             head = vcs.verify_existing_worktree(repository, destination)
@@ -104512,6 +104562,11 @@ def _recover_create(
                 # written must not be reset to the recorded start.
                 _assert_local_branch_attachable(
                     vcs, repository, item.branch, item.remote
+                )
+            if empty_image_repository is not None:
+                _assert_empty_create_image_storage(
+                    config, vcs, slot, slot_type, slot_path,
+                    empty_image_repository, operation="resume",
                 )
             head = vcs.add_worktree(
                 repository,
