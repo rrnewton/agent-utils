@@ -115,6 +115,12 @@ jobs:
       - name: test ${{ matrix.name }} targets on the declared MSRV
         env:
           CRATES: ${{ matrix.crates }}
+          # The runner refuses unshare's uid_map write (nightly
+          # 50794774776), so wrkslotsd's real-Python fixtures run their
+          # census host-wide here, as that guard's own remedy names
+          # (#2811). Coverage doesn't move; a local gate, which has
+          # namespaces, still fails by name if it loses them.
+          WRKSLOTS_TEST_ALLOW_HOST_CENSUS: '1'
         run: cargo test --locked --no-fail-fast $CRATES --all-targets --manifest-path rs/Cargo.toml
 
   validate:
@@ -175,11 +181,18 @@ jobs:
           # Hosted runners also have fewer than eight CPUs, so the CPA planner's memory-cap check
           # (which needs a core budget of eight) is skipped as eight-cpu and is covered locally.
           # Unprivileged user namespaces are likewise the runner image's to grant or refuse
-          # (kernel, sysctl and AppArmor policy), and no hosted run has proved them either way:
-          # if both engines refuse them, the live pid-namespace check is a listed pid-namespace
-          # skip here and stays required locally. A probe timeout is a no-result failure in the
-          # harness, so this allowance cannot hide a hang.
+          # (kernel, sysctl and AppArmor policy), and nightly 50794774776 proved this image
+          # refuses them: unshare's uid_map write came back EPERM in every shard that asked, so
+          # the live pid-namespace check is a listed pid-namespace skip here and stays required
+          # locally. A probe timeout is a no-result failure in the harness, so this allowance
+          # cannot hide a hang.
           AGENT_UTILS_CROSS_ALLOW_SKIP: boxing,eight-cpu,pid-namespace
+          # That same refusal meets two guards that fail by name rather than skip, because a
+          # gate host that quietly lost namespaces would rediscover its host-wide census as
+          # CPU drift (#2811): wrkslotsd's real-Python fixtures and the standalone wrkslots
+          # scenario. Both name this opt-out for a host known to lack namespaces, and both
+          # still run their whole scenario host-wide, so only the census's scope moves.
+          WRKSLOTS_TEST_ALLOW_HOST_CENSUS: '1'
           VALIDATE_ARGS: ${{ needs.plan.outputs.validate_args }}
         # --keep-going: one failed step no longer aborts the independent ones, so a run names
         # every failure instead of the first and "N not launched". Steps that depend on a failed
