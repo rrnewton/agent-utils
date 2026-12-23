@@ -600,33 +600,46 @@ def walk_frontier(page: Page, touch: bool, card_name: str, label: str,
 
     if not touch:
         # Focus on a section the next slice hides lands on the ellipsis
-        # covering it. The steps go through the Next control's own
-        # click, which leaves focus where the reader put it.
-        page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.3 "]').first.focus()
-        deliberate_left = page.evaluate(
-            "() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
-        for words in (f"Part 13.3.4 opening words of {label}", f"Part 13.3.5 of {label}"):
+        # covering it, and the reader's scroll stands through the
+        # boundary. Twice, because the two places prove different
+        # halves: the centred place near the row's end catches a restore
+        # against the unpainted width, where preservation and recentring
+        # happen to agree, while an interior place is the only thing
+        # that can tell the deliberate guard from its absence. The steps
+        # go through the Next control's own click, which leaves focus
+        # where the reader put it.
+        for chosen in (None, 200):
+            page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.3 "]').first.focus()
+            if chosen is not None:
+                page.evaluate(
+                    f"() => {{ document.querySelector('#doc-nav .doc-nav-sections').scrollLeft = {chosen}; }}")
+            deliberate_left = page.evaluate(
+                "() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+            if chosen is not None:
+                check(deliberate_left == chosen,
+                      f"the premise: the row wouldn't take the scroll: {deliberate_left}")
+            for words in (f"Part 13.3.4 opening words of {label}", f"Part 13.3.5 of {label}"):
+                lit_at = lit_marker(page)
+                page.evaluate("() => document.getElementById('read-next').click()")
+                wait_first_lit(page, lit_at, words, "stepping past the focused section")
+            active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
+            check(str(active).startswith("3 hidden sections: read from section 13.3.3"),
+                  f"focus didn't land on the covering ellipsis: {active!r}")
+            # The painted row can hold the chosen place, or this would be
+            # a font change rather than a product red.
+            holdable = page.evaluate("""() => {
+              const row = document.querySelector('#doc-nav .doc-nav-sections');
+              return row.scrollWidth - row.clientWidth;
+            }""")
+            check(holdable >= deliberate_left,
+                  f"the premise: the painted row holds {holdable}, not {deliberate_left}")
+            left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
+            check(left == deliberate_left,
+                  f"a deliberate place lost its scroll: {deliberate_left} -> {left}")
             lit_at = lit_marker(page)
-            page.evaluate("() => document.getElementById('read-next').click()")
-            wait_first_lit(page, lit_at, words, "stepping past the focused section")
-        active = page.evaluate("() => document.activeElement?.getAttribute('aria-label') || ''")
-        check(str(active).startswith("3 hidden sections: read from section 13.3.3"),
-              f"focus didn't land on the covering ellipsis: {active!r}")
-        # The painted row can hold the chosen place, or this would be
-        # a font change rather than a product red.
-        holdable = page.evaluate("""() => {
-          const row = document.querySelector('#doc-nav .doc-nav-sections');
-          return row.scrollWidth - row.clientWidth;
-        }""")
-        check(holdable >= deliberate_left,
-              f"the premise: the painted row holds {holdable}, not {deliberate_left}")
-        left = page.evaluate("() => document.querySelector('#doc-nav .doc-nav-sections').scrollLeft")
-        check(left == deliberate_left,
-              f"a deliberate place lost its scroll: {deliberate_left} -> {left}")
-        lit_at = lit_marker(page)
-        press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.4 "]').first)
-        wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
-        check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
+            press(page.locator('#doc-nav .doc-nav-section[aria-label^="Read from section 13.3.4 "]').first)
+            wait_first_lit(page, lit_at, f"Part 13.3.4 of {label}", "returning to 13.3.4")
+            check(row_words(page) == DEEP_1334, f"the slice back at 13.3.4 is {row_words(page)!r}")
 
     # The forwards ellipsis covers exactly 13.3.6 and presses there.
     forwards = page.locator(
